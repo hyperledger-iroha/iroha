@@ -3,10 +3,10 @@ use super::super::tests::{crypto, peer, pool, pool_with_maximum, post, used};
 use super::*;
 use crate::network::admission_class_tests::AdmissionFixture;
 use crate::network::message::Topic;
-use iroha_crypto::encryption::ChaCha20Poly1305;
+use iroha_crypto::encryption::Aes256Gcm;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
-type HealthStream = CreditStream<ChaCha20Poly1305, AdmissionFixture>;
+type HealthStream = CreditStream<Aes256Gcm, AdmissionFixture>;
 const IDLE: Duration = Duration::from_secs(20);
 
 struct Fixture {
@@ -32,7 +32,7 @@ impl Fixture {
         socket: DuplexStream,
         local: u8,
         remote: u8,
-    ) -> CreditStream<ChaCha20Poly1305, T> {
+    ) -> CreditStream<Aes256Gcm, T> {
         let local = peer(local);
         let remote = peer(remote);
         let cipher = crypto();
@@ -114,7 +114,7 @@ impl Fixture {
         assert!(length <= record::HEADER_CAP);
         let mut encoded = vec![0; length];
         self.remote.read_exact(&mut encoded).await.unwrap();
-        let mut ciphertext = vec![0; record::encrypted_len::<ChaCha20Poly1305>(0).unwrap()];
+        let mut ciphertext = vec![0; record::encrypted_len::<Aes256Gcm>(0).unwrap()];
         self.remote.read_exact(&mut ciphertext).await.unwrap();
         assert!(
             record::open(&self.stream.crypto, &encoded, &mut ciphertext)
@@ -193,13 +193,13 @@ async fn enqueue_reuses_the_post_count_and_checks_grant_limits_before_encoding()
 fn credit_length_keeps_the_global_encrypted_frame_limit() {
     let max = crate::MAX_ENCRYPTED_FRAME_BYTES;
     let plaintext = crate::frame_plaintext_cap(max);
-    assert!(run::check_receive_credit_len::<ChaCha20Poly1305>(plaintext, max).is_ok());
+    assert!(run::check_receive_credit_len::<Aes256Gcm>(plaintext, max).is_ok());
     assert!(matches!(
-        run::check_receive_credit_len::<ChaCha20Poly1305>(plaintext + 1, max),
+        run::check_receive_credit_len::<Aes256Gcm>(plaintext + 1, max),
         Err(Error::FrameTooLarge)
     ));
     assert!(matches!(
-        run::check_receive_credit_len::<ChaCha20Poly1305>(1, usize::MAX),
+        run::check_receive_credit_len::<Aes256Gcm>(1, usize::MAX),
         Err(Error::FrameTooLarge)
     ));
 }
@@ -228,7 +228,7 @@ async fn only_authenticated_low_grants_train_the_path_hint() {
         assert!(f.stream.step().await.unwrap().is_none());
         ack.try_recv().unwrap();
         let length = f.remote.read_u32().await.unwrap() as usize;
-        let body = record::encrypted_len::<ChaCha20Poly1305>(request.plaintext as usize).unwrap();
+        let body = record::encrypted_len::<Aes256Gcm>(request.plaintext as usize).unwrap();
         f.remote
             .read_exact(&mut vec![0; length + body])
             .await
@@ -251,7 +251,7 @@ async fn full_window_can_train_on_a_new_exchange_but_not_overlapping_waits() {
     f.deliver(first.with_kind(Kind::Grant)).await.unwrap();
     assert!(f.stream.step().await.unwrap().is_none());
     let length = f.remote.read_u32().await.unwrap() as usize;
-    let body = record::encrypted_len::<ChaCha20Poly1305>(first.plaintext as usize).unwrap();
+    let body = record::encrypted_len::<Aes256Gcm>(first.plaintext as usize).unwrap();
     f.remote
         .read_exact(&mut vec![0; length + body])
         .await
@@ -341,7 +341,7 @@ async fn one_writer_partition_serves_a_window_in_order_and_acks_only_after_flush
         let data = Header::decode(&encoded).unwrap();
         assert_eq!(data, header.with_kind(Kind::Data));
         let grant = issuer.consume(&data).unwrap();
-        let mut body = vec![0; record::encrypted_len::<ChaCha20Poly1305>(grant.plaintext).unwrap()];
+        let mut body = vec![0; record::encrypted_len::<Aes256Gcm>(grant.plaintext).unwrap()];
         f.remote.read_exact(&mut body).await.unwrap();
         let mut expected = Vec::new();
         run::receive_credit_encode(
@@ -747,15 +747,13 @@ impl ClassifyTopic for Gossip {
 }
 
 struct GossipLink<T: Pload + ClassifyTopic = Gossip> {
-    sender: CreditStream<ChaCha20Poly1305, T>,
-    receiver: CreditStream<ChaCha20Poly1305, T>,
+    sender: CreditStream<Aes256Gcm, T>,
+    receiver: CreditStream<Aes256Gcm, T>,
 }
 
 // Each test record fits in the duplex buffer. Stepping one endpoint at a
 // time lets the tests pause grants in flight without relying on wall time.
-async fn step<T: Pload + ClassifyTopic>(
-    stream: &mut CreditStream<ChaCha20Poly1305, T>,
-) -> Option<T> {
+async fn step<T: Pload + ClassifyTopic>(stream: &mut CreditStream<Aes256Gcm, T>) -> Option<T> {
     tokio::time::timeout(Duration::from_secs(1), stream.step())
         .await
         .expect("expected one duplex record")
@@ -1549,7 +1547,7 @@ async fn immediate_and_promoted_medium_posts_use_identical_fast_compression() {
         let end = 4 + link.sender.reading.layout.frame_len();
         let header = Header::decode(&bytes[4..end]).unwrap();
         assert_eq!(header.zstd_len as usize, expected.len());
-        let start = end + core::mem::size_of::<aead::Nonce<ChaCha20Poly1305>>();
+        let start = end + core::mem::size_of::<aead::Nonce<Aes256Gcm>>();
         assert_eq!(&bytes[start..start + expected.len()], &expected);
         expected
     };
@@ -1644,7 +1642,7 @@ async fn large_wire_storage_follows_only_the_next_matching_grant() {
         assert!(
             receiver
                 .reading
-                .advance::<ChaCha20Poly1305>(
+                .advance::<Aes256Gcm>(
                     &mut *receiver.read,
                     &mut receiver.ledger,
                     &receiver.binding,
@@ -1796,9 +1794,8 @@ async fn large_low_requests_share_one_bounded_write_but_keep_independent_grants(
     let low = Class::Low.index();
     link.sender.schedule(false).unwrap();
     let write = link.sender.writing.as_ref().unwrap();
-    let width = 4
-        + Header::layout().unwrap().frame_len()
-        + record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let width =
+        4 + Header::layout().unwrap().frame_len() + record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let count = (ENVELOPE_BYTES / width).min(4);
     assert!(count >= 2);
     assert_eq!(write.record.len(), count * width);
@@ -1891,7 +1888,7 @@ async fn only_bulk_requests_group_before_a_granted_bulk_head() {
 async fn buffered_low_requests_share_grant_writes_only_after_the_first_reply() {
     let mut link = GossipLink::with_bulk_limit(384 * 1024);
     let low = Class::Low.index();
-    let slots = control_slots::<ChaCha20Poly1305>(&link.receiver.reading.layout).unwrap();
+    let slots = control_slots::<Aes256Gcm>(&link.receiver.reading.layout).unwrap();
     assert_eq!(slots, CONTROL_GROUP);
     let mut posts: Vec<_> = (0..=slots)
         .map(|i| {
@@ -1913,7 +1910,7 @@ async fn buffered_low_requests_share_grant_writes_only_after_the_first_reply() {
     let write = link.receiver.writing.as_ref().unwrap();
     let width = 4
         + link.receiver.reading.layout.frame_len()
-        + record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+        + record::encrypted_len::<Aes256Gcm>(0).unwrap();
     assert_eq!(write.record.len(), slots * width);
     assert!(write.record.capacity() <= ENVELOPE_BYTES);
     assert!(write.ownership.is_none());
@@ -2097,7 +2094,7 @@ async fn idle_controls_take_one_read_without_crossing_a_record_or_granted_body()
         reads.calls = 0;
         assert!(
             s.reading
-                .advance::<ChaCha20Poly1305>(&mut reads, &mut s.ledger, &s.binding, false)
+                .advance::<Aes256Gcm>(&mut reads, &mut s.ledger, &s.binding, false)
                 .await
                 .unwrap()
         );

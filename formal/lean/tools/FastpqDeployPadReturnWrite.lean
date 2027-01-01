@@ -53,7 +53,7 @@ theorem patch_away (m : Process) (p : Nat) (v : Bytes) (q n : Nat)
 
 theorem patch_live {a s cache b m d} (space : Space a s cache)
     (h : Resident a s cache b m d) (p : Nat) (v : Bytes)
-    (lo : sp a-80 ≤ p) (hi : p+v.length ≤ sp a+641) :
+    (lo : sp a-1696 ≤ p) (hi : p+v.length ≤ sp a+641) :
     Resident a s cache b (patch m p v) (WideStack.put d p v) := by
   refine ⟨PlatformLink.retained h.host ?_,?_,?_⟩
   · intro i c low high _ _

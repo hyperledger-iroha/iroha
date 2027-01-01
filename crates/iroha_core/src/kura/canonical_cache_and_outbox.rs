@@ -565,7 +565,7 @@ impl TransactionEntrypointIndex {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FsyncTarget {
     Data,
     Index,

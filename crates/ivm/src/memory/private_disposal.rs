@@ -22,7 +22,7 @@ pub(super) struct LocalImage {
 }
 
 impl LocalImage {
-    pub(super) fn try_zeroed(len: usize) -> Result<Self, std::collections::TryReserveError> {
+    pub(super) fn try_zeroed(len: usize) -> Result<Self, crate::error::ExecutionDeferral> {
         let bytes = OwnedAllocation::try_zeroed(len)?;
         let exposed = if len.div_ceil(REGION_BYTES) > u64::BITS as usize {
             u64::MAX

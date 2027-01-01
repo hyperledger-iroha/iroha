@@ -9,7 +9,10 @@ use crate::{
     execution_attempt::{
         ExecutionAttemptError, canonical_decode_deferral, kura_read_attempt_error,
     },
-    fastpq::{FastpqSourceOpeningBuildLimits, fastpq_ordinary_source_statement_opening_v1},
+    fastpq::{
+        AxtTransferEvidenceV1, FastpqSourceOpeningBuildLimits,
+        fastpq_ordinary_source_statement_opening_v1,
+    },
     state::{FinalizedAxtSourceTransferErrorV1 as Error, MAX_AXT_SPEND_FRAME_BYTES_V1, State},
     sumeragi::certified_chain::{
         NativeExecutionReadError, NativeExecutionReadLimits, read_authenticated_execution,
@@ -23,23 +26,17 @@ use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     fastpq::{FastpqExecutionEffectKindV1, FastpqSourceExecutionKindV1, FastpqSourceRouteV1},
     nexus::{
-        AxtFinalizedSpendAnchorV1, AxtSourceEvidenceV1, AxtSourceSuccessReceiptV1,
-        MAX_AXT_FINALIZED_TRANSACTIONS_V1, MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
-        axt_ordered_transaction_slice_digest_v1, axt_source_receipt_opening_v1,
-        verify_axt_source_receipt_opening_v1,
+        AxtFinalizedSpendAnchorV1, AxtSourceEvidenceV1, MAX_AXT_FINALIZED_TRANSACTIONS_V1,
+        MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1, axt_ordered_transaction_slice_digest_v1,
+        axt_source_receipt_opening_v1, verify_axt_source_receipt_opening_v1,
     },
     sumeragi_finality::NativeLaneStateProofError,
 };
 
-type TransferEvidence = (
-    AxtFinalizedSpendAnchorV1,
-    AxtSourceSuccessReceiptV1,
-    AxtSourceEvidenceV1,
-);
-
 impl State {
     /// Open the authenticated receipt and complete quantity effects for one successful
-    /// Network transfer call, including the exact committee certificate to carry with it.
+    /// Network transfer call, including the exact committee certificate to carry with it and
+    /// the original transfer transcripts.
     ///
     /// This local, off-chain operation is for a trusted issuer with access to this State.
     /// The selected input's full quantity effects can include other transfers and fees.
@@ -63,7 +60,7 @@ impl State {
         limits: FastpqSourceOpeningBuildLimits,
         max_source_blocks: u64,
         max_source_wire_bytes: u64,
-    ) -> Result<TransferEvidence, Error> {
+    ) -> Result<AxtTransferEvidenceV1, Error> {
         if finalized_height < 2
             || finalized_height > max_source_blocks
             || max_source_wire_bytes == 0
@@ -147,7 +144,7 @@ impl NativeFastpqSourceRead {
         index: u32,
         call: Hash,
         limits: FastpqSourceOpeningBuildLimits,
-    ) -> Result<TransferEvidence, Error> {
+    ) -> Result<AxtTransferEvidenceV1, Error> {
         let source = loop {
             if let Some(source) = self.poll().map_err(source_error)? {
                 break source;
@@ -308,7 +305,12 @@ impl NativeFastpqSourceRead {
         {
             return Err(Error::SourceReceipt);
         }
-        Ok((anchor, receipt, evidence))
+        Ok(AxtTransferEvidenceV1 {
+            anchor,
+            receipt,
+            evidence,
+            transcripts: transcripts.clone(),
+        })
     }
 }
 

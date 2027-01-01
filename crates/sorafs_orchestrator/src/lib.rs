@@ -8647,7 +8647,9 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn fetch_records_stall_metrics_for_slow_provider() {
-        let payload = vec![0xAB; 4 * 1024];
+        // Events and metrics are matched by the payload digest, so no other test may fetch these
+        // bytes.
+        let payload = vec![0x5A; 4 * 1024];
         let plan = CarBuildPlan::single_file(&payload).expect("plan");
         let adverts = vec![provider_metadata("slow")];
         let telemetry = TelemetrySnapshot::default();

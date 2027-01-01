@@ -513,6 +513,32 @@ impl StagingDirectory {
             .take()
             .ok_or_else(|| io::Error::other("staging original was already transferred"))
     }
+    /// Move the finished transaction to its final name.
+    ///
+    /// When the move published nothing, the original is still in staging. The guard then takes
+    /// that exact directory back and removes it: a retry stages a new copy, and no quota counts
+    /// this one. A directory that something else put in its place is never adopted.
+    fn publish(&mut self, to: &Path) -> Result<MovedStorageDirectory, AtomicWriteError> {
+        self.publish_observed(to, |_| Ok(()))
+    }
+    fn publish_observed(
+        &mut self,
+        to: &Path,
+        observe: impl FnMut(iroha_fs::DirectoryMoveStep) -> io::Result<()>,
+    ) -> Result<MovedStorageDirectory, AtomicWriteError> {
+        let original = self
+            .take_original()
+            .map_err(AtomicWriteError::BeforeCommit)?;
+        let path = original.path().to_path_buf();
+        let identity = original.identity();
+        let result = move_original_directory_observed(original, to, observe);
+        if let (Err(AtomicWriteError::BeforeCommit(_)), Ok(staged)) = (&result, identity) {
+            self.original = OwnerDirectory::open(path)
+                .ok()
+                .filter(|found| found.identity().is_ok_and(|now| now == staged));
+        }
+        result
+    }
 }
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
@@ -3511,10 +3537,9 @@ impl StorageBackend {
             }
             return Err(error.into_storage_error());
         }
-        // Transfer the exact staging original before native publication. No failed move
-        // grants the staging guard authority to clean either remaining namespace.
-        let staged_original = staging_guard.take_original()?;
-        let published_original = match move_original_directory(staged_original, &manifest_dir) {
+        // A move that published nothing leaves the payload to the staging guard, which removes
+        // it. After an uncertain move neither name is cleaned.
+        let published_original = match staging_guard.publish(&manifest_dir) {
             Ok(original) => original,
             Err(error @ AtomicWriteError::DurabilityUncertain { .. }) => {
                 self.fail_stop_durability(&error);
@@ -8930,6 +8955,86 @@ mod tests {
                 published
             );
         }
+    }
+    #[test]
+    fn a_staged_directory_is_removed_only_when_its_move_published_nothing() {
+        for interrupted in [
+            iroha_fs::DirectoryMoveStep::Rename,
+            iroha_fs::DirectoryMoveStep::Published,
+            iroha_fs::DirectoryMoveStep::Validate,
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = canonical_temp_path(&temporary);
+            let staging = root.join("staging/original");
+            let mut guard = StagingDirectory::create(&staging).unwrap();
+            write_atomic(&staging.join("chunks/payload"), b"original").unwrap();
+            let live = OwnerDirectory::open_or_create(root.join("live")).unwrap();
+            let destination = live.path().join("manifest");
+            let result = guard.publish_observed(&destination, |step| {
+                if step == interrupted {
+                    Err(io::Error::other("move interruption"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            drop(guard);
+            assert!(!staging.exists());
+            assert_eq!(
+                destination.join("chunks/payload").exists(),
+                interrupted != iroha_fs::DirectoryMoveStep::Rename
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_move_never_removes_what_replaced_the_staged_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = canonical_temp_path(&temporary);
+        let staging = root.join("staging/original");
+        let mut guard = StagingDirectory::create(&staging).unwrap();
+        write_atomic(&staging.join("payload"), b"original").unwrap();
+        let live = OwnerDirectory::open_or_create(root.join("live")).unwrap();
+        let displaced = root.join("displaced");
+        let result = guard.publish_observed(&live.path().join("manifest"), |_| {
+            fs::rename(&staging, &displaced)?;
+            write_atomic(&staging.join("payload"), b"competitor").unwrap();
+            Err(io::Error::other("move interruption"))
+        });
+        assert!(matches!(result, Err(AtomicWriteError::BeforeCommit(_))));
+        drop(guard);
+        assert_eq!(fs::read(displaced.join("payload")).unwrap(), b"original");
+        assert_eq!(fs::read(staging.join("payload")).unwrap(), b"competitor");
+    }
+    #[test]
+    fn an_ingest_that_cannot_publish_leaves_no_copy_behind() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (_, backend, _) = ingest_test_payload(&temporary, b"already stored", 0xC1);
+        let payload = b"a payload whose final name is taken";
+        let plan = single_file_plan(payload).unwrap();
+        let manifest = test_manifest(payload, &plan, 0xC2);
+        let manifest_id = hex::encode(blake3::hash(&manifest.encode().unwrap()).as_bytes());
+        let taken = backend.manifests_dir.join(&manifest_id);
+        let refused = backend.ingest_manifest_guarded(
+            &manifest,
+            &plan,
+            &mut payload.as_slice(),
+            (None, None),
+            &mut |_| {
+                fs::create_dir(&taken)?;
+                Ok(())
+            },
+        );
+        assert!(matches!(refused, Err(StorageError::Io(_))), "{refused:?}");
+        let staging = backend.root_dir.join(INGEST_STAGING_DIR_NAME);
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+
+        fs::remove_dir(&taken).unwrap();
+        let stored = backend
+            .ingest_manifest(&manifest, &plan, &mut payload.as_slice())
+            .expect("the refused ingest left no reservation behind");
+        assert_eq!(stored, manifest_id);
+        assert_eq!(backend.manifest_and_index_counts(), (2, 2));
     }
     #[test]
     fn native_directory_move_retains_original_for_rollback_and_refuses_existing_target() {

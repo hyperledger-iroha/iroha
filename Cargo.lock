@@ -163,6 +163,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-gcm"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdf011db2e21ce0d575593d749db5554b47fed37aff429e4dc50bc91ac93a028"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "ghash",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4663,6 +4678,8 @@ name = "iroha_crypto"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "aead",
+ "aes",
+ "aes-gcm",
  "amcl",
  "argon2",
  "ark-serialize",
@@ -5653,6 +5670,7 @@ name = "iroha_sccp_rpc"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "aes",
+ "base64 0.23.1",
  "ctr",
  "curve25519-dalek",
  "ed25519-dalek",
@@ -5676,6 +5694,7 @@ name = "iroha_sccp_wallet"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "ed25519-dalek",
+ "halo2curves",
  "hex",
  "iroha",
  "iroha_config",
@@ -5688,6 +5707,7 @@ dependencies = [
  "iroha_sccp_rpc",
  "norito",
  "rustix 1.1.6",
+ "sha2 0.11.1",
  "tempfile",
  "zeroize",
 ]
@@ -6879,16 +6899,6 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
-
-[[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
 
 [[package]]
 name = "minimal-lexical"
@@ -9384,7 +9394,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime_guess",
  "native-tls",
  "percent-encoding",
  "pin-project-lite",
@@ -11498,12 +11507,6 @@ dependencies = [
  "hex",
  "static_assertions",
 ]
-
-[[package]]
-name = "unicase"
-version = "2.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-general-category"

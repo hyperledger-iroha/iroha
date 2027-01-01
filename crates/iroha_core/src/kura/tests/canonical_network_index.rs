@@ -71,7 +71,13 @@ fn network_index_block_at(height: u64, inputs: Vec<TransactionEntrypoint>) -> Si
     block
 }
 
+/// Use one time per marker unless the index test requests repeated times.
 fn network_index_signal_input(marker: u64) -> TransactionEntrypoint {
+    network_index_signal_at(marker, marker)
+}
+
+/// Keep the signed calls distinct even across repeated timestamp memberships.
+fn network_index_signal_at(marker: u64, timestamp: u64) -> TransactionEntrypoint {
     use iroha_model_base::metadata::Metadata;
     use iroha_primitives::json::Json;
     let mut metadata = Metadata::default();
@@ -83,7 +89,7 @@ fn network_index_signal_input(marker: u64) -> TransactionEntrypoint {
         SAMPLE_GENESIS_ACCOUNT_ID.clone(),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     );
-    tx.set_creation_time(std::time::Duration::from_millis(marker));
+    tx.set_creation_time(std::time::Duration::from_millis(timestamp));
     TransactionEntrypoint::External(
         tx.with_metadata(metadata)
             .with_instructions([Log::new(Level::INFO, marker.to_string())])
@@ -156,6 +162,62 @@ fn canonical_network_index_reuses_memberships_without_collapsing_positions() {
     assert_eq!(recount_transaction_resident_associations(&index), expected);
     Kura::remove_transaction_entrypoint_height(&mut index, height);
     assert_eq!(index.resident_associations().unwrap(), 0);
+}
+
+/// The metered path performs every original set insertion. Compare every
+/// membership and removal key, including repeated and disjoint time runs.
+#[test]
+fn repeated_index_keys_match_the_metered_insertion_order_and_charges() {
+    use super::resident_inventory::ResidentOwner;
+    let inputs = [11, 11, 22, 22, 11, 33, 33, 11]
+        .into_iter()
+        .enumerate()
+        .map(|(index, time)| network_index_signal_at(index as u64, time))
+        .collect();
+    let block = network_index_block_at(2, inputs);
+    let height = nonzero!(2_usize);
+    let mut actual = super::TransactionEntrypointIndex::complete_empty();
+    let mut reference = super::TransactionEntrypointIndex::complete_empty();
+    Kura::insert_transaction_entrypoint_heights(&mut actual, height, &block);
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        Kura::insert_transaction_entrypoint_heights(&mut reference, height, &block);
+    });
+    assert_eq!(actual.heights_by_entrypoint.len(), 8);
+    assert_eq!(actual.heights_by_timestamp_ms.len(), 3);
+    assert_eq!(
+        actual.heights_by_entrypoint.len(),
+        reference.heights_by_entrypoint.len()
+    );
+    for (key, heights) in &reference.heights_by_entrypoint {
+        assert_eq!(actual.heights_by_entrypoint[key].to_set(), heights.to_set());
+    }
+    assert_eq!(actual.heights_by_authority, reference.heights_by_authority);
+    assert_eq!(
+        actual.heights_by_timestamp_ms,
+        reference.heights_by_timestamp_ms
+    );
+    assert_eq!(
+        actual.heights_by_result_status,
+        reference.heights_by_result_status
+    );
+    assert_eq!(
+        actual.kaigi_signal_candidates,
+        reference.kaigi_signal_candidates
+    );
+    let left = &actual.inventories_by_height[&height];
+    let right = &reference.inventories_by_height[&height];
+    assert_eq!(left.entrypoint_hashes, right.entrypoint_hashes);
+    assert_eq!(left.authorities, right.authorities);
+    assert_eq!(left.timestamps_ms, right.timestamps_ms);
+    assert_eq!(left.result_statuses, right.result_statuses);
+    assert_eq!(left.kaigi_calls, right.kaigi_calls);
+    let expected = recount_transaction_resident_associations(&reference);
+    for index in [&mut actual, &mut reference] {
+        assert_eq!(index.resident_associations().unwrap(), expected);
+        Kura::remove_transaction_entrypoint_height(index, height);
+        assert_eq!(index.resident_associations().unwrap(), 0);
+        assert_eq!(recount_transaction_resident_associations(index), 0);
+    }
 }
 
 #[test]

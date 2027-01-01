@@ -30,6 +30,11 @@ pub enum Error {
         /// Public allocation site, never private witness content.
         context: &'static str,
     },
+    /// This node's allocator or a decode budget around the caller stopped a canonical decode.
+    ///
+    /// Retry the unchanged proof. A limit that the proof format sets is not this error.
+    #[error("FASTPQ local decode refused: {0}")]
+    LocalDecode(#[source] norito::core::DecodeLocalRefusal),
     /// The original finite allocation pool could not admit a checked demand.
     #[error(transparent)]
     AllocationAdmission(#[from] iroha_allocation::AllocationRefusal),
@@ -385,4 +390,87 @@ pub enum Error {
         /// Human-readable description of the violation.
         details: String,
     },
+}
+
+impl Error {
+    /// Decode one canonical value, mapping only invalid bytes with `invalid`.
+    ///
+    /// # Errors
+    /// Returns [`Self::LocalDecode`] for this node's own refusal and `invalid` otherwise.
+    pub(crate) fn decoding<T>(
+        decode: impl FnOnce() -> Result<T, norito::core::Error>,
+        invalid: impl FnOnce(norito::core::Error) -> Self,
+    ) -> Result<T> {
+        norito::core::classify_decode_attempt(decode).map_err(|error| {
+            match error.into_local_refusal() {
+                Ok(original) => Self::LocalDecode(original),
+                Err(error) => invalid(error.into_error()),
+            }
+        })
+    }
+
+    /// Run one complete verification and keep any nested decode refusal of this node.
+    ///
+    /// Decode budgets that `verify` installs are limits of the proof and stay [`Self::Encode`].
+    /// Only the allocator or a budget that was active before this call yields
+    /// [`Self::LocalDecode`].
+    ///
+    /// # Errors
+    /// Returns the original error of `verify`, with that one distinction made.
+    pub(crate) fn keeping_local_decodes<T>(verify: impl FnOnce() -> Result<T>) -> Result<T> {
+        Self::decoding(
+            || match verify() {
+                Err(Self::Encode(error)) => Err(error),
+                result => Ok(result),
+            },
+            Self::Encode,
+        )?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(allocated: usize) -> norito::core::DecodeLimits {
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, allocated, usize::MAX)
+    }
+
+    #[test]
+    fn only_a_refusal_from_around_the_verification_is_local() {
+        let bytes = norito::encode_canonical(&vec!["value".to_owned()]).unwrap();
+        let decode = || norito::decode_canonical::<Vec<String>>(&bytes).map_err(Error::Encode);
+        assert!(Error::keeping_local_decodes(decode).is_ok());
+        assert!(matches!(
+            norito::core::with_decode_limits_scope(limits(0), || {
+                Error::keeping_local_decodes(decode)
+            }),
+            Err(Error::LocalDecode(_))
+        ));
+        // A budget the verification installs is a limit of the proof, on every node.
+        assert!(matches!(
+            Error::keeping_local_decodes(|| {
+                norito::core::with_decode_limits_scope(limits(0), decode)
+            }),
+            Err(Error::Encode(_))
+        ));
+        assert!(matches!(
+            Error::keeping_local_decodes::<()>(|| Err(Error::CommitmentMismatch)),
+            Err(Error::CommitmentMismatch)
+        ));
+        let invalid = |_| Error::CommitmentMismatch;
+        assert!(matches!(
+            Error::decoding(
+                || norito::decode_canonical::<Vec<String>>(&bytes[..8]),
+                invalid
+            ),
+            Err(Error::CommitmentMismatch)
+        ));
+        assert!(matches!(
+            norito::core::with_decode_limits_scope(limits(0), || {
+                Error::decoding(|| norito::decode_canonical::<Vec<String>>(&bytes), invalid)
+            }),
+            Err(Error::LocalDecode(_))
+        ));
+    }
 }

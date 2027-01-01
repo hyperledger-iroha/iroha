@@ -8240,6 +8240,32 @@ pub struct Queue {
     /// Node-local bounds of the partition of signerless anonymous ballots.
     #[config(nested)]
     pub anonymous_ballots: QueueAnonymousBallots,
+    /// Node-local pacing of fee-exempt SCCP proof checks.
+    #[config(nested)]
+    pub sccp_proofs: QueueSccpProofs,
+}
+/// User-level pacing of the proof checks that fee-exempt SCCP transactions cause at admission.
+#[derive(Debug, Clone, Copy, ReadConfig)]
+pub struct QueueSccpProofs {
+    /// Most submission sources tracked at once.
+    #[config(default = "defaults::queue::SCCP_PROOF_TRACKED_SOURCES")]
+    pub tracked_sources: NonZeroUsize,
+    /// Work one source may cause per second, in Ethereum light-client updates.
+    #[config(default = "defaults::queue::SCCP_PROOF_VERIFICATION_RATE_PER_SEC")]
+    pub verification_rate_per_sec: NonZeroU32,
+    /// Work an idle source may cause at once, in Ethereum light-client updates.
+    #[config(default = "defaults::queue::SCCP_PROOF_VERIFICATION_BURST")]
+    pub verification_burst: NonZeroU32,
+}
+impl QueueSccpProofs {
+    /// Convert this user configuration into the runtime representation.
+    pub fn parse(self) -> actual::QueueSccpProofs {
+        actual::QueueSccpProofs {
+            tracked_sources: self.tracked_sources,
+            verification_rate_per_sec: self.verification_rate_per_sec,
+            verification_burst: self.verification_burst,
+        }
+    }
 }
 /// User-level bounds of the queue's partition of signerless anonymous ballots.
 #[derive(Debug, Clone, Copy, ReadConfig)]
@@ -8284,6 +8310,7 @@ impl Queue {
             expired_cull_interval_ms: expired_cull_interval,
             expired_cull_batch,
             anonymous_ballots,
+            sccp_proofs,
         } = self;
         actual::Queue {
             capacity,
@@ -8293,6 +8320,7 @@ impl Queue {
             expired_cull_interval: expired_cull_interval.0,
             expired_cull_batch,
             anonymous_ballots: anonymous_ballots.parse(),
+            sccp_proofs: sccp_proofs.parse(),
         }
     }
 }
@@ -19438,9 +19466,18 @@ pub struct DaIngest {
     /// Hard per-spool DA source reservation limit, including retained shards and write headroom.
     #[config(default = "defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES")]
     pub source_storage_budget_bytes: NonZeroU64,
+    /// The part of that limit that one paid stream may reserve.
+    #[config(default = "defaults::torii::DA_STREAM_STORAGE_BUDGET_BYTES")]
+    pub stream_storage_budget_bytes: NonZeroU64,
+    /// Finalized seconds without retained media before a paid stream is closed.
+    #[config(default = "defaults::torii::DA_STREAM_IDLE_SECS")]
+    pub stream_idle_secs: NonZeroU64,
     /// Maximum number of concurrent CPU-intensive DA ingest jobs.
     #[config(default = "defaults::torii::DA_MAX_CONCURRENT_COMPUTE_JOBS")]
     pub max_concurrent_compute_jobs: NonZeroUsize,
+    /// DA requests that may wait for compute capacity before new ones are refused.
+    #[config(default = "defaults::torii::DA_MAX_QUEUED_COMPUTE_JOBS")]
+    pub max_queued_compute_jobs: NonZeroUsize,
     /// Maximum number of DA spool batches queued for async disk persistence.
     #[config(default = "defaults::torii::DA_SPOOL_QUEUE_CAPACITY")]
     pub spool_queue_capacity: NonZeroUsize,
@@ -19483,9 +19520,15 @@ impl core::fmt::Debug for DaIngest {
                 &self.source_storage_budget_bytes,
             )
             .field(
+                "stream_storage_budget_bytes",
+                &self.stream_storage_budget_bytes,
+            )
+            .field("stream_idle_secs", &self.stream_idle_secs)
+            .field(
                 "max_concurrent_compute_jobs",
                 &self.max_concurrent_compute_jobs,
             )
+            .field("max_queued_compute_jobs", &self.max_queued_compute_jobs)
             .field("spool_queue_capacity", &self.spool_queue_capacity)
             .field("spool_batch_max", &self.spool_batch_max)
             .field(
@@ -19513,7 +19556,10 @@ impl Default for DaIngest {
             replay_cache_store_dir: defaults::torii::da_replay_cache_store_dir(),
             manifest_store_dir: defaults::torii::da_manifest_store_dir(),
             source_storage_budget_bytes: defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES,
+            stream_storage_budget_bytes: defaults::torii::DA_STREAM_STORAGE_BUDGET_BYTES,
+            stream_idle_secs: defaults::torii::DA_STREAM_IDLE_SECS,
             max_concurrent_compute_jobs: defaults::torii::DA_MAX_CONCURRENT_COMPUTE_JOBS,
+            max_queued_compute_jobs: defaults::torii::DA_MAX_QUEUED_COMPUTE_JOBS,
             spool_queue_capacity: defaults::torii::DA_SPOOL_QUEUE_CAPACITY,
             spool_batch_max: defaults::torii::DA_SPOOL_BATCH_MAX,
             governance_metadata_key_hex: None,
@@ -19539,7 +19585,10 @@ impl DaIngest {
             replay_cache_store_dir: self.replay_cache_store_dir,
             manifest_store_dir: self.manifest_store_dir,
             source_storage_budget_bytes: self.source_storage_budget_bytes,
+            stream_storage_budget_bytes: self.stream_storage_budget_bytes,
+            stream_idle_secs: self.stream_idle_secs,
             max_concurrent_compute_jobs: self.max_concurrent_compute_jobs,
+            max_queued_compute_jobs: self.max_queued_compute_jobs,
             spool_queue_capacity: self.spool_queue_capacity,
             spool_batch_max: self.spool_batch_max,
             governance_metadata_key,
@@ -27861,25 +27910,8 @@ pub struct SorafsGovernanceDagService {
     pub enabled: bool,
     /// Optional service state directory; defaults below the governance publisher root.
     pub state_dir: Option<PathBuf>,
-    /// IPFS-compatible HTTP API base URL.
-    pub ipfs_api_url: Option<String>,
-    /// Public-head mode (`signed_http` or `ipns`).
-    #[config(default = "defaults::sorafs::storage::governance_dag_service::HEAD_MODE.to_owned()")]
-    pub head_mode: String,
-    /// Signed-head HTTP endpoint used by `signed_http` mode.
+    /// Signed-head HTTP endpoint providing strong-ETag compare-and-swap.
     pub signed_head_url: Option<String>,
-    /// IPNS name resolved by `ipns` mode.
-    pub ipns_name: Option<String>,
-    /// IPFS keystore alias passed to `name/publish` by `ipns` mode.
-    pub ipns_key_name: Option<String>,
-    /// Opaque runtime authenticator handle for the IPFS/Kubo API.
-    pub ipfs_authenticator_handle: Option<String>,
-    /// Exact non-zero IPFS authenticator provider revision.
-    pub ipfs_authenticator_revision: Option<u64>,
-    /// Exact IPFS authenticator public-policy digest as lowercase non-zero hex.
-    pub ipfs_authenticator_policy_digest_hex: Option<String>,
-    /// Canonical strong Ed25519 public key verifying IPFS request-auth envelopes.
-    pub ipfs_request_auth_public_key_hex: Option<String>,
     /// Opaque runtime authenticator handle for the signed-head endpoint.
     pub head_authenticator_handle: Option<String>,
     /// Exact non-zero signed-head authenticator provider revision.
@@ -27921,7 +27953,7 @@ pub struct SorafsGovernanceDagService {
     /// Maximum accepted remote response body.
     #[config(default = "defaults::sorafs::storage::governance_dag_service::MAX_RESPONSE_BYTES")]
     pub max_response_bytes: Bytes,
-    /// Maximum local block, head, or CAR request payload.
+    /// Maximum signed-head request body.
     #[config(default = "defaults::sorafs::storage::governance_dag_service::MAX_REQUEST_BYTES")]
     pub max_request_bytes: Bytes,
     /// Maximum accepted future clock skew for blocks and heads.
@@ -27930,11 +27962,6 @@ pub struct SorafsGovernanceDagService {
     /// Permit plain HTTP endpoints (isolated test deployments only).
     #[config(default = "defaults::sorafs::storage::governance_dag_service::ALLOW_INSECURE_HTTP")]
     pub allow_insecure_http: bool,
-    /// Permit a non-public IPFS API address (isolated deployments only).
-    #[config(
-        default = "defaults::sorafs::storage::governance_dag_service::ALLOW_PRIVATE_IPFS_ENDPOINT"
-    )]
-    pub allow_private_ipfs_endpoint: bool,
     /// Permit a non-public signed-head address (isolated deployments only).
     #[config(
         default = "defaults::sorafs::storage::governance_dag_service::ALLOW_PRIVATE_HEAD_ENDPOINT"
@@ -27955,15 +27982,7 @@ impl Default for SorafsGovernanceDagService {
         Self {
             enabled: service::ENABLED,
             state_dir: service::state_dir(),
-            ipfs_api_url: None,
-            head_mode: service::HEAD_MODE.to_owned(),
             signed_head_url: None,
-            ipns_name: None,
-            ipns_key_name: None,
-            ipfs_authenticator_handle: None,
-            ipfs_authenticator_revision: None,
-            ipfs_authenticator_policy_digest_hex: None,
-            ipfs_request_auth_public_key_hex: None,
             head_authenticator_handle: None,
             head_authenticator_revision: None,
             head_authenticator_policy_digest_hex: None,
@@ -27983,7 +28002,6 @@ impl Default for SorafsGovernanceDagService {
             max_request_bytes: service::MAX_REQUEST_BYTES,
             max_future_skew_secs: service::MAX_FUTURE_SKEW_SECS,
             allow_insecure_http: service::ALLOW_INSECURE_HTTP,
-            allow_private_ipfs_endpoint: service::ALLOW_PRIVATE_IPFS_ENDPOINT,
             allow_private_head_endpoint: service::ALLOW_PRIVATE_HEAD_ENDPOINT,
             allow_head_bootstrap: service::ALLOW_HEAD_BOOTSTRAP,
             listen_addr: service::LISTEN_ADDR.to_owned(),
@@ -28049,12 +28067,6 @@ impl SorafsGovernanceDagService {
         let emit = |emitter: &mut Emitter<ParseError>, message: String| {
             emitter.emit(Report::new(ParseError::InvalidSorafsConfig).attach(message));
         };
-        let ipfs_provider_fields = [
-            self.ipfs_authenticator_handle.is_some(),
-            self.ipfs_authenticator_revision.is_some(),
-            self.ipfs_authenticator_policy_digest_hex.is_some(),
-            self.ipfs_request_auth_public_key_hex.is_some(),
-        ];
         let head_provider_fields = [
             self.head_authenticator_handle.is_some(),
             self.head_authenticator_revision.is_some(),
@@ -28067,11 +28079,6 @@ impl SorafsGovernanceDagService {
             self.checkpoint_store_policy_digest_hex.is_some(),
         ];
         for (label, fields, requirements) in [
-            (
-                "ipfs_authenticator",
-                ipfs_provider_fields.as_slice(),
-                "handle, revision, policy digest, and request-auth public key",
-            ),
             (
                 "head_authenticator",
                 head_provider_fields.as_slice(),
@@ -28092,15 +28099,10 @@ impl SorafsGovernanceDagService {
                 );
             }
         }
-        if !self.enabled
-            && ipfs_provider_fields
-                .into_iter()
-                .chain(head_provider_fields)
-                .any(|present| present)
-        {
+        if !self.enabled && head_provider_fields.into_iter().any(|present| present) {
             emit(
                 emitter,
-                "sorafs.storage.governance_dag_service IPFS and head runtime provider bindings must be absent when disabled"
+                "sorafs.storage.governance_dag_service head runtime provider binding must be absent when disabled"
                     .to_owned(),
             );
         }
@@ -28118,10 +28120,6 @@ impl SorafsGovernanceDagService {
         }
         for (field, revision) in [
             (
-                "ipfs_authenticator_revision",
-                self.ipfs_authenticator_revision,
-            ),
-            (
                 "head_authenticator_revision",
                 self.head_authenticator_revision,
             ),
@@ -28134,20 +28132,10 @@ impl SorafsGovernanceDagService {
                 );
             }
         }
-        let ipfs_authenticator_policy_digest = parse_provider_policy_digest(
-            emitter,
-            "ipfs_authenticator_policy_digest_hex",
-            self.ipfs_authenticator_policy_digest_hex.as_deref(),
-        );
         let head_authenticator_policy_digest = parse_provider_policy_digest(
             emitter,
             "head_authenticator_policy_digest_hex",
             self.head_authenticator_policy_digest_hex.as_deref(),
-        );
-        let ipfs_request_auth_public_key = parse_request_auth_public_key(
-            emitter,
-            "ipfs_request_auth_public_key_hex",
-            self.ipfs_request_auth_public_key_hex.as_deref(),
         );
         let head_request_auth_public_key = parse_request_auth_public_key(
             emitter,
@@ -28189,7 +28177,7 @@ impl SorafsGovernanceDagService {
             emit(
                 emitter,
                 format!(
-                    "sorafs.storage.governance_dag_service.max_request_bytes must be at least {minimum_request_bytes} bytes to cover the canonical Governance DAG block, archive wrapper, and multipart envelope"
+                    "sorafs.storage.governance_dag_service.max_request_bytes must be at least {minimum_request_bytes} bytes to cover the canonical Governance DAG signed head"
                 ),
             );
         }
@@ -28234,20 +28222,14 @@ impl SorafsGovernanceDagService {
                     .to_owned(),
             );
         }
-        for (field, value) in [
-            ("ipfs_api_url", self.ipfs_api_url.as_deref()),
-            ("signed_head_url", self.signed_head_url.as_deref()),
-        ] {
-            if let Some(value) = value
-                && Url::parse(value).is_err()
-            {
-                emit(
-                    emitter,
-                    format!(
-                        "sorafs.storage.governance_dag_service.{field} must be an absolute URL"
-                    ),
-                );
-            }
+        if let Some(value) = self.signed_head_url.as_deref()
+            && Url::parse(value).is_err()
+        {
+            emit(
+                emitter,
+                "sorafs.storage.governance_dag_service.signed_head_url must be an absolute URL"
+                    .to_owned(),
+            );
         }
         if let Some(public_key_hex) = self.publisher_public_key_hex.as_deref()
             && !is_canonical_strong_ed25519_public_key_hex(public_key_hex)
@@ -28258,18 +28240,7 @@ impl SorafsGovernanceDagService {
                     .to_owned(),
             );
         }
-        if !matches!(self.head_mode.as_str(), "signed_http" | "ipns") {
-            emit(
-                emitter,
-                "sorafs.storage.governance_dag_service.head_mode must be `signed_http` or `ipns`"
-                    .to_owned(),
-            );
-        }
         for (field, value) in [
-            (
-                "ipfs_authenticator_handle",
-                self.ipfs_authenticator_handle.as_deref(),
-            ),
             (
                 "head_authenticator_handle",
                 self.head_authenticator_handle.as_deref(),
@@ -28290,22 +28261,10 @@ impl SorafsGovernanceDagService {
         }
         if self.enabled {
             for (field, present) in [
-                ("ipfs_api_url", self.ipfs_api_url.is_some()),
+                ("signed_head_url", self.signed_head_url.is_some()),
                 (
-                    "ipfs_authenticator_handle",
-                    self.ipfs_authenticator_handle.is_some(),
-                ),
-                (
-                    "ipfs_authenticator_revision",
-                    self.ipfs_authenticator_revision.is_some(),
-                ),
-                (
-                    "ipfs_authenticator_policy_digest_hex",
-                    self.ipfs_authenticator_policy_digest_hex.is_some(),
-                ),
-                (
-                    "ipfs_request_auth_public_key_hex",
-                    self.ipfs_request_auth_public_key_hex.is_some(),
+                    "head_authenticator_handle",
+                    self.head_authenticator_handle.is_some(),
                 ),
                 (
                     "publisher_public_key_hex",
@@ -28320,50 +28279,6 @@ impl SorafsGovernanceDagService {
                         ),
                     );
                 }
-            }
-            match self.head_mode.as_str() {
-                "signed_http" => {
-                    if self.signed_head_url.is_none()
-                        || !head_provider_fields.iter().all(|present| *present)
-                    {
-                        emit(
-                            emitter,
-                            "sorafs.storage.governance_dag_service.signed_head_url and the complete head authenticator binding are required in signed_http mode"
-                                .to_owned(),
-                        );
-                    }
-                    if self.ipns_name.is_some() || self.ipns_key_name.is_some() {
-                        emit(
-                            emitter,
-                            "sorafs.storage.governance_dag_service.ipns_name and ipns_key_name must be absent in signed_http mode"
-                                .to_owned(),
-                        );
-                    }
-                }
-                "ipns" => {
-                    if self.ipns_name.is_none() || self.ipns_key_name.is_none() {
-                        emit(
-                            emitter,
-                            "sorafs.storage.governance_dag_service.ipns_name and ipns_key_name are required in ipns mode"
-                                .to_owned(),
-                        );
-                    }
-                    if head_provider_fields.iter().any(|present| *present) {
-                        emit(
-                            emitter,
-                            "sorafs.storage.governance_dag_service head authenticator binding must be absent in ipns mode"
-                                .to_owned(),
-                        );
-                    }
-                    if self.signed_head_url.is_some() {
-                        emit(
-                            emitter,
-                            "sorafs.storage.governance_dag_service.signed_head_url must be absent in ipns mode"
-                                .to_owned(),
-                        );
-                    }
-                }
-                _ => {}
             }
         }
         if checkpoint_provider_required {
@@ -28401,15 +28316,7 @@ impl SorafsGovernanceDagService {
         actual::SorafsGovernanceDagService {
             enabled: self.enabled,
             state_dir: self.state_dir,
-            ipfs_api_url: self.ipfs_api_url,
-            head_mode: self.head_mode,
             signed_head_url: self.signed_head_url,
-            ipns_name: self.ipns_name,
-            ipns_key_name: self.ipns_key_name,
-            ipfs_authenticator_handle: self.ipfs_authenticator_handle,
-            ipfs_authenticator_revision: self.ipfs_authenticator_revision,
-            ipfs_authenticator_policy_digest,
-            ipfs_request_auth_public_key,
             head_authenticator_handle: self.head_authenticator_handle,
             head_authenticator_revision: self.head_authenticator_revision,
             head_authenticator_policy_digest,
@@ -28428,7 +28335,6 @@ impl SorafsGovernanceDagService {
             max_request_bytes: Bytes(self.max_request_bytes.0.max(1)),
             max_future_skew_secs: self.max_future_skew_secs,
             allow_insecure_http: self.allow_insecure_http,
-            allow_private_ipfs_endpoint: self.allow_private_ipfs_endpoint,
             allow_private_head_endpoint: self.allow_private_head_endpoint,
             allow_head_bootstrap: self.allow_head_bootstrap,
             listen_addr: self.listen_addr,
@@ -28641,16 +28547,16 @@ mod sorafs_governance_dag_service_tests {
         assert!(emitter.into_result().is_err());
     }
     #[test]
-    fn service_request_bound_covers_the_governance_archive_envelope() {
+    fn service_request_bound_covers_the_canonical_signed_head() {
         let minimum = defaults::sorafs::storage::governance_dag_service::MAX_REQUEST_BYTES.0;
-        assert_eq!(minimum, 135_397_376);
+        assert_eq!(minimum, 65_536);
         let mut exact = valid_governance_dag_service();
         exact.max_request_bytes = Bytes(minimum);
         let mut exact_emitter = Emitter::new();
         let _ = exact.parse(false, &mut exact_emitter);
         exact_emitter
             .into_result()
-            .expect("the exact Governance DAG archive-envelope minimum must parse");
+            .expect("the exact Governance DAG signed-head minimum must parse");
         let mut undersized = valid_governance_dag_service();
         undersized.max_request_bytes = Bytes(minimum - 1);
         let mut undersized_emitter = Emitter::new();
@@ -28659,9 +28565,9 @@ mod sorafs_governance_dag_service_tests {
             "{:?}",
             undersized_emitter
                 .into_result()
-                .expect_err("one byte below the archive-envelope minimum must fail")
+                .expect_err("one byte below the signed-head minimum must fail")
         );
-        assert!(diagnostic.contains("canonical Governance DAG block, archive wrapper"));
+        assert!(diagnostic.contains("canonical Governance DAG signed head"));
     }
     #[test]
     fn governance_runtime_bindings_reject_test_marked_handles() {
@@ -28675,7 +28581,7 @@ mod sorafs_governance_dag_service_tests {
             "placeholder",
         ] {
             let mut service = valid_governance_dag_service();
-            service.ipfs_authenticator_handle = Some(format!("vault:governance:{marker}:ipfs"));
+            service.head_authenticator_handle = Some(format!("vault:governance:{marker}:head"));
             let mut emitter = Emitter::new();
             let _ = service.parse(false, &mut emitter);
             let diagnostic = format!(
@@ -28685,7 +28591,7 @@ mod sorafs_governance_dag_service_tests {
                     .expect_err("test-marked service handle must fail")
             );
             assert!(diagnostic.contains("must be a production runtime handle"));
-            assert!(!diagnostic.contains(&format!("vault:governance:{marker}:ipfs")));
+            assert!(!diagnostic.contains(&format!("vault:governance:{marker}:head")));
             let mut root = valid_dedicated_view_root();
             root.sorafs.storage.governance_dag_signer_handle =
                 Some(format!("software://sorafs/governance-dag/{marker}"));
@@ -28701,12 +28607,7 @@ mod sorafs_governance_dag_service_tests {
     fn valid_governance_dag_service() -> SorafsGovernanceDagService {
         SorafsGovernanceDagService {
             enabled: true,
-            ipfs_api_url: Some("https://ipfs-api.example".to_owned()),
             signed_head_url: Some("https://governance-head.example/v1/head".to_owned()),
-            ipfs_authenticator_handle: Some("vault:governance/ipfs".to_owned()),
-            ipfs_authenticator_revision: Some(11),
-            ipfs_authenticator_policy_digest_hex: Some("81".repeat(32)),
-            ipfs_request_auth_public_key_hex: Some(VALID_PUBLISHER_PUBLIC_KEY_HEX.to_owned()),
             head_authenticator_handle: Some("vault:governance/head".to_owned()),
             head_authenticator_revision: Some(12),
             head_authenticator_policy_digest_hex: Some("83".repeat(32)),
@@ -28752,12 +28653,7 @@ governance_dag_publisher_public_key_hex = "{VALID_PUBLISHER_PUBLIC_KEY_HEX}"
 
 [sorafs.storage.governance_dag_service]
 enabled = true
-ipfs_api_url = "https://ipfs-api.example"
 signed_head_url = "https://governance-head.example/v1/head"
-ipfs_authenticator_handle = "vault:governance/ipfs"
-ipfs_authenticator_revision = 11
-ipfs_authenticator_policy_digest_hex = "8181818181818181818181818181818181818181818181818181818181818181"
-ipfs_request_auth_public_key_hex = "{VALID_PUBLISHER_PUBLIC_KEY_HEX}"
 head_authenticator_handle = "vault:governance/head"
 head_authenticator_revision = 12
 head_authenticator_policy_digest_hex = "8383838383838383838383838383838383838383838383838383838383838383"
@@ -28766,8 +28662,7 @@ checkpoint_store_handle = "kms:governance/checkpoint"
 checkpoint_store_revision = 13
 checkpoint_store_policy_digest_hex = "8282828282828282828282828282828282828282828282828282828282828282"
 publisher_public_key_hex = "{VALID_PUBLISHER_PUBLIC_KEY_HEX}"
-allow_private_ipfs_endpoint = true
-allow_private_head_endpoint = false
+allow_private_head_endpoint = true
 {service_extra}
 "#
         ))
@@ -28782,11 +28677,20 @@ allow_private_head_endpoint = false
             .expect("complete exact provider qualifications must parse");
         let mut cases = Vec::new();
         let mut missing_digest = valid_governance_dag_service();
-        missing_digest.ipfs_authenticator_policy_digest_hex = None;
+        missing_digest.head_authenticator_policy_digest_hex = None;
         cases.push(missing_digest);
         let mut missing_request_auth_key = valid_governance_dag_service();
-        missing_request_auth_key.ipfs_request_auth_public_key_hex = None;
+        missing_request_auth_key.head_request_auth_public_key_hex = None;
         cases.push(missing_request_auth_key);
+        let mut missing_head_endpoint = valid_governance_dag_service();
+        missing_head_endpoint.signed_head_url = None;
+        cases.push(missing_head_endpoint);
+        let mut missing_head_binding = valid_governance_dag_service();
+        missing_head_binding.head_authenticator_handle = None;
+        missing_head_binding.head_authenticator_revision = None;
+        missing_head_binding.head_authenticator_policy_digest_hex = None;
+        missing_head_binding.head_request_auth_public_key_hex = None;
+        cases.push(missing_head_binding);
         let mut zero_revision = valid_governance_dag_service();
         zero_revision.checkpoint_store_revision = Some(0);
         cases.push(zero_revision);
@@ -28798,7 +28702,7 @@ allow_private_head_endpoint = false
             Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_ascii_uppercase());
         cases.push(uppercase_request_auth_key);
         let mut weak_request_auth_key = valid_governance_dag_service();
-        weak_request_auth_key.ipfs_request_auth_public_key_hex = Some("ff".repeat(32));
+        weak_request_auth_key.head_request_auth_public_key_hex = Some("ff".repeat(32));
         cases.push(weak_request_auth_key);
         let mut test_marked_checkpoint = valid_governance_dag_service();
         test_marked_checkpoint.checkpoint_store_handle =
@@ -28850,7 +28754,6 @@ allow_private_head_endpoint = false
             );
         }
     }
-    include!("user/governance_dag_head_mode_tests.rs");
     #[test]
     fn dedicated_view_rejects_incomplete_invalid_or_substituted_producer_binding() {
         let mut cases = Vec::new();
@@ -28922,12 +28825,7 @@ allow_private_head_endpoint = false
         let mut root = valid_dedicated_view_root();
         let service = &mut root.sorafs.storage.governance_dag_service;
         service.enabled = false;
-        service.ipfs_api_url = None;
         service.signed_head_url = None;
-        service.ipfs_authenticator_handle = None;
-        service.ipfs_authenticator_revision = None;
-        service.ipfs_authenticator_policy_digest_hex = None;
-        service.ipfs_request_auth_public_key_hex = None;
         service.head_authenticator_handle = None;
         service.head_authenticator_revision = None;
         service.head_authenticator_policy_digest_hex = None;
@@ -29004,16 +28902,7 @@ allow_private_head_endpoint = false
             view.service.checkpoint_store_handle.as_deref(),
             Some("kms:governance/checkpoint")
         );
-        assert_eq!(view.service.ipfs_authenticator_revision, Some(11));
-        assert_eq!(
-            view.service.ipfs_request_auth_public_key,
-            Some(
-                hex::decode(VALID_PUBLISHER_PUBLIC_KEY_HEX)
-                    .expect("valid IPFS request-auth key")
-                    .try_into()
-                    .expect("32-byte IPFS request-auth key")
-            )
-        );
+        assert_eq!(view.service.head_authenticator_revision, Some(12));
         assert_eq!(
             view.service.head_authenticator_policy_digest,
             Some([0x83; 32])
@@ -29037,8 +28926,8 @@ allow_private_head_endpoint = false
             defaults::sorafs::storage::governance_dag_service::REQUEST_AUTH_MAX_FUTURE_SKEW_SECS
         );
         assert_eq!(view.service.checkpoint_store_revision, Some(13));
-        assert!(view.service.allow_private_ipfs_endpoint);
-        assert!(!view.service.allow_private_head_endpoint);
+        assert!(view.service.allow_private_head_endpoint);
+        assert!(!view.service.allow_insecure_http);
     }
     #[test]
     fn dedicated_view_does_not_treat_rust_service_field_as_an_alias() {
@@ -29053,11 +28942,7 @@ allow_private_head_endpoint = false
     }
     #[test]
     fn dedicated_view_rejects_removed_file_secret_paths() {
-        for field in [
-            "ipfs_bearer_token_path",
-            "head_bearer_token_path",
-            "checkpoint_key_path",
-        ] {
+        for field in ["head_bearer_token_path", "checkpoint_key_path"] {
             let table =
                 valid_dedicated_view_toml("", &format!("{field} = \"/run/secrets/legacy\""));
             let diagnostic = format!(
@@ -29081,13 +28966,20 @@ allow_private_head_endpoint = false
     }
     #[test]
     fn dedicated_view_rejects_unknown_service_fields() {
-        let table = valid_dedicated_view_toml("", "unknown_service_field = true");
-        let diagnostic = format!(
-            "{:?}",
-            actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                .expect_err("unknown service field must fail")
-        );
-        assert!(diagnostic.contains("unknown_service_field"), "{diagnostic}");
+        for (field, assignment) in [
+            ("unknown_service_field", "unknown_service_field = true"),
+            ("head_mode", "head_mode = \"signed_http\""),
+            ("ipfs_api_url", "ipfs_api_url = \"https://api.example\""),
+            ("ipns_name", "ipns_name = \"governance\""),
+        ] {
+            let table = valid_dedicated_view_toml("", assignment);
+            let diagnostic = format!(
+                "{:?}",
+                actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
+                    .expect_err("unknown service field must fail")
+            );
+            assert!(diagnostic.contains(field), "{diagnostic}");
+        }
     }
     #[test]
     fn dedicated_view_rejects_node_local_mirror_retention_knobs() {

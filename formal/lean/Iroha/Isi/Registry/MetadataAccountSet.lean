@@ -4,27 +4,48 @@ import Iroha.Isi.Registry.MetadataEnrollment
 The combined step relation uses one shared account table for ordinary writes and removals. -/
 namespace Iroha.Isi.Registry.Metadata.Retail
 
-/-- Even a delegate allowed to modify metadata cannot enroll another signer. A successful
-registration updates only the named poll, leaving metadata and retail enrollment untouched. -/
+/-- Even a delegate allowed to modify metadata cannot enroll another signer. The only
+persistent change is to the named poll. The ML-DSA owner also consumes its authorization. -/
 theorem application_enrollment (a d v) {w w' : World State}
     (active : w.fam.polls.selected = true)
     (h : (exec a d ApplicationPoll.enrollment v).run w = .ok ((),w')) :
-    a = d ∧ w.fam.polls.installed = true ∧
+    a = d ∧ w.fam.polls.installed = true ∧ ApplicationPoll.authorized w.fam.polls = true ∧
     ∃ id b, ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v = some (id,b) ∧
       w' = {w with fam := {w.fam with polls := {w.fam.polls with
+        directEnrollment :=
+          if w.fam.polls.mldsaOwner = some true then false else w.fam.polls.directEnrollment
         boards := put w.fam.polls.boards id (.value b)}}} := by
   obtain ⟨g, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
   have distinct : ApplicationPoll.enrollment ≠ Account.enrollment := by decide
   have self := g (a == d, .policy) (by simp [guards, distinct, active])
   have installed := g (w.fam.polls.installed, .policy) (by simp [guards, distinct, active])
+  have permitted := g (ApplicationPoll.authorized w.fam.polls, .policy)
+    (by simp [guards, distinct, active])
   have prepared := g ((ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v).isSome, .policy)
     (by simp [guards, distinct, active])
-  refine ⟨by simpa using self, installed, ?_⟩
+  refine ⟨by simpa using self, installed, permitted, ?_⟩
   cases hp : ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v with
   | none => simp [hp] at prepared
   | some p =>
     rcases p with ⟨id,b⟩
     exact ⟨id,b,rfl, by simp [successor, distinct, active, ApplicationPoll.install, hp]⟩
+
+/-- An unresolved owner cannot register. The ML-DSA owner requires the original signed
+instruction and an eligible epoch, and its authorization cannot be reused. -/
+theorem application_owner (a d v) {w w' : World State}
+    (active : w.fam.polls.selected = true)
+    (h : (exec a d ApplicationPoll.enrollment v).run w = .ok ((),w')) :
+    w.fam.polls.mldsaOwner = some false ∨
+      (w.fam.polls.mldsaOwner = some true ∧ w.fam.polls.directEnrollment = true ∧
+       w.fam.polls.eligibleSchedule = true ∧ w'.fam.polls.directEnrollment = false) := by
+  obtain ⟨_, _, permitted, id, b, _, rfl⟩ := application_enrollment a d v active h
+  cases owner : w.fam.polls.mldsaOwner with
+  | none => simp [ApplicationPoll.authorized, owner] at permitted
+  | some required =>
+    cases required
+    · exact Or.inl rfl
+    · simp [ApplicationPoll.authorized, owner] at permitted
+      exact Or.inr ⟨rfl, permitted.1, permitted.2, rfl⟩
 
 /-- An inactive selection leaves the application key on the ordinary metadata path. -/
 theorem inactive_application_key (a d v) (w w' : World State) (inactive : w.fam.polls.selected = false) :
@@ -214,6 +235,11 @@ isi "iroha.set_key_value" / "Account" where
     "crates/iroha_core/src/governance/application_poll.rs::fn register(",
     "crates/iroha_core/src/governance/application_poll.rs::fn registration(",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn enroll(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn mldsa_poll_owner(",
+    "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(super) fn required(",
+    "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(crate) fn direct_enrollment(",
+    "crates/iroha_core/src/governance/application_poll/mldsa.rs::fn eligible_epoch(",
+    "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(super) fn eligible_schedule(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_account_metadata(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
@@ -263,6 +289,6 @@ isi "iroha.set_key_value" / "Account" where
   authority := [authority]
   invariant := [preserves_record, already_enrolled]
   property := [first_enrollment, wrong_issuer_refused, issuer_token_enrolls,
-    application_enrollment, inactive_application_key]
+    application_enrollment, application_owner, inactive_application_key]
 
 end Iroha.Isi.Registry.Metadata.Retail

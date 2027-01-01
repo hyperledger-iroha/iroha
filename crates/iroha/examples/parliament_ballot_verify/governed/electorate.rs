@@ -14,14 +14,15 @@ use iroha::data_model::{
             AnonymousParliamentRosterRootPreimageV1, AnonymousParliamentTransitionV1 as Step,
             BallotBodyContextV1, BallotChoiceV1, BallotOutcomeV1, BodyDecisionModeV1,
             CredentialRegistrationV1, GovernanceBlockStartEventV1,
-            GovernanceLifecycleItemV1 as Item, ParliamentBallotParametersV1,
+            GovernanceLifecycleItemV1 as Item, LifecycleAppliedV1, ParliamentBallotParametersV1,
             ParliamentLifecycleParametersV1, RegisterParliamentCredentialV1,
             RegistrationAuthorizationV1, SubmitAnonymousParliamentTransitionV1,
             checked_anonymous_body_instance_id_v1, digests,
         },
         types::{
             AssignmentId, BodyElectionAttemptId, BodyInstanceId, DeliberationPhaseV1,
-            ParliamentBody, ParliamentSeatAssignmentV1, parliament_quorum_seats_v1,
+            GovernanceAttemptId, ParliamentBody, ParliamentSeatAssignmentV1,
+            parliament_quorum_seats_v1,
         },
     },
     isi::{
@@ -42,6 +43,32 @@ use iroha_parliament_ballot::{
 const CITIZENS: usize = 24;
 const SEATS: usize = 3;
 const FINDINGS: usize = 6;
+
+// This rehearsal has just one runtime proposal. Neither exhaustion nor an
+// economic draw lapse can precede its successful draw, seal and ballot.
+fn rehearsal_item(
+    receipt: &LifecycleAppliedV1,
+    expected: GovernanceAttemptId,
+    proposed: bool,
+) -> Result<Item> {
+    ensure!(
+        proposed && receipt.governance_attempt_id == expected,
+        "foreign or premature lifecycle item"
+    );
+    match receipt.item {
+        Item::RejectExhausted { .. } | Item::LapseRequest { .. } => {
+            bail!("terminal sortition refusal in the disposable runtime attempt")
+        }
+        Item::DrawGeneration { .. }
+        | Item::StartQualification
+        | Item::EndQualification
+        | Item::AdvancePhase { .. }
+        | Item::CloseInvitations { .. }
+        | Item::ConcludeFinding { .. }
+        | Item::CloseBallot { .. }
+        | Item::OpenBallot { .. } => Ok(receipt.item),
+    }
+}
 
 // The invalid proof is the first registrant's public draft with one flipped
 // authorization bit. Another citizen then submits the exact first draft.
@@ -477,13 +504,9 @@ impl<'a> Electorate<'a> {
                 "governance event differs from its certified block"
             );
             if let GovernanceBlockStartEventV1::LifecycleApplied(applied) = &row.event {
-                ensure!(
-                    proposed
-                        && applied.governance_attempt_id
-                            == context.body_context().governance_attempt_id,
-                    "foreign or premature lifecycle item"
-                );
-                self.item(applied.item, now, height, pulse)?;
+                let expected = context.body_context().governance_attempt_id;
+                let item = rehearsal_item(applied, expected, proposed)?;
+                self.item(item, now, height, pulse)?;
             }
         }
         for (index, input) in block.network_entrypoints().enumerate() {
@@ -613,7 +636,7 @@ mod tests {
             anonymous_ballot::{
                 Digest512, ParliamentBallotPurposeV1, ParliamentCandidateTestingPolicyV1,
             },
-            types::ProposalContentId,
+            types::{GovernanceAttemptStatusV1, GovernanceStageV1, ProposalContentId},
         },
         testing::native_finality::NativeFinalityFixture,
         transaction::TransactionResult,
@@ -625,6 +648,46 @@ mod tests {
 
     fn member() -> AccountId {
         AccountId::new(iroha::crypto::KeyPair::random().public_key().clone())
+    }
+
+    #[test]
+    fn the_runtime_rehearsal_refuses_exhaustion_and_economic_lapse_without_a_board() {
+        let attempt = GovernanceAttemptId::new([1; 32]);
+        let body = ParliamentBody::PolicyJury;
+        let mut receipt = LifecycleAppliedV1 {
+            governance_attempt_id: attempt,
+            item: Item::DrawGeneration { slot: 7 },
+            status: GovernanceAttemptStatusV1::Active,
+            stage: GovernanceStageV1::default(),
+            attempt_state_digest: Digest512::new([2; 64]),
+            board: None,
+        };
+        assert_eq!(
+            rehearsal_item(&receipt, attempt, true).unwrap(),
+            receipt.item
+        );
+        assert!(rehearsal_item(&receipt, attempt, false).is_err());
+        let foreign = GovernanceAttemptId::new([3; 32]);
+        assert!(rehearsal_item(&receipt, foreign, true).is_err());
+        receipt.status = GovernanceAttemptStatusV1::Rejected;
+        for item in [
+            Item::RejectExhausted { slot: 7 },
+            Item::LapseRequest { body },
+        ] {
+            receipt.item = item;
+            assert_eq!(
+                rehearsal_item(&receipt, attempt, true)
+                    .unwrap_err()
+                    .to_string(),
+                "terminal sortition refusal in the disposable runtime attempt"
+            );
+            assert_eq!(
+                rehearsal_item(&receipt, foreign, true)
+                    .unwrap_err()
+                    .to_string(),
+                "foreign or premature lifecycle item"
+            );
+        }
     }
 
     #[test]

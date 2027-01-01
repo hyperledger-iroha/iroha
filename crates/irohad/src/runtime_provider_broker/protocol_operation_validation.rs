@@ -1379,14 +1379,8 @@ fn validate_operation_result(
                 }
             }
             OPERATION_QUALIFY_V1
-                if matches!(
-                    request.binding.slot,
-                    slot if slot
-                        == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-                        || slot
-                            == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
-                                .wire_id()
-                ) =>
+                if request.binding.slot
+                    == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() =>
             {
                 let qualification =
                     governance_request_ingress_qualification_from_wire(decode_canonical::<
@@ -2778,7 +2772,6 @@ fn sealed_slot_to_wire(slot: sorafs_node::GovernanceDagSealedStateSlot) -> u8 {
         sorafs_node::GovernanceDagSealedStateSlot::PublishIntent => 2,
         sorafs_node::GovernanceDagSealedStateSlot::ProducerCheckpoint => 3,
         sorafs_node::GovernanceDagSealedStateSlot::ProducerPublishIntent => 4,
-        sorafs_node::GovernanceDagSealedStateSlot::IpfsRequestReplay => 5,
         sorafs_node::GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 6,
     }
 }
@@ -2790,7 +2783,6 @@ fn sealed_slot_from_wire(
         2 => Ok(sorafs_node::GovernanceDagSealedStateSlot::PublishIntent),
         3 => Ok(sorafs_node::GovernanceDagSealedStateSlot::ProducerCheckpoint),
         4 => Ok(sorafs_node::GovernanceDagSealedStateSlot::ProducerPublishIntent),
-        5 => Ok(sorafs_node::GovernanceDagSealedStateSlot::IpfsRequestReplay),
         6 => Ok(sorafs_node::GovernanceDagSealedStateSlot::SignedHeadRequestReplay),
         _ => Err(BrokerError::Protocol),
     }

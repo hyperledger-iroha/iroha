@@ -1,10 +1,46 @@
-//! Nomination admission, liability and owner-directed refunds.
+//! Position floors, nomination admission, liability and owner-directed refunds.
 
 use super::*;
+use crate::validation_fee_rewards::{
+    AsStakePrefix, AsValidatorPrefix, StakeBounds, ValidatorBounds,
+};
 use iroha_data_model::nexus::DelegationContract;
 
 fn invalid(message: &'static str) -> Error {
     Error::InvariantViolation(message.into())
+}
+
+/// Borrow one validator's positions in staker order, pending-only rows included.
+/// Committed and restored rows have canonical keys, so the key prefix names them
+/// all and the visit never leaves this validator's bounded share set.
+pub fn positions<'w>(
+    world: &'w impl WorldReadOnly,
+    lane: &'w LaneId,
+    validator: &'w AccountId,
+) -> impl Iterator<Item = (&'w PublicLaneStakeShareKey, &'w PublicLaneStakeShare)> {
+    world
+        .public_lane_stake_shares()
+        .range::<dyn AsStakePrefix>(StakeBounds::new(lane, validator))
+}
+
+/// Borrow every position retained by one lane, in validator and staker order.
+pub fn lane_positions<'w>(
+    world: &'w impl WorldReadOnly,
+    lane: &'w LaneId,
+) -> impl Iterator<Item = (&'w PublicLaneStakeShareKey, &'w PublicLaneStakeShare)> {
+    world
+        .public_lane_stake_shares()
+        .range::<dyn AsStakePrefix>(StakeBounds::lane(lane))
+}
+
+/// Borrow the registrations retained by one lane, in validator order.
+pub fn lane_validators<'w>(
+    world: &'w impl WorldReadOnly,
+    lane: &'w LaneId,
+) -> impl Iterator<Item = (&'w (LaneId, AccountId), &'w PublicLaneValidatorRecord)> {
+    world
+        .public_lane_validators()
+        .range::<dyn AsValidatorPrefix>(ValidatorBounds::new(lane))
 }
 
 pub(super) fn ensure_accepts_bonds(validator: &PublicLaneValidatorRecord) -> Result<(), Error> {
@@ -24,7 +60,6 @@ pub(super) fn check_new_share_capacity(
     world: &impl WorldReadOnly,
     key: &PublicLaneStakeShareKey,
     policy: &PublicLaneStakingPolicy,
-    occupied: usize,
 ) -> Result<(), Error> {
     let limit = usize::try_from(policy.max_stake_shares_per_validator.get())
         .expect("u32 stake-share cap fits usize on supported targets")
@@ -35,6 +70,8 @@ pub(super) fn check_new_share_capacity(
             .public_lane_stake_shares()
             .get(&stake_key(*lane, validator, validator))
             .is_none();
+    // Reaching the limit already decides the refusal; read no further row.
+    let occupied = positions(world, lane, validator).take(limit).count();
     if occupied >= limit.saturating_sub(usize::from(reserve_operator)) {
         return Err(invalid("validator reached maximum stake-share capacity"));
     }
@@ -144,17 +181,49 @@ pub(super) fn check_minimum(bonded: &Quantity, minimum: &Quantity) -> Result<(),
     Ok(())
 }
 
-/// Only an exited operator may close another account's abandoned position. Payment
-/// is always made to the stake owner and every maturity and evidence check still applies.
-pub(in crate::smartcontracts::isi) fn operator_refund(
+/// A self bond that stays must still meet the floors that admitted it. A smaller
+/// remainder could never be drawn, yet would hold one of the lane's finite slots.
+pub(super) fn check_self_floor(
+    state: &mut StateTransaction<'_, '_>,
+    lane: LaneId,
+    bonded: &Quantity,
+) -> Result<(), Error> {
+    if bonded.is_zero() {
+        return Ok(());
+    }
+    let election = if lane == LaneId::SINGLE {
+        Some(admission_policy(state)?)
+    } else {
+        None
+    };
+    let policy = state
+        .staking_monetary_policy()
+        .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?;
+    if meets_registration_minimum(
+        bonded,
+        &policy.min_validator_stake,
+        election.as_ref().map(|policy| &policy.min_self_bond),
+    ) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "remaining self bond is below the registration minimum; withdraw all of it",
+        ))
+    }
+}
+
+/// Once a validator's tenure is closed, any account may return its remaining
+/// positions, so neither an absent operator nor an absent nominator can hold the
+/// lane's registry slot. Payment is always made to the stake owner, and every
+/// maturity, custody and evidence check still applies.
+pub(in crate::smartcontracts::isi) fn closed_refund(
     state: &StateTransaction<'_, '_>,
     lane: LaneId,
     validator: &AccountId,
     staker: &AccountId,
     authority: &AccountId,
 ) -> bool {
-    validator == authority
-        && validator != staker
+    authority != staker
         && state
             .world
             .public_lane_validators()

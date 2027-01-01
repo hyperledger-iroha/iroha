@@ -2954,13 +2954,12 @@ pub(crate) fn validate_validation_fee_draft_response(
 fn validate_parliament_attempt_draft_request(
     request: &ParliamentAttemptDraftRequestV1,
 ) -> Result<()> {
+    use iroha_data_model::governance::types::ProposalKind;
+
     if request.version != PARLIAMENT_API_VERSION_V1 {
         return Err(eyre!("unsupported Parliament attempt draft version"));
     }
-    if matches!(
-        request.proposal,
-        iroha_data_model::governance::types::ProposalKind::EconomicMandate(_)
-    ) {
+    if matches!(request.proposal, ProposalKind::EconomicMandate(_)) {
         return Err(eyre!(
             "economic proposals require CreateEconomicAttempt through ExecuteEconomicOperationV1"
         ));

@@ -76,7 +76,7 @@ pub fn sender_bytes(account: &AccountId) -> Result<Vec<u8>, Error> {
 }
 
 /// Check §4.4 step 5: `recipient` is valid for `network`'s codec and is not the destination
-/// deployment itself (the EVM contract or the TON minter).
+/// deployment itself (the EVM contract, the TON minter, or the Solana program or its route).
 fn check_recipient(
     network: SccpNetworkV1,
     deployment: &SccpDeploymentV1,
@@ -88,6 +88,9 @@ fn check_recipient(
     let is_deployment = match deployment {
         SccpDeploymentV1::Evm(evm) => recipient == evm.address.as_slice(),
         SccpDeploymentV1::Ton(ton) => recipient.get(4..) == Some(ton.master_account.as_slice()),
+        SccpDeploymentV1::Solana(solana) => {
+            recipient == solana.program.as_slice() || recipient == solana.route.as_slice()
+        }
     };
     if is_deployment {
         return Err(refuse("recipient is the destination deployment"));
@@ -177,6 +180,13 @@ pub fn execute_record(
         .is_none_or(|liability| liability > revision.max_wrapped_supply)
     {
         return Err(refuse("the revision's supply cap would be exceeded"));
+    }
+    if network.is_attested()
+        && !super::solana_limits::returnable(revision.max_wrapped_supply, amount)
+    {
+        return Err(refuse(
+            "the amount exceeds what this route may return in one day",
+        ));
     }
     // Step 7: leaf capacity.
     if leaves::block_at_capacity(world, height) {

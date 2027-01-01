@@ -101,15 +101,32 @@ impl CertifiedTestChain {
         config: &HeightConfig,
     ) -> Result<AvailableBody, (PayloadAuthoring, AuthoringError)> {
         let instance = header.instance;
+        let signer = self.authoring_signer(config, header.proposer);
+        let budget = self.state.ivm_execution_budget();
+        let payload = self.admit_fixture_payload(payload);
+        PayloadAuthoring::new(header, payload)
+            .complete(instance, config, &budget, &*self.crypto, signer)
+            .map(|authored| authored.body)
+    }
+
+    /// Resolve fixture custody before reserving any payload bytes.
+    pub(super) fn authoring_signer(
+        &self,
+        config: &HeightConfig,
+        index: iroha_sumeragi::types::ValidatorIndex,
+    ) -> &KeyPairSigner {
         let proposer = config
             .committee
-            .get(header.proposer)
+            .get(index)
             .expect("original proposer belongs to the exact scheduled committee");
-        let signer = self
-            .signers
+        self.signers
             .iter()
             .find(|signer| signer.public_key() == proposer)
-            .expect("fixture owns this exact scheduled proposer key");
+            .expect("fixture owns this exact scheduled proposer key")
+    }
+
+    /// Admit an ordinary encoding or caller-supplied bytes with no digest authority.
+    pub(super) fn admit_fixture_payload(&self, payload: Vec<u8>) -> PayloadBytes {
         let budget = self.state.ivm_execution_budget();
         let mut backing = ChargedBuffer::new(payload.len(), &budget)
             .expect("the original State pool funds the actual payload backing");
@@ -117,11 +134,8 @@ impl CertifiedTestChain {
             .append(&payload)
             .expect("exact fixture payload length");
         drop(payload);
-        let payload = PayloadBytes::from_charged(backing, &budget)
-            .unwrap_or_else(|(_, error)| panic!("original payload control admission: {error}"));
-        PayloadAuthoring::new(header, payload)
-            .complete(instance, config, &budget, &*self.crypto, signer)
-            .map(|authored| authored.body)
+        PayloadBytes::from_charged(backing, &budget)
+            .unwrap_or_else(|(_, error)| panic!("original payload control admission: {error}"))
     }
 
     /// Restore the original stored signed body and `CommitQC` into this chain's State pool.
@@ -184,7 +198,7 @@ mod tests {
             origin_view: 0,
             parent_hash: chain.tip.1,
             parent_result: chain.tip.2,
-            payload_hash: payload_hash(&*chain.crypto, &payload),
+            payload_hash: iroha_sumeragi::preimage::payload_hash(&*chain.crypto, &payload),
             payload_len: u32::try_from(payload.len()).unwrap(),
             availability_digest: Hash32::ZERO,
             proposer: 0,
@@ -197,6 +211,14 @@ mod tests {
         assert_eq!(body.source().height(), 2);
         assert_eq!(body.source().block_hash(), body.hash(&*chain.crypto));
         assert_eq!(body.payload().as_slice(), payload);
+        let local =
+            chain.author_proposal(proposal, iroha_sumeragi::types::ControlWitness::default());
+        assert_eq!(local.header(), body.header());
+        assert_eq!(local.payload().as_slice(), payload);
+        assert_eq!(
+            local.availability().as_slice(),
+            body.availability().as_slice()
+        );
         assert!(!body.availability().as_slice().is_empty());
         assert!(body.admitted_to(&chain.state.ivm_execution_budget()));
         assert!(!body.admitted_to(&iroha_allocation::AllocationBudget::new(1 << 27)));

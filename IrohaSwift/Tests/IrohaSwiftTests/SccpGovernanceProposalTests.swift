@@ -326,6 +326,43 @@ final class SccpGovernanceProposalTests: XCTestCase {
         }
     }
 
+    func testSolanaFollowsTheRulesOfTheAttestedNetwork() throws {
+        let name = "solana_mainnet"
+        let word = { (byte: Int) in Array(repeating: byte, count: 32) }
+        var body = payload("register_route", name)
+        body["deployment"] = [
+            "family": "solana",
+            "deployment": ["program": word(1), "route": word(2), "program_hash": word(0)],
+        ]
+        body["max_wrapped_supply"] = "18446744073709551615"
+        try accepted(proposal("register_route", body, name))
+        try rejected(
+            proposal("register_route", replacing(body, ["max_wrapped_supply"], "18446744073709551616"), name))
+        for (field, bytes) in [
+            ("program", word(0)), ("route", word(0)), ("route", word(1)),
+            ("program_hash", Array(repeating: 0, count: 31)),
+        ] {
+            try rejected(
+                proposal("register_route", replacing(body, ["deployment", "deployment", field], bytes), name), field)
+        }
+        for other in ["bsc_mainnet", "ton_mainnet"] {
+            body["deployment"] = payload("register_route", other)["deployment"]
+            try rejected(proposal("register_route", body, name), other)
+        }
+        // Its light client starts with a profile that Parliament activates and keeps no checkpoints.
+        let activate = "activate_light_client_profile"
+        for (version, valid) in [(1, true), (0, false)] {
+            let value = proposal(activate, replacing(payload(activate, name), ["version"], version), name)
+            try valid ? accepted(value) : rejected(value)
+        }
+        try rejected(proposal("install_trusted_checkpoint", nil, name))
+        let initialize = "initialize_light_client"
+        let client = replacing(payload(initialize, name), ["params", "checkpoint_stride"], 0)
+        try accepted(proposal(initialize, client, name))
+        try rejected(proposal(initialize, replacing(client, ["params", "ws_bound_ms"], 0), name))
+        try rejected(proposal(initialize, payload(initialize, name), name))
+    }
+
     func testKusdRouteHasItsOwnSubjectsAndNoLightClient() throws {
         for (action, tag) in subjects.sorted(by: { $0.key < $1.key })
         where tag != "parameters" && action != "release_stranded" {

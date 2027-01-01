@@ -31,14 +31,17 @@ use norito::{
     to_bytes,
 };
 use reqwest::{
+    StatusCode,
     blocking::Client as HttpClient,
-    header::{ACCEPT, CONTENT_TYPE, HeaderValue},
+    header::{ACCEPT, CONTENT_TYPE, DATE, HeaderMap, HeaderValue, LOCATION},
 };
 use std::{
     io::Read as _,
+    mem::{Discriminant, discriminant},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use url::Url;
 const HEADER_SORA_PDP_COMMITMENT: &str = "sora-pdp-commitment";
 const HEADER_API_TOKEN: &str = "x-api-token";
@@ -48,8 +51,130 @@ const HEADER_IROHA_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
 const HEADER_IROHA_NONCE: &str = "x-iroha-nonce";
 const HEADER_IROHA_PUBLIC_KEY: &str = "x-iroha-public-key";
 
+/// Seconds by which the clock of a publisher may differ from Torii's. Torii refuses requests
+/// beyond 60 by default. The rest allows for a slow answer.
+const MAX_CLOCK_DIFFERENCE: u64 = 50;
+/// How long an operator may take to tell its time.
+const CLOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much of an error answer is shown. A proxy can send a whole page.
+const ERROR_TEXT_BYTES: u64 = 2048;
+
 #[cfg(test)]
 mod manifest_tests;
+#[cfg(test)]
+mod publisher_tests;
+
+/// Why one DA submission did not complete. A live publisher repeats the exact signed
+/// request after a transient failure and reports every other refusal at once.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DaIngestFailure {
+    /// The outcome is unknown. Torii may have recorded the request before the reply was lost.
+    #[error("no complete reply from Torii at {origin}: {reason}")]
+    Transport { origin: String, reason: String },
+    /// Torii answered with an error status.
+    #[error("Torii at {origin} refused the DA submission with {status}: {reason}")]
+    Refused {
+        origin: String,
+        status: StatusCode,
+        reason: String,
+    },
+    /// Torii answers a submission with a JSON object. A proxy can send a page of its own.
+    #[error("{origin} answered the DA submission with something that is not from Torii: {reason}")]
+    Foreign { origin: String, reason: String },
+    /// Torii does not accept requests whose time differs too much from its own.
+    #[error(
+        "the clock of this computer is {difference} the clock of Torii at {origin}, which refuses the DA submission. Correct the clock"
+    )]
+    Clock { origin: String, difference: String },
+}
+
+/// Seconds between two clocks in words, to be followed by the name of the other clock.
+pub(super) fn clock_difference(lead: i64) -> String {
+    let direction = if lead < 0 { "behind" } else { "ahead of" };
+    format!("{} s {direction}", lead.unsigned_abs())
+}
+
+/// How many seconds this computer is ahead of the sender of these headers.
+fn clock_lead(headers: &HeaderMap, now: SystemTime) -> Option<i64> {
+    let date = OffsetDateTime::parse(headers.get(DATE)?.to_str().ok()?, &Rfc2822).ok()?;
+    let now = i64::try_from(now.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    now.checked_sub(date.unix_timestamp())
+}
+
+/// Whether Torii would refuse requests of a publisher whose clock is this far ahead.
+pub(super) fn is_wrong_clock(lead: i64) -> bool {
+    lead.unsigned_abs() > MAX_CLOCK_DIFFERENCE
+}
+
+/// An error answer as one line that cannot control the terminal.
+fn error_text(answer: &[u8]) -> String {
+    String::from_utf8_lossy(answer)
+        .split(|letter: char| letter.is_whitespace() || letter.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl DaIngestFailure {
+    /// The identical request can succeed once the operator is reachable, has free capacity,
+    /// or has caught up with the chain, and once the clock of this computer is right. A
+    /// balancer can redirect for a while.
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport { .. } | Self::Clock { .. } => true,
+            Self::Refused { status, .. } => {
+                matches!(
+                    *status,
+                    StatusCode::REQUEST_TIMEOUT
+                        | StatusCode::TOO_EARLY
+                        | StatusCode::TOO_MANY_REQUESTS
+                ) || status.is_server_error()
+                    || status.is_redirection()
+            }
+            Self::Foreign { .. } => false,
+        }
+    }
+
+    fn causes(error: &eyre::Report) -> impl Iterator<Item = &Self> {
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<Self>())
+    }
+
+    /// Whether any cause of `error` is worth an exact retry.
+    pub(super) fn may_retry(error: &eyre::Report) -> bool {
+        Self::causes(error).any(Self::is_transient)
+    }
+
+    /// Whether a proxy may have answered while Torii was away. A wrong address gives the same
+    /// answers, so only an operator that has accepted media deserves another attempt.
+    pub(super) fn may_come_from_a_proxy(error: &eyre::Report) -> bool {
+        Self::causes(error).any(|failure| {
+            matches!(
+                failure,
+                Self::Foreign { .. }
+                    | Self::Refused {
+                        status: StatusCode::NOT_FOUND,
+                        ..
+                    }
+            )
+        })
+    }
+
+    /// The status with which Torii refused a submission.
+    pub(super) fn status(error: &eyre::Report) -> Option<StatusCode> {
+        Self::causes(error).find_map(|failure| match failure {
+            Self::Refused { status, .. } => Some(*status),
+            Self::Transport { .. } | Self::Foreign { .. } | Self::Clock { .. } => None,
+        })
+    }
+
+    /// What went wrong without the words, whose numbers can change with every attempt.
+    pub(super) fn kind(error: &eyre::Report) -> Option<(Discriminant<Self>, Option<StatusCode>)> {
+        let failure = Self::causes(error).next()?;
+        Some((discriminant(failure), Self::status(error)))
+    }
+}
 
 /// Blocking Torii publisher for `/v1/da/ingest`.
 pub(super) struct DaPublisher {
@@ -133,24 +258,39 @@ impl DaPublisher {
             key_pair: config.key_pair.clone(),
         })
     }
+    /// The operator's address without a path.
+    pub(super) fn origin(&self) -> String {
+        self.endpoint.origin().ascii_serialization()
+    }
+
+    /// How many seconds the clock of this computer is ahead of the operator's. `None` if the
+    /// operator does not answer soon. Every HTTP answer carries the time, also a refusal.
+    pub(super) fn clock_lead(&self) -> Option<i64> {
+        let mut url = self.endpoint.clone();
+        url.set_path("/health");
+        url.set_query(None);
+        let answer = self.client.get(url).timeout(CLOCK_TIMEOUT).send().ok()?;
+        clock_lead(answer.headers(), SystemTime::now())
+    }
+
     /// Submit the encoded request to Torii and return the finalized receipt bundle.
     ///
     /// The on-disk request format remains Norito. The HTTP route is JSON-only, so the
     /// request is decoded and rendered as canonical Norito JSON for transport. If Torii
     /// returns a durable pin scope, this method signs that exact scope and retries once.
     pub(super) fn publish(&self, request_bytes: &[u8]) -> Result<DaPublisherReceipt> {
-        self.publish_with_witness(request_bytes, |_| Ok(()))
+        let request: DaIngestRequest = decode_from_bytes(request_bytes)
+            .map_err(|err| eyre!("failed to decode DA ingest request: {err}"))?;
+        self.publish_with_witness(request, |_| Ok(()))
     }
 
     /// Persist a new pin witness before the second HTTP submission so an interrupted
     /// live publisher can retry the exact witnessed request without signing again.
     pub(super) fn publish_with_witness(
         &self,
-        request_bytes: &[u8],
+        request: DaIngestRequest,
         before_authorized_send: impl FnOnce(&DaIngestRequest) -> Result<()>,
     ) -> Result<DaPublisherReceipt> {
-        let request: DaIngestRequest = decode_from_bytes(request_bytes)
-            .map_err(|err| eyre!("failed to decode DA ingest request: {err}"))?;
         let owner_matches = request.owner == self.account;
         if request.network_id != self.network_id || !owner_matches {
             return Err(eyre!(
@@ -234,8 +374,11 @@ impl DaPublisher {
             request_body,
             |endpoint, body| self.post_ingest(endpoint, body),
         )?;
-        let payload: DaIngestResponsePayload = norito::json::from_slice(&bytes)
-            .map_err(|err| eyre!("failed to decode DA ingest response JSON: {err}"))?;
+        let payload: DaIngestResponsePayload =
+            norito::json::from_slice(&bytes).map_err(|error| DaIngestFailure::Foreign {
+                origin: self.origin(),
+                reason: format!("invalid DA ingest response: {error}"),
+            })?;
         Ok(DaIngestResponse {
             status: payload.status,
             duplicate: payload.duplicate,
@@ -274,19 +417,31 @@ impl DaPublisher {
         if let Some(token) = &self.api_token {
             request = request.header(HEADER_API_TOKEN, token.clone());
         }
-        let response = request
-            .send()
-            .wrap_err("failed to submit DA ingest request to Torii")?;
+        let origin = || self.origin();
+        let foreign = |reason| DaIngestFailure::Foreign {
+            origin: origin(),
+            reason,
+        };
+        let too_large = || {
+            foreign(format!(
+                "it exceeds the {DA_INGEST_RESPONSE_MAX_BYTES_V1}-byte limit"
+            ))
+        };
+        // A reqwest error can quote the URL, whose query may carry a credential.
+        let response = request.send().map_err(|error| DaIngestFailure::Transport {
+            origin: origin(),
+            reason: format!("{:#}", eyre::Report::new(error.without_url())),
+        })?;
         let status = response.status();
+        if !status.is_success() {
+            return Err(Self::refusal(endpoint, origin(), response).into());
+        }
         let pdp_commitment_header = extract_pdp_header(response.headers())?;
         if response
             .content_length()
             .is_some_and(|length| length > DA_INGEST_RESPONSE_MAX_BYTES_V1 as u64)
         {
-            return Err(eyre!(
-                "Torii DA ingest response exceeds the first-release {}-byte limit",
-                DA_INGEST_RESPONSE_MAX_BYTES_V1
-            ));
+            return Err(too_large().into());
         }
         let read_limit = u64::try_from(DA_INGEST_RESPONSE_MAX_BYTES_V1)
             .expect("DA ingest response limit fits u64")
@@ -295,22 +450,64 @@ impl DaPublisher {
         response
             .take(read_limit)
             .read_to_end(&mut bytes)
-            .wrap_err("failed to read DA ingest response body")?;
+            .map_err(|error| DaIngestFailure::Transport {
+                origin: origin(),
+                reason: format!("interrupted response body: {error}"),
+            })?;
         if bytes.len() > DA_INGEST_RESPONSE_MAX_BYTES_V1 {
-            return Err(eyre!(
-                "Torii DA ingest response exceeds the first-release {}-byte limit",
-                DA_INGEST_RESPONSE_MAX_BYTES_V1
-            ));
+            return Err(too_large().into());
         }
-        if !status.is_success() {
-            let preview = String::from_utf8_lossy(&bytes);
-            return Err(eyre!(
-                "Torii /v1/da/ingest responded with {}: {}",
-                status,
-                preview
-            ));
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            bytes.truncate(usize::try_from(ERROR_TEXT_BYTES)?);
+            let mut reason = error_text(&bytes);
+            if reason.is_empty() {
+                reason = "the answer is empty".into();
+            }
+            return Err(foreign(reason).into());
         }
         Ok((bytes, pdp_commitment_header))
+    }
+
+    /// Describe an answer without success. It may come from a proxy, so nothing about its form
+    /// is certain.
+    fn refusal(
+        endpoint: &Url,
+        origin: String,
+        response: reqwest::blocking::Response,
+    ) -> DaIngestFailure {
+        let status = response.status();
+        if status == StatusCode::FORBIDDEN
+            && let Some(lead) = clock_lead(response.headers(), SystemTime::now())
+            && is_wrong_clock(lead)
+        {
+            let difference = clock_difference(lead);
+            return DaIngestFailure::Clock { origin, difference };
+        }
+        let target = response
+            .headers()
+            .get(LOCATION)
+            .filter(|_| status.is_redirection())
+            .and_then(|target| endpoint.join(target.to_str().ok()?).ok())
+            .map(|target| target.origin().ascii_serialization());
+        let mut answer = Vec::new();
+        // An interrupted answer still has a status.
+        let complete = response
+            .take(ERROR_TEXT_BYTES)
+            .read_to_end(&mut answer)
+            .is_ok();
+        let mut reason = error_text(&answer);
+        if let Some(target) = target {
+            reason = format!(
+                "it redirects to {target}, and signed requests do not follow. If this lasts, use the final address of the operator"
+            );
+        } else if reason.is_empty() && !complete {
+            "the answer was interrupted".clone_into(&mut reason);
+        }
+        DaIngestFailure::Refused {
+            origin,
+            status,
+            reason,
+        }
     }
 
     fn canonical_auth_headers(&self, endpoint: &Url, body: &[u8]) -> Result<CanonicalAuthHeaders> {
@@ -872,8 +1069,10 @@ mod tests {
 
     #[test]
     fn publisher_scopes_listener_credentials_to_the_configured_origin() -> Result<()> {
-        let (primary, primary_server) = spawn_ingest_server(vec![vec![], vec![]]);
-        let (mirror, mirror_server) = spawn_ingest_server(vec![vec![], vec![]]);
+        // Torii answers with a JSON object. The publisher refuses anything else.
+        let answers = || vec![b"{}".to_vec(); 2];
+        let (primary, primary_server) = spawn_ingest_server(answers());
+        let (mirror, mirror_server) = spawn_ingest_server(answers());
         let mut config = crate::fallback_config();
         config.torii_api_url = primary.join("/")?;
         config.basic_auth = Some(BasicAuth {
@@ -980,10 +1179,9 @@ mod tests {
             key_pair,
         };
 
-        let initial_bytes = to_bytes(&request).expect("encode initial request");
         let mut saved = None;
         let result = publisher
-            .publish_with_witness(&initial_bytes, |witnessed| {
+            .publish_with_witness(request, |witnessed| {
                 saved = Some(witnessed.clone());
                 Ok(())
             })
@@ -1051,6 +1249,80 @@ mod tests {
     }
 
     #[test]
+    fn only_a_lost_reply_or_a_busy_operator_permits_an_exact_retry() {
+        let refused = |status| {
+            eyre::Report::new(DaIngestFailure::Refused {
+                origin: "https://torii.example.org".into(),
+                status,
+                reason: "reason".into(),
+            })
+            .wrap_err("publish fragment 7")
+        };
+        for status in [408, 425, 429, 500, 502, 503, 504, 507] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert!(DaIngestFailure::may_retry(&refused(status)), "{status}");
+        }
+        for status in [400, 401, 403, 404, 409, 410, 413, 422] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert!(!DaIngestFailure::may_retry(&refused(status)), "{status}");
+            assert_eq!(
+                DaIngestFailure::may_come_from_a_proxy(&refused(status)),
+                status == StatusCode::NOT_FOUND,
+                "{status}"
+            );
+        }
+        assert!(!DaIngestFailure::may_retry(&eyre!("receipt signature")));
+
+        // Nothing listens on a port whose listener is gone.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let (key_pair, request) = publisher_request_fixture();
+        let publisher = DaPublisher {
+            operator: key_pair.public_key().clone(),
+            client: HttpClient::builder().build().unwrap(),
+            endpoint: Url::parse(&format!(
+                "http://{address}/v1/da/ingest?token=private-value"
+            ))
+            .unwrap(),
+            basic_auth: None,
+            api_token: None,
+            network_id: request.network_id,
+            account: request.owner.clone(),
+            key_pair,
+        };
+        let error = publisher
+            .publish(&to_bytes(&request).unwrap())
+            .err()
+            .expect("no operator is listening");
+        assert!(DaIngestFailure::may_retry(&error), "{error:?}");
+        assert!(!format!("{error:?}").contains("private-value"));
+    }
+
+    #[test]
+    fn a_json_object_that_torii_does_not_send_is_not_its_answer() {
+        let (key_pair, request) = publisher_request_fixture();
+        let (endpoint, server) = spawn_ingest_server(vec![br#"{"status":"maintenance"}"#.to_vec()]);
+        let publisher = DaPublisher {
+            operator: key_pair.public_key().clone(),
+            client: HttpClient::builder().build().unwrap(),
+            endpoint,
+            basic_auth: None,
+            api_token: None,
+            network_id: request.network_id,
+            account: request.owner.clone(),
+            key_pair,
+        };
+        let error = publisher
+            .publish(&to_bytes(&request).unwrap())
+            .err()
+            .expect("the answer has no receipt");
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(DaIngestFailure::may_come_from_a_proxy(&error), "{error:#}");
+        assert!(!DaIngestFailure::may_retry(&error));
+    }
+
+    #[test]
     fn publisher_rejects_oversized_ingest_response_before_reading_body() {
         let (key_pair, request) = publisher_request_fixture();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind oversized-response server");
@@ -1089,6 +1361,7 @@ mod tests {
             .expect("oversized response must fail before body allocation");
         server.join().expect("oversized-response server");
         assert!(error.to_string().contains("262144-byte limit"));
+        assert!(DaIngestFailure::may_come_from_a_proxy(&error));
     }
 
     #[test]

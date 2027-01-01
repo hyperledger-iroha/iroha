@@ -13,7 +13,9 @@
 
 use super::*;
 use crate::queue::RoutingDecision;
-use crate::state::output_publication::{ExternalEventSeal, FinalizedPublicationSurface};
+use crate::state::output_publication::{
+    ExternalEventSeal, FinalizedPublicationSurface, StagedEvents,
+};
 use crate::sumeragi::block_store::{AppendedWireIdentity, can_reuse_publication_wire};
 use iroha_data_model::block::{OutputProposal, SharedSignedBlock};
 
@@ -363,36 +365,46 @@ impl StateBlock<'_> {
         .then_some(sealed)
     }
 
+    /// Capture the surface that a binder below compares and keeps, which does not
+    /// depend on the witness. Its error comes before every error of the binder.
+    /// None only without an output plan, where the binder has nothing to seal.
+    pub(in crate::state) fn capture_witness_surface(
+        &self,
+        prepared_events: Option<ExternalEventSeal>,
+    ) -> Result<Option<FinalizedPublicationSurface>, String> {
+        if self.execution_output_plan.is_none() {
+            return Ok(None);
+        }
+        FinalizedPublicationSurface::capture_against(self, None, prepared_events).map(Some)
+    }
+
     /// Bind the recorder's actual complete witness before extraction. A second
     /// capture cannot replace the first witness owned by this execution.
     pub(in crate::state) fn bind_execution_output_witness(
         &mut self,
         witness: &iroha_data_model::block::consensus::ExecWitness,
+        surface: Option<FinalizedPublicationSurface>,
     ) -> Result<(), String> {
-        self.bind_publication_witness(PublicationWitness::Borrowed(witness), None)
+        self.bind_publication_witness(PublicationWitness::Borrowed(witness), surface)
     }
 
     /// The recorder has already hashed this immutable witness during retention.
     pub(in crate::state) fn bind_captured_execution_output_witness(
         &mut self,
         witness: &crate::state::CapturedExecWitness,
-        prepared_events: Option<ExternalEventSeal>,
+        surface: Option<FinalizedPublicationSurface>,
     ) -> Result<(), String> {
         if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
-            return self.bind_execution_output_witness(witness.wire());
+            return self.bind_execution_output_witness(witness.wire(), surface);
         }
-        self.bind_publication_witness(PublicationWitness::Captured(witness), prepared_events)
+        self.bind_publication_witness(PublicationWitness::Captured(witness), surface)
     }
 
     fn bind_publication_witness(
         &mut self,
         witness: PublicationWitness<'_>,
-        prepared_events: Option<ExternalEventSeal>,
+        surface: Option<FinalizedPublicationSurface>,
     ) -> Result<(), String> {
-        if self.execution_output_plan.is_none() {
-            return Ok(());
-        }
-        let surface = FinalizedPublicationSurface::capture_against(self, None, prepared_events)?;
         let Some(plan) = self
             .fields
             .as_mut()
@@ -402,7 +414,8 @@ impl StateBlock<'_> {
         else {
             return Ok(());
         };
-        let ExecutionOutputPlanState::Sealed(sealed) = plan else {
+        // A plan without its surface is refused too, so no caller can skip the seal.
+        let (ExecutionOutputPlanState::Sealed(sealed), Some(surface)) = (plan, surface) else {
             return Err("witness capture requires completed execution outputs".into());
         };
         let hash = witness.hash();
@@ -841,7 +854,8 @@ impl StateBlock<'_> {
         let wire = amx_legs
             .as_ref()
             .and_then(|bank| bank.proposal_wire_owner());
-        let mut proposal = proposal;
+        let mut proposal =
+            proposal.retain_proposal_source(wire.as_ref(), &self.state_ref.ivm_execution_budget());
         self.reserve_proposal_outputs(ProposalRef::Exclusive(&proposal))?;
         // Intermediate keyed cuts need the same staged membership as X_h.
         // The complete carrier was authenticated and funded before execution.
@@ -900,7 +914,8 @@ impl StateBlock<'_> {
         // The unmerged native execution owner still holds the original funded wire.
         // Output attachment checks it against the entire live proposal before borrowing.
         let proposal_wire = amx_legs.and_then(|bank| bank.proposal_wire());
-        let attachment = self.attach_execution_outputs(proposal, finalize, proposal_wire)?;
+        let (attachment, events) =
+            self.attach_execution_outputs(proposal, finalize, proposal_wire)?;
         // The seal was just minted from this very attachment, under the same immutable
         // borrow, after `set_execution_outputs` accepted it (`bound_seal`).
         let bound = self.bound_seal(&attachment);
@@ -909,6 +924,9 @@ impl StateBlock<'_> {
             None => self.validated_output_seal(attachment.block)?,
         };
         self.verify_measured_output_seal(sealed, &attachment)?;
+        if let Some(events) = events {
+            self.stage_publication_events(events);
+        }
         Ok(
             (bound.is_some() && attachment.block.commit_certificate().is_none())
                 .then_some((attachment.wire_bytes, attachment.wire_hash)),
@@ -942,7 +960,8 @@ impl StateBlock<'_> {
             &[RoutingDecision],
         ) -> Result<ExecutionOutputSealMetadata, E>,
         proposal_wire: Option<&[u8]>,
-    ) -> Result<MeasuredOutputAttachment<'block>, ExecutionOutputSealError<E>> {
+    ) -> Result<(MeasuredOutputAttachment<'block>, Option<StagedEvents>), ExecutionOutputSealError<E>>
+    {
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
         let Some(ExecutionOutputPlanState::Retained(retained)) = self
@@ -1022,17 +1041,26 @@ impl StateBlock<'_> {
             state.set_fastpq_tx_set_hash(tx_set.into());
             let pending = state.submit_transfer_transcript_digest_batch();
             let pool = state.state_ref.pipeline_parallelism().pool();
-            let ((transcripts, envelopes, policy, transitions, limits), measured) =
+            // Only a dense wire installation can hand the worker's result
+            // to first capture. No event job competes with ordered payments.
+            let event_pool = pool.as_deref().filter(|_| {
+                proposal_wire.is_some()
+                    && retained.rows.len() >= 256
+                    && retained.rows.len() == state.fastpq_transcripts.len()
+            });
+            let ((transcripts, events, envelopes, policy, transitions, limits), measured) =
                 recount_during_inventory(&retained.rows, pool.as_deref(), || {
-                    state.finalize_owned_fastpq_source_inventory_with_pending(&sources, pending)?;
-                    // The completed inventory has installed its exact recorder copy.
-                    let transcripts = std::mem::take(&mut state.fastpq_transcripts);
+                    let (transcripts, events) =
+                        StagedEvents::during_inventory(state, event_pool, |state| {
+                            state.finalize_source_output_transcripts(&sources, pending)
+                        })?;
                     let envelopes = state.drain_axt_envelopes();
                     let policy = state.axt_policy_snapshot();
                     let transitions = state.axt_authorization_transitioned().clone();
                     let limits = state.frozen_output_capacity()?.policy.limits();
                     Ok::<_, ExecutionOutputSealError<E>>((
                         transcripts,
+                        events,
                         envelopes,
                         policy,
                         transitions,
@@ -1086,8 +1114,9 @@ impl StateBlock<'_> {
                     rows = leading;
                 }
             }
-            let (block, installed) = proposal
-                .install(
+            let (block, installed) = state
+                .install_source_outputs(
+                    proposal,
                     rows,
                     fragments,
                     transcripts,
@@ -1096,11 +1125,6 @@ impl StateBlock<'_> {
                     transitions,
                     &limits,
                     proposal_wire,
-                    |job| {
-                        if let Some(pool) = state.state_ref.pipeline_parallelism().pool() {
-                            pool.install(job);
-                        }
-                    },
                 )
                 .map_err(|error| error.to_string())?;
             if let Some(ledgers) = retained.lifecycle_custody {
@@ -1132,10 +1156,10 @@ impl StateBlock<'_> {
                 wire_hash: attachment.wire_hash,
                 wire_bytes: attachment.wire_bytes,
             };
-            Ok((sealed, attachment))
+            Ok((sealed, attachment, events))
         })(proposal);
         match result {
-            Ok((sealed, attachment)) => {
+            Ok((sealed, attachment, events)) => {
                 state
                     .fields
                     .as_mut()
@@ -1143,7 +1167,7 @@ impl StateBlock<'_> {
                     .execution_output_plan = Some(ExecutionOutputPlanState::Sealed(sealed));
                 owner.finished = true;
                 drop(owner);
-                Ok(attachment)
+                Ok((attachment, events))
             }
             Err(error) => {
                 state

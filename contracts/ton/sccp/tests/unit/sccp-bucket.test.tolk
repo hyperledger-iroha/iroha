@@ -73,7 +73,7 @@ fun bucketDispatch(
         0,
         0,
         env.deployer,
-        { value: sccpBucketFloor() + grams("1"), bounce: true },
+        { value: sccpBucketFloor(1) + grams("1"), bounce: true },
     );
 }
 
@@ -240,7 +240,7 @@ get fun `test a bucket deployed early by a stranger is activated by sccp_deploy_
         expect(data.bitsHi).toEqual(0);
         expect(data.bitsLo).toEqual(0);
         expect(
-            testing.getAccountBalance(env.minter.getBucketAddress(i)) >= sccpBucketFloor(),
+            testing.getAccountBalance(env.minter.getBucketAddress(i)) >= sccpBucketFloor(1),
         ).toBeTrue();
         i += 1;
     }
@@ -416,7 +416,7 @@ get fun `test a failed prepared acknowledgement retains pending supply until con
     expect(env.minter.getSccpState().pendingSupply).toEqual(700);
     expect(env.minter.getSccpState().totalSupply).toEqual(0);
     expect(env.minter.getSccpState().opCount).toEqual(0);
-    val retry = sendRetry(env, ack.operationId, env.minter.retryRequiredValue());
+    val retry = sendQuotedRetry(env, ack.operationId);
     expect(retry).toHaveAllSuccessfulTxs();
     expect(recoveryStageCount(retry, SCCP_RECOVERY_CONSUME)).toEqual(0);
     expect(recoveryStageCount(retry, SCCP_RECOVERY_MINT)).toEqual(1);
@@ -447,7 +447,7 @@ get fun `test a lost rejected consume acknowledgement preserves the old mint and
     );
     expect(isConsumedAt(env, 5)).toBeTrue();
     expect(env.minter.getSccpState().pendingSupply).toEqual(1000);
-    val delivered = sendRetry(env, ack.operationId, env.minter.retryRequiredValue());
+    val delivered = sendQuotedRetry(env, ack.operationId);
     expect(delivered).toHaveAllSuccessfulTxs();
     expect(recoveryStageCount(delivered, SCCP_RECOVERY_MINT)).toEqual(0);
     reportGas(
@@ -514,7 +514,7 @@ get fun `test a bounced void acknowledgement retains the flag and reserves no su
     expect(isConsumedAt(env, 0)).toBeTrue();
     expect(env.minter.getSccpState().totalSupply).toEqual(40);
     expect(env.minter.getSccpState().opCount).toEqual(1);
-    val recovered = sendRetry(env, ack.operationId, env.minter.retryRequiredValue());
+    val recovered = sendQuotedRetry(env, ack.operationId);
     expect(recovered).toHaveAllSuccessfulTxs();
     expect(recovered).toEmitExternalMessage<SccpVoidedEvent>();
     expect(recoveryStageCount(recovered, SCCP_RECOVERY_CONSUME)).toEqual(0);
@@ -584,33 +584,33 @@ get fun `test a bounced unconsume retains its operation across repeated funded r
     expect(bucketOperation(env, operationId).stage).toEqual(SCCP_RECOVERY_UNCONSUME);
     expect(bucketOperation(env, operationId).phase).toEqual(SCCP_RECOVERY_FAILED);
     expect(
-        sendRetry(env, operationId + 100, env.minter.retryRequiredValue()),
+        sendRetry(env, operationId + 100, grams("1")),
     ).toHaveFailedTx<SccpRetry>({ to: env
             .minter
             .address, exitCode: SccpErrors.NothingToRetry as int });
     expect(
-        sendRetry(env, operationId, sccpRetryRequiredValue() - 1),
+        sendRetry(env, operationId, sccpRetryRequiredValue(0) - 1),
     ).toHaveFailedTx<SccpRetry>({ to: env
             .minter
             .address, exitCode: SccpErrors.NotEnoughValue as int });
     setGlobalId(-3);
     expectOutcome(
-        sendRetry(env, operationId, env.minter.retryRequiredValue()),
+        sendQuotedRetry(env, operationId),
         SccpErrors.WrongChain,
     );
     expectOutcome(
-        sendRetry(env, operationId + 100, env.minter.retryRequiredValue()),
+        sendRetry(env, operationId + 100, grams("1")),
         SccpErrors.WrongChain,
     );
     setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
-    val early = sendRetry(env, operationId, env.minter.retryRequiredValue());
+    val early = sendQuotedRetry(env, operationId);
     expect(early).toHaveSuccessfulTx<SccpRetry>({ to: env.minter.address });
     expect(early).toHaveTx<SccpRecoveryDispatch>({ to: bucket, success: false });
     expect(bucketOperation(env, operationId).phase).toEqual(SCCP_RECOVERY_FAILED);
     expect(bucketOperation(env, operationId).attempt).toEqual(1);
     testing.setShardAccount(bucket, saved);
     expect(isConsumedAt(env, 0)).toBeTrue();
-    val retry = sendRetry(env, operationId, env.minter.retryRequiredValue());
+    val retry = sendQuotedRetry(env, operationId);
     expect(retry).toHaveAllSuccessfulTxs();
     expect(recoveryStageCount(retry, SCCP_RECOVERY_UNCONSUME)).toEqual(1);
     reportGas(
@@ -620,10 +620,7 @@ get fun `test a bounced unconsume retains its operation across repeated funded r
     );
     expect(isConsumedAt(env, 0)).toBeFalse();
     expect(minterStorage(env).recovery.load().count).toEqual(0);
-    expectOutcome(
-        sendRetry(env, operationId, env.minter.retryRequiredValue()),
-        SccpErrors.NothingToRetry,
-    );
+    expectOutcome(sendRetry(env, operationId, grams("1")), SccpErrors.NothingToRetry);
     finalizeOk(env, 0, 500, alice);
     expect(env.minter.getSccpState().totalSupply).toEqual(500);
     expect(env.minter.getSccpState().opCount).toEqual(1);
@@ -668,7 +665,7 @@ get fun `test a mint in flight across a latch recovers a bounced unconsume witho
     val refused = sendVoidFrozen(env, 0, 1, env.minter.voidFrozenRequiredValue(0));
     expect(refused).toHaveAllSuccessfulTxs();
     expectEvents(refused, []);
-    val retry = sendRetry(env, unconsume.operationId, env.minter.retryRequiredValue());
+    val retry = sendQuotedRetry(env, unconsume.operationId);
     expect(retry).toHaveAllSuccessfulTxs();
     expect(isConsumedAt(env, 0)).toBeFalse();
     expect(minterStorage(env).recovery.load().count).toEqual(0);
@@ -721,7 +718,7 @@ get fun `test a bounced activation retains the admitted index and is retried onc
     expectOutcome(early, SccpErrors.BucketNotActive);
     expect(env.minter.getSccpState().pendingSupply).toEqual(0);
     expect(recoveryStageCount(early, SCCP_RECOVERY_ACTIVATE)).toEqual(0);
-    val retry = sendRetry(env, activation.operationId, env.minter.retryRequiredValue());
+    val retry = sendQuotedRetry(env, activation.operationId);
     expect(retry).toHaveAllSuccessfulTxs();
     expect(retry).toHaveSuccessfulDeploy<SccpRecoveryDispatch>({ to: env
             .minter
@@ -734,10 +731,10 @@ get fun `test a bounced activation retains the admitted index and is retried onc
     expect(minterStorage(env).recovery.load().count).toEqual(0);
     expect(bucketOf(env, 0).isActivated()).toBeTrue();
     expect(
-        testing.getAccountBalance(env.minter.getBucketAddress(0)) >= sccpBucketFloor(),
+        testing.getAccountBalance(env.minter.getBucketAddress(0)) >= sccpBucketFloor(1),
     ).toBeTrue();
     expectOutcome(
-        sendRetry(env, activation.operationId, env.minter.retryRequiredValue()),
+        sendRetry(env, activation.operationId, grams("1")),
         SccpErrors.NothingToRetry,
     );
     finalizeOk(env, 3, 40, alice);
@@ -780,8 +777,8 @@ get fun `test a mint bounce retains prepaid recovery even when balance cannot fu
     expect(bucketOperation(env, transfer.operationId).phase).toEqual(SCCP_RECOVERY_FAILED);
     expect(isConsumedAt(env, 0)).toBeTrue();
     expect(env.minter.minterFloor()).toEqual(floor);
-    val quote = env.minter.retryRequiredValue();
-    expect(quote > floor).toBeTrue();
+    val quote = env.minter.retryRequiredValue(transfer.operationId);
+    expect(quote > sccpRetryRequiredValue(0)).toBeTrue();
     expect(sendRetry(env, transfer.operationId, quote)).toHaveAllSuccessfulTxs();
     expect(isConsumedAt(env, 0)).toBeFalse();
     expect(minterStorage(env).recovery.load().count).toEqual(0);

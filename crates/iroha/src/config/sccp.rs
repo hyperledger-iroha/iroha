@@ -76,6 +76,9 @@ pub struct SccpClientEndpointsUser {
     /// BNB Smart Chain JSON-RPC URLs.
     #[config(default)]
     pub bsc: Vec<String>,
+    /// Solana JSON-RPC URLs.
+    #[config(default)]
+    pub solana: Vec<String>,
     /// TON liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`.
     #[config(default)]
     pub ton_liteservers: Vec<String>,
@@ -135,7 +138,7 @@ pub struct SccpPinnedDeploymentEntry {
     /// Taira `NetworkId` the deployment belongs to.
     pub network_id: NetworkId,
     /// External profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `ton-testnet-kusd`).
+    /// `ton-testnet-kusd`, `solana-mainnet`).
     pub network: String,
     /// Route revision (at least 1).
     pub revision: u32,
@@ -157,6 +160,15 @@ pub struct SccpPinnedDeploymentEntry {
     /// TON: consumption bucket code.
     #[norito(default)]
     pub bucket_code: Option<SccpTonCodeEntry>,
+    /// Solana: address of the program, in Base58.
+    #[norito(default)]
+    pub program: Option<String>,
+    /// Solana: address of the route account, in Base58.
+    #[norito(default)]
+    pub route: Option<String>,
+    /// Solana: SHA-256 of the program's code without the zeros at its end.
+    #[norito(default)]
+    pub program_hash: Option<String>,
 }
 
 /// One file-only secret-header binding; the secret value is read only by the transport.
@@ -209,6 +221,7 @@ mod tests {
         );
         assert!(user.journal_dir.value().as_os_str().is_empty());
         assert!(user.endpoints.bsc.is_empty());
+        assert!(user.endpoints.solana.is_empty());
         let (caps, default_caps) = (&user.fee_caps, &default.fee_caps);
         assert_eq!(
             [

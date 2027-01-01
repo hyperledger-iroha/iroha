@@ -154,6 +154,36 @@ pub struct SccpTonDeploymentV1 {
     pub bucket_code: SccpTonCodeRefV1,
 }
 
+/// Solana deployment: the final program and its route account (`specs/sccp.md` §5.6).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(no_fast_from_json)]
+#[norito(decode_from_slice)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sccp::deployment::SccpSolanaDeploymentV1")]
+pub struct SccpSolanaDeploymentV1 {
+    /// Address of the program. It owns the route account and every event record.
+    pub program: [u8; 32],
+    /// Address of the route account, which commits to the program and to the route's parameters.
+    pub route: [u8; 32],
+    /// SHA-256 of the program's code without the zeros at its end (reviewed off-chain, §4.14.4).
+    pub program_hash: [u8; 32],
+}
+
 /// Destination contract bound by one route revision (`SccpDeploymentV1`, §4.14.1).
 ///
 /// Family index 1 and the JSON family `tron` belonged to the removed TRON deployment. Both stay
@@ -188,25 +218,30 @@ pub enum SccpDeploymentV1 {
     #[codec(index = 2)]
     #[norito(rename = "ton")]
     Ton(SccpTonDeploymentV1),
+    /// Solana program and route account.
+    #[codec(index = 3)]
+    #[norito(rename = "solana")]
+    Solana(SccpSolanaDeploymentV1),
 }
 
 impl SccpDeploymentV1 {
     /// Return the contract-visible `destination_word` of §3.4.
     ///
     /// EVM: `word(address20)`, twelve zero bytes then the address. TON: the Jetton master's
-    /// account id.
+    /// account id. Solana: the address of the route account.
     #[must_use]
     pub fn destination_word(&self) -> [u8; 32] {
         match self {
             Self::Evm(deployment) => evm_word(&deployment.address),
             Self::Ton(deployment) => deployment.master_account,
+            Self::Solana(deployment) => deployment.route,
         }
     }
 
     /// Return whether this deployment family and address shape fit `network`.
     ///
     /// EVM fits Ethereum and BSC with a nonzero address; TON fits TON with a nonzero account
-    /// id. Nothing fits `sora-taira`.
+    /// id; Solana fits Solana with two different nonzero addresses. Nothing fits `sora-taira`.
     #[must_use]
     pub fn fits_network(&self, network: SccpNetworkV1) -> bool {
         match (self, network) {
@@ -219,6 +254,11 @@ impl SccpDeploymentV1 {
                 | SccpNetworkV1::TonTestnet
                 | SccpNetworkV1::TonTestnetKusd,
             ) => deployment.master_account != [0; 32],
+            (Self::Solana(deployment), SccpNetworkV1::SolanaMainnet) => {
+                deployment.program != [0; 32]
+                    && deployment.route != [0; 32]
+                    && deployment.program != deployment.route
+            }
             _ => false,
         }
     }
@@ -292,13 +332,14 @@ mod tests {
         }
     }
 
-    const NETWORKS: [SccpNetworkV1; 6] = [
+    const NETWORKS: [SccpNetworkV1; 7] = [
         SccpNetworkV1::SoraTaira,
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
         SccpNetworkV1::TonTestnet,
         SccpNetworkV1::TonTestnetKusd,
+        SccpNetworkV1::SolanaMainnet,
     ];
 
     fn code(seed: u8) -> SccpTonCodeRefV1 {
@@ -324,6 +365,14 @@ mod tests {
         })
     }
 
+    fn solana(route: [u8; 32]) -> SccpDeploymentV1 {
+        SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+            program: [0x47; 32],
+            route,
+            program_hash: [0xc1; 32],
+        })
+    }
+
     #[test]
     fn destination_word_vectors() {
         // EVM: the §3.4 control-leaf example destination word, 12 zero bytes then 0x22 × 20.
@@ -339,13 +388,26 @@ mod tests {
         // TON: the Jetton master account id is taken verbatim.
         let master: [u8; 32] = core::array::from_fn(|index| u8::try_from(0xa0 + index).unwrap());
         assert_eq!(ton(master).destination_word(), master);
+
+        // Solana: the address of the route account, not the program's.
+        assert_eq!(solana(master).destination_word(), master);
     }
 
     #[test]
     fn fits_network_matrix() {
         let cases = [
-            (evm([0x22; 20]), [false, true, true, false, false]),
-            (ton([0x33; 32]), [false, false, false, true, true]),
+            (
+                evm([0x22; 20]),
+                [false, true, true, false, false, false, false],
+            ),
+            (
+                ton([0x33; 32]),
+                [false, false, false, true, true, true, false],
+            ),
+            (
+                solana([0x44; 32]),
+                [false, false, false, false, false, false, true],
+            ),
         ];
         for (deployment, fits) in cases {
             for (network, expected) in NETWORKS.into_iter().zip(fits) {
@@ -370,11 +432,16 @@ mod tests {
         let mut last = [0_u8; 32];
         last[31] = 1;
         assert!(ton(last).fits_network(SccpNetworkV1::TonMainnet));
+
+        assert!(solana(last).fits_network(SccpNetworkV1::SolanaMainnet));
+        assert!(!solana([0; 32]).fits_network(SccpNetworkV1::SolanaMainnet));
+        // The route account is no program.
+        assert!(!solana([0x47; 32]).fits_network(SccpNetworkV1::SolanaMainnet));
     }
 
     #[test]
     fn binary_and_json_roundtrip() {
-        for deployment in [evm([0x22; 20]), ton([0x24; 32])] {
+        for deployment in [evm([0x22; 20]), ton([0x24; 32]), solana([0x25; 32])] {
             let encoded = deployment.encode();
             assert_eq!(
                 SccpDeploymentV1::decode_all(&mut encoded.as_slice()).expect("decode"),
@@ -410,7 +477,7 @@ mod tests {
             .find(|key| key.as_str() != "deployment")
             .cloned()
             .expect("tag key");
-        object.insert(tag, norito::json::Value::String("solana".to_owned()));
+        object.insert(tag, norito::json::Value::String("near".to_owned()));
         let hostile = norito::json::to_json(&value).expect("serialize");
         assert!(norito::json::from_json::<SccpDeploymentV1>(&hostile).is_err());
 
@@ -426,7 +493,7 @@ mod tests {
         let hostile = norito::json::to_json(&value).expect("serialize");
         assert!(norito::json::from_json::<SccpEvmDeploymentV1>(&hostile).is_err());
 
-        for unsupported_tag in [3_u32, 4, u32::MAX] {
+        for unsupported_tag in [4_u32, 5, u32::MAX] {
             let mut encoded = unsupported_tag.encode();
             encoded.extend_from_slice(&[0x11; 160]);
             assert!(
@@ -446,6 +513,10 @@ mod tests {
         assert!(SccpDeploymentV1::decode_all(&mut encoded.as_slice()).is_err());
         assert_eq!(evm([0x22; 20]).encode().get(..4), Some(&[0, 0, 0, 0][..]));
         assert_eq!(ton([0x24; 32]).encode().get(..4), Some(&[2, 0, 0, 0][..]));
+        assert_eq!(
+            solana([0x25; 32]).encode().get(..4),
+            Some(&[3, 0, 0, 0][..])
+        );
 
         let mut value = norito::json::to_value(&evm([0x22; 20])).expect("to value");
         value.as_object_mut().expect("object").insert(

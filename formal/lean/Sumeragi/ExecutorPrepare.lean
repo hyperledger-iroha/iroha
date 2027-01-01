@@ -564,12 +564,18 @@ def rustRules : List (String × String) := [
             };
         }"#),
   ("executorPublicationHashes", r#"pub(super) fn publication_hashes(
-        &self,
+        &mut self,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<super::PublicationHashes, iroha_allocation::ChargedBufferError> {
-        let inputs = self.valid.as_ref().network_input_hashes();
-        let mut hashes = ChargedBuffer::new(inputs.len(), budget)?;
-        for hash in inputs {
+        let count = self.valid.as_ref().network_input_hashes().len();
+        let mut hashes = match ChargedBuffer::new(count, budget) {
+            Ok(hashes) => hashes,
+            Err(error) => {
+                drop(self.valid.take_sealed_result());
+                return Err(error);
+            }
+        };
+        for hash in self.valid.as_ref().network_input_hashes() {
             hashes
                 .try_push(hash)
                 .expect("exact sealed network input count");

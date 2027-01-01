@@ -19,6 +19,9 @@ pub const QC_LATENCY_INITIAL: Millis = 250;
 pub const T_RETX_MIN: Millis = 50;
 /// First backoff of an execution retry after `Failed` (§4.2).
 pub const EXEC_RETRY_INITIAL: Millis = 100;
+/// The view-zero build starts `block_time / BUILD_GUARD_DEN` earlier than the longest of the
+/// last three builds needs (§9.1).
+pub const BUILD_GUARD_DEN: u64 = 32;
 /// Nominal network delay `Δ_nom` used by config validation (§9.4).
 pub const DELTA_NOMINAL: Millis = 500;
 /// Nominal local processing delay `δ_nom` used by config validation (§9.4).
@@ -238,6 +241,11 @@ pub fn anchor(
     entered.min(t_prop.unwrap_or(Millis::MAX))
 }
 
+/// Median of three: the third value bounded by the first pair.
+fn median([a, b, c]: [Millis; 3]) -> Millis {
+    a.min(b).max(a.max(b).min(c))
+}
+
 /// EWMA with weight 1/8: `prev + (sample − prev) / 8`, rounded toward `prev`.
 pub fn ewma(prev: Millis, sample: Millis) -> Millis {
     if sample >= prev {
@@ -275,9 +283,18 @@ pub enum StartChange {
     Unchanged,
 }
 
+/// One committed view-zero turn of this node as the leader, both times from its build request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaderTurn {
+    /// To the signed proposal, without the waits that are not work.
+    build: Millis,
+    /// To the local commit.
+    total: Millis,
+}
+
 /// Per-instance pacemaker state (§9): start level, fast-commit streak, the longest execution
-/// of the height and the latency EWMAs. A restart begins at level 0 (safe; only costs
-/// time).
+/// of the height and local timing observations. A restart begins at level 0 with no
+/// pacing history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pacemaker {
     t_base: Millis,
@@ -290,6 +307,13 @@ pub struct Pacemaker {
     last_exec_ms: Option<Millis>,
     latency_ewma: Option<Millis>,
     qc_lat_ewma: Millis,
+    /// First request since the last empty or oversized answer at this height, moved later by
+    /// every wait that is not work. Only pacing reads it: a retry still needs its own request.
+    pub(crate) build_started: Option<Millis>,
+    /// This node's last three successful view-zero turns, newest first.
+    leader_turns: [Option<LeaderTurn>; 3],
+    /// Earliest local time the next block may be created, once its parent is applied (§4.5).
+    floor: Option<Millis>,
     /// ML25: the revision-4.1 raise flag (a view timed out while its proposal was held).
     #[cfg(sumeragi_mutation = "ML25")]
     pub(crate) failed_with_proposal: bool,
@@ -311,6 +335,9 @@ impl Pacemaker {
             last_exec_ms: None,
             latency_ewma: None,
             qc_lat_ewma: QC_LATENCY_INITIAL,
+            build_started: None,
+            leader_turns: [None; 3],
+            floor: None,
             #[cfg(sumeragi_mutation = "ML25")]
             failed_with_proposal: false,
         }
@@ -399,15 +426,91 @@ impl Pacemaker {
         })
     }
 
-    /// `pace = max(0, block_time − latency_ewma)` (0 latency before the first sample).
-    // SPEC: §9.1 gives no initial `latency_ewma`; the first sample initialises it (Appendix E, E24).
+    /// Delay of the view-zero build from height entry while no clock floor is known (§9.1): the
+    /// part of the cadence left after the median of the last three leader turns. The usual time
+    /// from acceptance to commit stands in for a missing turn, and zero before any observation
+    /// (Appendix E, E24). Nothing holds back an early block here, so this has no guard.
     pub fn pace(&self, block_time: Millis) -> Millis {
-        block_time.saturating_sub(self.latency_ewma.unwrap_or(0))
+        let missing = self.latency_ewma.unwrap_or(0);
+        // ML45: charge only the time after acceptance, losing the whole build interval.
+        if cfg!(sumeragi_mutation = "ML45") {
+            return block_time.saturating_sub(missing);
+        }
+        block_time.saturating_sub(median(
+            self.leader_turns
+                .map(|turn| turn.map_or(missing, |turn| turn.total)),
+        ))
     }
 
-    /// `t_propose = t_enter(h, 0) + pace`.
+    /// How long before the clock floor the view-zero build starts (§9.1): the longest of the
+    /// last three build times plus the guard `block_time / 32`, at most `block_time`. The whole
+    /// cadence before the first observation: starting early only costs freshness.
+    pub fn lead(&self, block_time: Millis) -> Millis {
+        let builds = self.leader_turns.iter().flatten().map(|turn| turn.build);
+        let Some(longest) = builds.max() else {
+            return block_time;
+        };
+        // ML46: no guard, so every build longer than the last three leaves late.
+        let guard = if cfg!(sumeragi_mutation = "ML46") {
+            0
+        } else {
+            block_time / BUILD_GUARD_DEN
+        };
+        longest.saturating_add(guard).min(block_time)
+    }
+
+    /// `t_propose`: `lead` before the clock floor, within `[t_enter, t_enter + block_time]`, or
+    /// `t_enter + pace` while no floor is known.
     pub fn propose_time(&self, t_enter: Millis, block_time: Millis) -> Millis {
-        t_enter.saturating_add(self.pace(block_time))
+        match self.floor {
+            Some(floor) => floor
+                .saturating_sub(self.lead(block_time))
+                .clamp(t_enter, t_enter.saturating_add(block_time)),
+            None => t_enter.saturating_add(self.pace(block_time)),
+        }
+    }
+
+    /// The parent was applied at `now` and its child may be created from `floor` on. A build
+    /// requested earlier could only wait for that parent, so its work starts now.
+    pub(crate) fn aim(&mut self, now: Millis, floor: Millis) {
+        self.floor = Some(floor);
+        if let Some(started) = &mut self.build_started {
+            *started = now.max(*started);
+        }
+    }
+
+    /// Start measuring a fresh request and supply its unchanged execution hint (§6.10).
+    /// A deadline alone does not end the work. A late completion can wake a new
+    /// request that reuses the retained payload, so charge the whole local interval.
+    pub(crate) fn begin_build(&mut self, now: Millis, e_max: Millis) -> Millis {
+        self.build_started.get_or_insert(now);
+        self.exec_budget(e_max)
+    }
+
+    /// Leave `waited` out of the running build time: the finished work only waited for the
+    /// clock floor. Counting it would lengthen the next lead, which lengthens the wait again.
+    pub(crate) fn exclude_wait(&mut self, waited: Millis) {
+        // ML47: the wait counts as work and the lead grows to the whole cadence.
+        if cfg!(sumeragi_mutation = "ML47") {
+            return;
+        }
+        if let Some(started) = &mut self.build_started {
+            *started = started.saturating_add(waited);
+        }
+    }
+
+    /// This node's own view-zero proposal, sent at `sent`, committed at `now`. A recovered
+    /// reservation has no start and leaves no observation.
+    pub(crate) fn record_leader_commit(&mut self, sent: Millis, now: Millis, block_time: Millis) {
+        if let Some(started) = self.build_started.take() {
+            let since_start = |time: Millis| time.saturating_sub(started).min(block_time);
+            let turn = LeaderTurn {
+                build: since_start(sent),
+                total: since_start(now),
+            };
+            let [latest, previous, _] = self.leader_turns;
+            self.leader_turns = [Some(turn), latest, previous];
+        }
     }
 
     /// `exec_budget = min(e_max, φ · T_base / 2)`: independent of the level, so a leader at a
@@ -420,7 +523,7 @@ impl Pacemaker {
         e_max.min(base.saturating_mul(PHI_NUM) / PHI_DEN / 2)
     }
 
-    /// Record `t_commit(h) − t_proposal_received(h)`.
+    /// Record `t_commit(h) − t_prop(h)`. Core caps the interval at the cadence of `h`.
     pub fn record_commit_latency(&mut self, sample: Millis) {
         self.latency_ewma = Some(self.latency_ewma.map_or(sample, |prev| ewma(prev, sample)));
     }
@@ -467,6 +570,8 @@ impl Pacemaker {
         #[cfg(sumeragi_mutation = "ML25")]
         let failed = std::mem::take(&mut self.failed_with_proposal);
         self.last_exec_ms = None;
+        self.build_started = None;
+        self.floor = None;
         if slow_exec || slow_view || failed {
             self.start_level = self.start_level.saturating_add(1).min(self.start_cap);
             self.fast_streak = 0;
@@ -762,6 +867,151 @@ mod tests {
         assert_eq!(pm.start_level(), 1);
         assert_eq!(pm.exec_budget(4_000), 500, "level-independent");
         assert_eq!(pm.exec_budget(100), 100);
+    }
+
+    /// One own view-zero turn: `build` ms of work, then 300 ms until the commit.
+    fn own_turn(pm: &mut Pacemaker, build: Millis) {
+        pm.begin_build(10_000, 4_000);
+        pm.record_leader_commit(10_000 + build, 10_300 + build, 1_000);
+        pm.on_commit(0, None);
+    }
+
+    #[test]
+    fn median_of_three_ignores_the_order() {
+        for values in [
+            [1, 2, 3],
+            [2, 1, 3],
+            [3, 1, 2],
+            [2, 3, 1],
+            [2, 9, 2],
+            [0, 2, 2],
+        ] {
+            assert_eq!(median(values), 2, "{values:?}");
+        }
+    }
+
+    /// Follower observations fill absent slots and a single stall cannot replace two
+    /// good turns. Both the interval and the absolute wakeup saturate at their limits.
+    #[test]
+    fn leader_pace_survives_rotation_and_bounds_an_outlier() {
+        let local = LocalParams::default();
+        let mut pm = Pacemaker::new(&local, local.t_max);
+        pm.record_commit_latency(300);
+        // One local turn cannot dominate the two missing ones.
+        assert_eq!(pm.begin_build(100, 4_000), pm.exec_budget(4_000));
+        pm.record_leader_commit(260, 560, 1_000);
+        pm.on_commit(0, Some(300));
+        assert_eq!(pm.pace(1_000), 700);
+        for _ in 0..3 {
+            pm.record_commit_latency(280);
+            pm.on_commit(0, Some(280));
+        }
+        let turn = |build, total| Some(LeaderTurn { build, total });
+        assert_eq!(pm.leader_turns, [turn(160, 460), None, None]);
+        own_turn(&mut pm, 160);
+        assert_eq!(pm.propose_time(5_000, 1_000), 5_540);
+        pm.begin_build(8_100, 4_000);
+        pm.record_leader_commit(8_300, Millis::MAX, 1_000);
+        assert_eq!(
+            pm.leader_turns,
+            [turn(200, 1_000), turn(160, 460), turn(160, 460)]
+        );
+        assert_eq!(pm.pace(1_000), 540);
+        assert_eq!(pm.pace(400), 0);
+        assert_eq!(pm.propose_time(Millis::MAX - 1, 1_000), Millis::MAX);
+    }
+
+    /// Check adjustment in both directions, an abandoned height and cold recovery.
+    #[test]
+    fn only_live_builds_contribute_and_two_new_turns_replace_old_costs() {
+        let local = LocalParams::default();
+        let mut pm = Pacemaker::new(&local, local.t_max);
+        pm.begin_build(100, 4_000);
+        pm.on_commit(1, None);
+        pm.record_leader_commit(900, 950, 1_000);
+        assert_eq!(pm.leader_turns, [None; 3]);
+        for (start, elapsed, pace) in [
+            (1_000, 500, 1_000),
+            (2_000, 500, 500),
+            (3_000, 800, 500),
+            (4_000, 800, 200),
+            (5_000, 200, 200),
+            (6_000, 200, 800),
+        ] {
+            pm.begin_build(start, 4_000);
+            pm.record_leader_commit(start + 100, start + elapsed, 1_000);
+            pm.on_commit(0, None);
+            assert_eq!(pm.pace(1_000), pace);
+        }
+        let mut restarted = Pacemaker::new(&local, local.t_max);
+        restarted.record_leader_commit(9_000, 10_000, 1_000);
+        assert_eq!(restarted.pace(1_000), 1_000);
+    }
+
+    /// §9.1 (ML46): with a known clock floor the build starts the longest of the last three
+    /// build times plus 1/32 of the cadence earlier, never outside `[t_enter, t_enter + B]`.
+    #[test]
+    fn det_l46_the_build_starts_ahead_of_the_floor() {
+        let local = LocalParams::default();
+        let mut pm = Pacemaker::new(&local, local.t_max);
+        assert_eq!(pm.lead(1_000), 1_000, "nothing observed: start at once");
+        for build in [90, 160, 110] {
+            own_turn(&mut pm, build);
+        }
+        assert_eq!(
+            pm.lead(1_000),
+            160 + 31,
+            "a build must start a guard ahead of the longest recent one"
+        );
+        assert_eq!(pm.lead(150), 150, "at most the cadence");
+        let unaimed = 6_000 - 110 - 300;
+        assert_eq!(pm.propose_time(5_000, 1_000), unaimed, "no floor yet");
+        pm.aim(5_000, 5_700);
+        assert_eq!(pm.propose_time(5_000, 1_000), 5_700 - 191);
+        // A floor that is near, past or far ahead keeps the start within one cadence of entry.
+        for (floor, start) in [(5_100, 5_000), (0, 5_000), (90_000, 6_000)] {
+            pm.aim(5_000, floor);
+            assert_eq!(pm.propose_time(5_000, 1_000), start);
+        }
+        // The floor belongs to one height; the observations stay.
+        pm.on_commit(0, None);
+        assert_eq!(pm.propose_time(5_000, 1_000), unaimed);
+        // The long build leaves after three newer turns.
+        own_turn(&mut pm, 100);
+        assert_eq!(pm.lead(1_000), 160 + 31);
+        own_turn(&mut pm, 100);
+        assert_eq!(pm.lead(1_000), 110 + 31);
+    }
+
+    /// §9.1 (ML47): a wait for the applied parent or for the clock floor is not build time, so
+    /// starting early never makes the next start earlier.
+    #[test]
+    fn det_l47_waiting_for_the_floor_is_not_build_time() {
+        let local = LocalParams::default();
+        let mut pm = Pacemaker::new(&local, local.t_max);
+        for turn in 1..=20_u64 {
+            let (enter, floor) = (turn * 1_000, turn * 1_000 + 800);
+            pm.aim(enter, floor);
+            let start = pm.propose_time(enter, 1_000);
+            pm.begin_build(start, 4_000);
+            // 80 ms of work, a wait for the floor, then 40 ms of encoding and signing.
+            pm.exclude_wait(floor - (start + 80));
+            pm.record_leader_commit(floor + 40, floor + 340, 1_000);
+            pm.on_commit(0, None);
+            assert_eq!(
+                pm.lead(1_000),
+                120 + 31,
+                "a wait for the clock floor must not count as build time"
+            );
+        }
+        // A request made before the parent was applied starts to count when it is.
+        pm.begin_build(50_000, 4_000);
+        pm.aim(50_300, 50_350);
+        pm.record_leader_commit(50_420, 50_720, 1_000);
+        assert_eq!(pm.lead(1_000), 120 + 31);
+        // Without a running build there is nothing to correct.
+        pm.exclude_wait(500);
+        assert_eq!(pm.build_started, None);
     }
 
     #[test]

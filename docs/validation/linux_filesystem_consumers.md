@@ -100,8 +100,8 @@ Both real Kubo publication/restart/tamper controls passed on the final Node
 image: 2 passed, no failures or ignores. They explicitly run with
 `SORAFS_RUN_KUBO_INTEGRATION=1`, `SORAFS_KUBO_BIN` and
 `test --locked -p sorafs_node --lib governance_service::tests::real_kubo_publication_ -- --ignored --nocapture --test-threads=1`.
-Kubo 0.42.0 follows the pin in
-[the workflow](../../.github/workflows/sorafs-governance-dag-kubo.yml).
+Kubo 0.42.0 followed the pin in that source's workflow. Kubo, its workflow and
+these two tests have since been removed.
 The official GitHub release mirror supplied the archive after the primary
 distribution endpoint timed out; its SHA-512 matches the workflow pin.
 `kubo-tool.json` retains the URL, complete archive checksum and executable hash.

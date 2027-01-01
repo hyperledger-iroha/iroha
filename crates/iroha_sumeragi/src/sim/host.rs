@@ -327,6 +327,11 @@ pub trait Host {
     fn deliver(&mut self, event: Event);
     /// Whether an input is queued.
     fn has_input(&self) -> bool;
+    /// Height and payload size of a manifest at the front of the fake priority driver.
+    /// Hosts with their own scheduler make their own dispatch decisions.
+    fn next_manifest(&self) -> Option<(u64, u32)> {
+        None
+    }
     /// The next input to handle at local time `now`: the due `Tick` first (O5), then the queued
     /// inputs by priority. `None` if there is nothing to do.
     fn next_input(&mut self, now: Millis) -> Option<Event>;
@@ -348,6 +353,12 @@ pub trait Host {
     fn held(&self) -> Vec<Action>;
     /// Messages dropped by the ingress bounds (O6).
     fn ingress_drops(&self) -> u64;
+    /// The parent of the block at `height` was applied at local time `now`; its child may be
+    /// created from the local time `floor` on ([`Core::aim_proposal`]). Default: ignored.
+    fn proposal_floor(&mut self, _now: Millis, _height: u64, _floor: Millis) {}
+    /// The finished build of `height` only waited `waited` ms for that floor
+    /// ([`Core::exclude_build_wait`]). Default: ignored.
+    fn build_waited(&mut self, _height: u64, _waited: Millis) {}
     /// Whether the host schedules its own persistence, execution, apply and building over the
     /// world's devices: the world then performs only its [`Op`]s and never calls
     /// [`Host::persisting`], [`Host::gate`] or [`Host::durable`]. Default: `false`.
@@ -432,6 +443,10 @@ impl Host for FakeHost {
         !self.lanes.is_empty()
     }
 
+    fn next_manifest(&self) -> Option<(u64, u32)> {
+        self.lanes.next_manifest()
+    }
+
     fn next_input(&mut self, now: Millis) -> Option<Event> {
         let core = self.core.as_ref()?;
         let tick_first = !self.lanes.fifo || self.lanes.is_empty();
@@ -473,6 +488,18 @@ impl Host for FakeHost {
 
     fn ingress_drops(&self) -> u64 {
         self.lanes.dropped
+    }
+
+    fn proposal_floor(&mut self, now: Millis, height: u64, floor: Millis) {
+        if let Some(core) = &mut self.core {
+            core.aim_proposal(now, height, floor);
+        }
+    }
+
+    fn build_waited(&mut self, height: u64, waited: Millis) {
+        if let Some(core) = &mut self.core {
+            core.exclude_build_wait(height, waited);
+        }
     }
 }
 

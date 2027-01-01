@@ -188,6 +188,8 @@ structure State where
   /-- Original committed parameters before any same-block change. -/
   parentNpos : Except Err (Option Npos)
   cadenceMs : Nat
+  /-- Epoch length of the committed schedule. Every root has one, with or without an NPoS parameter. -/
+  epochBlocks : Nat
   /-- Canonical metadata projection. Missing both fields closes nominations.
   A limit without commission or a malformed unsigned field fails decoding. -/
   terms : Nat → Except Err (Option DelegationContract)

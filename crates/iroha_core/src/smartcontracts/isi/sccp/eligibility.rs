@@ -123,7 +123,8 @@ impl<W: WorldReadOnly + ?Sized> EligibilityRead for Current<'_, W> {
         cap: u128,
         amount: u128,
     ) -> bool {
-        super::risk::permits(
+        super::risk::permits_on(
+            key.0,
             super::risk::get(self.0, key),
             *store::liability_clock::get(self.0),
             super::risk::release_time(id, |key| self.0.sccp_release_at().get(key).copied()),
@@ -243,7 +244,8 @@ macro_rules! parent_read {
                     .get_before_block(&iroha_data_model::sccp::risk::risk_key(key.0, key.1))
                     .copied()
                     .unwrap_or_default();
-                super::risk::permits(
+                super::risk::permits_on(
+                    key.0,
                     risk,
                     *self.0.sccp_liability_clock.get_before_block(),
                     super::risk::release_time(id, |key| {

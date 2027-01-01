@@ -16199,6 +16199,35 @@
    ]
   },
   {
+   "id": "deploy.taira_ram_lfe_settings",
+   "role": "consumer",
+   "summary": "Routine Taira updater step that installs the operator's root-private RAM-LFE program table in every validator config. It moves the table and evaluates nothing.",
+   "component": "iroha_cli",
+   "tasks": ["R.6"],
+   "files": [
+    {"path": "crates/iroha_cli/src/taira_validator_config_retirement.rs", "patterns": ["ram_lfe"], "cfg": ["unix"]},
+    {"path": "crates/iroha_cli/src/taira_validator_config_retirement_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test", "unix"], "test_only": true},
+    {"path": "scripts/taira_update_guest.py", "patterns": ["ram_lfe"]}
+   ]
+  },
+  {
+   "id": "deploy.taira_fhe_governor",
+   "role": "consumer",
+   "summary": "Genesis seating that grants one account the scoped permission to govern one Taira FHE policy, and the deployment scripts that pass its public key.",
+   "component": "iroha_cli",
+   "tasks": ["C.6", "C.7", "C.9"],
+   "files": [
+    {"path": "crates/iroha_cli/src/deployment_genesis_fixture.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_cli/src/taira_parliament_seating.rs", "patterns": ["bfv", "fhe"]},
+    {"path": "crates/iroha_cli/src/taira_parliament_seating_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "scripts/deploy_taira.py", "patterns": ["fhe"]},
+    {"path": "scripts/taira_deploy_genesis.py", "patterns": ["fhe"]},
+    {"path": "scripts/taira_deploy_host.py", "patterns": ["fhe"]},
+    {"path": "scripts/tests/deploy_taira_test.py", "patterns": ["fhe"], "test_only": true},
+    {"path": "scripts/tests/taira_deploy_genesis_test.py", "patterns": ["fhe"], "test_only": true}
+   ]
+  },
+  {
    "id": "bridge.identifier_receipts",
    "component": "connect_norito_bridge",
    "role": "consumer",

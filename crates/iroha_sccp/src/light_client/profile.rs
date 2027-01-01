@@ -7,8 +7,10 @@
 //!
 //! **Versions.** Each network's profiles are append-only and numbered from 1: version `v` is
 //! element `v − 1` of [`ETHEREUM_MAINNET_VERSIONS`], [`BSC_MAINNET_VERSIONS`],
-//! [`TON_MAINNET_VERSIONS`] or [`TON_TESTNET_VERSIONS`], and a release only ever appends a version, never edits one.
-//! Version 1 ([`GENESIS_PROFILE_VERSION`]) is active from genesis. A later version (a
+//! [`TON_MAINNET_VERSIONS`], [`TON_TESTNET_VERSIONS`] or [`SOLANA_MAINNET_VERSIONS`], and a
+//! release only ever appends a version, never edits one. Version 1
+//! ([`GENESIS_PROFILE_VERSION`]) is active from genesis, except for a network with attested
+//! events: it has no active profile until its version 1 is activated. A later version (a
 //! source-chain hard fork or a `supported_until` extension) becomes active only when the
 //! root has selected its native verifier through a governed, validator-attested runtime
 //! change set and Parliament enacts `ActivateLightClientProfile` with its
@@ -27,6 +29,10 @@ use core::fmt;
 
 use iroha_data_model::bridge::SccpNetworkV1;
 
+use super::{
+    SccpLcError,
+    solana::{SOLANA_MAINNET_VERSIONS, SolanaChainProfileV1},
+};
 use crate::{
     ethereum_native::{
         EthereumLightClientError, FINALITY_PARTICIPANT_THRESHOLD, ForkActivation, ForkSchedule,
@@ -519,6 +525,8 @@ pub struct SccpChainProfilesV1 {
     pub ton: TonChainProfileV1,
     /// TON testnet.
     pub ton_testnet: TonChainProfileV1,
+    /// Solana mainnet, once a version is active.
+    pub solana: Option<SolanaChainProfileV1>,
 }
 
 /// Version 1 of every network: the profiles active from genesis.
@@ -527,6 +535,7 @@ pub const GENESIS_PROFILES: SccpChainProfilesV1 = SccpChainProfilesV1 {
     bsc: BSC_MAINNET_VERSIONS[0],
     ton: TON_MAINNET_VERSIONS[0],
     ton_testnet: TON_TESTNET_VERSIONS[0],
+    solana: None,
 };
 
 /// The newest compiled version of every network.
@@ -535,6 +544,7 @@ pub const LATEST_PROFILES: SccpChainProfilesV1 = SccpChainProfilesV1 {
     bsc: BSC_MAINNET_VERSIONS[BSC_MAINNET_VERSIONS.len() - 1],
     ton: TON_MAINNET_VERSIONS[TON_MAINNET_VERSIONS.len() - 1],
     ton_testnet: TON_TESTNET_VERSIONS[TON_TESTNET_VERSIONS.len() - 1],
+    solana: Some(SOLANA_MAINNET_VERSIONS[SOLANA_MAINNET_VERSIONS.len() - 1]),
 };
 
 impl SccpChainProfilesV1 {
@@ -547,6 +557,17 @@ impl SccpChainProfilesV1 {
             _ => return None,
         };
         (profile.network() == network).then_some(profile)
+    }
+
+    /// The active Solana profile.
+    ///
+    /// # Errors
+    ///
+    /// [`SccpLcError::UnsupportedNetwork`] while no version is active.
+    pub fn solana(&self) -> Result<&SolanaChainProfileV1, SccpLcError> {
+        self.solana.as_ref().ok_or(SccpLcError::UnsupportedNetwork(
+            SccpNetworkV1::SolanaMainnet,
+        ))
     }
 
     /// Version 1 of every network ([`GENESIS_PROFILES`]).
@@ -572,6 +593,10 @@ impl SccpChainProfilesV1 {
             SccpNetworkV1::BscMainnet => self.bsc.supported_until_ms.checked_add(1),
             SccpNetworkV1::TonMainnet => self.ton.supported_until_ms.checked_add(1),
             SccpNetworkV1::TonTestnet => self.ton_testnet.supported_until_ms.checked_add(1),
+            SccpNetworkV1::SolanaMainnet => match self.solana {
+                Some(profile) => profile.supported_until_ms.checked_add(1),
+                None => None,
+            },
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
@@ -587,6 +612,13 @@ impl SccpChainProfilesV1 {
     #[must_use]
     pub const fn with_bsc(mut self, bsc: BscChainProfileV1) -> Self {
         self.bsc = bsc;
+        self
+    }
+
+    /// The same profiles with `solana` active.
+    #[must_use]
+    pub const fn with_solana(mut self, solana: SolanaChainProfileV1) -> Self {
+        self.solana = Some(solana);
         self
     }
 
@@ -618,10 +650,13 @@ pub struct SccpLcProfileCatalogV1<'a> {
     pub ton: &'a [TonChainProfileV1],
     /// TON testnet versions.
     pub ton_testnet: &'a [TonChainProfileV1],
+    /// Solana mainnet versions.
+    pub solana: &'a [SolanaChainProfileV1],
 }
 
 /// The profile versions compiled into this release.
 pub const COMPILED_CATALOG: SccpLcProfileCatalogV1<'static> = SccpLcProfileCatalogV1 {
+    solana: SOLANA_MAINNET_VERSIONS,
     ethereum: ETHEREUM_MAINNET_VERSIONS,
     bsc: BSC_MAINNET_VERSIONS,
     ton: TON_MAINNET_VERSIONS,
@@ -654,6 +689,7 @@ impl SccpLcProfileCatalogV1<'_> {
             SccpNetworkV1::BscMainnet => newest(self.bsc.len()),
             SccpNetworkV1::TonMainnet => newest(self.ton.len()),
             SccpNetworkV1::TonTestnet => newest(self.ton_testnet.len()),
+            SccpNetworkV1::SolanaMainnet => newest(self.solana.len()),
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => 0,
         }
     }
@@ -675,12 +711,15 @@ impl SccpLcProfileCatalogV1<'_> {
             SccpNetworkV1::TonTestnet => {
                 at_version(self.ton_testnet, version).map(|profile| profile.profile_hash())
             }
+            SccpNetworkV1::SolanaMainnet => {
+                at_version(self.solana, version).map(|profile| profile.profile_hash())
+            }
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
 
-    /// Version 1 of every network with its hash: the active selection of a state that records
-    /// no activation. A catalog without version 1 of a network yields a zero hash, which
+    /// Version 1 of every network with its hash, and none for Solana: the active selection of
+    /// a state that records no activation. A catalog without version 1 of a network yields a zero hash, which
     /// [`Self::resolve`] refuses.
     #[must_use]
     pub fn genesis(&self) -> SccpLcActiveProfilesV1 {
@@ -695,6 +734,7 @@ impl SccpLcProfileCatalogV1<'_> {
             bsc: genesis(SccpNetworkV1::BscMainnet),
             ton: genesis(SccpNetworkV1::TonMainnet),
             ton_testnet: genesis(SccpNetworkV1::TonTestnet),
+            solana: None,
         }
     }
 
@@ -769,17 +809,29 @@ impl SccpLcProfileCatalogV1<'_> {
                 active.ton_testnet,
                 TonChainProfileV1::profile_hash,
             )?,
+            solana: active
+                .solana
+                .map(|profile| {
+                    pick(
+                        self.solana,
+                        SccpNetworkV1::SolanaMainnet,
+                        profile,
+                        SolanaChainProfileV1::profile_hash,
+                    )
+                })
+                .transpose()?,
         })
     }
 }
 
 /// The external networks that carry a light-client profile, in the order the active-profile
 /// hash commits them.
-pub const SCCP_LC_PROFILE_NETWORKS_V1: [SccpNetworkV1; 4] = [
+pub const SCCP_LC_PROFILE_NETWORKS_V1: [SccpNetworkV1; 5] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
     SccpNetworkV1::TonTestnet,
+    SccpNetworkV1::SolanaMainnet,
 ];
 
 /// One network's active profile: its version and the hash world state recorded for it.
@@ -802,10 +854,13 @@ pub struct SccpLcActiveProfilesV1 {
     pub ton: SccpLcProfileRefV1,
     /// TON testnet.
     pub ton_testnet: SccpLcProfileRefV1,
+    /// Solana mainnet, once a version is active.
+    pub solana: Option<SccpLcProfileRefV1>,
 }
 
 impl SccpLcActiveProfilesV1 {
-    /// The active profile of `network` (`None` for Taira, which has none).
+    /// The active profile of `network` (`None` for Taira, which has none, and for Solana until
+    /// a version is activated).
     #[must_use]
     pub const fn get(&self, network: SccpNetworkV1) -> Option<SccpLcProfileRefV1> {
         match network {
@@ -813,6 +868,7 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::BscMainnet => Some(self.bsc),
             SccpNetworkV1::TonMainnet => Some(self.ton),
             SccpNetworkV1::TonTestnet => Some(self.ton_testnet),
+            SccpNetworkV1::SolanaMainnet => self.solana,
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
@@ -825,13 +881,15 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::BscMainnet => self.bsc = profile,
             SccpNetworkV1::TonMainnet => self.ton = profile,
             SccpNetworkV1::TonTestnet => self.ton_testnet = profile,
+            SccpNetworkV1::SolanaMainnet => self.solana = Some(profile),
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {}
         }
         self
     }
 
     /// Keccak-256 commitment to the active version and profile hash of every network, in
-    /// network order: the SCCP light-client input of the confidential feature digest.
+    /// network order: the SCCP light-client input of the confidential feature digest. A network
+    /// without an active profile adds nothing.
     ///
     /// It depends only on the selection, so compiling a version that is not active leaves it
     /// unchanged.
@@ -901,7 +959,7 @@ impl std::error::Error for SccpLcProfileUnavailableV1 {}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::solana::SOLANA_MAINNET, *};
     use crate::ethereum_native::EthereumFork;
 
     #[test]
@@ -1057,12 +1115,21 @@ mod tests {
         TON_MAINNET,
         TON_MAINNET.with_supported_until_ms(TON_MAINNET_SUPPORTED_UNTIL_MS + 1),
     ];
+    /// Solana versions of a later release that appends version 2.
+    const EXTENDED_SOLANA: [SolanaChainProfileV1; 2] = [
+        SOLANA_MAINNET,
+        SolanaChainProfileV1 {
+            supported_until_ms: SOLANA_MAINNET.supported_until_ms + 1,
+            ..SOLANA_MAINNET
+        },
+    ];
     /// A later release: version 2 of every network appended to the compiled versions.
     const EXTENDED: SccpLcProfileCatalogV1<'static> = SccpLcProfileCatalogV1 {
         ethereum: &EXTENDED_ETHEREUM,
         bsc: &EXTENDED_BSC,
         ton: &EXTENDED_TON,
         ton_testnet: TON_TESTNET_VERSIONS,
+        solana: &EXTENDED_SOLANA,
     };
 
     #[test]
@@ -1166,7 +1233,12 @@ mod tests {
             compiled.profile_hash(SccpNetworkV1::EthereumMainnet, 1),
             Some(ETHEREUM_MAINNET.profile_hash())
         );
-        assert_eq!(GENESIS_PROFILES.with_ton(TON_TESTNET_V2), LATEST_PROFILES);
+        assert_eq!(
+            GENESIS_PROFILES
+                .with_ton(TON_TESTNET_V2)
+                .with_solana(SOLANA_MAINNET),
+            LATEST_PROFILES
+        );
         assert_eq!(*SccpChainProfilesV1::latest(), LATEST_PROFILES);
         assert_eq!(compiled.resolve(&compiled.genesis()), Ok(GENESIS_PROFILES));
 
@@ -1212,6 +1284,44 @@ mod tests {
             SccpLcProfileRefV1 { version: 3, ..v2 },
         );
         assert_ne!(renumbered.policy_hash(), activated.policy_hash());
+    }
+
+    #[test]
+    fn solana_changes_nothing_until_its_first_version_is_activated() {
+        let network = SccpNetworkV1::SolanaMainnet;
+        let compiled = SccpLcProfileCatalogV1::compiled();
+        let genesis = compiled.genesis();
+        assert_eq!(genesis.get(network), None);
+        assert_eq!(
+            GENESIS_PROFILES.solana(),
+            Err(SccpLcError::UnsupportedNetwork(network))
+        );
+        assert_eq!(GENESIS_PROFILES.supported_until_ms(network), None);
+        // The digest covers the other networks alone, as it did before Solana existed.
+        let mut bytes = Vec::new();
+        for profile in [
+            genesis.ethereum,
+            genesis.bsc,
+            genesis.ton,
+            genesis.ton_testnet,
+        ] {
+            bytes.extend_from_slice(&profile.version.to_be_bytes());
+            bytes.extend_from_slice(&profile.profile_hash);
+        }
+        let before = keccak256(&[b"SCCP/LC/ACTIVE_PROFILES/V1", &bytes]);
+        assert_eq!(genesis.policy_hash(), before);
+        let first = SccpLcProfileRefV1 {
+            version: 1,
+            profile_hash: SOLANA_MAINNET.profile_hash(),
+        };
+        let active = genesis.with(network, first);
+        assert_ne!(active.policy_hash(), before);
+        let profiles = compiled.resolve(&active).expect("version 1 is compiled");
+        assert_eq!(profiles.solana(), Ok(&SOLANA_MAINNET));
+        assert_eq!(
+            profiles.supported_until_ms(network),
+            Some(SOLANA_MAINNET.supported_until_ms + 1)
+        );
     }
 
     #[test]

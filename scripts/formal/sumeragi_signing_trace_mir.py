@@ -114,6 +114,9 @@ DYNAMIC_CALLEES = {
     ("record_vote", "<dyn Signer as Signer>::sign_prepare"),
     ("send_proposal::{closure#7}", "<dyn Signer as Signer>::sign_proposal"),
     ("on_echo", "<dyn crypto::Crypto as crypto::Crypto>::verify"),
+    # The author hashes the admitted payload before reserving the proposal.
+    # The own-proposal translator checks the exact receiver and payload borrow.
+    ("request_authoring", "<dyn crypto::Crypto as crypto::Crypto>::hash_payload"),
 }
 
 # The tracked state: every write or mutable loan of it is a signer write.

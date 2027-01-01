@@ -34,6 +34,13 @@ static SCRATCH: LazyLock<AllocationBudget> =
 const HISTORY: usize = 256;
 pub(in crate::state) const WINDOW: usize = 1_024;
 
+/// Length of the next ordinary chunk after one that led to no payment run.
+pub(in crate::state) fn next_chunk(current: usize) -> usize {
+    (2 * current).min(WINDOW)
+}
+
+pub(in crate::state) mod run;
+
 /// Only one fresh observation of a window's already-executed prefix is allowed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::state) enum Pass {
@@ -386,10 +393,14 @@ impl Payment {
     }
 
     fn execute(&mut self, templates: &[Resolved]) {
+        self.steps = self.commitments(&templates[self.index]);
+    }
+
+    /// Commit both effects in order and measure each canonical frame.
+    fn commitments(&self, template: &Resolved) -> Option<[(Commitment, usize); 2]> {
         if !norito::core::unmetered_encode_root() {
-            return;
+            return None;
         }
-        let template = &templates[self.index];
         let mut journal = Commitment::new(self.context);
         let mut append = |i: usize| {
             let len = journal
@@ -402,7 +413,8 @@ impl Payment {
                 .ok()??;
             Some((journal, len))
         };
-        self.steps = append(0).zip(append(1)).map(|(a, b)| [a, b]);
+        let first = append(0)?;
+        Some([first, append(1)?])
     }
 
     fn checked(
@@ -667,7 +679,7 @@ impl StateBlock<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use iroha_crypto::HashOf;
     use iroha_data_model::{
@@ -682,7 +694,8 @@ mod tests {
 
     use iroha_data_model::fastpq::FastpqExecutionEffectV1 as Effect;
 
-    fn pair() -> FastpqExecutionEffectsV1 {
+    /// One whole-unit payment, also used by the witness replay controls.
+    pub(in crate::state::fastpq_quantity_capture) fn pair() -> FastpqExecutionEffectsV1 {
         let context = FastpqExecutionEffectContextV1 {
             source: FastpqSourceStatementContextV1 {
                 network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
@@ -922,6 +935,14 @@ mod tests {
         }));
         assert!(failure.is_err());
         assert_eq!(scratch.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn ordinary_chunks_double_up_to_one_window() {
+        let sizes: Vec<_> = std::iter::successors(Some(32), |&size| Some(next_chunk(size)))
+            .take(7)
+            .collect();
+        assert_eq!(sizes, [32, 64, 128, 256, 512, WINDOW, WINDOW]);
     }
 
     #[test]

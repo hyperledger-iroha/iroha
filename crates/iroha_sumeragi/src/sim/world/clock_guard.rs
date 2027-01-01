@@ -19,6 +19,8 @@
 //! signs, preserving certified re-proposal exemptions. Custom/AMX inputs without creation metadata
 //! explicitly have no creation floor. The stamp models the builder's additional
 //! transaction-time floor; Byzantine leads may violate either deterministic floors or CT1/CT5.
+//! With `early_builds` an honest builder instead works ahead of the floor and holds the finished
+//! payload until it, as the native builder does, and the host learns every floor (§9.1).
 //! These toy application records do not change the sans-IO protocol or clock-disabled worlds.
 
 use super::*;
@@ -168,6 +170,8 @@ pub struct GuardState {
     pub due_work_max_lag_ms: Millis,
     /// Current wall offset of every machine, relative to its monotonic clock.
     pub wall_offsets: Vec<i64>,
+    /// Honest builders work ahead of the clock floor.
+    early_builds: bool,
     /// Builder leads of every machine (cycled per build).
     leads: Vec<Vec<i64>>,
     /// Shared only with admissions issued by this event owner.
@@ -181,6 +185,14 @@ pub struct GuardState {
     /// Due-work blocks already checked at their first genuine honest Prepare; later
     /// certified re-proposals and commits need not still be fresh (§4.5).
     first_due_prepares: BTreeSet<(usize, Hash32)>,
+}
+
+/// A payload finished ahead of its clock floor. Its bytes, and so its time, never change.
+pub(super) struct HeldBuild {
+    source: crate::api::ControlWitnessContext,
+    payload: crate::availability::PayloadBytes,
+    /// Local time since which it only waits; `None` without a wait, or once it was reported.
+    since: Option<Millis>,
 }
 
 impl GuardState {
@@ -198,6 +210,7 @@ impl GuardState {
             wall_offsets: (0..machines)
                 .map(|m| config.wall_offsets.get(m).copied().unwrap_or(0))
                 .collect(),
+            early_builds: config.early_builds,
             leads,
             signing_walls: (0..machines).map(|_| Arc::new(AtomicI64::new(0))).collect(),
             builds: vec![0; machines],
@@ -386,17 +399,25 @@ impl World {
         }
         let m = self.replicas[r].machine;
         if let Some(payload) = payload {
-            if self.clock_guard.is_some()
+            let waits = self.clock_guard.is_some()
                 && !self.machines[m].byz
                 && !cfg!(sumeragi_mutation = "MS69")
                 && block_time(payload.as_slice())
-                    .is_some_and(|time| self.wall_ms(m) < i64::try_from(time).unwrap_or(i64::MAX))
-            {
+                    .is_some_and(|time| self.wall_ms(m) < i64::try_from(time).unwrap_or(i64::MAX));
+            self.hold_early_build(r, &payload, waits);
+            if waits {
                 self.replicas[r].completed_build = Some((req, payload));
                 self.schedule_completed_clock_ready(r, req);
                 return;
             }
             self.publish_built_payload(r, req, Some(payload));
+            if self.builds_early(r) {
+                // Like the native driver, wake a request whose deadline passed meanwhile. Its
+                // successor reuses the held payload.
+                self.replicas[r].host.deliver(Event::PayloadReady { req });
+                self.poll_host(r, self.now);
+                self.refresh(r);
+            }
         } else {
             self.publish_built_payload(r, req, None);
         }
@@ -462,19 +483,122 @@ impl World {
         else {
             return;
         };
+        self.end_build_wait(r);
         self.complete_payload_build(r, req, Some(payload));
     }
 
-    fn clock_floor_global_time(&self, r: usize, floor: u64) -> Millis {
+    /// Whether replica `r` builds ahead of the clock floor and holds the result.
+    pub(super) fn builds_early(&self, r: usize) -> bool {
+        !self.machines[self.replicas[r].machine].byz
+            && self
+                .clock_guard
+                .as_ref()
+                .is_some_and(|guard| guard.early_builds)
+    }
+
+    /// `block` is applied at `at`: from then on the host knows the floor of its child.
+    pub(super) fn schedule_proposal_floor(&mut self, r: usize, block: &AvailableBody, at: Millis) {
+        if !self.builds_early(r) {
+            return;
+        }
+        let Some(parent_time) = block_time(block.payload().as_slice()) else {
+            return;
+        };
+        let cadence = self.instances[self.replicas[r].inst].params.block_time;
+        self.schedule(
+            at,
+            Ev::ProposalFloor {
+                r,
+                epoch: self.epoch_of(r),
+                height: block.header().height.saturating_add(1),
+                floor: parent_time.saturating_add(cadence),
+            },
+        );
+    }
+
+    pub(super) fn proposal_floor_known(&mut self, r: usize, height: u64, floor: u64) {
         let m = self.replicas[r].machine;
+        let now = self.machines[m].clock.local(self.now);
+        let floor = self.clock_floor_local_time(m, floor);
+        self.replicas[r].host.proposal_floor(now, height, floor);
+        self.refresh(r);
+    }
+
+    /// Keep a finished payload for later requests of its source. If it `waits` for its clock
+    /// floor, that wait starts now.
+    fn hold_early_build(
+        &mut self,
+        r: usize,
+        payload: &crate::availability::PayloadBytes,
+        waits: bool,
+    ) {
+        if !self.builds_early(r) {
+            return;
+        }
+        let since = self.machines[self.replicas[r].machine]
+            .clock
+            .local(self.now);
+        let rep = &mut self.replicas[r];
+        rep.held_build = rep.build_source.map(|source| HeldBuild {
+            source,
+            payload: payload.clone(),
+            since: waits.then_some(since),
+        });
+    }
+
+    /// Report how long a finished build has only waited for its clock floor.
+    fn end_build_wait(&mut self, r: usize) {
+        let now = self.machines[self.replicas[r].machine]
+            .clock
+            .local(self.now);
+        let rep = &mut self.replicas[r];
+        if let Some(held) = rep.held_build.as_mut()
+            && let Some(since) = held.since.take()
+        {
+            rep.host
+                .build_waited(held.source.height, now.saturating_sub(since));
+        }
+    }
+
+    /// Answer a repeated request of the same source with the held payload at once.
+    pub(super) fn reuse_held_build(&mut self, r: usize, req: u64, at: Millis) -> bool {
+        let rep = &self.replicas[r];
+        let Some(payload) = rep
+            .held_build
+            .as_ref()
+            .filter(|held| rep.build_source == Some(held.source))
+            .map(|held| held.payload.clone())
+        else {
+            return false;
+        };
+        self.end_build_wait(r);
+        self.replicas[r].pending_ready = None;
+        self.schedule(
+            at,
+            Ev::BuiltPayload {
+                r,
+                epoch: self.epoch_of(r),
+                req,
+                payload: Some(payload),
+            },
+        );
+        true
+    }
+
+    fn clock_floor_local_time(&self, m: usize, floor: u64) -> Millis {
         let offset = self
             .clock_guard
             .as_ref()
             .map_or(0, |guard| guard.wall_offsets[m]);
-        let local =
-            u64::try_from((i128::from(floor) - i128::from(offset)).clamp(0, i128::from(u64::MAX)))
-                .expect("clamped clock floor fits u64");
-        self.machines[m].clock.global_at(local)
+        u64::try_from((i128::from(floor) - i128::from(offset)).clamp(0, i128::from(u64::MAX)))
+            .expect("clamped clock floor fits u64")
+    }
+
+    fn clock_floor_global_time(&self, r: usize, floor: u64) -> Millis {
+        let m = self.replicas[r].machine;
+        self.machines[m]
+            .clock
+            .global_at(self.clock_floor_local_time(m, floor))
     }
 
     /// Recheck fresh authored custody at the final synchronous proposal-signing boundary.

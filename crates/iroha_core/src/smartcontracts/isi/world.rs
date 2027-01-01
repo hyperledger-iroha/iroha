@@ -16,16 +16,6 @@ use iroha_data_model::smart_contract::manifest::{ContractManifest, ManifestProve
 use iroha_model_base::state_path::StatePath;
 use iroha_telemetry::metrics;
 
-fn fastpq_allocation_deferral(
-    error: &fastpq_prover::Error,
-) -> Option<ivm::error::ExecutionDeferral> {
-    matches!(
-        error,
-        fastpq_prover::Error::LocalAllocationUnavailable { .. }
-    )
-    .then_some(ivm::error::ExecutionDeferral::AllocationUnavailable)
-}
-
 /// Iroha Special Instructions that have `World` as their target.
 #[allow(clippy::used_underscore_binding)]
 pub mod isi {
@@ -15986,7 +15976,7 @@ pub mod isi {
                 proof_blob.expiry_slot,
             )
             .map_err(|err| {
-                if let Some(reason) = super::fastpq_allocation_deferral(&err) {
+                if let Some(reason) = crate::execution_attempt::fastpq_deferral(&err) {
                     // The enclosing attempt discards this placeholder error
                     // and retains the original local allocation refusal.
                     state_transaction.defer_execution(reason);
@@ -17654,6 +17644,11 @@ pub mod isi {
                 &format!("unregister domain {domain_id}"),
             )?;
             crate::smartcontracts::isi::bond::ensure_asset_definitions_not_retained_by_bonds(
+                state_transaction.world(),
+                &remove_asset_definitions,
+                &format!("unregister domain {domain_id}"),
+            )?;
+            crate::smartcontracts::isi::sccp::escrow::ensure_asset_definitions_not_retained_by_routes(
                 state_transaction.world(),
                 &remove_asset_definitions,
                 &format!("unregister domain {domain_id}"),
@@ -36912,23 +36907,5 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             );
             assert_contains!(msg, "dataspace", "unexpected message for dataspace rejection: {msg}");
         });
-    }
-}
-#[cfg(test)]
-mod fastpq_allocation_deferral_tests {
-    use super::*;
-
-    #[test]
-    fn only_local_allocation_failure_defers_the_attempt() {
-        assert_eq!(
-            fastpq_allocation_deferral(&fastpq_prover::Error::LocalAllocationUnavailable {
-                context: "test",
-            }),
-            Some(ivm::error::ExecutionDeferral::AllocationUnavailable)
-        );
-        assert_eq!(
-            fastpq_allocation_deferral(&fastpq_prover::Error::CommitmentMismatch),
-            None
-        );
     }
 }

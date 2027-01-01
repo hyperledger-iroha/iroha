@@ -11,15 +11,7 @@ fn test_network_id(seed: u8) -> NetworkId {
 fn configure_governance_service(config: &mut Config) {
     let service = &mut config.torii.sorafs_storage.governance_dag_service;
     service.enabled = true;
-    service.head_mode = "signed_http".to_owned();
-    service.ipfs_api_url = Some(GOVERNANCE_IPFS_ENDPOINT.to_owned());
     service.signed_head_url = Some(GOVERNANCE_HEAD_ENDPOINT.to_owned());
-    service.ipns_name = None;
-    service.ipns_key_name = None;
-    service.ipfs_authenticator_handle = Some(GOVERNANCE_IPFS_HANDLE.to_owned());
-    service.ipfs_authenticator_revision = Some(GOVERNANCE_QUALIFICATION.revision);
-    service.ipfs_authenticator_policy_digest = Some(GOVERNANCE_QUALIFICATION.policy_digest);
-    service.ipfs_request_auth_public_key = Some(governance_auth_public_key(GOVERNANCE_IPFS_HANDLE));
     service.checkpoint_store_handle = Some(GOVERNANCE_CHECKPOINT_HANDLE.to_owned());
     service.checkpoint_store_revision = Some(GOVERNANCE_QUALIFICATION.revision);
     service.checkpoint_store_policy_digest = Some(GOVERNANCE_QUALIFICATION.policy_digest);
@@ -28,28 +20,9 @@ fn configure_governance_service(config: &mut Config) {
     service.head_authenticator_policy_digest = Some(GOVERNANCE_QUALIFICATION.policy_digest);
     service.head_request_auth_public_key = Some(governance_auth_public_key(GOVERNANCE_HEAD_HANDLE));
 }
-fn configure_governance_ipns_service(config: &mut Config) {
-    configure_governance_service(config);
-    let service = &mut config.torii.sorafs_storage.governance_dag_service;
-    service.head_mode = "ipns".to_owned();
-    service.signed_head_url = None;
-    service.ipns_name = Some("k51qzi5uqu5dtest".to_owned());
-    service.ipns_key_name = Some("governance-head".to_owned());
-    service.head_authenticator_handle = None;
-    service.head_authenticator_revision = None;
-    service.head_authenticator_policy_digest = None;
-    service.head_request_auth_public_key = None;
-}
-fn governance_service_view(
-    head_mode: &str,
-) -> iroha_config::parameters::actual::SorafsGovernanceDagServiceView {
+fn governance_service_view() -> iroha_config::parameters::actual::SorafsGovernanceDagServiceView {
     let mut config = default_runtime_config();
-    if head_mode == "ipns" {
-        configure_governance_ipns_service(&mut config);
-    } else {
-        configure_governance_service(&mut config);
-        config.torii.sorafs_storage.governance_dag_service.head_mode = head_mode.to_owned();
-    }
+    configure_governance_service(&mut config);
     let service = config.torii.sorafs_storage.governance_dag_service;
     iroha_config::parameters::actual::SorafsGovernanceDagServiceView {
         source_dir: None,
@@ -61,61 +34,35 @@ fn governance_service_view(
         service,
     }
 }
-fn governance_auth_ingress_binding_for_config(
-    config: &Config,
-    handle: &'static str,
-) -> sorafs_node::GovernanceDagRequestIngressBindingV1 {
+fn governance_head_authenticator(config: &Config) -> GovernanceAuthenticator {
     let service = &config.torii.sorafs_storage.governance_dag_service;
-    let (scope, endpoint, max_body_bytes) = if handle == GOVERNANCE_IPFS_HANDLE {
-        (
-            sorafs_node::GovernanceDagAuthenticationScope::Ipfs,
-            service
-                .ipfs_api_url
-                .as_deref()
-                .expect("configured IPFS URL"),
-            sorafs_node::governance_service::authenticated_ipfs_wire_body_max_bytes(
-                service.max_request_bytes.0,
-            )
-            .expect("configured IPFS wire bound"),
-        )
-    } else {
-        (
-            sorafs_node::GovernanceDagAuthenticationScope::SignedHead,
-            service
-                .signed_head_url
-                .as_deref()
-                .expect("configured signed-head URL"),
-            service.max_request_bytes.0,
-        )
-    };
-    let endpoint_binding =
-        sorafs_node::governance_dag_request_ingress_endpoint_binding_v1(scope, endpoint)
-            .expect("configured test endpoint binding");
-    sorafs_node::GovernanceDagRequestIngressBindingV1::try_new(
+    let scope = sorafs_node::GovernanceDagAuthenticationScope::SignedHead;
+    let endpoint_binding = sorafs_node::governance_dag_request_ingress_endpoint_binding_v1(
+        scope,
+        service
+            .signed_head_url
+            .as_deref()
+            .expect("configured signed-head URL"),
+    )
+    .expect("configured test endpoint binding");
+    let ingress_binding = sorafs_node::GovernanceDagRequestIngressBindingV1::try_new(
         scope,
         endpoint_binding,
-        governance_auth_public_key(handle),
-        max_body_bytes,
+        governance_auth_public_key(GOVERNANCE_HEAD_HANDLE),
+        service.max_request_bytes.0,
         service.request_auth_max_envelope_lifetime_secs,
         service.request_auth_max_future_skew_secs,
     )
-    .expect("configured test ingress binding")
+    .expect("configured test ingress binding");
+    GovernanceAuthenticator::new(GOVERNANCE_HEAD_HANDLE, ingress_binding)
 }
 fn governance_service_dependencies(config: &Config, include_head: bool) -> IrohaRuntimeDeps {
-    let dependencies = IrohaRuntimeDeps::default()
-        .with_sorafs_governance_dag_ipfs_authenticator(Arc::new(GovernanceAuthenticator::new(
-            GOVERNANCE_IPFS_HANDLE,
-            governance_auth_ingress_binding_for_config(config, GOVERNANCE_IPFS_HANDLE),
-        )))
-        .with_sorafs_governance_dag_checkpoint_store(
-            Arc::new(GovernanceCheckpointStore::default()),
-        );
+    let dependencies = IrohaRuntimeDeps::default().with_sorafs_governance_dag_checkpoint_store(
+        Arc::new(GovernanceCheckpointStore::default()),
+    );
     if include_head {
         dependencies.with_sorafs_governance_dag_head_authenticator(Arc::new(
-            GovernanceAuthenticator::new(
-                GOVERNANCE_HEAD_HANDLE,
-                governance_auth_ingress_binding_for_config(config, GOVERNANCE_HEAD_HANDLE),
-            ),
+            governance_head_authenticator(config),
         ))
     } else {
         dependencies
@@ -409,10 +356,6 @@ fn governance_service_catalog_projects_only_exact_public_provider_bindings() {
         .expect("project Governance DAG service provider bindings");
     let expected = [
         (
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
-            GOVERNANCE_IPFS_HANDLE,
-        ),
-        (
             IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
             GOVERNANCE_HEAD_HANDLE,
         ),
@@ -432,47 +375,23 @@ fn governance_service_catalog_projects_only_exact_public_provider_bindings() {
             binding.policy_digest(),
             Some(GOVERNANCE_QUALIFICATION.policy_digest)
         );
-        if matches!(
-            slot,
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
-                | IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
-        ) {
+        if slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator {
             let ingress = binding
                 .governance_request_ingress_binding()
-                .expect("request-auth roles carry an exact ingress binding");
+                .expect("the request-auth role carries an exact ingress binding");
             assert_eq!(ingress.public_key(), governance_auth_public_key(handle));
             let service = &config.torii.sorafs_storage.governance_dag_service;
-            let (scope, endpoint, expected_body_bytes) =
-                if slot == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator {
-                    let scope = sorafs_node::GovernanceDagAuthenticationScope::Ipfs;
-                    (
-                        scope,
-                        service
-                            .ipfs_api_url
-                            .as_deref()
-                            .expect("configured IPFS URL"),
-                        sorafs_node::governance_service::authenticated_ipfs_wire_body_max_bytes(
-                            service.max_request_bytes.0,
-                        )
-                        .expect("configured IPFS wire bound"),
-                    )
-                } else {
-                    (
-                        sorafs_node::GovernanceDagAuthenticationScope::SignedHead,
-                        service
-                            .signed_head_url
-                            .as_deref()
-                            .expect("configured signed-head URL"),
-                        service.max_request_bytes.0,
-                    )
-                };
+            let scope = sorafs_node::GovernanceDagAuthenticationScope::SignedHead;
             assert_eq!(ingress.scope(), scope);
             assert_eq!(
                 ingress.endpoint_binding(),
-                sorafs_node::governance_dag_request_ingress_endpoint_binding_v1(scope, endpoint)
-                    .expect("configured Governance ingress endpoint")
+                sorafs_node::governance_dag_request_ingress_endpoint_binding_v1(
+                    scope,
+                    GOVERNANCE_HEAD_ENDPOINT,
+                )
+                .expect("configured Governance ingress endpoint")
             );
-            assert_eq!(ingress.max_body_bytes(), expected_body_bytes);
+            assert_eq!(ingress.max_body_bytes(), service.max_request_bytes.0);
             assert_eq!(
                 ingress.max_envelope_lifetime_secs(),
                 service.request_auth_max_envelope_lifetime_secs
@@ -485,33 +404,12 @@ fn governance_service_catalog_projects_only_exact_public_provider_bindings() {
             assert_eq!(binding.governance_request_ingress_binding(), None);
         }
     }
-    let mut ipns_config = default_runtime_config();
-    configure_governance_ipns_service(&mut ipns_config);
-    let ipns = IrohaRuntimeProviderBindingsV1::try_from_config(&ipns_config)
-        .expect("project IPNS Governance DAG service provider bindings");
-    assert_eq!(
-        ipns.iter()
-            .filter(|binding| {
-                matches!(
-                    binding.slot(),
-                    IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
-                        | IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
-                        | IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore
-                )
-            })
-            .map(IrohaRuntimeProviderBindingV1::slot)
-            .collect::<Vec<_>>(),
-        vec![
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
-            IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore,
-        ]
-    );
 }
 #[test]
-fn standalone_governance_service_projection_is_exact_and_mode_scoped() {
+fn standalone_governance_service_projection_is_exact() {
     let chain_id = iroha_model_base::chain::ChainId::from("governance-service-projection");
     let network_id = test_network_id(0xA5);
-    let signed_head_view = governance_service_view("signed_http");
+    let signed_head_view = governance_service_view();
     let request_max = signed_head_view.service.max_request_bytes.0;
     let signed_head = IrohaRuntimeProviderBindingsV1::try_from_governance_dag_service_view(
         &chain_id,
@@ -527,22 +425,9 @@ fn standalone_governance_service_projection_is_exact_and_mode_scoped() {
             .map(IrohaRuntimeProviderBindingV1::slot)
             .collect::<Vec<_>>(),
         vec![
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
             IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
             IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore,
         ]
-    );
-    let ipfs_ingress = signed_head
-        .iter()
-        .find(|binding| {
-            binding.slot() == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
-        })
-        .and_then(IrohaRuntimeProviderBindingV1::governance_request_ingress_binding)
-        .expect("standalone IPFS ingress binding");
-    assert_eq!(
-        ipfs_ingress.max_body_bytes(),
-        sorafs_node::governance_service::authenticated_ipfs_wire_body_max_bytes(request_max)
-            .expect("test IPFS wire bound")
     );
     let head = signed_head
         .iter()
@@ -557,31 +442,14 @@ fn standalone_governance_service_projection_is_exact_and_mode_scoped() {
             .iter()
             .all(|binding| { binding.slot() != IrohaRuntimeProviderSlotV1::GovernanceDagSigner })
     );
-    let ipns_bindings = IrohaRuntimeProviderBindingsV1::try_from_governance_dag_service_view(
-        &chain_id,
-        network_id,
-        &governance_service_view("ipns"),
-    )
-    .expect("project IPNS standalone service bindings");
-    assert_eq!(ipns_bindings.network_id(), &network_id);
-    assert_eq!(
-        ipns_bindings
-            .iter()
-            .map(IrohaRuntimeProviderBindingV1::slot)
-            .collect::<Vec<_>>(),
-        vec![
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
-            IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore,
-        ]
-    );
 }
 #[test]
 fn governance_request_ingress_binding_rejects_zero_public_bound() {
     assert_eq!(
         sorafs_node::GovernanceDagRequestIngressBindingV1::try_new(
-            sorafs_node::GovernanceDagAuthenticationScope::Ipfs,
+            sorafs_node::GovernanceDagAuthenticationScope::SignedHead,
             [0x51; 32],
-            governance_auth_public_key(GOVERNANCE_IPFS_HANDLE),
+            governance_auth_public_key(GOVERNANCE_HEAD_HANDLE),
             0,
             30,
             5,
@@ -603,64 +471,46 @@ fn standalone_governance_service_view_projection_rejects_invalid_public_bindings
                 Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(slot))
             );
         };
-    let mut disabled = governance_service_view("signed_http");
+    let mut disabled = governance_service_view();
     disabled.service.enabled = false;
     assert_invalid(
         &disabled,
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
+        IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
     );
-    let mut missing_ipfs = governance_service_view("signed_http");
-    missing_ipfs.service.ipfs_authenticator_handle = None;
-    assert_invalid(
-        &missing_ipfs,
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
-    );
-    let mut missing_head = governance_service_view("signed_http");
+    let mut missing_head = governance_service_view();
     missing_head.service.head_authenticator_handle = None;
     assert_invalid(
         &missing_head,
         IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
     );
-    let mut missing_checkpoint = governance_service_view("signed_http");
+    let mut missing_checkpoint = governance_service_view();
     missing_checkpoint.service.checkpoint_store_handle = None;
     assert_invalid(
         &missing_checkpoint,
         IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore,
     );
-    let mut zero_qualified = governance_service_view("signed_http");
+    let mut zero_qualified = governance_service_view();
     zero_qualified.service.checkpoint_store_revision = Some(0);
     assert_invalid(
         &zero_qualified,
         IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore,
     );
-    let mut zero_bound = governance_service_view("signed_http");
+    let mut zero_bound = governance_service_view();
     zero_bound.service.max_request_bytes = Bytes(0);
     assert_invalid(
         &zero_bound,
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
+        IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
     );
-    let mut zero_ipns_bound = governance_service_view("ipns");
-    zero_ipns_bound.service.max_request_bytes = Bytes(0);
+    let mut missing_url = governance_service_view();
+    missing_url.service.signed_head_url = None;
     assert_invalid(
-        &zero_ipns_bound,
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
+        &missing_url,
+        IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
     );
-    let mut test_marked = governance_service_view("signed_http");
+    let mut test_marked = governance_service_view();
     test_marked.service.head_authenticator_handle = Some("vault://governance/test-head".to_owned());
     assert_invalid(
         &test_marked,
-        IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
-    );
-    let mut invalid_mode = governance_service_view("signed_http");
-    invalid_mode.service.head_mode = "compatibility".to_owned();
-    assert_invalid(
-        &invalid_mode,
-        IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
-    );
-    let mut ipns_with_head_binding = governance_service_view("signed_http");
-    ipns_with_head_binding.service.head_mode = "ipns".to_owned();
-    assert_invalid(
-        &ipns_with_head_binding,
         IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
     );
 }
@@ -702,11 +552,7 @@ fn governance_producer_catalog_projects_store_while_public_service_is_disabled()
         Some(GOVERNANCE_QUALIFICATION.policy_digest)
     );
     assert!(bindings.iter().all(|binding| {
-        !matches!(
-            binding.slot(),
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
-                | IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
-        )
+        binding.slot() != IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
     }));
 }
 #[test]
@@ -910,13 +756,13 @@ fn governance_producer_catalog_rejects_disabled_service_authentication_bindings(
     let mut config = default_runtime_config();
     configure_governance_producer(&mut config);
     let service = &mut config.torii.sorafs_storage.governance_dag_service;
-    service.ipfs_authenticator_handle = Some(GOVERNANCE_IPFS_HANDLE.to_owned());
-    service.ipfs_authenticator_revision = Some(GOVERNANCE_QUALIFICATION.revision);
-    service.ipfs_authenticator_policy_digest = Some(GOVERNANCE_QUALIFICATION.policy_digest);
+    service.head_authenticator_handle = Some(GOVERNANCE_HEAD_HANDLE.to_owned());
+    service.head_authenticator_revision = Some(GOVERNANCE_QUALIFICATION.revision);
+    service.head_authenticator_policy_digest = Some(GOVERNANCE_QUALIFICATION.policy_digest);
     assert!(matches!(
         IrohaRuntimeProviderBindingsV1::try_from_config(&config),
         Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
+            IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
         ))
     ));
 }
@@ -931,7 +777,7 @@ fn governance_service_catalog_rejects_incomplete_or_test_marked_bindings() {
     assert!(matches!(
         IrohaRuntimeProviderBindingsV1::try_from_config(&incomplete),
         Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
+            IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
         ))
     ));
     let mut test_marked = default_runtime_config();
@@ -950,57 +796,40 @@ fn governance_service_catalog_rejects_incomplete_or_test_marked_bindings() {
 }
 #[test]
 fn governance_service_resolution_rejects_missing_and_unrequested_adapters() {
-    let mut signed_http = default_runtime_config();
-    configure_governance_service(&mut signed_http);
-    let mut signed_http_bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&signed_http)
+    let mut config = default_runtime_config();
+    configure_governance_service(&mut config);
+    let mut bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&config)
         .expect("project signed-head Governance DAG bindings");
-    signed_http_bindings.bindings.retain(|binding| {
+    bindings.bindings.retain(|binding| {
         matches!(
             binding.slot(),
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
-                | IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
+            IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
                 | IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore
         )
     });
-    let missing_head = FixedRegistry(governance_service_dependencies(&signed_http, false));
+    let missing_head = FixedRegistry(governance_service_dependencies(&config, false));
     assert!(matches!(
-        resolve_runtime_deps_from_bindings(&signed_http_bindings, Some(&missing_head)),
+        resolve_runtime_deps_from_bindings(&bindings, Some(&missing_head)),
         Err(IrohaRuntimeProviderRegistryErrorV1::IncompleteResolution)
     ));
-    let complete = FixedRegistry(governance_service_dependencies(&signed_http, true));
-    resolve_runtime_deps_from_bindings(&signed_http_bindings, Some(&complete))
+    let complete = FixedRegistry(governance_service_dependencies(&config, true));
+    resolve_runtime_deps_from_bindings(&bindings, Some(&complete))
         .expect("resolve the complete signed-head adapter set");
-    let mut substituted_dependencies = governance_service_dependencies(&signed_http, true);
-    substituted_dependencies.sorafs_governance_dag_ipfs_authenticator = Some(Arc::new(
-        GovernanceAuthenticator::new(
-            GOVERNANCE_IPFS_HANDLE,
-            governance_auth_ingress_binding_for_config(&signed_http, GOVERNANCE_IPFS_HANDLE),
-        )
-        .with_key_from(GOVERNANCE_HEAD_HANDLE),
-    ));
-    let substituted = FixedRegistry(substituted_dependencies);
+    let substituted = FixedRegistry(
+        governance_service_dependencies(&config, false)
+            .with_sorafs_governance_dag_head_authenticator(Arc::new(
+                governance_head_authenticator(&config).with_key_from(GOVERNANCE_OTHER_HEAD_HANDLE),
+            )),
+    );
     assert!(matches!(
-        resolve_runtime_deps_from_bindings(&signed_http_bindings, Some(&substituted)),
+        resolve_runtime_deps_from_bindings(&bindings, Some(&substituted)),
         Err(IrohaRuntimeProviderRegistryErrorV1::BindingMismatch)
     ));
-    let mut ipns = default_runtime_config();
-    configure_governance_ipns_service(&mut ipns);
-    let mut ipns_bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&ipns)
-        .expect("project IPNS Governance DAG bindings");
-    ipns_bindings.bindings.retain(|binding| {
-        matches!(
-            binding.slot(),
-            IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
-                | IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
-                | IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore
-        )
+    bindings.bindings.retain(|binding| {
+        binding.slot() == IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore
     });
-    let complete_ipns = FixedRegistry(governance_service_dependencies(&ipns, false));
-    resolve_runtime_deps_from_bindings(&ipns_bindings, Some(&complete_ipns))
-        .expect("resolve the complete IPNS adapter set");
-    let unexpected_head = FixedRegistry(governance_service_dependencies(&signed_http, true));
     assert!(matches!(
-        resolve_runtime_deps_from_bindings(&ipns_bindings, Some(&unexpected_head)),
+        resolve_runtime_deps_from_bindings(&bindings, Some(&complete)),
         Err(IrohaRuntimeProviderRegistryErrorV1::UnexpectedProviders)
     ));
 }

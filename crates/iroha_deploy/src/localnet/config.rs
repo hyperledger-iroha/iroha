@@ -40,6 +40,17 @@ pub(super) const NEXUS_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 const QUEUE_CAPACITY: i64 = 20_000;
 /// Queue count for the 10k log throughput presets.
 const PERF_QUEUE_CAPACITY: i64 = 4_096;
+/// Mirror the paid network's eight growth steps for each of the four proposers.
+const TRANSFER_WARMUP: i64 = 8 * 4;
+/// One-second slots at the signed capacity, offered even during warmup.
+const TRANSFER_SLOTS: i64 = BlockParameters::TRANSFER_ONE_SECOND_INPUTS.get() as i64;
+/// Per leader the first seven steps serve 250 + 500 + ... + 16,000 = 31,750.
+/// Cover the aggregate shortfall plus leased, incoming and one surplus block.
+const TRANSFER_CAPACITY: i64 = 4 * (7 * TRANSFER_SLOTS - 31_750) + 3 * TRANSFER_SLOTS;
+/// 8 KiB per entry covers the observed 7,768-byte retained charge.
+const TRANSFER_BYTES: i64 = TRANSFER_CAPACITY * 8 * 1024;
+/// 16 KiB per offer at 100 measured heights, including the full ramp.
+const TRANSFER_STORAGE: i64 = (TRANSFER_WARMUP + 100) * TRANSFER_SLOTS * 16 * 1024;
 /// Queue time to live.
 const QUEUE_TTL_MS: i64 = 600_000;
 /// Loopback sources that bypass Torii pre-authorization and API rate limits.
@@ -299,13 +310,23 @@ impl Layout<'_> {
         }
         config.insert("genesis".into(), Value::Table(genesis));
 
-        config.insert(
-            "kura".into(),
-            Value::Table(Table::from_iter([(
-                "fsync_mode".to_owned(),
-                Value::String("batched".into()),
-            )])),
-        );
+        let mut kura =
+            Table::from_iter([("fsync_mode".to_owned(), Value::String("batched".into()))]);
+        if opts
+            .perf_profile
+            .is_some_and(LocalnetPerfProfile::is_transfer)
+        {
+            use iroha_config::parameters::defaults::kura as limits;
+            kura.insert(
+                "transaction_history_bytes".to_owned(),
+                Value::Integer(i64::from(limits::TRANSFER_BENCHMARK_HISTORY_BYTES)),
+            );
+            kura.insert(
+                "blocks_in_memory".to_owned(),
+                Value::Integer(i64::from(limits::TRANSFER_BENCHMARK_BLOCKS_IN_MEMORY)),
+            );
+        }
+        config.insert("kura".into(), Value::Table(kura));
         let logger_filter = opts.perf_profile.map(|_| PERF_LOGGER_FILTER);
         let mut logger = Table::from_iter([
             ("format".to_owned(), Value::String("compact".into())),
@@ -317,29 +338,37 @@ impl Layout<'_> {
         config.insert("logger".into(), Value::Table(logger));
 
         config.insert("network".into(), Value::Table(self.network(peer)));
+        let full_blocks = opts.perf_profile == Some(LocalnetPerfProfile::Transfer20kOneSecond);
+        let storage = if full_blocks {
+            TRANSFER_STORAGE
+        } else {
+            NEXUS_STORAGE_BUDGET_BYTES
+        };
         config.insert(
             "nexus".into(),
             Value::Table(Table::from_iter([(
                 "storage".to_owned(),
                 Value::Table(Table::from_iter([(
                     "local_budget_bytes".to_owned(),
-                    Value::Integer(NEXUS_STORAGE_BUDGET_BYTES),
+                    Value::Integer(storage),
                 )])),
             )])),
         );
-        let queue_capacity = match opts.perf_profile {
+        let per_user = match opts.perf_profile {
             Some(profile) if profile.is_transfer() => {
                 i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY)
             }
             Some(_) => PERF_QUEUE_CAPACITY,
             None => QUEUE_CAPACITY,
         };
+        let queue_capacity = if full_blocks {
+            TRANSFER_CAPACITY
+        } else {
+            per_user
+        };
         let mut queue = Table::from_iter([
             ("capacity".to_owned(), Value::Integer(queue_capacity)),
-            (
-                "capacity_per_user".to_owned(),
-                Value::Integer(queue_capacity),
-            ),
+            ("capacity_per_user".to_owned(), Value::Integer(per_user)),
             (
                 "transaction_time_to_live_ms".to_owned(),
                 Value::Integer(QUEUE_TTL_MS),
@@ -351,9 +380,11 @@ impl Layout<'_> {
         {
             queue.insert(
                 "max_retained_bytes".to_owned(),
-                Value::Integer(i64::from(
-                    iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES,
-                )),
+                Value::Integer(if full_blocks {
+                    TRANSFER_BYTES
+                } else {
+                    i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES)
+                }),
             );
         }
         config.insert("queue".into(), Value::Table(queue));

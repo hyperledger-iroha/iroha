@@ -38,7 +38,7 @@ struct Intent {
     artifacts: Vec<String>,
 }
 
-fn open_flow(
+pub(super) fn open_flow(
     context: &mut impl RunContext,
     args: &DeployArgs,
     network: SccpNetworkV1,
@@ -60,7 +60,8 @@ fn open_flow(
     )
 }
 
-fn retained_pin(
+/// The pin of a deployment that an earlier run retained.
+pub(super) fn retained_pin(
     flow: &flows::Flow,
 ) -> Result<Option<iroha::data_model::sccp::deployment::SccpCommitteePinV1>> {
     let Some(step) = flow.latest(Action::Deploy)? else {
@@ -101,7 +102,7 @@ fn require_step_pin(
 }
 
 /// Cached outcomes skip observation, so bind printed deployment details independently too.
-fn require_retained_pin(
+pub(super) fn require_retained_pin(
     flow: &flows::Flow,
     expected: &iroha::data_model::sccp::deployment::SccpCommitteePinV1,
 ) -> Result<()> {
@@ -334,8 +335,7 @@ fn deploy_ton<C: RunContext>(
     context.print_data(&vec![action])
 }
 
-/// `iroha sccp deploy`: deploy a pinned EVM or TON destination and print its `RegisterRoute`
-/// action.
+/// `iroha sccp deploy`: deploy a pinned destination and print its `RegisterRoute` action.
 pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
     use iroha::data_model::sccp::{
         deployment::{SccpDeploymentV1, SccpEvmDeploymentV1},
@@ -347,6 +347,7 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<(
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             return deploy_ton(context, args, network);
         }
+        SccpNetworkV1::SolanaMainnet => return solana::deploy::run(context, args),
         SccpNetworkV1::SoraTaira => {
             return Err(eyre!("{} is not a destination", network.profile_key()));
         }

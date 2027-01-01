@@ -5346,18 +5346,18 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         f"{ram}/transition.rs: EQUATIONS",
     ]
     rows = [f"{ram}/decryption/relation.rs: ROWS", f"{ram}/input/relation.rs: ROWS"]
-    foreign = "The import scan reaches other public ROUNDS constants"
+    counts = "Terms of excluded limits: the counts that make up the RAM-LFE proof rows"
+    foreign = (
+        "Terms of excluded limits, matched by name only: the import scan reaches other public "
+        "ROUNDS constants"
+    )
     poseidon2 = "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs"
     pasta = "crates/iroha_pasta/src/poseidon/mod.rs"
     geometry = {
-        (f"{ram}/batch.rs", "ROUNDS"): ("6", projection, "The RAM-LFE worker prepares at most four jobs"),
-        (f"{ram}/decryption.rs", "EQUATIONS"): ("2 * ROUNDS", rows, "The affine profile fixes 32,768 coefficients"),
-        (f"{ram}/key_generation.rs", "LIMBS"): (
-            "MAIN + 2",
-            [f"{ram}/key_generation.rs: ROWS"],
-            "The affine profile fixes 32,768 coefficients",
-        ),
-        (f"{ram}/transition.rs", "EQUATIONS"): ("6 * ROUNDS", rows, "The shared transition trait requires"),
+        (f"{ram}/batch.rs", "ROUNDS"): ("6", projection, counts),
+        (f"{ram}/decryption.rs", "EQUATIONS"): ("2 * ROUNDS", rows, counts),
+        (f"{ram}/key_generation.rs", "LIMBS"): ("MAIN + 2", [f"{ram}/key_generation.rs: ROWS"], counts),
+        (f"{ram}/transition.rs", "EQUATIONS"): ("6 * ROUNDS", rows, counts),
         (poseidon2, "ROUNDS"): ("FULL_ROUNDS + PARTIAL_ROUNDS", projection, foreign),
         (poseidon2, "FULL_ROUNDS"): ("8", [f"{poseidon2}: ROUNDS"], foreign),
         (poseidon2, "PARTIAL_ROUNDS"): ("22", [f"{poseidon2}: ROUNDS"], foreign),
@@ -5373,10 +5373,21 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert holders[key][0]["exprs"][key[1]] == expr, key
         assert excluded_terms[key] == part_of, key
         assert holders[key][1].startswith(reason), key
+    # A Solana event record has a fixed layout: a burn extends the shared head, and the
+    # largest record extends the burn.
+    solana = "crates/iroha_sccp/src/solana/record.rs"
+    events = {
+        (solana, "HEAD"): ("8 + 32 + 8", "BURN"),
+        (solana, "BURN"): ("HEAD + 32", "MAX_RECORD_BYTES"),
+    }
+    for key, (expr, user) in events.items():
+        assert holders[key][0]["exprs"][key[1]] == expr, key
+        assert excluded_terms[key] == [f"{solana}: {user}"], key
+        assert holders[key][1].startswith("Fixed layout of the Solana program's event records"), key
     # Every other term retains the general term classification.
     dedicated = {
         geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload,
-        *por_terms, *signatures, *geometry,
+        *por_terms, *signatures, *geometry, *events,
     }
     for key in excluded_terms:
         if key[0] == keys:

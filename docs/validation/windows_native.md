@@ -71,10 +71,10 @@ The [runner](../../scripts/windows_native_consumers.py) retains Cargo output in
 `target/platform-consumers`. It checks each filter and required native group
 against completed passing tests. A full suite must report zero filtered tests.
 Unrecognized ignores, missing tests and failed targets fail the run. Recognized
-child probes, benchmarks, Kubo and release-package cases earn no passes when
-ignored. After the SoraFS group passes, the workflow checks the SHA-256 and
-version of the Windows Kubo 0.42.0 distribution and requires both real
-publication, restart and tamper tests to pass. Full service, independent
+child probes, benchmarks and release-package cases earn no passes when
+ignored. The SoraFS group requires the governance history tests for signed-head
+publication, restart, tamper detection and archives of pruned blocks. Kubo results
+below come from earlier sources, before its removal. Full service, independent
 artifact trust, installed SDKs, four shipping executables and physical crash
 recovery require their own evidence.
 

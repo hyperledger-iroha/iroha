@@ -2140,6 +2140,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
         remove_provisional_index_v1(&mut state, digest, &provisional_metadata)?;
         insert_index_v1(&mut state, &candidate, encoded_len)?;
         state.canonical_bytes = next_bytes;
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        super::process_cut::after(super::process_cut::Boundary::Sidecar, &leg_key.0);
         Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
     }
 
@@ -3250,6 +3252,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
         durable.verified_leg = Some(verified);
         durable.validate()?;
         self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)?;
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        super::process_cut::after(
+            super::process_cut::Boundary::StagedDelta,
+            &durable.sidecar.manifest.bundle_id,
+        );
         Ok(())
     }
 
@@ -3482,6 +3489,14 @@ impl PrivateSettlementFileSidecarStoreV1 {
         }
         durable.validate()?;
         self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)?;
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        super::process_cut::after(
+            match phase {
+                PrivateSettlementPhaseV1::Prepare => super::process_cut::Boundary::PrepareQc,
+                PrivateSettlementPhaseV1::Commit => super::process_cut::Boundary::CommitQc,
+            },
+            &durable.sidecar.manifest.bundle_id,
+        );
         Ok(())
     }
 
@@ -3917,6 +3932,11 @@ impl PrivateSettlementFileSidecarStoreV1 {
         durable.terminal_evidence_digest = Some(receipt_digest);
         durable.validate()?;
         self.persist_lifecycle_record_v1(&mut state, digest, &metadata, &durable)?;
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        super::process_cut::after(
+            super::process_cut::Boundary::Receipt,
+            &durable.sidecar.manifest.bundle_id,
+        );
         Ok(())
     }
 
@@ -6159,6 +6179,81 @@ pub(crate) mod tests {
             finalized_height,
             reason,
         }
+    }
+
+    /// The armed process aborts inside `record_phase_certificate_v1`. The reopened store
+    /// already holds the Prepare certificate, and nothing after it.
+    #[cfg(unix)]
+    #[test]
+    fn process_cut_follows_the_durable_prepare_certificate() {
+        use crate::private_settlement::process_cut::{Boundary, tests as process_cut};
+        use std::{os::unix::process::ExitStatusExt as _, path::Path, process::Stdio};
+
+        const CHILD: &str = "IROHA_SIDECAR_PROCESS_CUT_TEST_CHILD";
+        let open = |root: &Path| {
+            PrivateSettlementFileSidecarStoreV1::open(
+                root.join("store"),
+                PrivateSettlementSidecarStoreConfigV1::default(),
+            )
+            .unwrap()
+        };
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = Path::new(&root);
+            let fixture = sidecar_fixture();
+            let digest = fixture.sidecar.payload_digest();
+            fs::write(root.join("digest"), digest.as_ref()).unwrap();
+            process_cut::arm(
+                &root.join("control"),
+                Boundary::PrepareQc,
+                &fixture.sidecar.manifest.bundle_id,
+            );
+            let store = open(root);
+            stage_fixture(&store, &fixture, digest);
+            let prepare = global_receipt_fixture(&fixture).legs[0].prepare.clone();
+            store
+                .record_phase_certificate_v1(
+                    digest,
+                    prepare,
+                    PrivateSettlementPhaseV1::Prepare,
+                    private_settlement_reserved_prepared_bundle_digest_v1(),
+                    13,
+                )
+                .unwrap();
+            unreachable!("the armed process passed its boundary");
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let exact = format!("{module}::process_cut_follows_the_durable_prepare_certificate");
+        let stopped = crate::unit_test_support::spawn_test_child(|| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([exact.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, &root)
+                .env(process_cut::CONTROL_DIR, root.join("control"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+        assert_eq!(
+            stopped.status.signal(),
+            Some(rustix::process::Signal::ABORT.as_raw()),
+            "{}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        let digest = fs::read(root.join("digest")).unwrap();
+        let durable = open(&root)
+            .read_record_v1(Hash::prehashed(digest.try_into().unwrap()))
+            .unwrap();
+        assert!(durable.prepare_certificate.is_some());
+        assert!(durable.commit_certificate.is_none());
+        assert_eq!(
+            durable.lifecycle,
+            PrivateSettlementSidecarLifecycleV1::Prepared
+        );
     }
 
     #[test]

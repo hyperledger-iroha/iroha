@@ -12,11 +12,13 @@ const LEAF_BYTES: usize =
 const NODE_BYTES: usize = 2 + 2 * OUT_LEN;
 const _: () = assert!(LEAF_BYTES == 110 && NODE_BYTES == 66 && LOG_LIFETIME == 32);
 
-/// Both fields are derived from the expected batch, independently of the proof.
+/// Derived from the expected batch, independently of the proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Statement {
     pub(super) count: usize,
     pub(super) root: Hash,
+    /// The first `widths[d]` ranks own the parents at level `d + 1`.
+    pub(super) widths: [u16; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -122,7 +124,10 @@ pub(crate) fn counts(batch: &Batch) -> Option<(usize, usize)> {
 
 /// Each level holds the preimages of its parents, starting one level above the leaves.
 pub(super) struct Tree<'a> {
+    /// Votes and their merge targets retain their original QC slot numbers.
     pub(super) votes: Vec<Vote<'a>>,
+    /// Original slot at each physical rank in the public tree.
+    pub(super) order: Vec<usize>,
     pub(super) parents: Vec<Vec<[u8; NODE_BYTES]>>,
     pub(super) statement: Statement,
 }
@@ -131,7 +136,32 @@ impl<'a> Tree<'a> {
     pub(super) fn new(batch: &'a Batch) -> Option<Self> {
         let votes = plan(batch)?;
         let count = votes.len();
-        let leaves = votes.iter().map(Vote::leaf).collect::<Vec<_>>();
+        // Stable counting sort puts every level's owners in a prefix
+        // while keeping original QC order within ties. Each bucket starts
+        // after all longer paths. Those starting positions are also the
+        // counts of active votes at the next level.
+        let mut next = [0usize; LOG_LIFETIME];
+        for vote in &votes {
+            next[vote.levels - 1] += 1;
+        }
+        let mut active = 0;
+        let mut widths = [0; LOG_LIFETIME];
+        for i in (0..LOG_LIFETIME).rev() {
+            let size = next[i];
+            next[i] = active;
+            active += size;
+            widths[i] = u16::try_from(active).ok()?;
+        }
+        let mut order = vec![0; count];
+        for (slot, vote) in votes.iter().enumerate() {
+            let rank = &mut next[vote.levels - 1];
+            order[*rank] = slot;
+            *rank += 1;
+        }
+        let leaves = order
+            .iter()
+            .map(|&slot| votes[slot].leaf())
+            .collect::<Vec<_>>();
         // Absent leaves are zero digests. All internal nodes, including those
         // above two absent children, use the [1, 0] domain and ordered children.
         let mut hashes = vec![[0; OUT_LEN]; count.checked_next_power_of_two()?];
@@ -153,10 +183,12 @@ impl<'a> Tree<'a> {
         }
         Some(Self {
             votes,
+            order,
             parents,
             statement: Statement {
                 count,
                 root: hashes[0],
+                widths,
             },
         })
     }
@@ -169,7 +201,7 @@ pub(crate) fn prepare(batch: &Batch) -> Option<Statement> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
     use crate::fixture::generate;
@@ -202,11 +234,35 @@ mod tests {
         }
         let parent = |left: Hash, right: Hash| hash(&[&[1, 0][..], &left, &right].concat());
         let [a, b, c, d, e, f, g, h] = leaves;
+        // The fourth full-length path belongs to slot 5, ahead of slots
+        // 3 and 4. The two absent leaves remain on the right.
         let root = parent(
-            parent(parent(a, b), parent(c, d)),
-            parent(parent(e, f), parent(g, h)),
+            parent(parent(a, b), parent(c, f)),
+            parent(parent(d, e), parent(g, h)),
         );
-        assert_eq!(prepare(&batch), Some(Statement { count: 6, root }));
+        let mut widths = [4; 32];
+        widths[0] = 6;
+        assert_eq!(
+            prepare(&batch),
+            Some(Statement {
+                count: 6,
+                root,
+                widths
+            })
+        );
+        let tree = Tree::new(&batch).unwrap();
+        assert_eq!(tree.order, [0, 1, 2, 5, 3, 4]);
+        for (rank, &slot) in tree.order.iter().enumerate() {
+            let mut child = leaves[slot];
+            assert_eq!(hash(&tree.votes[slot].leaf()), child);
+            for (depth, level) in tree.parents.iter().enumerate() {
+                let node = &level[rank >> (depth + 1)];
+                let offset = 2 + ((rank >> depth) & 1) * OUT_LEN;
+                assert_eq!(&node[offset..offset + OUT_LEN], &child);
+                child = hash(node);
+            }
+            assert_eq!(child, root);
+        }
         assert_eq!(counts(&batch), Some((130, 128)));
         let mut changed = batch;
         changed.commits[1].view += 1;
@@ -247,9 +303,11 @@ mod tests {
             for (i, commit) in batch.commits.iter_mut().enumerate() {
                 commit.height = i as u64 + 1;
             }
-            let votes = plan(&batch).unwrap();
+            let tree = Tree::new(&batch).unwrap();
+            let votes = &tree.votes;
             let mut parents = 0;
             let mut frontier = 0;
+            let mut owners: [BTreeSet<usize>; 32] = std::array::from_fn(|_| BTreeSet::new());
             for group in batch.schedule().unwrap() {
                 let mut nodes = group
                     .into_iter()
@@ -258,7 +316,7 @@ mod tests {
                         (index, slot)
                     })
                     .collect::<BTreeMap<_, _>>();
-                for depth in 0..32 {
+                for (depth, selected) in owners.iter_mut().enumerate() {
                     let mut next = BTreeMap::new();
                     for (&index, &slot) in &nodes {
                         let owner = *next.entry(index / 2).or_insert(slot);
@@ -273,10 +331,27 @@ mod tests {
                         }
                     }
                     parents += next.len();
+                    selected.extend(next.values().copied());
                     nodes = next;
                 }
                 if let Some(&owner) = nodes.get(&0) {
                     assert_eq!((votes[owner].levels, votes[owner].target), (32, 0));
+                }
+            }
+            // Independent per-key parent sets must equal the physical
+            // rank prefixes, including at sparse upper levels.
+            let widths = tree.statement.widths;
+            assert_eq!(usize::from(widths[0]), votes.len());
+            assert!(widths.windows(2).all(|w| w[0] >= w[1]));
+            assert_eq!(widths.into_iter().map(usize::from).sum::<usize>(), parents);
+            for (width, expected) in widths.into_iter().zip(owners) {
+                assert_eq!(usize::from(width), expected.len());
+                let prefix = &tree.order[..usize::from(width)];
+                assert_eq!(prefix.iter().copied().collect::<BTreeSet<_>>(), expected);
+            }
+            for pair in tree.order.windows(2) {
+                if votes[pair[0]].levels == votes[pair[1]].levels {
+                    assert!(pair[0] < pair[1]);
                 }
             }
             assert_eq!(counts(&batch), Some((parents, frontier)));

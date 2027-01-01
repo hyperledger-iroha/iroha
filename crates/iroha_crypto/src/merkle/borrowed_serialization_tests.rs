@@ -216,7 +216,8 @@ fn borrowed_merkle_refuses_every_original_cached_node_corruption_and_retains_err
         }
         // A sole leaf has no derived parent. Replacing that authenticated wire
         // leaf is another valid tree, rather than a fabricated cache mismatch.
-        let single = MerkleTree::from_leaf_nodes_with(scheme, [different], |left, _| left.copied());
+        let leaf = VecDeque::from([Some(different)]);
+        let single = MerkleTree::from_leaf_nodes_with(scheme, leaf, |left, _| left.copied());
         assert_eq!(single.serialized_view().unwrap().0, scheme.wire_id());
         assert_eq!(single.serialized_parts().unwrap().1, [different]);
     }

@@ -162,9 +162,10 @@ use iroha_data_model::{
         FeeSponsorEnrollment, FeeSponsorEnrollmentKey, FeeSponsorProgram, FeeSponsorProgramId,
         FeeSponsorProgramLifecycle, FeeSponsorProgramRevision, FeeSponsorProgramRevisionKey,
         FeeSponsorVault, FeeSponsorVaultKey, LaneCatalog, LaneLifecycleParameterV1,
-        LaneLifecyclePlan, MAX_ACTIVE_EXECUTION_LANES, PublicLaneStakeShare,
-        PublicLaneValidatorRecord, PublicLaneValidatorStatus, UniversalAccountId,
-        VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX, VerifiedFeeSponsorVaultAllocation,
+        LaneLifecyclePlan, MAX_ACTIVE_EXECUTION_LANES, MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
+        PublicLaneStakeShare, PublicLaneValidatorRecord, PublicLaneValidatorStatus,
+        UniversalAccountId, VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX,
+        VerifiedFeeSponsorVaultAllocation,
     },
     nft::{NftEntry, NftValue},
     oracle::{
@@ -355,8 +356,7 @@ mod acquisition_fixture_tests;
 pub(crate) const MAX_AXT_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
 mod axt_source_transfer;
 pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
-#[cfg(any(test, feature = "iroha-core-tests"))]
-pub use axt_source_transfer::ordinary::positive::prove_axt_transfers_for_testing;
+pub(crate) use axt_source_transfer::ordinary::transfer_leg_matches;
 mod axt_spend_issuer;
 mod block_proofs;
 mod bounded_authority;
@@ -413,6 +413,8 @@ pub use output_capacity::{
     TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
 };
 mod output_publication;
+#[cfg(test)]
+pub(crate) use output_capacity::payments_in_runs;
 pub(crate) use output_capacity::{
     ExecutionOutputAttemptError, ExecutionOutputSealError, ExecutionOutputSealMetadata,
     VerifiedExecutionOutput,
@@ -1943,6 +1945,7 @@ macro_rules! with_world_overlay_fields {
         }
     };
 }
+mod payment_child;
 use crate::publication_lock::{PublicationGuard, PublicationMutex};
 use crate::publication_rwlock::PublicationRwLock;
 mod effect_publication;
@@ -1975,7 +1978,7 @@ mod world_commit;
     )
 )]
 mod world_journals;
-pub use keyed_state::{FundedKeyedStateRows, GameSessionProofRetentionV1};
+pub use keyed_state::{FundedKeyedStateRows, GameSessionProofRetentionV1, KeyedExecution};
 pub(crate) mod world_projection;
 pub use world_projection::world_state_accumulator::{
     NativeProviderSnapshotV1, NativeResourceNamesSnapshotV1, NativeZkX509StateV1,
@@ -15458,30 +15461,33 @@ impl<'state> StateBlock<'state> {
     ) -> Result<(), json::BoundedJsonError> {
         json::JsonSerialize::json_serialize_to(&self.state_ref.world.external_event_buf, out)
     }
-    /// Serialize the replay ledger exactly as this commit will publish it.
+    /// Serialize the replay and budget ledgers exactly as this commit will publish them.
     ///
     /// Ordinary expiry is projected without pruning the live block overlay or
     /// changing witness timing. `None` means the staged serializer is already exact.
     #[cfg(test)]
-    pub(crate) fn json_serialize_committed_axt_replay_ledger(&self) -> Option<String> {
+    pub(crate) fn json_serialize_committed_axt_guards(&self) -> Option<[String; 2]> {
         let current_slot =
             current_axt_slot_from_block(&self._curr_block, self.nexus.axt.slot_length_ms);
         let retention_slots = self.nexus.axt.replay_retention_slots.get();
-        let changes: BTreeMap<_, _> = self
-            .world
-            .axt_replay_ledger
-            .iter()
-            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
-            .map(|(key, _)| (*key, None))
-            .collect();
-        if changes.is_empty() {
+        let (guards, families) = self.expired_axt_guards(
+            current_slot,
+            retention_slots,
+            MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
+        );
+        if guards.is_empty() {
             return None;
         }
-        let mut out = String::new();
+        let mut out = [String::new(), String::new()];
         mv::json::json_serialize_storage_block_with_changes(
             &self.world.axt_replay_ledger,
-            &changes,
-            &mut out,
+            &guards.into_iter().map(|key| (key, None)).collect(),
+            &mut out[0],
+        );
+        mv::json::json_serialize_storage_block_with_changes(
+            &self.world.axt_handle_budget_ledger,
+            &families.into_iter().map(|key| (key, None)).collect(),
+            &mut out[1],
         );
         Some(out)
     }
@@ -15827,17 +15833,71 @@ impl<'state> StateBlock<'state> {
     ) -> BTreeMap<HashOf<TransactionEntrypoint>, Vec<data_pre::AssetBatchTransferOutcome>> {
         core::mem::take(&mut self.batch_transfer_outcomes)
     }
-    fn prune_axt_replay_ledger(&mut self, current_slot: u64, retention_slots: u64) {
-        let expired: Vec<_> = self
-            .world
-            .axt_replay_ledger
-            .iter()
-            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
+    /// Remove expired exact-use guards, then each budget family whose last guard went.
+    ///
+    /// One block removes at most as many guards as it can admit spends, so a backlog
+    /// cannot grow without end. Later blocks remove the rest. Repeating this call in
+    /// the same block changes nothing.
+    fn prune_expired_axt_guards(&mut self, current_slot: u64, retention_slots: u64) {
+        self.prune_expired_axt_guards_up_to(
+            current_slot,
+            retention_slots,
+            MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
+        );
+    }
+    fn prune_expired_axt_guards_up_to(
+        &mut self,
+        current_slot: u64,
+        retention_slots: u64,
+        limit: usize,
+    ) {
+        let (guards, families) = self.expired_axt_guards(current_slot, retention_slots, limit);
+        for key in guards {
             self.world.axt_replay_ledger.remove(key);
         }
+        for family in families {
+            self.world.axt_handle_budget_ledger.remove(family);
+        }
+    }
+    /// Select expired guards in key order and the expired families only they name.
+    ///
+    /// `limit` counts guards this block already removed. A family stays while any
+    /// remaining guard names it, because restore requires both records together.
+    fn expired_axt_guards(
+        &self,
+        current_slot: u64,
+        retention_slots: u64,
+        limit: usize,
+    ) -> (BTreeSet<AxtHandleReplayKey>, BTreeSet<AxtHandleBudgetKey>) {
+        let ledger = &self.world.axt_replay_ledger;
+        let removed = ledger
+            .touched_entries()
+            .filter(|row| row.before.is_some() && row.after.is_none())
+            .count();
+        let mut guards = BTreeSet::new();
+        let mut families = BTreeSet::new();
+        for (key, record) in ledger
+            .iter()
+            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
+            .take(limit.saturating_sub(removed))
+        {
+            guards.insert(*key);
+            families.insert(record.budget_key.clone());
+        }
+        if !families.is_empty() {
+            for (key, record) in ledger.iter() {
+                if !guards.contains(key) {
+                    families.remove(&record.budget_key);
+                }
+            }
+            families.retain(|family| {
+                self.world
+                    .axt_handle_budget_ledger
+                    .get(family)
+                    .is_some_and(|record| record.is_expired(current_slot))
+            });
+        }
+        (guards, families)
     }
     /// Derive the current AXT policy snapshot for this block scope.
     #[must_use]
@@ -16383,6 +16443,8 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) current_direct_final_promotion_operation_origin: Option<
         iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationOriginV1,
     >,
+    /// One-use authority for an exact, sole ML-DSA poll registration. Never persisted.
+    pub(crate) direct_mldsa_poll_enrollment: bool,
     /// Original buyer signature over one provider-signed delivery. Never persisted in State.
     pub(crate) direct_orderbook_ack:
         Option<crate::smartcontracts::isi::sorafs_orderbook::DirectOrderbookAck>,
@@ -30374,20 +30436,6 @@ impl State {
         self.transactions.latest_height()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
-    /// Prune the AXT replay ledger using the provided slot and retention window (test helper).
-    pub fn prune_axt_replay_ledger_for_tests(&mut self, current_slot: u64, retention_slots: u64) {
-        let mut block = self.world.axt_replay_ledger.block();
-        let expired: Vec<_> = block
-            .iter()
-            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
-            block.remove(key);
-        }
-        block.commit();
-    }
-    #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Insert an AXT replay record (test helper).
     pub fn insert_axt_replay_entry_for_tests(
         &mut self,
@@ -32033,6 +32081,7 @@ impl State {
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
@@ -32379,9 +32428,14 @@ impl State {
             .map_err(StateBlockStartError::ExecutionDeferred)?;
         let mut ordinary_source = carrier
             .map(|source| {
-                carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
-                    source,
-                    &self.kura.transaction_history_budget(),
+                self.transactions.admit_before_merge(
+                    || {
+                        carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
+                            source,
+                            &self.kura.transaction_history_budget(),
+                        )
+                    },
+                    storage_transactions::is_pool_full,
                 )
             })
             .transpose()
@@ -33237,9 +33291,14 @@ impl State {
             .map_err(StateBlockStartError::ExecutionDeferred)?;
         let mut ordinary_source = carrier
             .map(|source| {
-                carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
-                    source,
-                    &self.kura.transaction_history_budget(),
+                self.transactions.admit_before_merge(
+                    || {
+                        carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
+                            source,
+                            &self.kura.transaction_history_budget(),
+                        )
+                    },
+                    storage_transactions::is_pool_full,
                 )
             })
             .transpose()
@@ -39337,8 +39396,10 @@ pub(crate) fn sumeragi_npos_parameters_from_parameters(
         })
     })
 }
-/// Read the per-block gas limit from on-chain parameters, falling back to defaults on errors.
-pub(crate) fn gas_limit_from_parameters(params: &Parameters) -> u64 {
+/// Read the per-block gas limit from on-chain parameters, falling back to defaults on errors
+/// and for zero.
+#[must_use]
+pub fn gas_limit_from_parameters(params: &Parameters) -> u64 {
     use core::str::FromStr;
     // The literal and its NFC profile are fixed. The selected value can change
     // between parameter snapshots, including across a replacement block.
@@ -41940,6 +42001,7 @@ impl<'state> StateBlock<'state> {
     /// work, or mismatched ordinary transcript contents and unexpected prepared batches.
     /// Content failures remain latched and invalidate every cached witness-derived output.
     pub fn capture_exec_witness_attempt(&mut self) -> Result<(), WitnessCaptureError> {
+        let staged_events = self.take_publication_events();
         self.observe_quantity_block_journals();
         self.verify_sumeragi_lane_state_seal()?;
         let source_inventory = match self.verified_fastpq_source_inventory_for_capture() {
@@ -42036,45 +42098,51 @@ impl<'state> StateBlock<'state> {
                 // backing before any witness/result owner can outlive this State.
                 // The immutable event buffer is independent of witness retention.
                 // Keep recorder access and every fallible ownership step on State.
-                let pool = state
-                    .execution_output_plan
-                    .as_ref()
-                    .and_then(|_| state.state_ref.pipeline_parallelism().pool());
-                let (witness, prepared_events) =
-                    output_publication::ExternalEventSeal::prepare_during(
-                        &state.world.external_event_buf,
-                        pool.as_deref(),
-                        || state.retain_quantity_source_witness(drained),
-                    );
-                let witness = witness?;
-                let entry_dsid_bytes: BTreeMap<Hash, [u8; 16]> = state
-                    .fastpq_entry_dataspaces
-                    .iter()
-                    .map(|(hash, dsid)| (*hash, crate::fastpq::dataspace_id_bytes(*dsid)))
-                    .collect();
-                // Checked ordinary capture owns transcript bundles only. Prepared batches
-                // are derived later by the background prover lane from this retained context.
-                let has_fastpq = !witness.fastpq_transcripts.is_empty();
-                // The inventory seals the block execution owner's canonical wire commitment;
-                // verified_fastpq_source_inventory_for_capture checked the cache still matches.
-                // Transcript identities cannot reconstruct this commitment.
-                let tx_set_hash = has_fastpq.then(|| source_inventory.tx_set_hash());
-                let perm_root = has_fastpq
-                    .then(|| crate::fastpq::permission_table_root(state.world.roles.iter()));
-                let public_inputs = perm_root.map(|perm_root| {
-                    crate::fastpq::public_inputs_template_from_block(
-                        &state._curr_block,
-                        &witness,
-                        perm_root,
-                    )
-                });
-                let context = has_fastpq.then_some(crate::fastpq::FastpqWitnessContext {
-                    public_inputs,
-                    tx_set_hash,
-                    entry_dataspaces: entry_dsid_bytes,
-                    _source_inventory: Some(source_inventory),
-                });
-                state.bind_captured_execution_output_witness(&witness, prepared_events)?;
+                let workers = state.state_ref.pipeline_parallelism().pool();
+                let (witness, prepared_events) = output_publication::StagedEvents::at_capture(
+                    staged_events,
+                    &state.world.external_event_buf,
+                    workers
+                        .as_deref()
+                        .filter(|_| state.execution_output_plan.is_some()),
+                    || state.assemble_quantity_source_witness(drained),
+                );
+                // The context and the surface read this overlay and the assembled wire,
+                // never the wire's hash. State prepares both while a worker hashes. The
+                // binder compares the hash before anything here is published.
+                let prepare = |witness: &ExecWitness| {
+                    let entry_dsid_bytes: BTreeMap<Hash, [u8; 16]> = state
+                        .fastpq_entry_dataspaces
+                        .iter()
+                        .map(|(hash, dsid)| (*hash, crate::fastpq::dataspace_id_bytes(*dsid)))
+                        .collect();
+                    // Checked ordinary capture owns transcript bundles only. Prepared batches
+                    // are derived later by the background prover lane from this retained context.
+                    let has_fastpq = !witness.fastpq_transcripts.is_empty();
+                    // The inventory seals the block execution owner's canonical wire commitment;
+                    // verified_fastpq_source_inventory_for_capture checked the cache still matches.
+                    // Transcript identities cannot reconstruct this commitment.
+                    let tx_set_hash = has_fastpq.then(|| source_inventory.tx_set_hash());
+                    let perm_root = has_fastpq
+                        .then(|| crate::fastpq::permission_table_root(state.world.roles.iter()));
+                    let public_inputs = perm_root.map(|perm_root| {
+                        crate::fastpq::public_inputs_template_from_block(
+                            &state._curr_block,
+                            witness,
+                            perm_root,
+                        )
+                    });
+                    let context = has_fastpq.then_some(crate::fastpq::FastpqWitnessContext {
+                        public_inputs,
+                        tx_set_hash,
+                        entry_dataspaces: entry_dsid_bytes,
+                        _source_inventory: Some(source_inventory),
+                    });
+                    (context, state.capture_witness_surface(prepared_events))
+                };
+                let (witness, (context, surface)) =
+                    witness?.finish_during(workers.as_deref(), prepare)?;
+                state.bind_captured_execution_output_witness(&witness, surface?)?;
                 // Publish only after every fallible preparation and binding check.
                 state
                     .fields
@@ -42661,6 +42729,7 @@ impl<'state> StateBlock<'state> {
             current_direct_stream_token_reputation_payload: None,
             current_direct_reputation_policy_origin: None,
             current_direct_final_promotion_operation_origin: None,
+            direct_mldsa_poll_enrollment: false,
             direct_orderbook_ack: None,
             current_direct_musubi_pin_outbox_origin: None,
             current_direct_sorafs_admission_initialization: false,
@@ -42710,12 +42779,17 @@ impl<'state> StateBlock<'state> {
         mut ordinary_entrypoints: Vec<HashOf<TransactionEntrypoint>>,
         block_height: NonZeroUsize,
     ) -> Result<(), MergeLedgerCommitError> {
-        self.stage_canonical_carrier_membership_from_slice(&mut ordinary_entrypoints, block_height)
+        self.stage_canonical_carrier_membership_from_slice(
+            &mut ordinary_entrypoints,
+            block_height,
+            None,
+        )
     }
     fn stage_canonical_carrier_membership_from_slice(
         &mut self,
         ordinary_entrypoints: &mut [HashOf<TransactionEntrypoint>],
         block_height: NonZeroUsize,
+        prepaid: Option<&mut storage_transactions::PrepaidTip>,
     ) -> Result<(), MergeLedgerCommitError> {
         self.assert_execution_mutable();
         let fields = self.fields.as_mut().expect("original executing State");
@@ -42725,6 +42799,7 @@ impl<'state> StateBlock<'state> {
                 ordinary_entrypoints,
                 &BTreeSet::new(),
                 block_height,
+                prepaid,
             )
             .map_err(|error| match error {
                 storage_transactions::TipStageError::Admission(error) => {
@@ -42791,7 +42866,7 @@ impl<'state> StateBlock<'state> {
             .map_err(|_| TransactionsBlockError::AxtCounterRatchet)?;
         let current_axt_slot =
             current_axt_slot_from_block(&this._curr_block, this.nexus.axt.slot_length_ms);
-        this.prune_axt_replay_ledger(
+        this.prune_expired_axt_guards(
             current_axt_slot,
             this.nexus.axt.replay_retention_slots.get(),
         );
@@ -43206,7 +43281,7 @@ impl<'state> StateBlock<'state> {
             let current_slot =
                 current_axt_slot_from_block(&self._curr_block, self.nexus.axt.slot_length_ms);
             let retention_slots = self.nexus.axt.replay_retention_slots.get();
-            self.prune_axt_replay_ledger(current_slot, retention_slots);
+            self.prune_expired_axt_guards(current_slot, retention_slots);
         }
         Ok(())
     }
@@ -48170,16 +48245,23 @@ impl StateTransaction<'_, '_> {
             }
             return Ok(Some(ResolvedIvmTriggerProgram::Generic(summary)));
         }
+        // This node's own refusal is an unfinished attempt, never a verdict on the artifact.
+        let admission_error = |error: ivm::VMError| {
+            match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
+                Ok(reason) => self.world.defer_execution(reason),
+                Err(error) => crate::smartcontracts::ivm::program_admission_error(error),
+            }
+        };
         let parsed = ivm::ProgramMetadata::parse_for_profile(
             bytecode.as_ref(),
             crate::smartcontracts::ivm::artifact_profile(&self.world, bytecode.as_ref()),
         )
-        .map_err(crate::smartcontracts::ivm::program_admission_error)?;
+        .map_err(&admission_error)?;
         if parsed.contract_interface.is_some() {
             let prepared = self
                 .pipeline_ivm_prepared_cache
                 .get_or_prepare_in_world(&self.world, code_hash, bytecode.as_ref())
-                .map_err(crate::smartcontracts::ivm::program_admission_error)?;
+                .map_err(&admission_error)?;
             if prepared.artifact() != bytecode.as_ref() {
                 return Err(ValidationFail::NotPermitted(format!(
                     "prepared trigger artifact `{code_hash}` does not match authoritative trigger bytecode"
@@ -48196,12 +48278,7 @@ impl StateTransaction<'_, '_> {
                     parsed.header_len,
                 )
             })
-            .map_err(|error| {
-                match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
-                    Ok(reason) => self.world.defer_execution(reason),
-                    Err(error) => crate::smartcontracts::ivm::program_admission_error(error),
-                }
-            })?;
+            .map_err(&admission_error)?;
             if summary.code_hash != code_hash || summary.program() != bytecode.as_ref() {
                 return Err(ValidationFail::NotPermitted(format!(
                     "generic trigger artifact `{code_hash}` does not match authoritative trigger bytecode"
@@ -48563,7 +48640,11 @@ impl StateTransaction<'_, '_> {
                     let mut cache = self.ivm_cache.lock();
                     if let Some(summary) = cache
                         .cached_program_summary_in_world(&self.world, identity.code_hash)
-                        .map_err(|e| ValidationFail::InternalError(e.to_string()))?
+                        .map_err(|error| {
+                            self.vm_error_to_validation_fail(error, |error| {
+                                ValidationFail::InternalError(error.to_string())
+                            })
+                        })?
                     {
                         summary
                     } else {
@@ -48589,7 +48670,11 @@ impl StateTransaction<'_, '_> {
                                 identity.code_hash
                             ))
                         })?
-                        .map_err(|e| ValidationFail::InternalError(e.to_string()))?
+                        .map_err(|error| {
+                            self.vm_error_to_validation_fail(error, |error| {
+                                ValidationFail::InternalError(error.to_string())
+                            })
+                        })?
                     }
                 };
                 let live_code = self

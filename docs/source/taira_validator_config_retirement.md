@@ -54,10 +54,30 @@ mismatched receipt or configuration on that predecessor stops the update.
 
 Every other TOML value survives unchanged. The updater refuses `extends` and
 `profile` and validates the result against the current environment-free schema.
-If neither retirement nor expansion applies, the config keeps its original
-bytes, inode and metadata. Use the CLI from the installed release to verify its
-private projection before switching versions. The update chain checks previous
-public receipts and revalidates private files only for the terminal release.
+If no retirement, expansion or RAM-LFE selection applies, the config keeps its
+original bytes, inode and metadata. Use the CLI from the installed release to
+verify its private projection before switching versions. The update chain checks
+previous public receipts and revalidates private files only for the terminal
+release.
+
+## RAM-LFE programs
+
+A validator executes a registered RAM-LFE program only when its config holds
+that program's `[[torii.ram_lfe.programs]]` entry. To provision them, write the
+whole table to `/srv/taira/ram-lfe-programs.toml` as a root-owned 0600 file on
+the validator host before an update. The file holds one `programs` array and
+nothing else. Each entry has `program_id`, `secret_hex`, `hidden_program_hex`,
+an ML-DSA-87 `signer_private_key` matching the policy's resolver key, and
+`receipt_ttl_ms` between 1 and 120000. These are private resolver values: keep
+them out of Git, logs and command arguments.
+
+The next update installs the same table in all four configs. Keep the file: an
+unchanged file is a no-op, a changed file replaces the table, `programs = []`
+removes it, and an absent file leaves the current table alone. Preparation keeps
+one 0600 copy per validator as `.FILENAME.OPERATION.retirement-ram-lfe`, and
+later checks read that copy.
+
+## Custody
 
 The v2 request prevents an older updater with a smaller capacity charge
 from initiating this migration. The inherited root-private request has schema

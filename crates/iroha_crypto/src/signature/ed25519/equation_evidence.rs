@@ -45,7 +45,8 @@ impl Ed25519ParsedPublicKey {
 
         // A short run cannot reliably amortize a new table. It can still
         // benefit from a warm key in the ordinary individual verifier.
-        if inputs.len() < 8 {
+        let count = inputs.len();
+        if count < 8 {
             for (message, signature, slot) in inputs {
                 *slot = message
                     .try_into()
@@ -75,7 +76,7 @@ impl Ed25519ParsedPublicKey {
                 let terms = key.equation_terms(message, &signature).ok()?;
                 // Try at most one reservation per run. Denied scratch can
                 // change the multiplication algorithm, never the evidence.
-                let comb = table.get_or_init(|| super::comb::Comb::try_new(-key.point));
+                let comb = table.get_or_init(|| super::comb::RunComb::try_new(-key.point, count));
                 points[i] = if let Some(comb) = comb {
                     comb.double_scalar(&terms.challenge, &terms.scalar)
                 } else {
@@ -197,6 +198,7 @@ mod tests {
         }
     }
 
+    /// The larger scratch request is optional, including for invalid inputs.
     #[test]
     fn simultaneous_inversions_preserve_individual_proofs_and_clear_bad_slots() {
         let (pk, sk) = Ed25519Sha512::keypair_from_seed(vec![0x41; 32]).unwrap();
@@ -243,6 +245,18 @@ mod tests {
                         .map(|(i, out)| (messages[i].as_slice(), signatures[i].as_slice(), out)),
                 );
                 assert_eq!(got, expected[..n], "malformed={malformed}, n={n}");
+                if n == 65 {
+                    got.fill(Some(seed));
+                    crate::test_allocations::with_allocation_failure(
+                        std::mem::size_of::<[curve25519_dalek::edwards::EdwardsPoint; 513]>(),
+                        || {
+                            key.verify_equations_for_evidence(got.iter_mut().enumerate().map(
+                                |(i, out)| (messages[i].as_slice(), signatures[i].as_slice(), out),
+                            ));
+                        },
+                    );
+                    assert_eq!(got, expected, "denied scratch, malformed={malformed}");
+                }
                 assert!(!is_verify_ok_cached(&pk, &messages[1], &signatures[1]));
             }
         }

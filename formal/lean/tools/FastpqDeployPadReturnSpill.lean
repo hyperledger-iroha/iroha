@@ -82,7 +82,7 @@ theorem spilled {a : Caller} {s cache : Nat} {b d : Stack} {m : Process}
   have lo := room.low
   have hi := room.room
   have len : v.length = 80 := rfl
-  have first : sp a-80 ≤ start := by unfold start; omega
+  have first : sp a-1696 ≤ start := by unfold start; omega
   have last : start+v.length = sp a := by unfold start; omega
   have wr := acc true start v.length first (by omega)
   have next := acc.same (patch_allow m start v)

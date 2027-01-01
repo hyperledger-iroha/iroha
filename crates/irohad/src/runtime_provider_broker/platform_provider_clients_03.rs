@@ -3434,8 +3434,7 @@ fn resolve_with_decode_pool(
                 dependencies = dependencies.with_sorafs_governance_dag_signer(signer);
             }
             slot if slot
-                == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-                || slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() =>
+                == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() =>
             {
                 let ingress_binding =
                     governance_request_ingress_binding_from_provider_binding(binding)
@@ -3460,13 +3459,8 @@ fn resolve_with_decode_pool(
                 {
                     return Err(IrohaRuntimeProviderRegistryErrorV1::StaleOrRevoked);
                 }
-                dependencies = if slot
-                    == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-                {
-                    dependencies.with_sorafs_governance_dag_ipfs_authenticator(authenticator)
-                } else {
-                    dependencies.with_sorafs_governance_dag_head_authenticator(authenticator)
-                };
+                dependencies =
+                    dependencies.with_sorafs_governance_dag_head_authenticator(authenticator);
             }
             slot if slot == IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore.wire_id() => {
                 let store = Arc::new(resolved_provider!(

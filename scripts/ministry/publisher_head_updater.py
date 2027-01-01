@@ -8,8 +8,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import shlex
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +22,6 @@ class HeadUpdateConfig:
     processed_dir: Path
     state_dir: Path
     log_path: Path
-    ipns_template: Optional[str]
     dry_run: bool
 
 
@@ -38,7 +35,7 @@ def load_request(path: Path) -> dict:
         "quarter",
         "generated_at",
         "sorafs_cid_hex",
-        "ipns_key",
+        "head_name",
         "release_dir",
         "manifest_path",
         "checksums_path",
@@ -49,25 +46,6 @@ def load_request(path: Path) -> dict:
         if value is None or (isinstance(value, str) and not value.strip()):
             raise ValueError(f"{path} is missing required field `{field}`")
     return data
-
-
-def maybe_run_ipns_command(template: str, request: dict, *, dry_run: bool) -> None:
-    mapping = {
-        "ipns_key": request["ipns_key"],
-        "cid": request["sorafs_cid_hex"],
-        "sorafs_cid": request["sorafs_cid_hex"],
-        "sorafs_cid_hex": request["sorafs_cid_hex"],
-        "release_dir": request["release_dir"],
-        "manifest_path": request["manifest_path"],
-        "checksums_path": request["checksums_path"],
-        "release_action": request["release_action"],
-    }
-    command = template.format(**mapping)
-    args = shlex.split(command)
-    if dry_run:
-        print(f"[head_updater] dry-run: would run {' '.join(args)}")
-        return
-    subprocess.run(args, check=True)
 
 
 def ensure_parent(path: Path) -> None:
@@ -93,7 +71,7 @@ def write_state(
 ) -> Path:
     state_dir.mkdir(parents=True, exist_ok=True)
     state_payload = {
-        "ipns_key": request["ipns_key"],
+        "head_name": request["head_name"],
         "quarter": request["quarter"],
         "generated_at": request["generated_at"],
         "processed_at": processed_at.isoformat(),
@@ -105,7 +83,7 @@ def write_state(
         "dashboards_git_sha": request.get("dashboards_git_sha"),
         "note": request.get("note"),
     }
-    state_path = state_dir / f"{request['ipns_key']}.json"
+    state_path = state_dir / f"{request['head_name']}.json"
     ensure_parent(state_path)
     state_path.write_text(
         json.dumps(state_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -125,13 +103,10 @@ def handle_request_file(
     request = load_request(path)
     timestamp = now or dt.datetime.now(dt.timezone.utc)
 
-    if config.ipns_template:
-        maybe_run_ipns_command(config.ipns_template, request, dry_run=config.dry_run)
-
     if config.dry_run:
         print(
             f"[head_updater] dry-run: would mark {path.name} as processed for "
-            f"{request['ipns_key']} (quarter {request['quarter']})"
+            f"{request['head_name']} (quarter {request['quarter']})"
         )
         return path
 
@@ -141,7 +116,7 @@ def handle_request_file(
         processed_at=timestamp,
     )
     log_entry = (
-        f"{timestamp.isoformat()} ipns_key={request['ipns_key']} "
+        f"{timestamp.isoformat()} head_name={request['head_name']} "
         f"quarter={request['quarter']} cid={request['sorafs_cid_hex']} "
         f"state={state_path}\n"
     )
@@ -168,7 +143,7 @@ def build_config(args: argparse.Namespace) -> HeadUpdateConfig:
     state_dir = (
         Path(args.state_dir).resolve()
         if args.state_dir
-        else governance_dir / "publisher" / "ipns_heads"
+        else governance_dir / "publisher" / "heads"
     )
     log_path = (
         Path(args.log_path).resolve()
@@ -180,7 +155,6 @@ def build_config(args: argparse.Namespace) -> HeadUpdateConfig:
         processed_dir=processed_dir,
         state_dir=state_dir,
         log_path=log_path,
-        ipns_template=args.ipns_template,
         dry_run=args.dry_run,
     )
 
@@ -205,20 +179,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--state-dir",
-        help="Override the directory storing ipns head state (default: "
-        "<governance-dir>/publisher/ipns_heads).",
+        help="Override the directory storing head state (default: "
+        "<governance-dir>/publisher/heads).",
     )
     parser.add_argument(
         "--log-path",
         help="Override the log file path "
         "(default: <governance-dir>/publisher/head_updates.log).",
-    )
-    parser.add_argument(
-        "--ipns-template",
-        help=(
-            "Optional command template used to publish IPNS updates. "
-            "Use placeholders like {ipns_key}, {cid}, {release_dir}."
-        ),
     )
     parser.add_argument(
         "--max-requests",
@@ -229,7 +196,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate requests without moving files or updating state/IPNS.",
+        help="Validate requests without moving files or updating state.",
     )
     return parser.parse_args(argv)
 

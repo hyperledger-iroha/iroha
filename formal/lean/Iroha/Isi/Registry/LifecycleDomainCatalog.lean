@@ -127,6 +127,17 @@ theorem conservation {a d w v} (h : (completed a d).run w = .ok ((),v)) :
       intro mem
       exact he (hk ▸ indexed h mem)
 
+/-- The asset of an SCCP route with a registered revision backs its escrow, so no teardown removes it. -/
+theorem sccp_route_assets_kept {a d w v} (h : (completed a d).run w = .ok ((),v))
+    {asset} (row : asset ∈ w.fam.world.quantity.first.sccpRoutes) :
+    asset ∉ (plan w.fam.world d).1 := by
+  have closed := ((completed_ok ..).1 h).1
+    (!(w.fam.world.quantity.first.sccpRoutes.any fun asset =>
+      (plan w.fam.world d).1.contains asset),Err.policy)
+    (by simp only [guards,definitions,List.mem_append,List.mem_cons,true_or,or_true])
+  simp only [Bool.not_eq_true', List.any_eq_false] at closed
+  simpa using closed asset row
+
 /-- The object-phase projection the permission and NFT cleanup starts from. -/
 def objectsView (w : World State) : World LifecycleDomainObjects.State :=
   ⟨w.ledger,w.authz,{w.fam.world.objects with
@@ -225,13 +236,14 @@ isi "iroha.unregister" / "Domain" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_retail_daily_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn remove_asset(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn retire_definition(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_routes(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_unregister_domain_initial("]
   model := completed
   characterization := [completed_ok]
   effects := [completed_within]
   authority := [authorized]
   conservation := [conservation]
-  invariant := [backed, accounts_kept, no_new_permission]
+  invariant := [backed, accounts_kept, sccp_route_assets_kept, no_new_permission]
   property := [permissions_exact, dangling_alias_counterexample]
 
 end Iroha.Isi.Registry.LifecycleUnregisterDomain

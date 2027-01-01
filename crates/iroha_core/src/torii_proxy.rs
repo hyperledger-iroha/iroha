@@ -749,6 +749,9 @@ pub enum ToriiProxyRequestKindV1 {
     /// Proxy a Soracloud public hosted-HTTP request to a peer with a local healthy Inrou target.
     #[codec(index = 6)]
     HostedHttp(ToriiHostedHttpProxyRequestV1),
+    /// Ask a validator for its signature over a Solana record or clock (`specs/sccp.md` §4.13.6).
+    #[codec(index = 7)]
+    SolanaShare(iroha_sccp::solana::request::SolanaAttestationRequestV1),
 }
 /// First-release P2P Torii proxy request sent from ingress to an authoritative peer.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]

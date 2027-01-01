@@ -133,7 +133,7 @@ pub struct Args {
     #[arg(long, value_name = "ASSET_DEFINITION_ID")]
     asset_definition_id: Vec<String>,
     /// Override the immutable signed block cadence in milliseconds.
-    /// Defaults to 100 ms with a throughput profile, or one second without a profile.
+    /// Defaults to 1,000 ms for 20k-transfers-1s or no profile, and 100 ms for other profiles.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
     /// Signed NPoS epoch length in blocks. NPoS requires at least three blocks per epoch.

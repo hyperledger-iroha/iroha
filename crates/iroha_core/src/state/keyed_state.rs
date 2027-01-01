@@ -8,9 +8,11 @@
 
 #[cfg(test)]
 mod carrier_transition_tests;
+mod execution_rows;
 mod game_session_retention;
 mod recovery;
 
+pub use execution_rows::KeyedExecution;
 pub use game_session_retention::GameSessionProofRetentionV1;
 
 use super::*;
@@ -187,15 +189,7 @@ impl State {
         selectors: &[(String, Vec<u8>)],
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<FundedKeyedStateRows, String> {
-        use iroha_data_model::block::consensus::SumeragiRootScope;
-        if tip.height() < 2
-            || tip.root_scope() != SumeragiRootScope::Global
-            || selectors.is_empty()
-            || selectors.len() > MAX_STATE_PROOF_ROWS_V1
-            || selectors.windows(2).any(|pair| pair[0] >= pair[1])
-        {
-            return Err("invalid certified State row selection".into());
-        }
+        check_selection(tip, selectors)?;
         let view = self.try_view_once().map_err(|error| error.to_string())?;
         let native = view
             .native_execution_tip()
@@ -221,15 +215,24 @@ impl State {
             .ok_or("no original keyed version for the certified execution")?;
         drop(view);
         // A height authenticated from a snapshot has its published State only.
-        let execution = cut
-            .execution
-            .as_ref()
-            .ok_or("no original keyed execution for a State restored at this height")?;
-        if &execution.root() != tip.commitment().execution.world_state_root.as_ref() {
-            return Err("keyed version differs from the certified execution".into());
-        }
-        cut.prove_rows(selectors, budget)
+        cut.original_execution()
+            .ok_or("no original keyed execution for a State restored at this height")?
+            .certified_rows(tip, selectors, budget)
     }
+}
+
+/// Rows come from one certified non-genesis Global execution, in strictly ascending order.
+fn check_selection(tip: &CommittedBlock, selectors: &[(String, Vec<u8>)]) -> Result<(), String> {
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+    if tip.height() < 2
+        || tip.root_scope() != SumeragiRootScope::Global
+        || selectors.is_empty()
+        || selectors.len() > MAX_STATE_PROOF_ROWS_V1
+        || selectors.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("invalid certified State row selection".into());
+    }
+    Ok(())
 }
 
 impl KeyedCut {
@@ -240,80 +243,9 @@ impl KeyedCut {
         selectors: &[(String, Vec<u8>)],
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<FundedKeyedStateRows, String> {
-        use iroha_data_model::sumeragi_finality::{
-            MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_TABLE_BYTES_V1,
-        };
-        let execution = self
-            .execution
-            .as_ref()
-            .ok_or("no original keyed execution")?;
-        if execution.schema_digest() != self.schema.digest {
-            return Err("keyed version differs from the selected schema".into());
-        }
-        let headers = budget
-            .try_reserve_bytes(
-                selectors.len()
-                    * (std::mem::size_of::<KeyedStateRowV1>()
-                        + 2 * std::mem::size_of::<iroha_allocation::AllocationReservation>())
-                    + std::mem::size_of::<iroha_allocation::AllocationReservation>(),
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = Vec::with_capacity(selectors.len());
-        let mut retained = Vec::with_capacity(selectors.len() * 2 + 1);
-        retained.push(headers);
-        let mut bytes = 0usize;
-        for (table, key) in selectors {
-            if table.len() > MAX_STATE_PROOF_TABLE_BYTES_V1
-                || key.len() > MAX_STATE_PROOF_KEY_BYTES_V1
-            {
-                return Err("State proof selector exceeds its bound".into());
-            }
-            self.schema
-                .schema
-                .check_key(table, key)
-                .map_err(|error| error.to_string())?;
-            let key_charge = budget
-                .try_reserve_bytes(table.len() + key.len())
-                .map_err(|e| e.to_string())?;
-            let position = StateKeyV1 {
-                table: table.clone(),
-                key: key.clone(),
-            };
-            let value = execution.get(&position);
-            let size = value
-                .map_or(0, <[u8]>::len)
-                .checked_add(
-                    execution
-                        .proof_heap_bytes(&position)
-                        .map_err(|e| e.to_string())?,
-                )
-                .ok_or("State response size overflow")?;
-            bytes = bytes
-                .checked_add(size)
-                .ok_or("State response size overflow")?;
-            if bytes > MAX_STATE_ROWS_FRAME_BYTES_V1 {
-                return Err("State response exceeds its bound".into());
-            }
-            retained.push(key_charge);
-            retained.push(budget.try_reserve_bytes(size).map_err(|e| e.to_string())?);
-            let witness = execution
-                .prove(&position)
-                .map_err(|error| error.to_string())?;
-            rows.push(KeyedStateRowV1 {
-                position,
-                value: value.map(<[u8]>::to_vec),
-                witness,
-            });
-        }
-        Ok(FundedKeyedStateRows {
-            rows: KeyedStateRowsV1 {
-                height: self.tip.height(),
-                block_hash: self.tip.iroha_hash(),
-                schema_hash: self.schema.digest,
-                rows,
-            },
-            _reservations: retained,
-        })
+        self.original_execution()
+            .ok_or("no original keyed execution")?
+            .prove_rows(selectors, budget)
     }
 }
 

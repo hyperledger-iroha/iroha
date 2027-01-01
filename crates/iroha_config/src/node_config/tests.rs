@@ -199,6 +199,7 @@ fn profile_node_file_layers_the_profile_and_completes_data_dir() {
             config.snapshot.create_every_ms.get(),
             std::time::Duration::from_millis(600_000)
         );
+        assert_eq!(config.kura.resident_block_bytes.get(), 1024 * 1024 * 1024);
         assert_eq!(
             config.soracloud_runtime.production_mode,
             role == "validator"

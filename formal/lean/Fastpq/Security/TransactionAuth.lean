@@ -19,6 +19,7 @@ these checks, not error precedence, fee collection or block finality. -/
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn validate_with_now_and_signature_check(
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn validate_stateful_admission(
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn has_committed_replay_identity(
+-- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn has_committed_replay_alias(
 -- Rust: crates/iroha_core/src/state/fastpq_source_inventory.rs::fn build_fastpq_source_inventory(
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::pub struct TransactionPayload {
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::pub fn validate(&self) -> Result<(), FeePaymentIntentError>
@@ -31,6 +32,7 @@ these checks, not error precedence, fee collection or block finality. -/
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::impl norito::core::SerializePayload for ExternalEntrypointRef<
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::pub fn execution_call_hash(
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::pub fn canonical_identities(
+-- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn intent_of_encoded(
 -- Rust: crates/iroha_data_model/src/account/witness.rs::fn witness_public_key(
 -- Rust: crates/iroha_data_model/src/account/commitment.rs::fn write_single_key(
 -- Rust: crates/iroha_data_model/src/account/commitment.rs::fn assemble(class: AccountClass,

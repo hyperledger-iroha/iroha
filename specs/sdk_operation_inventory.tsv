@@ -405,6 +405,8 @@ data_availability.pin_intent.list	POST	/v1/da/pin-intents	public	torii_default	p
 data_availability.pin_intent.prove	POST	/v1/da/pin-intents/prove	public	canonical_account_signature	authenticated_account	compute	http	always	true	true	true	true
 data_availability.pin_intent.verify	POST	/v1/da/pin-intents/verify	public	canonical_account_signature	authenticated_account	compute	http	always	true	true	true	true
 data_availability.proof_policy.list	GET	/v1/da/proof-policies	public	torii_default	public	read	http	always	true	true	true	false
+data_availability.taikai.fragment.list	GET	/v1/taikai/streams/{transaction}/fragments	public	torii_default	public	read	http	feature(app_api)	false	true	false	false
+data_availability.taikai.shard.read	GET	/v1/taikai/streams/{transaction}/fragments/{sequence}/shards/{index}	public	torii_default	public	read	http	feature(app_api)	false	true	false	false
 diagnostic.cpu_profile	GET	/debug/pprof/profile	diagnostic	operator_signature	operator	compute	http	feature(profiling)	false	true	false	true
 diagnostic.metrics	GET	/metrics	diagnostic	unauthenticated	public	read	http	feature(telemetry)	false	true	false	false
 diagnostic.status	GET	/status	diagnostic	unauthenticated	public	read	http	feature(telemetry)	false	true	false	false
@@ -650,6 +652,7 @@ sccp.message.read	GET	/v1/sccp/messages/{message_id}	public	torii_default	public
 sccp.messages.recent	GET	/v1/sccp/messages/recent	public	torii_default	public	read	http	always	false	true	false	false
 sccp.outbound.by_nonce	GET	/v1/sccp/outbound/{network}/{revision}	public	torii_default	public	read	http	always	false	true	false	false
 sccp.registry.read	GET	/v1/sccp/registry	public	torii_default	public	read	http	always	false	true	false	false
+sccp.solana.attestations	POST	/v1/sccp/solana/attestations	public	torii_default	public	read	http	always	false	true	false	false
 sns.dataspace_lease.read	GET	/v1/sns/dataspaces/{alias}/lease/{height}	public	torii_default	public	read	http	always	true	false	false	true
 soradns.directory.events	GET	/v1/soradns/directory/events	public	torii_default	public	read	http	feature(app_api)	false	true	false	false
 soradns.directory.latest	GET	/v1/soradns/directory/latest	public	torii_default	public	read	http	feature(app_api)	false	true	false	false

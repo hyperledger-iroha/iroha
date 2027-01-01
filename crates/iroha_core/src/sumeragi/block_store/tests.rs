@@ -1155,3 +1155,505 @@ mod replay_outputs;
 
 #[path = "metadata_read_tests.rs"]
 mod metadata_reads;
+
+impl Staging {
+    /// Give each substitute an independent, successfully withdrawn original.
+    /// Kura must consume that real owner even when the fresh comparison is valid.
+    pub(crate) fn assert_rejected_paid_substitute(
+        &self,
+        pending: &mut crate::sumeragi::test_chain::PendingTestExecution<'_>,
+        budget: &AllocationBudget,
+        change_certificate: bool,
+    ) {
+        let commit = pending.prepared_commit_for_test();
+        let (staged, prepared) = self.get_for_append(&commit.qc.block_hash).unwrap();
+        let prepared = prepared.unwrap();
+        let original = &staged.executed;
+        let identity = original.executed_block_wire_identity().unwrap();
+        assert_eq!(prepared.for_append(original), Some((identity, true)));
+        let cert = original.commit_certificate().unwrap();
+        let wire = original
+            .canonical_resultless_proposal()
+            .unwrap()
+            .encode_wire()
+            .unwrap();
+        let validation = execution::validate_for_append(
+            original,
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            Some(&prepared),
+        )
+        .unwrap();
+        assert!(validation.original);
+        let mut other = original.as_ref().clone();
+        if change_certificate {
+            let mut qc = cert.commit_qc().to_vec();
+            *qc.last_mut().unwrap() ^= 1;
+            let replacement = CommitCertificate::from_untrusted_parts(
+                cert.consensus_header().to_vec(),
+                qc,
+                cert.result_preimage().to_vec(),
+                cert.availability().to_vec(),
+            )
+            .admit(budget)
+            .unwrap();
+            assert!(other.set_commit_certificate(Some(replacement)).is_some());
+            assert_eq!(other.executed_block_wire_identity().unwrap(), identity);
+        } else {
+            other
+                .set_execution_outputs(
+                    original.execution_outputs().to_vec(),
+                    original.committed_fragment_count().unwrap() + 1,
+                    original.fastpq_transcripts().clone(),
+                    original.axt_envelopes().unwrap().to_vec(),
+                    original.axt_policy_snapshot().unwrap().clone(),
+                    original.axt_transitioned_dataspaces().unwrap().clone(),
+                    &iroha_data_model::block::output_budget::ExecutionOutputLimits {
+                        max_outputs: 1024,
+                        max_output_bytes: 16 * 1024 * 1024,
+                        max_total_output_bytes: 128 * 1024 * 1024,
+                        max_executed_wire_bytes:
+                            iroha_data_model::block::consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES,
+                    },
+                )
+                .unwrap();
+            assert_ne!(other.executed_block_wire_identity().unwrap(), identity);
+        }
+        assert_eq!(other.hash(), original.hash());
+        let other = SharedSignedBlock::reserve(budget)
+            .unwrap()
+            .initialize(other);
+        assert!(prepared.for_append(&other).is_none());
+        assert!(prepared.result_for(&other).is_none());
+        assert!(publication::WithdrawnResult::take(&prepared, &other).is_none());
+        self.stage_prepared(
+            StagedBlock {
+                block_hash: staged.block_hash,
+                executed: other.clone(),
+            },
+            &prepared,
+        );
+        assert_eq!(
+            pending.append_prepared().unwrap_err().io_kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(self.appended_identity(&staged).is_none());
+        self.stage_prepared(staged.clone(), &prepared);
+        let withdrawn = publication::WithdrawnResult::take(&prepared, original).unwrap();
+        assert!(
+            withdrawn
+                .checked_source(
+                    &prepared,
+                    &other,
+                    &validation,
+                    commit.block.payload().as_slice()
+                )
+                .is_none()
+        );
+        let compared = publication::matches_payload(&other, &wire)
+            .unwrap()
+            .unwrap();
+        assert!(compared.covers_stored_wire(&other));
+        let (withdrawn, _pin) = withdrawn.into_writer().unwrap();
+        let mut substituted = PreparedIndexWitness {
+            block: &other,
+            prepared: &prepared,
+            checked: Some(publication::CheckedStructure::for_test(
+                &compared,
+                Some(withdrawn),
+                execution::AppendValidation {
+                    identity,
+                    original: true,
+                },
+            )),
+            proposal: Some(&compared),
+        };
+        assert!(
+            crate::kura::retained_result::AppendResult::from_witness(&mut substituted, &other)
+                .is_none()
+        );
+        assert!(substituted.checked.as_ref().unwrap().consumed_for_test());
+        // A certificate is kept only for the allocation that this witness validated.
+        assert!(substituted.certifies(&other));
+        assert!(!substituted.certifies(original));
+        assert!(publication::WithdrawnResult::take(&prepared, original).is_none());
+        substituted.checked = None;
+        assert!(!substituted.certifies(&other), "no validation, no proof");
+    }
+
+    /// Check the original proposal binding and return the one real withdrawal.
+    pub(crate) fn assert_paid_append_binding<'a>(
+        &self,
+        pending: &crate::sumeragi::test_chain::PendingTestExecution<'_>,
+        exact: &'a [u8],
+    ) -> (
+        SharedSignedBlock,
+        crate::kura::retained_result::AppendResult,
+        Option<iroha_data_model::block::output_budget::SealedProposal<'a>>,
+        Option<iroha_sumeragi::availability::PayloadBytes>,
+    ) {
+        let commit = pending.prepared_commit_for_test();
+        let (staged, prepared) = self.get_for_append(&commit.qc.block_hash).unwrap();
+        let prepared = prepared.unwrap();
+        let original = &staged.executed;
+        let identity = original.executed_block_wire_identity().unwrap();
+        assert_eq!(prepared.for_append(original), Some((identity, true)));
+        let wire = original
+            .canonical_resultless_proposal()
+            .unwrap()
+            .encode_wire()
+            .unwrap();
+        let validation = execution::validate_for_append(
+            original,
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            Some(&prepared),
+        )
+        .unwrap();
+        assert!(validation.original);
+        assert!(std::ptr::eq(exact, commit.block.payload().as_slice()));
+        assert_eq!(exact, wire.as_slice());
+        // Observe the first withdrawal and extraction on this thread.
+        let mut result = None;
+        let mut first = None;
+        let allocations = crate::test_allocations::allocations_during(|| {
+            let owned = publication::WithdrawnResult::take(&prepared, original).unwrap();
+            first = owned.checked_source(&prepared, original, &validation, exact);
+            result = Some(owned);
+        });
+        assert_eq!(allocations, 0);
+        let result = result.unwrap();
+        assert!(publication::WithdrawnResult::take(&prepared, original).is_none());
+        let fits = crate::kura::tests::APPEND_PIN_FITS.get();
+        assert_eq!(first.is_some(), fits);
+        let check = |candidate: &[u8]| {
+            result
+                .checked_source(&prepared, original, &validation, candidate)
+                .is_some()
+        };
+        assert!(!check(&wire));
+        assert!(!check(&exact[..exact.len() - 1]));
+        assert!(!check(&exact[1..]));
+        let mut changed = wire.clone();
+        changed[1] ^= 1;
+        assert!(!check(&changed));
+        assert!(
+            publication::matches_payload(original, &wire)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            publication::matches_payload(original, &changed)
+                .unwrap()
+                .is_none()
+        );
+        let remeasured = execution::AppendValidation {
+            identity,
+            original: false,
+        };
+        assert!(
+            result
+                .checked_source(&prepared, original, &remeasured, exact)
+                .is_none()
+        );
+        {
+            let _guard =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            assert!(!check(exact));
+            assert!(first.as_ref().is_none_or(|proof| !proof.current()));
+        }
+        norito::core::with_decode_limits_scope(
+            norito::canonical_decode_limits(exact.len()),
+            || {
+                assert!(!check(exact));
+                assert!(first.as_ref().is_none_or(|proof| !proof.current()));
+            },
+        );
+        let refused = norito::core::with_bounded_encode_work(
+            norito::core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: 0,
+                max_operations: usize::MAX,
+                max_depth: usize::MAX,
+            },
+            || {
+                assert!(!check(exact));
+                assert!(first.as_ref().is_none_or(|proof| !proof.current()));
+                original.canonical_wire_with_proposal(None)
+            },
+        );
+        assert!(matches!(
+            refused,
+            Err(norito::core::BoundedEncodeWorkError::Refused(
+                norito::core::EncodeWorkRefusal::ByteVisits
+            ))
+        ));
+        assert_eq!(check(exact), fits);
+        let mut handoff = None;
+        let allocations = crate::test_allocations::allocations_during(|| {
+            handoff = result.into_writer();
+        });
+        assert_eq!(allocations, 0);
+        let (result, pin) = handoff.unwrap();
+        assert_eq!(pin.is_some(), fits);
+        let compared = publication::matches_payload(original, &wire)
+            .unwrap()
+            .unwrap();
+        let mut checked = PreparedIndexWitness {
+            block: original,
+            prepared: &prepared,
+            checked: Some(publication::CheckedStructure::for_test(
+                &compared,
+                Some(result),
+                validation,
+            )),
+            proposal: Some(&compared),
+        };
+        let mut retained = None;
+        // Kura consumes the local owner without consulting the control again.
+        let allocations = crate::test_allocations::allocations_during(|| {
+            retained =
+                crate::kura::retained_result::AppendResult::from_witness(&mut checked, original);
+        });
+        assert_eq!(allocations, 0);
+        let retained = retained.expect("original result staging credit");
+        assert!(
+            crate::kura::retained_result::AppendResult::from_witness(&mut checked, original)
+                .is_none()
+        );
+        (original.clone(), retained, first, pin)
+    }
+}
+
+std::thread_local! {
+    /// One suspension point on the first appending thread only.
+    static INSPECT_RESULT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Freeze the real authority lookup across a deterministic staging change.
+struct PausedAuthority {
+    /// Preserve the independently authenticated source.
+    inner: Arc<dyn AvailabilitySchedule>,
+    /// Taken exactly once, so an unexpected second lookup fails immediately.
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Wait only for the staged change, with a bounded failure path.
+    changed: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl AvailabilitySchedule for PausedAuthority {
+    fn instance(&self) -> Hash32 {
+        self.inner.instance()
+    }
+
+    fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
+        self.inner.lane_cut_tip()
+    }
+
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
+        self.entered
+            .lock()
+            .take()
+            .expect("single authority lookup")
+            .send(())
+            .unwrap();
+        self.changed
+            .lock()
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("staging change must finish");
+        self.inner.height_config(height)
+    }
+}
+
+/// Run after selection and validation, before reading the retained payload.
+pub(super) fn during_result_inspection() {
+    if let Some(inspect) = INSPECT_RESULT.take() {
+        inspect();
+    }
+}
+
+impl KuraBlockStore {
+    /// Keep the real decision slot and authority while the pending test
+    /// execution holds an exclusive borrow of the chain.
+    pub(crate) fn append_observer_for_test(&self) -> Self {
+        Self::new(
+            self.kura.clone(),
+            self.hasher.clone(),
+            self.genesis_height,
+            self.root_scope,
+            self.staging.clone(),
+            self.execution_budget.clone(),
+            self.schedule.clone(),
+        )
+    }
+
+    /// Change a real prepared slot during authority resolution. With no
+    /// prior selection, a failed QC must retire a newly arrived image too.
+    pub(crate) fn change_staging_during_authority(
+        mut self,
+        pending: &crate::sumeragi::test_chain::PendingTestExecution<'_>,
+        clear: bool,
+        refuse: bool,
+    ) {
+        let mut commit = pending.prepared_commit_for_test();
+        let (staged, prepared) = self.staging.get_for_append(&commit.qc.block_hash).unwrap();
+        let prepared = prepared.unwrap();
+        let control = prepared.result_for(&staged.executed).unwrap().clone();
+        if !clear {
+            self.staging.clear();
+        }
+        if refuse {
+            commit.qc.agg_sig.0[0] ^= 1;
+        }
+        let (enter, entered) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel();
+        let authority = Arc::new(PausedAuthority {
+            inner: self.schedule.clone(),
+            entered: Mutex::new(Some(enter)),
+            changed: Mutex::new(finished),
+        });
+        self.schedule = authority.clone();
+        let staging = self.staging.clone();
+        let changed = std::thread::spawn(move || {
+            entered
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("append must reach authority resolution");
+            if clear {
+                staging.clear();
+            } else {
+                staging.stage_prepared(staged, &prepared);
+            }
+            finish.send(()).unwrap();
+        });
+        let outcome = self.write(&commit.block, &commit.qc);
+        assert!(
+            authority.entered.lock().is_none(),
+            "missing authority lookup"
+        );
+        changed.join().unwrap();
+        if clear || refuse {
+            assert_eq!(outcome.unwrap_err().io_kind(), io::ErrorKind::InvalidData);
+            assert_eq!(self.height(), 1);
+        } else {
+            outcome.unwrap();
+            assert_eq!(self.height(), 2);
+            let staged = self.staging.get(&commit.qc.block_hash).unwrap();
+            assert!(self.staging.appended_identity(&staged).is_some());
+        }
+        if clear {
+            assert!(
+                control.take().is_some(),
+                "a removed slot cannot be selected"
+            );
+        } else {
+            assert!(control.withdrawn_for_test());
+        }
+    }
+
+    /// Rebuild an equal body in distinct charged payload storage with the
+    /// real codeword and source checks, then suspend at the last original pin.
+    pub(crate) fn append_equal_body_for_test(
+        &self,
+        body: AvailableBody,
+        qc: &Qc,
+        on_inspection: impl FnOnce() + 'static,
+    ) -> (
+        AvailableBody,
+        std::thread::Result<Result<(), Attempt<io::Error>>>,
+    ) {
+        use iroha_sumeragi::availability::{BodyRestoration, PayloadBytes};
+        let replacement = BodyRestoration::new(
+            body.source().clone(),
+            body.header().clone(),
+            body.availability().clone(),
+            PayloadBytes::from_untrusted(body.payload().as_slice().to_vec()).unwrap(),
+        )
+        .complete(&self.execution_budget, &*self.hasher)
+        .map_err(|(_, err)| err)
+        .unwrap();
+        assert_eq!(body, replacement);
+        assert!(!std::ptr::eq(
+            body.payload().as_slice(),
+            replacement.payload().as_slice()
+        ));
+        drop(body);
+        assert!(INSPECT_RESULT.take().is_none());
+        INSPECT_RESULT.set(Some(Box::new(on_inspection)));
+        // Keep Q alive across the unwind so only P can satisfy its waiter.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.write(&replacement, qc)
+        }));
+        assert!(INSPECT_RESULT.take().is_none());
+        // Its own refund must not be able to satisfy the original's waiter.
+        (replacement, outcome)
+    }
+
+    /// Suspend A inside the inspection while B refuses the same decision.
+    /// With a split inspection and withdrawal, the slot would be locked or
+    /// still populated when B arrives. Test both success and unwind of A.
+    pub(crate) fn refuse_during_inspection(
+        self,
+        pending: &mut crate::sumeragi::test_chain::PendingTestExecution<'_>,
+        unwind: bool,
+    ) {
+        /// Distinguish the injected unwind from any failed assertion.
+        struct Interrupted;
+        let mut other = pending.prepared_commit_for_test();
+        let (staged, prepared) = self.staging.get_for_append(&other.qc.block_hash).unwrap();
+        let prepared = prepared.unwrap();
+        let control = prepared.result_for(&staged.executed).unwrap().clone();
+        let observed = control.clone();
+        other.qc.agg_sig.0[0] ^= 1;
+        INSPECT_RESULT.set(Some(Box::new(move || {
+            // Joining B here fixes the interleaving without a timer. Check
+            // both sides of its refusal, including whether a lock escaped.
+            let empty_before = std::thread::spawn(move || {
+                let empty = observed.withdrawn_for_test();
+                // An escaped lock must fail here. Refusing would wait for it.
+                assert!(self.staging.slot.try_lock().is_some());
+                assert_eq!(
+                    self.write(&other.block, &other.qc).unwrap_err().io_kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert!(observed.withdrawn_for_test());
+                assert!(self.staging.appended_identity(&staged).is_none());
+                empty
+            })
+            .join()
+            .unwrap();
+            assert!(empty_before);
+            if unwind {
+                std::panic::panic_any(Interrupted);
+            }
+        })));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pending.append_prepared().unwrap();
+        }));
+        assert!(INSPECT_RESULT.take().is_none(), "A must reach inspection");
+        if unwind {
+            assert!(outcome.unwrap_err().is::<Interrupted>());
+        } else {
+            outcome.unwrap();
+        }
+        assert!(control.withdrawn_for_test());
+    }
+
+    /// A bad QC fails before the staged certificate check. No marker or
+    /// receipt can appear and a subsequent retry must use the typed writer.
+    pub(crate) fn assert_certificate_refusal_retires_image(
+        &self,
+        pending: &crate::sumeragi::test_chain::PendingTestExecution<'_>,
+    ) {
+        let mut commit = pending.prepared_commit_for_test();
+        let (staged, prepared) = self.staging.get_for_append(&commit.qc.block_hash).unwrap();
+        let prepared = prepared.unwrap();
+        let result = prepared.result_for(&staged.executed).unwrap();
+        commit.qc.agg_sig.0[0] ^= 1;
+        assert_eq!(
+            self.write(&commit.block, &commit.qc).unwrap_err().io_kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(result.take().is_none());
+        assert!(self.staging.appended_identity(&staged).is_none());
+    }
+}

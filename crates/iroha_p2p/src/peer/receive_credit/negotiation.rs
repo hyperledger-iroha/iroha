@@ -306,7 +306,7 @@ mod tests {
     async fn asymmetric_native_offer_refuses_oversize_with_exact_post_and_uncompleted_ack() {
         use crate::network::admission_class_tests::AdmissionFixture as Fixture;
         use crate::peer::receive_credit::{stream::CreditStream, tests::post};
-        use iroha_crypto::encryption::ChaCha20Poly1305;
+        use iroha_crypto::encryption::Aes256Gcm;
         let a = peer(45);
         let b = peer(46);
         let pa = pool(3);
@@ -358,7 +358,7 @@ mod tests {
         assert_ne!(pa.geometry, pb.geometry);
         assert_eq!(local.binding.outgoing, remote.binding.incoming);
         assert_eq!(local.outbound_maximum, [1; CLASS_COUNT]);
-        let mut stream = CreditStream::<ChaCha20Poly1305, Fixture>::new(
+        let mut stream = CreditStream::<Aes256Gcm, Fixture>::new(
             negotiation::OwnedTransport {
                 read: local.transport.read,
                 write: local.transport.write,

@@ -17,6 +17,21 @@ are native durable-state entries under `sc/application_poll_v1/`. Raw IVM
 programs cannot access the `sc/` namespace. A contract caller's scope always
 has its address digest in the second segment.
 
+The separate `iroha.governance.application_polls_mldsa.v1` owner accepts
+the same enrollment encoding. It requires the sole directly signed
+instruction of an ML-DSA-65 single-key account on this network. The
+executor clears this authority after the instruction. Enrollment and
+ballot execution both require a corresponding ML-DSA-65 validator schedule
+at the block height. NPoS also requires the `PqV1` beacon. A missing
+schedule prevents execution. Neither poll owner can be directly rebound
+to the other by the single-rule activation builder.
+
+This local runtime selection enforces the current epoch. A verifier
+requiring ML-DSA from genesis must independently authenticate the genesis
+authority, every committee transition and every enrollment signature.
+Installing this definition changes no existing selection and conveys no
+qualification of the anonymous proof.
+
 A self-directed account metadata write with selector `app_poll_register_v1`
 carries a JSON string of exactly 416 lowercase hex digits. The 208 decoded
 bytes contain an application deployment digest (32), subject digest (32),

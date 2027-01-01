@@ -61,8 +61,7 @@ asset pair has a distinct fixture account in this network. -/
 def origin : EscrowContext where
   network := 100
   selection := 0
-  sccp := some 2
-  combined := some 5
+  foundations := [some 2, some 5, some 10, some 11]
   deriveAccount := fun root route asset =>
     ⟨root + (if route = "taira_eth_xor" ∧ asset = "xor" then 1
       else if route = "taira_bsc_xor" ∧ asset = "xor" then 2
@@ -103,18 +102,23 @@ theorem release_inventory :
       Initialize.founded { origin with selection := r.identity } = some (r.impls.contains 2) := by
   decide
 
-/-- Either SCCP selection includes KUSD. The first match skips the second lookup. -/
+/-- Every SCCP selection includes KUSD. The first match skips the later lookups. -/
 theorem sccp_foundations_initialize :
     initializes { origin with selection := 2 } allRoutes = true ∧
     initializes { origin with selection := 5 } allRoutes = true ∧
-    initializes { origin with selection := 2, combined := none } allRoutes = true := by
+    initializes { origin with selection := 10 } allRoutes = true ∧
+    initializes { origin with selection := 11 } allRoutes = true ∧
+    initializes { origin with selection := 2, foundations := [some 2, none] } allRoutes = true := by
   decide +kernel
 
 /-- A missing required lookup cannot silently supply the baseline. -/
 theorem unresolved_catalog_refused :
-    initializeProg.succeeds (genesisWorld { origin with sccp := none }) = false ∧
-    initializeProg.succeeds (genesisWorld { origin with selection := 5, sccp := none }) = false ∧
-    initializeProg.succeeds (genesisWorld { origin with combined := none }) = false := by decide +kernel
+    initializeProg.succeeds (genesisWorld { origin with foundations := [none] }) = false ∧
+    initializeProg.succeeds
+      (genesisWorld { origin with selection := 5, foundations := [none, some 5] }) = false ∧
+    initializeProg.succeeds
+      (genesisWorld { origin with foundations := [some 2, some 5, some 10, none] }) = false := by
+  decide +kernel
 
 /-- Both staking recipes and AXT receipts use the baseline inventory. Partial, reordered
 and foreign-root registrations differ from the inventory installed by the instruction. -/
@@ -139,14 +143,16 @@ theorem occupied_registration_refused :
     initializeProg.succeeds { w with fam.base.routes := [(6, ⟨⟨106⟩, 0, []⟩)] } = false := by
   decide +kernel
 
-/-- An occupied KUSD escrow conflicts with both SCCP foundations but leaves the four
+/-- An occupied KUSD escrow conflicts with every SCCP foundation but leaves the four
 original registrations alone. -/
 theorem signed_inventory :
     let occupied := fun selection => { genesisWorld { origin with selection } with
       ledger := { emptyLedger with account := fun a => a == ⟨107⟩ } }
     initializeProg.succeeds (occupied 0) = true ∧
     initializeProg.succeeds (occupied 2) = false ∧
-    initializeProg.succeeds (occupied 5) = false := by decide +kernel
+    initializeProg.succeeds (occupied 5) = false ∧
+    initializeProg.succeeds (occupied 10) = false ∧
+    initializeProg.succeeds (occupied 11) = false := by decide +kernel
 
 /-- Revision 0 is quarantined. Local time has passed the earliest closure at 2000,
 but the rate is still open and proof 6 is exactly at the finalized source cut. -/

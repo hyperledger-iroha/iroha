@@ -1,9 +1,56 @@
 // Durable block publication and atomic sidecar persistence primitives.
-/// A synchronous borrow through one quota check and its canonical writer.
-/// Only the ordinary canonical encoder can supply the optional complete frame.
+/// A synchronous proposal borrow and optional single-use result owner.
 struct AppendProposal<'a> {
-    compared: &'a ComparedProposal<'a>,
-    budgeted: Option<iroha_data_model::block::SignedBlockWire>,
+    /// The comparison covers the same immutable graph until storage finishes.
+    compared: retained_result::Comparison<'a>,
+    /// Consumed on the first whole encoding, even if quota or storage later refuses.
+    result: Option<retained_result::AppendResult>,
+    /// The body that the journal may already hold for this height.
+    opening: Option<retained_result::Opening>,
+    /// Only a complete canonical frame can cross the quota handoff.
+    budgeted: Option<retained_result::StoredWire>,
+}
+
+impl AppendProposal<'_> {
+    /// The funded frame can move only in the same codec and proposal scope.
+    fn covers(&self, block: &SignedBlock) -> bool {
+        self.compared.covers(block)
+    }
+
+    /// Finish an early body, or retire the image before calling the fallback
+    /// writer or returning the whole frame. Only the append knows whether the
+    /// journal still holds that body, so it retires the image of a finished one.
+    /// No journal write, barrier or marker needs the scratch.
+    fn encode(
+        proposal: Option<&mut Self>,
+        block: &SignedBlock,
+    ) -> std::result::Result<retained_result::StoredWire, norito::Error> {
+        let compared = if let Some(proposal) = proposal {
+            if let Some(opening) = &proposal.opening
+                && let Some(wire) = proposal
+                    .result
+                    .as_ref()
+                    .and_then(|image| image.try_finish(block, proposal.compared, opening))
+            {
+                return Ok(wire);
+            }
+            if let Some(wire) = proposal
+                .result
+                .take()
+                .and_then(|image| image.try_wire(block, proposal.compared))
+            {
+                #[cfg(test)]
+                APPEND_RESULT_REUSES.set(APPEND_RESULT_REUSES.get() + 1);
+                return Ok(wire);
+            }
+            proposal.compared.ordinary()
+        } else {
+            None
+        };
+        block
+            .canonical_wire_with_proposal(compared)
+            .map(retained_result::StoredWire::from_typed)
+    }
 }
 
 /// Never retain a frame behind a busy writer, resident index or journal.
@@ -262,6 +309,8 @@ impl Kura {
             || self.block_store.try_lock(),
             || self.block_store.lock(),
         );
+        #[cfg(test)]
+        tests::unwind_after_append_journal_lock();
         let block_store_before = match Self::block_store_tracked_bytes(&mut block_store) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -323,6 +372,11 @@ impl Kura {
             return Err(error);
         }
         let rewritten_index = block_store.read_block_index(start_height)?;
+        // The frame is durable, so the caller will keep this body in memory.
+        if let Ok(index) = usize::try_from(start_height) {
+            let charge = resident_body_charge(block, rewritten_index.length);
+            self.resident_charges.lock().record(index, charge);
+        }
         if !rewritten_index.is_evicted()
             && let Err(error) = block_store.remove_da_block_file(height)
         {
@@ -377,8 +431,16 @@ impl Kura {
     fn store_block_durable(
         &self,
         block: &iroha_data_model::block::SharedSignedBlock,
-        witness: Option<PreparedIndexWitness<'_>>,
+        mut witness: Option<PreparedIndexWitness<'_>>,
     ) -> Result<()> {
+        // Its helper lends the image and takes the writer lock, so wait before both.
+        self.settle_early_body();
+        // Freed after every lock and every deferred notification below, on each return.
+        let mut evicted = Evicted::new(self);
+        // The caller has already withdrawn the image and kept its payload pin.
+        let result = witness
+            .as_mut()
+            .and_then(|checked| retained_result::AppendResult::from_witness(checked, block));
         // The complete publication owns notifications, including those emitted
         // by debug output while its physical writer and outer fences are retained.
         #[cfg(not(all(test, sumeragi_core_mutation = "HC357")))]
@@ -422,6 +484,7 @@ impl Kura {
             if actual_height <= u64::try_from(block_data.len())? {
                 let chain_len = block_data.len();
                 drop(block_data);
+                drop(result);
                 self.ensure_existing_block_wire_matches(block, actual_height, block_hash)?;
                 self.check_publication_capacity_under_prune_and_canonical_guards()?;
 
@@ -443,13 +506,16 @@ impl Kura {
             }
         }
 
+        let opening = self.block_store.lock().early_opening(actual_height);
         // The quota encoder may hand its exact allocation to an uncontended
         // writer. Both sides check the live graph, registry and codec scope.
         let mut proposal = witness
             .as_ref()
-            .and_then(|checked| checked.proposal)
+            .and_then(|checked| retained_result::Comparison::from_witness(checked, block))
             .map(|compared| AppendProposal {
                 compared,
+                result,
+                opening,
                 budgeted: None,
             });
         self.check_storage_budget(block, proposal.as_mut())?;
@@ -554,6 +620,15 @@ impl Kura {
             &mut block_data,
             actual_height_usize,
             self.blocks_in_memory.get(),
+            &mut self.resident_charges.lock(),
+            &mut evicted.bodies,
+        );
+        self.remember_certificate(
+            actual_height_usize,
+            block_hash,
+            block,
+            witness.as_ref(),
+            &mut evicted.certificates,
         );
         let new_len = block_data.len();
         self.set_block_height_index_entry(actual_height_usize, block_hash);

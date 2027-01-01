@@ -203,6 +203,20 @@ impl QuantityTape {
         self.wire.context.entry.entry_hash = entry_hash;
     }
 
+    /// Change only the scope of a disposable ordinary fee burn for the
+    /// payment-shape guard. The altered tape must never be published.
+    #[cfg(test)]
+    pub(super) fn substitute_fee_scope_for_test(&mut self, scope: AssetBalanceScope) {
+        let [_, fee] = self.wire.effects.as_mut_slice() else {
+            panic!("expected a transfer and fee burn")
+        };
+        let FastpqExecutionEffectKindV1::Burn(burn) = &mut fee.kind else {
+            panic!("expected a fee burn")
+        };
+        assert_ne!(burn.balance.scope, scope);
+        burn.balance.scope = scope;
+    }
+
     #[cfg(test)]
     pub(super) fn prepare(
         context: FastpqExecutionEffectContextV1,
@@ -238,6 +252,42 @@ impl QuantityTape {
         Inputs:
             Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
     {
+        Self::prepare_authorized(
+            context,
+            prefix,
+            added.map(|kind| kind.map(|kind| (authorization_context, kind))),
+            authority_digest,
+            max_effects,
+            |bytes| {
+                budget
+                    .try_reserve_bytes(bytes)
+                    .map_err(QuantityCaptureIssue::Admission)
+            },
+        )
+    }
+
+    /// Bytes of a complete tape of `count` effects whose copies are all inline.
+    pub(super) fn inline_bytes(count: usize) -> Option<usize> {
+        Layout::array::<FastpqExecutionEffectV1>(count)
+            .ok()
+            .map(|layout| layout.size())
+    }
+
+    /// Prepare a complete tape whose added effects each name their own purpose.
+    /// One authority owns the whole entry, exactly as successive appends record it.
+    /// `reserve` supplies the complete credit before the first copy.
+    pub(super) fn prepare_authorized<'a, Inputs>(
+        context: FastpqExecutionEffectContextV1,
+        prefix: &[FastpqExecutionEffectV1],
+        added: Inputs,
+        authority_digest: Hash,
+        max_effects: usize,
+        reserve: impl FnOnce(usize) -> Result<AllocationReservation, QuantityCaptureIssue>,
+    ) -> Result<Self, QuantityCaptureIssue>
+    where
+        Inputs: Clone
+            + ExactSizeIterator<Item = Result<(Hash, QuantityKindInput<'a>), QuantityCaptureIssue>>,
+    {
         let count = prefix
             .len()
             .checked_add(added.len())
@@ -266,8 +316,8 @@ impl QuantityTape {
         for effect in prefix {
             visit_layouts((&effect.kind).into(), &mut add_layout)?;
         }
-        for kind in added.clone() {
-            visit_layouts(kind?, &mut add_layout)?;
+        for effect in added.clone() {
+            visit_layouts(effect?.1, &mut add_layout)?;
         }
         let backing = Layout::array::<FastpqExecutionEffectV1>(count)
             .map_err(|_| QuantityCaptureIssue::Capacity)?;
@@ -277,9 +327,10 @@ impl QuantityTape {
             .checked_add(backing.size())
             .and_then(|n| n.checked_add(ledger.size()))
             .ok_or(QuantityCaptureIssue::Capacity)?;
-        let mut reservation = budget
-            .try_reserve_bytes(bytes)
-            .map_err(QuantityCaptureIssue::Admission)?;
+        let mut reservation = reserve(bytes)?;
+        if reservation.remaining_bytes() != bytes {
+            return Err(QuantityCaptureIssue::Capacity);
+        }
         // Locals drop in reverse declaration order during a partial-clone refusal.
         let mut nested = ChargedBuffer::from_reservation(nested_count, &mut reservation)
             .map_err(QuantityCaptureIssue::from_prepaid)?;
@@ -294,11 +345,12 @@ impl QuantityTape {
                 kind,
             });
         }
-        for (index, kind) in added.enumerate() {
+        for (index, effect) in added.enumerate() {
             if effects.as_slice().len() == count {
                 return Err(QuantityCaptureIssue::Capacity);
             }
-            let kind = clone_kind(kind?, &mut reservation, &mut nested)?;
+            let (authorization_context, kind) = effect?;
+            let kind = clone_kind(kind, &mut reservation, &mut nested)?;
             effects.push_reserved(FastpqExecutionEffectV1 {
                 ordinal: u32::try_from(prefix.len() + index)
                     .map_err(|_| QuantityCaptureIssue::Capacity)?,

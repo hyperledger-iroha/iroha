@@ -34,6 +34,14 @@ theorem bond_definitions_kept {a d w v} (h : (completed a d).run w = .ok ((),v))
   apply (LifecycleRetention.first_ok ..).2
   exact ⟨fun g hg => ((completed_ok ..).1 h).1 g (by simp [guards,hg]),rfl⟩
 
+/-- The asset of an SCCP route backs its escrow, so it stays while the route has a revision. -/
+theorem sccp_route_assets_kept {a d w v} (h : (completed a d).run w = .ok ((),v))
+    {asset} (row : asset ∈ w.fam.first.sccpRoutes) : d ≠ asset := by
+  apply LifecycleRetention.first_sccp_routes (w := authorityWorld w) (v := authorityWorld w)
+    (a := a) _ row
+  apply (LifecycleRetention.first_ok ..).2
+  exact ⟨fun g hg => ((completed_ok ..).1 h).1 g (by simp [guards,hg]),rfl⟩
+
 /-- A retired definition cannot be retired a second time. -/
 theorem no_replay {a d w v} (h : (completed a d).run w = .ok ((),v)) (other : AccountId) :
     ∀ z, (completed other d).run v ≠ .ok ((),z) := by
@@ -90,13 +98,14 @@ isi "iroha.unregister" / "AssetDefinition" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn remove_asset(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn retire_definition(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn remove_asset_with_quantity_candidate(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_routes(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_unregister_asset_definition_initial("]
   model := completed
   characterization := [completed_ok]
   effects := [completed_within]
   authority := [authorized]
   conservation := [conservation]
-  invariant := [backed, custody_released, bond_definitions_kept, no_replay]
+  invariant := [backed, custody_released, bond_definitions_kept, sccp_route_assets_kept, no_replay]
   property := [permissions_exact]
 
 end Iroha.Isi.Registry.LifecycleUnregisterDefinition

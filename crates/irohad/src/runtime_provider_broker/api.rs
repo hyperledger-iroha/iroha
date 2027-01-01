@@ -401,21 +401,17 @@ impl sorafs_node::GovernanceDagServiceRuntimeProviderRegistryV1
             )),
         )
         .map_err(map_governance_service_registry_error)?;
-        let ipfs_authenticator = dependencies
-            .sorafs_governance_dag_ipfs_authenticator
+        let head_authenticator = dependencies
+            .sorafs_governance_dag_head_authenticator
             .ok_or(
                 sorafs_node::GovernanceDagServiceRuntimeProviderRegistryErrorV1::RejectedBindings,
             )?;
         let checkpoint_store = dependencies.sorafs_governance_dag_checkpoint_store.ok_or(
             sorafs_node::GovernanceDagServiceRuntimeProviderRegistryErrorV1::RejectedBindings,
         )?;
-        let mut providers = sorafs_node::GovernanceDagServiceRuntimeProviders::default()
-            .with_ipfs_authenticator(ipfs_authenticator)
-            .with_checkpoint_store(checkpoint_store);
-        if let Some(head_authenticator) = dependencies.sorafs_governance_dag_head_authenticator {
-            providers = providers.with_head_authenticator(head_authenticator);
-        }
-        Ok(providers)
+        Ok(sorafs_node::GovernanceDagServiceRuntimeProviders::default()
+            .with_head_authenticator(head_authenticator)
+            .with_checkpoint_store(checkpoint_store))
     }
 }
 fn map_governance_service_registry_error(
@@ -450,7 +446,6 @@ mod governance_service_registry_tests {
             Slot::FencedPrivacyPublisher,
             Slot::FencedPrivacyHeadReader,
             Slot::GovernanceDagSigner,
-            Slot::GovernanceDagIpfsAuthenticator,
             Slot::GovernanceDagHeadAuthenticator,
             Slot::GovernanceDagCheckpointStore,
             Slot::StreamTokenSigner,
@@ -497,8 +492,8 @@ mod governance_service_registry_tests {
             Slot::EvidenceViewerTransparencyPublisher,
             Slot::ModerationPanelNotificationArchive,
         ];
-        assert_eq!(slots.len(), 53);
-        for (expected, slot) in (1_u16..=54).filter(|id| *id != 53).zip(slots) {
+        assert_eq!(slots.len(), 52);
+        for (expected, slot) in (1_u16..=54).filter(|id| ![8, 53].contains(id)).zip(slots) {
             assert_eq!(slot.wire_id(), expected);
             assert!(stock_runtime_provider_slot_is_supported(slot));
         }
@@ -522,7 +517,7 @@ mod governance_service_registry_tests {
         );
         for error in [
             IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-                IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
+                IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
             ),
             IrohaRuntimeProviderRegistryErrorV1::BindingMismatch,
             IrohaRuntimeProviderRegistryErrorV1::TestProviderRejected,
@@ -767,8 +762,6 @@ define_runtime_provider_backends_v1! {
         optional fenced_privacy_head_reader: Arc<dyn sorafs_node::FencedTransparencyAuthoritativeHeadReaderV1> => pub fn with_fenced_privacy_head_reader(reader);
         /// Attach the deployment-owned authenticated external Governance DAG signer.
         optional governance_dag_signer: Arc<dyn sorafs_node::GovernanceDagRuntimeSigner> => pub fn with_governance_dag_signer(signer);
-        /// Attach the deployment-owned Governance DAG IPFS request authenticator.
-        optional governance_dag_ipfs_authenticator: Arc<dyn sorafs_node::GovernanceDagRequestAuthenticator> => pub fn with_governance_dag_ipfs_authenticator(authenticator);
         /// Attach the independently administered signed-head request authenticator.
         optional governance_dag_head_authenticator: Arc<dyn sorafs_node::GovernanceDagRequestAuthenticator> => pub fn with_governance_dag_head_authenticator(authenticator);
         /// Attach the deployment-owned Governance DAG sealed checkpoint store.

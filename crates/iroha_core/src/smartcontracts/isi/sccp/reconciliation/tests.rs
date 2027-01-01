@@ -510,6 +510,43 @@ fn a_replaced_client_forgets_heights_on_every_route_of_its_chain_only() {
 }
 
 #[test]
+fn a_checkpoint_of_a_shared_client_judges_the_cut_of_every_route_on_its_chain() {
+    use iroha_data_model::sccp::light_client::{SccpLcCheckpointDataV1, SccpLcCheckpointOriginV1};
+
+    let state = blank_state();
+    let mut block = state.block(header(500_000));
+    let mut stx = block.transaction();
+    let chain = SccpNetworkV1::TonTestnet;
+    let cut = source(120);
+    let mut retained = SccpLcCheckpointV1 {
+        data: SccpLcCheckpointDataV1 {
+            source_height: cut.source_height,
+            block_hash: cut.block_hash,
+            state_root: None,
+            receipts_or_tx_root: [7; 32],
+            source_time_ms: cut.source_time_ms,
+        },
+        recorded_at_taira_ms: 1,
+        origin: SccpLcCheckpointOriginV1::Advance,
+    };
+    for same_block in [true, false] {
+        if !same_block {
+            retained.data.block_hash = [4; 32];
+        }
+        store::light_client_checkpoints::insert(&mut stx, (chain, cut.source_height), retained)
+            .unwrap();
+        let view = light_clients::WorldLightClientView(&*stx.world);
+        for route in SCCP_ROUTE_NETWORKS_V1 {
+            assert_eq!(
+                checkpoint_agrees(&view, route, cut),
+                same_block || route.source_chain() != chain,
+                "{route:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() {
     use iroha_data_model::sccp::light_client::{SccpLcFreezeReasonV1, SccpLcParliamentFreezeV1};
 

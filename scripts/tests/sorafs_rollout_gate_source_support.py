@@ -65,7 +65,7 @@ def governance_service_source(path: Path) -> str:
         (
             read_source(path),
             read_source(path.parent / "governance_service/tests/support.rs"),
-            read_source(path.parent / "governance_service/tests/restart_and_live_kubo.rs"),
+            read_source(path.parent / "governance_service/tests/restart_and_recovery.rs"),
         )
     )
 

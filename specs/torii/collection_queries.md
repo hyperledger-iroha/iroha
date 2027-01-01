@@ -540,10 +540,14 @@ can resume it. No reader receives a partial index. A later tip extends the
 completed prefix. A changed chain anchor, readable boundary or State
 invalidates the corresponding cached data.
 
-The index retains at most `torii.app_api_max_fetch_size` emissions. A rollup
-that needs more returns HTTP 413 with `history_read_exceeds_request_budget`
-and field `retained contract events`. It discloses only the first count above
+The shared index has a separate ceiling of 65,536 emissions and a 256 MiB
+retention budget. It charges for projected values, authenticated routes,
+lookup keys and positions. A refusal reports HTTP 413 with
+`history_read_exceeds_request_budget` and field `retained contract events`
+or `retained contract event bytes`. It discloses only the first unit above
 the limit. Ordinary event pages can still use their bounded carrier walk.
+`torii.app_api_max_fetch_size` continues to bound the work of each source
+read and the public fetch size. It does not cap the full chain's history.
 
 A page of native events can reuse an exact, complete index without initiating
 a build. The cursor and height bounds still apply. Cached records retain

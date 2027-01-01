@@ -28,7 +28,9 @@ pub(crate) use beneficiary::{
 #[cfg(test)]
 pub(crate) use exposure::before_block as reward_exposure_before_block_for_testing;
 pub(crate) use exposure::ensure_validator_capacity as ensure_reward_validator_capacity;
-pub(crate) use exposure::ranges::{AsStakePrefix, StakeBounds};
+pub(crate) use exposure::ranges::{
+    AsStakePrefix, AsValidatorPrefix, StakeBounds, StakePrefix, ValidatorBounds, ValidatorPrefix,
+};
 pub use head_tree::receipt_head_membership;
 pub(crate) use head_tree::update_receipt_head_tree;
 use iroha_crypto::Hash;

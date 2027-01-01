@@ -5,7 +5,7 @@ import Iroha.Isi.Asset.RetailDayState
 
 /-! Read-only phases of asset-definition retirement, in the order used by
 `domain/asset_alias_scope.rs::impl Execute for Unregister<AssetDefinition>`.
-`first` spans Initial admission through native bond retention.
+`first` spans Initial admission through the retention of native bonds and SCCP routes.
 The opaque functions below encode canonical keys/addresses, decode typed payloads or hash.
 Later retirement phases live in the monetary, reserve and moderation modules. -/
 namespace Iroha.Isi.Registry.LifecycleRetention
@@ -77,6 +77,8 @@ structure FirstTables where
   escrows : List (AssetDefId × AccountId × EscrowStatus)
   vpn : List (AssetDefId × AccountId × Bool)
   bonds : List (AssetDefId × AssetDefId)
+  /-- The asset of each SCCP route that has a registered revision. -/
+  sccpRoutes : List AssetDefId
 
 structure First extends FirstTables where
   owner : AssetDefId → Option AccountId
@@ -92,7 +94,8 @@ def firstGuards (d : AssetDefId) (a : AccountId) (w : World First) : Guards :=
   transferChecks s.transfers d ++
   [(!(s.escrows.any fun (defn,acc,status) => d == defn && (status.active || custody defn acc)),.policy),
    (!(s.vpn.any fun (defn,acc,active) => d == defn && (active || custody defn acc)),.policy),
-   (!(s.bonds.any fun (bond,payment) => d == bond || d == payment),.policy)]
+   (!(s.bonds.any fun (bond,payment) => d == bond || d == payment),.policy),
+   (!(s.sccpRoutes.any fun asset => d == asset),.policy)]
 
 def first (d : AssetDefId) (a : AccountId) : Prog First Unit := do
   let w ← view
@@ -117,5 +120,13 @@ theorem first_bonds {a d w v} (h : (first d a).run w = .ok ((),v))
     (by simp [firstGuards])
   simp only [Bool.not_eq_true', List.any_eq_false] at closed
   simpa using closed (b,p) row
+
+theorem first_sccp_routes {a d w v} (h : (first d a).run w = .ok ((),v))
+    {asset} (row : asset ∈ w.fam.sccpRoutes) : d ≠ asset := by
+  have hg := ((first_ok ..).1 h).1
+  have closed := hg (!(w.fam.sccpRoutes.any fun asset => d == asset),Err.policy)
+    (by simp [firstGuards])
+  simp only [Bool.not_eq_true', List.any_eq_false] at closed
+  simpa using closed asset row
 
 end Iroha.Isi.Registry.LifecycleRetention

@@ -229,8 +229,8 @@ ROUTE_MACRO_DEFINITION_SHA256 = {
 }
 ROUTE_POLICY_DECLARATIONS_SHA256 = "a2218dcf585187b9204d7ae96730ad979c0534892bc549ab5d1966830fc39238"
 ROUTE_POLICY_NAMES = ('canonical_account_delete', 'canonical_account_get', 'canonical_account_proof_get', 'canonical_account_post', 'canonical_account_proof_post', 'canonical_signature_delete', 'canonical_signature_get', 'optional_canonical_signature_get', 'canonical_signature_post', 'canonical_signed_post', 'layered_canonical_account_post', 'layered_canonical_signature_get', 'layered_canonical_signature_post', 'layered_canonical_signed_post', 'layered_public_get', 'limited_canonical_account_get', 'limited_canonical_account_post', 'limited_canonical_signature_post', 'limited_optional_canonical_signature_post', 'limited_canonical_signed_post', 'limited_hardened_canonical_signature_get', 'limited_operator_get', 'limited_operator_post', 'limited_protocol_handshake_get', 'limited_protocol_handshake_post', 'limited_public_get', 'limited_unauthenticated_get', 'limited_public_post', 'limited_unauthenticated_post', 'private_root_owner_get', 'onboarding_get', 'onboarding_post', 'operator_credential_post', 'operator_delete', 'operator_get', 'operator_post', 'protocol_handshake_post', 'public_get', 'public_post', 'unauthenticated_any', 'unauthenticated_get')
-ROUTE_ROW_COUNT = 660
-ROUTE_TUPLE_SHA256 = "fa500e4115e865382083d7cb6c4e9d4685638b36d9c7fa86c41ed4ca86535508"
+ROUTE_ROW_COUNT = 663
+ROUTE_TUPLE_SHA256 = "185b2114c4b09511cc9c47b5cd8e31cef0c98f836727f377512278c9d425acf9"
 SUBSCRIPTION_QUERY_MOUNTS = (
     ("mount_subscription_plans_query", "SUBSCRIPTIONS_PLANS_QUERY_POST", "handler_subscription_plans_query"),
     ("mount_subscriptions_query", "SUBSCRIPTIONS_QUERY_POST", "handler_subscriptions_query"),

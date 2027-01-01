@@ -1,6 +1,6 @@
 //! One fallible, premeasurable node allocation for canonical application trees.
 
-use super::{HashOf, MerkleError, MerkleHashScheme, MerkleTree};
+use super::{HashOf, MerkleError, MerkleHashScheme, MerkleTree, batch};
 
 impl<T> MerkleTree<T> {
     /// Requested node backing for an exact number of typed application leaves.
@@ -55,18 +55,16 @@ impl<T> MerkleTree<T> {
                     "application leaf iterator was shorter than declared".into(),
                 )
             })?;
-            *slot = Some(Self::leaf_hash(&leaf));
+            *slot = Some(leaf);
         }
         if leaves.next().is_some() {
             return Err(MerkleError::InvalidLayout(
                 "application leaf iterator was longer than declared".into(),
             ));
         }
-        for parent in (0..offset).rev() {
-            let left = nodes.get((parent << 1) + 1).and_then(Option::as_ref);
-            let right = nodes.get((parent << 1) + 2).and_then(Option::as_ref);
-            nodes[parent] = Self::pair_hash(left, right);
-        }
+        let kernel = batch::kernel(leaf_count);
+        batch::wrap(&mut nodes[offset..], kernel);
+        batch::serial(&mut nodes, leaf_count, kernel);
         Ok(Self {
             hash_scheme: MerkleHashScheme::ApplicationV1,
             nodes,
@@ -124,7 +122,7 @@ mod tests {
     #[test]
     fn fixed_application_backing_rejects_false_iterator_geometry() {
         let leaf = HashOf::<u64>::from_untyped_unchecked(Hash::new(b"leaf"));
-        for (actual, claimed) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+        for (actual, claimed) in [(0, 1), (1, 0), (1, 2), (2, 1), (31, 32), (33, 32)] {
             assert!(
                 MerkleTree::try_from_typed_leaves(Miscounted {
                     actual: vec![leaf; actual].into_iter(),

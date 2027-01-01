@@ -13,6 +13,7 @@ use crate::execution_memory::{ExecutionBuffer, ExecutionMemoryLease, ExecutionMe
 use iroha_allocation::AllocationBudget;
 
 std::thread_local! {
+    static REFUSE_ZEROED: std::cell::Cell<Option<Layout>> = const { std::cell::Cell::new(None) };
     static CAPTURE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -48,6 +49,23 @@ unsafe impl GlobalAlloc for ObservedAllocator {
             CAPTURE_POINTER.store(pointer as usize, SeqCst);
         }
         pointer
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if REFUSE_ZEROED
+            .try_with(|target| {
+                if target.get() != Some(layout) {
+                    return false;
+                }
+                target.set(None);
+                true
+            })
+            .unwrap_or(false)
+        {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: forward the original nonzero layout to the system allocator.
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
@@ -263,6 +281,31 @@ fn final_mask_bit_and_oversize_fallback_erase_even_on_unwind() {
     let _watch = watch_image(&image);
     drop(image);
     assert_erased_and_freed();
+}
+
+#[test]
+fn local_image_refusal_defers_and_retries_the_exact_zeroed_layout() {
+    let _serial = serial();
+    let bytes = Memory::image_bytes_for_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+    REFUSE_ZEROED.set(Some(Layout::array::<u8>(bytes).unwrap()));
+    let refused = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE);
+    assert_eq!(
+        REFUSE_ZEROED.take(),
+        None,
+        "the image must use alloc_zeroed"
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::VMError::Deferred(
+            crate::error::VmDeferral::ExecutionDeferred(
+                crate::error::ExecutionDeferral::AllocationUnavailable
+            )
+        ))
+    ));
+    let memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+    assert_eq!(memory.data.len(), bytes);
+    assert!(memory.data.iter().all(|byte| *byte == 0));
+    assert_eq!(exposure(&memory.data), 0);
 }
 
 #[test]

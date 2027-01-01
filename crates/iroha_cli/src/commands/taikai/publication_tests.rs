@@ -1,7 +1,24 @@
 //! Publication signatures, stream permissions, multi-rendition ordering and crash recovery.
 
-use super::*;
+use super::{
+    super::delivery::{
+        Bell, Notice, PublicationSink, PublishedPin, Step, explain_early, run_worker,
+    },
+    *,
+};
+use crate::commands::da_common::DaIngestFailure;
 use clap::Parser;
+use iroha_data_model::da::ingest::{
+    DaIngestReceipt, DaPinScopeAuthorizationV1, DaPinScopeProposalV1, DaPinScopeSignatureV1,
+};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::channel,
+    },
+    time::Instant,
+};
 
 #[derive(Parser)]
 struct Watch {
@@ -53,6 +70,35 @@ fn signed_args(dir: &Path, rendition: &str) -> IngestWatchArgs {
     .unwrap()
 }
 
+/// Drive one fragment through every stage on the calling thread. A watcher runs the delivery
+/// stage in one worker per operator.
+fn publish(
+    journal: &PublisherJournal,
+    source: &Path,
+    layout: &IngestOutputLayout,
+    options: &PublicationOptions<'_>,
+    config: &Config,
+    sinks: &[&dyn PublicationSink],
+    log: Option<&mut IngestSummaryLog>,
+) -> Result<Option<IngestSummary>> {
+    let signed = match journal.resume(options)?.unrecorded.first() {
+        Some(sequence) => journal.reopen(options, layout, *sequence)?,
+        None => match journal.sign(source, layout, options, config, &DriftAnchors::new(0)?)? {
+            Ok(signed) => signed,
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut summary = journal.bundle(&signed, layout)?;
+    for (index, sink) in (0..).zip(sinks) {
+        while let Step::Delivered(_) = journal.deliver_next(index, *sink)? {}
+    }
+    eyre::ensure!(
+        journal.record(&mut summary, layout, sinks.len(), log)?,
+        "an operator does not hold the fragment"
+    );
+    Ok(Some(summary))
+}
+
 fn process(
     journal: &PublisherJournal,
     source: &Path,
@@ -60,15 +106,11 @@ fn process(
     options: &PublicationOptions<'_>,
     config: &Config,
 ) -> Result<Option<IngestSummary>> {
-    journal.process(
-        source,
-        layout,
-        options,
-        config,
-        &[],
-        &DriftAnchors::new(0)?,
-        None,
-    )
+    publish(journal, source, layout, options, config, &[], None)
+}
+
+fn next_sequence(journal: &PublisherJournal) -> u64 {
+    journal.read(|cursor| cursor.next_da_sequence).unwrap()
 }
 
 #[test]
@@ -97,6 +139,8 @@ fn open_stream_reserves_typed_event_stream_and_lane() {
         OpenStreamArgs::require_paid_intent(&FeePaymentIntent::authority(vec![limit], None))
             .is_err()
     );
+    let notice = OpenStreamArgs::submission_notice(&stream_hash());
+    assert!(notice.contains(&stream_hash().to_string()), "{notice}");
     let args = OpenStreamArgs {
         event_id: "concert".into(),
         stream_id: "stage".into(),
@@ -267,6 +311,49 @@ fn signed_fragments_bind_exact_da_manifest_car_and_envelope_across_renditions() 
 }
 
 #[test]
+fn old_media_copies_go_but_their_evidence_and_pending_fragments_stay() -> Result<()> {
+    let tmp = tempdir();
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let config = crate::fallback_config();
+    let args = signed_args(tmp.path(), "main");
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let mut published = Vec::new();
+    for index in 0..3 {
+        let source = tmp.path().join(format!("{index}.m4s"));
+        fs::write(&source, format!("media {index}"))?;
+        published.push(process(&journal, &source, &layout, &options, &config)?.unwrap());
+    }
+    // Signed and bundled, but not recorded yet.
+    let source = tmp.path().join("3.m4s");
+    fs::write(&source, b"media 3")?;
+    let signed = journal
+        .sign(&source, &layout, &options, &config, &DriftAnchors::new(0)?)?
+        .unwrap();
+    let pending = journal.bundle(&signed, &layout)?;
+    fs::write(layout.car_dir.join("notes.car"), b"not a fragment")?;
+
+    journal.drop_old_media(&layout, 1)?;
+    let copies = |summary: &IngestSummary| {
+        [&summary.bundle.car_out, &summary.da_request_path].map(|path| path.exists())
+    };
+    assert_eq!(copies(&published[0]), [false, false]);
+    assert_eq!(copies(&published[1]), [false, false]);
+    assert_eq!(copies(&published[2]), [true, true]);
+    assert_eq!(copies(&pending), [true, true]);
+    assert!(layout.car_dir.join("notes.car").exists());
+    for summary in &published {
+        assert!(summary.manifest_path.exists() && summary.bundle.envelope_out.exists());
+        assert!(summary.ssm_path.as_ref().is_some_and(|path| path.exists()));
+    }
+    // A request that outlived its CAR's deletion pass is removed with it.
+    journal.drop_old_media(&layout, 0)?;
+    assert_eq!(copies(&published[2]), [false, false]);
+    assert_eq!(copies(&pending), [true, true]);
+    Ok(())
+}
+
+#[test]
 fn invalid_retention_cannot_reserve_a_publication_sequence() -> Result<()> {
     let tmp = tempdir();
     let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
@@ -293,9 +380,8 @@ fn invalid_retention_cannot_reserve_a_publication_sequence() -> Result<()> {
                 .contains(flag)
         );
         assert!(process(&journal, &source, &layout, &options, &config).is_err());
-        let (_lock, cursor) = journal.locked_cursor()?;
-        assert!(cursor.pending.is_none());
-        assert_eq!(cursor.next_da_sequence, 7);
+        assert!(journal.read(|cursor| cursor.backlog.is_empty())?);
+        assert_eq!(next_sequence(&journal), 7);
     }
     Ok(())
 }
@@ -321,7 +407,7 @@ fn oversized_metadata_leaves_the_shared_sequence_available() -> Result<()> {
         .err()
         .expect("oversized envelope");
     assert!(err.to_string().contains("Taikai envelope exceeds"), "{err}");
-    assert!(journal.locked_cursor()?.1.pending.is_none());
+    assert!(journal.read(|cursor| cursor.backlog.is_empty())?);
     options.extra = None;
     let summary = process(&journal, &source, &layout, &options, &config)?.unwrap();
     assert_eq!((summary.sequence, summary.da_sequence), (42, 7));
@@ -329,7 +415,7 @@ fn oversized_metadata_leaves_the_shared_sequence_available() -> Result<()> {
 }
 
 #[test]
-fn interrupted_publish_recovers_exact_signed_bytes_after_source_rotation() -> Result<()> {
+fn a_signed_fragment_survives_source_rotation_and_never_blocks_a_sibling() -> Result<()> {
     let tmp = tempdir();
     let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
     let config = crate::fallback_config();
@@ -344,7 +430,7 @@ fn interrupted_publish_recovers_exact_signed_bytes_after_source_rotation() -> Re
     let blocked_car = layout.allocate_paths(&source, 42, 7).car;
     fs::create_dir(&blocked_car)?;
     assert!(process(&journal, &source, &layout, &options, &config).is_err());
-    let expected = norito::to_bytes(&journal.locked_cursor()?.1.pending.unwrap().request)?;
+    let expected = norito::to_bytes(&journal.fragment(7)?.request)?;
     drop(journal);
     fs::remove_dir(&blocked_car)?;
     fs::remove_file(&source)?;
@@ -355,57 +441,65 @@ fn interrupted_publish_recovers_exact_signed_bytes_after_source_rotation() -> Re
     let restart = PublisherJournal::open(&options, &config, &layout)?;
     assert_eq!(
         restart.resume(&options)?,
-        (
-            None,
-            Some(PendingSource {
-                source: "0001.m4s".into(),
-                sequence: 7,
-                retention: original_retention,
-            }),
-            0
-        )
+        Resume {
+            last: Some("0001.m4s".into()),
+            pts: 2_000_000,
+            unrecorded: vec![7],
+        }
     );
+    // A sibling with its own output root signs the next DA sequence meanwhile.
     let alt_args = signed_args(tmp.path(), "alt");
     let alt_opts = PublicationOptions::new(&alt_args)?;
     let sibling = tmp.path().join("0002.m4s");
-    fs::write(&sibling, b"waiting for the original fragment")?;
-    let saved = restart.dir.read(CURSOR, MAX_CURSOR_BYTES)?;
-    for watcher in [&alt_opts, &options] {
-        assert!(process(&restart, &sibling, &layout, watcher, &config)?.is_none());
-        assert_eq!(restart.dir.read(CURSOR, MAX_CURSOR_BYTES)?, saved);
-    }
+    fs::write(&sibling, b"another rendition")?;
+    let other = process(&restart, &sibling, &layout, &alt_opts, &config)?.unwrap();
+    assert_eq!((other.sequence, other.da_sequence), (42, 8));
+
     let mut unrelated = signed_args(tmp.path(), "main");
     unrelated.event_id = "other".into();
-    let other = PublicationOptions::new(&unrelated)?;
-    assert!(
-        PublisherJournal::open(&other, &config, &layout)?
-            .resume(&other)
-            .is_err()
-    );
+    let wrong_event = PublicationOptions::new(&unrelated)?;
+    assert!(PublisherJournal::open(&wrong_event, &config, &layout).is_err());
     // Even an already open journal must bind the signed request and its envelope.
+    assert!(
+        restart
+            .reopen(&wrong_event, &layout, 7)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("signed Taikai manifest differs")
+    );
     let mut wrong_owner = config.clone();
     wrong_owner
         .account
         .clone_from(&iroha_test_samples::ALICE_ID);
-    assert!(matches!(
-        process(&restart, &source, &layout, &options, &wrong_owner),
-        Err(error) if error.to_string().contains("pending Taikai request differs")
-    ));
-    assert!(matches!(
-        process(&restart, &source, &layout, &other, &config),
-        Err(error) if error.to_string().contains("pending Taikai manifest differs")
-    ));
-    let summary = process(&restart, &source, &layout, &options, &config)?.unwrap();
-    assert_eq!(fs::read(summary.da_request_path)?, expected);
-    assert_eq!(
-        restart.resume(&options)?,
-        (Some("0001.m4s".into()), None, 2_000_000)
+    let refused = restart.sign(
+        &sibling,
+        &layout,
+        &options,
+        &wrong_owner,
+        &DriftAnchors::new(0)?,
     );
-    assert!(restart.locked_cursor()?.1.pending.is_none());
+    assert!(
+        refused
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("different publisher")
+    );
+    let signed = restart.reopen(&options, &layout, 7)?;
+    assert_eq!(*signed.retention(), original_retention);
+    let summary = process(&restart, &source, &layout, &options, &config)?.unwrap();
+    assert_eq!(summary.da_sequence, 7);
+    assert_eq!(fs::read(summary.da_request_path)?, expected);
+    assert!(restart.read(|cursor| cursor.backlog.is_empty())?);
+    assert!(restart.outbox.entries(8)?.is_empty());
+    assert!(restart.fragment(7).is_err());
     assert!(process(&restart, &source, &layout, &options, &config)?.is_none());
-    let resumed = process(&restart, &sibling, &layout, &alt_opts, &config)?.unwrap();
-    assert_eq!(resumed.da_sequence, 8);
-    assert_eq!(resumed.sequence, 42);
+    let next = process(&restart, &sibling, &layout, &options, &config)?.unwrap();
+    assert_eq!(
+        (next.sequence, next.da_sequence, next.segment_start_pts),
+        (43, 9, 2_000_000)
+    );
     Ok(())
 }
 
@@ -608,6 +702,30 @@ fn watcher_discovers_closed_fragments_in_order_and_preserves_the_summary() -> Re
         values[1].get("da_sequence").and_then(Value::as_u64),
         Some(8)
     );
+    // Without a limit, the end file stops the watcher after the last fragment.
+    fs::write(tmp.path().join("003.m4s"), b"third")?;
+    let end = tmp.path().join("end");
+    fs::write(&end, b"")?;
+    let mut args = watch(tmp.path(), "main", &["--end-file", end.to_str().unwrap()])?;
+    args.output_root = Some(output.clone());
+    args.summary_out = Some(summary.clone());
+    args.run(&mut context)?;
+    assert_eq!(fs::read_to_string(&summary)?.lines().count(), 3);
+    // A signed source is deleted, even if an earlier run stopped just before deleting it.
+    fs::write(tmp.path().join("004.m4s"), b"fourth")?;
+    let mut args = watch(
+        tmp.path(),
+        "main",
+        &["--end-file", end.to_str().unwrap(), "--delete-source"],
+    )?;
+    args.output_root = Some(output.clone());
+    args.summary_out = Some(summary.clone());
+    args.run(&mut context)?;
+    assert_eq!(fs::read_to_string(&summary)?.lines().count(), 4);
+    let left = |name: &str| tmp.path().join(name).exists();
+    assert!(left("002.m4s") && !left("003.m4s") && !left("004.m4s"));
+    let output_text = String::from_utf8_lossy(&context.err_write);
+    assert!(!output_text.contains("sorts before"), "{output_text}");
     let mut invalid = watch(tmp.path(), "main", &[])?;
     invalid.summary_out = Some(tmp.path().join("001.m4s"));
     invalid.output_root = Some(output);
@@ -617,14 +735,156 @@ fn watcher_discovers_closed_fragments_in_order_and_preserves_the_summary() -> Re
     Ok(())
 }
 
+#[test]
+fn a_source_that_sorts_below_the_last_signed_name_is_reported() -> Result<()> {
+    let tmp = tempdir();
+    let end = tmp.path().join("end");
+    let first = tmp.path().join("seg9.m4s");
+    fs::write(&first, b"ninth")?;
+    let mut args = watch(
+        tmp.path(),
+        "main",
+        &["--end-file", end.to_str().unwrap(), "--delete-source"],
+    )?;
+    args.output_root = Some(tmp.path().join("out"));
+    args.summary_out = Some(tmp.path().join("summary.ndjson"));
+    let mut context = crate::tests::test_context(CliOutputFormat::Json);
+    thread::scope(|scope| {
+        let watcher = scope.spawn(|| args.run(&mut context));
+        // The watcher deletes a source after it signed the fragment.
+        while first.exists() && !watcher.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        for name in ["seg10.m4s", "seg11.m4s"] {
+            fs::write(tmp.path().join(name), b"later")?;
+        }
+        fs::write(&end, b"")?;
+        watcher.join().unwrap()
+    })?;
+    let output = String::from_utf8_lossy(&context.err_write);
+    assert_eq!(output.matches("sorts before").count(), 1, "{output}");
+    assert!(output.contains("`seg9.m4s`"), "{output}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("summary.ndjson"))?
+            .lines()
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_watcher_gives_up_on_a_rendition_that_ends_before_a_checkpoint() -> Result<()> {
+    let tmp = tempdir();
+    let end = tmp.path().join("end");
+    fs::write(&end, b"")?;
+    let hash = stream_hash().to_string();
+    let args = |rendition: &str| -> Result<IngestWatchArgs> {
+        let source = tmp.path().join(rendition);
+        fs::create_dir_all(&source)?;
+        let mut args = watch(
+            &source,
+            rendition,
+            &[
+                "--stream-transaction-hash",
+                &hash,
+                "--checkpoint-segments",
+                "2",
+                "--checkpoint-renditions",
+                "main,low",
+                "--retry-secs",
+                "1",
+                "--end-file",
+                end.to_str().unwrap(),
+            ],
+        )?;
+        args.sequence_start = 0;
+        args.output_root = Some(tmp.path().join("out"));
+        args.summary_out = Some(tmp.path().join(format!("{rendition}.ndjson")));
+        Ok(args)
+    };
+    let published = |rendition: &str| -> Result<usize> {
+        let summary = fs::read_to_string(tmp.path().join(format!("{rendition}.ndjson")))?;
+        Ok(summary.lines().count())
+    };
+    let mut context = crate::tests::test_context(CliOutputFormat::Json);
+    let main = args("main")?;
+    let low = args("low")?;
+    for name in ["000.m4s", "001.m4s", "002.m4s"] {
+        fs::write(tmp.path().join("main").join(name), name)?;
+    }
+    fs::write(tmp.path().join("low/000.m4s"), b"only")?;
+    low.run(&mut context)?;
+    // The end file is there and everything signed is recorded, but the third fragment waits.
+    let error = main.run(&mut context).unwrap_err().to_string();
+    assert!(error.contains("rendition low"), "{error}");
+    assert_eq!((published("main")?, published("low")?), (2, 1));
+    // Both continue when the missing fragment arrives.
+    fs::write(tmp.path().join("low/001.m4s"), b"late")?;
+    args("low")?.run(&mut context)?;
+    args("main")?.run(&mut context)?;
+    assert_eq!((published("main")?, published("low")?), (3, 2));
+    Ok(())
+}
+
 /// Simulate the Torii protocol at the two uncertain HTTP boundaries, keeping
 /// actual receipt verification, PDP commitments and producer signatures.
 struct InterruptedPublication<'a> {
     operator: iroha_crypto::KeyPair,
     config: &'a Config,
-    attempts: std::cell::Cell<usize>,
-    original: std::cell::RefCell<Vec<u8>>,
-    witnessed: std::cell::RefCell<Vec<u8>>,
+    attempts: AtomicUsize,
+    original: Mutex<Vec<u8>>,
+    witnessed: Mutex<Vec<u8>>,
+}
+
+impl<'a> InterruptedPublication<'a> {
+    fn new(seed: u8, config: &'a Config) -> Self {
+        Self {
+            operator: iroha_crypto::KeyPair::try_from_seed(
+                vec![seed; 32],
+                iroha_crypto::Algorithm::Ed25519,
+            )
+            .unwrap(),
+            config,
+            attempts: AtomicUsize::new(0),
+            original: Mutex::default(),
+            witnessed: Mutex::default(),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
+    fn original(&self) -> Vec<u8> {
+        self.original.lock().unwrap().clone()
+    }
+
+    fn witnessed(&self) -> Vec<u8> {
+        self.witnessed.lock().unwrap().clone()
+    }
+
+    /// Answer both phases of one exchange like a healthy operator.
+    fn answer(
+        &self,
+        mut request: DaIngestRequest,
+        before_send: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
+    ) -> Result<PublishedPin> {
+        let proposal = self.proposal(&request)?;
+        if request.pin_scope_signatures.is_empty() {
+            da::authorize_da_pin_receipt(
+                &mut request,
+                &proposal.scope,
+                &proposal.receipt,
+                self.operator.public_key(),
+                self.config.network_id,
+                &self.config.account,
+                &self.config.key_pair,
+            )?;
+            before_send(&request)?;
+        }
+        Ok(proposal)
+    }
 }
 
 impl InterruptedPublication<'_> {
@@ -687,21 +947,19 @@ impl InterruptedPublication<'_> {
 impl PublicationSink for InterruptedPublication<'_> {
     fn publish(
         &self,
-        bytes: &[u8],
+        mut request: DaIngestRequest,
         before_send: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
     ) -> Result<PublishedPin> {
-        let mut request: DaIngestRequest = norito::decode_canonical(bytes)?;
+        let bytes = norito::to_bytes(&request)?;
         let proposal = self.proposal(&request)?;
-        let attempt = self.attempts.get();
-        self.attempts.set(attempt + 1);
-        match attempt {
+        match self.attempts.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 assert!(request.pin_scope_signatures.is_empty());
-                self.original.replace(bytes.to_vec());
+                *self.original.lock().unwrap() = bytes;
                 Err(eyre!("first reply lost"))
             }
             1 => {
-                assert_eq!(bytes, self.original.borrow().as_slice());
+                assert_eq!(bytes, self.original());
                 da::authorize_da_pin_receipt(
                     &mut request,
                     &proposal.scope,
@@ -712,11 +970,11 @@ impl PublicationSink for InterruptedPublication<'_> {
                     &self.config.key_pair,
                 )?;
                 before_send(&request)?;
-                self.witnessed.replace(norito::to_bytes(&request)?);
+                *self.witnessed.lock().unwrap() = norito::to_bytes(&request)?;
                 Err(eyre!("final reply lost"))
             }
             2 => {
-                assert_eq!(bytes, self.witnessed.borrow().as_slice());
+                assert_eq!(bytes, self.witnessed());
                 assert_eq!(request.pin_scope_signatures.len(), 1);
                 da::verify_da_pin_receipt(
                     &request,
@@ -731,9 +989,73 @@ impl PublicationSink for InterruptedPublication<'_> {
     }
 }
 
+/// An operator that answers every request, except while it is unreachable.
+struct Operator<'a> {
+    inner: InterruptedPublication<'a>,
+    down: AtomicBool,
+    delivered: Mutex<Vec<u64>>,
+}
+
+impl<'a> Operator<'a> {
+    fn new(seed: u8, config: &'a Config) -> Self {
+        Self {
+            inner: InterruptedPublication::new(seed, config),
+            down: AtomicBool::new(false),
+            delivered: Mutex::default(),
+        }
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    fn delivered(&self) -> Vec<u64> {
+        self.delivered.lock().unwrap().clone()
+    }
+}
+
+impl PublicationSink for Operator<'_> {
+    fn publish(
+        &self,
+        request: DaIngestRequest,
+        before_send: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
+    ) -> Result<PublishedPin> {
+        self.inner.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(DaIngestFailure::Transport {
+                origin: "https://operator.example.org".into(),
+                reason: "connection refused".into(),
+            }
+            .into());
+        }
+        let sequence = request.sequence;
+        let pin = self.inner.answer(request, before_send)?;
+        self.delivered.lock().unwrap().push(sequence);
+        Ok(pin)
+    }
+}
+
+/// Watcher arguments for a stream published to `primary` and `mirror`.
+fn mirrored_args(
+    dir: &Path,
+    rendition: &str,
+    primary: &InterruptedPublication<'_>,
+    mirror: &InterruptedPublication<'_>,
+) -> IngestWatchArgs {
+    let mut args = signed_args(dir, rendition);
+    args.publish_da = true;
+    args.operator_public_key = Some(primary.operator.public_key().clone());
+    args.mirror = vec![format!(
+        "{}=https://backup.example.org",
+        mirror.operator.public_key()
+    )];
+    args.da_journal_dir = Some(dir.join("state"));
+    args
+}
+
 #[test]
 fn even_a_signed_operator_receipt_cannot_renegotiate_the_taikai_manifest() -> Result<()> {
-    use iroha_data_model::da::ingest::{DaIngestSignatureV1, DaPinScopeSignatureV1};
+    use iroha_data_model::da::ingest::DaIngestSignatureV1;
 
     let tmp = tempdir();
     let config = crate::fallback_config();
@@ -745,16 +1067,7 @@ fn even_a_signed_operator_receipt_cannot_renegotiate_the_taikai_manifest() -> Re
     let journal = PublisherJournal::open(&options, &config, &layout)?;
     let summary = process(&journal, &source, &layout, &options, &config)?.unwrap();
     let request: DaIngestRequest = norito::decode_canonical(&fs::read(&summary.da_request_path)?)?;
-    let sink = InterruptedPublication {
-        operator: iroha_crypto::KeyPair::try_from_seed(
-            vec![33; 32],
-            iroha_crypto::Algorithm::Ed25519,
-        )?,
-        config: &config,
-        attempts: Default::default(),
-        original: Default::default(),
-        witnessed: Default::default(),
-    };
+    let sink = InterruptedPublication::new(33, &config);
     let mut pin = sink.proposal(&request)?;
     let mut wrong_key = request.clone();
     assert!(
@@ -912,51 +1225,31 @@ fn mirrors_require_distinct_pinned_operators_and_credential_free_origins() -> Re
 }
 
 #[test]
-fn mirrors_resume_only_the_unfinished_operator_and_preserve_primary_evidence() -> Result<()> {
-    use iroha_data_model::da::ingest::DaPinScopeAuthorizationV1;
-
+fn each_operator_resumes_its_own_exchange_and_keeps_its_own_evidence() -> Result<()> {
     let tmp = tempdir();
     let config = crate::fallback_config();
-    let make_sink = |seed| InterruptedPublication {
-        operator: iroha_crypto::KeyPair::try_from_seed(
-            vec![seed; 32],
-            iroha_crypto::Algorithm::Ed25519,
-        )
-        .unwrap(),
-        config: &config,
-        attempts: Default::default(),
-        original: Default::default(),
-        witnessed: Default::default(),
-    };
-    let first = make_sink(21);
-    let second = make_sink(22);
+    let first = InterruptedPublication::new(21, &config);
+    let second = InterruptedPublication::new(22, &config);
     let source = tmp.path().join("001.m4s");
     let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
     let outputs = layout.allocate_paths(&source, 42, 7);
     let paths = layout.allocate_da_paths(&outputs.slug);
     let log_path = tmp.path().join("events.ndjson");
-    let mut args = signed_args(tmp.path(), "main");
-    args.publish_da = true;
-    args.operator_public_key = Some(first.operator.public_key().clone());
-    args.mirror = vec![format!(
-        "{}=https://backup.example.org",
-        second.operator.public_key()
-    )];
-    args.da_journal_dir = Some(tmp.path().join("state"));
-    args.summary_out = Some(log_path.clone());
+    let args = mirrored_args(tmp.path(), "main", &first, &second);
     let options = PublicationOptions::new(&args)?;
     let journal = PublisherJournal::open(&options, &config, &layout)?;
     assert_eq!(journal.publishers(&config)?.len(), 2);
     let attempt = || -> Result<Option<IngestSummary>> {
         let journal = PublisherJournal::open(&options, &config, &layout)?;
         let mut log = IngestSummaryLog::create(&log_path)?;
-        journal.process(
+        let sinks: [&dyn PublicationSink; 2] = [&first, &second];
+        publish(
+            &journal,
             &source,
             &layout,
             &options,
             &config,
-            &[&first, &second],
-            &DriftAnchors::new(0)?,
+            &sinks,
             Some(&mut log),
         )
     };
@@ -974,19 +1267,17 @@ fn mirrors_resume_only_the_unfinished_operator_and_preserve_primary_evidence() -
         if n == 0 {
             fs::remove_file(&source)?;
         }
-        assert_eq!(journal.locked_cursor()?.1.next_da_sequence, 7);
+        assert_eq!(next_sequence(&journal), 8);
+        assert_eq!(journal.resume(&options)?.unrecorded, [7]);
         assert!(fs::read(&log_path)?.is_empty());
     }
-    assert_eq!(first.attempts.get(), 3);
-    assert_eq!(second.attempts.get(), 2);
-    assert_eq!(*first.original.borrow(), *second.original.borrow());
-    assert_ne!(*first.witnessed.borrow(), *second.witnessed.borrow());
-    assert_eq!(fs::read(&paths.request)?, *first.witnessed.borrow());
+    assert_eq!((first.attempts(), second.attempts()), (3, 2));
+    assert_eq!(first.original(), second.original());
+    assert_ne!(first.witnessed(), second.witnessed());
+    // The saved request is the one every operator received. Witnesses are separate files.
+    assert_eq!(fs::read(&paths.request)?, first.original());
     // Changing the target list mid-stream must not silently waive custody.
-    let mut other = signed_args(tmp.path(), "main");
-    other.publish_da = true;
-    other.operator_public_key = args.operator_public_key.clone();
-    other.da_journal_dir = args.da_journal_dir.clone();
+    let mut other = mirrored_args(tmp.path(), "main", &first, &second);
     for mirrors in [
         vec![],
         vec![format!(
@@ -996,54 +1287,709 @@ fn mirrors_resume_only_the_unfinished_operator_and_preserve_primary_evidence() -
     ] {
         other.mirror = mirrors;
         let changed = PublicationOptions::new(&other)?;
-        assert!(
-            PublisherJournal::open(&changed, &config, &layout)?
-                .resume(&changed)
-                .is_err()
-        );
+        assert!(PublisherJournal::open(&changed, &config, &layout).is_err());
     }
     // Lose the mirror's local evidence write after its durable final reply.
-    let blocked = layout
-        .da_receipt_dir
-        .join(format!("{}.m1.pin.norito", outputs.slug));
+    let (_, blocked) = layout.operator_paths(&outputs.slug, 1);
     fs::create_dir(&blocked)?;
     assert!(attempt().is_err());
-    assert_eq!(journal.locked_cursor()?.1.pending()?.completed.len(), 2);
+    assert!(journal.read(|cursor| {
+        let progress = &cursor.backlog[&7];
+        progress.captured(0).is_some() && progress.captured(1).is_none() && !progress.recorded
+    })?);
     assert!(fs::read(&log_path)?.is_empty());
     fs::remove_dir(&blocked)?;
     fs::remove_file(&paths.request)?;
-    assert!(attempt()?.is_some());
-    assert_eq!(first.attempts.get(), 3);
-    assert_eq!(second.attempts.get(), 3);
-    assert_eq!(fs::read(&paths.request)?, *first.witnessed.borrow());
+    let summary = attempt()?.unwrap();
+    assert_eq!((first.attempts(), second.attempts()), (3, 3));
+    assert_eq!(summary.operators.len(), 2);
     let line: Value = json::from_slice(&fs::read(&log_path)?)?;
-    let mirror = &line.get("da_mirrors").unwrap().as_array().unwrap()[0];
-    let read = |name: &str| fs::read(mirror.get(name).unwrap().as_str().unwrap());
-    assert_eq!(
-        mirror.get("operator_public_key").unwrap().as_str().unwrap(),
-        second.operator.public_key().to_string()
-    );
-    let auth: DaPinScopeAuthorizationV1 = norito::decode_canonical(&read("pin_authorization")?)?;
-    let receipt: DaIngestReceipt = norito::decode_canonical(&read("da_receipt")?)?;
-    for item in [&line, mirror] {
+    let operators = line.get("operators").unwrap().as_array().unwrap();
+    assert_eq!(operators.len(), 2);
+    for (index, (item, sink)) in operators.iter().zip([&first, &second]).enumerate() {
+        let read = |name: &str| fs::read(item.get(name).unwrap().as_str().unwrap());
+        assert_eq!(
+            item.get("operator_public_key").unwrap().as_str().unwrap(),
+            sink.operator.public_key().to_string()
+        );
+        assert_eq!(
+            item.get("primary").and_then(Value::as_bool),
+            Some(index == 0)
+        );
+        let auth: DaPinScopeAuthorizationV1 =
+            norito::decode_canonical(&read("pin_authorization")?)?;
+        let receipt: DaIngestReceipt = norito::decode_canonical(&read("da_receipt")?)?;
         assert_eq!(
             item.get("source_expires_at_unix").and_then(Value::as_u64),
             Some(receipt.queued_at_unix + receipt.retention_policy.cold_retention_secs)
         );
+        let mut request: DaIngestRequest = norito::decode_canonical(&fs::read(&paths.request)?)?;
+        request.pin_scope_signatures = auth.signatures;
+        assert_eq!(norito::to_bytes(&request)?, sink.witnessed());
+        let proposal = DaPinScopeProposalV1::new(
+            auth.scope,
+            receipt.pin_scope_commitment_digest(request.sequence),
+        );
+        for other in [&first, &second] {
+            let verdict = da::verify_da_pin_receipt(
+                &request,
+                &proposal,
+                &receipt,
+                other.operator.public_key(),
+            );
+            assert_eq!(verdict.is_ok(), std::ptr::eq(other, sink));
+        }
     }
-    let mut request: DaIngestRequest = norito::decode_canonical(&fs::read(&paths.request)?)?;
-    request.pin_scope_signatures = auth.signatures;
-    assert_eq!(norito::to_bytes(&request)?, *second.witnessed.borrow());
-    let proposal = DaPinScopeProposalV1::new(
-        auth.scope,
-        receipt.pin_scope_commitment_digest(request.sequence),
+    assert!(journal.read(|cursor| cursor.backlog.is_empty())?);
+    Ok(())
+}
+
+#[test]
+fn a_lagging_mirror_delays_nobody_and_catches_up_in_order() -> Result<()> {
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let [primary, mirror] = [31, 32].map(|seed| Operator::new(seed, &config));
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    mirror.set_down(true);
+    let sources: Vec<_> = (0..4)
+        .map(|n| tmp.path().join(format!("{n:03}.m4s")))
+        .collect();
+    let mut waiting = Vec::new();
+    for source in &sources[..3] {
+        fs::write(source, source.as_os_str().as_encoded_bytes())?;
+        let signed = journal
+            .sign(source, &layout, &options, &config, &DriftAnchors::new(0)?)?
+            .ok()
+            .unwrap();
+        waiting.push(journal.bundle(&signed, &layout)?);
+        assert_eq!(
+            journal.deliver_next(0, &primary)?,
+            Step::Delivered(waiting.last().unwrap().da_sequence)
+        );
+        let error = journal.deliver_next(1, &mirror).unwrap_err();
+        assert!(DaIngestFailure::may_retry(&error));
+    }
+    assert_eq!(primary.delivered(), [7, 8, 9]);
+    // Both operators are required by default. One is enough only if the publisher says so.
+    assert!(!journal.record(&mut waiting[0], &layout, 2, None)?);
+    for summary in &mut waiting {
+        assert!(journal.record(summary, &layout, 1, None)?);
+        assert_eq!(summary.operators.len(), 1);
+        assert_eq!(summary.operators_expected, 2);
+        assert!(summary.published_unix_ms >= Some(summary.wallclock_unix_ms));
+    }
+    assert!(journal.resume(&options)?.unrecorded.is_empty());
+    assert_eq!(
+        journal.outbox.entries(8)?.len(),
+        3,
+        "the mirror still needs them"
     );
-    da::verify_da_pin_receipt(&request, &proposal, &receipt, second.operator.public_key())?;
+    mirror.set_down(false);
+    for sequence in 7..10 {
+        assert_eq!(journal.deliver_next(1, &mirror)?, Step::Delivered(sequence));
+    }
+    assert_eq!(journal.deliver_next(1, &mirror)?, Step::Idle);
+    assert_eq!(mirror.delivered(), [7, 8, 9]);
+    assert!(journal.outbox.entries(8)?.is_empty());
+    for summary in &waiting {
+        let (receipt, pin) = layout.operator_paths(&summary.slug, 1);
+        assert!(receipt.is_file() && pin.is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_watcher_with_a_successor_does_not_wait_for_an_operator_that_hangs() -> Result<()> {
+    let tmp = tempdir();
+    let mut config = crate::fallback_config();
+    config.torii_api_url = nobody_listens()?;
+    let [primary, mirror] = [31, 32].map(|seed| Operator::new(seed, &config));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    args.mirror = vec![format!(
+        "{}=http://{}",
+        mirror.inner.operator.public_key(),
+        listener.local_addr()?
+    )];
+    args.min_operators = Some(1);
+    args.more_follows = true;
+    args.output_root = Some(tmp.path().join("out"));
+    let end = tmp.path().join("end");
+    args.end_file = Some(end.clone());
+    {
+        // The first operator holds the only fragment, and the second one still misses it.
+        let layout = IngestOutputLayout::new(args.output_root.clone())?;
+        let options = PublicationOptions::new(&args)?;
+        let journal = PublisherJournal::open(&options, &config, &layout)?;
+        let source = tmp.path().join("000.m4s");
+        fs::write(&source, b"media")?;
+        let signed = journal
+            .sign(&source, &layout, &options, &config, &DriftAnchors::new(0)?)?
+            .ok()
+            .unwrap();
+        let mut summary = journal.bundle(&signed, &layout)?;
+        assert_eq!(journal.deliver_next(0, &primary)?, Step::Delivered(7));
+        assert!(journal.record(&mut summary, &layout, 1, None)?);
+    }
+    // The second operator does not tell its time. It takes the delivery, never answers, and
+    // the source ends.
+    let operator = thread::spawn(move || -> Result<_> {
+        drop(listener.accept()?);
+        let (connection, _) = listener.accept()?;
+        fs::write(&end, b"")?;
+        Ok((listener, connection, Instant::now()))
+    });
+    let mut context = crate::tests::test_context(CliOutputFormat::Json);
+    context.config = config.clone();
+    args.run(&mut context)?;
+    let (listener, connection, asked) = operator.join().unwrap()?;
+    let waited = asked.elapsed();
     assert!(
-        da::verify_da_pin_receipt(&request, &proposal, &receipt, first.operator.public_key())
-            .is_err()
+        waited < config.torii_request_timeout / 2,
+        "waited {waited:?} for the operator"
     );
-    assert_eq!(journal.locked_cursor()?.1.next_da_sequence, 8);
+    drop((listener, connection));
+    Ok(())
+}
+
+/// The address of an operator that is down.
+fn nobody_listens() -> Result<url::Url> {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    Ok(format!("http://{address}/").parse()?)
+}
+
+#[test]
+fn nothing_is_signed_while_the_clock_of_this_computer_is_wrong() -> Result<()> {
+    use std::io::{Read as _, Write as _};
+
+    let tmp = tempdir();
+    let mut config = crate::fallback_config();
+    config.torii_api_url = nobody_listens()?;
+    let [primary, mirror] = [33, 34].map(|seed| Operator::new(seed, &config));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    args.mirror = vec![format!(
+        "{}=http://{}",
+        mirror.inner.operator.public_key(),
+        listener.local_addr()?
+    )];
+    args.output_root = Some(tmp.path().join("out"));
+    fs::write(tmp.path().join("001.m4s"), b"media")?;
+    // The only operator that answers lives in another year.
+    let operator = thread::spawn(move || -> Result<()> {
+        let (mut connection, _) = listener.accept()?;
+        let mut request = [0; 1024];
+        let _ = connection.read(&mut request)?;
+        connection.write_all(
+            b"HTTP/1.1 200 OK\r\nDate: Tue, 01 Jan 2019 00:00:00 GMT\r\nContent-Length: 0\r\n\r\n",
+        )?;
+        Ok(())
+    });
+    let journal = {
+        let layout = IngestOutputLayout::new(args.output_root.clone())?;
+        PublisherJournal::open(&PublicationOptions::new(&args)?, &config, &layout)?
+    };
+    let mut context = crate::tests::test_context(CliOutputFormat::Json);
+    context.config = config.clone();
+    let error = args.run(&mut context).unwrap_err().to_string();
+    operator.join().unwrap()?;
+    for expected in [
+        "s ahead of the clocks of the operators that answered".to_owned(),
+        format!(
+            "No answer came from {}.",
+            config.torii_api_url.origin().ascii_serialization()
+        ),
+    ] {
+        assert!(error.contains(&expected), "{error}");
+    }
+    assert_eq!(next_sequence(&journal), 7);
+    assert!(tmp.path().join("001.m4s").exists());
+    Ok(())
+}
+
+#[test]
+fn a_fragment_signed_ahead_of_time_says_how_long_it_waits() {
+    let refused = |status| {
+        eyre::Report::new(DaIngestFailure::Refused {
+            origin: "https://operator.example.org".into(),
+            status,
+            reason: "issued 4000 s in the future".into(),
+        })
+    };
+    let early = reqwest::StatusCode::TOO_EARLY;
+    let error = explain_early(refused(early), 14_000, 10_000);
+    assert!(DaIngestFailure::may_retry(&error));
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("accept it in 3700 s") && text.contains("4000 s in the future"),
+        "{text}"
+    );
+    // The opening transaction may simply not be committed yet.
+    let text = format!("{:#}", explain_early(refused(early), 10_300, 10_000));
+    assert!(!text.contains("clock of this computer"), "{text}");
+    let other = reqwest::StatusCode::SERVICE_UNAVAILABLE;
+    let text = format!("{:#}", explain_early(refused(other), 14_000, 10_000));
+    assert!(!text.contains("clock of this computer"), "{text}");
+}
+
+#[test]
+fn a_reason_with_a_new_number_is_not_repeated_at_every_attempt() -> Result<()> {
+    struct Full(AtomicUsize);
+    impl PublicationSink for Full {
+        fn publish(
+            &self,
+            _: DaIngestRequest,
+            _: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
+        ) -> Result<PublishedPin> {
+            let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+            let origin = || "https://operator.example.org".to_owned();
+            let refused = |status| DaIngestFailure::Refused {
+                origin: origin(),
+                status,
+                reason: format!("{attempt} bytes are in use"),
+            };
+            Err(match attempt {
+                0 | 1 => refused(reqwest::StatusCode::INSUFFICIENT_STORAGE),
+                2 => refused(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+                3 => DaIngestFailure::Transport {
+                    origin: origin(),
+                    reason: "connection refused".into(),
+                },
+                _ => DaIngestFailure::Clock {
+                    origin: origin(),
+                    difference: format!("{attempt} s behind"),
+                },
+            }
+            .into())
+        }
+    }
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let [primary, mirror] = [53, 54].map(|seed| Operator::new(seed, &config));
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let source = tmp.path().join("001.m4s");
+    fs::write(&source, b"live media")?;
+    let signed = journal.sign(&source, &layout, &options, &config, &DriftAnchors::new(0)?)?;
+    assert!(signed.is_ok());
+    let bell = Bell::default();
+    let (sender, inbox) = channel();
+    let sink = Full(AtomicUsize::new(0));
+    thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            run_worker(
+                &journal,
+                0,
+                &sink,
+                Duration::from_millis(10),
+                &bell,
+                &sender,
+            );
+        });
+        // Every attempt but the second one has a new kind of reason.
+        let heard = [(); 4].map(|()| inbox.recv_timeout(Duration::from_secs(30)));
+        bell.stop();
+        worker.join().unwrap();
+        let expected = ["0 bytes", "2 bytes", "connection refused", "4 s behind"];
+        for (notice, expected) in heard.into_iter().zip(expected) {
+            match notice? {
+                Notice::Retrying(0, reason) => assert!(reason.contains(expected), "{reason}"),
+                other => panic!("unexpected notice {other:?}"),
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_full_backlog_holds_media_and_detaches_only_operators_the_stream_can_lose() -> Result<()> {
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let [primary, mirror] = [41, 42].map(|seed| Operator::new(seed, &config));
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let mut args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    args.max_backlog = 2;
+    args.min_operators = Some(1);
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let anchors = DriftAnchors::new(0)?;
+    let sources: Vec<_> = (0..4)
+        .map(|n| tmp.path().join(format!("{n:03}.m4s")))
+        .collect();
+    let mut waiting = Vec::new();
+    for source in &sources {
+        fs::write(source, source.as_os_str().as_encoded_bytes())?;
+    }
+    for source in &sources[..2] {
+        let signed = journal
+            .sign(source, &layout, &options, &config, &anchors)?
+            .ok()
+            .unwrap();
+        waiting.push(journal.bundle(&signed, &layout)?);
+    }
+    // An outage of every operator only holds the media. Nobody is behind the others.
+    let sign = |index: usize| journal.sign(&sources[index], &layout, &options, &config, &anchors);
+    assert_eq!(sign(2)?.err(), Some(Hold::Backlog));
+    assert_eq!(
+        journal.undelivered_renditions(1)?,
+        BTreeSet::from(["main".to_owned()])
+    );
+    // The first operator returns one fragment ahead of the mirror, which stays attached.
+    assert_eq!(journal.deliver_next(0, &primary)?, Step::Delivered(7));
+    assert!(journal.record(&mut waiting[0], &layout, 1, None)?);
+    assert!(sign(2)?.is_ok());
+    assert!(journal.read(|cursor| cursor.detached.is_empty())?);
+    // Now it misses a full backlog that the stream has published without it.
+    assert_eq!(journal.deliver_next(0, &primary)?, Step::Delivered(8));
+    assert!(sign(3)?.is_ok());
+    assert_eq!(
+        journal.read(|cursor| cursor.detached.clone())?,
+        [(1, 7)].into()
+    );
+    assert_eq!(journal.deliver_next(1, &mirror)?, Step::Detached(7));
+    assert_eq!(mirror.inner.attempts(), 0);
+    assert_eq!(next_sequence(&journal), 11);
+    assert_eq!(journal.deliver_next(0, &primary)?, Step::Delivered(9));
+    assert_eq!(
+        journal.outbox.entries(8)?.len(),
+        3,
+        "unrecorded media stays"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_one_watcher_publishes_a_rendition() -> Result<()> {
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let args = signed_args(tmp.path(), "main");
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let other = signed_args(tmp.path(), "other");
+    let other = PublicationOptions::new(&other)?;
+    let lease = journal.try_rendition_lease(&options.rendition)?;
+    assert!(lease.is_some());
+    assert!(journal.try_rendition_lease(&options.rendition)?.is_none());
+    assert!(journal.try_rendition_lease(&other.rendition)?.is_some());
+    drop(lease);
+    assert!(journal.try_rendition_lease(&options.rendition)?.is_some());
+    Ok(())
+}
+
+/// While Torii restarts, a proxy can answer 404 or send a page with a success status. A wrong
+/// address does the same, so this costs a publisher that never reached the operator no time.
+#[test]
+fn an_operator_that_has_accepted_media_may_be_away_behind_its_proxy() -> Result<()> {
+    struct Proxied<'a> {
+        operator: &'a Operator<'a>,
+        away: std::ops::Range<usize>,
+        /// It goes away after its answer to the first request of a fragment.
+        halfway: bool,
+        requests: AtomicUsize,
+    }
+    impl PublicationSink for Proxied<'_> {
+        fn publish(
+            &self,
+            request: DaIngestRequest,
+            before_send: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
+        ) -> Result<PublishedPin> {
+            let number = self.requests.fetch_add(1, Ordering::SeqCst);
+            if !self.away.contains(&number) {
+                return self.operator.publish(request, before_send);
+            }
+            if self.halfway {
+                self.operator.inner.answer(request, before_send)?;
+            }
+            let origin = "https://operator.example.org".to_owned();
+            Err(if number % 2 == 0 {
+                DaIngestFailure::Refused {
+                    origin,
+                    status: reqwest::StatusCode::NOT_FOUND,
+                    reason: "no route".into(),
+                }
+            } else {
+                DaIngestFailure::Foreign {
+                    origin,
+                    reason: "Back soon".into(),
+                }
+            }
+            .into())
+        }
+    }
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let [primary, mirror] = [55, 56].map(|seed| Operator::new(seed, &config));
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let anchors = DriftAnchors::new(0)?;
+    let sign = |name: &str| -> Result<()> {
+        let source = tmp.path().join(name);
+        fs::write(&source, name)?;
+        let signed = journal.sign(&source, &layout, &options, &config, &anchors)?;
+        assert!(signed.is_ok());
+        Ok(())
+    };
+    // Run one worker, as one start of the publisher does, until it has sent `count` notices.
+    let notices = |index, operator, away, halfway, count: usize| -> Result<Vec<Notice>> {
+        let sink = Proxied {
+            operator,
+            away,
+            halfway,
+            requests: AtomicUsize::new(0),
+        };
+        let bell = Bell::default();
+        let (sender, inbox) = channel();
+        let poll = Duration::from_millis(10);
+        let heard: Vec<_> = thread::scope(|scope| {
+            scope.spawn(|| run_worker(&journal, index, &sink, poll, &bell, &sender));
+            let heard = (0..count)
+                .map(|_| inbox.recv_timeout(Duration::from_secs(30)))
+                .collect();
+            bell.stop();
+            heard
+        });
+        heard.into_iter().map(|notice| Ok(notice?)).collect()
+    };
+    sign("001.m4s")?;
+    sign("002.m4s")?;
+    let heard = notices(0, &primary, 1..3, false, 3)?;
+    let [
+        Notice::Retrying(0, page),
+        Notice::Retrying(0, status),
+        Notice::Recovered(0, _),
+    ] = heard.as_slice()
+    else {
+        panic!("unexpected notices {heard:?}");
+    };
+    assert!(page.contains("Back soon") && status.contains("404"));
+    // The journal knows after a restart that this operator has accepted media.
+    sign("003.m4s")?;
+    let heard = notices(0, &primary, 0..1, false, 2)?;
+    assert!(
+        matches!(
+            heard.as_slice(),
+            [Notice::Retrying(0, _), Notice::Recovered(0, _)]
+        ),
+        "{heard:?}"
+    );
+    assert_eq!(primary.delivered(), [7, 8, 9]);
+    let heard = notices(1, &mirror, 0..1, false, 1)?;
+    assert!(
+        matches!(heard.as_slice(), [Notice::Stopped(1, _)]),
+        "{heard:?}"
+    );
+    assert_eq!(mirror.inner.attempts(), 0);
+    // A signed answer to its first request proves the address as well.
+    let heard = notices(1, &mirror, 0..1, true, 2)?;
+    assert!(
+        matches!(
+            heard.as_slice(),
+            [Notice::Retrying(1, _), Notice::Recovered(1, _)]
+        ),
+        "{heard:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_full_local_disk_is_not_blamed_on_the_operator() -> Result<()> {
+    struct FullDisk;
+    impl PublicationSink for FullDisk {
+        fn publish(
+            &self,
+            _: DaIngestRequest,
+            _: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
+        ) -> Result<PublishedPin> {
+            Err(eyre::Report::new(std::io::Error::from(
+                std::io::ErrorKind::StorageFull,
+            )))
+        }
+    }
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let [primary, mirror] = [61, 62].map(|seed| Operator::new(seed, &config));
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let source = tmp.path().join("001.m4s");
+    fs::write(&source, b"live media")?;
+    let anchors = DriftAnchors::new(0)?;
+    assert!(
+        journal
+            .sign(&source, &layout, &options, &config, &anchors)?
+            .is_ok()
+    );
+    let (sender, inbox) = channel();
+    let bell = Bell::default();
+    run_worker(
+        &journal,
+        0,
+        &FullDisk,
+        Duration::from_millis(1),
+        &bell,
+        &sender,
+    );
+    assert!(matches!(inbox.try_recv()?, Notice::Local(_)));
+    Ok(())
+}
+
+#[test]
+fn a_worker_outlasts_an_outage_and_stops_after_a_refusal() -> Result<()> {
+    struct Refusing;
+    impl PublicationSink for Refusing {
+        fn publish(
+            &self,
+            _: DaIngestRequest,
+            _: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
+        ) -> Result<PublishedPin> {
+            Err(DaIngestFailure::Refused {
+                origin: "https://operator.example.org".into(),
+                status: reqwest::StatusCode::CONFLICT,
+                reason: "the source retention has expired".into(),
+            }
+            .into())
+        }
+    }
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let [primary, mirror] = [51, 52].map(|seed| Operator::new(seed, &config));
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let args = mirrored_args(tmp.path(), "main", &primary.inner, &mirror.inner);
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let source = tmp.path().join("001.m4s");
+    fs::write(&source, b"live media")?;
+    assert!(
+        journal
+            .sign(&source, &layout, &options, &config, &DriftAnchors::new(0)?)?
+            .is_ok()
+    );
+    primary.set_down(true);
+    let bell = Bell::default();
+    let (sender, inbox) = channel();
+    let poll = Duration::from_millis(10);
+    let limit = Duration::from_secs(30);
+    thread::scope(|scope| -> Result<()> {
+        // The worker threads end with the bell even if an assertion fails first.
+        struct Stop<'a>(&'a Bell);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.stop();
+            }
+        }
+        let _stop = Stop(&bell);
+        let sinks: [&dyn PublicationSink; 2] = [&primary, &Refusing];
+        for (index, sink) in (0..).zip(sinks) {
+            let (journal, bell, sender) = (&journal, &bell, sender.clone());
+            scope.spawn(move || run_worker(journal, index, sink, poll, bell, &sender));
+        }
+        let mut stopped = None;
+        let mut retrying = false;
+        while stopped.is_none() || !retrying {
+            match inbox.recv_timeout(limit)? {
+                Notice::Retrying(0, reason) => {
+                    assert!(reason.contains("connection refused"));
+                    retrying = true;
+                }
+                Notice::Stopped(1, report) => stopped = Some(format!("{report:#}")),
+                other => panic!("unexpected notice {other:?}"),
+            }
+        }
+        assert!(stopped.unwrap().contains("retention has expired"));
+        primary.set_down(false);
+        assert!(matches!(
+            inbox.recv_timeout(limit)?,
+            Notice::Recovered(0, _)
+        ));
+        Ok(())
+    })?;
+    assert_eq!(primary.delivered(), [7]);
+    assert!(primary.inner.attempts() >= 2);
+    assert!(journal.read(|cursor| {
+        let progress = &cursor.backlog[&7];
+        progress.captured(0).is_some() && progress.captured(1).is_none()
+    })?);
+    Ok(())
+}
+
+#[test]
+fn every_envelope_signs_the_initialization_segment() -> Result<()> {
+    let tmp = tempdir();
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let config = crate::fallback_config();
+    let source = tmp.path().join("0001.m4s");
+    fs::write(&source, b"media")?;
+    let init = tmp.path().join("init.mp4");
+    let mut args = signed_args(tmp.path(), "main");
+    args.init_segment = Some(init.clone());
+    // The encoder may start after the watcher, but the first fragment needs the segment.
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    assert!(process(&journal, &source, &layout, &options, &config).is_err());
+    fs::write(&init, b"not a movie header")?;
+    assert!(process(&journal, &source, &layout, &options, &config).is_err());
+    assert_eq!(next_sequence(&journal), 7);
+    let bytes = b"\0\0\0\x10ftypcmfc\0\0\0\0";
+    fs::write(&init, bytes)?;
+    let summary = process(&journal, &source, &layout, &options, &config)?.unwrap();
+    let envelope: TaikaiSegmentEnvelopeV1 =
+        norito::decode_canonical(&fs::read(&summary.bundle.envelope_out)?)?;
+    let entry = envelope
+        .metadata
+        .items
+        .iter()
+        .find(|item| item.key == META_TAIKAI_INIT_SEGMENT)
+        .unwrap();
+    assert_eq!(entry.value, bytes);
+    Ok(())
+}
+
+#[test]
+fn a_crash_between_the_outbox_and_the_cursor_leaves_the_sequence_free() -> Result<()> {
+    let tmp = tempdir();
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let config = crate::fallback_config();
+    let source = tmp.path().join("0001.m4s");
+    fs::write(&source, b"media")?;
+    let args = signed_args(tmp.path(), "main");
+    let options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    // An unnamed outbox entry and the largest leftovers a killed writer can leave.
+    let orphan = PublisherJournal::outbox_name(7);
+    journal
+        .outbox
+        .write_atomic(&orphan, b"never assigned", PublishMode::CreateNew)?;
+    #[cfg(unix)]
+    for number in 0..16 {
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(
+                journal
+                    .staging
+                    .path()
+                    .join(format!(".iroha-fs-1-{number}.tmp")),
+            )?
+            .write_all(b"partial")?;
+    }
+    drop(journal);
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    assert!(journal.outbox.entries(8)?.is_empty());
+    assert_eq!(journal.staging.entries(17)?, [STATE_LOCK]);
+    assert_eq!(next_sequence(&journal), 7);
+    let summary = process(&journal, &source, &layout, &options, &config)?.unwrap();
+    assert_eq!(summary.da_sequence, 7);
     Ok(())
 }
 
@@ -1051,16 +1997,7 @@ fn mirrors_resume_only_the_unfinished_operator_and_preserve_primary_evidence() -
 fn interrupted_pin_and_output_recovery_reuses_exact_witness_and_one_summary_slot() -> Result<()> {
     let tmp = tempdir();
     let config = crate::fallback_config();
-    let sink = InterruptedPublication {
-        operator: iroha_crypto::KeyPair::try_from_seed(
-            vec![0x61; 32],
-            iroha_crypto::Algorithm::Ed25519,
-        )?,
-        config: &config,
-        attempts: Default::default(),
-        original: Default::default(),
-        witnessed: Default::default(),
-    };
+    let sink = InterruptedPublication::new(0x61, &config);
     let source = tmp.path().join("001.m4s");
     let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
     let outputs = layout.allocate_paths(&source, 42, 7);
@@ -1070,22 +2007,20 @@ fn interrupted_pin_and_output_recovery_reuses_exact_witness_and_one_summary_slot
     args.publish_da = true;
     args.operator_public_key = Some(sink.operator.public_key().clone());
     args.da_journal_dir = Some(tmp.path().join("state"));
-    args.summary_out = Some(log_path.clone());
     let options = PublicationOptions::new(&args)?;
     let attempt_at = |source: &Path, layout: &IngestOutputLayout| -> Result<IngestSummary> {
         let journal = PublisherJournal::open(&options, &config, layout)?;
         let mut log = IngestSummaryLog::create(&log_path)?;
-        journal
-            .process(
-                source,
-                layout,
-                &options,
-                &config,
-                &[&sink],
-                &DriftAnchors::new(0)?,
-                Some(&mut log),
-            )?
-            .ok_or_else(|| eyre!("missing pending entry"))
+        publish(
+            &journal,
+            source,
+            layout,
+            &options,
+            &config,
+            &[&sink],
+            Some(&mut log),
+        )?
+        .ok_or_else(|| eyre!("missing signed fragment"))
     };
     let attempt = || attempt_at(&source, &layout);
     fs::write(&source, b"original media")?;
@@ -1107,32 +2042,37 @@ fn interrupted_pin_and_output_recovery_reuses_exact_witness_and_one_summary_slot
             .contains("final reply lost")
     );
     fs::remove_file(&source)?;
-    fs::create_dir(&paths.receipt_json)?;
+    let (receipt, _) = layout.operator_paths(&outputs.slug, 0);
+    fs::create_dir(&receipt)?;
     assert!(attempt().is_err());
-    assert_eq!(sink.attempts.get(), 3);
+    assert_eq!(sink.attempts(), 3);
     let journal = PublisherJournal::open(&options, &config, &layout)?;
     let committed = journal.dir.read(CURSOR, MAX_CURSOR_BYTES)?;
-    let saved: Cursor = norito::decode_canonical(&committed)?;
-    assert_eq!(saved.next_da_sequence, 7);
-    let mut pending = saved.pending.unwrap();
-    assert_eq!(pending.completed.len(), 1);
-    pending
-        .request
-        .pin_scope_signatures
-        .push(pending.completed[0].witness.clone());
-    assert_eq!(
-        norito::to_bytes(&pending.request)?,
-        *sink.witnessed.borrow()
-    );
+    let entry = journal
+        .outbox
+        .read(PublisherJournal::outbox_name(7), MAX_FRAGMENT_BYTES)?;
+    assert_eq!(next_sequence(&journal), 8);
     assert!(fs::read(&log_path)?.is_empty());
-    fs::remove_dir(&paths.receipt_json)?;
+    fs::remove_dir(&receipt)?;
     fs::write(&outputs.car, b"partial CAR")?;
     fs::write(&paths.manifest_json, b"{}")?;
     fs::remove_file(&paths.manifest)?;
     fs::remove_file(&paths.request)?;
     let result = attempt()?;
     assert_eq!(result.sequence, 42);
-    assert_eq!(fs::read(&paths.request)?, *sink.witnessed.borrow());
+    assert_eq!(
+        sink.attempts(),
+        3,
+        "a saved acknowledgement needs no request"
+    );
+    let mut request: DaIngestRequest = norito::decode_canonical(&fs::read(&paths.request)?)?;
+    let [proof] = result.operators.as_slice() else {
+        panic!("expected one operator");
+    };
+    let pin: DaPinScopeAuthorizationV1 =
+        norito::decode_canonical(&fs::read(&proof.authorization)?)?;
+    request.pin_scope_signatures = pin.signatures;
+    assert_eq!(norito::to_bytes(&request)?, sink.witnessed());
     assert_eq!(fs::read(&outputs.car)?, car);
     assert_eq!(fs::read(&paths.manifest)?, manifest);
     let view: DaManifestV1 = json::from_slice(&fs::read(&paths.manifest_json)?)?;
@@ -1149,28 +2089,63 @@ fn interrupted_pin_and_output_recovery_reuses_exact_witness_and_one_summary_slot
         paths.manifest_json.to_str()
     );
     assert_eq!(item.get("payload").and_then(Value::as_str), source.to_str());
-    // A restarted encoder can rotate the entire input directory. The same
-    // artifact root may also be spelled differently on a later invocation.
+    // Stop at every point of the summary append. The reserved line is completed as it was,
+    // also when a restarted encoder rotated the input directory or the same artifact root is
+    // spelled differently.
     let rotated = tmp.path().join("rotated").join(source.file_name().unwrap());
     let reopened = IngestOutputLayout::new(Some(tmp.path().join(".").join("out")))?;
+    let interrupted = |before: &[u8]| -> Result<()> {
+        fs::write(&log_path, before)?;
+        let mut cursor: Cursor = norito::decode_canonical(&committed)?;
+        cursor.progress(7)?.summary = Some(ReservedSummary {
+            position: IngestSummaryLog::create(&log_path)?.position()?,
+            line: line.clone(),
+        });
+        journal
+            .dir
+            .write_atomic(CURSOR, &norito::to_bytes(&cursor)?, PublishMode::Replace)?;
+        journal.outbox.write_atomic(
+            PublisherJournal::outbox_name(7),
+            &entry,
+            PublishMode::Replace,
+        )?;
+        Ok(())
+    };
     for (end, input, output) in [
         (line.len() - 2, &rotated, &layout),
         (line.len(), &source, &reopened),
         (0, &rotated, &reopened),
     ] {
-        journal
-            .dir
-            .write_atomic(CURSOR, &committed, PublishMode::Replace)?;
+        interrupted(b"")?;
         fs::write(&log_path, &line[..end])?;
+        let journal = PublisherJournal::open(&options, &config, output)?;
+        assert!(
+            publish(&journal, input, output, &options, &config, &[&sink], None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--summary-out")
+        );
         let retry = attempt_at(input, output)?;
         assert_eq!(retry.da_sequence, 7);
         assert_eq!(retry.payload_path, source);
         assert_eq!(fs::read(&log_path)?, line);
     }
-    assert_eq!(sink.attempts.get(), 3);
-    let (_, final_state) = journal.locked_cursor()?;
-    assert!(final_state.pending.is_none());
-    assert_eq!(final_state.next_da_sequence, 8);
+    // The file with the reserved entry is gone. A new one gets the whole entry, also if it has
+    // the number of the old one, as an emptied file does.
+    for renamed in [true, false] {
+        interrupted(b"{}\n")?;
+        if renamed {
+            fs::rename(&log_path, tmp.path().join("removed.ndjson"))?;
+        } else {
+            fs::write(&log_path, b"")?;
+        }
+        assert_eq!(attempt_at(&source, &layout)?.da_sequence, 7);
+        assert_eq!(fs::read(&log_path)?, line);
+    }
+    assert_eq!(sink.attempts(), 3);
+    assert!(journal.read(|cursor| cursor.backlog.is_empty())?);
+    assert_eq!(next_sequence(&journal), 8);
     Ok(())
 }
 
@@ -1188,7 +2163,7 @@ fn vanished_discovery_never_consumes_a_nonce_and_missing_source_tree_can_resume(
     let options = PublicationOptions::new(&args)?;
     let journal = PublisherJournal::open(&options, &config, &layout)?;
     assert!(process(&journal, &source, &layout, &options, &config)?.is_none());
-    assert_eq!(journal.locked_cursor()?.1.next_da_sequence, 7);
+    assert_eq!(next_sequence(&journal), 7);
     let outputs = layout.allocate_paths(&source, 42, 7);
     fs::write(&source, b"immutable")?;
     fs::create_dir(&outputs.envelope)?;
@@ -1198,7 +2173,8 @@ fn vanished_discovery_never_consumes_a_nonce_and_missing_source_tree_can_resume(
     let mut context = crate::tests::test_context(CliOutputFormat::Json);
     args.run(&mut context)?;
     assert!(outputs.envelope.is_file());
-    assert_eq!(journal.locked_cursor()?.1.next_da_sequence, 8);
+    assert_eq!(next_sequence(&journal), 8);
+    assert!(journal.read(|cursor| cursor.backlog.is_empty())?);
     Ok(())
 }
 
@@ -1230,10 +2206,8 @@ fn summary_reservation_rejects_replacement_and_truncation_without_writing() -> R
         options.read(true).write(true);
         set_policy_no_follow(&mut options);
         let writer = options.open(&path)?;
-        assert_eq!(
-            iroha_fs::FileIdentity::of(&writer)?.local_parts(),
-            reserved.identity
-        );
+        let (kind, _, number) = iroha_fs::FileIdentity::of(&writer)?.local_parts();
+        assert_eq!((kind, number), reserved.file);
         writer.set_len(2)?;
     }
     #[cfg(not(windows))]
@@ -1245,7 +2219,96 @@ fn summary_reservation_rejects_replacement_and_truncation_without_writing() -> R
 }
 
 #[test]
-fn corrupt_or_misdirected_pending_publication_cannot_restart_the_da_sequence() -> Result<()> {
+fn a_cursor_with_a_long_backlog_can_be_read_again() -> Result<()> {
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let mut args = signed_args(tmp.path(), "main");
+    args.da_journal_dir = Some(tmp.path().join("journal"));
+    args.publish_da = true;
+    args.operator_public_key = Some(config.key_pair.public_key().clone());
+    for index in 0..MAX_MIRRORS {
+        let mirror = InterruptedPublication::new(u8::try_from(21 + index)?, &config);
+        args.mirror.push(format!(
+            "{}=https://backup-{index}.example.org",
+            mirror.operator.public_key()
+        ));
+    }
+    let options = PublicationOptions::new(&args)?;
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    // One operator lags behind one other or behind the largest possible number of others.
+    let (backlog, operators) = (u64::try_from(2 * MAX_BACKLOG)?, u32::try_from(MAX_MIRRORS)?);
+    for (waiting, operators) in [(1, 1), (32, 1), (backlog, 1), (backlog, operators)] {
+        let (lock, mut cursor) = journal.locked()?;
+        cursor.backlog = (0..waiting)
+            .map(|sequence| {
+                (
+                    sequence,
+                    Progress::new("main", sequence, 1).held_by(0..operators),
+                )
+            })
+            .collect();
+        journal.save(&lock, &cursor)?;
+        drop(lock);
+        let complete = journal.read(|saved| {
+            let entries = saved.backlog.values();
+            let all =
+                |progress: &&Progress| progress.held().map(|(index, _)| index).eq(0..operators);
+            entries.filter(all).count()
+        })?;
+        assert_eq!(u64::try_from(complete)?, waiting);
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_pins_require_distinct_ordered_operators_in_the_journal_scope() -> Result<()> {
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let primary = InterruptedPublication::new(21, &config);
+    let mirror = InterruptedPublication::new(22, &config);
+    let args = mirrored_args(tmp.path(), "main", &primary, &mirror);
+    let options = PublicationOptions::new(&args)?;
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let (lock, mut cursor) = journal.locked()?;
+    cursor
+        .backlog
+        .insert(7, Progress::new("main", 0, 1).held_by(0..2));
+    cursor.next_da_sequence = 8;
+    journal.save(&lock, &cursor)?;
+    drop(lock);
+    assert_eq!(journal.read(|saved| saved.backlog[&7].held().count())?, 2);
+
+    // Recovery must reject the cursor before reconciling any unreferenced outbox entries.
+    let orphan = PublisherJournal::outbox_name(8);
+    journal
+        .outbox
+        .write_atomic(&orphan, b"pending", PublishMode::CreateNew)?;
+    for indices in [[0, 0], [1, 0], [0, 2]] {
+        cursor.progress(7)?.overwrite_stored_indices(&indices);
+        let bytes = norito::to_bytes(&cursor)?;
+        journal
+            .dir
+            .write_atomic(CURSOR, &bytes, PublishMode::Replace)?;
+        let Err(error) = PublisherJournal::open(&options, &config, &layout) else {
+            panic!("invalid operator indices {indices:?} must prevent recovery");
+        };
+        assert!(
+            error.to_string().contains("operator indices"),
+            "{indices:?}: {error}"
+        );
+        assert_eq!(
+            journal.dir.read(CURSOR, MAX_CURSOR_BYTES)?.as_slice(),
+            bytes
+        );
+        assert_eq!(journal.outbox.read(&orphan, 7)?.as_slice(), b"pending");
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_or_misdirected_publication_state_cannot_restart_the_da_sequence() -> Result<()> {
     let tmp = tempdir();
     let config = crate::fallback_config();
     let source = tmp.path().join("0001.m4s");
@@ -1257,33 +2320,51 @@ fn corrupt_or_misdirected_pending_publication_cannot_restart_the_da_sequence() -
     let bad = PublicationOptions::new(&args)?;
     let journal = PublisherJournal::open(&bad, &config, &layout)?;
     assert!(process(&journal, &source, &layout, &bad, &config).is_err());
-    assert!(journal.locked_cursor()?.1.pending.is_none());
+    assert_eq!(next_sequence(&journal), 7);
     args.first_segment_pts = 0;
     let options = PublicationOptions::new(&args)?;
     let blocked = layout.allocate_paths(&source, 42, 7).car;
     fs::create_dir(&blocked)?;
     assert!(process(&journal, &source, &layout, &options, &config).is_err());
-    let saved = journal.dir.read(CURSOR, MAX_CURSOR_BYTES)?;
     let other = IngestOutputLayout::new(Some(tmp.path().join("other")))?;
     let wrong = PublisherJournal::open(&options, &config, &other)?;
     assert!(process(&wrong, &source, &other, &options, &config).is_err());
     assert!(!other.allocate_paths(&source, 42, 7).car.exists());
     fs::remove_dir(&blocked)?;
-    let damaged = &saved[..saved.len() / 2];
-    journal
-        .dir
-        .write_atomic(CURSOR, damaged, PublishMode::Replace)?;
-    assert!(journal.resume(&options).is_err());
-    assert!(process(&journal, &source, &layout, &options, &config).is_err());
-    assert_eq!(
-        journal.dir.read(CURSOR, MAX_CURSOR_BYTES)?.as_slice(),
-        damaged
-    );
-    journal
-        .dir
-        .write_atomic(CURSOR, &saved, PublishMode::Replace)?;
+    // Neither the shared state nor a signed fragment is ever rebuilt from guesses.
+    let entry = PublisherJournal::outbox_name(7);
+    for (dir, name, limit) in [
+        (&journal.dir, CURSOR, MAX_CURSOR_BYTES),
+        (&journal.outbox, entry.as_str(), MAX_FRAGMENT_BYTES),
+    ] {
+        let saved = dir.read(name, limit)?;
+        let damaged = &saved[..saved.len() / 2];
+        dir.write_atomic(name, damaged, PublishMode::Replace)?;
+        assert!(process(&journal, &source, &layout, &options, &config).is_err());
+        assert_eq!(dir.read(name, limit)?.as_slice(), damaged);
+        dir.write_atomic(name, &saved, PublishMode::Replace)?;
+    }
     let recovered = process(&journal, &source, &layout, &options, &config)?.unwrap();
     assert_eq!(recovered.da_sequence, 7);
-    assert_eq!(journal.locked_cursor()?.1.next_da_sequence, 8);
+    assert_eq!(next_sequence(&journal), 8);
     Ok(())
+}
+
+#[test]
+fn small_fragments_get_small_shards() {
+    for (payload, expected) in [
+        (0, 16 * 1024),
+        (26_112, 16 * 1024),
+        (10 * 16 * 1024, 16 * 1024),
+        (10 * 16 * 1024 + 1, 32 * 1024),
+        (816_000, 128 * 1024),
+        (64 << 20, 256 * 1024),
+    ] {
+        assert_eq!(shard_bytes(payload, 10), expected, "{payload}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = signed_args(dir.path(), "video");
+    assert_eq!(args.da_chunk_size, Some(1024));
+    args.da_chunk_size = None;
+    assert_eq!(build_da_ingest_opts(&args).unwrap().chunk_size, 256 * 1024);
 }

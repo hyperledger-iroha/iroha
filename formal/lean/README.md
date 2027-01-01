@@ -678,8 +678,8 @@ debug assertions enabled.
 | `restore_round`'s view write, `record_vote` re-sign and `build_timeout` rebuild | After a restart inside a height the restored lock's view never exceeds the restored view, for every record and every prior view: `resume_view` is a maximum that includes the lock view and the view write only raises the view. So the whole-trace signing theorem applies from a restored entry with no bound premise: every post-restart trace extends the durable pre-crash prefix to one history that follows the signer rule. The re-sent recorded Prepare takes `record_vote`'s cached branch: at the call the record is installed, the phase is Prepare and the candidate is the kept reservation at the restored view, because `restore_round` runs at view zero. The rebuilt Timeout carries the recorded view and certificate and is requested with the original's preimage arguments, except possibly the key slot. The two generated programs read one record: that identification is checked by the translator, not proved, and the record still has to summarise the durable prefix (`RestartSigning.Summarises`, a store premise). The calls `restore_round` makes after the restoration writes (`propose`, `pool_insert`, `timeout_insert`, `try_commit`) are mapped to trace steps, not compiled at that call site. See `CompiledRestoreView.restored_inv`, `restore_vote`, `rebuilt_built`, `rebuilt_preimage`, `RestoredViewInvariant.restored_follows`, `entered_restored_follows` and `RestoredViewInvariantWitness.fourValidators`. |
 | `on_qc` (PrepareQC arm), `on_timeout`, `on_tc`, `verify_qc_cached` and `verify_tc_cached` | When `on_qc`'s own body replaces the lock, the certificate is a PrepareQC of the current height, the Core is not awaiting, the new lock's view is strictly above the old one, and on the wire route the cached verifier returned true. The rule is about that store, not the whole call: `try_commit` after the store can enter the next height, which clears the lock. A true result from either cached verifier is a cache hit or a verifier call that returned `Ok`; after the `enter_height` reset a hit traces to an earlier guarded insert in the same height, including the `restore_round` inserts and a TC's high PrepareQC. With the verifier contracts below, a lock store on the wire, timeout, TC or formed route gives the honest-member PrepareQC that `HonestMemberRules.learned` asks for; the cache may also hold certificates of other heights, and the stored QC's height is the call's `Core.height` by the compiled height check (that this is the run's height is an observation). See `CompiledLearn.lock_rule`, `timeout_learned`, `onTc_enters`, `CompiledCertCache.verifyQc_true`, `verifyQc_accepted`, `covered_run` and `CompiledJustify.learned`. |
 | `on_proposal`, `check_justify`, `accept_proposal` and `justify_defect` | At view `w + 1`, a Prepare for an accepted proposal has a verified TC for view `w`. Without an exclusion, the value follows that TC’s high if present. With an exclusion, the second TC must match the context, cover the high QC’s view, be no newer than the preceding TC, and have an absent or different high block. `CompiledJustify.WitnessCall` observes the second verifier against the cache returned by the first. `justified_general` derives the disjunction in `HonestMemberRules.justified` using cache coverage, digest binding, the Core height and the verifier contracts. These contracts are derived below under the signature origin and verifier observations. See `CompiledJustify.accepted`, `justified_value`, `exclusionChecked`, `TcContract.sound`, `Example.justified_example` and `Example.fresh4_accepted`. |
-| `propose`, `try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`, `send_proposal` and `resend_recorded_proposal` | At view zero there is no TC. In later views the plain branch binds the preceding TC's high when present (`CompiledOwnProposal.own_rule`). On a fresh override, `authoredAttachments` checks the contrary slot at reservation. `authored_override_sent` and `override_justified` use the two sound heads and establish the honest override. The local admission and execution path receives no expected result from the previous high. The original signature commits to both attachments. The MIR inventories cover callers, writes and clones. The frame and verifier observations are assumptions of the projection. |
-| `request_build`, `retry_excluded_high`, `build_tick`, `wait_for_work`, `on_payload_built`, `on_control_witness_built`, `on_payload_ready`, `reset_view`, `advance_to`, `on_verified_tc`, `enter_height`, `restore_round`, `put_body`, `on_body` and `prune_bodies` | Only round entry and a qualified retry can start a build from idle (`CompiledBuildState.busy_created`). At a positive view, the previous timeout certificate either has no high PrepareQC or permits an exclusion. A newer certificate can replace it while the Core awaits height entry (`reach_inv`, `gate_of_reach`). The retry requires a pending re-proposal, an idle builder, the elapsed fetch delay, the requested hash and a contrary timeout certificate (`retry_allowed`). Authoring checks the current alternate again before proposing. The build proof treats certificate contents as observations and leaves authentication to the verifier. Both insertions into `Core.blocks` recompute the body hash (`storeReach_keyed`). A deferred authoring wait keeps its original wake time (`step_waiting`) and ends on the first delivered tick at or after the deadline (`deferred_wait_bounded`). The deadline adds the smaller of `payload_retry_interval` and `LocalParams.build_timeout` to the current time with saturation. The new request's outcome remains open. The translator checks the writer inventory and that the only caller of `restore_round` resets the view first. Run `python3 scripts/formal/sumeragi_build_state_mir.py --check`. |
+| `propose`, `try_repropose`, `request_authoring`, `on_payload_authored`, `propose_block`, `send_proposal` and `resend_recorded_proposal` | At view zero there is no TC. In later views the plain branch binds the preceding TC's high when present (`CompiledOwnProposal.own_rule`). On a fresh override, `authoredAttachments` checks the contrary slot at reservation. `authored_override_sent` and `override_justified` use the two sound heads and establish the honest override. The local admission and execution path receives no expected result from the previous high. The original signature commits to both attachments. The MIR inventories cover callers, writes and clones. The frame and verifier observations are assumptions of the projection. `request_authoring` passes the original payload borrow and no Core reference to [`Crypto::hash_payload`](#signed-rs16-payload-availability-darbc). |
+| `aim_proposal`, `request_build`, `retry_excluded_high`, `build_tick`, `wait_for_work`, `on_payload_built`, `on_control_witness_built`, `on_payload_ready`, `reset_view`, `advance_to`, `on_verified_tc`, `enter_height`, `restore_round`, `put_body`, `on_body` and `prune_bodies` | Only round entry and a qualified retry can start a build from idle (`CompiledBuildState.busy_created`). A timing hint can retime a scheduled build. It leaves an outstanding request and the wakeup of an `IdleWait` unchanged (`step_waiting`). At a positive view, the previous timeout certificate either has no high PrepareQC or permits an exclusion. A newer certificate can replace it while the Core awaits height entry (`reach_inv`, `gate_of_reach`). The retry requires a pending re-proposal, an idle builder, the elapsed fetch delay, the requested hash and a contrary timeout certificate (`retry_allowed`). Authoring checks the current alternate again before proposing. The build proof treats certificate contents as observations and leaves authentication to the verifier. Both insertions into `Core.blocks` recompute the body hash (`storeReach_keyed`). A deferred authoring wait keeps its original wake time (`step_waiting`) and ends on the first delivered tick at or after the deadline (`deferred_wait_bounded`). The deadline adds the smaller of `payload_retry_interval` and `LocalParams.build_timeout` to the current time with saturation. The new request's outcome remains open. The translator checks the writer inventory and that the only caller of `restore_round` resets the view first. Run `python3 scripts/formal/sumeragi_build_state_mir.py --check`. |
 | `Verifier::verify_qc`, `key`, `verify_commit_qc`, `verify_tc_inner`, `verify_tc`, `verify_tc_with_verified_high_qc`, `TimeoutCert::max_hq`, `form_tc`, `try_form_tc` and `verify_timeout` | `verify_qc` returns `Ok` exactly when the instance, epoch and epoch context match, the bitmap is well formed, it selects exactly a quorum of committee keys, and the backend accepted the aggregate over those keys and the vote preimage of the certificate's fields (the kind is bound through the preimage); for a committee of at most 1024 that is the model verifier of the certificate's packet. An `Ok` from `verify_tc_inner` gives an exact quorum of strictly increasing signer indices in range, reported views bounded by the certificate's view, an attached certificate present exactly when a view is reported, of Prepare kind and of the certificate's height at the highest reported view, and, with `check_high_qc`, accepted by `verify_qc`. From these the two contracts of the rows above are built (`VerifierContracts.qcContract`, `tcContract`), so `learned` and `justified` hold with no verifier hypothesis. A certificate that `try_form_tc` forms from a pool reached by the compiled writers of `Core.timeouts` (`on_timeout`, `sign_timeout` and `restore_round`, from the fresh pool of `enter_height` or `Core::blank`) is sound in the same sense, and every certificate that reaches `on_verified_tc` (from `on_tc`, `check_justify` or `try_form_tc`, the only callers) has its attached QC at a view not above its own. The pool property is stated over reachable pools because `on_timeout` does not re-run `verify_qc` on a carried QC that equals the lock or is in the certificate cache (`CompiledTimeoutPoolWitness.gate_not_pooled`); those routes rest on the lock's and the cache's soundness. What remains is stated in `QcSetting` and `TcSetting`: the verifier and committee of each height, the backend's verdicts as observations, the two signature-origin premises (aggregate vote signatures and timeout signatures), the single timeout-signature origin premise for a formed certificate, that logged signings are history events, the premises of the timeout pool's writer steps (`CompiledTimeoutPool.PoolStep`: the lock's soundness and the cache's height at `on_timeout`'s carried-QC test, the own and restored timeouts' carried QCs, and the restored timeout's durable origin), that `tc.view + 1` does not overflow, and the bytes of `tmo_preimage`, whose encoder is not compiled. See `CompiledVerifier.verifyQc_ok_iff`, `verifyQc_ok_iff_route`, `CompiledTcVerifier.quorum`, `bounded`, `upper`, `attained`, `highKind`, `highOk`, `VerifierContracts.learned`, `justified`, `tc_sound`, `CompiledFormTc.formed`, `CompiledTimeoutPool.formedReach`, `reach_ok`, `TcRouteBound.verifiedTc_sound`, `verifiedTc_formed`, `VerifierContractsWitness.learned_witness`, `justified_witness`, `CompiledFormTcWitness.formed_sound` and `CompiledTimeoutPoolWitness.formed_step`. |
 | `HonestMemberRules` from the compiled runs, the callers of `Core::sign`, and the writers of the vote pool | If every honest key's history is the stream of a compiled run at one height (for every `N`, an evidenced trace from a compiled entry agrees with it below `N`), the three honest-member rules hold: the key follows the signer rule, every learn event has an honest-member PrepareQC, and every Prepare above view zero has an honest-member timeout certificate of the view below whose PrepareQC, if any, carries the same value. The entry is the compiled fresh entry, the compiled restored entry after a crash of such a run (restarts nest; the events before the crash use that run's own evidence), or a general entry with the premises of `follows'`. Each learn stretch carries its `on_qc` call and route, each Prepare stretch its held proposal; the evidence is recovered from an event index. The two generated programs for `on_qc` agree on every input. Certificate soundness inside the evidence (cache, entered and formed TCs, pool steps, the lock and timeout reservations) is derived by one induction; the timeout pool is the compiled `Reach`, a TC route's view bound is derived, and the lock's kind comes from the storing `on_qc` call or the restored record. A safety record that the compiled `decode` returned and `record_matches_tip` accepted supplies, with the verifier's `Ok` on each certificate, the restored lock, the restored reservation and rebuilt timeout (whose height is the compiled `build_timeout` result's), the restored `high_tc`, the resent proposal's justification, and `restore_round`'s cache insertions, including the record's parent CommitQC of the height below. Pool custody at a local QC formation is derived from the fresh vote pool of `enter_height` through `FormationReentry` steps. Every top-level agreement theorem is restated with the compiled history in place of the rules. The signing logs are defined from the histories, so `recorded` and `timeoutRecorded` hold by construction and the three signature-origin premises are stated against those logs: an accepted, reached signature under an honest committee key has its vote or timeout event in that key's history. This is the weakest origin premise any recorded log allows (`voteLog_largest`); it combines unforgeability with the statement that an honest key signs a `TAG_SIG` vote or timeout preimage only at a compiled site that writes the event. Two translators support that and the pool inventory, and no Lean hypothesis cites either: one fails unless `Core::sign` is called exactly from `answer_probe`, `send_proposal`, `build_timeout` and `record_vote`, and `Signer`'s signing methods exactly from the listed sites, with distinct kind bytes after `TAG_SIG`; the other fails unless `Core.votes` is written only by `enter_height` (a fresh `Pools::new`), `advance_to` (the removal-only `retain_views`) and `pool_insert`, called from `restore_round`, `on_vote` and `cast_vote`. Key use outside `iroha_sumeragi` and overrides of `sign_prepare` or `sign_proposal` are not covered. The certificate cache may hold certificates of any height (the parent CommitQC that `check_parent` and `restore_round` insert, a QC seen during sync): only a certificate of the run's height must be sound, and a hit on one of the run's height is sound because the cache digest commits to the certificate's height (`Qc::digest` and `TimeoutCert::digest` hash the height after distinct tags). The height of each lookup comes from a compiled guard (`on_qc`'s, `verify_tc_cached`'s, `check_justify`'s and `on_timeout`'s height checks, and `verify_tc_inner`'s check of the attached QC's height) or is the observation that the call ran at the run's height. Still premises: digest binding and the digest's commitment to the height, that each cached lookup ran at the run's height, the bytes of `tmo_preimage` as a setting of `Base` (`TmoEncoder.TmoBase.toBase` supplies the compiled encoder), `tc.view + 1` not overflowing, the link between a verified TC and the trace's `on_qc` input, the own timeout step's `selected`, `asPooled` and the lock's view bound, and the restored timeout's `asPooled` and durable origin, as premises of `Ev` (each derived at a construction site from the compiled value flow and the run's position by `TimeoutPoolLinks.poolOwn'`, `recordedOwn'` and `poolRestored'`), that own and remote shares entering the vote pool were logged or verified (`FreshLogged`, `RetainedLogged`, `Remote`; derived at a construction site by `FormationReentry.Step.own'`, `Step.remote'` and `CompiledRules.FormedQc.ofCompiled`, except that a Prepare cache hit's retained signature is the one of its reservation's event), and the per-certificate observations of the restored-record row. One instance enters through the restored entry after a pre-crash run from the fresh entry, with the record whose evidence the restart witness builds. See `CompiledRules.rules`, `voteLog_recorded`, `timeoutLog_recorded`, `Ev.sound`, `CLock.sound`, `CLock.kind`, `FormedQc.held`, `toLock_changed`, `CompiledSafety.agreement`, `CompiledSignSitesProgram.coreSignSites`, `CompiledVotePoolWritersProgram.mutations`, `CompiledRulesWitness.run_witness`, `CompiledRulesWitness.hit_sound`, `CompiledRulesRestartWitness.cache_restored` and `CompiledRulesRestoredWitness.run_restored`. |
 | `sign_timeout`, `build_timeout`, `timeout_insert` and `restore_round`'s value flow into the timeout pool | The carried QC `sign_timeout` passes to `build_timeout` is the same-view reservation's QC, else the lock (`selected`); the vote `timeout_insert` receives is `build_timeout`'s result unchanged, with `Core.height`, the requested view, the carried QC and the member index (`asPooled`); `restore_round` inserts `build_timeout(me, t.view, t.high_pqc)` of the record's timeout only after `same_height(h0)`. At a `sign_timeout(w)` call that a trace step models, whose argument and lock read are the trace state's (observations), the lock's view is at most `w` (`Inv`, `site_ge`). A restored timeout's event is in the durable prefix of the key's history when the key restarted through `Entry.restored` on that record. The signing program's carried candidate is the projection of the compiled carried QC. See `CompiledTimeoutLink.ownCarried_selected`, `own_pooled`, `restored_pooled`, `TimeoutAtV.lockView`, `restored_durable`, `own_step`, `own_recorded`, `TimeoutPoolLinks.carry_proj`, `TimeoutAt.lockView`, `RestartRead.toDurable`, `poolOwn'`, `recordedOwn'`, `poolRestored'` and `TimeoutPoolLinksWitness.pool_own'`, `pool_restored'`. |
@@ -967,7 +967,7 @@ site has a verdict with a class and its Lean theorems in
 `formal/lean/Sumeragi`. A verdict that rests on a MIR shape (that two
 lengths are the same vector's, that operands are constants, which programs
 read an item) is re-established at each of its sites. The table lists 220
-sites in 800 items read by the 40 reducer programs and 2 sites in 14
+sites in 806 items read by the 40 reducer programs and 2 sites in 14
 `iroha_core` items read by the node translators, and no site is without a
 verdict. After that work:
 
@@ -1002,7 +1002,7 @@ verdict. After that work:
   gate are identical (`ProfileSites.release_entryOps`), but those theorems are
   not restated over the release gate.
 * Read only for a syntactic fact (`syntactic-read`):
-  `PayloadAuthoring::prepare`'s table arithmetic (author.rs:146–175). Its
+  `PayloadAuthoring::prepare`'s table arithmetic (author.rs:146, 174–175, 181, 183). Its
   only reader, the sign-site translator, takes from it the signing call
   and the provenance of the signed bytes and executes none of it. The
   release build's MIR differs at these sites only by the `assert`
@@ -1194,6 +1194,11 @@ ready, that same head advances if the new store call succeeds. The executor
 thread processes its received operations
 in order while its gate and completion channel remain open. The global worker
 proof below derives all three replies from the executor and store models.
+After a successful publication the thread first sends the clock floor of the
+next block, a scheduling hint. `CommitWorker.messages_replies` proves that the
+replies and their order are those of the plain sequence, and `hint_iff` that
+only a published head sends a floor, for the height after it. A reply needs
+the executor's answer about the floor to return.
 
 `AppliedNotice.accepted` checks the next applied height without wraparound,
 the header hash and height, and commitment at the tip or its immediate parent.
@@ -1333,18 +1338,45 @@ retry, successful primitive operations and delivery to a receptive Core.
   projection as measuring during append. The proof assumes attachment
   preserves that projection and a shared pointer identifies one immutable
   frame. Metered, ineligible and unrelated frames use the original projection.
+  `SealBound.original_from_install` characterizes the additional evidence for
+  the ordered input root and routing context. Both the ordinary and staged
+  installations check the proposal on the same exclusive borrow. That check can
+  read the input root and routing hash from the owner's private cells, filled by
+  the static checks of the same borrow. `inputVerdict_exact` proves that the
+  verdict stays the one of the full traversal. The seal
+  must retain the certificate-free attachment, and the lookup immediately
+  before certification must return the witness measurement under the current
+  cap and meters. Clone and mutable access discard that attachment.
+  `certify_invalidated` shows that remeasurement can supply a wire identity
+  while leaving the original-input bit clear.
+  `certify_skipInputs_iff` also requires the same certified allocation,
+  eligible wire lookup, unmerged external inputs and an unmetered root
+  without a layout guard or prepaid validation. The correspondence relies
+  on stable memoized external intent hashes and the fixed routing codec on
+  this domain. `appendCommitments_exact` keeps all auxiliary checks live.
+  `validate_without_preparation` proves equality of the complete validation
+  result, including preimage refusals and a separate later wire lookup.
   `KuraAppend.restageIdentity_iff` characterizes when repeating prepare can
   keep a successful append measurement. The slot must retain the same key
   and allocation, and the eligible prepare must agree with its receipt.
   `restageIdentity_sound` traces that receipt to a fresh successful write
   of the same frame under the original QC's block hash. An already stored
   answer cannot create a receipt. Publication still checks durable custody.
+  Forward preparation can submit the certified allocation to the parent
+  cache before staging. This leaves the staged key, owner, reply, State
+  visibility and notifications unchanged. Each decoder mode needs its own
+  successful strict check. A reader independently obtains the durable source,
+  checks funding and registry identity, and compares the entire image including
+  the certificate. Reusing the published graph requires the same allocation.
+  A miss uses the original decoder. `ExecutorPrepare` leaves cache scheduling
+  and retained charges outside the model. Progress assumes that a reader
+  waiting for an in-flight check returns.
   `KuraAppend.appendOutputMerkle_exact` proves that append may reuse the output
   Merkle check from the eligible receipt. Witness verification establishes
   validity of every cached leaf and internal node (`PreparedIdentity.nodes`),
   and certificate attachment preserves the checked tree. Append still checks
-  proposal commitments and output structure and compares the certified input
-  and output commitments. Both unmetered paths read the input commitment from
+  output structure and compares the certified input and output commitments.
+  Both unmetered paths read the input commitment from
   the checked header root and entrypoint count. Metered append runs the full
   Merkle validator.
   `KuraAppend.SealBound` covers the seal-bound route of the output checks
@@ -1363,7 +1395,7 @@ retry, successful primitive operations and delivery to a receptive Core.
   attachment and still checks the State seal, World and captured witness.
   `validatedSealWith_receipt` covers the append-receipt revalidation.
   `verifyWitness_nodes` supplies `PreparedIdentity.nodes` on either route. The
-  laws assume a single seal mint after `set_execution_outputs` accepted the value
+  laws assume a single seal mint after the output setter accepted the value
   under write-once limits, and checks that read only certificate-free wire
   values. The driver checks pin the block-start capacity capture and both C10
   helpers. When a signed runtime foundation selects lifecycle output,
@@ -1403,6 +1435,48 @@ the execution commitment and the certificate on the staged block. The disk
 adapter receives that checked frame. A concurrent append can move the disk
 lookup onto the retry path even while the outer check selected a fresh append.
 
+The driver source check follows `install_source_outputs` into both setters.
+The staged setter joins indexed leaf construction with validation of the
+actual rows, policy and limits. Lending a projection requires the original
+collections, all slots and the checked tree cache. Missing transcript storage
+can retain the validated tree and retry result encoding. Other misses return
+to the ordinary setter. Both paths must measure the same canonical
+certificate-free execution wire.
+
+Witness preparation may borrow the ordered map entries during that measurement.
+Each entry supplies both framed bundle fields. Staging adds the vector count
+and element lengths. Reuse requires the untouched recorder copy, the same
+inventory and quota owner, matching count, archive limit and address domain,
+and a complete compact encoding. The hash still covers the actual reads,
+completed writes and batches. A miss uses the typed writer. A worker may
+compute this hash while State reads the same immutable wire. The witness exists
+only after both threads joined and the source check passed.
+`SealBound.verifyWitness_exact` takes the witness observation as given.
+Equality of the two encodings remains a native codec obligation.
+
+The ordinary proposal writer encodes the original external prefix. A fresh
+unmerged transfer proposal can reserve four contiguous ranges. Each must be
+filled from its typed entries at the measured width under the same codec
+bindings before the writer completes the header and checksum. A miss uses
+the ordinary writer. Comparison checks each borrowed range against its typed
+encoding and the entire versioned frame including both absent options.
+These are native premises of `NativeApply.FrameInputs.payload` and
+`KuraAppend.matchesProposal_iff`.
+
+At append, `storeWithComparison_exact` covers reuse of the compared payload.
+`storeWithResult_exact` covers the result bytes kept since installation, and
+`proposalVerdict_exact` the comparison made at that time on the same pinned
+payload. That the kept bytes equal the typed result encoding is a codec
+obligation, checked by native tests.
+`StoredTranscript.render_exact` proves the compact singleton value has the
+ordinary bytes when the writer reuses the first value's enclosing lengths.
+It takes the canonical field spans from the codec. The Rust checks establish
+the fixed account and hash widths, matching asset and witness bytes, and
+equal total extent of the five framed quantities. Extraction of the spans
+and the correspondence of typed fields to Norito remain codec obligations.
+The enclosing writer emits each original ordered key, the certificate and
+the complete block checksum.
+
 `KuraDurability.store_existing_bytes` proves retry identity given a binding
 wire digest. It checks both index observations, length, count and header hash,
 including the sidecar read for an evicted slot. A fresh append takes the next
@@ -1421,6 +1495,16 @@ audit and staged replacement. `unconfirmed` rules out even starting promotion
 on failed confirmation. `recoveredTip` connects a recovered append to a later
 successful reopen when the marker remains stable. The source gate checks
 these sequences and pins their enclosing Rust branches.
+
+A large body can be in the journal before its certificate exists.
+`KuraDurability.finish_exact` proves that the append then leaves the header, the
+body and the certificate field in the file, with nothing in between.
+`finish_own_frame` identifies this body with the certified execution. It takes as
+a hypothesis that the certificate-free length and hash bind the two frames in
+question. `early_body_unreadable` proves that readers see the same data file as
+without the early body. The Rust owners in `kura/early_body.rs` are checked by
+hash and not translated: the reservation above settled journals, the comparison
+before the append, and the refusal of every later append after a failed sync.
 
 `CertifiedStore.freshProgress` derives append success from a checked staged
 frame, consecutive height and successful journal, marker and index operations.
@@ -1591,10 +1675,25 @@ signed data space roots lie outside these multilane theorems. [Multilane protoco
 ### Signed RS16 payload availability (DA/RBC)
 
 The broadcast under verification is the signed `PayloadManifest` / `PayloadChunk`
-path in `12.8. Each receiver starts from an independently selected block hash and
+path in §12.8. Each receiver starts from an independently selected block hash and
 height configuration. Its first delivery event is the local issuance of
 `AvailableBody`. A durable body write and consensus certification are later events.
 The results below use the namespace `Sumeragi.Availability`.
+
+`Primitives.payloadHash` is `H(b"sumeragi/payload" ‖ payload.as_slice())`.
+Each scheme's `Crypto::hash_payload` must agree with `preimage::payload_hash`
+on both cold and warm owners. Only the native hash of the admitted immutable
+bytes may fill the memo. Clones share those bytes. Decoding and detached
+mutation start without a memo. The author checks funding and length separately.
+
+`ordered_rows` assigns independent checks to the same verifier. Workers join
+before the caller consumes each window in signed order, computing any missing
+result locally. A failure stops new assignments. Earlier checks can still
+finish and the lowest failing index determines the error. A successful window
+drains every slot it used before reuse. This assumes deterministic operations
+and returning workers. While workers check the row signatures, the calling
+thread may hash the payload. `verify_table` returns that digest uncompared, so
+every table error still precedes a payload error.
 
 | Theorem | Guarantee |
 | --- | --- |
@@ -2922,9 +3021,244 @@ error 5 for an out-of-range scalar without requiring a library return.
 The proof uses the original verifier frame for the saved signature
 and point, and a separate image for the group calculation.
 
+[DeployAdmission.certified](tools/FastpqDeployAdmissionSigned.lean)
+connects the six instructions ending at the transaction-shaped call
+to the general dispatcher, the linked verifier and its return test.
+[DeployAdmission.evaluated](tools/FastpqDeployAdmissionExecute.lean)
+also covers invalid keys, identity R and verification failures.
+The caller starts with two descriptors and a digest in memory.
+The archive's `RegisteredPower.admission` uses the same envelope and
+witness columns as `wire`. The only direct caller of the fixed adapter
+below sets up a TON transcript.
+
+[DeployFlow.Caller.evaluated](tools/FastpqDeployFlowCaller.lean)
+covers the specialized caller that loads its signing digest from X22+49.
+[Digest.evaluated](tools/FastpqDeployDigestOutcome.lean) starts at
+`0x105169c70` after finalization. It follows the marker bit, the two
+return objects, the copy at `0x1019963b8` and the result in the caller's
+stack slot to the next call on success or failure. The enclosing
+function at `0x101996100` has two direct calls into it, both consistent
+with specialized checks.
+
+[Step.executed](tools/FastpqDeployNormalStep.lean) follows the
+admission code from `0x105bc6fc0`. Given the checked image and stack
+conditions, it derives the two local exits or the call to the
+transaction check at `0x105bc3b3c` or prepared-key helper at
+`0x105bbc890`. It stops at the selected call or local exit. Proving
+the subsequent execution up to the raw digest remains open.
+
+The unprepared single-key transaction path returns from hashing
+to `0x105bc3dd0`. [Normal.evaluated](tools/FastpqDeployNormalWire.lean)
+follows the unaligned copy and the wrapper at `0x107d7e530`, including
+the wrapper's own result slot. In the same projected execution,
+[Normal.observed](tools/FastpqDeployNormalObserve.lean) identifies the
+submitted key, signature and payload digest at the linked verifier,
+preservation of X27 and X28, and the store through the original X8.
+On success the wrapper writes 255 at its caller's SP+160 and returns
+to `0x105bc3ed0`. Failure reaches the error converter. All addresses
+are unslid. The accompanying archive's `RegisteredOrdinary.observed`
+ties both suffixes to the same envelope, ledger ports and witness
+columns under the registered execution conditions.
+
+[PayloadStream.produced](tools/FastpqPayloadTyped.lean) derives the
+raw digest from the nine modeled payload fields of the executor record.
+For bounded payloads every cut schedule produces the submitted payload
+slice with the exact byte count. [PayloadStream.discarded](tools/FastpqPayloadAdmission.lean)
+excludes a completed result after a refused field. In the same module,
+`PayloadStream.connected` connects the ordinary verifier to this stream.
+It checks the typed witness and signature against the submitted envelope,
+then proves the corresponding buffer offsets before and after a functional
+update to the raw digest slot. The archive's `RegisteredStream.observed`
+uses the same ledger record and AIR witness columns for both postings.
+
+[CarriedNative.admission](tools/FastpqCarriedAdmission.lean) follows the
+ordinary Ed25519 branch from the dispatcher at `0x105bc6fc0`.
+[Route.entered](tools/FastpqAuthorityRoute.lean) reads the transaction
+pointer at candidate offset 56. Only the transaction-owned successor at
+`0x105bc3b3c` continues into this proof. The prepared singleton, block
+batch and two receipt routes require separate verification. The TON
+adapter prepares another transcript.
+
+[Layout](tools/FastpqCarriedLayout.lean) specifies the authority and
+witness fields in the borrowed transaction. The key occupies the last
+32 bytes of the submitted envelope. The 64 signature bytes have offsets
+`14+2i`. [Fresh.fresh](tools/FastpqCarriedFresh.lean) constructs a
+direct-dispatch state in a modeled image. Production of that state by
+the Rust decoder and caller is open.
+
+[Run](tools/FastpqCarriedRun.lean) needs a successful fee reply preserving
+the transaction and key. [Validator.executed](tools/FastpqCarriedValidator.lean)
+follows the jump table and checks length 32 and at least one nonzero
+byte. [binding](tools/FastpqCarriedBinding.lean) supplies the borrowed
+key to the account calculation and handles an arbitrary reply preserving
+the specified registers and bytes. A clear low tag bit and equality of
+all 50 authority bytes select the descriptor write. It returns the
+original key pointer, the signature reference at transaction offset 456
+and a null bundle. [possible](tools/FastpqCarriedSuccess.lean) constructs
+a consistent success and separate refusals for odd tags or different
+account bytes. Error handling after those branches remains open.
+
+[Outcome](tools/FastpqAuthorityOutcome.lean) checks the compact parser
+reply. Given a valid format and suitable mapping, the comparison succeeds
+exactly when the 33 bytes equal the zero tag followed by the witness.
+The modeled return restores X21 to the transaction pointer.
+[PayloadNative.linked](tools/FastpqPayloadLinked.lean) continues at
+`0x105bc3d20`. Its writer, two 208-byte transfers and finalizer use 120
+selected instructions. The binary comparison also includes an alternate
+load at `0x105bc3dbc` and 64 constant bytes.
+
+[PendingCopy.admission](tools/FastpqPendingAdmission.lean) carries the
+same transaction into the writer. [copied](tools/FastpqPendingWriter.lean)
+derives the bound of 128 pending bytes from the represented writer
+state. [Route.site](tools/FastpqPendingSite.lean) follows the branch
+island and stub to the resolved copy slot. [Call.execute](tools/FastpqPendingCall.lean)
+runs the mapped instructions with permission to read the source and
+write the destination. It uses the scalar proof below 64 bytes and
+[Wide.executed](tools/FastpqPendingWide.lean) for 64 through 128 bytes.
+[Reply.returned](tools/FastpqPendingReply.lean) proves the caller's copy
+and lower-memory conditions. The finalizer resumes on that return.
+The code map and byte store are separate. Live resolution, permissions,
+allocation, concurrency and faults still need proofs.
+
+[Encoded](tools/FastpqPayloadEncoder.lean) and
+[Compressed](tools/FastpqPayloadCompression.lean) describe the two
+remaining writer calls. The digest follows from the write list. The
+acceptance conclusion requires the submitted payload.
+
+The archive's `RegisteredPending.observed` uses the same request, ledger
+record, statement, postings and supplied AIR columns. Live input production,
+fee validation, account calculation, compact parsing, serialization,
+compression, compilation, linking, loading, runtime semantics and production
+witness generation still require proofs.
+
+[DeployWire.layout](tools/FastpqDeployWireBytes.lean) locates the
+64 individually framed signature bytes, the compact payload and
+the final key in a versioned single-signature envelope.
+[DeployWire.submitted](tools/FastpqDeployWireCall.lean) identifies
+the original bytes at the modeled verifier entry and the payload
+digest in the buffer addressed by X2.
+[DeployWire.ledger](tools/FastpqDeployWirePorts.lean) identifies
+the executor entry and the archived decimal from this payload.
+The archive's `RegisteredPower.wire` supplies both results for
+the same statement and witness columns under the replay conditions.
+The proof concerns byte values. Live buffer ownership, dispatch
+and production witness generation remain open.
 [DeployCaller.verified](tools/FastpqDeployCallerSigned.lean) connects
 the submitted key, signature and payload digest to the modeled adapter.
-Verifier words 7–10 save the inputs and words 54–69 initialize the
+[DeployRelink.linked](tools/FastpqDeployRelink.lean) rebuilds all
+5,822 words from the retained object and its 19 arm64 relocations
+at the supplied daemon addresses. [DeployRelink.slid](tools/FastpqDeployRelinkSlide.lean)
+preserves the link over the entire allowed slide range.
+[DeployArchiveObject.selected](tools/FastpqDeployArchiveObject.lean)
+identifies the first matching symbol and its archive member.
+[DeployObject.raw](tools/FastpqDeployObjectRead.lean) reads the verifier
+words and selects its 19 patches from 89 text relocation records.
+[DeployRelink.recovered](tools/FastpqDeployRelinkResolve.lean) derives
+the referenced addresses from the instruction stream.
+[DeployObject.connected](tools/FastpqDeployObjectEntry.lean) relinks
+every archive with the checked regions and first match. The fetched
+words determine the nine resolved target addresses for those records and PC.
+[DeployRelink.pairTarget](tools/FastpqDeployRelinkTarget.lean)
+checks the page and scaled offset of a linked address.
+[DeployRelink.decoded](tools/FastpqDeployRelinkRows.lean) recovers
+every resolved branch and literal destination from the finished link.
+[DeployRelink.protectedText](tools/FastpqDeployRelinkText.lean)
+relates each executable byte in the process to its file offset. The
+modeled platform copy and clear paths preserve that correspondence.
+[DeployRelink.entered_iff](tools/FastpqDeployRelinkFetch.lean) relates
+the branch at word 567 and the executable process reads at its target
+to the verdict of the same adapter run. Object production and symbol
+placement remain open.
+[DeployMir.atCall](tools/FastpqDeployMirVerify.lean) relates the
+signature in X1 to a checked split and the modeled verdict.
+[DeployMir.halves](tools/FastpqDeployMirSlice.lean) keeps the two
+borrows in the same 64-byte range.
+[DeployMir.storage](tools/FastpqDeployMirControl.lean) checks local
+accesses on the three normal paths of the optimized verifier MIR
+using [the generated program](tools/FastpqDeployMirProgram.lean).
+[DeployMir.Machine.refines](tools/FastpqDeployMirRun.lean) executes
+[the 22 MIR blocks](tools/FastpqDeployMirBlocks.lean) starting from
+the arguments. It derives the branch values and proves agreement
+with the verifier model for arbitrary service results and failures.
+[The block proofs](tools/FastpqDeployMirSteps.lean) check the residual
+assumption and identify the assembly destination through X0.
+[DeployMir.Machine.erased](tools/FastpqDeployMirEval.lean) recovers
+the storage program from the operand model. Both translations from
+compiler output run outside the kernel.
+[DeployMir.supplied](tools/FastpqDeployMirVerify.lean) reconstructs
+the MIR arguments from X0 through X3 and the memory of the same
+adapter call. The evaluator receives no independent key, message
+or point.
+[DeployScalar.scalar_eq](tools/FastpqDeployScalarCall.lean) proves
+the scalar conversion for all 32-byte inputs. It uses
+[the chunk iterator](tools/FastpqDeployScalarChunks.lean) and the
+[generated comparison](tools/FastpqDeployScalarCode.lean).
+[DeployScalar.Memory.run_eq](tools/FastpqDeployScalarMemory.lean)
+relates each mapped limb read to the comparison operands.
+[DeployScalar.atEntry](tools/FastpqDeployScalarService.lean)
+checks the stack copy, order constant and outgoing branch in the
+same process as the reached call. For a decoded key,
+[DeployNegate.call_eq](tools/FastpqDeployNegateCall.lean) uses
+[the five generated blocks](tools/FastpqDeployNegateCode.lean)
+to reconstruct the negated point.
+[DeployNegate.reached](tools/FastpqDeployNegateMachine.lean)
+connects the mapped padding return to the same two coordinates
+at group entry. [DeployNegate.atEntry](tools/FastpqDeployNegateService.lean)
+derives that path from the adapter for every canonical scalar.
+[DeployDigest.result](tools/FastpqDeployDigestCall.lean) follows
+the three updates and the single-block finish for $R$, $A$ and $m$.
+[DeployReduce.result](tools/FastpqDeployReduceMachine.lean) reduces
+the 64 digest bytes using the assembled 76-word template.
+[DeployChallenge.reached](tools/FastpqDeployChallengeFrame.lean)
+identifies both results in the same mapped call, from SP + 512
+through SP + 304 to the group frame.
+[DeployChallenge.evaluated](tools/FastpqDeployChallengeService.lean)
+uses the first four projected services together.
+[DeployDouble.archived](tools/FastpqDeployDoubleLink.lean) identifies
+the group code and relocations. [DeployEncode.result](tools/FastpqDeployEncodeResult.lean)
+proves the four-copy compression formula for arbitrary coordinates.
+[DeployPoint.implemented](tools/FastpqDeployPointFrame.lean)
+uses all six projected services in the 22-block interpreter.
+[DeployPoint.atEntry](tools/FastpqDeployPointService.lean)
+follows the same group arguments and result in the mapped caller.
+[DeployPoint.written](tools/FastpqDeployPointOutput.lean) identifies
+the bytes at SP + 512 and the comparison using the restored X19.
+The proof relates compressed bytes across point representations.
+MIR extraction and statement classification run outside Lean.
+The signature view assumes initialized bytes and leaves host
+ownership open.
+
+For ledger recovery, `RegisteredPower.addressable` in the archive's
+`RegisteredPower.lean` derives the selected leaf and pool address
+bounds from [the mounted plan](tools/FastpqDeployArchiveMount.lean)
+and [the granted allocations](tools/FastpqDeployTapeAllocate.lean).
+`RegisteredPower.owner_bound` bounds the eight-byte owner value for
+every budget. `RegisteredPower.ready_iff` proves that requiring
+these facts separately gives the same event on every submission.
+An in-range owner value alone cannot establish a live allocation.
+
+[DeploySignedDeltas.bound](tools/FastpqDeploySignedDeltas.lean)
+reads the signed amount and both submitted balance changes at the
+chosen effect ordinal. Under the publication and authorization
+premises, the rows give the two fixed statement updates and the
+checked debit and credit of the same execution. For a self-transfer
+the credit starts from the reduced balance and restores the opening
+balance. The two rows have different positions even for equal keys.
+[DeploySignedPorts.bound](tools/FastpqDeploySignedPorts.lean) identifies
+the old and new leaf digests in the same 301-column witness at physical
+rows 0 and 32,768. Columns 269–276 commit to the old balances and
+277–284 to the new ones. All indices start at zero.
+
+[DeployReturn.start](tools/FastpqDeployReturnFetch.lean) reads the
+seven prologue words from the resident process. Words 7–10 save the
+inputs. [DeploySig.mapped](tools/FastpqDeploySigMap.lean)
+derives read access to the signature tail and key coordinates from
+the adapter layout. Words 11–12 copy the tail to SP+96.
+[DeploySig.gate_eq](tools/FastpqDeploySigGate.lean) checks the branch
+using words 13–51 and the order constant in the mapped image.
+[DeploySig.route_eq](tools/FastpqDeploySigRoute.lean) takes the error
+path for a noncanonical scalar. On fall-through, words 52–53 save the
+scalar at SP before words 54–69 initialize the
 208-byte context. [DeployUpdate.through](tools/FastpqDeployUpdateChain.lean)
 chains the three calls from words 70–81. Each call fetches 93 words,
 reads its source and cursor, issues the observed copies and returns
@@ -2949,16 +3283,114 @@ chaining state at SP+304 and the relocated round table.
 compressor stores at SP+304 and verifier words 120–208. The 13 setup
 words serialize the digest at SP+512. After 138 reduction steps the
 verifier reads the scalar at SP+304 and the affine code at word 209.
-[DeployWide.through](tools/FastpqDeployWideThrough.lean) connects
-this result to the affine arguments. The code checks words 52–53
-and 209–244. The signature and decoded coordinates still come from
-the entry frame. The compressor link comes from the request.
+[DeployWide.through](tools/FastpqDeployWideThrough.lean) connects the resulting process to verifier words 209–244.
+[DeploySig.affine_ready](tools/FastpqDeploySigAffine.lean) proves the
+64-byte output area is clear and the inputs at the group entry are
+the reduced challenge, the negated key point and the saved scalar.
+[DeployGroup.through](tools/FastpqDeployGroupThrough.lean) uses that
+process to fetch 5,546 words from verifier word 245. The two relocated
+address pairs at 441–442 and 870–871 select the same 96-limb generator
+table. [DeployGroup.run_eq](tools/FastpqDeployGroupMapped.lean) proves
+agreement with the linked group calculation. The top digit selects a point
+from the first table read. The 63 lower digits select points from
+the second read. [Counter.preserved](tools/FastpqDeployGroupCounterCode.lean)
+checks the register destinations from the initialization of X19 through
+the loop and its four callees. [Counter.digitRead_code](tools/FastpqDeployGroupCounterDigit.lean)
+recovers both scalar nibbles from the bit index in X19.
+[Counter.turns_eq](tools/FastpqDeployGroupCounterLoop.lean) derives
+the 62 taken branches from 252 and the decrement by four.
+[Helper.point_x19](tools/FastpqDeployGroupCounterReg.lean) shows
+that the final mapped addition returns X19 unchanged. The test at
+group word 1097 uses that returned value and exits at zero.
+
+[DeployGroup.productWords_eq](tools/FastpqDeployGroupProducts.lean)
+identifies verifier words 2371–2576. Each product runs 98 instructions
+before its two stores. The second block starts with the arithmetic
+state left by the first. [DeployGroup.canonical_bounds](tools/FastpqDeployGroupBounds.lean)
+bounds the four source words and their combined value for both blocks.
+[DeployGroup.products_valid](tools/FastpqDeployGroupRun.lean) carries
+these bounds to every successful result.
+
+[DeployPadReturn.frameLayout](tools/FastpqDeployGroupSpace.lean)
+places the group frame 1,504 bytes below verifier SP.
+[DeployPadReturn.helperLayout](tools/FastpqDeployGroupSpace.lean)
+places the final addition's six scratch fields another 192 bytes below
+that frame. Both bounds derive this space from the adapter layout.
+[DeployGroup.last_accumulate](tools/FastpqDeployGroupLastWindow.lean)
+isolates the addition at digit zero. After the four nested saves,
+the model projects the two input points to the mapped process.
+[Helper.linked](tools/FastpqDeployGroupHelperCode.lean)
+identifies the call, loop branch and 1,009 helper words.
+[Helper.point_eq](tools/FastpqDeployGroupHelperPoint.lean) follows
+the loads and stores of all 19 blocks, including the alias between
+the first input and the output. X, Y, Z and W remain in memory at
+group offsets 160, 192, 224 and 256.
+[Inversion.setup_eq](tools/FastpqDeployGroupInvSetup.lean)
+reloads Z and initializes 16 words at group offsets 0–127.
+[Inversion.steps_eq](tools/FastpqDeployGroupInvStep.lean)
+follows each matrix column's loads and stores in order.
+[Inversion.advanced](tools/FastpqDeployGroupInvBank.lean) recovers
+the two signed operands and the two unsigned cofactors after a spill.
+[Inversion.rounds_eq](tools/FastpqDeployGroupInvLoop.lean) relates
+the byte map after each back edge to the next packed batch.
+[Inversion.run_eq](tools/FastpqDeployGroupInvRun.lean) retains the
+three terminal spills and stores the reciprocal at group SP+288.
+[Helper.handoff_eq](tools/FastpqDeployGroupHelperStage.lean)
+connects the resulting process to the reference calculation.
+[DeployGroup.execBlock_loadInputs](tools/FastpqDeployGroupBlock.lean)
+interleaves the four paired loads with arithmetic in each product.
+[DeployGroup.readback_eq](tools/FastpqDeployGroupOrder.lean) shows
+that the second product reads the same Y and reciprocal after the two
+X stores. [DeployGroup.delivered](tools/FastpqDeployGroupDelivery.lean)
+proves the point readback and register restoration.
+[DeployGroup.completed_eq](tools/FastpqDeployGroupHelperTrace.lean)
+composes the mapped addition, inversion, products and
+register reloads. [Helper.transport](tools/FastpqDeployGroupHelperKeep.lean)
+preserves the signature bytes and the resident image across the writes.
+
+The return model reads the six-word frame sequences at words 245
+and 2577 on the group path. Both exits use the 31 words identified
+by [DeployGroup.returned](tools/FastpqDeployGroupFetch.lean).
+[DeployReturn.signatureRead](tools/FastpqDeployReturnInput.lean)
+separates R from the scratch area. [DeployReturn.signatureHead](tools/FastpqDeployReturnHead.lean)
+identifies R after the seven library calls. The [preservation lemmas](tools/FastpqDeployReturnKeep.lean)
+carry it through reduction and affine setup. The group continuation
+returns the updated process with both X12–X15 tuples and the
+reloaded register pairs.
+[DeployReturn.handoffRegs_eq](tools/FastpqDeployReturnRegister.lean)
+connects the tuples to the stores at X25 and X25+32. The proof
+identifies the coordinate values without a second inversion.
+[DeployReturn.handoff_eq](tools/FastpqDeployReturnHandoff.lean)
+links four [mapped register saves and reloads](tools/FastpqDeployReturnNested.lean)
+to the [four coordinate stores](tools/FastpqDeployReturnPairs.lean).
+The stores at SP+512 through SP+575 preserve the saved pairs below SP.
+[DeployReturn.storedXY](tools/FastpqDeployReturnOutput.lean) gives
+the coordinate readback.
+[DeployReturn.comparedXY](tools/FastpqDeployReturnCompare.lean)
+proves the three stores replace X with the compressed point.
+[DeployReturn.judge_eq](tools/FastpqDeployReturnJudge.lean) uses
+the restored X19 to read R from this process. The comparison passes
+W0 onward. The adapter uses a separate model for final stack bytes.
 [DeployCaller.executeAdapter_eq](tools/FastpqDeployCallerRoute.lean)
-proves agreement for all inputs of the specified widths under the
-image and memory conditions. The model preloads argument instructions,
-assumes register preservation across the gap to initialization and
-groups the four stack stores before each update's copy calls. It
-uses a separate image for the group calculation.
+carries agreement to the verdict for all inputs of the specified
+widths under the existing image and memory conditions.
+
+The model groups the four stack stores before each update's copies.
+It preloads the argument instructions and uses the values established
+for X20 and Q4 without a continuous register trace through all calls.
+The scalar refusal uses the process just after word 12. Success
+and comparison failure use the process after the group writes. The
+model saves X19 from the signature argument. It still needs a
+continuous trace from the initial register assignment to that save.
+The model lets the body write arbitrary bytes within the frame's
+working area. The native write footprint still needs a proof.
+The earlier windows supply two projected points. The counter proof
+tracks register effects on normal steps. The proof still lacks the
+earlier scratch accesses, full register and control flow across the
+calls and the complete register and flag semantics of the packed
+divsteps and reductions. The access model returns no process on a
+denied operation. Native fault handling remains open. The compressor
+link comes from its request.
 
 [DeployPhysicalLinked.session](tools/FastpqDeployPhysicalLinked.lean)
 checks all 68 words of the validator caller across its branches.
@@ -3184,12 +3616,18 @@ the newly compiled Rust test.
 [ManifestCodec](tools/FastpqManifestCodec.lean) reconstructs the
 ordinary serial inventory digest and the 164-byte complete frame.
 [ManifestTree](tools/FastpqManifestTree.lean) proves order and capacity
-for the 64-slot application Merkle frontier. [ManifestIdentity](tools/FastpqManifestIdentity.lean)
+for the 64-slot application Merkle frontier. With a vector kernel, the
+Rust code reduces each group of 32 leaves to one node and carries it into
+the frontier at level 5. Without a kernel it carries leaf by leaf.
+`Batch.same_root` proves that both paths give the same root. The proof takes
+the digests of a kernel to be equal to the scalar ones.
+[ManifestIdentity](tools/FastpqManifestIdentity.lean)
 proves that the entry and leaf frames and the entire unhashed inventory
 determine their inputs. [ManifestEvidence](tools/FastpqManifestEvidence.lean)
 identifies the submitted payload hash in the corresponding sparse
-leaf and full inventory. The manifest replay compares 72 frames from
-the compiled data model on each selected toolchain.
+leaf and full inventory. The manifest replay compares 264 frames from
+the compiled data model on each selected toolchain. Its trees have 0 to
+65 leaves.
 Regenerate the comparison with the following commands from the root
 after caching the locked Cargo dependencies. The plan check also
 requires the development object and linked bundle.
@@ -3756,7 +4194,8 @@ derives signature validity independently of the receipt.
 completion order, serial fallback, timestamps and the physical fraud
 filter. [DispatchOrder](tools/FastpqDispatchOrder.lean) shows that
 permuting reveal positions leaves an External input at its original
-index. Windowing and one resume preserve that order.
+index. Windowing, one resume and payment runs preserve that order. That a
+run has the outcome of ordinary execution is compared by native tests.
 [DispatchAdmission](tools/FastpqDispatchAdmission.lean) connects the
 validator to this traversal. A completed prefix has yet to consume
 the selected reference. A second take fails.
@@ -4815,6 +5254,8 @@ It derives the message, controller commitment and external entry hash,
 checks the network, time and replay policy, and binds the instruction to
 the actor. [CapturedWire](Fastpq/Security/CapturedWire.lean) checks the
 retained contents against the block, including private transcript fields.
+The public seal is a root over the digests of consecutive ranges of 256 keys.
+`CapturedWire.workers_exact` proves that workers return the serial seal.
 [SourceManifest](Fastpq/Security/SourceManifest.lean) locates a dense leaf
 in the sparse inventory. [CapturedArchive](Fastpq/Security/CapturedArchive.lean)
 recovers its original tape after admission. [EffectFrame](Fastpq/Security/EffectFrame.lean)
@@ -5390,11 +5831,15 @@ counters of account admission. The lifecycle cases explicitly identify the index
 
 The account metadata vectors use a root with application polls inactive. In
 `MetadataAccountSet`, an active root routes `app_poll_register_v1` to self-enrollment and
-rejects it if the anonymous ballot service is missing. The model checks the registration window,
-capacity and seat uniqueness, and proves that a successful registration updates only the
-selected poll. Runtime selection, typed decoding, digests and encoding are inputs to the model.
-The `poll_registration_once` theorem in `Witness/RegistryAccountSet.lean` exercises the first
-registration and its replay.
+rejects it if the anonymous ballot service is missing or the poll owner cannot be resolved.
+The ML-DSA owner requires a single, directly signed self-write and an eligible consensus
+schedule. The `application_owner` theorem proves that a successful registration under this
+owner consumes the transaction-local authorization. A refusal returns no successor state.
+The model checks the registration window, capacity and seat uniqueness. Only the selected
+poll changes in persistent storage. Runtime selection, the executor's authorization for this
+exact instruction, schedule eligibility, typed decoding, digests and encoding are inputs.
+The `poll_registration_once` and `poll_registration_owner` theorems in
+`Witness/RegistryAccountSet.lean` exercise replay and both owners' admission rules.
 
 The Lean witnesses and focused Rust tests also exercise two cases outside these vector worlds.
 

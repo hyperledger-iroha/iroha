@@ -1,20 +1,54 @@
 //! A native parent commonly recurs as the next height's predecessor. Keep
-//! its strict decoder's input, never a receipt, a storage handle or State
-//! credit. Reuse also requires a live graph that exactly encodes that input.
+//! its strict decoder's input, never a receipt or a storage handle. Reuse
+//! also requires a live graph that exactly encodes that input. A block the
+//! local executor certified is checked on a worker before its successor asks.
 
 use super::*;
 use crate::{
+    account::address::{ChainDiscriminantGuard, chain_discriminant},
     asset::instructions::TransferAsset,
     block::payload::simple_network_success,
     isi::{InstructionRegistry, installed_instruction_registry, transfer::TransferBox},
     transaction::{Executable, TransactionEntrypoint},
 };
 use iroha_allocation::{AllocationBudget, ChargedShared};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::{
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    thread::JoinHandle,
+};
 
 // Small frames stay on the caller to avoid thread startup and scheduling
 // costs. This is a work threshold, never an admission limit.
 pub(super) const MIN_OVERLAP_BYTES: usize = 1024 * 1024;
+
+// Checking a published block ahead of its readers costs a thread, one more
+// encoding and both strict decodes. Smaller blocks leave that to the readers.
+const MIN_PUBLISHED_ENTRIES: usize = 1024;
+
+// For each thread that runs a strict decoder of the whole frame.
+const CHECK_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+// The process ceiling for all saved frames, their controls and the transient
+// children of a worker's prepared decode. It covers two resident parents, one
+// that an active reader still holds and the frame now being checked.
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+fn image_pool() -> &'static AllocationBudget {
+    static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| AllocationBudget::new(MAX_IMAGE_BYTES))
+}
+
+// A decoded payment frame takes about twice its wire size. The serial check
+// holds one such graph at a time. Checking both modes at once holds a second
+// one, and this separate process ceiling pays for it: the graph of one frame
+// a quarter of the image pool in size. A larger frame is checked serially.
+const GRAPH_BYTES_PER_WIRE_BYTE: usize = 2;
+const MAX_GRAPH_BYTES: usize = 64 * 1024 * 1024;
+
+fn graph_pool() -> &'static AllocationBudget {
+    static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| AllocationBudget::new(MAX_GRAPH_BYTES))
+}
 
 /// Optional exact-frame witnesses for two consecutive native parent heights.
 ///
@@ -23,8 +57,57 @@ pub(super) const MIN_OVERLAP_BYTES: usize = 1024 * 1024;
 /// a header hash nor a successful decode in another mode authorizes graph
 /// reuse. Once both decoders have checked the whole frame, the two wire
 /// projections depend only on those identical bytes.
+///
+/// Dropping the cache joins its worker, so no charge outlives the store.
 #[derive(Default)]
-pub struct ParentWireCache([Mutex<Option<Witness>>; 2]);
+pub struct ParentWireCache {
+    slots: Arc<Slots>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+struct Slots {
+    witnesses: [Mutex<Option<Witness>>; 2],
+    checking: Mutex<Option<Checking>>,
+    settled: Condvar,
+}
+
+// The one block this store's worker is checking, and whether the ordinary
+// decoder has already accepted it.
+struct Checking {
+    block: SharedSignedBlock,
+    ordinary: bool,
+}
+
+impl Slots {
+    fn witness(&self, height: u64) -> &Mutex<Option<Witness>> {
+        &self.witnesses[(height & 1) as usize]
+    }
+
+    // Empty the slot of this height. Drop the graph it held without holding
+    // the slot, which readers only try to lock.
+    fn retire(&self, block: &SignedBlock) {
+        let slot = self.witness(block.header().height().get());
+        let retired = slot.lock().ok().and_then(|mut slot| slot.take());
+        drop(retired);
+    }
+
+    fn checking(&self) -> MutexGuard<'_, Option<Checking>> {
+        self.checking.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Wait for a running check of this very allocation in the reader's mode.
+    // This only schedules work. The reader makes every reuse check afterwards,
+    // and a check that ended without a witness leaves it the original decoder.
+    fn settle(&self, resident: &SharedSignedBlock, prepared: bool) {
+        let running = |checking: &mut Option<Checking>| {
+            checking.as_ref().is_some_and(|check| {
+                SharedSignedBlock::ptr_eq(&check.block, resident) && (prepared || !check.ordinary)
+            })
+        };
+        drop(self.settled.wait_while(self.checking(), running));
+    }
+}
 
 impl std::fmt::Debug for ParentWireCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,6 +143,11 @@ struct Witness {
     source_digest: Option<Hash>,
     ordinary: bool,
     prepared: bool,
+    // The immutable allocation whose canonical encoding produced this image.
+    // The handle keeps its address from being reused. Every later published
+    // height releases the graph in its slot, whether or not it is checked, so
+    // no graph stays here longer than its two successors.
+    published: Option<SharedSignedBlock>,
 }
 
 impl Witness {
@@ -155,6 +243,241 @@ pub(super) fn project_during<R>(
     })
 }
 
+// All stores in this process share one optional ceiling. An oversized source
+// or an allocation failure simply loses a hint. The caller holds no State or
+// request credit for these bytes.
+fn save_image(wire: &[u8], registry: Registry, pool: &AllocationBudget) -> Option<Image> {
+    let mut control = pool.try_reserve(Image::allocation_layout()).ok()?;
+    let mut saved = ChargedBuffer::new(wire.len(), pool).ok()?;
+    saved.append(wire).ok()?;
+    Image::from_reservation(
+        ParentImage {
+            wire: saved,
+            registry,
+        },
+        &mut control,
+    )
+    .ok()
+}
+
+// One worker's check of a published block. Dropping it on any path, including
+// a panic or a thread that never started, releases every waiting reader.
+struct PublishedCheck {
+    slots: Arc<Slots>,
+    block: SharedSignedBlock,
+}
+
+impl PublishedCheck {
+    fn begin(slots: &Arc<Slots>, block: &SharedSignedBlock) -> Self {
+        *slots.checking() = Some(Checking {
+            block: block.clone(),
+            ordinary: false,
+        });
+        Self {
+            slots: Arc::clone(slots),
+            block: block.clone(),
+        }
+    }
+
+    fn settle_ordinary(&self) {
+        if let Some(check) = self.slots.checking().as_mut() {
+            check.ordinary = true;
+        }
+        self.slots.settled.notify_all();
+    }
+
+    fn finish(&self) {
+        let finished = self.slots.checking().take();
+        self.slots.settled.notify_all();
+        drop(finished);
+    }
+
+    // Nothing here trusts the executor's graph. Both strict decoders read the
+    // canonical frame that this allocation encodes to, exactly as a reader
+    // would, and each marks only its own mode. The image therefore equals the
+    // resident's encoding by construction. A reader still has to present
+    // durable bytes equal to the whole image, certificate included, and the
+    // same resident allocation under the same registry installation.
+    fn run(
+        &self,
+        registry: Registry,
+        images: &AllocationBudget,
+        graphs: &AllocationBudget,
+    ) -> Option<()> {
+        let block = &self.block;
+        // Release the grandparent's bytes and graph first, also when this
+        // block cannot be checked. Kura may already have evicted that graph.
+        self.slots.retire(block);
+        if !registry.current() || !eligible(block) {
+            return None;
+        }
+        let encoded = block.encode_wire().ok()?;
+        if !eligible_context(encoded.len()) {
+            return None;
+        }
+        let image = save_image(&encoded, registry, images)?;
+        drop(encoded);
+        self.check(&image, images, graphs)
+    }
+
+    // Each mode is marked, and its readers are released, once its own decoder
+    // has accepted. The prepared mark also needs the ordinary one. With credit
+    // for a second graph the prepared decoder runs beside the ordinary one.
+    // Without a verdict from there, because it lacked credit or a thread,
+    // refused or panicked, it runs after the ordinary mark, as it always does
+    // without credit. A refusal there ends the check.
+    fn check(
+        &self,
+        image: &Image,
+        images: &AllocationBudget,
+        graphs: &AllocationBudget,
+    ) -> Option<()> {
+        let length = image.wire.as_slice().len();
+        // Declared before the graph it pays for, so it is returned after it.
+        let credit = (length >= MIN_OVERLAP_BYTES)
+            .then(|| length.checked_mul(GRAPH_BYTES_PER_WIRE_BYTE))
+            .flatten()
+            .and_then(|bytes| graphs.try_reserve_bytes(bytes).ok());
+        let (overlap, beside) = if credit.is_some() {
+            let (overlap, beside) = decode_beside(image, images, || self.check_ordinary(image));
+            (overlap?, beside)
+        } else {
+            (self.check_ordinary(image)?, None)
+        };
+        #[cfg(all(test, feature = "transparent_api"))]
+        CHECKED_BESIDE.set(CHECKED_BESIDE.get() + usize::from(beside.is_some()));
+        // Without a second graph, return its credit before the serial decode.
+        let credit = credit.filter(|_| beside.is_some());
+        let prepared = match beside {
+            Some(block) => block,
+            None => decode_saved(image, images, overlap)?,
+        };
+        if !image.registry.current() {
+            return None;
+        }
+        // Another reader may have replaced the witness in the meantime.
+        let slot = self.slots.witness(self.block.header().height().get());
+        if let Some(witness) = slot.lock().ok()?.as_mut()
+            && Image::ptr_eq(&witness.image, image)
+        {
+            witness.prepared = true;
+        }
+        // Release every reader before retiring the graph, then return its credit.
+        self.finish();
+        drop((prepared, credit));
+        Some(())
+    }
+
+    // The ordinary decoder and its mark. Returns what this verdict lets a later
+    // prepared decoder of the same frame read ahead.
+    fn check_ordinary<'a>(&self, image: &'a Image) -> Option<ResultOverlap<'a>> {
+        let mut unaccepted = Unaccepted(Some(self));
+        let block = &self.block;
+        let wire = image.wire.as_slice();
+        let (decoded, projections) = project_during(wire, true, || {
+            crate::block::decode_parent_candidate(wire, Some(block))
+        });
+        let decoded = decoded.ok()?;
+        let (identities, source_digest) = match projections {
+            Some(projections) => projections,
+            None => (MeasuredBlockWire::identities(wire)?, None),
+        };
+        if !image.registry.current() {
+            return None;
+        }
+        let slot = self.slots.witness(block.header().height().get());
+        *slot.lock().ok()? = Some(Witness {
+            image: image.clone(),
+            identities,
+            source_digest,
+            ordinary: true,
+            prepared: false,
+            published: Some(block.clone()),
+        });
+        // Release ordinary readers before retiring the decoded graph.
+        self.settle_ordinary();
+        unaccepted.0 = None;
+        drop(decoded);
+        Some(ResultOverlap::Checked(wire, source_digest))
+    }
+}
+
+// Ends the check for all its readers unless the ordinary decoder accepts. Its
+// refusal or panic then leaves none of them waiting for the decoder beside it.
+struct Unaccepted<'a>(Option<&'a PublishedCheck>);
+
+impl Drop for Unaccepted<'_> {
+    fn drop(&mut self) {
+        if let Some(check) = self.0 {
+            check.finish();
+        }
+    }
+}
+
+// The strict prepared decoder over a whole saved frame, with its own counters.
+// It charges its children to `images`.
+fn decode_saved(
+    image: &Image,
+    images: &AllocationBudget,
+    overlap: ResultOverlap<'_>,
+) -> Option<SignedBlock> {
+    let mut decoder = PreparedSignedBlockSignaturesDecode::new(images).ok()?;
+    let checked = CheckedWire::decode_prepared_inner(&mut decoder, &image.wire, overlap).ok()?;
+    Some(checked.into_block())
+}
+
+// Run the prepared decoder of a saved frame on a second thread while the
+// caller runs `ordinary`, and join that thread only afterwards. The two share
+// nothing but the immutable frame. The second decoder reads no result ahead,
+// because the ordinary one has not yet accepted this frame. A refusal, a panic
+// or a thread that never started is `None`.
+fn decode_beside<R>(
+    image: &Image,
+    images: &AllocationBudget,
+    ordinary: impl FnOnce() -> R,
+) -> (R, Option<SignedBlock>) {
+    let discriminant = chain_discriminant();
+    #[cfg(all(test, feature = "transparent_api"))]
+    let (before_ordinary, after_prepared) = BESIDE_HOOKS.take().unzip();
+    std::thread::scope(|scope| {
+        let prepared = std::thread::Builder::new()
+            .name("parent-check-2".to_owned())
+            .stack_size(CHECK_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                #[cfg(all(test, feature = "transparent_api"))]
+                let _after = published_tests::AfterDecode(after_prepared);
+                let _chain = ChainDiscriminantGuard::enter(discriminant);
+                decode_saved(image, images, ResultOverlap::Serial)
+            })
+            .ok();
+        #[cfg(all(test, feature = "transparent_api"))]
+        if let Some(run) = before_ordinary {
+            run();
+        }
+        let result = ordinary();
+        let prepared = prepared.and_then(|job| job.join().ok()).flatten();
+        (result, prepared)
+    })
+}
+
+impl Drop for PublishedCheck {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl Drop for ParentWireCache {
+    fn drop(&mut self) {
+        let worker = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(worker) = worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 fn eligible(block: &SignedBlock) -> bool {
     MeasuredBlockWire::projectable(block) && closed_transfer_body(block)
 }
@@ -205,7 +528,55 @@ fn prepared_children(block: &SignedBlock, pool: &AllocationBudget) -> bool {
 
 impl ParentWireCache {
     fn slot(&self, block: &SignedBlock) -> &Mutex<Option<Witness>> {
-        &self.0[(block.header().height().get() & 1) as usize]
+        self.slots.witness(block.header().height().get())
+    }
+
+    /// Check a block the local executor has just certified, on a worker, so
+    /// that the next height's readers need not decode it again.
+    ///
+    /// Call this with the allocation that durable storage will retain. It
+    /// neither delays the append nor claims that one happened: readers still
+    /// acquire the durable bytes and Kura's resident handle themselves. One
+    /// worker runs per store. A busy store, a small or ineligible block and
+    /// any refusal leave every reader on its original decoder.
+    pub fn publish(&self, block: &SharedSignedBlock) {
+        if block.network_entrypoint_count() < MIN_PUBLISHED_ENTRIES
+            || !self.start(block, image_pool())
+        {
+            // No worker releases the older graph of this slot, so do it here.
+            self.slots.retire(block);
+        }
+    }
+
+    // Whether a worker now checks this block.
+    fn start(&self, block: &SharedSignedBlock, images: &AllocationBudget) -> bool {
+        // The worker has a clean codec root. A metered caller would have paid
+        // for this work, so it cannot hand it over.
+        if !eligible_context(0) {
+            return false;
+        }
+        let Ok(mut worker) = self.worker.try_lock() else {
+            return false;
+        };
+        if worker.as_ref().is_some_and(|job| !job.is_finished()) {
+            return false;
+        }
+        if let Some(finished) = worker.take() {
+            let _ = finished.join();
+        }
+        let registry = Registry::capture();
+        let discriminant = chain_discriminant();
+        let images = images.clone();
+        let check = PublishedCheck::begin(&self.slots, block);
+        *worker = std::thread::Builder::new()
+            .name("parent-check".to_owned())
+            .stack_size(CHECK_STACK_BYTES)
+            .spawn(move || {
+                let _chain = ChainDiscriminantGuard::enter(discriminant);
+                let _ = check.run(registry, &images, graph_pool());
+            })
+            .ok();
+        worker.is_some()
     }
 
     // A comparison permits scheduling and, when available, the digest of
@@ -219,7 +590,7 @@ impl ParentWireCache {
         if !eligible_context(wire.len()) {
             return None;
         }
-        let slot = self.0[(height & 1) as usize].try_lock().ok()?;
+        let slot = self.slots.witness(height).try_lock().ok()?;
         let old = slot.as_ref()?;
         if !old.ordinary || !old.image.registry.same_installation(registry) {
             return None;
@@ -345,29 +716,15 @@ impl ParentWireCache {
             return Some(old.image.clone());
         }
 
-        // All stores in this process share one optional ceiling. A busy
-        // slot, oversized source or allocation failure simply loses a hint.
-        // No State or request credit is held past the active read.
-        static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
-        let pool = BUDGET.get_or_init(|| AllocationBudget::new(64 * 1024 * 1024));
         *slot = None;
-        let mut control = pool.try_reserve(Image::allocation_layout()).ok()?;
-        let mut saved = ChargedBuffer::new(wire.len(), pool).ok()?;
-        saved.append(wire).ok()?;
-        let image = Image::from_reservation(
-            ParentImage {
-                wire: saved,
-                registry,
-            },
-            &mut control,
-        )
-        .ok()?;
+        let image = save_image(wire, registry, image_pool())?;
         *slot = Some(Witness {
             image: image.clone(),
             identities: ids.clone(),
             source_digest,
             ordinary: !prepared,
             prepared,
+            published: None,
         });
         Some(image)
     }
@@ -385,26 +742,41 @@ impl ParentWireCache {
         {
             return None;
         }
+        self.slots.settle(&resident, prepared);
         let registry = Registry::capture();
-        let (identities, image) = {
+        let (identities, image, published) = {
             let slot = self.slot(&resident).try_lock().ok()?;
             let old = slot.as_ref()?;
             let accepted = if prepared { old.prepared } else { old.ordinary };
             if !accepted || !old.image.registry.same_installation(&registry) {
                 return None;
             }
-            (old.identities.clone(), old.image.clone())
+            let published = old
+                .published
+                .as_ref()
+                .is_some_and(|block| SharedSignedBlock::ptr_eq(block, &resident));
+            (old.identities.clone(), old.image.clone(), published)
         };
         // A cold slot or another decoder mode cannot lend the graph. Only
         // traverse its entries when the whole input has a matching witness.
-        if image.wire.as_slice() != wire || !eligible(&resident) {
+        if image.wire.as_slice() != wire {
             return None;
         }
         // Never run the codec holding either Kura's data lock or a slot.
         // This second equality binds the actual resident graph, including
         // signatures, results and the entire certificate, to the fresh source.
-        let frame = wire.strip_prefix(&[SignedBlock::WIRE_VERSION])?;
-        crate::block::verify_ordinary_frame(resident.as_ref(), frame).ok()?;
+        // A published image already is the canonical encoding of this same
+        // immutable allocation under this registry installation, and its
+        // shape was checked with it. Encoding it once more compares nothing new.
+        if !published {
+            if !eligible(&resident) {
+                return None;
+            }
+            let frame = wire.strip_prefix(&[SignedBlock::WIRE_VERSION])?;
+            crate::block::verify_ordinary_frame(resident.as_ref(), frame).ok()?;
+        }
+        #[cfg(all(test, feature = "transparent_api"))]
+        PUBLISHED_HITS.set(PUBLISHED_HITS.get() + usize::from(published));
         registry.current().then_some(MeasuredBlockWire {
             block: resident,
             identities: Some(identities),
@@ -537,6 +909,21 @@ impl CheckedWire<'_> {
         }
     }
 }
+
+// Reads that returned a resident on the evidence of its published check.
+#[cfg(all(test, feature = "transparent_api"))]
+thread_local! {
+    static PUBLISHED_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Checks on this thread whose two decoders ran at once and both passed.
+    static CHECKED_BESIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Where a test holds the next pair of decoders that this thread starts.
+    static BESIDE_HOOKS: std::cell::Cell<Option<published_tests::BesideHooks>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "transparent_api"))]
+#[path = "parent_published_tests.rs"]
+mod published_tests;
 
 #[cfg(all(test, feature = "transparent_api"))]
 pub(super) mod tests {

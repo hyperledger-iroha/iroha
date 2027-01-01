@@ -4,6 +4,17 @@ mod tests {
     use super::*;
     use norito::codec::{Decode, Encode};
     use zeroize::Zeroizing;
+    #[test]
+    fn ed25519_points_are_told_from_other_bytes() {
+        let key = KeyPair::from_seed(vec![7; 32], Algorithm::Ed25519);
+        let (_, bytes) = key.public_key().to_bytes();
+        assert!(is_ed25519_point(bytes.try_into().expect("32 bytes")));
+        // No curve point has the y coordinate 2.
+        let mut other = [0; 32];
+        other[0] = 2;
+        assert!(!is_ed25519_point(&other));
+    }
+
     static SESSION_KEY_ZEROIZATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn session_key_zeroization_test_guard() -> std::sync::MutexGuard<'static, ()> {
         SESSION_KEY_ZEROIZATION_TEST_LOCK

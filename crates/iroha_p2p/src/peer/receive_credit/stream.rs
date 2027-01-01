@@ -1369,7 +1369,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
 async fn malformed_tag_fences_reader_without_delivery_or_unspent_grant_reuse() {
     use super::tests::{crypto, peer, pool};
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
-    use iroha_crypto::encryption::ChaCha20Poly1305;
+    use iroha_crypto::encryption::Aes256Gcm;
     let p = pool(3);
     let remote = peer(31);
     let local = peer(32);
@@ -1387,7 +1387,7 @@ async fn malformed_tag_fences_reader_without_delivery_or_unspent_grant_reuse() {
     let incoming = binding.incoming;
     let (mut raw, receiver) = tokio::io::duplex(7);
     let (read, write) = tokio::io::split(receiver);
-    let mut stream = CreditStream::<ChaCha20Poly1305, Fixture>::new(
+    let mut stream = CreditStream::<Aes256Gcm, Fixture>::new(
         negotiation::OwnedTransport {
             read: Box::new(read),
             write: Box::new(write),
@@ -1473,7 +1473,7 @@ async fn malformed_tag_fences_reader_without_delivery_or_unspent_grant_reuse() {
 async fn data_record_is_sealed_when_granted_not_when_enqueued() {
     use super::tests::{crypto, peer, pool};
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
-    use iroha_crypto::encryption::ChaCha20Poly1305;
+    use iroha_crypto::encryption::Aes256Gcm;
     let p = pool(3);
     let remote = peer(35);
     let local = peer(36);
@@ -1491,7 +1491,7 @@ async fn data_record_is_sealed_when_granted_not_when_enqueued() {
     let outgoing = binding.outgoing;
     let (_raw, transport) = tokio::io::duplex(64);
     let (read, write) = tokio::io::split(transport);
-    let mut stream = CreditStream::<ChaCha20Poly1305, Fixture>::new(
+    let mut stream = CreditStream::<Aes256Gcm, Fixture>::new(
         negotiation::OwnedTransport {
             read: Box::new(read),
             write: Box::new(write),
@@ -1529,7 +1529,7 @@ async fn data_record_is_sealed_when_granted_not_when_enqueued() {
     let allocation = prepared.as_ptr();
     let start = 4
         + queued.header.with_kind(Kind::Data).bytes().unwrap().len()
-        + core::mem::size_of::<aead::Nonce<ChaCha20Poly1305>>();
+        + core::mem::size_of::<aead::Nonce<Aes256Gcm>>();
     assert_eq!(
         &prepared[start..start + expected.len()],
         expected.as_slice(),
@@ -1568,7 +1568,7 @@ async fn data_record_is_sealed_when_granted_not_when_enqueued() {
 async fn authenticated_health_burst_keeps_original_limit_and_cannot_refresh_idle_forever() {
     use super::tests::{crypto, peer, pool};
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
-    use iroha_crypto::encryption::ChaCha20Poly1305;
+    use iroha_crypto::encryption::Aes256Gcm;
     let p = pool(3);
     let remote = peer(33);
     let local = peer(34);
@@ -1586,7 +1586,7 @@ async fn authenticated_health_burst_keeps_original_limit_and_cannot_refresh_idle
     let incoming = binding.incoming;
     let (mut raw, receiver) = tokio::io::duplex(7);
     let (read, write) = tokio::io::split(receiver);
-    let mut stream = CreditStream::<ChaCha20Poly1305, Fixture>::new(
+    let mut stream = CreditStream::<Aes256Gcm, Fixture>::new(
         negotiation::OwnedTransport {
             read: Box::new(read),
             write: Box::new(write),
@@ -1624,7 +1624,7 @@ async fn authenticated_health_burst_keeps_original_limit_and_cannot_refresh_idle
                 assert!(length <= record::HEADER_CAP);
                 let mut reply_header = vec![0; length];
                 raw.read_exact(&mut reply_header).await.unwrap();
-                let mut reply = vec![0; record::encrypted_len::<ChaCha20Poly1305>(0).unwrap()];
+                let mut reply = vec![0; record::encrypted_len::<Aes256Gcm>(0).unwrap()];
                 raw.read_exact(&mut reply).await.unwrap();
                 assert!(
                     record::open(&cipher, &reply_header, &mut reply)
@@ -1669,7 +1669,7 @@ mod constructor_tests {
     use super::super::tests::{crypto, peer, pool};
     use super::*;
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
-    use iroha_crypto::encryption::ChaCha20Poly1305;
+    use iroha_crypto::encryption::Aes256Gcm;
     use std::{
         pin::Pin,
         sync::{
@@ -1777,7 +1777,7 @@ mod constructor_tests {
         } else {
             256 * 1024
         };
-        let result = CreditStream::<ChaCha20Poly1305, Fixture>::new(
+        let result = CreditStream::<Aes256Gcm, Fixture>::new(
             transport,
             binding,
             cipher,

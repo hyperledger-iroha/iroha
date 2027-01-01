@@ -17,6 +17,8 @@ pub(crate) const CONTROL_DIR_ENV: &str = "IROHA_TEST_PRIVATE_SETTLEMENT_ROUTE_CO
 const PRIVATE_SETTLEMENT_ROUTE_COMMAND_FILE: &str = "private-settlement-route-command.norito.json";
 const PRIVATE_SETTLEMENT_ROUTE_ACK_FILE: &str = "private-settlement-route-ack.norito.json";
 const PRIVATE_SETTLEMENT_ROUTE_FORMAT_VERSION: u64 = 1;
+const PRIVATE_SETTLEMENT_PROCESS_CUT_COMMAND_FILE: &str =
+    "private-settlement-process-cut-command.norito.json";
 const MAX_ACK_BYTES: usize = 1024 * 1024;
 const ACK_POLL: Duration = Duration::from_millis(10);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -125,6 +127,82 @@ pub struct PrivateSettlementRouteControlAck {
     /// SHA-256 of each exact authenticated request occurrence in admission order.
     pub request_digests: Vec<String>,
 }
+/// Durable settlement boundary at which the dedicated test daemon can abort once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateSettlementProcessCut {
+    /// The certified restricted sidecar replaced its provisional record.
+    Sidecar,
+    /// The verified delta and its local reservations are staged.
+    StagedDelta,
+    /// The Prepare certificate is retained.
+    PrepareQc,
+    /// The Commit certificate is retained.
+    CommitQc,
+    /// Kura holds the certified block that carries Register.
+    RegisterKura,
+    /// State shows the block that carries Register.
+    RegisterWorld,
+    /// Kura holds the certified block that carries Finalize.
+    FinalizeKura,
+    /// State shows the block that carries Finalize.
+    FinalizeWorld,
+    /// The committee record is reconciled with the committed receipt.
+    Receipt,
+}
+
+impl PrivateSettlementProcessCut {
+    /// Every boundary, once.
+    pub const ALL: [Self; 9] = [
+        Self::Sidecar,
+        Self::StagedDelta,
+        Self::PrepareQc,
+        Self::CommitQc,
+        Self::RegisterKura,
+        Self::RegisterWorld,
+        Self::FinalizeKura,
+        Self::FinalizeWorld,
+        Self::Receipt,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidecar => "sidecar",
+            Self::StagedDelta => "staged_delta",
+            Self::PrepareQc => "prepare_qc",
+            Self::CommitQc => "commit_qc",
+            Self::RegisterKura => "register_kura",
+            Self::RegisterWorld => "register_world",
+            Self::FinalizeKura => "finalize_kura",
+            Self::FinalizeWorld => "finalize_world",
+            Self::Receipt => "receipt",
+        }
+    }
+}
+
+/// Exact canonical process-cut command installed for one peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementProcessCutCommand {
+    /// Monotonic controller-local revision.
+    pub revision: u64,
+    /// The armed boundary.
+    pub boundary: PrivateSettlementProcessCut,
+    /// The one bundle whose passage aborts the peer.
+    pub bundle_id: [u8; 32],
+    /// SHA-256 of `canonical_bytes`.
+    pub sha256: String,
+    /// Exact fsynced command bytes consumed by the daemon.
+    pub canonical_bytes: Vec<u8>,
+}
+
+/// Durable acknowledgement written by the daemon immediately before its abort.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementProcessCutAck {
+    /// The process that acknowledged the command and aborted.
+    pub process_id: u32,
+    /// Exact fsynced acknowledgement bytes.
+    pub canonical_bytes: Vec<u8>,
+}
+
 /// Controls authenticated HTTP request loss and recovery in a dedicated test daemon.
 #[derive(Debug)]
 pub struct PrivateSettlementRouteControl {
@@ -219,6 +297,92 @@ impl PrivateSettlementRouteControl {
             sha256,
             canonical_bytes,
         })
+    }
+    /// Atomically arm one abort of this peer after `boundary` for exactly `bundle_id`.
+    ///
+    /// The command replaces an earlier process-cut command. A daemon that acknowledged a
+    /// revision never applies it again, so the same peer can be restarted safely.
+    pub fn arm_private_settlement_process_cut(
+        &self,
+        boundary: PrivateSettlementProcessCut,
+        bundle_id: [u8; 32],
+    ) -> Result<PrivateSettlementProcessCutCommand> {
+        validate_root_identity(&self.root, self.root_identity)?;
+        let mut next = self
+            .next_private_settlement_route_revision
+            .lock()
+            .expect("private-settlement route-control revision lock poisoned");
+        let revision = next
+            .checked_add(1)
+            .ok_or_else(|| eyre!("private-settlement route-control revision overflow"))?;
+        let canonical_bytes = canonical_json(&object_value([
+            ("boundary", Value::from(boundary.as_str())),
+            ("bundle_id", Value::from(crate::hex_lower(&bundle_id))),
+            (
+                "format_version",
+                Value::from(PRIVATE_SETTLEMENT_ROUTE_FORMAT_VERSION),
+            ),
+            ("revision", Value::from(revision)),
+        ]))?;
+        write_atomic_private_file(
+            &self.root,
+            PRIVATE_SETTLEMENT_PROCESS_CUT_COMMAND_FILE,
+            &canonical_bytes,
+            self.root_identity.owner,
+        )?;
+        validate_root_identity(&self.root, self.root_identity)?;
+        *next = revision;
+        Ok(PrivateSettlementProcessCutCommand {
+            revision,
+            boundary,
+            bundle_id,
+            sha256: crate::hex_lower(&sha256(&canonical_bytes)),
+            canonical_bytes,
+        })
+    }
+    /// Read the acknowledgement of exactly `command`; `None` until the daemon wrote one.
+    pub fn read_private_settlement_process_cut_ack(
+        &self,
+        command: &PrivateSettlementProcessCutCommand,
+    ) -> Result<Option<PrivateSettlementProcessCutAck>> {
+        validate_root_identity(&self.root, self.root_identity)?;
+        let path = self.root.join(format!(
+            "private-settlement-process-cut-ack-{}.norito.json",
+            command.revision
+        ));
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let bytes = read_bounded_private_file(&path, MAX_ACK_BYTES, self.root_identity.owner)?;
+        validate_root_identity(&self.root, self.root_identity)?;
+        let value: Value = norito::json::from_slice(&bytes)?;
+        let object = exact_object(
+            &value,
+            &[
+                "boundary",
+                "bundle_id",
+                "command_sha256",
+                "format_version",
+                "process_id",
+                "revision",
+            ],
+            "private-settlement process-cut acknowledgement",
+        )?;
+        if canonical_json(&value)? != bytes
+            || required_string(object, "boundary")? != command.boundary.as_str()
+            || required_string(object, "bundle_id")? != crate::hex_lower(&command.bundle_id)
+            || required_string(object, "command_sha256")? != command.sha256
+            || required_u64(object, "format_version")? != PRIVATE_SETTLEMENT_ROUTE_FORMAT_VERSION
+            || required_u64(object, "revision")? != command.revision
+        {
+            return Err(eyre!(
+                "private-settlement process-cut acknowledgement differs from its command"
+            ));
+        }
+        Ok(Some(PrivateSettlementProcessCutAck {
+            process_id: u32::try_from(required_u64(object, "process_id")?)?,
+            canonical_bytes: bytes,
+        }))
     }
     /// Return the exact acknowledgement bytes together with their parsed shape.
     pub fn read_private_settlement_route_control_ack_bytes(
@@ -616,6 +780,73 @@ mod tests {
             "private-settlement route control requires Unix ownership/no-follow semantics"
         );
         assert!(!root.try_exists().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_cut_ack_must_name_the_exact_command() {
+        let parent = tempdir().expect("temporary parent");
+        let control = PrivateSettlementRouteControl::create(parent.path().join("control"))
+            .expect("create route control");
+        let bundle_id = [0x52; 32];
+        let hex = crate::hex_lower(&bundle_id);
+        for (revision, boundary) in (1..).zip(PrivateSettlementProcessCut::ALL) {
+            let command = control
+                .arm_private_settlement_process_cut(boundary, bundle_id)
+                .unwrap();
+            // The daemon's parser pins the same bytes (`process_cut::tests`).
+            let name = boundary.as_str();
+            assert_eq!(
+                String::from_utf8(command.canonical_bytes.clone()).unwrap(),
+                format!(
+                    r#"{{"boundary":"{name}","bundle_id":"{hex}","format_version":1,"revision":{revision}}}"#
+                )
+            );
+            assert_eq!(
+                fs::read(
+                    control
+                        .root()
+                        .join(PRIVATE_SETTLEMENT_PROCESS_CUT_COMMAND_FILE)
+                )
+                .unwrap(),
+                command.canonical_bytes
+            );
+            let read = || control.read_private_settlement_process_cut_ack(&command);
+            assert!(read().unwrap().is_none());
+            let write = |bytes: &[u8]| {
+                write_atomic_private_file(
+                    control.root(),
+                    &format!("private-settlement-process-cut-ack-{revision}.norito.json"),
+                    bytes,
+                    control.root_identity.owner,
+                )
+                .unwrap();
+            };
+            let exact = format!(
+                r#"{{"boundary":"{name}","bundle_id":"{hex}","command_sha256":"{}","format_version":1,"process_id":4242,"revision":{revision}}}"#,
+                command.sha256
+            );
+            for (from, to) in [
+                (name, "elsewhere"),
+                (hex.as_str(), "00"),
+                (command.sha256.as_str(), hex.as_str()),
+                (r#""format_version":1"#, r#""format_version":2"#),
+                (r#""process_id":4242"#, r#""process_id":4294967296"#),
+                (r#""process_id":4242,"#, ""),
+                ("}", " }"),
+            ] {
+                write(exact.replace(from, to).as_bytes());
+                assert!(read().is_err(), "accepted {from} -> {to}");
+            }
+            write(exact.as_bytes());
+            assert_eq!(
+                read().unwrap(),
+                Some(PrivateSettlementProcessCutAck {
+                    process_id: 4242,
+                    canonical_bytes: exact.into_bytes(),
+                })
+            );
+        }
     }
 
     #[cfg(unix)]

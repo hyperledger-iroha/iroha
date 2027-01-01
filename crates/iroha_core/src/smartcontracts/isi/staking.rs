@@ -16,6 +16,7 @@ use crate::{
     },
     status,
     telemetry::StateTelemetry,
+    validation_fee_rewards::{AsValidatorPrefix, ValidatorPrefix},
 };
 use iroha_allocation::{AllocationBudget, AllocationCharge, AllocationReservation, ChargedBuffer};
 use iroha_data_model::{
@@ -47,6 +48,7 @@ use iroha_primitives::numeric::QuantityAccumulator;
 use std::{alloc::Layout, collections::BTreeMap, ops::Range};
 #[path = "staking_delegation.rs"]
 pub(in crate::smartcontracts::isi) mod delegation;
+pub use delegation::{lane_positions, lane_validators, positions};
 #[path = "staking_effects.rs"]
 mod effects;
 #[path = "staking_preparation.rs"]
@@ -1822,11 +1824,13 @@ fn register_public_lane_validator(
         }
         if !existing.total_stake.is_zero()
             || !existing.self_stake.is_zero()
-            || state_transaction.world.public_lane_stake_shares.iter().any(
-                |((lane, validator, _), _)| {
-                    *lane == registration.lane_id && validator == &registration.validator
-                },
+            || delegation::positions(
+                &state_transaction.world,
+                &registration.lane_id,
+                &registration.validator,
             )
+            .next()
+            .is_some()
         {
             return Err(Error::InvariantViolation(
                     "exited validator retains slashable stake custody; finalize every unbond before re-registration"
@@ -1835,11 +1839,14 @@ fn register_public_lane_validator(
         }
         true
     } else {
-        if state_transaction.world.public_lane_stake_shares.iter().any(
-            |((lane, validator, _), _)| {
-                *lane == registration.lane_id && validator == &registration.validator
-            },
-        ) {
+        if delegation::positions(
+            &state_transaction.world,
+            &registration.lane_id,
+            &registration.validator,
+        )
+        .next()
+        .is_some()
+        {
             return Err(Error::InvariantViolation(
                 "validator has orphaned public-lane stake shares".into(),
             ));
@@ -1860,13 +1867,9 @@ fn register_public_lane_validator(
         );
         retain_sccp_release_result(state_transaction, sccp_release)?;
     }
-    let existing = state_transaction
-        .world
-        .public_lane_validators
-        .iter()
+    let existing = delegation::lane_validators(&state_transaction.world, &registration.lane_id)
         .filter(|(key, record)| {
             public_lane_validator_record_matches_key(key, record)
-                && key.0 == registration.lane_id
                 && (!replacing_exited || key.1 != registration.validator)
         })
         .count();
@@ -1877,17 +1880,13 @@ fn register_public_lane_validator(
             "lane reached maximum validator capacity".into(),
         ));
     }
-    if state_transaction
-        .world
-        .public_lane_validators
-        .iter()
-        .any(|(key, record)| {
+    if delegation::lane_validators(&state_transaction.world, &registration.lane_id).any(
+        |(key, record)| {
             public_lane_validator_record_matches_key(key, record)
-                && key.0 == registration.lane_id
                 && key.1 != registration.validator
                 && record.peer_id == registration.peer_id
-        })
-    {
+        },
+    ) {
         return Err(Error::InvariantViolation(
             "validator peer is already retained for lane".into(),
         ));
@@ -2177,17 +2176,13 @@ impl Execute for RebindPublicLaneValidatorPeer {
             &self.peer_id,
             record.activation_height,
         )?;
-        if state_transaction
-            .world
-            .public_lane_validators
-            .iter()
-            .any(|(key, record)| {
+        if delegation::lane_validators(&state_transaction.world, &self.lane_id).any(
+            |(key, record)| {
                 public_lane_validator_record_matches_key(key, record)
-                    && key.0 == self.lane_id
                     && key.1 != self.validator
                     && record.peer_id == self.peer_id
-            })
-        {
+            },
+        ) {
             return Err(Error::InvariantViolation(
                 "validator peer is already registered for lane".into(),
             ));
@@ -2281,6 +2276,7 @@ impl Execute for ExitPublicLaneValidator {
                 "release_at_ms must not precede current block".into(),
             ));
         }
+        ensure_bounded_release(state_transaction, self.release_at_ms)?;
         let validator_key = validator_storage_key(self.lane_id, &self.validator);
         let mut record = state_transaction
             .world
@@ -2407,24 +2403,10 @@ impl Execute for BondPublicLaneStake {
             ensure_public_lane_stake_share_matches_key(&share_key, &share)?;
             share
         } else {
-            let share_count = state_transaction
-                .world
-                .public_lane_stake_shares
-                .iter()
-                .filter(|(key, share)| {
-                    (key.0 == self.lane_id && key.1 == self.validator)
-                        || (share.lane_id == self.lane_id && share.validator == self.validator)
-                })
-                .count();
             let policy = state_transaction
                 .staking_monetary_policy()
                 .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?;
-            delegation::check_new_share_capacity(
-                &state_transaction.world,
-                &share_key,
-                policy,
-                share_count,
-            )?;
+            delegation::check_new_share_capacity(&state_transaction.world, &share_key, policy)?;
             PublicLaneStakeShare {
                 lane_id: self.lane_id,
                 validator: self.validator.clone(),
@@ -2511,14 +2493,14 @@ impl Execute for SchedulePublicLaneUnbond {
             "schedule_public_lane_unbond",
         )?;
         finalize_validator_lifecycle(state_transaction)?;
-        let operator_refund = delegation::operator_refund(
+        let closed_refund = delegation::closed_refund(
             state_transaction,
             self.lane_id,
             &self.validator,
             &self.staker,
             authority,
         );
-        if !operator_refund {
+        if !closed_refund {
             ensure_staker_authority(authority, &self.staker, "schedule_public_lane_unbond")?;
         }
         ensure_positive_amount(&self.amount, "unbond amount")?;
@@ -2537,28 +2519,7 @@ impl Execute for SchedulePublicLaneUnbond {
                 "release_at_ms must be in the future or equal to the current block".into(),
             ));
         }
-        if self.staker != self.validator {
-            // A delegated position cannot pin an exited validator with an arbitrary
-            // future timestamp. Allow one nominal epoch for transaction inclusion.
-            let epoch = delegation::admission_policy(state_transaction)?
-                .epoch_length_blocks
-                .get();
-            let cadence = state_transaction
-                .world
-                .parameters
-                .get_before_block()
-                .sumeragi()
-                .block_cadence_ms()
-                .get();
-            let latest = block_timestamp_ms
-                .saturating_add(unbonding_delay_ms)
-                .saturating_add(epoch.saturating_mul(cadence));
-            if self.release_at_ms > latest {
-                return Err(Error::InvariantViolation(
-                    "delegated release exceeds one epoch beyond the minimum delay".into(),
-                ));
-            }
-        }
+        ensure_bounded_release(state_transaction, self.release_at_ms)?;
         let stake_ctx = retained_stake_context(
             &state_transaction.world,
             self.lane_id,
@@ -2618,9 +2579,9 @@ impl Execute for SchedulePublicLaneUnbond {
                 "unbond exceeds bonded amount".into(),
             ));
         }
-        if operator_refund && share.bonded != self.amount {
+        if closed_refund && share.bonded != self.amount {
             return Err(Error::InvariantViolation(
-                "exited operator must refund the complete remaining nomination".into(),
+                "a refund for another account must return its complete remaining stake".into(),
             ));
         }
         // The policy reads can latch a local refusal but do not edit either
@@ -2665,7 +2626,9 @@ impl Execute for SchedulePublicLaneUnbond {
             return Err(retain_staking_attempt(state_transaction, error));
         }
         let bonded = quantity_sub(&share.bonded, &self.amount)?;
-        if self.staker != self.validator {
+        if self.staker == self.validator {
+            delegation::check_self_floor(state_transaction, self.lane_id, &bonded)?;
+        } else {
             delegation::check_floor(state_transaction, &bonded)?;
         }
         // TODO(S8): admit the successful private draft and World edit to the
@@ -2727,7 +2690,7 @@ impl Execute for FinalizePublicLaneUnbond {
             "finalize_public_lane_unbond",
         )?;
         finalize_validator_lifecycle(state_transaction)?;
-        if !delegation::operator_refund(
+        if !delegation::closed_refund(
             state_transaction,
             self.lane_id,
             &self.validator,
@@ -2943,39 +2906,38 @@ fn prune_zero_custody_exited_validators(
 ) -> Result<(), Error> {
     let retention_policy = read_staking_policy(state_transaction)?;
     let mut removable = Vec::new();
-    let inspected =
-        (|| {
-            for (key, record) in state_transaction.world.public_lane_validators.iter() {
-                if public_lane_validator_record_matches_key(key, record)
-                    && matches!(
-                        record.status,
-                        PublicLaneValidatorStatus::Exited | PublicLaneValidatorStatus::Slashed(_)
-                    )
-                    && !has_global_committee_obligation(state_transaction, record)
-                    && ensure_validator_deactivation_reached(
-                        record,
-                        state_transaction.block_height(),
-                        "validator pruning",
-                    )
-                    .is_ok()
-                    && !crate::sumeragi::lanes::custody::retains_registration_with_parameters(
-                        &state_transaction.world,
-                        record,
-                        state_transaction.block_height(),
-                        retention_policy.as_ref(),
-                    )
-                    && record.total_stake.is_zero()
-                    && record.self_stake.is_zero()
-                    && !state_transaction.world.public_lane_stake_shares.iter().any(
-                        |((lane_id, validator, _), _)| *lane_id == key.0 && validator == &key.1,
-                    )
-                    && sccp_liability_release(state_transaction, record, None)?.is_none()
-                {
-                    removable.push(key.clone());
-                }
+    let inspected = (|| {
+        for (key, record) in state_transaction.world.public_lane_validators.iter() {
+            if public_lane_validator_record_matches_key(key, record)
+                && matches!(
+                    record.status,
+                    PublicLaneValidatorStatus::Exited | PublicLaneValidatorStatus::Slashed(_)
+                )
+                && !has_global_committee_obligation(state_transaction, record)
+                && ensure_validator_deactivation_reached(
+                    record,
+                    state_transaction.block_height(),
+                    "validator pruning",
+                )
+                .is_ok()
+                && !crate::sumeragi::lanes::custody::retains_registration_with_parameters(
+                    &state_transaction.world,
+                    record,
+                    state_transaction.block_height(),
+                    retention_policy.as_ref(),
+                )
+                && record.total_stake.is_zero()
+                && record.self_stake.is_zero()
+                && delegation::positions(&state_transaction.world, &key.0, &key.1)
+                    .next()
+                    .is_none()
+                && sccp_liability_release(state_transaction, record, None)?.is_none()
+            {
+                removable.push(key.clone());
             }
-            Ok::<(), crate::state::sccp_forgery_custody::ForgeryStorageError>(())
-        })();
+        }
+        Ok::<(), crate::state::sccp_forgery_custody::ForgeryStorageError>(())
+    })();
     // A protocol hold only retains the record, so Exit remains allowed. Original local
     // query failure defers the whole transaction before any planned deletion publishes.
     if let Err(error) = inspected {
@@ -3469,10 +3431,12 @@ impl ConsensusSlashLiability {
         }
         // Borrow the canonical composite key and actual escrow without constructing an
         // unfunded account clone solely for lookup. A fully consumed escrow has no exposure.
-        let Some((_, (escrow, _))) = world
+        let Some((escrow, _)) = world
             .public_lane_stake_custody()
-            .iter()
-            .find(|((lane, account), _)| *lane == record.lane_id && account == &record.validator)
+            .get::<dyn AsValidatorPrefix>(&ValidatorPrefix::exact(
+                &record.lane_id,
+                &record.validator,
+            ))
         else {
             return Ok(false);
         };
@@ -3568,10 +3532,8 @@ fn validator_share_updates(
                 }
             }
         } else {
-            for (key, share) in world.public_lane_stake_shares().iter() {
-                if key.0 == lane_id && &key.1 == validator {
-                    observe(key, share)?;
-                }
+            for (key, share) in delegation::positions(world, &lane_id, validator) {
+                observe(key, share)?;
             }
         }
         Ok(())
@@ -3754,11 +3716,53 @@ fn ensure_registration_minimum(
     admission_floor: &Quantity,
     global_self_floor: Option<&Quantity>,
 ) -> Result<(), Error> {
-    if !meets_min_stake(amount, admission_floor)
-        || global_self_floor.is_some_and(|floor| !meets_min_stake(amount, floor))
-    {
+    if !meets_registration_minimum(amount, admission_floor, global_self_floor) {
         return Err(Error::InvariantViolation(
             "initial stake below committed minimum amount".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The same floors bound a registration and every self bond that later remains.
+fn meets_registration_minimum(
+    amount: &Quantity,
+    admission_floor: &Quantity,
+    global_self_floor: Option<&Quantity>,
+) -> bool {
+    meets_min_stake(amount, admission_floor)
+        && global_self_floor.is_none_or(|floor| meets_min_stake(amount, floor))
+}
+
+/// A committed release time cannot be moved earlier. Neither an exit nor a
+/// withdrawal may therefore hold a finite registry slot longer than one nominal
+/// epoch past the unbonding delay; the epoch leaves room for transaction inclusion.
+fn ensure_bounded_release(
+    state_transaction: &StateTransaction<'_, '_>,
+    release_at_ms: u64,
+) -> Result<(), Error> {
+    let delay = state_transaction
+        .staking_monetary_policy()
+        .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?
+        .unbonding_delay_ms;
+    // Every root commits this schedule. Reading it here keeps an exit possible on a
+    // root which has no election parameters.
+    let schedule = state_transaction
+        .world
+        .parameters
+        .get_before_block()
+        .sumeragi();
+    let epoch = schedule
+        .epoch_length_blocks
+        .get()
+        .saturating_mul(schedule.block_cadence_ms().get());
+    let latest = state_transaction
+        .block_unix_timestamp_ms()
+        .saturating_add(delay)
+        .saturating_add(epoch);
+    if release_at_ms > latest {
+        return Err(Error::InvariantViolation(
+            "release_at_ms exceeds one epoch beyond the unbonding delay".into(),
         ));
     }
     Ok(())

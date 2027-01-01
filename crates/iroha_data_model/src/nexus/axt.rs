@@ -601,27 +601,40 @@ pub struct ProofBlob {
     #[norito(required)]
     pub expiry_slot: Option<u64>,
 }
-/// Check whether the decoded proof envelope has the expected structural shape.
+/// Decode the proof envelope and return it only when it has the expected structural shape.
 ///
 /// This helper enforces the shared payload ceiling, performs canonical decoding,
 /// and compares untrusted outer fields; it does **not** verify the `FastPQ`
 /// proof or cryptographically authenticate the dataspace, manifest root,
 /// expiry, DA commitment, or binding. Consensus and host admission must use the
-/// `fastpq_prover` verifier instead.
-#[must_use]
-pub fn proof_envelope_shape_matches_manifest(
+/// `fastpq_prover` verifier instead. `Ok(None)` is a verdict on the bytes.
+///
+/// # Errors
+/// Returns the original decoder refusal when this node's allocator or a decode budget around
+/// the caller stopped the decode. That says nothing about the proof.
+pub fn proof_envelope_for_manifest(
     proof: &ProofBlob,
     dsid: DataSpaceId,
     manifest_root: [u8; 32],
-) -> bool {
+) -> Result<Option<AxtProofEnvelope>, norito::core::DecodeLocalRefusal> {
     if proof.payload.len() > MAX_AXT_PROOF_BLOB_PAYLOAD_BYTES
         || manifest_root.iter().all(|byte| *byte == 0)
     {
-        return false;
+        return Ok(None);
     }
-    let Ok(envelope) = norito::decode_canonical::<AxtProofEnvelope>(&proof.payload) else {
-        return false;
+    let envelope = match norito::core::classify_decode_attempt(|| {
+        norito::decode_canonical::<AxtProofEnvelope>(&proof.payload)
+    }) {
+        Ok(envelope) => envelope,
+        Err(error) => return error.into_local_refusal().map_or(Ok(None), Err),
     };
+    Ok(proof_envelope_shape_is_concrete(&envelope, dsid, manifest_root).then_some(envelope))
+}
+fn proof_envelope_shape_is_concrete(
+    envelope: &AxtProofEnvelope,
+    dsid: DataSpaceId,
+    manifest_root: [u8; 32],
+) -> bool {
     let Some(binding) = envelope.fastpq_binding.as_ref() else {
         return false;
     };
@@ -748,7 +761,8 @@ pub struct AxtFastpqBinding {
     pub verifier_version: String,
     /// Non-empty, strictly increasing target dataspace ids committed by the proof.
     pub target_dsids: Vec<u64>,
-    /// Business-effect bindings that maintained contracts compare on-ledger.
+    /// Optional business-effect fields bound to the proof. The fee sponsor vault compares the
+    /// source asset. Spend admission compares the anchored spend and never reads this field.
     #[norito(required)]
     pub effect_binding: Option<AxtEffectBinding>,
     /// Canonical sorted commitments linking this proof's exact transfer
@@ -1654,9 +1668,10 @@ impl AxtHandleBudgetKey {
 }
 /// Consensus-persisted cumulative consumption for one handle budget family.
 ///
-/// `retain_until_slot` is monotonic audit metadata. V1 deliberately exposes no
-/// pruning predicate: slot-configuration changes could otherwise make a removed
-/// family usable again and reset its budget.
+/// `retain_until_slot` is the last slot in which the signed family can be charged.
+/// The execution-policy hash fixes slot timing for the life of a chain. A migration
+/// that changes that timing must advance every authorization generation first, or a
+/// removed family could become usable again with a fresh budget.
 #[derive(
     Clone,
     Debug,
@@ -1716,6 +1731,15 @@ impl AxtHandleBudgetRecord {
     #[must_use]
     pub const fn retain_until_slot(&self) -> u64 {
         self.retain_until_slot
+    }
+
+    /// Return whether no handle of this family can be charged at `current_slot` or later.
+    ///
+    /// Admission refuses a handle once the block slot passes its signed expiry and
+    /// skew, and block slots never decrease.
+    #[must_use]
+    pub const fn is_expired(&self, current_slot: u64) -> bool {
+        current_slot > self.retain_until_slot
     }
 
     /// Validate a decoded persisted record against its authenticated family key.
@@ -2539,15 +2563,10 @@ impl AxtAnchoredSpendDraftV1 {
             .proof
             .as_ref()
             .ok_or(AxtAnchoredSpendValidationErrorV1::Proof)?;
-        if !proof_envelope_shape_matches_manifest(
-            proof,
-            anchor.dataspace_id,
-            self.handle.manifest_view_root,
-        ) {
-            return Err(AxtAnchoredSpendValidationErrorV1::Proof);
-        }
-        let envelope = norito::decode_canonical::<AxtProofEnvelope>(&proof.payload)
-            .map_err(|_| AxtAnchoredSpendValidationErrorV1::Proof)?;
+        let envelope =
+            proof_envelope_for_manifest(proof, anchor.dataspace_id, self.handle.manifest_view_root)
+                .map_err(AxtAnchoredSpendValidationErrorV1::LocalProofDecode)?
+                .ok_or(AxtAnchoredSpendValidationErrorV1::Proof)?;
         if envelope.da_commitment != Some(anchor.da_manifest_digest.into()) {
             return Err(AxtAnchoredSpendValidationErrorV1::DaManifest);
         }
@@ -2763,8 +2782,13 @@ fn anchored_spend_signature_preimage_v1(payload: &AxtAnchoredSpendIssuerPayloadV
 }
 
 /// Validation failure for a finalized, issuer-signed AXT spend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+///
+/// Every variant except [`Self::LocalProofDecode`] is a verdict that all nodes share.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum AxtAnchoredSpendValidationErrorV1 {
+    /// This node could not finish decoding the proof. Retry; never record it as a rejection.
+    #[error("AXT anchored spend proof decoding was refused by this node: {0}")]
+    LocalProofDecode(#[source] norito::core::DecodeLocalRefusal),
     /// Finalized source-state anchor is structurally invalid.
     #[error("AXT anchored spend has an invalid finalized anchor: {0}")]
     Anchor(AxtFinalizedSpendAnchorValidationErrorV1),

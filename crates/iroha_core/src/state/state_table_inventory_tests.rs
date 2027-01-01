@@ -2061,7 +2061,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/state/canonical_history/committed_outcome.rs",
-        uses: &[("MerkleTree", 6)],
+        uses: &[("MerkleTree", 7)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Recomputes a committed block's Network input and output Merkle roots from authenticated frame windows and checks them against the header and certified result: block content, not a State-content root",
@@ -2144,7 +2144,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
-        uses: &[("MerkleTree", 12), ("smt::", 1)],
+        uses: &[("MerkleTree", 13), ("smt::", 1)],
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
@@ -2199,7 +2199,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/native_results.rs",
-        uses: &[("MerkleTree", 2)],
+        uses: &[("MerkleTree", 4)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -2207,7 +2207,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/output_proposal.rs",
-        uses: &[("MerkleTree", 3)],
+        uses: &[("MerkleTree", 5)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Builds the block's execution output tree in row order and checks it against serial construction",
@@ -2226,7 +2226,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         uses: &[("MerkleTree", 8)],
         owner: UseOwner::Other(
             Use::BlockContent,
-            "The immutable block reader decodes the execution output tree carried in BlockResult.output_merkle into charged backing",
+            "The immutable block reader decodes the execution output tree carried in BlockResult.output_merkle into storage charged to its caller",
         ),
     },
     ConstructionUse {
@@ -2243,6 +2243,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/block/stored_result.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Borrows the execution output tree for the canonical stored block result",
         ),
     },
     ConstructionUse {
@@ -2905,6 +2913,7 @@ const ROOT_BEARING_RECORDS: &[&str] = &[
     "RestoredNexusRuntime",
     "RetainedSccpHistoryPath",
     "RetainedSccpHistoryView",
+    "SealedWire",
     "StateCellDigestSliceV1",
     "WorldNetDelta",
     "WorldPublicationDelta",
@@ -3830,7 +3839,7 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state.rs",
-                "|| state.retain_quantity_source_witness(drained),",
+                "|| state.assemble_quantity_source_witness(drained),",
             ),
             (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
         ],
@@ -10273,6 +10282,11 @@ fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
     let owners = domain_owners();
     for (literal, path, owner) in [
         (
+            r"iroha.sccp.light_client.solana-mainnet.v1",
+            "crates/iroha_core/src/runtime/catalog/global_foundation.rs",
+            DomainOwner::Other(Use::Name),
+        ),
+        (
             r"iroha.sccp.light_client.ton-testnet.v2",
             "crates/iroha_core/src/runtime/catalog/global_foundation.rs",
             DomainOwner::Other(Use::Name),
@@ -11651,7 +11665,7 @@ fn committed_outcome_merkle_constructions_keep_exact_block_content_roles() {
         .iter()
         .find(|listed| listed.path == path)
         .expect("the committed outcome reader must be classified");
-    assert_eq!(listed.uses, &[("MerkleTree", 6)]);
+    assert_eq!(listed.uses, &[("MerkleTree", 7)]);
     assert!(matches!(
         listed.owner,
         UseOwner::Other(Use::BlockContent, _)

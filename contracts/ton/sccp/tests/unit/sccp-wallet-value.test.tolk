@@ -381,16 +381,16 @@ get fun `test a wallet below its storage minimum keeps the minimum from the retu
     exhaustOutboundNonces(env);
     val wallet = walletOf(env, alice).address;
     // storage drift left the wallet with half of its storage minimum
-    val low = sccpWalletMinStorage() / 2;
+    val low = sccpWalletFloor(0) / 2;
     setAccountBalance(wallet, low);
     val value = burnValue(env, alice) + grams("1");
     val res = sendBurn(env, alice, 40, snakeOfLength(8), value);
     expect(res).toHaveSuccessfulTx({ to: wallet, bounced: true });
     expect(jettonBalanceOf(env, alice)).toEqual(100);
-    expect(testing.getAccountBalance(wallet)).toEqual(sccpWalletMinStorage());
+    expect(testing.getAccountBalance(wallet)).toEqual(sccpWalletFloor(0));
     val returned = excessFrom(res, wallet, alice);
-    expect(returned > grams("1") - sccpWalletMinStorage()).toBeTrue();
-    expect(returned < value - (sccpWalletMinStorage() - low)).toBeTrue();
+    expect(returned > grams("1") - sccpWalletFloor(0)).toBeTrue();
+    expect(returned < value - (sccpWalletFloor(0) - low)).toBeTrue();
 
     // a return smaller than the deficit stays in the wallet entirely
     setAccountBalance(wallet, 0);
@@ -399,7 +399,7 @@ get fun `test a wallet below its storage minimum keeps the minimum from the retu
     expect(jettonBalanceOf(env, alice)).toEqual(100);
     expect(hasExcessFrom(poor, wallet, alice)).toBeFalse();
     expect(testing.getAccountBalance(wallet) > 0).toBeTrue();
-    expect(testing.getAccountBalance(wallet) < sccpWalletMinStorage()).toBeTrue();
+    expect(testing.getAccountBalance(wallet) < sccpWalletFloor(0)).toBeTrue();
 }
 
 get fun `test a bounce pays out no more than it carried`() {
@@ -578,10 +578,10 @@ get fun `test a bounce step pays the wallet's storage from the wallet's balance`
     val poor = net.send(env.minter.address, bouncedMessage(burn, wallet, grams("1")));
     expect(poor).toHaveSuccessfulTx({ to: wallet, bounced: true });
     expect(jettonBalanceOf(env, alice)).toEqual(102);
-    expect(testing.getAccountBalance(wallet)).toEqual(sccpWalletMinStorage());
+    expect(testing.getAccountBalance(wallet)).toEqual(sccpWalletFloor(0));
     val returned = excessFrom(poor, wallet, alice);
-    expect(returned > grams("1") - sccpWalletMinStorage() - grams("0.01")).toBeTrue();
-    expect(returned < grams("1") - sccpWalletMinStorage()).toBeTrue();
+    expect(returned > grams("1") - sccpWalletFloor(0) - grams("0.01")).toBeTrue();
+    expect(returned < grams("1") - sccpWalletFloor(0)).toBeTrue();
 }
 
 /// Makes `owner`'s existing wallet refuse every transfer: its stored minter

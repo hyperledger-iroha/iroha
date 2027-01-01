@@ -38,6 +38,7 @@ impl Schedule {
         (index < self.windows).then_some(index)
     }
 
+    /// Count completion windows and compute latency ranks over the full steady arrival set.
     pub fn report(self, completions: &[Outcome]) -> Result<Report, &'static str> {
         if completions.len() != self.offers() {
             return Err("offer set changed after scheduling");
@@ -93,9 +94,17 @@ impl Schedule {
         }
         latencies.sort_unstable();
         // Unreconciled steady arrivals have infinite latency. The rank is over *all* offers.
-        let rank = (self.window_secs * self.windows * self.offer_tps * 95).div_ceil(100);
+        let arrivals = self.window_secs * self.windows * self.offer_tps;
+        let percentile = |percent: usize| {
+            let rank = (arrivals * percent).div_ceil(100);
+            latencies.get(rank.checked_sub(1)?).copied()
+        };
         Ok(Report {
-            p95: latencies.get(rank - 1).copied(),
+            p50: percentile(50),
+            p90: percentile(90),
+            p95: percentile(95),
+            p99: percentile(99),
+            maximum: percentile(100),
             steady_arrivals_applied: latencies.len(),
             warmup_arrivals_per_window,
             steady_arrivals_per_window,
@@ -153,7 +162,16 @@ impl SubmissionCounts {
 
 #[derive(Debug)]
 pub(super) struct Report {
+    /// Median scheduled-to-authenticated latency over all steady offers.
+    pub p50: Option<Duration>,
+    /// Nearest rank over all steady offers, including non-completions at infinity.
+    pub p90: Option<Duration>,
+    /// The existing latency gate uses this same population.
     pub p95: Option<Duration>,
+    /// Tail latency, infinite if the rank falls among unsuccessful offers.
+    pub p99: Option<Duration>,
+    /// Infinite unless every steady offer succeeded.
+    pub maximum: Option<Duration>,
     pub steady_arrivals_applied: usize,
     /// Warmup offers authenticated in each measurement window, by completion time.
     pub warmup_arrivals_per_window: Vec<usize>,
@@ -245,6 +263,52 @@ mod tests {
             Some(Duration::from_millis(100))
         );
         assert!(!S.report(&rows).unwrap().passes(S));
+    }
+
+    /// Compare the compact finite-only vector with a full population including infinities.
+    #[test]
+    fn steady_ranks_include_rejections_missing_and_drain_but_exclude_warmup() {
+        let schedule = Schedule {
+            offer_tps: 100,
+            ..S
+        };
+        let mut rows: Vec<_> = (0..schedule.offers())
+            .map(|i| {
+                Outcome::Applied(schedule.arrival(i) + Duration::from_millis((300 - i) as u64))
+            })
+            .collect();
+        rows[299] = Outcome::Applied(Duration::from_secs(4));
+        for unresolved in 0..=200 {
+            let report = schedule.report(&rows).unwrap();
+            let mut reference: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .skip(schedule.offer_tps)
+                .map(|(i, row)| match row {
+                    Outcome::Applied(time) => time
+                        .checked_sub(schedule.arrival(i))
+                        .expect("fixture application must follow its scheduled arrival"),
+                    Outcome::Missing | Outcome::Rejected => Duration::MAX,
+                })
+                .collect();
+            reference.sort_unstable();
+            for (rank, actual) in [
+                (100, report.p50),
+                (180, report.p90),
+                (190, report.p95),
+                (198, report.p99),
+                (200, report.maximum),
+            ] {
+                assert_eq!(actual.unwrap_or(Duration::MAX), reference[rank - 1]);
+            }
+            if unresolved < 200 {
+                rows[299 - unresolved] = if unresolved % 2 == 0 {
+                    Outcome::Rejected
+                } else {
+                    Outcome::Missing
+                };
+            }
+        }
     }
 
     #[test]

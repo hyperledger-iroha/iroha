@@ -105,7 +105,12 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 .map_err(|error| meter(boundary_gas, error))?
                 .payload,
         )
-        .map_err(|_| meter(boundary_gas, ivm::VMError::Trap(VmTrap::DecodeError)))?;
+        .map_err(|error| {
+            meter(
+                boundary_gas,
+                decode_refusal::norito_failure(VmTrap::DecodeError)(error),
+            )
+        })?;
         let (identity, subject, artifact_bytes) = self
             .resolve_bound_contract_dispatch_identity_by_address(&address)
             .map_err(|error| meter(boundary_gas, error))?

@@ -1,0 +1,32 @@
+# The SCCP destination program for Solana (`specs/sccp.md` §5.6). It is its own workspace: it is
+# built for the Solana VM, and no crate of the Iroha workspace depends on it.
+[workspace]
+
+[package]
+name = "sccp-taira-xor-solana"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "SCCP v1 destination for Solana: wrapped Taira XOR minted against Taira's certificates"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[lints.rust]
+missing_docs = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+# The deployed program has no dependency. On a computer these crates stand in for the
+# syscalls of the Solana VM, for the tests and for wallets that prepare the field hints.
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+blst = "=0.3.17"
+curve25519-dalek = { version = "=4.1.3", default-features = false, features = ["alloc"] }
+sha2 = "=0.10.9"
+sha3 = "=0.10.9"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+overflow-checks = true

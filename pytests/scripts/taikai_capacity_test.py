@@ -1,4 +1,4 @@
-"""Torii source quota arithmetic and drift checks for the Taikai planner."""
+"""Storage arithmetic of the Taikai planner and its agreement with Torii."""
 
 import importlib.util
 import json
@@ -17,6 +17,11 @@ SPEC = importlib.util.spec_from_file_location("taikai_capacity", SCRIPT)
 assert SPEC and SPEC.loader
 CAPACITY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CAPACITY)
+# The ladder of go_live.py.
+LADDER = [
+    "--kbps", "720p=4000", "--kbps", "480p=2000", "--kbps", "audio=128",
+    "--segment-duration-us", "1600000",
+]
 
 
 def cli(*args: str, status: int = 0) -> dict:
@@ -30,34 +35,37 @@ def cli(*args: str, status: int = 0) -> dict:
     return json.loads(result.stdout)
 
 
-def test_constants_and_accounting_match_torii_and_watch() -> None:
+def test_constants_and_accounting_match_torii_and_the_publisher() -> None:
     def product(source: str, prefix: str) -> int:
         expr = source.split(prefix, 1)[1].splitlines()[0].strip().rstrip(";,")
-        return math.prod(int(factor) for factor in expr.split("*"))
+        return math.prod(int(factor.replace("_", "")) for factor in expr.split("*"))
 
     quota = (ROOT / "crates/iroha_torii/src/da/source_quota.rs").read_text()
-    assert product(quota, "const MAX_TICKETS: usize =") == CAPACITY.MAX_TICKETS
     assert product(quota, "const BLOCK: u64 =") == CAPACITY.BLOCK
-    assert product(quota, "const SHARE_OF_FREE: usize =") == CAPACITY.SHARE_OF_FREE
+    source = " ".join(quota.split())
     for fragment in (
-        "let mut charge = 2 * BLOCK;",
-        "if taikai { charge += 2 * BLOCK;",
-        "let bytes = u64::from(chunk.length).div_ceil(BLOCK) * BLOCK;",
-        "charge += bytes + BLOCK;",
-        "staging = staging.max(bytes + BLOCK);",
-        "charge: charge + staging,",
-        "own_tickets > 0 && (own_tickets + 1 > free_tickets * SHARE_OF_FREE || "
-        "own_bytes.saturating_add(wanted.charge) > free_bytes.saturating_mul(SHARE_OF_FREE as u64))",
+        "let copied = sidecar_bytes .checked_mul(6) "
+        ".and_then(|bytes| bytes.checked_add(manifest.chunks.len() as u64 * 96 * 3))",
+        "(16 + copied.div_ceil(BLOCK)) * BLOCK",
+        "let mut charge = 3 * BLOCK + evidence;",
+        "self.total - self.total / 4",
+        "let half = self.paid() / 2; if half > self.stream { half } else { self.stream }",
+        "(u64::from(length).div_ceil(BLOCK) + 1) * BLOCK",
+        "charge += extent(chunk.length);",
     ):
-        assert fragment in " ".join(quota.split())
+        assert fragment in source, fragment
     geometry = (ROOT / "crates/sorafs_manifest/src/da.rs").read_text()
     assert product(geometry, "const MAX_CHUNK_SIZE_BYTES: u32 =") == CAPACITY.MAX_LENGTH
     erasure = (ROOT / "crates/sorafs_car/src/da_commitments.rs").read_text()
     assert product(erasure, "const MAX_MANIFEST_CHUNK_COMMITMENTS: usize =") == CAPACITY.MAX_CHUNKS
 
     defaults = (ROOT / "crates/iroha_config/src/parameters/defaults.rs").read_text()
-    line = defaults.split("const DA_SOURCE_STORAGE_BUDGET_BYTES:", 1)[1].splitlines()[0]
-    assert int(re.search(r"nonzero!\(([\d_]+)u64\)", line).group(1)) == CAPACITY.DEFAULT_BUDGET
+    for name, expected in (
+        ("DA_SOURCE_STORAGE_BUDGET_BYTES", CAPACITY.DEFAULT_BUDGET),
+        ("DA_STREAM_STORAGE_BUDGET_BYTES", CAPACITY.DEFAULT_STREAM_BUDGET),
+    ):
+        line = defaults.split(f"const {name}:", 1)[1].split(";", 1)[0]
+        assert int(re.search(r"nonzero!\(([\d_]+)u64\)", line).group(1)) == expected
     for function, label in (
         ("da_replication_overrides", "BlobClass::TaikaiSegment,"),
         ("taikai_availability_overrides", "TaikaiAvailabilityClass::Hot,"),
@@ -75,108 +83,91 @@ def test_constants_and_accounting_match_torii_and_watch() -> None:
     ):
         match = re.search(rf"default_value_t = ([\d_]+)\)\]\s+pub {field}:", watcher)
         assert match and int(match.group(1)) == expected
+    publisher = (ROOT / "crates/iroha_cli/src/commands/taikai.rs").read_text()
+    assert product(publisher, "const MIN_SHARD_BYTES: u32 =") == CAPACITY.MIN_SHARD
+    assert product(publisher, "const MAX_SHARD_BYTES: u32 =") == CAPACITY.MAX_SHARD
+    for field, expected in (
+        ("da_data_shards", CAPACITY.DATA_SHARDS), ("da_parity_shards", CAPACITY.PARITY_SHARDS),
+    ):
+        assert re.search(rf"default_value_t = {expected}\)\]\s+pub {field}:", watcher)
+    encoder = (ROOT / "sdk/examples/taikai_publisher/encode_cmaf.py").read_text()
+    for name, rate in (rung.split("=") for rung in LADDER[1:6:2]):
+        assert re.search(rf'"{name}": (\(\d+, \d+, )?{rate}\b', encoder), name
 
 
-def test_each_extent_rounds_separately_and_largest_is_staged() -> None:
-    assert CAPACITY.ticket_charge([1]) == CAPACITY.ticket_charge([4096]) == 32_768
-    assert CAPACITY.ticket_charge([4097, 1]) == 49_152
+def test_small_fragments_use_small_shards_in_one_stripe() -> None:
+    for length, size, data in (
+        (1, 16, 1), (26_112, 16, 2), (163_840, 16, 10), (163_841, 32, 6),
+        (816_000, 128, 7), (2_621_440, 256, 10), (2_621_441, 256, 11),
+    ):
+        shards = CAPACITY.fragment_shards(length)
+        parity = 2 if data <= 10 else 4
+        assert sum(shards[:data]) == length
+        assert shards[data:] == [size * 1024] * parity
+        assert max(shards) <= size * 1024
+
+
+def test_each_shard_rounds_separately() -> None:
+    # Three fixed blocks, sixteen for evidence, seven for its copies, and two per shard.
+    assert CAPACITY.fragment_charge([1]) == CAPACITY.fragment_charge([4096]) == 28 * 4096
+    assert CAPACITY.fragment_charge([4097, 1]) == 31 * 4096
+    assert CAPACITY.fragment_charge([1], metadata=0) == 22 * 4096
     with pytest.raises(ValueError):
-        CAPACITY.ticket_charge([1] * (CAPACITY.MAX_CHUNKS + 1))
+        CAPACITY.fragment_charge([1] * (CAPACITY.MAX_CHUNKS + 1))
 
 
-def test_producer_share_is_the_most_that_torii_admits() -> None:
-    assert CAPACITY.producer_share(100, 0) == CAPACITY.producer_share(100, 1) == 100
-    factor = CAPACITY.SHARE_OF_FREE
-    for free in range(200):
-        share = CAPACITY.producer_share(free, 2)
-        assert share <= factor * (free - share)
-        assert share + 1 > factor * (free - share - 1)
+def test_default_budgets_hold_a_continuous_ladder() -> None:
+    report = cli(*LADDER)
+    pair = sum(rung["charge_bytes"] for rung in report["renditions"].values())
+    assert report["stream_peak_bytes"] == 2_250 * pair
+    assert report["fits"]
+    assert (report["streams_that_fit"], report["streams_per_account"]) == (5, 2)
+    assert cli(*LADDER, "--streams", "2")["fits"]
+    # Three streams need two accounts, five need three.
+    for streams, accounts in (("3", "1"), ("5", "2")):
+        report = cli(*LADDER, "--streams", streams, "--accounts", accounts, status=1)
+        assert report["exceeded"] == ["account"]
+        assert cli(*LADDER, "--streams", streams, "--accounts", str(int(accounts) + 1))["fits"]
+    # A stream that outgrows its own share fails even on an otherwise empty operator.
+    report = cli(*LADDER, "--retention-secs", "7200", status=1)
+    assert report["exceeded"] == ["stream"] and report["streams_that_fit"] == 0
+    assert report["streams_per_account"] == 0
+    report = cli(*LADDER, "--streams", "6", "--accounts", "6", status=1)
+    assert report["exceeded"] == ["operator"] and report["streams_that_fit"] == 5
 
 
-def test_representative_ladder_and_explicit_shorter_policy() -> None:
-    args = [
-        "--streams", "30",
-        "--chunks", "720p=262144,262144,262144,262144,37849,262144,262144",
-        "--chunks", "480p=262144,198352,262144,262144",
-    ]
-    report = cli(*args, status=1)
-    assert report["tickets_per_second"] == 30
-    assert report["renditions"]["720p"]["charge_bytes"] == 1_925_120
-    assert report["renditions"]["480p"]["charge_bytes"] == 1_286_144
-    assert report["required_peak"] == {"tickets": 36_288_000, "bytes": 58_265_174_016_000}
-    assert report["exceeded"] == ["bytes", "tickets"]
-    assert report["continuous_first_incomplete_batch"] == {"at_us": 66_000_000, "limits": ["bytes"]}
-    assert report["max_whole_streams_per_spool"] == 0
-    assert report["minimum_independent_spools"] is None
-
-    # Dividing total bytes by the producer's share suggests nine. Keeping each
-    # stream's two renditions together takes ten independent spools.
-    event = cli(*args, "--duration-secs", "600", status=1)
-    assert event["per_stream_peak"] == {"tickets": 600, "bytes": 963_379_200}
-    assert event["stream_capacity_by_limit"] == {"bytes": 3, "tickets": 5}
-    assert event["max_whole_streams_per_spool"] == 3
-    assert event["minimum_independent_spools"] == 10
-
-    report = cli(*args, "--hot-retention-secs", "20", "--cold-retention-secs", "60",
-                 "--finalized-lag-secs", "4")
-    assert report["required_peak"] == {"tickets": 1_920, "bytes": 3_082_813_440}
-    assert report["continuous_first_incomplete_batch"] is None
-    assert report["producer_share"] == {"tickets": 3_072, "bytes": 3_221_225_472}
-    assert report["max_whole_streams_per_spool"] == 31
-    assert report["minimum_independent_spools"] == 1
-
-
-def test_each_spool_accounts_for_existing_reservations_before_placing_streams() -> None:
-    args = ["--chunks", "a=1", "--streams", "5", "--duration-secs", "4",
-            "--reserved-bytes", "100", "--reserved-tickets", "4090"]
-    event = cli(*args, "--budget-bytes", "349626", status=1)
-    assert event["per_stream_peak"] == {"tickets": 2, "bytes": 65_536}
-    assert event["stream_capacity_by_limit"] == {"bytes": 4, "tickets": 2}
-    assert event["minimum_independent_spools"] == 3
-    # One byte short after the per-spool reservation makes placement impossible.
-    event = cli(*args, "--budget-bytes", "87481", status=1)
-    assert event["stream_capacity_by_limit"] == {"bytes": 0, "tickets": 2}
-    assert event["minimum_independent_spools"] is None
-    assert cli(*args, "--budget-bytes", "87482", status=1)["minimum_independent_spools"] == 5
-
-
-def test_ticket_ceiling_no_clock_and_bounded_event() -> None:
-    args = ["--chunks", "a=1", "--no-finality", "--hot-retention-secs", "1",
-            "--cold-retention-secs", "1", "--reserved-tickets", "4095"]
-    report = cli(*args, status=1)
-    assert report["saturation_persists_without_finality"] and report["required_peak"] is None
-    assert report["per_stream_peak"] is None and report["minimum_independent_spools"] is None
-    assert report["max_whole_streams_per_spool"] == 0
-    assert report["continuous_first_incomplete_batch"] == {"at_us": 2_000_000, "limits": ["tickets"]}
-    report = cli(*args, "--duration-secs", "2")
-    assert report["fits"] and report["required_peak"]["tickets"] == 4096
-    assert report["max_whole_streams_per_spool"] == report["minimum_independent_spools"] == 1
-    assert cli(*args, "--duration-secs", "3", status=1)["exceeded"] == ["tickets"]
-
-
-def test_manifest_policy_clock_offsets_and_budget_boundary(tmp_path: Path) -> None:
+def test_event_length_lag_and_reserved_storage_bound_the_peak(tmp_path: Path) -> None:
     path = tmp_path / "track.manifest.json"
     manifest = {
         "version": 1, "blob_class": {"class": "TaikaiSegment", "value": None},
-        "issued_at_unix": 123,
         "retention_policy": {"hot_retention_secs": 5, "cold_retention_secs": 3},
         "chunks": [{"index": 0, "length": 4097}, {"index": 1, "length": 1}],
     }
     path.write_text(json.dumps(manifest))
-    args = ["--manifest", f"test={path}", "--issued-ahead-secs", "1", "--finalized-lag-secs", "1",
-            "--reserved-bytes", "100", "--segment-duration-us", "1500000"]
-    # Five tickets of 49,152 bytes are three quarters of what others leave free.
-    assert cli(*args, "--budget-bytes", "327780")["required_peak"] == {"bytes": 245860, "tickets": 5}
-    assert cli(*args, "--budget-bytes", "327779", status=1)["exceeded"] == ["bytes"]
+    args = ["--manifest", f"test={path}", "--segment-duration-us", "1500000",
+            "--finalized-lag-secs", "1"]
+    peak = 4 * 31 * 4096
+    # Paid streams may use three quarters of the budget, and only what is not reserved.
+    for budget, reserved, fits in (
+        (peak * 4 // 3, 0, True), (peak * 4 // 3 - 1, 0, False),
+        (peak * 2, peak, True), (peak * 2, peak + 1, False),
+    ):
+        report = cli(*args, "--budget-bytes", str(budget), "--reserved-bytes", str(reserved),
+                     "--stream-budget-bytes", str(peak), status=0 if fits else 1)
+        assert report["renditions"]["test"]["peak_fragments"] == 4
+        assert report["operator_peak_bytes"] == peak + reserved
+        assert report["exceeded"] == ([] if fits else ["operator"])
+        assert report["streams_that_fit"] == int(fits)
+    assert cli(*args, "--duration-secs", "2")["stream_peak_bytes"] == peak // 2
     manifest["chunks"][1]["index"] = 0
     path.write_text(json.dumps(manifest))
     cli(*args, status=2)
 
 
 @pytest.mark.parametrize("invalid", [
-    [], ["--chunks", "test=0"], ["--chunks", "test=2097153"], ["--chunks", "test=1,2,"],
+    [], ["--kbps", "test=0"], ["--kbps", "a=1", "--chunks", "a=1"], ["--chunks", "test=0"], ["--chunks", "test=2097153"], ["--chunks", "test=1,2,"],
     ["--chunks", "a=1", "--chunks", "a=1"], ["--chunks", "a=1", "--segment-duration-us", "0"],
-    ["--chunks", "a=1", "--finalized-lag-secs", "0", "--no-finality"],
+    ["--chunks", "a=1", "--budget-bytes", "10"],
 ])
 def test_invalid_inputs_fail_without_a_projection(invalid: list) -> None:
     cli(*invalid, status=2)

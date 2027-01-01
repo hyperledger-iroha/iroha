@@ -2,7 +2,6 @@ const fn governance_request_auth_scope_to_wire(
     scope: sorafs_node::GovernanceDagAuthenticationScope,
 ) -> u8 {
     match scope {
-        sorafs_node::GovernanceDagAuthenticationScope::Ipfs => 1,
         sorafs_node::GovernanceDagAuthenticationScope::SignedHead => 2,
     }
 }
@@ -10,7 +9,6 @@ fn governance_request_auth_scope_from_wire(
     scope: u8,
 ) -> Result<sorafs_node::GovernanceDagAuthenticationScope, BrokerError> {
     match scope {
-        1 => Ok(sorafs_node::GovernanceDagAuthenticationScope::Ipfs),
         2 => Ok(sorafs_node::GovernanceDagAuthenticationScope::SignedHead),
         _ => Err(BrokerError::Rejected),
     }
@@ -44,24 +42,14 @@ fn governance_request_ingress_binding_from_wire(
 fn governance_request_ingress_binding_from_provider_binding(
     binding: &ProviderBindingWireV1,
 ) -> Result<sorafs_node::GovernanceDagRequestIngressBindingV1, BrokerError> {
-    let ingress = governance_request_ingress_binding_from_wire(
+    if binding.slot != IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() {
+        return Err(BrokerError::BindingMismatch);
+    }
+    governance_request_ingress_binding_from_wire(
         binding
             .governance_request_ingress_binding
             .ok_or(BrokerError::BindingMismatch)?,
-    )?;
-    let expected_scope = if binding.slot
-        == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-    {
-        sorafs_node::GovernanceDagAuthenticationScope::Ipfs
-    } else if binding.slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() {
-        sorafs_node::GovernanceDagAuthenticationScope::SignedHead
-    } else {
-        return Err(BrokerError::BindingMismatch);
-    };
-    if ingress.scope() != expected_scope {
-        return Err(BrokerError::BindingMismatch);
-    }
-    Ok(ingress)
+    )
 }
 fn governance_request_ingress_qualification_to_wire(
     qualification: sorafs_node::GovernanceDagRequestIngressQualificationV1,

@@ -416,6 +416,15 @@ impl AvailabilityWorkers for FundedBlsCommittee {
     fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
         visit_rows(self.availability_pool.as_deref(), count, visit);
     }
+
+    fn for_each_row_beside(
+        &self,
+        count: usize,
+        visit: &(dyn Fn(usize) + Sync),
+        beside: &mut dyn FnMut(),
+    ) {
+        visit_rows_beside(self.availability_pool.as_deref(), count, visit, beside);
+    }
 }
 
 impl Crypto for FundedBlsCommittee {
@@ -425,6 +434,10 @@ impl Crypto for FundedBlsCommittee {
         } else {
             None
         }
+    }
+
+    fn hash_payload(&self, payload: &iroha_sumeragi::availability::PayloadBytes) -> Hash32 {
+        payload.native_payload_hash()
     }
 
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {

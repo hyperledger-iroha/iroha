@@ -2,7 +2,7 @@
 mod handle_update_tests {
     use super::*;
     use iroha_config::parameters::actual::SoranetHandshake as ActualSoranetHandshake;
-    use iroha_crypto::encryption::ChaCha20Poly1305;
+    use iroha_crypto::encryption::Aes256Gcm;
     use iroha_primitives::addr::socket_addr;
     use norito::codec::{Decode, DecodeAll, Encode};
     use std::{
@@ -167,7 +167,7 @@ mod handle_update_tests {
         let capacity = std::num::NonZeroUsize::new(1).expect("one actor slot");
         for selected_targets in [BTreeSet::new(), targets] {
             let (handle, mut fixture) =
-                NetworkBaseHandle::<RoutedActorDummy, ChaCha20Poly1305>::actor_admission_for_tests(
+                NetworkBaseHandle::<RoutedActorDummy, Aes256Gcm>::actor_admission_for_tests(
                     self_id.clone(),
                     selected_targets.clone(),
                     capacity,
@@ -1171,10 +1171,8 @@ mod handle_update_tests {
         acl: ControlUpdateReceiver<message::UpdateAcl>,
         handshake: mpsc::Receiver<message::UpdateHandshake>,
     }
-    fn handle_with_control_update_receivers() -> (
-        NetworkBaseHandle<Dummy, ChaCha20Poly1305>,
-        ControlUpdateReceivers,
-    ) {
+    fn handle_with_control_update_receivers()
+    -> (NetworkBaseHandle<Dummy, Aes256Gcm>, ControlUpdateReceivers) {
         let (subscribe_tx, _subscribe_rx) = mpsc::channel::<Subscriber<Dummy>>(1);
         let (update_topology_tx, update_topology_rx) = control_update_channel();
         let (update_peers_tx, update_peers_rx) = control_update_channel();
@@ -1242,13 +1240,13 @@ mod handle_update_tests {
             },
         )
     }
-    fn closed_handle() -> NetworkBaseHandle<Dummy, ChaCha20Poly1305> {
+    fn closed_handle() -> NetworkBaseHandle<Dummy, Aes256Gcm> {
         let (handle, receivers) = handle_with_control_update_receivers();
         drop(receivers);
         handle
     }
     type HandleWithNetworkReceivers<T> = (
-        NetworkBaseHandle<T, ChaCha20Poly1305>,
+        NetworkBaseHandle<T, Aes256Gcm>,
         net_channel::Receiver<AdmittedNetworkMessage<T>>,
         net_channel::Receiver<AdmittedNetworkMessage<T>>,
         net_channel::Receiver<AdmittedNetworkMessage<T>>,
@@ -1324,7 +1322,7 @@ mod handle_update_tests {
         )
     }
     fn accept_direct_targets<T: Pload>(
-        handle: &NetworkBaseHandle<T, ChaCha20Poly1305>,
+        handle: &NetworkBaseHandle<T, Aes256Gcm>,
         targets: HashSet<PeerId>,
     ) {
         let _ = handle
@@ -1334,7 +1332,7 @@ mod handle_update_tests {
             .reconcile(&targets, &handle.self_id);
     }
     fn handle_with_subscriber_receiver() -> (
-        NetworkBaseHandle<Dummy, ChaCha20Poly1305>,
+        NetworkBaseHandle<Dummy, Aes256Gcm>,
         mpsc::Receiver<Subscriber<Dummy>>,
     ) {
         let (subscribe_tx, subscribe_rx) = mpsc::channel::<Subscriber<Dummy>>(1);
@@ -2713,9 +2711,8 @@ mod handle_update_tests {
         let plaintext_frame_bytes =
             outbound_actor_message_wire_bytes(&fixture, &handle.self_id, handle.relay_ttl)
                 .expect("count exact safety-isolation fixture");
-        let stream_wire_bytes =
-            crate::frame_queue_charge_for::<ChaCha20Poly1305>(plaintext_frame_bytes)
-                .expect("small safety-isolation fixture must have a stream charge");
+        let stream_wire_bytes = crate::frame_queue_charge_for::<Aes256Gcm>(plaintext_frame_bytes)
+            .expect("small safety-isolation fixture must have a stream charge");
         // Saturate the byte cap with one frame while retaining the production
         // item window; ordinary overflow must not consume this safety reserve.
         handle.network_actor_progress_budget = NetworkActorProgressBudget::new_with_window(

@@ -48,6 +48,7 @@ def definitions (s : State) (l : Ledger) (ds : List AssetDefId) : Guards :=
   [(!(f.escrows.any fun (d,a,status) => ds.contains d && (status.active || held d a)),.policy),
    (!(f.vpn.any fun (d,a,active) => ds.contains d && (active || held d a)),.policy),
    (!(f.bonds.any fun (bond,pay) => ds.contains bond || ds.contains pay),.policy),
+   (!(f.sccpRoutes.any fun asset => ds.contains asset),.policy),
    (!((last.stakeCustody ++ last.stakeReserves).any (fun k => ds.contains k.definition)),.policy),
    (!(ds.any (fun d => (last.gameAssetRefs d).getD 0 != 0)),.policy)] ++
   (if ds.isEmpty then [] else ds.flatMap (LifecycleRetention.typedControls f.transfers) ++

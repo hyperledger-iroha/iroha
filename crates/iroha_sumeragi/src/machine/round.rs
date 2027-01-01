@@ -8,7 +8,7 @@ use crate::{
     pacemaker::{effective_t_max, t_req_nominal},
     safety::{SafetyRecord, SignerChoice, select_signer},
     topology::{Topology, demoted_set_by, initial_stage},
-    types::{AppliedConfig, ConfigSlot, Hash32},
+    types::{AppliedConfig, ConfigSlot, Hash32, Millis},
 };
 
 impl Core {
@@ -63,8 +63,7 @@ impl Core {
                     .record_qc_latency(self.now.saturating_sub(retx.sent));
             }
             if let Some(t_prop) = self.t_prop {
-                self.pm
-                    .record_commit_latency(self.now.saturating_sub(t_prop));
+                self.record_pacing(&c, t_prop);
             }
         }
         let late = via.late();
@@ -89,6 +88,21 @@ impl Core {
         } else {
             self.awaiting = true;
             self.prune_bodies();
+        }
+    }
+
+    /// Sample only the accepted proposal that actually committed in this view (§9.1). On a
+    /// local fresh send Core accepts in the same call, so equal times identify this node's own
+    /// proposal. Followers, later views and recovered announcements supply no build time.
+    fn record_pacing(&mut self, c: &Qc, t_prop: Millis) {
+        if self.proposal.as_ref().is_none_or(|p| p.bh != c.block_hash) {
+            return;
+        }
+        let cadence = self.cfg.params.block_time;
+        self.pm
+            .record_commit_latency(self.now.saturating_sub(t_prop).min(cadence));
+        if c.view == 0 && self.proposal_sent_at == Some(t_prop) {
+            self.pm.record_leader_commit(t_prop, self.now, cadence);
         }
     }
 

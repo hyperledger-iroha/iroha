@@ -77,20 +77,29 @@ structure Board where
   seats : List (Nat × Nat)
   hasEntries : Bool
 
-/-- The two selection queries project errors to false. The registration decoder includes
+/-- The selector and ballot service queries project errors to false. Once selected,
+an error identifying the poll owner is a refusal. The registration decoder includes
 the JSON string check, 416 lowercase hex digits and the network-bound session derivation.
 Digests and fixed-width commitments are opaque identifiers, with zero preserved. A stored
 value denotes a board accepted by Poll::decode. Malformed boards are never reinitialized. -/
 structure Polls where
   selected : Bool
   installed : Bool
+  mldsaOwner : Option Bool
+  /-- Transaction-local authorization for this exact, sole signed self-write. -/
+  directEnrollment : Bool
+  /-- The ready epoch on this network has ML-DSA validators and, under NPoS, a PQ beacon. -/
+  eligibleSchedule : Bool
   decode : String → Option Registration
   signer : AccountId → Nat
   encode : Board → Bool
   boards : Nat → Cell Board
 
 def inactive : Polls :=
-  ⟨false, false, fun _ => none, fun _ => 0, fun _ => false, fun _ => .absent⟩
+  ⟨false, false, none, false, false, fun _ => none, fun _ => 0, fun _ => false, fun _ => .absent⟩
+
+def authorized (s : Polls) : Bool :=
+  s.mldsaOwner.any fun required => !required || (s.directEnrollment && s.eligibleSchedule)
 
 /-- Enrollment only changes the seats of an empty ballot board. Its counts are therefore
 all zero. An existing board supplies its own window even when registering another seat. -/
@@ -111,7 +120,9 @@ def prepare (s : Polls) (now : UInt64) (d : AccountId) (v : String) : Option (Na
 def install (s : Polls) (now : UInt64) (d : AccountId) (v : String) : Polls :=
   match prepare s now d v with
   | none => s
-  | some (id, b) => {s with boards := put s.boards id (.value b)}
+  | some (id, b) => {s with
+      directEnrollment := if s.mldsaOwner = some true then false else s.directEnrollment
+      boards := put s.boards id (.value b)}
 
 end ApplicationPoll
 
@@ -219,6 +230,7 @@ def guards (w : World State) (a d : AccountId) (k v : String) : Guards :=
   else if k = ApplicationPoll.enrollment ∧ w.fam.polls.selected then
     Account.admission (project w) a d k true ++
       [(a == d, .policy), (w.fam.polls.installed, .policy),
+       (ApplicationPoll.authorized w.fam.polls, .policy),
        ((ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v).isSome, .policy)]
   else Account.ordinaryGuards (project w) a d k (some v)
 

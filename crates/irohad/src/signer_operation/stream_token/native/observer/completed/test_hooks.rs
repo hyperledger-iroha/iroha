@@ -2,7 +2,7 @@
 
 use super::*;
 use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation};
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::mpsc::Receiver};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::signer_operation::stream_token::native) enum Point {
@@ -45,7 +45,7 @@ pub(in crate::signer_operation::stream_token::native) struct Audit {
     pub(in crate::signer_operation::stream_token::native) deadline: Option<Instant>,
 }
 struct Probe {
-    point: Option<Point>,
+    pressure: Option<(Point, Receiver<()>)>,
     original: AllocationBudget,
     held: Option<AllocationReservation>,
     identity: Option<Identity>,
@@ -53,9 +53,12 @@ struct Probe {
 }
 thread_local! { static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) }; }
 
+/// Measure one observation. `pressure` names the stage that finds the pool full, and the signal
+/// that the fixture has finished its commit: the block is visible before that, and the commit
+/// still reads from the same pool.
 pub(in crate::signer_operation::stream_token::native) fn measure<T>(
     original: AllocationBudget,
-    point: Option<Point>,
+    pressure: Option<(Point, Receiver<()>)>,
     action: impl FnOnce() -> T,
 ) -> (T, Audit) {
     struct Reset;
@@ -68,7 +71,7 @@ pub(in crate::signer_operation::stream_token::native) fn measure<T>(
     PROBE.with_borrow_mut(|slot| {
         assert!(slot.is_none(), "one native observation probe");
         *slot = Some(Probe {
-            point,
+            pressure,
             original,
             held: None,
             identity: None,
@@ -96,9 +99,9 @@ pub(super) fn before_advance(attempt: &CompletedObservation<'_>) {
             Stage::Encoded { .. } => Point::Encoded,
             _ => return,
         };
-        if Some(point) != probe.point {
+        let Some((_, committed)) = probe.pressure.as_ref().filter(|(at, _)| *at == point) else {
             return;
-        }
+        };
         let identity = Identity::of(attempt);
         if let Some(original) = &probe.identity {
             assert_eq!(
@@ -107,6 +110,9 @@ pub(super) fn before_advance(attempt: &CompletedObservation<'_>) {
             );
             return;
         }
+        committed
+            .recv_timeout(attempt.deadline.saturating_duration_since(Instant::now()))
+            .expect("the fixture finishes its commit");
         let budget = attempt.observer.source.state.ivm_execution_budget();
         assert!(budget.same_pool(&probe.original));
         probe.audit.deadline = Some(identity.deadline);

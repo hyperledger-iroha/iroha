@@ -19,10 +19,11 @@ use super::{
     DriverJoiner, DriverStart, ExitGuard, Input, Kernel, KernelStart, LoopGuard, NodeNet,
     OriginalWorkerPanic, PendingAdmission, RunningDriver, Shared, Worker, Workers,
     check_frame_limit, discard_join_result,
-    exec::ExecOp,
+    exec::{ExecDone, ExecOp},
     ingress::Ingress,
     join_original_workers, payload_worker, persist,
     persist::Write,
+    proposal_floor,
     retirement::{RetirementControl, RetirementJob},
     run_exec, run_loop,
     serve::{self, ServeRequest},
@@ -453,6 +454,7 @@ where
             let (exec_tx, exec_rx) = mpsc::channel::<ExecOp>();
             {
                 let (mut executor, blocks) = (driver.executor, Arc::clone(&driver.blocks));
+                let clock = Arc::clone(&driver.clock);
                 let tx = inputs.clone();
                 let gate = Arc::clone(&shared.node_gate);
                 #[cfg(test)]
@@ -472,7 +474,21 @@ where
                                 let Some(_operation) = gate.enter() else {
                                     break;
                                 };
+                                let applies = match &op {
+                                    ExecOp::Commit(commit) => Some(commit.block.header().height),
+                                    _ => None,
+                                };
                                 let done = run_exec(&mut executor, &*blocks, op);
+                                // First the floor of the next block (§9.1): a build waits for
+                                // the apply, so the hint is always known before it starts.
+                                if let Some(height) = applies
+                                    && matches!(done, ExecDone::Committed(Ok(_)))
+                                    && let Some(floor) =
+                                        proposal_floor(&mut executor, &*clock, height)
+                                    && tx.send(Input::Done(floor)).is_err()
+                                {
+                                    break;
+                                }
                                 if tx.send(Input::Done(Completion::Exec(done))).is_err() {
                                     break;
                                 }

@@ -107,6 +107,6 @@
     "controller_observation_required": true,
     "mode": "ordered-restart-canary-convergence",
     "rollout_plan_path": "configs/soranexus/taira/privacy_rollout_plan_v1.json",
-    "rollout_plan_sha256": "8bc1d2d85ad1dff3462af3988c0c60e49894ef6771497eaf8681beb545922279"
+    "rollout_plan_sha256": "923cad5dd5a0f33983678169ae1b14897a9a12e4f2cb84fddb0b49fadb788e87"
   }
 }

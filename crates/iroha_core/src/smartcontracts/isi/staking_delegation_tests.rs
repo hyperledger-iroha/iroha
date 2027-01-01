@@ -292,6 +292,286 @@ fn zero_self_bond_retires_and_operator_can_only_return_matured_principal_to_its_
     assert!(tx.world.public_lane_stake_custody.get(&key).is_none());
 }
 
+/// One nominal epoch of the fixture's committed consensus schedule.
+fn fixture_epoch_ms(tx: &StateTransaction<'_, '_>) -> u64 {
+    let schedule = tx.world.parameters.get().sumeragi();
+    schedule.epoch_length_blocks.get() * schedule.block_cadence_ms().get()
+}
+
+/// Admit one validator with 1000 bonded and one nominator with 100.
+fn register_nominated_validator(
+    tx: &mut StateTransaction<'_, '_>,
+    lane: LaneId,
+    owner: &AccountId,
+    staker: &AccountId,
+) {
+    RegisterPublicLaneValidator::new(
+        lane,
+        owner.clone(),
+        validator_peer_id(owner),
+        owner.clone(),
+        1000_u64.into(),
+        delegation_fixture_terms(),
+        fixture_registration_plan(tx, lane, owner, Quantity::from(1000_u64)),
+    )
+    .execute(owner, tx)
+    .unwrap();
+    BondPublicLaneStake {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: staker.clone(),
+        amount: 100_u64.into(),
+        monetary_plan: fixture_bond_plan(tx, lane, owner, staker, Quantity::from(100_u64)),
+        metadata: delegation_fixture_terms(),
+    }
+    .execute(staker, tx)
+    .unwrap();
+}
+
+#[test]
+fn no_exit_or_withdrawal_can_outlast_one_epoch_past_the_unbonding_delay() {
+    const DELAY: u64 = 5_000;
+    let mut policy = committed_staking_fixture_policy();
+    policy.unbonding_delay_ms = DELAY;
+    let state = setup_state_with_staking_policy(policy);
+    let lane = LaneId::new(7);
+    let mut block = state.block(new_block_with_height_and_time(1, 1_000).as_ref().header());
+    let mut tx = block.transaction_for_callback_testing();
+    let (owner, staker, _, _) = prepare_accounts(&mut tx);
+    register_nominated_validator(&mut tx, lane, &owner, &staker);
+    let latest = 1_000 + DELAY + fixture_epoch_ms(&tx);
+    let withdraw = |who: &AccountId, amount: u64, at| SchedulePublicLaneUnbond {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: who.clone(),
+        amount: amount.into(),
+        request_id: Hash::new("bounded release"),
+        release_at_ms: at,
+    };
+    let exit = |at| ExitPublicLaneValidator {
+        lane_id: lane,
+        validator: owner.clone(),
+        release_at_ms: at,
+    };
+    let shares = |tx: &StateTransaction<'_, '_>| {
+        positions(&tx.world, &lane, &owner)
+            .map(|(_, share)| share.clone())
+            .collect::<Vec<_>>()
+    };
+    let status = |tx: &StateTransaction<'_, '_>| {
+        tx.world
+            .public_lane_validators
+            .get(&(lane, owner.clone()))
+            .unwrap()
+            .status
+    };
+    let before = shares(&tx);
+    for at in [latest + 1, u64::MAX] {
+        for (who, amount) in [(&owner, 100), (&staker, 50)] {
+            let error = withdraw(who, amount, at).execute(who, &mut tx).unwrap_err();
+            assert!(error.to_string().contains("exceeds one epoch"), "{error}");
+        }
+        // The refused withdrawals above already promoted a registration that was due.
+        let tenure = status(&tx);
+        assert!(!matches!(
+            tenure,
+            PublicLaneValidatorStatus::Exiting(_) | PublicLaneValidatorStatus::Exited
+        ));
+        let error = exit(at).execute(&owner, &mut tx).unwrap_err();
+        assert!(error.to_string().contains("exceeds one epoch"), "{error}");
+        assert_eq!(status(&tx), tenure, "a refused exit must keep the tenure");
+    }
+    assert_eq!(shares(&tx), before);
+    for (who, amount) in [(&owner, 100), (&staker, 50)] {
+        withdraw(who, amount, latest).execute(who, &mut tx).unwrap();
+    }
+    exit(latest).execute(&owner, &mut tx).unwrap();
+}
+
+#[test]
+fn a_self_bond_below_the_registration_minimum_cannot_stay_behind() {
+    let mut policy = committed_staking_fixture_policy();
+    policy.min_validator_stake = 400_u64.into();
+    let state = setup_state_with_staking_policy(policy);
+    let lane = LaneId::new(7);
+    let mut block = state.block(new_block_with_height_and_time(1, 0).as_ref().header());
+    let mut tx = block.transaction_for_callback_testing();
+    let (owner, staker, _, _) = prepare_accounts(&mut tx);
+    register_nominated_validator(&mut tx, lane, &owner, &staker);
+    let withdraw = |amount: u64, request: &str| SchedulePublicLaneUnbond {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: owner.clone(),
+        amount: amount.into(),
+        request_id: Hash::new(request),
+        release_at_ms: 0,
+    };
+    let bonded = |tx: &StateTransaction<'_, '_>| {
+        tx.world
+            .public_lane_stake_shares
+            .get(&stake_key(lane, &owner, &owner))
+            .unwrap()
+            .bonded
+            .clone()
+    };
+    for dust in [601, 999] {
+        let error = withdraw(dust, "dust").execute(&owner, &mut tx).unwrap_err();
+        assert!(
+            error.to_string().contains("below the registration minimum"),
+            "{error}"
+        );
+        assert_eq!(bonded(&tx), Quantity::from(1000_u64));
+    }
+    withdraw(600, "to the floor")
+        .execute(&owner, &mut tx)
+        .unwrap();
+    assert_eq!(bonded(&tx), Quantity::from(400_u64));
+    withdraw(400, "everything")
+        .execute(&owner, &mut tx)
+        .unwrap();
+    assert!(bonded(&tx).is_zero());
+}
+
+#[test]
+fn any_account_can_return_a_closed_validators_stake_and_free_its_slot() {
+    let mut state = setup_state();
+    set_epoch_length(&mut state, 3);
+    let lane = LaneId::new(7);
+    let mut block = state.block(new_block_with_height_and_time(1, 0).as_ref().header());
+    let mut tx = block.transaction_for_callback_testing();
+    let (owner, staker, _, definition) = prepare_accounts(&mut tx);
+    let (stranger, _) = gen_account_in("nexus");
+    Register::account(Account::new(stranger.clone()))
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+    register_nominated_validator(&mut tx, lane, &owner, &staker);
+    let request_id = Hash::new("abandoned stake");
+    let withdraw = |who: &AccountId, amount: u64| SchedulePublicLaneUnbond {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: who.clone(),
+        amount: amount.into(),
+        request_id,
+        release_at_ms: 0,
+    };
+    let refund = |tx: &StateTransaction<'_, '_>, who: &AccountId| FinalizePublicLaneUnbond {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: who.clone(),
+        request_id,
+        monetary_plan: fixture_unbond_plan(tx, lane, &owner, who, request_id),
+    };
+    // The operator leaves without withdrawing. Until its tenure closes, the
+    // positions belong to their owners alone.
+    ExitPublicLaneValidator {
+        lane_id: lane,
+        validator: owner.clone(),
+        release_at_ms: 0,
+    }
+    .execute(&owner, &mut tx)
+    .unwrap();
+    for (who, amount) in [(&owner, 1000), (&staker, 100)] {
+        assert!(withdraw(who, amount).execute(&stranger, &mut tx).is_err());
+    }
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    let mut block = state.block(new_block_with_height_and_time(8, 0).as_ref().header());
+    let mut tx = block.transaction_for_callback_testing();
+    set_fixture_xor_identity(&mut tx, &definition);
+    for (who, amount) in [(&owner, 1000), (&staker, 100)] {
+        let error = withdraw(who, amount - 1)
+            .execute(&stranger, &mut tx)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("complete remaining stake"),
+            "{error}"
+        );
+        withdraw(who, amount).execute(&stranger, &mut tx).unwrap();
+        assert!(refund(&tx, who).execute(&stranger, &mut tx).is_err());
+    }
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    let mut block = state.block(new_block_with_height_and_time(14, 0).as_ref().header());
+    let mut tx = block.transaction_for_callback_testing();
+    set_fixture_xor_identity(&mut tx, &definition);
+    let key = (lane, owner.clone());
+    for who in [&owner, &staker] {
+        let mut redirected = refund(&tx, who);
+        redirected.monetary_plan.destination_asset =
+            AssetId::new(definition.clone(), stranger.clone());
+        assert!(redirected.execute(&stranger, &mut tx).is_err());
+        assert!(tx.world.public_lane_validators.get(&key).is_some());
+        refund(&tx, who).execute(&stranger, &mut tx).unwrap();
+        assert_eq!(
+            tx.world
+                .assets
+                .get(&AssetId::new(definition.clone(), who.clone()))
+                .unwrap()
+                .as_ref(),
+            &Quantity::from(10_000_u64)
+        );
+    }
+    assert!(tx.world.public_lane_validators.get(&key).is_none());
+    assert!(tx.world.public_lane_stake_custody.get(&key).is_none());
+    assert!(positions(&tx.world, &lane, &owner).next().is_none());
+}
+
+#[test]
+fn stake_lookups_visit_only_the_named_validator_and_lane() {
+    let state = setup_state();
+    let mut block = state.block(block_header_with_height(1));
+    let mut tx = block.transaction_for_callback_testing();
+    let (first, second, _, _) = prepare_accounts(&mut tx);
+    let lanes = [LaneId::new(7), LaneId::new(8)];
+    for lane in lanes {
+        for (validator, staker) in [(&first, &second), (&second, &first)] {
+            for owner in [validator, staker] {
+                tx.world.public_lane_stake_shares.insert(
+                    stake_key(lane, validator, owner),
+                    PublicLaneStakeShare {
+                        lane_id: lane,
+                        validator: validator.clone(),
+                        staker: owner.clone(),
+                        bonded: 1_u64.into(),
+                        lots: [(1, 1_u64.into())].into(),
+                        pending_unbonds: BTreeMap::new(),
+                        metadata: Metadata::default(),
+                    },
+                );
+            }
+        }
+    }
+    let all = tx
+        .world
+        .public_lane_stake_shares
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(all.len(), 8);
+    for lane in lanes {
+        let expected = |validator: Option<&AccountId>| {
+            all.iter()
+                .filter(|key| key.0 == lane && validator.is_none_or(|named| &key.1 == named))
+                .collect::<Vec<_>>()
+        };
+        for validator in [&first, &second] {
+            let found = positions(&tx.world, &lane, validator)
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>();
+            assert_eq!(found, expected(Some(validator)));
+            assert_eq!(found.len(), 2);
+        }
+        let found = lane_positions(&tx.world, &lane)
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected(None));
+        assert_eq!(found.len(), 4);
+    }
+    assert!(lane_positions(&tx.world, &LaneId::new(9)).next().is_none());
+}
+
 #[test]
 fn matured_nomination_returns_while_signed_incumbent_self_stake_remains_held() {
     let lane = LaneId::SINGLE;

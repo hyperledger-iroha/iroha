@@ -4,7 +4,7 @@ use crate::fixture::generate;
 use iroha_sumeragi::types::Bitmap;
 
 #[test]
-fn proof_only_needs_count_and_root_and_rejects_mutations() {
+fn proof_binds_the_prepared_statement_and_rejects_mutations() {
     let (batch, sigs) = generate(4, 2);
     let proof = prove(&batch, &sigs).unwrap();
     let statement = prepare(&batch).unwrap();
@@ -27,6 +27,14 @@ fn proof_only_needs_count_and_root_and_rejects_mutations() {
     }
     for count in [0, 5, 7, 21 * 256 + 1, usize::MAX] {
         assert!(!proof.verify(&Statement { count, ..statement }));
+    }
+    // A changed but still monotone profile fits the same domain.
+    // An invalid first width, increasing pair or missing root must fail too.
+    for (level, width) in [(0, 5), (1, 5), (2, 6), (31, 0)] {
+        let mut other = statement;
+        other.widths[level] = width;
+        assert_ne!(binding(&other), binding(&statement));
+        assert!(!proof.verify(&other));
     }
     for change in [
         (|p: &mut Proof| p.corrupt()) as fn(&mut Proof),
@@ -99,8 +107,10 @@ fn shared_parent_binds_retiring_digest_and_target() {
     assert_eq!(child.index & 1, 1);
     assert_eq!(child.merges, 0);
     assert_ne!(owner.merges & (1 << child.levels), 0);
-    let last = slot * LOCAL + 94 + child.levels - 1;
-    let receiver = states[child.target * LOCAL + 94 + child.levels].map(u64::to_le_bytes);
+    let rank = |slot| tree.order.iter().position(|&s| s == slot).unwrap();
+    let start = rank(slot) * LOCAL;
+    let last = start + 94 + child.levels - 1;
+    let receiver = states[rank(child.target) * LOCAL + 94 + child.levels].map(u64::to_le_bytes);
     let right = &receiver.as_flattened()[62..82];
     let exit = |mut state: [u64; 25]| {
         keccak_f(&mut state);
@@ -133,7 +143,7 @@ fn shared_parent_binds_retiring_digest_and_target() {
         .unwrap();
     let mask = child.leaf()[102] ^ other.leaf()[102];
     assert_ne!(mask, 0);
-    states[slot * LOCAL + 127][102 / 8] ^= u64::from(mask) << (8 * (102 % 8));
+    states[start + 127][102 / 8] ^= u64::from(mask) << (8 * (102 % 8));
     assert!(!accepts(&states));
 }
 
@@ -164,39 +174,59 @@ fn step_order_is_free_but_no_active_step_can_be_duplicated() {
 }
 
 #[test]
-fn packed_blocks_preserve_ordinals_and_cut_requested_shapes_fourfold() {
-    for qcs in [1, 16, 64, 256] {
+fn dense_intervals_have_no_internal_padding_at_requested_sizes() {
+    for qcs in [1usize, 16, 64, 256] {
         let count = 21 * qcs;
-        let dim = shape(&Statement {
+        // Exercise full and sparse levels in each layout, independent
+        // of fixture generation and of the Merkle planner.
+        let widths = std::array::from_fn(|i| (count >> i).max(21) as u16);
+        let statement = Statement {
             count,
             root: [0; 32],
-        });
-        assert_eq!(dim.n() * 4, count.next_power_of_two() * 512);
-        let mut seen = vec![false; dim.n()];
-        for v in 0..GROUPS * dim.n_blocks() {
-            for row in 0..LOCAL {
-                let offset = position(v, dim.n_blocks(), row);
-                assert_eq!(offset % dim.n_blocks(), v % dim.n_blocks());
-                assert!(!seen[offset]);
-                seen[offset] = true;
-            }
-        }
+            widths,
+        };
+        let layout = Layout::new(&statement).unwrap();
+        let parents: usize = widths.into_iter().map(usize::from).sum();
+        let (states, blocks, domain) = statement.trace_counts();
+        assert_eq!(
+            states,
+            count * (104 + count.next_power_of_two().ilog2() as usize) + parents
+        );
+        assert_eq!(blocks, states.div_ceil(512));
+        assert_eq!(domain, states.next_power_of_two());
+        assert_eq!(layout.offsets[126] - layout.offsets[94], parents);
+        assert_eq!(layout.interval(148).end, states);
+        assert!(layout.interval(149).is_empty());
     }
 }
 
 #[test]
-fn padded_and_virtual_groups_bind_a_non_power_of_two_batch() {
-    // Nine leaves use all four blocks in the first two groups
-    // and one vote in the last physical group.
+fn dense_trace_binds_unaligned_runs_and_only_pads_the_suffix() {
     let (batch, sigs) = generate(4, 3);
     let (statement, states) = witness::inputs(&batch, &sigs).unwrap();
-    let dim = shape(&statement);
-    let trace = pack(&states, dim);
-    for (v, vote) in states.as_chunks::<LOCAL>().0.iter().enumerate() {
-        for (row, state) in vote.iter().enumerate() {
-            assert_eq!(&trace[position(v, dim.n_blocks(), row)], state);
+    let layout = Layout::new(&statement).unwrap();
+    let trace = layout.pack(&states);
+    let tree = public::Tree::new(&batch).unwrap();
+    let mut pos = 0;
+    for row in 0..LOCAL {
+        let run = layout.interval(row);
+        assert_eq!(pos, run.start);
+        for (rank, &slot) in tree.order.iter().enumerate() {
+            let active = match row {
+                94..126 => row - 94 < tree.votes[slot].levels,
+                128..141 => row - 128 < tree.parents.len(),
+                149.. => false,
+                _ => true,
+            };
+            assert_eq!(active, rank < run.len());
+            if active {
+                assert_eq!(trace[pos], states[rank * LOCAL + row]);
+                pos += 1;
+            }
         }
     }
+    assert_eq!(pos, layout.written());
+    assert!(trace[pos..].iter().all(|state| *state == [0; 25]));
     let bytes = prove_states(&statement, &states).unwrap();
     assert!(Proof { bytes }.verify(&statement));
 }

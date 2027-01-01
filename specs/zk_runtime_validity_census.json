@@ -1487,6 +1487,7 @@
     ["crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs", "chain_literal", "TairaGlobal", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "bsc-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ethereum-mainnet", 1],
+    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "solana-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "sora-taira", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-testnet", 1],
@@ -1641,6 +1642,8 @@
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 3],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 2],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 2],
+    ["crates/iroha_core/src/state/output_payment_run.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 1],
+    ["crates/iroha_core/src/state/output_payment_run.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 1],
     ["crates/iroha_core/src/state/repair_rehearsal.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 1],
     ["crates/iroha_core/src/tx.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 1],
     ["crates/iroha_core/src/tx.rs", "node_policy_read", "pipeline.ivm_max_decoded_bytes", 1],
@@ -1871,7 +1874,9 @@
      "contains": "pub enum FraudRiskBand {"
     }
    ],
-   "sites": [],
+   "sites": [
+    ["crates/iroha_core/src/state/payment_child.rs", "node_policy_read", "fraud.policy", 1]
+   ],
    "anchors": [
     {
      "path": "crates/iroha_data_model/src/fraud/admission_policy.rs",
@@ -2797,8 +2802,9 @@
    "gates": "anchored AXT: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`UnsupportedServices` rejects a service profile that cannot resolve the selected AXT source receipts definition. `AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
+   "note": "`UnsupportedAmount` (crates/iroha_core/src/fastpq/axt_issuance.rs) refuses to issue a spend for an amount that is zero, fractional or wider than 128 bits, before any proof exists. `UnsupportedServices` rejects a service profile that cannot resolve the selected AXT source receipts definition. `AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
    "sites": [
+    ["crates/iroha_core/src/fastpq/axt_issuance.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/nexus/axt.rs", "unavailable", "unavailable", 1]
    ]
@@ -2823,14 +2829,14 @@
      "name": "local_fastpq_allocation_refusal_does_not_record_axt_rejection"
     },
     {
-     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "name": "only_local_allocation_failure_defers_the_attempt"
+     "path": "crates/iroha_core/src/execution_attempt.rs",
+     "name": "fastpq_deferral_keeps_every_local_refusal_and_no_verdict"
     }
    ],
    "sites": [
     ["crates/fastpq_prover/src/axt_binding/source_occurrence.rs", "unavailable", "local_resource", 3],
     ["crates/iroha_core/src/block/valid/axt_spend.rs", "unavailable", "local_resource", 1],
-    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 3],
+    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/state/axt_spend_issuer.rs", "unavailable", "local_resource", 1]
    ]
@@ -3049,7 +3055,7 @@
    "sites": [
     ["crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect/funded_preparation.rs", "activation", "lifecycle", 2],
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 19],
-    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "activation", "lifecycle", 12],
+    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "activation", "lifecycle", 13],
     ["crates/iroha_data_model/src/fastpq/execution_effect.rs", "activation", "lifecycle", 1]
    ]
   },
@@ -3088,8 +3094,8 @@
     ["crates/fastpq_prover/src/error.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_core/src/fastpq/source_prefix_lengths.rs", "unavailable", "unsupported", 2],
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "unsupported", 13],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "unsupported", 12],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "unsupported", 4],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "unsupported", 13],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "unsupported", 5],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs", "unavailable", "unsupported", 4],
     ["crates/iroha_data_model/src/fastpq/execution_effect/admitted/fixed.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/fastpq/source_statement.rs", "unavailable", "unsupported", 1]
@@ -3122,7 +3128,7 @@
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "local_resource", 3],
-    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "unavailable", "local_resource", 3]
+    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "unavailable", "local_resource", 4]
    ],
    "note": "The autonomous producer classifies original typed capacity, allocator, Interrupted/WouldBlock and missing optional transport causes; fixed bounds, malformed proofs, identity mismatches and invariants remain terminal. Retrying retains the exact source, statement index and original error. Neither retry nor terminal local proof-production failure rejects or credits a ledger payment. Missing source transport invokes the isolated original-seed executor; no live State or settlement status is published. Exact-root transform preparation/publication and its payload accessor retain the same typed DeviceUnavailable result for missing required GPU execution; Auto/CPU dispatch keeps its deterministic CPU behavior. These are local execution-resource outcomes, not proof-profile or acceptance selectors.",
    "tests": [
@@ -4562,6 +4568,7 @@
     ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "unavailable", "suspended", 7],
     ["crates/iroha_core/src/sumeragi/evidence/sccp_record.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/sumeragi/penalties/sccp.rs", "activation", "activation", 2],
+    ["crates/iroha_data_model/src/isi/installed_sccp.rs", "activation", "activation", 4],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "activation", 5],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "lifecycle", 6],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "unavailable", "suspended", 3],
@@ -4569,7 +4576,7 @@
     ["crates/iroha_data_model/src/sccp/events.rs", "activation", "activation", 6],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "suspended", 1],
     ["crates/iroha_data_model/src/sccp/generation.rs", "activation", "activation", 2],
-    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 19],
+    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 20],
     ["crates/iroha_data_model/src/sccp/governance.rs", "unavailable", "suspended", 6],
     ["crates/iroha_data_model/src/sccp/light_client.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/native.rs", "activation", "activation", 5],
@@ -4654,6 +4661,28 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/light_client_metadata.rs", "time_budget", "deadline", 18],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/message_metadata.rs", "time_budget", "deadline", 13],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/reconciliation.rs", "time_budget", "deadline", 4]
+   ]
+  },
+  {
+   "id": "sccp.proof_ingress_pacing",
+   "kind": "wall_clock",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_core/src/queue/proof_ingress.rs",
+   "symbol": "pub(super) fn charge_sccp_proof(",
+   "gates": "How many proof checks of fee-exempt SCCP transactions one submission source may cause at this node's queue ([queue.sccp_proofs]).",
+   "decided_by": "Nothing in consensus. The allowance is back-pressure of the local queue: a refused submission gets the retryable queue::Error::Full before its proof is checked, and no verdict on the proof is recorded.",
+   "attribution": "read",
+   "note": "LightClientAdmission and charge_forwarded_proofs use the local clock to pace verification. An unused frame returns its charge. Queue admission refunds the source allowance for a successful peer self-claim without refunding shared work. Block validation, execution and proposal selection never read it. It does not apply to a transaction that pays the ordinary fee or to this node's own keeper, and evidence keeps its separate pairing bucket (specs/sccp.md sections 4.9 and 4.19).",
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/queue/proof_ingress/tests.rs",
+     "name": "a_source_repays_the_work_it_started_before_it_starts_more"
+    }
+   ],
+   "sites": [
+    ["crates/iroha_core/src/queue.rs", "core_wall_clock", "instant", 1],
+    ["crates/iroha_core/src/queue/proof_ingress.rs", "wall_clock", "instant", 1]
    ]
   },
   {
@@ -6339,8 +6368,9 @@
     ["crates/iroha_core/src/sumeragi/evidence_history/funded_attribution/restore.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 6],
+    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
+    ["crates/iroha_torii/src/sccp/solana/service.rs", "unavailable", "unavailable", 1],
     ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "unavailable", "unavailable", 6],
@@ -7730,7 +7760,7 @@
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 2},
    "test-network-private-settlement-evidence": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0},
    "zk-ipa-native": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 1},
-   "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 18},
+   "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 20},
    "zk-proof-tags": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0},
    "zk-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."}
@@ -7758,7 +7788,7 @@
    "application": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bfv-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "bfv-test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 117},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 118},
    "consensus": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "crypto-parity-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
@@ -7912,9 +7942,9 @@
   }
  },
  "summary": {
-  "entries": 254,
-  "sites": 1700,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 255,
+  "sites": 1709,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 134, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 155, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

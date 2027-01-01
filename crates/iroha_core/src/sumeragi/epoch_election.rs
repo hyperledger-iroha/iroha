@@ -15,6 +15,7 @@ pub use upgrade_rehearsal::{
 mod plan;
 mod pq;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
+use crate::validation_fee_rewards::{AsStakePrefix, StakePrefix};
 pub use owned::{
     BoundaryCaptureError, FrozenEpochBoundary, capture_continuation, retain_outcome_schedule,
     retain_schedule,
@@ -201,11 +202,6 @@ impl<'a> CheckedElectionView<'a> {
             .count();
         let mut primary = ChargedBuffer::new(count, budget).map_err(BoundaryCaptureError::from)?;
         let mut custody = world.public_lane_stake_custody().iter().peekable();
-        let mut self_shares = world
-            .public_lane_stake_shares()
-            .iter()
-            .filter(|(key, _)| key.0 == LaneId::SINGLE && key.1 == key.2)
-            .peekable();
         for (key, record) in world
             .public_lane_validators()
             .iter()
@@ -218,13 +214,10 @@ impl<'a> CheckedElectionView<'a> {
                 .peek()
                 .filter(|(held_key, _)| *held_key == key)
                 .map(|(_, value)| *value);
-            while self_shares.peek().is_some_and(|(id, _)| id.1 < key.1) {
-                self_shares.next();
-            }
-            let self_share = self_shares
-                .peek()
-                .filter(|(id, _)| id.1 == key.1)
-                .map(|(_, share)| *share);
+            // Nominations never enter this capture; read only the operator's own row.
+            let self_share = world
+                .public_lane_stake_shares()
+                .get::<dyn AsStakePrefix>(&StakePrefix::exact(&key.0, &key.1, &key.1));
             primary
                 .try_push(CheckedSeat {
                     record,

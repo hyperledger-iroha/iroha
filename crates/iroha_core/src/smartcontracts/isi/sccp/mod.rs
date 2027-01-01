@@ -60,6 +60,7 @@ pub(crate) mod risk;
 mod rotation;
 pub mod self_claim;
 pub mod settle;
+pub(crate) mod solana_limits;
 pub mod store;
 pub mod verifier_budget;
 pub mod voids;

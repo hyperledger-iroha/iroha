@@ -816,7 +816,8 @@ fn require_cut(
 /// `B+R` is also the root that `runtime_citizen_referenda_foundation_v1` founds,
 /// `S+R` the one that `runtime_sccp_citizen_referenda_foundation_v1` founds, and `B+A+R` the one
 /// that selected R before A. Taira also requires P+K, with and without R, on both
-/// sides of the Ironwood cutover. Time and restricted read delegation add no storage.
+/// sides of the Ironwood cutover. Time and restricted read delegation add no storage. Neither does
+/// an SCCP verifier, so the recipes that include Solana's have the schemas of `S` and `S+R`.
 fn native_world_schema_selections_v1() -> Result<
     Vec<(
         String,

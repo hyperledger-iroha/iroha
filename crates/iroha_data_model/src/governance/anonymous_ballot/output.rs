@@ -979,9 +979,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             (0..10).collect::<Vec<_>>()
         );
-        let mut reader = &10_u32.to_le_bytes()[..];
+        let mut encoded = GovernanceLifecycleItemV1::LapseRequest {
+            body: ParliamentBody::PolicyJury,
+        }
+        .encode();
         assert!(
-            <GovernanceLifecycleItemV1 as Decode>::decode(&mut reader).is_err(),
+            <GovernanceLifecycleItemV1 as Decode>::decode(&mut &encoded[..4]).is_err(),
+            "a lapse must name the body whose request expired"
+        );
+        encoded[..4].copy_from_slice(&10_u32.to_le_bytes());
+        assert!(
+            <GovernanceLifecycleItemV1 as Decode>::decode(&mut encoded.as_slice()).is_err(),
             "a native receipt must reject an unassigned lifecycle tag"
         );
     }

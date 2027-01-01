@@ -1,14 +1,13 @@
 //! Prepaid historical membership and original resumable pre-World preparation.
-use super::*;
-use concread::bptree::{
-    AllocationDemand, BptreeMap, BptreeMapOwned, BptreeMapReadTxn, ClonePlanning,
-    MapAdmissionError, NodeCloning, NodeFunding, OwnedWriteError, PlanningError, Prepaid,
+use super::{
+    run_cell::{Cut, Runs, Work, Writer},
+    run_merge::{admit_before_merge, is_pool_full},
+    runs::{Run, build_list, list_layouts, run_from_rows, tip_bytes},
+    *,
 };
-use iroha_allocation::shared::{Reserved, Shared};
-use iroha_allocation::{
-    AllocationBudget, AllocationCharge, AllocationRefusal, AllocationReservation, ChargedBuffer,
-    ChargedBufferError, ChargedBufferFromChargeError,
-};
+use concread::bptree::{OwnedWriteError, PlanningError};
+use iroha_allocation::release::{DeferredReleaseBatch, ReleaseNotification};
+use iroha_allocation::{AllocationRefusal, AllocationReservation, ChargedBufferError};
 
 #[derive(Debug, Default)]
 pub(super) struct IdentityState {
@@ -25,14 +24,11 @@ impl IdentityState {
     }
 }
 pub(super) type Identity = Shared<IdentityState, AllocationCharge>;
-pub(super) type Mode = Prepaid<Policy>;
-pub(super) type Map = BptreeMap<Key, Value, Mode>;
-pub(super) type Work = BptreeMapOwned<Key, Value, Mode>;
-pub(super) type Reader<'a> = BptreeMapReadTxn<'a, Key, Value, Mode>;
 
-/// Exact allocation of either independent membership release control.
+/// Exact allocation of each of the three membership release controls: logical
+/// membership, the history writer and the history reader lock.
 pub(super) fn release_control_layout() -> Layout {
-    iroha_allocation::release::ReleaseNotification::allocation_layout::<AllocationCharge>()
+    ReleaseNotification::allocation_layout::<AllocationCharge>()
 }
 
 /// Local resource refusal, never a deterministic transaction or block verdict.
@@ -94,50 +90,6 @@ pub(super) fn physical_error(
         OwnedWriteError::Poisoned => MembershipAdmissionError::Poisoned,
     }
 }
-pub(super) fn edit_error(
-    error: MapAdmissionError<AllocationRefusal>,
-    wait: iroha_allocation::release::ReleaseWait,
-) -> MembershipAdmissionError {
-    match error {
-        MapAdmissionError::Busy => MembershipAdmissionError::Busy(wait),
-        MapAdmissionError::Changed => MembershipAdmissionError::Changed(wait),
-        MapAdmissionError::Poisoned => MembershipAdmissionError::Poisoned,
-        MapAdmissionError::Planning(e) => MembershipAdmissionError::Planning(e),
-        MapAdmissionError::Refused(e) => MembershipAdmissionError::Capacity(e),
-    }
-}
-
-pub(super) struct Policy(AllocationReservation);
-impl NodeFunding for Policy {
-    type Charge = AllocationCharge;
-    fn take_node_charge(&mut self, layout: std::alloc::Layout) -> AllocationCharge {
-        self.0
-            .try_split(layout)
-            .expect("complete native membership plan")
-    }
-}
-impl NodeCloning<Key, Value> for Policy {
-    fn clone_key(&mut self, key: &Key) -> Key {
-        *key
-    }
-    fn clone_value(&mut self, value: &Value) -> Value {
-        *value
-    }
-}
-impl ClonePlanning<Key, Value> for Policy {
-    fn plan_key(_: &Key, _: &mut AllocationDemand) -> Result<(), PlanningError> {
-        Ok(())
-    }
-    fn plan_value(_: &Value, _: &mut AllocationDemand) -> Result<(), PlanningError> {
-        Ok(())
-    }
-}
-pub(super) fn admit(
-    budget: &AllocationBudget,
-    demand: AllocationDemand,
-) -> Result<Policy, AllocationRefusal> {
-    budget.try_reserve_bytes(demand.bytes()).map(Policy)
-}
 #[cfg(test)]
 pub(super) fn new_identity(
     budget: &AllocationBudget,
@@ -154,22 +106,21 @@ pub(super) fn new_identity(
     ))
 }
 
-/// One original preparation. A capacity retry resumes this same cursor/batch;
-/// it cannot rebuild already completed work against a newly sampled cut.
+/// One original preparation: the private successor of the generation it read.
+/// Its allocations are admitted together, so a refusal leaves nothing behind
+/// and a retry starts from the same tip and predecessor.
 pub struct Pending {
     pub(super) predecessor: Identity,
     pub(super) latest: Option<Tip>,
     pub(super) replacement: bool,
     pub(super) next_sequence: u64,
-    batch: Option<ChargedBuffer<Key>>,
-    next: usize,
     pub(super) work: Option<Work>,
     pub(super) next_identity: Option<Identity>,
-    pub(super) baseline: Option<concread::bptree::BptreeMapRetainedPredecessor<Key, Value, Mode>>,
+    pub(super) baseline: Option<Cut>,
     leased: bool,
     // Last: clear the original loan and retire payloads before its actual wake.
     lease_release: Option<iroha_allocation::release::DeferredRelease>,
-    pub(super) attachment_releases: iroha_allocation::release::DeferredReleaseBatch,
+    pub(super) attachment_releases: DeferredReleaseBatch,
 }
 impl Pending {
     fn new(
@@ -177,15 +128,13 @@ impl Pending {
         latest: Option<Tip>,
         replacement: bool,
         next_sequence: u64,
-        attachment_releases: iroha_allocation::release::DeferredReleaseBatch,
+        attachment_releases: DeferredReleaseBatch,
     ) -> Self {
         Self {
             predecessor,
             latest,
             replacement,
             next_sequence,
-            batch: None,
-            next: 0,
             work: None,
             next_identity: None,
             baseline: None,
@@ -201,173 +150,129 @@ impl Pending {
         }
         self.lease_release.take()
     }
+    /// The committed tip this successor adds to history. A replacement undoes
+    /// that tip instead, and an empty tip has nothing to add.
+    fn promoted(&self) -> Option<&Tip> {
+        self.latest
+            .as_ref()
+            .filter(|tip| !self.replacement && tip.transactions.len() != 0)
+    }
     fn advance(
         &mut self,
         storage: &TransactionsStorage,
-        releases: &mut iroha_allocation::release::DeferredReleaseBatch,
+        releases: &mut DeferredReleaseBatch,
     ) -> Result<(), MembershipAdmissionError> {
-        if self.work.is_none() {
-            let len = if self.replacement {
-                0
-            } else {
-                self.latest.as_ref().map_or(0, |b| b.transactions.len())
-            };
-            let batch_layout = std::alloc::Layout::array::<Key>(len).map_err(|_| {
-                MembershipAdmissionError::Capacity(AllocationRefusal::DemandOverflow)
-            })?;
-            let identity_layout = Identity::layout();
-            let writer = storage.try_history_writer(releases, |existing, additional| {
-                let required = existing
-                    .bytes()
-                    .checked_add(additional.bytes())
-                    .and_then(|n| n.checked_add(batch_layout.size()))
-                    .and_then(|n| n.checked_add(identity_layout.size().checked_mul(2)?))
-                    .and_then(|n| n.checked_add(release_control_layout().size().checked_mul(2)?))
-                    .ok_or(MembershipAdmissionError::Capacity(
-                        AllocationRefusal::DemandOverflow,
-                    ))?;
-                if required > storage.budget.limit_bytes() {
-                    return Err(MembershipAdmissionError::Capacity(
-                        AllocationRefusal::ExceedsLimit {
-                            requested_bytes: required,
-                            limit_bytes: storage.budget.limit_bytes(),
-                        },
-                    ));
-                }
-                // The callback precedes every cursor shell allocation. Fund
-                // its exact demand with the missing original batch and next
-                // identity in one pool acquisition before sorting or building
-                // any of them. Already retained siblings remain owned by this
-                // Pending across a later private-tree insertion refusal.
-                let initial_bytes = additional
-                    .bytes()
-                    .checked_add(if self.batch.is_none() {
-                        batch_layout.size()
-                    } else {
-                        0
-                    })
-                    .and_then(|n| {
-                        n.checked_add(if self.next_identity.is_none() {
-                            identity_layout.size()
-                        } else {
-                            0
-                        })
-                    })
-                    .ok_or(MembershipAdmissionError::Capacity(
-                        AllocationRefusal::DemandOverflow,
-                    ))?;
-                let mut reservation = storage
-                    .budget
-                    .try_reserve_bytes(initial_bytes)
-                    .map_err(MembershipAdmissionError::Capacity)?;
-                if self.next_identity.is_none() {
-                    let charge = reservation
-                        .try_split(identity_layout)
-                        .expect("complete original identity layout was admitted");
-                    let shell = Reserved::<IdentityState, AllocationCharge>::try_new(charge)
-                        .map_err(|(_charge, error)| MembershipAdmissionError::Allocator {
-                            requested_bytes: error.layout().size(),
-                        })?;
-                    self.next_identity = Some(shell.initialize(IdentityState::default()));
-                }
-                if self.batch.is_none() {
-                    let charge = reservation
-                        .try_split(batch_layout)
-                        .expect("complete original batch layout was admitted");
-                    let mut batch = ChargedBuffer::try_from_charge(len, charge).map_err(
-                        |(_charge, error)| match error {
-                            ChargedBufferFromChargeError::Allocator { layout } => {
-                                MembershipAdmissionError::Allocator {
-                                    requested_bytes: layout.size(),
-                                }
-                            }
-                            ChargedBufferFromChargeError::DemandOverflow
-                            | ChargedBufferFromChargeError::LayoutMismatch { .. } => {
-                                unreachable!("checked original batch layout and charge")
-                            }
-                        },
-                    )?;
-                    if !self.replacement
-                        && let Some(latest) = &self.latest
-                    {
-                        for key in &latest.transactions {
-                            batch
-                                .append(std::slice::from_ref(key))
-                                .expect("exact preceding tip count");
-                        }
-                    }
-                    batch.as_mut_slice().sort_unstable();
-                    self.batch = Some(batch);
-                }
-                debug_assert_eq!(reservation.remaining_bytes(), additional.bytes());
-                Ok(Policy(reservation))
-            })?;
-            self.baseline = Some(writer.predecessor().retain());
-            self.work = Some(
-                writer
-                    .try_release_into_observed(
-                        releases,
-                        concread::bptree::BptreeMapWriteTxn::detach,
-                        || storage.blocks.is_poisoned(),
-                    )
-                    .unwrap_or_else(|_| unreachable!("original physical history release family")),
-            );
+        if self.work.is_some() {
+            return Ok(());
         }
-        let batch = self.batch.as_ref().expect("original funded batch");
-        let work = self.work.as_mut().expect("original successor");
-        while self.next < batch.as_slice().len() {
-            let key = batch.as_slice()[self.next];
-            let height = self
-                .latest
-                .as_ref()
-                .expect("nonempty promotion has a tip")
-                .height;
-            let wait = storage.released.observe();
-            let result = work.try_insert_admitted(key, height, |d| admit(&storage.budget, d));
-            if let Err((_, error)) = result {
-                // Distinguish a permanently impossible original successor from
-                // credits retained by other readers. This floor is diagnostic,
-                // not an authorization and is computed only after refusal.
-                let error = edit_error(error, wait);
-                if let MembershipAdmissionError::Capacity(AllocationRefusal::Capacity {
-                    requested_bytes,
-                    ..
-                }) = error
-                {
-                    let floor = work
-                        .required_allocation_floor()
-                        .map_err(MembershipAdmissionError::Planning)?
-                        .bytes();
-                    let batch_bytes = std::alloc::Layout::array::<Key>(batch.capacity())
-                        .map_err(|_| {
-                            MembershipAdmissionError::Capacity(AllocationRefusal::DemandOverflow)
-                        })?
-                        .size();
-                    let required = floor
-                        .checked_add(batch_bytes)
-                        .and_then(|n| n.checked_add(Identity::layout().size() * 2))
-                        .and_then(|n| {
-                            n.checked_add(release_control_layout().size().checked_mul(2)?)
-                        })
-                        .and_then(|n| n.checked_add(requested_bytes))
-                        .ok_or(MembershipAdmissionError::Capacity(
-                            AllocationRefusal::DemandOverflow,
-                        ))?;
-                    if required > storage.budget.limit_bytes() {
-                        return Err(MembershipAdmissionError::Capacity(
-                            AllocationRefusal::ExceedsLimit {
-                                requested_bytes: required,
-                                limit_bytes: storage.budget.limit_bytes(),
-                            },
-                        ));
-                    }
-                }
-                return Err(error);
-            }
-            self.next += 1;
-        }
+        let (work, identity) = storage.try_history_writer(releases, |writer| {
+            admit_before_merge(
+                &storage.budget,
+                &storage.blocks,
+                || self.build_successor(storage, writer),
+                is_pool_full,
+            )
+        })?;
+        self.baseline = Some(work.predecessor().clone());
+        self.work = Some(work);
+        self.next_identity = Some(identity);
         Ok(())
     }
+    /// Admit and build the next generation and identity under the acquired
+    /// writer. The tip is shared, never copied: this takes a few handles
+    /// however many keys the tip and the history hold.
+    fn build_successor(
+        &self,
+        storage: &TransactionsStorage,
+        writer: &Writer<'_>,
+    ) -> Result<(Work, Identity), MembershipAdmissionError> {
+        let overflow = || MembershipAdmissionError::Capacity(AllocationRefusal::DemandOverflow);
+        let current = writer.current();
+        let runs = current.runs();
+        // A finished merge takes the places of its unchanged inputs here and
+        // nowhere else, and never in a replacement. The merge funded the output.
+        let (merged, output) = (!self.replacement)
+            .then(|| storage.blocks.merged_runs(current))
+            .flatten()
+            .map_or((0..0, None), |(inputs, output)| (inputs, Some(output)));
+        let promoted = self.promoted();
+        let count = (runs.len() - merged.len())
+            .checked_add(usize::from(output.is_some()))
+            .and_then(|count| count.checked_add(usize::from(promoted.is_some())))
+            .ok_or_else(overflow)?;
+        let identity_layout = Identity::layout();
+        let demand = list_layouts(count)?
+            .into_iter()
+            .try_fold(identity_layout.size(), |total, layout| {
+                total.checked_add(layout.size())
+            })
+            .ok_or_else(overflow)?;
+        // Distinguish a permanently impossible successor from credits retained
+        // by readers or a merge: it needs both generations, the tip it shares
+        // and the fixed controls at once.
+        let required = current
+            .charged_bytes()
+            .checked_add(self.latest.as_ref().map_or(0, tip_bytes))
+            .and_then(|total| total.checked_add(identity_layout.size()))
+            .and_then(|total| total.checked_add(release_control_layout().size().checked_mul(3)?))
+            .and_then(|total| total.checked_add(demand))
+            .ok_or_else(overflow)?;
+        let limit_bytes = storage.budget.limit_bytes();
+        if required > limit_bytes {
+            return Err(MembershipAdmissionError::Capacity(
+                AllocationRefusal::ExceedsLimit {
+                    requested_bytes: required,
+                    limit_bytes,
+                },
+            ));
+        }
+        let mut reservation = storage
+            .budget
+            .try_reserve_bytes(demand)
+            .map_err(MembershipAdmissionError::Capacity)?;
+        let identity = funded_identity(&mut reservation)?;
+        let next = build_list(
+            count,
+            runs[..merged.start]
+                .iter()
+                .cloned()
+                .chain(output)
+                .chain(runs[merged.end..].iter().cloned())
+                .chain(promoted.cloned().map(Run::Tip)),
+            &mut reservation,
+        )?;
+        debug_assert_eq!(reservation.remaining_bytes(), 0);
+        Ok((Work::new(&storage.blocks, current.clone(), next), identity))
+    }
+}
+
+/// Take one identity from an already admitted reservation.
+fn funded_identity(
+    reservation: &mut AllocationReservation,
+) -> Result<Identity, MembershipAdmissionError> {
+    let charge = reservation
+        .try_split(Identity::layout())
+        .expect("complete original identity layout was admitted");
+    let shell = Reserved::<IdentityState, AllocationCharge>::try_new(charge).map_err(
+        |(_charge, error)| MembershipAdmissionError::Allocator {
+            requested_bytes: error.layout().size(),
+        },
+    )?;
+    Ok(shell.initialize(IdentityState::default()))
+}
+
+/// Take one release control from an already admitted reservation.
+fn funded_control(
+    reservation: &mut AllocationReservation,
+) -> Result<ReleaseNotification, MembershipAdmissionError> {
+    let charge = reservation
+        .try_split(release_control_layout())
+        .expect("complete release control layout was admitted");
+    ReleaseNotification::try_new_charged(charge).map_err(|(_charge, error)| {
+        MembershipAdmissionError::Allocator {
+            requested_bytes: error.layout().size(),
+        }
+    })
 }
 
 impl Drop for Pending {
@@ -380,114 +285,88 @@ impl Drop for Pending {
 }
 
 impl TransactionsStorage {
-    /// Admit under the original physical writer and preserve its source through
-    /// success, refusal and unwind. The caller owns the batch before logical locks.
-    pub(super) fn try_history_writer<'a>(
-        &'a self,
-        releases: &mut iroha_allocation::release::DeferredReleaseBatch,
-        admit: impl FnOnce(
-            AllocationDemand,
-            AllocationDemand,
-        ) -> Result<Policy, MembershipAdmissionError>,
-    ) -> Result<
-        iroha_allocation::release::ReleaseGuard<
-            'a,
-            concread::bptree::BptreeMapWriteTxn<'a, Key, Value, Mode>,
-        >,
-        MembershipAdmissionError,
-    > {
+    /// Run one preparation under the original physical writer and preserve its
+    /// source through success, refusal and unwind. The caller owns the batch
+    /// before logical locks. An unwind of `prepare` poisons the writer.
+    pub(super) fn try_history_writer<R>(
+        &self,
+        releases: &mut DeferredReleaseBatch,
+        prepare: impl FnOnce(&Writer<'_>) -> Result<R, MembershipAdmissionError>,
+    ) -> Result<R, MembershipAdmissionError> {
         let wait = self.history_release_wait();
-        let acquired = self
+        let writer = self
             .blocks
             .try_acquire_writer()
-            .ok_or_else(|| MembershipAdmissionError::Busy(wait.clone()))?;
-        let writer = self
-            .history_released
-            .guard(acquired)
-            .try_map_preserving_release_into(
+            .ok_or_else(|| MembershipAdmissionError::Busy(wait))?;
+        self.history_released
+            .guard(writer)
+            .try_release_into_observed(
                 releases,
-                |acquired| acquired.try_write_admitted_with_footprint(admit),
+                |writer| {
+                    if writer.is_poisoned() {
+                        Err(MembershipAdmissionError::Poisoned)
+                    } else {
+                        prepare(&writer)
+                    }
+                },
                 || self.blocks.is_poisoned(),
             )
-            .unwrap_or_else(|_| unreachable!("original physical history release family"));
-        match writer {
-            Ok(writer) => Ok(writer),
-            Err((acquired, error)) => {
-                acquired
-                    .try_release_into_observed(releases, drop, || self.blocks.is_poisoned())
-                    .unwrap_or_else(|_| unreachable!("original physical history release family"));
-                Err(match error {
-                    MapAdmissionError::Busy => MembershipAdmissionError::Busy(wait.clone()),
-                    MapAdmissionError::Poisoned => MembershipAdmissionError::Poisoned,
-                    MapAdmissionError::Changed => MembershipAdmissionError::Changed(wait),
-                    MapAdmissionError::Planning(error) => MembershipAdmissionError::Planning(error),
-                    MapAdmissionError::Refused(error) => error,
-                })
-            }
-        }
+            .unwrap_or_else(|_| unreachable!("original physical history release family"))
     }
 
     /// Construct the sole historical representation from an explicit original pool.
     pub fn try_new(budget: AllocationBudget) -> Result<Self, MembershipAdmissionError> {
         budget.clone().with_deferred_refund_notifications(|_| {
-            let mut identity_charge = None;
-            let mut history_released = None;
-            let mut released = None;
-            let identity_layout = Identity::layout();
-            let release_layout = release_control_layout();
-            let blocks = Map::try_new_with_node_custody(|demand| {
-                let bytes = demand
-                    .bytes()
-                    .checked_add(identity_layout.size())
-                    .and_then(|bytes| bytes.checked_add(release_layout.size().checked_mul(2)?))
-                    .ok_or(MembershipAdmissionError::Capacity(
-                        AllocationRefusal::DemandOverflow,
-                    ))?;
-                let mut reservation = budget
-                    .try_reserve_bytes(bytes)
-                    .map_err(MembershipAdmissionError::Capacity)?;
-                let release_charge = reservation
-                    .try_split(release_layout)
-                    .expect("exact physical history notification layout");
-                history_released = Some(
-                    iroha_allocation::release::ReleaseNotification::try_new_charged(release_charge)
-                        .map_err(|(_charge, error)| MembershipAdmissionError::Allocator {
-                            requested_bytes: error.layout().size(),
-                        })?,
-                );
-                let logical_charge = reservation
-                    .try_split(release_layout)
-                    .expect("exact logical membership notification layout");
-                released = Some(
-                    iroha_allocation::release::ReleaseNotification::try_new_charged(logical_charge)
-                        .map_err(|(_charge, error)| MembershipAdmissionError::Allocator {
-                            requested_bytes: error.layout().size(),
-                        })?,
-                );
-                identity_charge = Some(
-                    reservation
-                        .try_split(identity_layout)
-                        .expect("exact initial identity"),
-                );
-                Ok::<_, MembershipAdmissionError>(Policy(reservation))
-            })?;
-            let identity = Identity::new(
-                IdentityState::default(),
-                identity_charge.expect("initial identity admitted with native root"),
-            );
+            let control = release_control_layout();
+            let [shell, runs] = list_layouts(0)?;
+            let mut reservation = budget
+                .try_reserve_layouts([shell, runs, Identity::layout(), control, control, control])
+                .map_err(MembershipAdmissionError::Capacity)?;
+            let history_released = funded_control(&mut reservation)?;
+            let released = funded_control(&mut reservation)?;
+            let active_released = funded_control(&mut reservation)?;
+            let identity = funded_identity(&mut reservation)?;
+            let empty = build_list(0, None, &mut reservation)?;
+            debug_assert_eq!(reservation.remaining_bytes(), 0);
             Ok(Self {
                 latest_block: TipStore::default(),
-                blocks,
+                blocks: Runs::new(empty, active_released),
                 write_lock: Mutex::new(identity),
-                released: released.expect("logical notification admitted with original root"),
-                history_released: history_released
-                    .expect("physical notification admitted with original root"),
+                released,
+                history_released,
                 budget,
                 pending: Mutex::new(None),
                 publication_sequence: AtomicU64::new(0),
             })
         })
     }
+    /// Install decoded snapshot rows as one run, before this storage is shared.
+    pub(super) fn restore_history(
+        &mut self,
+        mut rows: Vec<(Key, Value)>,
+    ) -> Result<(), MembershipAdmissionError> {
+        // A canonical snapshot is already ascending and unique. For any other
+        // accepted spelling of a key, the last row wins as it did in the map.
+        rows.sort_by_key(|(key, _)| *key);
+        rows.dedup_by(|later, kept| {
+            let repeated = later.0 == kept.0;
+            if repeated {
+                kept.1 = later.1;
+            }
+            repeated
+        });
+        let Some(run) = run_from_rows(&self.budget, &rows)? else {
+            return Ok(());
+        };
+        let mut reservation = self
+            .budget
+            .try_reserve_layouts(list_layouts(1)?)
+            .map_err(MembershipAdmissionError::Capacity)?;
+        self.blocks
+            .restore(build_list(1, Some(run), &mut reservation)?);
+        Ok(())
+    }
+
     /// Return the unchanged admission owner after a later physical attachment
     /// refusal. The caller has already released World and all sibling writers.
     pub(crate) fn retain_preparation(&self, mut original: Pending) {
@@ -521,7 +400,7 @@ impl TransactionsStorage {
             drop(notice);
         });
     }
-    /// Complete the original previous-tip batch and private generation before
+    /// Add the original previous tip to one private generation before
     /// acquiring World or any State effect/publication fence. The returned owner
     /// holds no physical writer; attaching it still checks its exact predecessor.
     pub(crate) fn prepare_next_block(

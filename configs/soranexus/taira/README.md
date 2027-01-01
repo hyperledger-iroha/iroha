@@ -974,6 +974,16 @@ propose` immediately (§4.14.8 of `specs/sccp.md`). The operator is fixed for
 the life of the network and visible in the `custom` map at `/v1/parameters`.
 Production genesis omits this parameter.
 
+A test network that must run encrypted FHE jobs can add
+`--fhe-governor-public-key`: genesis then grants that account
+`CanGovernSoracloudFhe` for the service `taira_fhe_check` and its policy
+`taira_bfv_exact_lift`, and nothing else. Only a holder can pass this permission
+on, so a network founded without one can never register an FHE policy or run an
+FHE job. The account is registered without funds if genesis does not have it. The
+command refuses keys published in this repository. Taira accepts only the public
+BFV test keys, whose secrets anyone can derive, so these jobs prove execution and
+protect no data.
+
 The keys are runtime secrets: the command writes them to a fresh owner-only
 directory, by default `<network>/runtime/taira-parliament-citizens/`
 (mode 0700), as `citizen-NN.private_key` and a matching

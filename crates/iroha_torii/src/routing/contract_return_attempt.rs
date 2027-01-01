@@ -15,7 +15,8 @@ pub(super) fn decode(
     decode_entrypoint_return(vm, schema).map_err(classify)
 }
 
-fn classify(
+/// Preserve the original local refusal for both views and committed event payloads.
+pub(super) fn classify(
     error: EntrypointReturnDecodeError,
 ) -> ExecutionAttemptError<EntrypointReturnDecodeError> {
     match error {

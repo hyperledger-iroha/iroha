@@ -286,12 +286,19 @@ A duplicate, an unsolicited marker or a marker after a single Grant fails.
 
 ## Record processing and scheduling
 
-The default `p2p-accel` feature uses AWS-LC for the inner ChaCha20-Poly1305
-record, sharing one immutable cipher context across handles to a session.
+The inner record cipher is AES-256-GCM. Every peer of a network must use it:
+there is no cipher negotiation, and a peer with another cipher fails
+authentication at its first encrypted frame. The default `p2p-accel` feature
+uses AWS-LC, sharing one immutable cipher context across handles to a session.
 The provider selects its CPU kernel locally. The portable RustCrypto path uses
 the same 12-byte nonce, associated data and 16-byte tag. Both paths draw a fresh
 nonce when sealing and reject failed authentication before decoding. The feature
 changes neither the bytes negotiated by peers nor the requirement for TLS.
+
+Both ends of a session seal under one key with random nonces. NIST SP 800-38D
+allows 2^32 such seals per AES-GCM key, so each end seals at most 2^31 records,
+counted across all handles to the session. The next seal fails and closes the
+connection. A new connection negotiates a new key.
 
 The reader requests the four-byte prefix and fixed-width header together,
 checking the declared width as soon as the prefix is complete. It reserves
@@ -1243,13 +1250,13 @@ acquire this reply deadline.
 ### Frame Size Caps
 
 - Global encrypted cap: `[network].max_frame_bytes` (default 17 MiB plus the 28-byte
-  ChaCha20-Poly1305 nonce/tag expansion) rejects oversized frames early. The largest topic
+  AES-256-GCM nonce/tag expansion) rejects oversized frames early. The largest topic
   plaintext ceiling remains exactly 17 MiB.
   The limit applies uniformly to authenticated TLS and QUIC accepts and outbound
   dials, with `p2p_frame_cap_violations_total`
   counters incremented whenever an inbound frame is dropped by the topic caps.
   This cap is enforced on encrypted frames, so AEAD overhead (nonce + tag) counts
-  toward the limit (currently 28 bytes for ChaCha20-Poly1305). Because the wire
+  toward the limit (currently 28 bytes for AES-256-GCM). Because the wire
   stream format stores the encrypted-frame body length in a `u32`; its wire ceiling is
   4,294,967,295 bytes. The deterministic runtime/configuration ceiling is
   2,147,483,643 encrypted-body bytes: with the four-byte prefix, the contiguous

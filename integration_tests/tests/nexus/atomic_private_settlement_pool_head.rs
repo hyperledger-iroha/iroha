@@ -201,6 +201,29 @@ fn prepare_funded_bundles(
     Vec<FaultPreparedBundleV1>,
     Vec<ProofManagedFrontierPartsV1>,
 )> {
+    prepare_funded_bundles_with(
+        case,
+        chain,
+        routes,
+        payments,
+        lifetime_after_activation,
+        |bundle| certify_and_upload_fault_bundle(case.sponsor, bundle, case.committees),
+    )
+}
+
+/// [`prepare_funded_bundles`] with another way to certify and upload each proved bundle.
+fn prepare_funded_bundles_with(
+    case: &LiveCase<'_>,
+    chain: &mut QualificationChain,
+    routes: &[PrivateSettlementRouteV1],
+    payments: impl IntoIterator<Item = u8>,
+    lifetime_after_activation: Option<NonZeroU64>,
+    mut certify_and_upload: impl FnMut(&mut FaultPreparedBundleV1) -> Result<()>,
+) -> Result<(
+    Instant,
+    Vec<FaultPreparedBundleV1>,
+    Vec<ProofManagedFrontierPartsV1>,
+)> {
     let network = case.network.network_id();
     let start = require_genesis_private_note_profile(case.sponsor)?;
     let expiry = start
@@ -280,7 +303,7 @@ fn prepare_funded_bundles(
             prepared,
             materials,
         };
-        certify_and_upload_fault_bundle(case.sponsor, &mut bundle, case.committees)?;
+        certify_and_upload(&mut bundle)?;
         audit_fault_bundle(case.sponsor, &bundle, case.committees)?;
         // Check the original proof bytes and approval on every voter, including
         // those preparing the deliberately conflicting payment.

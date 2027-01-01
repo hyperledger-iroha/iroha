@@ -184,7 +184,7 @@ def bondDelta (s : State) (l : Ledger) (x : BondRequest) : Except Err BondDelta 
   let sh : Share ← match s.shares.lookup x.key with
     | some sh => do check (sh.key == x.key); pure sh
     | none => do
-      let count := (s.shares.filter fun (key,sh) => validatorKey key == k || validatorKey sh.key == k).length
+      let count := (s.shares.filter fun (key,_) => validatorKey key == k).length
       let reserve := x.key.2.2 != k.2 && (s.shares.lookup (k.1,k.2,k.2)).isNone
       check (count + reserve.toNat < min m.maxShares 256)
       pure ⟨x.key,0,[],0,[]⟩
@@ -334,7 +334,7 @@ def finalizeUnbond (a : AccountId) (x : FinalizeRequest) : Prog State Unit := do
   let w ← view
   require (owner w.fam x.key.1) .policy
   let s ← readResult (lifecycle w.fam)
-  require (a == x.key.2.2 || operatorRefund s a x.key) .unauthorized
+  require (a == x.key.2.2 || closedRefund s a x.key) .unauthorized
   setFam s
   let u ← readResult (withdrawal s w.ledger x)
   transfer .withdrawal a (validatorKey x.key) u.src u.dst u.request.amount [x.key.2.2.id,x.id]
@@ -344,7 +344,7 @@ def finalizeUnbond (a : AccountId) (x : FinalizeRequest) : Prog State Unit := do
 
 theorem finalize_ok (a x) (w w' : World State) :
     (finalizeUnbond a x).run w = .ok ((),w') ↔ owner w.fam x.key.1 ∧
-    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ operatorRefund s a x.key) ∧
+    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ closedRefund s a x.key) ∧
     ∃ u m out, withdrawal s w.ledger x = .ok u ∧
     (transfer .withdrawal a (validatorKey x.key) u.src u.dst u.request.amount [x.key.2.2.id,x.id]).run
       {w with fam := s} = .ok ((),m) ∧ prune (storeShare m.fam x.key u.share) = .ok out ∧
@@ -356,7 +356,7 @@ theorem finalize_within (a x) : (finalizeUnbond a x).Within Effects.transfers :=
   unfold finalizeUnbond; effects [readResult_within,transfer_within]
 
 theorem finalize_authority (a x) {w w' : World State} (h : (finalizeUnbond a x).run w = .ok ((),w')) :
-    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ operatorRefund s a x.key) := by
+    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ closedRefund s a x.key) := by
   obtain ⟨_,s,hs,ha,_⟩ := (finalize_ok ..).mp h
   exact ⟨s,hs,ha⟩
 
@@ -370,7 +370,7 @@ isi "iroha.instruction.v1::staking::FinalizePublicLaneUnbond" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn original_unbond_liability(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn sccp_liability_release(",
     "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn retains_nomination(",
-    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn closed_refund(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn unbond_liability_release_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(crate) fn ensure_canonical_pending_unbond(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",

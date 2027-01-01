@@ -337,10 +337,54 @@ fn refused_metadata_owner_cannot_be_replaced_by_another_peer_during_backoff() {
     assert_eq!(scheduler.next(10), Some(other));
 }
 
+#[test]
+fn a_metadata_response_stops_before_it_decodes_another_large_block() {
+    const LARGE: u64 = 11 << 20;
+    let f = Fixture::new();
+    let entry = SyncEntry {
+        manifest: iroha_sumeragi::message::PayloadManifest {
+            header: f.body.header().clone(),
+            availability: f.body.availability().clone(),
+        },
+        commit_qc: crate::sumeragi::driver::tests::commit_qc(&f.body, Hash32::ZERO),
+    };
+    let served = |decode: fn(u64) -> u64| {
+        let store = RepeatedEntries {
+            entry: entry.clone(),
+            height: 64,
+            decode,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let served = entries(&store, 1, 64, u32::MAX).unwrap().len();
+        assert_eq!(
+            store.reads.load(std::sync::atomic::Ordering::SeqCst),
+            served,
+            "the entry that ends the response is not read"
+        );
+        served
+    };
+    assert_eq!(
+        served(|_| 0),
+        64,
+        "answers without a decode are not limited"
+    );
+    assert_eq!(served(|_| LARGE), 1, "the first entry may decode a block");
+    assert_eq!(served(|_| u64::MAX), 1);
+    // Entries that need no decode follow a decoded one and precede the next.
+    let mixed = |height: u64| if height == 1 || height > 10 { LARGE } else { 0 };
+    assert_eq!(served(mixed), 10);
+    assert_eq!(served(|height| if height > 3 { LARGE } else { 0 }), 3);
+    // Small blocks share one response.
+    assert_eq!(served(|_| METADATA_DECODE_BYTES / 16), 16);
+}
+
 /// Read-only committed-entry fixture: the same maximal metadata entry at every stored height.
 struct RepeatedEntries {
     entry: SyncEntry,
     height: u64,
+    /// Stored bytes that the entry of a height decodes.
+    decode: fn(u64) -> u64,
+    reads: std::sync::atomic::AtomicUsize,
 }
 struct NoBody(iroha_sumeragi::availability::AvailabilitySource);
 impl crate::sumeragi::body_read::BodyReadJob for NoBody {
@@ -390,7 +434,11 @@ impl BlockStore for RepeatedEntries {
     > {
         Ok(None)
     }
+    fn entry_decode_bytes(&self, height: u64) -> u64 {
+        (self.decode)(height)
+    }
     fn entry(&self, height: u64) -> Result<Option<SyncEntry>, Attempt<io::Error>> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok((1..=self.height)
             .contains(&height)
             .then(|| self.entry.clone()))
@@ -559,6 +607,8 @@ fn admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame() {
     let store = RepeatedEntries {
         entry: entry.clone(),
         height: u64::try_from(MAX_SYNC_ENTRIES).unwrap(),
+        decode: |_| 0,
+        reads: std::sync::atomic::AtomicUsize::new(0),
     };
     let max_count = u16::try_from(MAX_SYNC_ENTRIES).unwrap();
     let served = entries(&store, 1, max_count, budget).unwrap();

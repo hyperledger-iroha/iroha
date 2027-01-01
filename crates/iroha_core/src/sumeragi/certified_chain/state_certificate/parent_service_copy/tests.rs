@@ -123,6 +123,107 @@ fn producer_copy_physical_byte_and_root_refusals_keep_original_charges_and_retry
     }
 }
 
+/// A previous good read, identical block hash and genuine QC cannot cover a
+/// changed durable signature. Compare fresh serial and pooled assembly reads.
+#[test]
+fn producer_copy_checks_the_current_manifest_and_each_row_under_the_parent_authority() {
+    use iroha_data_model::block::CommitCertificate;
+    use iroha_sumeragi::{
+        availability::{AvailabilityError, AvailabilityFrame, verify_availability},
+        types::SIGNATURE_LEN,
+    };
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    let _epoch = crossbeam_epoch::pin();
+    let (chain, original) = fixture();
+    let view = chain.state().view();
+    let (_, current, authority, config, context) = original.inputs();
+    let parent = current.block();
+    let certificate = parent.commit_certificate().unwrap();
+    let table: AvailabilityFrame = norito::decode_canonical(certificate.availability()).unwrap();
+    let header = current.header().unwrap();
+    let verify = |candidate: &iroha_sumeragi::message::BlockHeader| {
+        verify_availability(
+            context.instance,
+            config,
+            candidate,
+            table.as_slice(),
+            authority.crypto,
+        )
+        .map(|verified| verified.shape().chunk_count())
+    };
+    let rows = verify(header).unwrap();
+    assert!(rows >= 6, "exercise the pool threshold for signed rows");
+    let mut other = header.clone();
+    other.epoch.context.0[0] ^= 1;
+    assert_eq!(verify(&other), Err(AvailabilityError::Source));
+    let mut other = header.clone();
+    other.instance.0[0] ^= 1;
+    assert_eq!(verify(&other), Err(AvailabilityError::Source));
+    let mut other = header.clone();
+    other.proposer ^= 1;
+    assert_eq!(verify(&other), Err(AvailabilityError::Signature));
+
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    let read = |workers: Option<Arc<rayon::ThreadPool>>| {
+        let mut attempt = ParentServicePreparation::default();
+        attempt.prepare(&view, 3).unwrap();
+        let pooled = workers.is_some();
+        let result = attempt.prepare_producer_copy(&view, parent, workers);
+        assert_eq!(
+            attempt.inputs().2.crypto.availability_workers().is_some(),
+            pooled
+        );
+        result?;
+        attempt.proposal_original(&view, parent)
+    };
+    let good = read(None).unwrap();
+    assert_eq!(good.as_slice(), certificate.commit_qc());
+    assert_eq!(
+        read(Some(pool.clone())).unwrap().as_slice(),
+        good.as_slice()
+    );
+    let height = NonZeroUsize::new(3).unwrap();
+    let signatures = 4 + 32 * rows;
+    assert_eq!(
+        table.as_slice().len(),
+        signatures + SIGNATURE_LEN * (rows + 1)
+    );
+    // Position zero is the manifest. Keep the outer Norito frame canonical.
+    for position in [0, 1, 1 + rows / 2, rows] {
+        let mut bytes = table.as_slice().to_vec();
+        bytes[signatures + position * SIGNATURE_LEN] ^= 1;
+        let damaged = AvailabilityFrame::from_untrusted(bytes).unwrap();
+        chain.kura().replace_native_certificate_for_test(
+            height,
+            CommitCertificate::from_untrusted_parts(
+                certificate.consensus_header().to_vec(),
+                certificate.commit_qc().to_vec(),
+                certificate.result_preimage().to_vec(),
+                norito::encode_canonical(&damaged).unwrap(),
+            ),
+        );
+        let serial = read(None).unwrap_err();
+        let parallel = read(Some(pool.clone())).unwrap_err();
+        assert!(
+            serial
+                .to_string()
+                .contains("signed availability: Signature"),
+            "{serial}"
+        );
+        assert_eq!(parallel.to_string(), serial.to_string());
+    }
+    chain
+        .kura()
+        .replace_native_certificate_for_test(height, certificate.clone());
+    assert_eq!(read(Some(pool)).unwrap().as_slice(), good.as_slice());
+}
+
 #[test]
 fn producer_copy_lending_reauthenticates_native_cut_and_rejects_equal_wire_source() {
     let _epoch = crossbeam_epoch::pin();

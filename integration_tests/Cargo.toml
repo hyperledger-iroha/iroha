@@ -55,6 +55,10 @@ path = "tests/sora_parliament_lifecycle_smoke.rs"
 required-features = ["parliament-test-signers"]
 
 [[test]]
+name = "sccp_operator"
+path = "tests/sccp_operator.rs"
+
+[[test]]
 name = "sccp_lanes"
 path = "tests/sccp_lanes/main.rs"
 
@@ -220,7 +224,7 @@ iroha_core_zk = { workspace = true, default-features = false, features = [
   "test-utils",
 ] }
 iroha_sumeragi = { workspace = true }
-iroha_sccp = { workspace = true }
+iroha_sccp = { workspace = true, features = ["test-fixtures"] }
 iroha_p2p = { workspace = true }
 iroha_futures = { workspace = true }
 tracing = { workspace = true }

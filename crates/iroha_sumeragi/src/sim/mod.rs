@@ -34,7 +34,7 @@
 //! - [`scenarios`]: seeded fault scenarios ([`scenarios::ALL`]). F31 runs independent
 //!   instances with the toy two-phase settlement application and O-AMX over certified results;
 //!   F39 runs the application clock guard of §4.5 (per-machine wall clocks, block times, CT1 and
-//!   CT5 for uncertified executions) with O-TIME.
+//!   CT5 for uncertified executions) with O-TIME; F41 builds ahead of its clock floor (§9.1).
 //!
 //! Seeds: `SUMERAGI_SIM_SEEDS` (count per scenario), `SUMERAGI_SIM_SEED_BASE` (first seed) or
 //! `SUMERAGI_SIM_SEED` (exactly one seed, to reproduce a failure). Diagnostics:

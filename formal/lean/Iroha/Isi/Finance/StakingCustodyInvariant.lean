@@ -120,7 +120,7 @@ theorem Step.positive_custody (h : Step w v) (hw : PositiveCustody w.fam) : Posi
     unfold PositiveCustody
     rw [rebindAfter_custody _ _ _ _ ht,lifecycle_custody _ _ hs]; exact hw
   | exit k t =>
-    obtain ⟨_,_,_,r,d,out,_,_,ht,rfl⟩ := (exit_ok ..).mp h
+    obtain ⟨_,_,_,_,_,_,r,d,out,_,_,ht,rfl⟩ := (exit_ok ..).mp h
     unfold PositiveCustody
     rw [exitAfter_custody _ _ _ _ _ _ ht]; exact hw
   | bond x =>

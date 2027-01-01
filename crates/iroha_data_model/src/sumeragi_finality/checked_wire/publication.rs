@@ -21,14 +21,14 @@ impl<'a> ComparedProposal<'a> {
     /// Call the returned check after the proposal comparison, on the same thread.
     /// It bridges those operations only. The consumer must separately check
     /// [`Self::covers_stored_wire`] on the exact block at the point of reuse.
-    pub fn validation_scope() -> impl FnOnce() -> bool {
+    pub fn validation_scope() -> impl Fn() -> bool {
         let scope = (core::unmetered_encode_root() && core::effective_decode_flags().is_none())
             .then(|| (parent::Registry::capture(), core::max_archive_len()));
         move || {
-            scope.is_some_and(|(registry, limit)| {
+            scope.as_ref().is_some_and(|(registry, limit)| {
                 core::unmetered_encode_root()
                     && core::effective_decode_flags().is_none()
-                    && core::max_archive_len() == limit
+                    && core::max_archive_len() == *limit
                     && registry.current()
             })
         }
@@ -103,6 +103,7 @@ mod tests {
         set_instruction_registry(registry::default());
         assert!(ComparedProposal::validation_scope()());
         let old = ComparedProposal::validation_scope();
+        assert!(old());
         set_instruction_registry(registry::default());
         assert!(!old());
         let outside = ComparedProposal::validation_scope();

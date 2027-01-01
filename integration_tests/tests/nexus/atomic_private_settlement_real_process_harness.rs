@@ -10534,6 +10534,22 @@ fn certify_and_upload_fault_bundle(
     bundle: &mut FaultPreparedBundleV1,
     committees: &[CommitteeEndpoints],
 ) -> Result<()> {
+    let uploads = certify_fault_bundle(sponsor, bundle, committees)?;
+    for (ordinal, (upload, committee)) in uploads.iter().zip(committees).enumerate() {
+        for endpoint in &committee.endpoints {
+            upload_fault_leg(sponsor, endpoint, ordinal, upload)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collect one availability certificate per leg and bind them into the final manifest.
+/// A retry must reuse these uploads: another valid signer set changes the manifest.
+fn certify_fault_bundle(
+    sponsor: &Client,
+    bundle: &mut FaultPreparedBundleV1,
+    committees: &[CommitteeEndpoints],
+) -> Result<Vec<PrivateSettlementLegUploadRequestV1>> {
     let certificates = bundle
         .materials
         .iter()
@@ -10549,30 +10565,36 @@ fn certify_and_upload_fault_bundle(
         final_manifest.legs[ordinal].availability_certificate_digest = certificate.digest()?;
     }
     final_manifest.validate()?;
-    for (ordinal, ((material, certificate), committee)) in bundle
+    let uploads = bundle
         .materials
         .iter()
-        .zip(&certificates)
-        .zip(committees)
-        .enumerate()
-    {
-        let upload = PrivateSettlementLegUploadRequestV1 {
-            manifest: final_manifest.clone(),
-            audit_policy: material.audit_policy.clone(),
-            committee_authority: material.committee_authority.clone(),
-            payload: material.payload_with_certificate(certificate.clone()),
-        };
-        for endpoint in &committee.endpoints {
-            let response = sponsor
-                .client()
-                .upload_private_settlement_leg_to_v1(endpoint, &upload)?;
-            ensure!(
-                usize::from(response.leg_ordinal) == ordinal,
-                "fault upload ordinal was substituted"
-            );
-        }
-    }
+        .zip(certificates)
+        .map(
+            |(material, certificate)| PrivateSettlementLegUploadRequestV1 {
+                manifest: final_manifest.clone(),
+                audit_policy: material.audit_policy.clone(),
+                committee_authority: material.committee_authority.clone(),
+                payload: material.payload_with_certificate(certificate),
+            },
+        )
+        .collect();
     bundle.manifest = final_manifest;
+    Ok(uploads)
+}
+
+fn upload_fault_leg(
+    sponsor: &Client,
+    endpoint: &Url,
+    ordinal: usize,
+    upload: &PrivateSettlementLegUploadRequestV1,
+) -> Result<()> {
+    let response = sponsor
+        .client()
+        .upload_private_settlement_leg_to_v1(endpoint, upload)?;
+    ensure!(
+        usize::from(response.leg_ordinal) == ordinal,
+        "fault upload ordinal was substituted"
+    );
     Ok(())
 }
 

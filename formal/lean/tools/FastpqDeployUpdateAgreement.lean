@@ -1,7 +1,7 @@
 import FastpqDeployUpdateDriver
 
 /-! Relate the three physical returns to the projection that groups
-the five copies. The two processes can differ at the cursor. Their
+the five copies. The physical process also holds the saved scalar and updated cursor. Their
 borrowed inputs, import requests and entry into padding agree. -/
 namespace Fastpq.Security.DeployCaller
 open IteratorMapping (Process)
@@ -50,11 +50,11 @@ def observations (s : Nat) (a : Caller) (m : Process) (stack : Stack) (reg : Nat
 def initial (a : Caller) (m : Process) (stack : Stack) :=
   PlatformCoherence.changeData m (store a 96 (get (ContextFrame.initial stack) 96 208))
 
-structure Aligned (a : Caller) (s cache : Nat) (b : Stack) (m : Process)
+structure Aligned (a : Caller) (s cache : Nat) (b : Stack) (m seeded : Process)
     (reg : Nat → Bank) (t : State) (r k msg : Bytes) (out ref : Process) (d : Stack) : Prop where
   observed : observations s a m t.mem reg = some (r,k,msg,imports.zip (PlatformTrace.jobs a reg))
   grouped : batch s (initial a m t.mem) ((imports.zip (PlatformTrace.jobs a reg)).take 5) = some ref
-  returned : chain s a (initial a m t.mem) reg t.x ⟨saves,blocks⟩ =
+  returned : chain s a (initial a seeded t.mem) reg t.x ⟨saves,blocks⟩ =
     some ⟨out,sp a,{startBank a s (DeploySpill.bank t.x) with x30 := s+DeployReloc.entry+4*82}⟩
   frame : Frame a s cache b out d (r++k++msg)
   agree : bridge a out (sp a) (s+DeployReloc.entry+4*82) t =
@@ -77,9 +77,13 @@ private theorem observe (borrow : ChallengeInputs.Borrow a b sig k msg)
 
 theorem aligned (src : Source disk b a s cache) (img : DeployConsumer.Image disk b height s)
     (borrow : ChallengeInputs.Borrow a b sig k msg) (h : Resident a s cache b m b)
-    (space : DeployPadReturn.Space a s cache) (acc : DeployPadReturn.Access a m)
+    (space : DeployPadReturn.Space a s cache) {seeded : Process} {data : Stack}
+    (seed : Resident a s cache b seeded data) (acc : DeployPadReturn.Access a seeded)
+    (coords : DeploySig.Key a b seeded)
+    (sources : ∀ p, PlatformBorrow.Apart a p → get data p 32 = get b p 32)
+    (scalar : get data (sp a) 32 = get b ((a.reg 1).toNat+32) 32)
     (reg : Nat → Bank) (t : State) (sched : Schedule t.mem (sig.take 32) k msg s) :
-    ∃ out ref d, Aligned a s cache b m reg t (sig.take 32) k msg out ref d := by
+    ∃ out ref d, Aligned a s cache b m seeded reg t (sig.take 32) k msg out ref d := by
   have room := PlatformBorrow.regions borrow
   have len : (sig.take 32).length = 32 := by rw [← borrow.signature];simp [WideStack.get]
   have key : k.length = 32 := by rw [← borrow.encoded];simp [WideStack.get]
@@ -87,11 +91,12 @@ theorem aligned (src : Source disk b a s cache) (img : DeployConsumer.Image disk
   have plan := arguments_eq src img h room
   have observed := observe borrow h plan reg t sched
   have issued := (planAt a (DeployUpdate.decoded img src.ok h)).symm.trans plan
-  have start := Frame.start src.clear h acc t.mem
+  have start := Frame.start src.clear seed acc coords sources scalar t.mem
   obtain ⟨out,d,ret,frame⟩ := DeployUpdate.through src img space borrow start sched reg t.x issued
-  obtain ⟨ref,copied,current⟩ := initialCalls src start.live sched room reg
   let bs := get (ContextFrame.initial t.mem) 96 208
   have width : bs.length = 208 := by simp [bs,WideStack.get]
+  have old := DeployService.updated src.clear h (localStore a 96 bs (by omega))
+  obtain ⟨ref,copied,current⟩ := initialCalls src old sched room reg
   have actual := (readBytes current 160 96 (by decide)).trans (firstBytes borrow bs width)
   have view := frame.view
   rw [show (sig.take 32 ++ k ++ msg).length = 96 by simp [len,key,size]] at view

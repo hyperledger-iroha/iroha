@@ -1,6 +1,6 @@
 //! Original-pool decode of canonical Merkle leaves directly into the retained cache.
 
-use super::{HashOf, MerkleHashScheme, MerkleTree};
+use super::{HashOf, MerkleHashScheme, MerkleTree, batch};
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferError};
 use norito::core::{ChargedElementSequence, DecodeIntoError, Error, SequenceAdmissionError};
 
@@ -63,13 +63,17 @@ impl<T> ChargedMerkleTree<T> {
             None => ChargedBuffer::new(0, budget).map_err(DecodeIntoError::Destination)?,
         };
         let cache = nodes.as_mut_slice();
-        for parent in (0..parents).rev() {
-            let left = cache.get(parent * 2 + 1).and_then(Option::as_ref);
-            let right = cache.get(parent * 2 + 2).and_then(Option::as_ref);
-            cache[parent] = match scheme {
-                MerkleHashScheme::ApplicationV1 => MerkleTree::<T>::pair_hash(left, right),
-                MerkleHashScheme::Sha256V1 => MerkleTree::<T>::pair_hash_sha256(left, right),
-            };
+        match scheme {
+            MerkleHashScheme::ApplicationV1 => {
+                batch::serial(cache, leaves.len(), batch::kernel(leaves.len()));
+            }
+            MerkleHashScheme::Sha256V1 => {
+                for parent in (0..parents).rev() {
+                    let left = cache.get(parent * 2 + 1).and_then(Option::as_ref);
+                    let right = cache.get(parent * 2 + 2).and_then(Option::as_ref);
+                    cache[parent] = MerkleTree::<T>::pair_hash_sha256(left, right);
+                }
+            }
         }
         Ok(Self { scheme, nodes })
     }

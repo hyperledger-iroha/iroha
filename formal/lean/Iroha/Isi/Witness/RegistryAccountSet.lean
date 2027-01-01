@@ -33,15 +33,26 @@ private def registration : String :=
   "\"" ++ String.ofList (List.replicate 128 '0') ++ "00000000000000010000000000000002" ++
     String.ofList (List.replicate 255 '0') ++ "1\""
 
-private def pollWorld : World Retail.State :=
+private def pollWorld (owner : Option Bool) (direct eligible : Bool) : World Retail.State :=
   {retailAcctWorld with fam := {retailAcctWorld.fam with polls :=
-    ⟨true, true, fun v => if v == registration then some ⟨7, 1, 2, 1⟩ else none,
+    ⟨true, true, owner, direct, eligible, fun v => if v == registration then some ⟨7, 1, 2, 1⟩ else none,
      (·.id), fun _ => true, fun _ => .absent⟩}}
 
 /-- A first registration succeeds and replay of the same registration fails. -/
 theorem poll_registration_once :
     let register := Retail.exec alice alice ApplicationPoll.enrollment registration
-    register.succeeds pollWorld = true ∧ (register *> register).succeeds pollWorld = false := by
+    let ordinary := pollWorld (some false) false false
+    register.succeeds ordinary = true ∧ (register *> register).succeeds ordinary = false := by
+  decide +kernel
+
+/-- With the same valid registration, only a direct write under an eligible schedule
+passes the ML-DSA policy. A failed owner lookup never falls back to the ordinary owner. -/
+theorem poll_registration_owner :
+    let register := Retail.exec alice alice ApplicationPoll.enrollment registration
+    register.succeeds (pollWorld none true true) = false ∧
+    register.succeeds (pollWorld (some true) false true) = false ∧
+    register.succeeds (pollWorld (some true) true false) = false ∧
+    register.succeeds (pollWorld (some true) true true) = true := by
   decide +kernel
 
 end Iroha.Isi.Witness.Registry

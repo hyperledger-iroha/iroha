@@ -147,6 +147,37 @@ theorem sync_complete_iff (ok : Journal → Bool) (js : List Journal) :
   | cons j js ih =>
     cases h : ok j <;> simp [sync,h,ih]
 
+/-- One flush of a store object: its journal syncs and the marker publication after them. -/
+structure Flush where
+  syncOk : Journal → Bool
+  expected : Marker
+  marker : MarkerIO
+
+/-- Result of one flush, and whether the store object is refused after it. A failed journal
+sync refuses the object at once: the kernel may drop the failed pages and report the next
+sync of the same file as successful. -/
+def Flush.run (refused : Bool) (x : Flush) : Option Publication × Bool :=
+  if refused || (sync x.syncOk syncOrder).isNone then (none,true)
+  else (publish x.expected x.marker,false)
+
+def flushes : Bool → List Flush → List (Option Publication)
+  | _,[] => []
+  | refused,x :: xs => (x.run refused).1 :: flushes (x.run refused).2 xs
+
+theorem refused_flushes (xs : List Flush) : ∀ p ∈ flushes true xs, p = none := by
+  induction xs with
+  | nil => simp [flushes]
+  | cons x xs ih =>
+    have stop : x.run true = (none,true) := by simp [Flush.run]
+    simpa [flushes,stop] using ih
+
+/-- After a failed journal sync neither this flush nor any later one of the same store
+object publishes a marker, whatever the later syncs report. -/
+theorem failed_journal_sync_is_final (refused : Bool) (x : Flush) (later : List Flush)
+    (failed : sync x.syncOk syncOrder = none) : ∀ p ∈ flushes refused (x :: later), p = none := by
+  have stop : x.run refused = (none,true) := by simp [Flush.run,failed]
+  simpa [flushes,stop] using refused_flushes later
+
 inductive FsyncMode where
   | always | batched
   deriving DecidableEq, Repr
@@ -175,7 +206,8 @@ def Frame.marker (f : Frame) : Marker := ⟨1,f.height,some f.headerHash⟩
 
 /-- On the staged path Rust also reads the marker after a sync error. Its exact
 new marker selects stage recovery. On the ordinary path a sync error returns
-immediately. The outer forced flush covers both eager and batched modes. -/
+immediately and refuses the store object (`failed_journal_sync_is_final`). The outer
+forced flush covers both eager and batched modes. -/
 private def publicationStep (f : Frame) (io : AppendIO) : Option Publication :=
   let synced := (sync io.syncOk syncOrder).isSome
   if synced then publish f.marker io.marker
@@ -281,6 +313,92 @@ theorem persist_recovery_progress (f : Frame) (io : AppendIO)
     persist f io = some .exactReadback := by
   cases stage : io.staged <;>
     simp_all [persist,publicationStep,sync,syncOrder,publish]
+
+/-! ### Bodies written before their certificate
+
+A stored frame is `head ++ body ++ field`. The head has a fixed size, and only the head and
+the last field depend on the certificate. The bytes of an early body lie above the marked
+journals, so no publication above refers to them before the append. -/
+
+/-- The place of a sealed execution and its certificate-free length and hash. -/
+structure EarlySlot where
+  height : Nat
+  start : Nat
+  identity : Nat × Nat
+  deriving DecidableEq, Repr
+
+/-- Bytes from the frame's start up to its certificate field. -/
+structure EarlyBody where
+  slot : EarlySlot
+  head : Bytes
+  body : Bytes
+  synced : Bool
+  deriving DecidableEq, Repr
+
+/-- What an append writes around an early body. -/
+structure EarlyRest where
+  slot : EarlySlot
+  head : Bytes
+  field : Bytes
+  deriving DecidableEq, Repr
+
+/-- Overwrite the head in place and add the field behind the body. Any difference leaves the
+whole frame to the ordinary append. -/
+def EarlyBody.finish (early : EarlyBody) (rest : EarlyRest) : Option Bytes :=
+  if early.synced = true ∧ early.slot = rest.slot ∧ rest.head.length = early.head.length then
+    some (rest.head ++ (early.head ++ early.body).drop rest.head.length ++ rest.field)
+  else none
+
+theorem finish_exact {early : EarlyBody} {rest : EarlyRest} {bytes : Bytes}
+    (h : early.finish rest = some bytes) :
+    early.synced = true ∧ early.slot = rest.slot ∧
+      bytes = rest.head ++ early.body ++ rest.field := by
+  unfold EarlyBody.finish at h
+  split at h
+  · rename_i accepted
+    obtain ⟨synced,slot,size⟩ := accepted
+    cases h
+    exact ⟨synced,slot,by rw [size,List.drop_left]⟩
+  · contradiction
+
+/-- If the measured identity binds the two certificate-free frames in question, a finished
+early body is the frame of exactly the certified execution. -/
+theorem finish_own_frame {measure : Bytes → Nat × Nat} {absent sealedHead body : Bytes}
+    {early : EarlyBody} {rest : EarlyRest} {bytes : Bytes}
+    (written : early.slot.identity = measure (early.head ++ early.body ++ absent))
+    (certified : rest.slot.identity = measure (sealedHead ++ body ++ absent))
+    (size : early.head.length = sealedHead.length)
+    (binds : measure (early.head ++ early.body ++ absent) = measure (sealedHead ++ body ++ absent) →
+      early.head ++ early.body ++ absent = sealedHead ++ body ++ absent)
+    (h : early.finish rest = some bytes) : bytes = rest.head ++ body ++ rest.field := by
+  obtain ⟨_,slot,exact⟩ := finish_exact h
+  have same := binds (written.symm.trans ((congrArg EarlySlot.identity slot).trans certified))
+  have whole := List.append_cancel_right same
+  rw [exact,(List.append_inj whole size).2]
+
+/-- Length of the data file that readers may use while an early body lies behind it. -/
+def readable (dataLen : Nat) : Option EarlyBody → Nat
+  | none => dataLen
+  | some early => min dataLen early.slot.start
+
+theorem early_body_unreadable (published : Nat) (early : EarlyBody)
+    (behind : early.slot.start = published) (written : Nat) :
+    readable (published + written) (some early) = published := by
+  simp [readable,behind]
+
+/-- Another height, offset, identity or an unfinished write never reaches the journal. -/
+private def earlyControl : Bool :=
+  let slot : EarlySlot := ⟨7,100,3,41⟩
+  let early : EarlyBody := ⟨slot,[1,2],[3,4],true⟩
+  let rest : EarlyRest := ⟨slot,[8,9],[5]⟩
+  early.finish rest == some [8,9,3,4,5] &&
+    ({early with synced := false}.finish rest).isNone &&
+    (early.finish {rest with slot := {slot with height := 8}}).isNone &&
+    (early.finish {rest with slot := {slot with start := 99}}).isNone &&
+    (early.finish {rest with slot := {slot with identity := (3,42)}}).isNone &&
+    (early.finish {rest with head := [8]}).isNone
+
+example : earlyControl = true := by decide +kernel
 
 structure Snapshot where
   /-- Dense entries, indexed from zero, read while block_data.lock() is held. The
@@ -456,8 +574,32 @@ private def Journal.syncRust : Journal → String
   | .index => "self.sync_target(FsyncTarget::Index, Self::ensure_index_file)?;"
 
 def rustRules : List (String × String) := [
-  ("kuraSyncSequence", String.intercalate "\n" (syncOrder.map Journal.syncRust ++
-    ["self.commit_pending_marker()?;", "self.fsync.clear();"])),
+  ("kuraSyncJournals", String.intercalate "\n" ("fn sync_journals(&mut self) -> Result<()> {" ::
+    syncOrder.map Journal.syncRust ++ ["Ok(())","}"])),
+  ("kuraSyncSequence", "if let Err(error) = self.sync_journals() {
+    self.commit_marker_pending = None;
+    self.fsync.clear();
+    self.journal_sync_failed = true;
+    return Err(Self::unknown_da_rewrite_state(
+    \"a sync of the canonical block journals failed\",
+    &error,
+    ));
+    }
+    self.commit_pending_marker()?;
+    self.fsync.clear();"),
+  ("kuraRefusedStore", "fn ensure_journal_syncs_succeeded(&self) -> Result<()> {
+    if self.journal_sync_failed {
+    return Err(Error::DaBlockRewriteCommitStateUnknown {
+    detail: \"a sync of the canonical block journals failed; their durable state is \\
+                         unknown until the store is opened again\"
+    .to_owned(),
+    });
+    }
+    Ok(())
+    }"),
+  ("kuraAppendRefuses", "self.ensure_journal_syncs_succeeded()?;"),
+  ("kuraMarkerRefuses", "self.ensure_journal_syncs_succeeded()?;"),
+  ("kuraPruneRefuses", "self.ensure_journal_syncs_succeeded()?;"),
   ("kuraReadSyncedMarker", "fn read_synced_commit_marker(
     &mut self,
     expected: &BlockStoreCommitMarker,

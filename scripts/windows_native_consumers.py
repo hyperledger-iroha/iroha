@@ -633,11 +633,12 @@ GROUPS = {
                 "windows_open_retains_the_reparse_entry_instead_of_its_target": 1,
                 "rooted_file_open_rejects_reparse_point": 1,
                 "checkpoint_writer_reopens_and_preserves_custody_across_processes": 1,
+                "publication_signed_head_restart_and_tamper_lane": 1,
+                "block_prefix_archive_store_": 2,
+                "pruned_prefix_archives_resume_and_fail_closed_across_restarts": 1,
             },
             allowed_ignores=(
                 "durable_transaction_forwarder::tests::checkpoint_writer_process_probe",
-                "governance_service::tests::real_kubo_publication_ipns_restart_and_tamper_lane",
-                "governance_service::tests::real_kubo_publication_signed_head_restart_and_tamper_lane",
             ),
         ),
         Suite(

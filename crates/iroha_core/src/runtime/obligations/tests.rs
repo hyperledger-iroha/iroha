@@ -736,7 +736,7 @@ fn native_amx_activation_retries_local_refusal_before_lapsing_an_actual_gap() {
         ChangeSetStatusV1::Lapsed(150)
     );
     assert_eq!(stx.world.runtime_selection.canonical(), &original);
-    native_amx_capture::validate_persistence(&*stx.world).unwrap();
+    native_amx_capture::validate_persistence(&*stx.world, &budget).unwrap();
 }
 
 #[test]
@@ -782,7 +782,11 @@ fn native_amx_retirement_uses_borrowed_original_pins_and_defers_local_refusal() 
     assert_eq!(budget.reserved_bytes(), before);
     let (other, pins) = LiveObligations::for_retirement(&stx.world, 0).unwrap();
     assert!(other.is_empty());
-    assert_eq!(pins, expected);
+    assert!(pins.as_slice().iter().eq(&expected));
+    assert!(expected.iter().all(|definition| pins.contains(definition)));
+    assert!(!pins.contains(&DefinitionId([0xEE; 32])));
+    assert!(budget.reserved_bytes() > before, "the pins stay charged");
+    assert_eq!(pins.collect::<BTreeSet<_>>(), expected);
     assert_eq!(budget.reserved_bytes(), before);
 
     with_native_obligation(&mut stx, &settle(PARTICIPANT, 3), |tx| {
@@ -796,8 +800,136 @@ fn native_amx_retirement_uses_borrowed_original_pins_and_defers_local_refusal() 
     let missing = *stx.world.runtime_amx_captures.iter().next().unwrap().0;
     stx.world.runtime_amx_captures.remove(missing);
     let (conservative, pins) = LiveObligations::for_retirement(&stx.world, 0).unwrap();
-    assert!(pins.is_empty());
+    assert!(pins.as_slice().is_empty());
     assert_eq!(conservative, LiveObligations::with_amx(0, 2));
+}
+
+/// Restore the pool's limit when the attempt under a refusing limit ends.
+fn while_refusing<T>(
+    budget: &iroha_allocation::AllocationBudget,
+    attempt: impl FnOnce() -> T,
+) -> T {
+    let (limit, before) = (budget.limit_bytes(), budget.reserved_bytes());
+    budget.set_limit_bytes(0);
+    let outcome = attempt();
+    budget.set_limit_bytes(limit);
+    assert_eq!(budget.reserved_bytes(), before, "a refusal kept a charge");
+    outcome
+}
+
+#[test]
+fn native_amx_creation_defers_on_a_refused_capture_and_publishes_it_on_retry() {
+    use crate::runtime::{
+        activate_additions_for_testing, catalog::additions::NATIVE_AMX_CAPTURE, native_amx_capture,
+    };
+    use crate::sumeragi::amx::NativeAmxAdmissionError;
+    let state = blank_state();
+    activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
+    let source = native_participant(&[(3, None)]);
+    // A refusal stops the whole block attempt, so the retry executes the block again.
+    for refuse in [true, false] {
+        let mut block = state.block(first_header());
+        let mut stx = block.transaction();
+        let budget = stx.pipeline_ivm_prepared_cache.execution_budget().clone();
+        if refuse {
+            let refused = while_refusing(&budget, || {
+                native_amx_capture::prepare_yes(&mut stx, &source, tx(3)).is_err()
+                    && native_amx_capture::check_prepare_admission(&mut stx).is_err()
+            });
+            assert!(refused);
+            assert!(matches!(
+                stx.require_storage_admission(),
+                Err(crate::state::StateStorageAdmissionError::NativeAmx(
+                    NativeAmxAdmissionError::Admission(
+                        iroha_allocation::AllocationRefusal::ExceedsLimit { .. }
+                    )
+                ))
+            ));
+            assert_eq!(stx.world.runtime_amx_captures.iter().count(), 0);
+            drop(stx);
+            assert!(block.try_transaction().is_err());
+            continue;
+        }
+        let before = budget.reserved_bytes();
+        let prepared = native_amx_capture::prepare_yes(&mut stx, &source, tx(3)).unwrap();
+        assert!(budget.reserved_bytes() > before, "an unpublished capture");
+        drop(prepared);
+        assert_eq!(budget.reserved_bytes(), before);
+        native_amx_capture::check_prepare_admission(&mut stx).unwrap();
+        assert_eq!(budget.reserved_bytes(), before);
+        native_amx_capture::prepare_yes(&mut stx, &source, tx(3))
+            .unwrap()
+            .publish(&mut stx.world);
+        stx.require_storage_admission().unwrap();
+        assert_eq!(stx.world.runtime_amx_captures.iter().count(), 1);
+    }
+}
+
+#[test]
+fn native_amx_restore_and_retirement_defer_on_a_refused_walk_and_then_succeed() {
+    use crate::runtime::{
+        activate_additions_for_testing, catalog::additions::NATIVE_AMX_CAPTURE, native_amx_capture,
+    };
+    use crate::state::{StateStorageAdmissionError, deserialize::StateRestoreError};
+    use crate::sumeragi::amx::{NativeAmxAdmissionError, RetainedNativeAmx};
+    use iroha_allocation::AllocationRefusal::ExceedsLimit;
+    let state = blank_state();
+    activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
+    let mut block = state.block(first_header());
+    let mut stx = block.transaction();
+    let budget = stx.pipeline_ivm_prepared_cache.execution_budget().clone();
+    // With nothing live there is nothing to charge, so a full pool stops nothing here.
+    while_refusing(&budget, || {
+        native_amx_capture::restore(&*stx.world, &budget).unwrap();
+        let (none, pins) = LiveObligations::for_retirement(&stx.world, 0).unwrap();
+        assert!(none.is_empty() && pins.as_slice().is_empty());
+    });
+    let source = native_participant(&[(3, None)]);
+    native_amx_capture::prepare_yes(&mut stx, &source, tx(3))
+        .unwrap()
+        .publish(&mut stx.world);
+    *stx.world.sumeragi_amx_participant.get_mut() =
+        RetainedNativeAmx::admit(&source, &budget).unwrap();
+    let before = budget.reserved_bytes();
+    while_refusing(&budget, || {
+        assert!(matches!(
+            native_amx_capture::validate_persistence(&*stx.world, &budget),
+            Err(native_amx_capture::Error::Graph(
+                NativeAmxAdmissionError::Admission(ExceedsLimit { .. })
+            ))
+        ));
+        assert!(matches!(
+            native_amx_capture::restore(&*stx.world, &budget),
+            Err(StateRestoreError::NativeAmx(
+                NativeAmxAdmissionError::Admission(ExceedsLimit { .. })
+            ))
+        ));
+        assert!(matches!(
+            LiveObligations::for_retirement(&stx.world, 0),
+            Err(StateStorageAdmissionError::NativeAmx(
+                NativeAmxAdmissionError::Admission(ExceedsLimit { .. })
+            ))
+        ));
+        // The executor migration's census keeps its conservative counts and its answer.
+        assert_eq!(
+            LiveObligations::of(&stx.world),
+            LiveObligations::with_amx(0, 1)
+        );
+    });
+    native_amx_capture::validate_persistence(&*stx.world, &budget).unwrap();
+    native_amx_capture::restore(&*stx.world, &budget).unwrap();
+    assert!(!LiveObligations::of(&stx.world).is_empty());
+    let (_, pins) = LiveObligations::for_retirement(&stx.world, 0).unwrap();
+    assert!(!pins.as_slice().is_empty());
+    drop(pins);
+    assert_eq!(budget.reserved_bytes(), before);
+    // A completed check still rejects the snapshot itself.
+    let missing = *stx.world.runtime_amx_captures.iter().next().unwrap().0;
+    stx.world.runtime_amx_captures.remove(missing);
+    assert!(matches!(
+        native_amx_capture::restore(&*stx.world, &budget),
+        Err(StateRestoreError::Serialization(_))
+    ));
 }
 
 #[test]

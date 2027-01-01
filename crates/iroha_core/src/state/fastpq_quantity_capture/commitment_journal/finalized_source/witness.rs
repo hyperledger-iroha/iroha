@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::state::fastpq_quantity_archive::FrozenQuantityArchive;
-use crate::state::fastpq_source_inventory::DrainedWitness;
+use crate::state::fastpq_source_inventory::{DrainedWitness, staged_transcripts::WitnessFrames};
 use iroha_allocation::{AllocationCharge, RetainedPayload};
 use iroha_data_model::{
     block::consensus::{ExecKv, ExecWitness},
@@ -14,6 +14,8 @@ use iroha_data_model::{
 use std::mem::ManuallyDrop;
 
 mod bundle_staging;
+mod original_rows;
+use original_rows::{CheckedSource, OriginalRows};
 
 /// One original captured canonical witness with inseparable new allocation custody.
 ///
@@ -27,15 +29,14 @@ pub struct CapturedExecWitness {
     /// Canonical hash of `wire`, computed once when the original is retained.
     /// The payload has no mutable projection, so the hash cannot go stale.
     hash: iroha_crypto::HashOf<ExecWitness>,
-    source: ChargedShared<FinalizedQuantitySource>,
+    /// Only an immutable State cut can pair a leaf table with a frozen archive.
+    rows: OriginalRows,
     /// Fixed identity calculated from this exact original during native R preparation.
     /// No public setter or caller-supplied root is accepted.
     native: Option<(
         iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>,
         iroha_data_model::sumeragi_finality::ExecutionCommitment,
     )>,
-    archive:
-        Result<ChargedShared<FrozenQuantityArchive<QuantityArchivedEntry>>, QuantityCaptureIssue>,
     // Explicit tests may offer reconstructed tampered bytes to the unchanged
     // production checks. They never obtain a mutable funded original allocation.
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -47,8 +48,8 @@ impl std::fmt::Debug for CapturedExecWitness {
         formatter
             .debug_struct("CapturedExecWitness")
             .field("wire", self.wire())
-            .field("source", &self.source.manifest)
-            .field("original_tape_available", &self.archive.is_ok())
+            .field("source", &self.rows.source().manifest)
+            .field("original_tape_available", &self.rows.has_archive())
             .finish_non_exhaustive()
     }
 }
@@ -77,7 +78,86 @@ impl<'a> CapturedQuantityEntry<'a> {
     }
 }
 
+/// The complete original wire and its custody, before its hash is known. There
+/// is no hash to read here, so nothing can bind or publish it in this state.
+pub(in crate::state) struct UnhashedWitness {
+    wire: RetainedPayload<ExecWitness>,
+    rows: OriginalRows,
+    /// Elements staged from the same recorder, or none for the typed writer.
+    frames: Option<WitnessFrames>,
+}
+
+impl UnhashedWitness {
+    /// Hash on this thread, then check the source.
+    fn finish(self, workers: Option<&rayon::ThreadPool>) -> SourceResult<CapturedExecWitness> {
+        let Self { wire, rows, frames } = self;
+        let hash = frames
+            .and_then(|frames| frames.try_hash(wire.get()))
+            .unwrap_or_else(|| captured_witness_hash(wire.get(), workers));
+        CapturedExecWitness::retain(wire, hash, rows)
+    }
+
+    /// Run `work` on this thread over the same immutable wire that a worker
+    /// hashes. Its output is returned only after the hash is joined and the
+    /// source check has passed, so that check keeps the first error. A codec
+    /// scope charges its own thread. Such a scope, genesis, one thread or no
+    /// staged elements keep the original order: hash, source check, `work`.
+    pub(in crate::state) fn finish_during<T>(
+        self,
+        workers: Option<&rayon::ThreadPool>,
+        work: impl FnOnce(&ExecWitness) -> T,
+    ) -> SourceResult<(CapturedExecWitness, T)> {
+        let Self { wire, rows, frames } = self;
+        let pool = workers.filter(|pool| {
+            pool.current_num_threads() > 1 && rows.source().manifest.source.height > 1
+        });
+        let (frames, pool) = match (frames, pool) {
+            (Some(frames), Some(pool)) if frames.ready(wire.get()) => (frames, pool),
+            (frames, _) => {
+                let witness = Self { wire, rows, frames }.finish(workers)?;
+                let output = work(witness.wire());
+                return Ok((witness, output));
+            }
+        };
+        let (hash, output) = frames.hash_during(wire.get(), pool, || work(wire.get()));
+        let hash = hash.unwrap_or_else(|| captured_witness_hash(wire.get(), workers));
+        Ok((CapturedExecWitness::retain(wire, hash, rows)?, output))
+    }
+}
+
 impl CapturedExecWitness {
+    /// Join the original wire to its hash. The rows were read under a State
+    /// borrow, and none of the three owners has changed since.
+    fn retain(
+        wire: RetainedPayload<ExecWitness>,
+        hash: iroha_crypto::HashOf<ExecWitness>,
+        rows: OriginalRows,
+    ) -> SourceResult<Self> {
+        let retained = Self {
+            wire,
+            hash,
+            rows,
+            native: None,
+            #[cfg(any(test, feature = "iroha-core-tests"))]
+            offered_wire_for_test: None,
+        };
+        retained
+            .verify_source_binding()
+            .map_err(ExecutionAttemptError::Rejected)?;
+        Ok(retained)
+    }
+
+    /// Whether the wire on offer is the retained original. Only a test can offer
+    /// another one, so the original itself needs no comparison of its contents.
+    fn offers_original(&self) -> bool {
+        std::ptr::eq(self.wire(), self.wire.get()) || self.wire() == self.wire.get()
+    }
+
+    /// Share the original process-wide witness scratch allowance.
+    pub(in crate::state) fn bundle_staging_budget() -> &'static AllocationBudget {
+        &bundle_staging::BUDGET
+    }
+
     /// Read the exact canonical original; explicitly offered test wire is separate.
     pub(crate) fn wire(&self) -> &ExecWitness {
         #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -100,16 +180,16 @@ impl CapturedExecWitness {
 
     /// Original finite execution pool; this creates no capacity or work reservation.
     pub(crate) fn pool(&self) -> &AllocationBudget {
-        &self.source.pool
+        &self.rows.source().pool
     }
     pub(crate) fn manifest(&self) -> &FastpqOrdinarySourceStatementManifestV1 {
-        &self.source.manifest
+        &self.rows.source().manifest
     }
     pub(crate) fn source_entries(&self) -> &[FastpqSourceExecutionEntryV1] {
-        self.source.inventory.entries()
+        self.rows.source().inventory.entries()
     }
     pub(crate) fn leaves(&self) -> &[FastpqOrdinarySourceStatementLeafV1] {
-        self.source.leaves.as_slice()
+        self.rows.source().leaves.as_slice()
     }
 
     /// The sole constructor checks every bundle against this exact inventory
@@ -122,7 +202,7 @@ impl CapturedExecWitness {
     ) -> Result<(), String> {
         let wire = self.wire();
         if std::ptr::eq(wire, self.wire.get())
-            && std::ptr::eq(inventory, self.source.inventory.as_ref())
+            && std::ptr::eq(inventory, self.rows.source().inventory.as_ref())
             && !norito::core::decode_limits_active()
             && !norito::core::encode_work_accounting_active()
             // The deepest public field (Quantity) enters one value guard.
@@ -139,8 +219,8 @@ impl CapturedExecWitness {
     pub(crate) fn verify_source_binding(&self) -> Result<(), String> {
         #[cfg(test)]
         work_counts::wire();
-        if !self.wire.belongs_to(&self.source.pool)
-            || !self.source.belongs_to(&self.source.pool)
+        if !self.wire.belongs_to(&self.rows.source().pool)
+            || !self.rows.source().belongs_to(&self.rows.source().pool)
             || self
                 .wire()
                 .writes
@@ -152,7 +232,7 @@ impl CapturedExecWitness {
                 "captured ordinary witness lost original custody or canonical ordering".into(),
             );
         }
-        self.verify_transcripts_for(&self.source.inventory)?;
+        self.verify_transcripts_for(&self.rows.source().inventory)?;
         let mut family = self
             .wire()
             .writes
@@ -163,7 +243,7 @@ impl CapturedExecWitness {
         };
         if family.next().is_some()
             || write.key.as_slice() != KEY
-            || write.value.as_slice() != self.source.manifest_bytes.as_slice()
+            || write.value.as_slice() != self.rows.source().manifest_bytes.as_slice()
         {
             return Err(
                 "captured witness D7 bytes differ from the original completed source".into(),
@@ -179,15 +259,14 @@ impl CapturedExecWitness {
     ) -> Result<CapturedQuantityEntry<'_>, QuantityCaptureIssue> {
         self.verify_source_binding()
             .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
-        if self.source.manifest.coverage != FastpqSourceEffectCoverageV1::Complete {
+        if self.rows.source().manifest.coverage != FastpqSourceEffectCoverageV1::Complete {
             return Err(QuantityCaptureIssue::UnownedMutation);
         }
-        let archive = self.archive.as_ref().map_err(Clone::clone)?;
-        checked_entry(&self.source, archive, statement_index)
+        self.rows.checked_entry(statement_index)
     }
     #[cfg(test)]
     pub(crate) fn withhold_optional_archive_for_test(&mut self, issue: QuantityCaptureIssue) {
-        self.archive = Err(issue);
+        self.rows.withhold(issue);
     }
     /// Authenticate every retained original tape once, then share its immutable
     /// charged backing. No source, leaf, tape, census or allocation pool is rebuilt.
@@ -197,21 +276,21 @@ impl CapturedExecWitness {
     ) -> Result<AdmittedQuantityArchive, QuantityCaptureIssue> {
         self.verify_source_binding()
             .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
-        if self.source.manifest.coverage != FastpqSourceEffectCoverageV1::Complete {
+        if self.rows.source().manifest.coverage != FastpqSourceEffectCoverageV1::Complete {
             return Err(QuantityCaptureIssue::UnownedMutation);
         }
-        let archive = if self.source.leaves.as_slice().is_empty() {
+        let archive = if self.rows.source().leaves.as_slice().is_empty() {
             None
         } else {
-            let archive = self.archive.as_ref().map_err(Clone::clone)?;
-            let source = &self.source;
-            verify_archive_rows(source.leaves.as_slice().len(), workers, |index| {
-                checked_entry(source, archive, index).map(|_| ())
+            let rows = &self.rows;
+            let archive = rows.archive()?;
+            verify_archive_rows(rows.source().leaves.as_slice().len(), workers, |index| {
+                rows.checked_entry(index).map(|_| ())
             })?;
             Some(archive.clone())
         };
         Ok(AdmittedQuantityArchive {
-            source: self.source.clone(),
+            source: self.rows.source().clone(),
             archive,
         })
     }
@@ -230,7 +309,7 @@ impl CapturedExecWitness {
         let executed = verified.block();
         self.verify_source_binding()
             .map_err(CommitmentError::InvalidOutputs)?;
-        if self.wire() != self.wire.get()
+        if !self.offers_original()
             || executed.header().height().get() != self.manifest().source.height
         {
             return Err(CommitmentError::InvalidOutputs(
@@ -264,7 +343,7 @@ impl CapturedExecWitness {
                 .native
                 .as_ref()
                 .is_some_and(|(block, original)| *block == executed.hash() && original == execution)
-            && self.wire.belongs_to(&self.source.pool)
+            && self.wire.belongs_to(&self.rows.source().pool)
     }
 
     /// Validate this protected original against the actual authenticated native result.
@@ -282,7 +361,7 @@ impl CapturedExecWitness {
             return Err(Error::MissingNativeResult);
         };
         let committed = source.committed();
-        if self.wire() != self.wire.get() {
+        if !self.offers_original() {
             return Err(Error::WitnessContent);
         }
         if block != committed.block_hash()
@@ -311,7 +390,7 @@ impl CapturedExecWitness {
     }
 
     pub(in crate::state) fn verify_current(&self, block: &StateBlock<'_>) -> Result<(), String> {
-        self.source.verify_current(block)?;
+        self.rows.source().verify_current(block)?;
         self.verify_source_binding()
     }
 
@@ -368,25 +447,29 @@ impl Assembly {
 }
 
 impl StateBlock<'_> {
-    /// Move canonical ordinary writes into exact original-pool backing with one D7 write.
-    /// The native witness binder still authenticates the complete returned wire to R.
-    #[allow(unsafe_code)]
+    /// Assemble and hash on the calling thread, as every ordinary fallback does.
+    #[cfg(test)]
     pub(in crate::state) fn retain_quantity_source_witness<'a>(
         &self,
         witness: impl Into<DrainedWitness<'a>>,
     ) -> SourceResult<CapturedExecWitness> {
-        let source = self
-            .fastpq_quantity_candidate
-            .commitments
-            .sealed
-            .as_ref()
-            .ok_or_else(|| {
-                owner("ordinary capture requires the completed original quantity source")
-            })?;
-        source.verify_current(self)?;
-        let (witness, amx) = witness
+        let workers = self.state_ref.pipeline_parallelism().pool();
+        self.assemble_quantity_source_witness(witness)?
+            .finish(workers.as_deref())
+    }
+
+    /// Move canonical ordinary writes into exact original-pool backing with one D7 write.
+    /// The native witness binder still authenticates the complete returned wire to R.
+    #[allow(unsafe_code)]
+    pub(in crate::state) fn assemble_quantity_source_witness<'a>(
+        &self,
+        witness: impl Into<DrainedWitness<'a>>,
+    ) -> SourceResult<UnhashedWitness> {
+        let checked = CheckedSource::begin(self)?;
+        let source = checked.source();
+        let (witness, amx, frames) = witness
             .into()
-            .finish(&source.inventory)
+            .finish_with_frames(self, &source.inventory)
             .map_err(ExecutionAttemptError::Rejected)?;
         if !witness.fastpq_batches.is_empty()
             || witness
@@ -529,31 +612,9 @@ impl StateBlock<'_> {
         let (writes, write_charge) = unsafe { writes.into_allocation_parts() };
         assembly.wire.writes = writes;
         assembly.charges.push_reserved(write_charge);
-        let archive = match &self.fastpq_quantity_candidate.source_census {
-            QuantitySourceCensusState::Sealed(census) => census.retained_archive_for_work(self),
-            _ => Err(self
-                .fastpq_quantity_candidate
-                .issue
-                .clone()
-                .unwrap_or(QuantityCaptureIssue::InvalidFacts)),
-        };
+        let rows = checked.finish();
         let wire = assembly.finish(pool)?;
-        let workers = self.state_ref.pipeline_parallelism().pool();
-        let hash = captured_witness_hash(wire.get(), workers.as_deref());
-        let retained = CapturedExecWitness {
-            wire,
-            hash,
-            source: source.clone(),
-            native: None,
-            archive,
-            #[cfg(any(test, feature = "iroha-core-tests"))]
-            offered_wire_for_test: None,
-        };
-        // The immutable State borrow prevents changes after the initial source check.
-        retained
-            .verify_source_binding()
-            .map_err(ExecutionAttemptError::Rejected)?;
-        Ok(retained)
+        Ok(UnhashedWitness { wire, rows, frames })
     }
 }
 
@@ -626,7 +687,8 @@ const PARALLEL_ARCHIVE_ROWS: usize = 8_192;
 
 /// After the original source and coverage checks, each tape depends only
 /// on its own immutable leaf, census entry and charged archive row. Check
-/// every digest before admission. Any worker miss reruns the ordinary pass
+/// every digest before admission. An explicit layout or prepaid validation
+/// belongs to the caller thread. Any worker miss reruns the ordinary pass
 /// in statement order, retaining the exact first error and original caller.
 fn verify_archive_rows(
     count: usize,
@@ -638,6 +700,8 @@ fn verify_archive_rows(
         && let Some(workers) = workers
         && workers.current_num_threads() > 1
         && norito::core::unmetered_encode_root()
+        && norito::core::effective_decode_flags().is_none()
+        && !norito::core::prepaid_validation_active()
         && workers.install(|| {
             (0..count)
                 .into_par_iter()
@@ -696,57 +760,19 @@ fn parallel_archive_checks_join_every_row_and_replay_refusals_in_order() {
         assert_eq!(sequential.swap(0, Relaxed), n);
     };
     serial(PARALLEL_ARCHIVE_ROWS - 1);
+    for layout in [
+        norito::core::WireLayout::Compact,
+        norito::core::WireLayout::Dense,
+    ] {
+        let _layout = norito::core::WireLayoutGuard::enter(layout);
+        assert!(norito::core::unmetered_encode_root());
+        serial(count);
+    }
     norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || serial(count));
     let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
     serial(count);
 }
 
-fn checked_entry<'a>(
-    source: &'a FinalizedQuantitySource,
-    archive: &'a ChargedShared<FrozenQuantityArchive<QuantityArchivedEntry>>,
-    statement_index: usize,
-) -> Result<CapturedQuantityEntry<'a>, QuantityCaptureIssue> {
-    let leaf = source
-        .leaves
-        .as_slice()
-        .get(statement_index)
-        .ok_or(QuantityCaptureIssue::InvalidFacts)?;
-    if !archive.belongs_to(&source.pool) {
-        return Err(QuantityCaptureIssue::InvalidFacts);
-    }
-    let index = archive
-        .rows()
-        .binary_search_by_key(&leaf.entry_hash, |(hash, _)| *hash)
-        .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
-    let effects = archive.rows()[index].1.wire();
-    let entry = source
-        .inventory
-        .entries()
-        .get(usize::try_from(leaf.entry_index).map_err(|_| QuantityCaptureIssue::InvalidFacts)?)
-        .ok_or(QuantityCaptureIssue::InvalidFacts)?;
-    if effects.context
-        != (FastpqExecutionEffectContextV1 {
-            source: leaf.source,
-            entry: *entry,
-        })
-        || usize::try_from(leaf.effect_count).ok() != Some(effects.effects.len())
-        || {
-            #[cfg(test)]
-            work_counts::digest();
-            iroha_data_model::fastpq::execution_effects_digest_v1(effects)
-                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?
-                .as_ref()
-                != &leaf.effects_digest
-        }
-    {
-        return Err(QuantityCaptureIssue::InvalidFacts);
-    }
-    Ok(CapturedQuantityEntry {
-        effects,
-        leaf,
-        pool: &source.pool,
-    })
-}
 #[cfg(test)]
 mod work_counts {
     thread_local! { static COUNTS: std::cell::Cell<(usize,usize,usize,usize)> = const { std::cell::Cell::new((0,0,0,0)) }; }
@@ -762,7 +788,8 @@ mod work_counts {
             c.set((n, w + 1, d, s));
         });
     }
-    pub(super) fn digest() {
+    /// Count each original tape checked against its leaf, including reuse.
+    pub(super) fn tape() {
         COUNTS.with(|c| {
             let (n, w, d, s) = c.get();
             c.set((n, w, d + 1, s));

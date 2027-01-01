@@ -283,6 +283,7 @@ fn multilane_router_provisions_storage_and_routes_rules() -> Result<()> {
             iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
         transaction_history_bytes:
             iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+        resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
         fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
 
         membership_storage: defaults::kura::MEMBERSHIP_STORAGE_POLICY,

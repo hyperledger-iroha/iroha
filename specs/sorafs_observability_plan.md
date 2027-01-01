@@ -157,7 +157,7 @@ the authoritative task, lease, terminal, and slash state.
 6. **Orderbook Observability** (`dashboards/grafana/sorafs_orderbook_observability.json`)
    - Defines the target SFM-2 dashboard for orderbook runtime metrics: order flow, depth, matching lag, settlement backlog, API error ratio, escrow runway, and contract/mirror divergence. `iroha_telemetry::metrics::Metrics` now registers the referenced `torii_sorafs_orderbook_*` families and helper methods; the matcher and settlement services still need to feed those helpers with live data before this dashboard becomes live evidence.
 7. **Governance DAG Publication** (`dashboards/grafana/sorafs_governance_dag.json`)
-   - Tracks SF-12 local publication attempts, failures, published bytes, backlog, head age, and last-success age through `sorafs_governance_dag_*` metrics. Filesystem-backed evidence publishers emit local publication outcomes today; IPFS/IPNS public-head workers still need live emission before this dashboard becomes rollout evidence for the public DAG.
+   - Tracks SF-12 local publication attempts, failures, published bytes, backlog, head age, and last-success age through `sorafs_governance_dag_*` metrics. Filesystem-backed evidence publishers emit local publication outcomes today; the public signed-HTTP head service still needs live emission before this dashboard becomes rollout evidence for the public DAG.
 8. **Appeal Finance Publication** (`dashboards/grafana/sorafs_appeal_finance.json`)
    - Tracks appeal-finance report, weekly-rollup, and settlement-receipt publication throughput, freshness, failures, payload bytes, rollup lag, receipt/report lag, and Governance DAG backlog via `sorafs_governance_dag_*` metrics.
 

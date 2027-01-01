@@ -370,6 +370,11 @@ impl<'state> StateBlock<'state> {
             .expect("retained original publication")
             .geometry_cleanup
             .retire_notices();
+        if matches!(result, StatePublicationOutcome::Published) {
+            // Every fence of the published block is free. Merging its history is
+            // local upkeep: no result here can defer this block or the next one.
+            self.state_ref.transactions.schedule_history_merge();
+        }
         result
     }
 
@@ -504,7 +509,7 @@ impl<'state> StateBlock<'state> {
             current_axt_slot_from_block(&this._curr_block, this.nexus.axt.slot_length_ms);
         let axt_replay_retention_slots = this.nexus.axt.replay_retention_slots.get();
         if world_effects.is_none() && this.execution_output_plan.is_none() {
-            this.prune_axt_replay_ledger(current_axt_slot, axt_replay_retention_slots);
+            this.prune_expired_axt_guards(current_axt_slot, axt_replay_retention_slots);
         }
         let state_ref = this.state_ref;
         #[cfg(feature = "telemetry")]

@@ -1,9 +1,20 @@
 import FastpqDigest
 
-/-! The root-only application Merkle algorithm in iroha_crypto/src/merkle.rs.
+/-! The root-only application Merkle algorithm: `root` in
+iroha_crypto/src/merkle/batch.rs, called by `root_from_typed_leaves`.
 The 64 slots run from least to most significant. An occupied slot goes on
 the left of a carry. The proof relates the bounded implementation to a
-tree carrying the original inputs, including every ragged right suffix. -/
+tree carrying the original inputs, including every ragged right suffix.
+
+`root` below carries one leaf at a time, as the Rust code does on a processor
+without a vector kernel. With a kernel, the Rust code reduces each group of
+32 leaves to one node and carries that node into the frontier at level 5. The
+leaves of an incomplete last group are carried one at a time. `Batch.root`
+describes both paths, and `Batch.same_root` proves that they give `root`.
+
+Two things are taken as given. A kernel returns the same digests as the scalar
+hash. Each level is a list here, without its offset in the Rust array. The
+cached tree of `MerkleTree` is not described. -/
 
 namespace Fastpq.Security.ManifestTree
 open SourceAdmission (Hash)
@@ -163,5 +174,209 @@ theorem ordered (hs : List Hash) (bound : hs.length < 2^64) (nonempty : hs ≠ [
     unfold root
     rw [show fill pair (List.replicate 64 none) (hs.map leaf) = some (project t) from trace]
     exact endval
+
+/-! Both paths of iroha_crypto/src/merkle/batch.rs, with the names used there.
+`step` and `single` are its two loops over leaves. -/
+namespace Batch
+
+/-- Leaves in one group. -/
+def SUBTREE := 32
+
+/-- Carry `node` into the frontier from slot `level` upwards. -/
+def push (join : α → α → α) (frontier : Slots α) (level : Nat) (node : α) : Option (Slots α) :=
+  if h : level < frontier.length then
+    match frontier[level] with
+    | none => some (frontier.set level (some node))
+    | some left => push join (frontier.set level none) (level+1) (join left node)
+  else none
+termination_by frontier.length - level
+decreasing_by rw [List.length_set]; omega
+
+/-- One level up. A last child without a sibling is promoted. -/
+def parents (join : α → α → α) : List α → List α
+  | [] => []
+  | [x] => [x]
+  | l :: r :: rest => join l r :: parents join rest
+
+/-- One reduction for each halving of `width`. -/
+def levels (join : α → α → α) (width : Nat) (nodes : List α) : List α :=
+  if 1 < width then levels join (width/2) (parents join nodes) else nodes
+termination_by width
+
+def serial (join : α → α → α) (nodes : List α) := levels join nodes.length.nextPowerOfTwo nodes
+def wrap (nodes : List Hash) := nodes.map leaf
+
+/-- One turn of the grouped loop: the frontier and the leaves that wait in `nodes`. -/
+def step (state : Slots Hash × List Hash) (h : Hash) : Option (Slots Hash × List Hash) :=
+  let nodes := state.2 ++ [h]
+  if nodes.length = SUBTREE then
+    ((serial pair (wrap nodes))[0]?.bind (push pair state.1 SUBTREE.log2)).map (·,[])
+  else some (state.1,nodes)
+
+/-- Leaf by leaf, each one at level 0. -/
+def single (frontier : Slots Hash) (hs : List Hash) : Option (Slots Hash) :=
+  hs.foldlM (fun s h => push pair s 0 (leaf h)) frontier
+
+/-- `scalar` is true on a processor without a vector kernel. -/
+def root (scalar : Bool) (hs : List Hash) : Option Hash :=
+  (if scalar then single (List.replicate 64 none) hs
+    else (hs.foldlM step (List.replicate 64 none,[])).bind (fun s => single s.1 s.2)).bind
+      (fun t => close pair t none)
+
+theorem push_carry (join : α → α → α) (low high : Slots α) (x : α) :
+    push join (low ++ high) low.length x = (carry join high x).map (low ++ ·) := by
+  induction high generalizing low x with
+  | nil => rw [push]; simp [carry]
+  | cons o s ih =>
+    rw [push]
+    cases o with
+    | none => simp [carry]
+    | some l =>
+      have h := ih (low ++ [none]) (join l x)
+      simp only [List.append_assoc,List.length_append,List.length_singleton,
+        List.singleton_append] at h
+      simp [carry,h,Function.comp_def]
+
+theorem push_zero (join : α → α → α) (s : Slots α) (x : α) :
+    push join s 0 x = carry join s x := by
+  have h := push_carry join [] s x
+  simpa using h
+
+theorem single_fill (s : Slots Hash) (hs : List Hash) :
+    single s hs = fill pair s (hs.map leaf) := by
+  induction hs generalizing s with
+  | nil => rfl
+  | cons h hs ih =>
+    rw [single,List.foldlM_cons,push_zero,List.map_cons,fill]
+    exact congrArg _ (funext ih)
+
+theorem fill_append (join : α → α → α) (s : Slots α) (xs ys : List α) :
+    fill join s (xs ++ ys) = (fill join s xs).bind (fun t => fill join t ys) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.cons_append,fill,fill,Option.bind_assoc]
+    exact congrArg _ (funext ih)
+
+/-- With an empty lowest slot, whole pairs enter the next slot as their parents. -/
+theorem paired (join : α → α → α) (s : Slots α) (n : Nat) (xs : List α) (len : xs.length = 2*n) :
+    (parents join xs).length = n ∧
+      fill join (none :: s) xs = (fill join s (parents join xs)).map (none :: ·) := by
+  induction n generalizing s xs with
+  | zero => rw [List.eq_nil_of_length_eq_zero len]; exact ⟨rfl,rfl⟩
+  | succ n ih =>
+    match xs, len with
+    | l :: r :: rest, len =>
+      have half : rest.length = 2*n := by simp only [List.length_cons] at len; omega
+      refine ⟨by rw [parents,List.length_cons,(ih s rest half).1],?_⟩
+      rw [parents,fill,fill]
+      change (carry join (some l :: s) r).bind _ = _
+      rw [carry]
+      cases carry join s (join l r) with
+      | none => rfl
+      | some t => exact (ih t rest half).2
+
+/-- A perfect group of `2^k` nodes reduces to one node. When the lowest `k` slots
+are empty, carrying the nodes one at a time carries that node at level `k`. -/
+theorem perfect (join : α → α → α) (k : Nat) (s : Slots α) (xs : List α) (len : xs.length = 2^k) :
+    ∃ node, levels join (2^k) xs = [node] ∧
+      fill join (List.replicate k none ++ s) xs = push join (List.replicate k none ++ s) k node := by
+  suffices h : ∃ node, levels join (2^k) xs = [node] ∧
+      fill join (List.replicate k none ++ s) xs =
+        (carry join s node).map (List.replicate k none ++ ·) by
+    obtain ⟨node,one,same⟩ := h
+    have at_level := push_carry join (List.replicate k none) s node
+    rw [List.length_replicate] at at_level
+    exact ⟨node,one,by rw [same,at_level]⟩
+  induction k generalizing xs with
+  | zero =>
+    obtain ⟨x,rfl⟩ := List.length_eq_one_iff.mp len
+    refine ⟨x,by rw [levels]; rfl,?_⟩
+    rw [fill]
+    simp [fill]
+  | succ k ih =>
+    rw [Nat.pow_succ,Nat.mul_comm] at len
+    obtain ⟨half,pairs⟩ := paired join (List.replicate k none ++ s) (2^k) xs len
+    obtain ⟨node,one,same⟩ := ih (parents join xs) half
+    refine ⟨node,?_,?_⟩
+    · have pos := Nat.two_pow_pos k
+      rw [levels,if_pos (by rw [Nat.pow_succ]; omega),Nat.pow_succ,Nat.mul_div_cancel _ (by decide)]
+      exact one
+    · rw [List.replicate_succ,List.cons_append,pairs,same,Option.map_map]
+      rfl
+
+/-- The lowest five slots of the frontier are empty. -/
+def Aligned (s : Slots α) := ∃ high, s = List.replicate SUBTREE.log2 none ++ high
+
+theorem aligned_push {join : α → α → α} {s t : Slots α} {x : α} (h : Aligned s)
+    (ok : push join s SUBTREE.log2 x = some t) : Aligned t := by
+  obtain ⟨high,rfl⟩ := h
+  have at_level := push_carry join (List.replicate SUBTREE.log2 none) high x
+  rw [List.length_replicate,ok] at at_level
+  obtain ⟨u,_,rfl⟩ := Option.map_eq_some_iff.mp at_level.symm
+  exact ⟨u,rfl⟩
+
+/-- One full group: the reduced node at level 5 is the same as 32 single leaves. -/
+theorem group (s : Slots Hash) (nodes : List Hash) (aligned : Aligned s)
+    (full : nodes.length = SUBTREE) :
+    ∃ node, serial pair (wrap nodes) = [node] ∧
+      fill pair s (nodes.map leaf) = push pair s SUBTREE.log2 node := by
+  obtain ⟨high,rfl⟩ := aligned
+  have len : (nodes.map leaf).length = 2^5 := by rw [List.length_map,full]; rfl
+  obtain ⟨node,one,same⟩ := perfect pair 5 high (nodes.map leaf) len
+  have width : (2^5).nextPowerOfTwo = 2^5 := by decide +kernel
+  exact ⟨node,by rw [serial,wrap,len,width]; exact one,same⟩
+
+/-- Every state of the loop: a group starts with empty lowest slots and never
+holds 32 leaves, and the rest of the leaves gives the frontier of `fill`. -/
+theorem stream (hs : List Hash) (s : Slots Hash) (nodes : List Hash) (aligned : Aligned s)
+    (partly : nodes.length < SUBTREE) :
+    (hs.foldlM step (s,nodes)).bind (fun t => single t.1 t.2) =
+        fill pair s ((nodes ++ hs).map leaf) ∧
+      ∀ t, hs.foldlM step (s,nodes) = some t → Aligned t.1 ∧ t.2.length < SUBTREE := by
+  induction hs generalizing s nodes with
+  | nil =>
+    refine ⟨by rw [List.append_nil]; exact single_fill s nodes,fun t ok => ?_⟩
+    cases ok
+    exact ⟨aligned,partly⟩
+  | cons h hs ih =>
+    rw [List.foldlM_cons,List.append_cons,List.map_append,fill_append]
+    by_cases full : (nodes ++ [h]).length = SUBTREE
+    · obtain ⟨node,one,same⟩ := group s (nodes ++ [h]) aligned full
+      have turn : step (s,nodes) h = (push pair s SUBTREE.log2 node).map (·,[]) := by
+        simp only [step,full,one]; rfl
+      rw [turn,same]
+      cases next : push pair s SUBTREE.log2 node with
+      | none => exact ⟨rfl,fun _ no => nomatch no⟩
+      | some u => exact ih u [] (aligned_push aligned next) (by decide)
+    · have turn : step (s,nodes) h = some (s,nodes ++ [h]) := by simp only [step,full]; rfl
+      rw [turn,← fill_append,← List.map_append]
+      exact ih s (nodes ++ [h]) aligned (by rw [List.length_append] at full ⊢; simp only [List.length_singleton] at full ⊢; omega)
+
+theorem aligned_empty : Aligned (List.replicate 64 (none : Option α)) :=
+  ⟨List.replicate 59 none,rfl⟩
+
+/-- The five lowest slots are empty whenever a group starts. -/
+theorem starts (hs : List Hash) {s : Slots Hash} {nodes : List Hash}
+    (ok : hs.foldlM step (List.replicate 64 none,[]) = some (s,nodes)) :
+    s.take 5 = List.replicate 5 none ∧ nodes.length < SUBTREE := by
+  obtain ⟨⟨high,h⟩,partly⟩ := (stream hs _ [] aligned_empty (by decide)).2 _ ok
+  exact ⟨by rw [show s = _ from h]; rfl,partly⟩
+
+/-- Both paths of the Rust code give the root of the model above. -/
+theorem same_root (scalar : Bool) (hs : List Hash) : root scalar hs = ManifestTree.root hs := by
+  unfold root ManifestTree.root
+  cases scalar with
+  | true => rw [if_pos rfl,single_fill]
+  | false =>
+    rw [if_neg (by decide),(stream hs _ [] aligned_empty (by decide)).1,List.nil_append]
+
+/-- `ordered` for the present code, with and without a vector kernel. -/
+theorem ordered (scalar : Bool) (hs : List Hash) (bound : hs.length < 2^64) (nonempty : hs ≠ []) :
+    ∃ tree, inputs tree = hs ∧ root scalar hs = some (value tree) := by
+  rw [same_root]
+  exact ManifestTree.ordered hs bound nonempty
+
+end Batch
 
 end Fastpq.Security.ManifestTree

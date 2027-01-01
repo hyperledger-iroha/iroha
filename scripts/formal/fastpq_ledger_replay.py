@@ -3,8 +3,8 @@
 
 Run --check to compare source bodies with the Lean grammar. --compare also
 builds the Rust replay harness and checks each proposed publication. The
-logical reader supplies BTreeMap::get and the fixture supplies the pre-block
-reveal verdict. Neither exercise qualifies disk storage or verifier codegen.
+logical reader supplies BTreeMap::get, and get_each as that lookup of every
+key in input order. The fixture supplies the pre-block reveal verdict. Neither exercise qualifies disk storage or verifier codegen.
 """
 
 from __future__ import annotations
@@ -162,7 +162,7 @@ def scenarios(actions: list[Action]) -> tuple[str, str]:
 
 def rust_driver(cases: str) -> str:
     """Exercise the exact source, with projected data replacing typed calls."""
-    staging = body(STORAGE, "admit_tip_from_sources")
+    staging = body(STORAGE, "tip_from_sources")
     start = staging.index("let sorted = keys.as_mut_slice();")
     end = staging.index("keys.truncate(unique);") + len("keys.truncate(unique);")
     publish = body(STORAGE, "admit_publication")

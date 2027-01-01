@@ -268,6 +268,14 @@ impl Record {
     }
 }
 
+/// The three existing clock checks for one offer. Only failed checks format a diagnostic.
+#[derive(Clone, Copy, Debug)]
+enum OfferStage {
+    Admission,
+    BeforeJournal,
+    BeforeTransport,
+}
+
 #[derive(Clone, Debug)]
 struct Schedule {
     rate_numerator: u128,
@@ -449,12 +457,30 @@ impl Schedule {
         }
         Ok(records)
     }
-    fn offer(&self, plan: &Planned, now: i64) -> Result<()> {
+    fn offer(&self, plan: &Planned, now: i64, stage: OfferStage) -> Result<()> {
         let lag = now
             .checked_sub(plan.scheduled_offset_ns)
             .ok_or_else(|| eyre!("offer offset overflow"))?;
         if lag < 0 || lag > self.lag_ns || now >= self.end(plan.cohort) {
-            bail!("missed fixed offer schedule or submission-lag bound");
+            // Reuse the failing observation. No extra clock read or journal event, and
+            // only closed labels and fixed-width numbers enter the retained failure.
+            let end = self.end(plan.cohort);
+            let reason = if lag < 0 {
+                "early"
+            } else if now >= end {
+                "phase_end"
+            } else {
+                "lag"
+            };
+            bail!(
+                "missed fixed offer schedule or submission-lag bound \
+                 stage={stage:?} reason={reason} cohort={} sequence={} due_ns={} \
+                 observed_ns={now} lag_ns={lag} lag_budget_ns={} phase_end_ns={end}",
+                plan.cohort.text(),
+                plan.sequence,
+                plan.scheduled_offset_ns,
+                self.lag_ns,
+            );
         }
         Ok(())
     }
@@ -1305,7 +1331,8 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                             .saturating_add(schedule.lag_ns))
             {
                 let index = next_offer;
-                let can_offer = schedule.offer(&records[index].plan, now).and_then(|()| {
+                let admission = schedule.offer(&records[index].plan, now, OfferStage::Admission);
+                let can_offer = admission.and_then(|()| {
                     if submissions.len() >= bounds.submissions || outstanding.len() >= bounds.in_flight {
                         bail!("bounded submission or outstanding observation capacity exhausted at fixed offer");
                     }
@@ -1322,14 +1349,15 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     // would let older, already-woken futures run ahead of it.
                     let offset = clock.now();
                     let plan = &records[index].plan;
-                    let start = schedule.offer(plan, offset).and_then(|()| {
+                    let before_journal = schedule.offer(plan, offset, OfferStage::BeforeJournal);
+                    let start = before_journal.and_then(|()| {
                         recorder.record_offer(Offer {
                             index,
                             hash: payload.hash,
                             offset_ns: offset,
                         })?;
                         // A delayed journal must not authorize a late send.
-                        schedule.offer(plan, clock.now())
+                        schedule.offer(plan, clock.now(), OfferStage::BeforeTransport)
                     });
                     if let Err(error) = start {
                         retain_failure(&mut records[index], &mut failure, error.to_string());

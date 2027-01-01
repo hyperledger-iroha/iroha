@@ -8,7 +8,7 @@ A successful publication history rules that out by induction, including
 when a replacement removes the old tip. -/
 
 -- Rust: crates/iroha_core/src/block.rs::fn committed_transaction_heights<'b>(
--- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot(
+-- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot<
 -- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn admit_publication(
 -- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn membership_at_cut<
 namespace Fastpq.Security.LedgerReplay

@@ -1,4 +1,4 @@
-//! Exact table/key lookups at the current certified Global State root.
+//! Exact table/key lookups at the present certified Global State root and a few before it.
 use crate::history_producer::HistoryProducerOwner;
 use crate::native_projection_response::capacity;
 use crate::*;
@@ -6,10 +6,11 @@ use iroha_allocation::AllocationBudget;
 use iroha_core::{
     runtime::{state_row_permission, state_scope_permission},
     smartcontracts::isi::kaigi::{KaigiReader, KaigiRow},
-    state::{StorageReadOnly as _, WorldReadOnly as _, WorldView},
+    state::{KeyedExecution, StorageReadOnly as _, WorldReadOnly as _, WorldView},
 };
 use iroha_data_model::{
     account::AccountId,
+    permission::Permissions,
     sumeragi::finality::{
         NATIVE_FINALITY_MAX_BLOCK_BYTES, NATIVE_FINALITY_MAX_JOURNAL_BYTES, NativeFinalityLimits,
     },
@@ -18,6 +19,7 @@ use iroha_data_model::{
     },
 };
 use iroha_executor_data_model::permission::query::{CanReadStateRow, CanReadStateScope};
+use norito::codec::Encode as _;
 
 pub(super) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const ROUTE: &str = iroha_torii_shared::route_catalog::core::LEDGER_STATE_ROWS_POST.path();
@@ -26,6 +28,17 @@ fn unavailable() -> Error {
     Error::AppServiceUnavailable {
         code: "state_rows_unavailable",
         message: "The selected certified State rows are unavailable.".into(),
+    }
+}
+
+/// The same retryable refusal for a height that this node does not keep.
+fn height_unavailable(kept: Option<(u64, u64)>) -> Error {
+    let Some((first, last)) = kept else {
+        return unavailable();
+    };
+    Error::AppServiceUnavailable {
+        code: "state_rows_unavailable",
+        message: format!("This node proves State rows at the heights {first} to {last} now."),
     }
 }
 
@@ -116,7 +129,11 @@ enum RowAuthority {
 
 enum ReadAuthority {
     Ledger,
-    Rows(Vec<RowAuthority>),
+    Rows {
+        rows: Vec<RowAuthority>,
+        /// The reader as a member of calls, if a Kaigi row was requested.
+        participant: Option<KaigiReader>,
+    },
 }
 
 impl ReadAuthority {
@@ -136,7 +153,8 @@ impl ReadAuthority {
         let exact_active = state_row_permission::active(world.runtime_selection());
         // The ID history of the reader, followed at most once and only for a Kaigi row.
         let mut participant = None;
-        keys.iter()
+        let rows = keys
+            .iter()
             .zip(exact)
             .map(|((table, key), permission)| {
                 if exact_active && world.account_contains_inherent_permission(reader, &permission) {
@@ -153,20 +171,67 @@ impl ReadAuthority {
                     .ok_or_else(forbidden)?;
                 Ok(RowAuthority::Kaigi(row))
             })
-            .collect::<Result<_, _>>()
-            .map(Self::Rows)
+            .collect::<Result<_, Error>>()?;
+        Ok(Self::Rows {
+            rows,
+            participant: participant.flatten(),
+        })
     }
 
+    /// Whether the reader also had this authority at an earlier `execution`.
+    ///
+    /// The present State decides who reads, here as everywhere. This keeps a value that was
+    /// replaced before the reader got access from being served to that reader afterwards.
+    fn held_at(
+        &self,
+        execution: &KeyedExecution,
+        reader: &AccountId,
+        budget: &AllocationBudget,
+    ) -> Result<bool, Error> {
+        let Self::Rows { rows, participant } = self else {
+            return Ok(true);
+        };
+        let in_call = rows.iter().all(|authority| match authority {
+            RowAuthority::Grant(_) => true,
+            RowAuthority::Kaigi(row) => participant
+                .as_ref()
+                .is_some_and(|participant| participant.could_read(execution, row)),
+        });
+        let mut grants = rows
+            .iter()
+            .filter_map(|authority| match authority {
+                RowAuthority::Grant(grant) => Some(grant),
+                RowAuthority::Kaigi(_) => None,
+            })
+            .peekable();
+        if !in_call || grants.peek().is_none() {
+            return Ok(in_call);
+        }
+        let table = "world.account_permissions";
+        let key = reader.encode();
+        let bytes = execution.value(table, &key).map_or(0, <[u8]>::len);
+        let _scratch = budget
+            .try_reserve_bytes(norito::canonical_decode_limits(bytes).max_total_allocated_bytes())
+            .map_err(|_| capacity())?;
+        let granted = execution
+            .row::<Permissions>(table, &key)
+            .map_err(|_| unavailable())?
+            .unwrap_or_default();
+        Ok(grants.all(|grant| granted.contains(grant)))
+    }
+
+    /// Check scoped grants against the certified value itself. `refused` names the refusal.
     fn check_certified(
         &self,
         proof: &iroha_data_model::sumeragi_finality::KeyedStateRowsV1,
         budget: &AllocationBudget,
+        refused: fn() -> Error,
     ) -> Result<(), Error> {
-        let Self::Rows(grants) = self else {
+        let Self::Rows { rows: grants, .. } = self else {
             return Ok(());
         };
         if grants.len() != proof.rows.len() {
-            return Err(forbidden());
+            return Err(refused());
         }
         for (grant, row) in grants.iter().zip(&proof.rows) {
             let RowAuthority::Grant(grant) = grant else {
@@ -191,14 +256,14 @@ impl ReadAuthority {
             let _scratch = budget
                 .try_reserve_bytes(scratch_bytes)
                 .map_err(|_| crate::native_projection_response::capacity())?;
-            let scope = CanReadStateScope::try_from(grant).map_err(|_| forbidden())?;
+            let scope = CanReadStateScope::try_from(grant).map_err(|_| refused())?;
             if !state_scope_permission::admits_certified_value(
                 &scope,
                 &row.position.table,
                 &row.position.key,
                 row.value.as_deref(),
             ) {
-                return Err(forbidden());
+                return Err(refused());
             }
         }
         Ok(())
@@ -213,7 +278,7 @@ impl ReadAuthority {
         if global {
             return Ok(());
         }
-        let Self::Rows(grants) = self else {
+        let Self::Rows { rows: grants, .. } = self else {
             return Err(forbidden());
         };
         let selection = world.runtime_selection();
@@ -300,6 +365,9 @@ pub(crate) async fn read_body(
 }
 
 /// Serve a signed batch of exact row reads from one certified Global execution.
+///
+/// The execution is the present one or one of the few before it that the node keeps. The present
+/// State decides who may read, at every height.
 ///
 /// # Errors
 /// Rejects malformed selections, invalid signatures, insufficient grants, unavailable
@@ -425,7 +493,9 @@ pub async fn handler(
     )?);
     let source_authority = authority.clone();
     let source_selection_charge = selection_charge.clone();
+    let reader = verified.account.clone();
     let state = app.state.clone();
+    let recent = app.recent_state_rows.clone();
     let maximum = app
         .torii_proxy_max_response_bytes
         .min(MAX_STATE_ROWS_FRAME_BYTES_V1);
@@ -447,20 +517,47 @@ pub async fn handler(
             let view = state
                 .try_view_once()
                 .map_err(crate::app_auth::authorization_view_error)?;
-            let tip = norito::core::with_decode_limits_scope(decode_limits, || {
-                crate::native_projection_response::current_global_tip(
-                    &view,
-                    height,
-                    limits,
-                    unavailable,
-                )
-            })?;
-            drop(view);
-
-            let proof = state
-                .keyed_state_rows(&tip, &keys, &budget)
-                .map_err(|_| unavailable())?;
-            source_authority.check_certified(&proof, &budget)?;
+            let present = u64::try_from(view.height()).ok() == Some(height);
+            let proof = if present {
+                let tip = norito::core::with_decode_limits_scope(decode_limits, || {
+                    crate::native_projection_response::current_global_tip(
+                        &view,
+                        height,
+                        limits,
+                        unavailable,
+                    )
+                })?;
+                drop(view);
+                state
+                    .keyed_state_rows(&tip, &keys, &budget)
+                    .or_else(|refusal| {
+                        // The next block can commit while the certificate is read.
+                        let execution = recent.at(height).ok_or(refusal)?;
+                        execution.certified_rows(&tip, &keys, &budget)
+                    })
+            } else {
+                let missing = || height_unavailable(recent.heights());
+                // Hold no replaced rows while the certificate is read from disk.
+                let published = recent.at(height).ok_or_else(missing)?.tip();
+                let tip = norito::core::with_decode_limits_scope(decode_limits, || {
+                    crate::native_projection_response::published_global_tip(
+                        &view,
+                        published,
+                        limits,
+                        unavailable,
+                    )
+                })?;
+                drop(view);
+                let execution = recent.at(height).ok_or_else(missing)?;
+                if !source_authority.held_at(&execution, &reader, &budget)? {
+                    return Err(unavailable());
+                }
+                execution.certified_rows(&tip, &keys, &budget)
+            }
+            .map_err(|_| unavailable())?;
+            // A grant that does not cover an earlier value can still cover the present one.
+            let refused: fn() -> Error = if present { forbidden } else { unavailable };
+            source_authority.check_certified(&proof, &budget, refused)?;
             let mut body =
                 crate::native_projection_response::encode(&*proof, format, maximum, &budget)?;
             let unread = memory.unread();
@@ -715,6 +812,409 @@ mod tests {
             .account_permissions_mut_for_testing()
             .insert(reader.clone(), [grants[1].clone()].into());
         assert!(allowed.recheck(&world.view(), reader, false).is_err());
+    }
+
+    /// `state` behind the real handler. Nothing follows its heights but the test itself.
+    fn app_on(state: &Arc<iroha_core::state::State>) -> SharedAppState {
+        let mut app = two_owner_app();
+        Arc::get_mut(&mut app).unwrap().state = Arc::clone(state);
+        app
+    }
+
+    fn follow(app: &SharedAppState) {
+        drop(
+            app.recent_state_rows
+                .follow(&app.state, tokio::time::Instant::now()),
+        );
+    }
+
+    /// The status, the code and the text of a refusal.
+    type Refusal = (StatusCode, Option<HeaderValue>, String);
+
+    /// One signed request to the real handler.
+    async fn read(
+        app: &SharedAppState,
+        (reader, key): (&AccountId, &iroha_crypto::KeyPair),
+        height: u64,
+        keys: &[(String, Vec<u8>)],
+    ) -> Result<iroha_data_model::sumeragi_finality::KeyedStateRowsV1, Refusal> {
+        let rows = keys
+            .iter()
+            .map(|(table, key)| {
+                norito::json!({"table": (table.clone()), "key_hex": (hex::encode(key))})
+            })
+            .collect::<Vec<_>>();
+        let body = norito::json::to_json(&norito::json!({ "rows": rows })).unwrap();
+        let uri: Uri = ROUTE
+            .replace("{height}", &height.to_string())
+            .parse()
+            .unwrap();
+        let mut headers = crate::tests_runtime_handlers::signed_network_app_headers(
+            app.state.network_id_ref(),
+            reader,
+            key,
+            &Method::POST,
+            &uri,
+            body.as_bytes(),
+        );
+        headers.insert(
+            axum::http::header::ACCEPT,
+            HeaderValue::from_static("application/x-norito"),
+        );
+        let response = handler(
+            State(app.clone()),
+            axum::extract::Path(height.to_string()),
+            headers,
+            Method::POST,
+            uri,
+            crate::loopback_connect_info(),
+            Body::from(body),
+        )
+        .await
+        .unwrap_or_else(axum::response::IntoResponse::into_response);
+        let status = response.status();
+        let code = response.headers().get("x-iroha-reject-code").cloned();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        if status != StatusCode::OK {
+            return Err((status, code, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        Ok(norito::decode_canonical_for_admission(
+            &bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .unwrap())
+    }
+
+    /// The refusal after which a client asks again, for a newer height. Returns its text.
+    #[track_caller]
+    fn retryable<T: std::fmt::Debug>(reply: Result<T, Refusal>) -> String {
+        let (status, code, text) = reply.unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert_eq!(code.unwrap(), "state_rows_unavailable", "{text}");
+        text
+    }
+
+    /// The refusal of a reader who has no access.
+    #[track_caller]
+    fn refused<T: std::fmt::Debug>(reply: Result<T, Refusal>) {
+        let (status, _, text) = reply.unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    }
+
+    /// Alice reads the whole ledger and grants. Bob reads what he is granted.
+    struct Ledger {
+        chain: iroha_core::sumeragi::test_chain::CertifiedTestChain,
+        app: SharedAppState,
+    }
+
+    impl Ledger {
+        const CHAIN: &'static str = "recent-state-rows";
+
+        fn new() -> Self {
+            use iroha_core::{
+                state::World,
+                sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+            };
+            use iroha_data_model::{Account, Registrable, isi::Grant};
+            use iroha_test_samples::{ALICE_ID, BOB_ID};
+            let accounts =
+                [&ALICE_ID, &BOB_ID].map(|owner| Account::new((*owner).clone()).build(&ALICE_ID));
+            let mut world = World::with([], accounts, []);
+            iroha_core::runtime::keyed_state::install_for_test(&mut world);
+            let mut config = TestChainConfig::new(world, 1_000);
+            config.chain_id = Self::CHAIN.into();
+            config
+                .genesis_instructions
+                .push(Grant::account_permission(CanReadAllLedgerData, ALICE_ID.clone()).into());
+            let chain = CertifiedTestChain::start(config).unwrap();
+            let app = app_on(chain.state());
+            Self { chain, app }
+        }
+
+        /// Commit one block that grants `permission` to Bob, or revokes it. Returns its height.
+        fn change(&mut self, permission: &Permission, grant: bool) -> u64 {
+            use iroha_data_model::isi::{Grant, InstructionBox, Revoke};
+            use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID};
+            let instruction: InstructionBox = if grant {
+                Grant::account_permission(permission.clone(), BOB_ID.clone()).into()
+            } else {
+                Revoke::account_permission(permission.clone(), BOB_ID.clone()).into()
+            };
+            let now = self
+                .chain
+                .committed(self.chain.height())
+                .block()
+                .header()
+                .creation_time_ms
+                + 1;
+            let signed = self.chain.sign(&ALICE_KEYPAIR, [instruction], now);
+            assert_eq!(self.chain.commit(vec![signed]), vec![true]);
+            follow(&self.app);
+            self.chain.height()
+        }
+
+        /// What a client trusts: the block of `height`, verified from genesis on.
+        fn verified(
+            &self,
+            height: u64,
+        ) -> iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock {
+            use iroha_data_model::sumeragi_finality::{
+                FinalityValidator, SumeragiFinalityVerifier,
+            };
+            let validators = self
+                .chain
+                .validators()
+                .iter()
+                .map(|(peer, pop)| FinalityValidator {
+                    public_key: peer.public_key().clone(),
+                    proof_of_possession: pop.clone(),
+                })
+                .collect();
+            let mut verifier =
+                SumeragiFinalityVerifier::new(self.chain.genesis(), Self::CHAIN, validators)
+                    .unwrap();
+            let view = self.chain.state().view();
+            (1..=height)
+                .map(|height| {
+                    let proof = iroha_core::sumeragi::finality::build_proof(&view, height).unwrap();
+                    verifier.verify(&proof).unwrap()
+                })
+                .last()
+                .unwrap()
+        }
+
+        /// Verify a reply as a client does and return the one value in it.
+        fn value(
+            &self,
+            height: u64,
+            keys: &[(String, Vec<u8>)],
+            reply: &iroha_data_model::sumeragi_finality::KeyedStateRowsV1,
+        ) -> Option<Vec<u8>> {
+            use iroha_data_model::sumeragi_finality::{
+                SelectedStateSchemaV1, keyed_state::StateKeyV1,
+            };
+            let schema = SelectedStateSchemaV1::from_selection(
+                self.chain.state().view().world().runtime_selection(),
+                &iroha_core::runtime::release_catalog().unwrap().definitions,
+            )
+            .unwrap();
+            let expected = keys
+                .iter()
+                .map(|(table, key)| StateKeyV1 {
+                    table: table.clone(),
+                    key: key.clone(),
+                })
+                .collect::<Vec<_>>();
+            reply
+                .verify(&self.verified(height), &schema, &expected)
+                .unwrap();
+            assert_eq!(reply.rows.len(), 1);
+            reply.rows[0].value.clone()
+        }
+    }
+
+    fn row_grant((table, key): &(String, Vec<u8>)) -> Permission {
+        CanReadStateRow {
+            table: table.clone(),
+            key_hex: hex::encode(key),
+        }
+        .into()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_earlier_height_verifies_against_its_own_block_until_the_window_leaves_it() {
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+        let mut ledger = Ledger::new();
+        let alice = (&*ALICE_ID, &*ALICE_KEYPAIR);
+        let keys = [("world.account_permissions".to_owned(), BOB_ID.encode())];
+        let permissions = ["world.parameters", "world.runtime_selection"]
+            .map(|table| row_grant(&(table.to_owned(), Vec::new())));
+
+        let first = ledger.change(&permissions[0], true);
+        let second = ledger.change(&permissions[1], true);
+        assert_eq!((first, second), (2, 3));
+        for (height, expected) in [(first, &permissions[..1]), (second, &permissions[..])] {
+            let reply = read(&ledger.app, alice, height, &keys).await.unwrap();
+            assert_eq!(reply.height, height);
+            let expected: Permissions = expected.iter().cloned().collect();
+            assert_eq!(
+                ledger.value(height, &keys, &reply),
+                Some(expected.encode()),
+                "the value at height {height}"
+            );
+        }
+
+        // Nothing is served for a height that did not commit yet. The refusal says what is.
+        let text = retryable(read(&ledger.app, alice, second + 1, &keys).await);
+        assert!(text.contains("the heights 2 to 3 now"), "{text}");
+        // The present height is all that is left after a while, also if no block follows.
+        let later = tokio::time::Instant::now() + crate::recent_state_rows::EARLIER_AGE;
+        drop(
+            ledger
+                .app
+                .recent_state_rows
+                .follow(&ledger.app.state, later),
+        );
+        let text = retryable(read(&ledger.app, alice, first, &keys).await);
+        assert!(text.contains("the heights 3 to 3 now"), "{text}");
+        assert!(read(&ledger.app, alice, second, &keys).await.is_ok());
+
+        // A node that keeps nothing serves its present height and refuses every other one.
+        let bare = app_on(ledger.chain.state());
+        assert!(read(&bare, alice, second, &keys).await.is_ok());
+        retryable(read(&bare, alice, first, &keys).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_must_hold_at_the_earlier_height_and_still_hold_now() {
+        use iroha_test_samples::{BOB_ID, BOB_KEYPAIR};
+        let mut ledger = Ledger::new();
+        let bob = (&*BOB_ID, &*BOB_KEYPAIR);
+        // The row is the list of Bob's own permissions, so every change below replaces it.
+        let keys = [("world.account_permissions".to_owned(), BOB_ID.encode())];
+        let grant = row_grant(&keys[0]);
+        let other = row_grant(&("world.parameters".to_owned(), Vec::new()));
+
+        let before = ledger.change(&other, true);
+        refused(read(&ledger.app, bob, before, &keys).await);
+        let granted = ledger.change(&grant, true);
+        let kept = ledger.change(&other, false);
+        // The value that was replaced before the grant is not Bob's to read.
+        retryable(read(&ledger.app, bob, before, &keys).await);
+        for height in [granted, kept] {
+            let reply = read(&ledger.app, bob, height, &keys).await.unwrap();
+            assert!(ledger.value(height, &keys, &reply).is_some());
+        }
+
+        // The revocation closes every height at once, the ones before it included.
+        let revoked = ledger.change(&grant, false);
+        for height in [before, granted, kept, revoked] {
+            refused(read(&ledger.app, bob, height, &keys).await);
+        }
+        assert_eq!(
+            ledger.app.recent_state_rows.heights(),
+            Some((before, revoked)),
+            "the node still keeps the heights that it refuses to this reader"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_eviction_closes_the_heights_at_which_the_member_was_in_the_call() {
+        use iroha_data_model::kaigi::session::{KaigiRosterPageKeyV1, KaigiSeatKeyV1};
+        use iroha_test_samples::{
+            ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR,
+        };
+        let mut fixture = crate::kaigi_call_fixture::KaigiCallFixture::new(|_| {});
+        let app = app_on(fixture.state());
+        let call = fixture.call.clone();
+        let page = [(
+            "world.kaigi_roster_pages".to_owned(),
+            KaigiRosterPageKeyV1 {
+                call: call.clone(),
+                page: 0,
+            }
+            .encode(),
+        )];
+        let seat = KaigiSeatKeyV1 {
+            call: call.clone(),
+            owner: BOB_ID.clone(),
+        };
+        let seat = [("world.kaigi_seats".to_owned(), seat.encode())];
+        let height = || u64::try_from(app.state.committed_height()).unwrap();
+        let alice = (&*ALICE_ID, &*ALICE_KEYPAIR);
+        let bob = (&*BOB_ID, &*BOB_KEYPAIR);
+        let carpenter = (&*CARPENTER_ID, &*CARPENTER_KEYPAIR);
+
+        fixture.join(&ALICE_KEYPAIR, &BOB_ID);
+        follow(&app);
+        let invited = height();
+        fixture.join(&BOB_KEYPAIR, &BOB_ID);
+        follow(&app);
+        let joined = height();
+        // Another member's invitation leaves Bob where he is.
+        fixture.join(&ALICE_KEYPAIR, &CARPENTER_ID);
+        follow(&app);
+        let present = height();
+        for height in [joined, present] {
+            assert_eq!(read(&app, bob, height, &page).await.unwrap().height, height);
+        }
+        // Bob was only invited then, and nobody showed him who was in the call.
+        retryable(read(&app, bob, invited, &page).await);
+        assert!(read(&app, bob, invited, &seat).await.is_ok());
+        assert!(read(&app, alice, invited, &page).await.is_ok());
+        for height in [invited, joined, present] {
+            refused(read(&app, carpenter, height, &page).await);
+        }
+
+        fixture.leave(&ALICE_KEYPAIR, &BOB_ID);
+        follow(&app);
+        let evicted = height();
+        for height in [invited, joined, present, evicted] {
+            refused(read(&app, bob, height, &page).await);
+            assert!(read(&app, bob, height, &seat).await.is_ok());
+            assert!(read(&app, alice, height, &page).await.is_ok());
+        }
+    }
+
+    #[test]
+    fn the_rule_for_an_earlier_height_is_the_rule_of_the_present_one() {
+        use iroha_data_model::kaigi::{
+            KaigiRoomPolicy,
+            session::{KaigiRosterPageKeyV1, KaigiSeatKeyV1},
+        };
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID};
+        let readers = [&*ALICE_ID, &*BOB_ID, &*CARPENTER_ID];
+        let check = |fixture: &crate::kaigi_call_fixture::KaigiCallFixture| {
+            let call = &fixture.call;
+            let seats = readers.map(|owner| KaigiSeatKeyV1 {
+                call: call.clone(),
+                owner: owner.clone(),
+            });
+            let page = KaigiRosterPageKeyV1 {
+                call: call.clone(),
+                page: 0,
+            };
+            let rows = [
+                ("world.kaigi_calls", call.encode()),
+                ("world.kaigi_roster_pages", page.encode()),
+            ]
+            .into_iter()
+            .chain(seats.iter().flat_map(|seat| {
+                ["world.kaigi_seats", "world.kaigi_deposits"].map(|table| (table, seat.encode()))
+            }))
+            .map(|(table, key)| KaigiRow::parse(table, &key).expect("a row of a call"));
+            let [_, present] = fixture.state().keyed_executions();
+            let present = present.expect("a keyed chain");
+            let view = fixture.state().view();
+            let mut open = 0;
+            for row in rows {
+                for reader in readers {
+                    let participant = KaigiReader::new(view.world(), reader).unwrap();
+                    let now = participant.may_read(view.world(), &row);
+                    assert_eq!(participant.could_read(&present, &row), now, "{row:?}");
+                    open += usize::from(now);
+                }
+            }
+            open
+        };
+        for policy in [KaigiRoomPolicy::Authenticated, KaigiRoomPolicy::Public] {
+            let mut fixture = crate::kaigi_call_fixture::KaigiCallFixture::new(|call| {
+                call.room_policy = policy;
+            });
+            let created = check(&fixture);
+            if policy == KaigiRoomPolicy::Authenticated {
+                // A public room takes no invitations.
+                fixture.join(&ALICE_KEYPAIR, &BOB_ID);
+                check(&fixture);
+            }
+            fixture.join(&BOB_KEYPAIR, &BOB_ID);
+            let live = check(&fixture);
+            assert!(live > created, "a seat opens rows");
+            fixture.leave(&ALICE_KEYPAIR, &BOB_ID);
+            assert!(check(&fixture) < live, "an eviction closes rows");
+        }
     }
 
     #[test]

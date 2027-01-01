@@ -900,7 +900,10 @@ impl Destination {
             SccpNetworkV1::TonMainnet
             | SccpNetworkV1::TonTestnet
             | SccpNetworkV1::TonTestnetKusd => DestinationFlavor::Ton,
-            SccpNetworkV1::SoraTaira => return Err(DeploymentError::Network),
+            // The model of Solana's program is `scripts/sccp_reference/solana.py`.
+            SccpNetworkV1::SolanaMainnet | SccpNetworkV1::SoraTaira => {
+                return Err(DeploymentError::Network);
+            }
         };
         let lane = lane_bytes(
             SccpNetworkV1::SoraTaira,

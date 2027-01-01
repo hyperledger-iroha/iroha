@@ -285,7 +285,9 @@ RULES = {
                         .map_err(codec_error)?
                 };
                 let next = funding::context(after, &published, capture, budget)?;
-                if let Some(reason) = capture.broken_by(before, &next.selection, &published)? {
+                if let Some(reason) =
+                    funding::broken_by(capture, before, &next.selection, &published, budget)?
+                {
                     return Err(refused(reason));
                 }
                 Ok(id)

@@ -337,6 +337,94 @@ fn gateway_hashing_rejects_oversize_and_hashes_exact_bytes_without_whole_body_al
 }
 
 #[test]
+fn gateway_check_repeats_temporary_faults_and_stops_at_a_wrong_file() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let base = format!(
+        "http://{}/",
+        listener.local_addr().expect("listener address")
+    );
+    // One connection for each entry. `None` drops it without an answer.
+    let serve = |answers: Vec<Option<(u16, &'static str)>>| {
+        let listener = listener.try_clone().expect("listener handle");
+        thread::spawn(move || {
+            let mut paths = Vec::new();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().expect("loopback accept");
+                let mut request = [0; 4096];
+                let length = stream.read(&mut request).expect("request");
+                let head = String::from_utf8_lossy(&request[..length]);
+                let path = head.split(' ').nth(1).expect("path");
+                paths.push(path.rsplit('/').next().expect("name").to_owned());
+                if let Some((status, body)) = answer {
+                    let length = body.len();
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+                    )
+                    .expect("answer");
+                }
+            }
+            paths
+        })
+    };
+    let files = |names: &[&str]| -> Vec<GatewayExpectation> {
+        names
+            .iter()
+            .map(|name| GatewayExpectation {
+                path: Some(vec![(*name).to_owned()]),
+                bytes: name.len() as u64,
+                blake3_hex: blake3_hash(name.as_bytes()).to_hex().to_string(),
+            })
+            .collect()
+    };
+    let client = HttpClient::builder()
+        .timeout(Duration::from_secs(10))
+        .retry(reqwest::retry::never())
+        .build()
+        .expect("bounded test client");
+    let field = |result: &Value, name: &str| result.get(name).cloned().expect("field");
+
+    let server = serve(vec![
+        Some((200, "one")),
+        None,
+        Some((503, "")),
+        Some((429, "later")),
+        Some((200, "two")),
+    ]);
+    let result = verify_gateway_deploy(&client, &base, "cid", &files(&["one", "two"]));
+    assert_eq!(
+        field(&result, "success").as_bool(),
+        Some(true),
+        "{result:?}"
+    );
+    assert_eq!(field(&result, "unchecked_files").as_u64(), Some(0));
+    assert_eq!(server.join().unwrap(), ["one", "two", "two", "two", "two"]);
+
+    // Wrong bytes and a missing file stay wrong, so they are asked for once.
+    for answer in [
+        (200, "twO"),
+        (200, "another file"),
+        (404, ""),
+        (404, "an error page"),
+    ] {
+        let server = serve(vec![Some((200, "one")), Some(answer)]);
+        let names = ["one", "two", "three", "four"];
+        let result = verify_gateway_deploy(&client, &base, "cid", &files(&names));
+        assert_eq!(field(&result, "success").as_bool(), Some(false));
+        assert_eq!(field(&result, "unchecked_files").as_u64(), Some(2));
+        assert_eq!(field(&result, "checks").as_array().map(Vec::len), Some(2));
+        assert_eq!(server.join().unwrap(), ["one", "two"]);
+    }
+
+    // A gateway that stays away is not asked for ever.
+    let server = serve(vec![Some((503, "")); GATEWAY_ATTEMPTS as usize]);
+    let result = verify_gateway_deploy(&client, &base, "cid", &files(&["one", "two"]));
+    assert_eq!(field(&result, "success").as_bool(), Some(false));
+    assert_eq!(field(&result, "unchecked_files").as_u64(), Some(1));
+    assert_eq!(server.join().unwrap(), ["one"; GATEWAY_ATTEMPTS as usize]);
+}
+
+#[test]
 fn publish_metadata_response_is_bounded_with_or_without_content_length() {
     let (reply, server) = response("Content-Length: 1000000000\r\n", Vec::new());
     assert!(read_publish_response_bounded(reply, "test").is_err());
@@ -408,4 +496,23 @@ fn deploy_artifacts_encode_the_checked_default_retention() {
         encoded.pin_policy.retention_epoch
             <= deploy_publication::default_deploy_retention_epoch(after).unwrap()
     );
+}
+
+#[test]
+fn a_payload_can_ask_for_more_replicas_and_a_longer_retention() {
+    let day = 24 * 60 * 60;
+    let policy = deploy_publication::payload_pin_policy(Some(3), Some(30 * day)).unwrap();
+    let default = deploy_publication::payload_pin_policy(None, None).unwrap();
+    assert_eq!((policy.min_replicas, default.min_replicas), (3, 1));
+    assert!(policy.retention_epoch >= default.retention_epoch + 27 * day);
+    for secs in [0, day, u64::MAX] {
+        let error = deploy_publication::payload_pin_policy(None, Some(secs)).unwrap_err();
+        assert!(error.contains("--retention-secs"), "{error}");
+    }
+    let error = deploy(vec![
+        "--da-source=ticket".to_owned(),
+        "--replicas=3".to_owned(),
+    ])
+    .unwrap_err();
+    assert!(error.contains("apply to --payload only"), "{error}");
 }

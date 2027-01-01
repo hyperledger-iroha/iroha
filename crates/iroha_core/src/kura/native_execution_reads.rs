@@ -148,6 +148,8 @@ struct NativeFrameBinding {
     wire_len: u64,
     start: u64,
     journals: StableCanonicalBlockStoreMetadata,
+    /// Length of the data file without a body that still waits for its certificate.
+    published_data_len: u64,
 }
 impl NativeFrameRead<'_> {
     /// Exact occupied slot length to admit before any body allocation or I/O.
@@ -155,10 +157,13 @@ impl NativeFrameRead<'_> {
         self.binding.wire_len
     }
 
-    /// Compare original journal images without granting byte or certificate authority.
+    /// Compare original published journals without granting byte or certificate authority.
+    /// A body written before its certificate changes only the data file behind its published
+    /// length, so a walk over published blocks goes on beside it.
     pub(crate) fn same_journal_image(&self, other: &Self) -> bool {
         core::ptr::eq(self.kura, other.kura)
-            && Kura::native_frame_journal_images_unchanged(
+            && self.binding.published_data_len == other.binding.published_data_len
+            && Kura::native_frame_published_journals_unchanged(
                 &self.binding.journals,
                 &other.binding.journals,
             )
@@ -349,6 +354,7 @@ impl NativeFrameBinding {
                 wire_len,
                 start,
                 journals,
+                published_data_len: _,
             } = self;
             let (height, hash, wire_len, start) = (*height, *hash, *wire_len, *start);
             if admitted_wire_len != wire_len {
@@ -647,6 +653,16 @@ impl Kura {
         after: &StableCanonicalBlockStoreMetadata,
     ) -> bool {
         Self::stable_sidecar_file_binding_unchanged(&before.data, &after.data)
+            && Self::native_frame_published_journals_unchanged(before, after)
+    }
+
+    /// The data file is the same object, and the index, the hashes and the marker are exact.
+    /// Every append, rewrite, eviction and prune changes the index.
+    fn native_frame_published_journals_unchanged(
+        before: &StableCanonicalBlockStoreMetadata,
+        after: &StableCanonicalBlockStoreMetadata,
+    ) -> bool {
+        Self::native_frame_journal_objects_unchanged(before, after)
             && Self::stable_sidecar_file_binding_unchanged(&before.index, &after.index)
             && Self::stable_sidecar_file_binding_unchanged(&before.hashes, &after.hashes)
             && Self::stable_sidecar_file_binding_unchanged(
@@ -693,6 +709,7 @@ impl Kura {
             return Ok(None);
         }
         let journals = self.native_frame_journal_binding(&mut store)?;
+        let published_data_len = store.published_data_len()?;
         if height > store.read_exact_durable_index_count()? {
             return Ok(None);
         }
@@ -720,6 +737,7 @@ impl Kura {
                 wire_len,
                 start: slot.start,
                 journals,
+                published_data_len,
             },
         }))
     }

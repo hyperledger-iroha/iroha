@@ -139,3 +139,67 @@ fn sole_canonical_byte_sequence_never_encodes_admission_state() {
     assert!(RowBytes::decode_all(&mut 0_u64.to_le_bytes().as_slice()).is_err());
     assert!(RowBytes::decode_all(&mut 3_u64.to_le_bytes().as_slice()).is_err());
 }
+
+/// Only an immutable owner holds a native digest. A clone made before hashing,
+/// detached edit and canonical decode must each start without inherited evidence.
+#[test]
+fn native_payload_hash_is_private_to_identical_immutable_bytes() {
+    use super::Owner;
+    use crate::{
+        availability::PayloadBytes,
+        crypto::Crypto,
+        preimage::{TAG_PAY, payload_hash},
+        testing::FakeCrypto,
+        types::Hash32,
+    };
+
+    assert_eq!(size_of::<PayloadBytes>(), size_of::<Owner<0>>());
+    assert_eq!(align_of::<PayloadBytes>(), align_of::<Owner<0>>());
+    let cached = |value: &PayloadBytes| match &value.storage.owner {
+        Owner::Admitted(_, slots) => slots.first().and_then(|slot| slot.get()).copied(),
+        Owner::Untrusted { .. } => None,
+    };
+    let budget = AllocationBudget::new(1 << 20);
+    let mut bytes = PayloadBytes::from_untrusted(vec![37; 8193]).unwrap();
+    let original = bytes.encode();
+    let native = Hash32(iroha_crypto::Hash::new_from_chunks(&[TAG_PAY, bytes.as_slice()]).into());
+    assert_eq!(bytes.native_payload_hash(), native);
+    assert_eq!(cached(&bytes), None);
+    bytes.admit(&budget).unwrap();
+    let held = budget.reserved_bytes();
+    let cold = bytes.clone();
+    assert_eq!(bytes.native_payload_hash(), native);
+    assert_eq!(cached(&cold), None);
+    let mut clone = bytes.clone();
+    if super::DIGEST_SLOTS != 0 {
+        assert_eq!(cached(&clone), Some(native));
+    }
+    assert_eq!(clone.native_payload_hash(), native);
+    let fake = FakeCrypto::new();
+    assert_eq!(
+        cold.authoring_hash(&fake),
+        payload_hash(&fake, cold.as_slice())
+    );
+    assert_eq!(
+        clone.authoring_hash(&fake),
+        payload_hash(&fake, clone.as_slice())
+    );
+    assert_eq!(
+        fake.hash_payload(&clone),
+        payload_hash(&fake, clone.as_slice())
+    );
+    assert_eq!(clone.encode(), original);
+    let decoded = PayloadBytes::decode_all(&mut original.as_slice()).unwrap();
+    assert_eq!(cached(&decoded), None);
+    assert_eq!(decoded.native_payload_hash(), native);
+    assert_eq!(budget.reserved_bytes(), held);
+    clone.make_untrusted_mut()[4096] ^= 1;
+    assert_eq!(cached(&clone), None);
+    assert_ne!(clone.native_payload_hash(), native);
+    clone.admit(&budget).unwrap();
+    assert_eq!(cached(&clone), None);
+    assert_ne!(clone.native_payload_hash(), native);
+    assert_eq!(bytes.native_payload_hash(), native);
+    drop((bytes, cold, clone));
+    assert_eq!(budget.reserved_bytes(), 0);
+}

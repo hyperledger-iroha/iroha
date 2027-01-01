@@ -273,9 +273,9 @@ A genesis accepts one founding recipe. The seating command selects it:
 | `--sccp-operator-public-key` | `--citizen-referenda` | Recipe |
 | --- | --- | --- |
 | no | no | none |
-| yes | no | `runtime_sccp_foundation_v1` |
+| yes | no | `runtime_sccp_solana_foundation_v1` |
 | no | yes | `runtime_citizen_referenda_foundation_v1` |
-| yes | yes | `runtime_sccp_citizen_referenda_foundation_v1` |
+| yes | yes | `runtime_sccp_solana_citizen_referenda_foundation_v1` |
 
 `--citizen-referenda` also registers the two fresh custody accounts of
 [point 2](#settle-first) and copies the voting rules of
@@ -314,7 +314,7 @@ output is the same as before.
    Then re-sign genesis as in the
    [seating example](../../configs/soranexus/taira/README.md#genesis-citizens).
 2. Check the command's report: `founding_recipe` is
-   `runtime_sccp_citizen_referenda_foundation_v1`, `escrow_court` is the intended account,
+   `runtime_sccp_solana_citizen_referenda_foundation_v1`, `escrow_court` is the intended account,
    and `bond_escrow_account`, `slash_receiver_account` and `citizenship_escrow_account` are
    three different new accounts. `prepare-public-inputs` checks the signed network again.
 3. Prepare the host as described in
@@ -341,13 +341,13 @@ passed, the new network stays. The old ledger remains only as an archive.
 
 Described here, not made. Both need the owner first.
 
-**Deployment options.** Three scripts carry the operator key as one of exactly three
-fields. Each needs the two new values:
+**Deployment options.** Three scripts carry the operator key as one of three fields, with
+the FHE governor as an optional fourth. Each needs the two new values:
 
 | File | Change |
 | --- | --- |
 | `scripts/deploy_taira.py` | `parser` and `approved_replacement`: accept `--citizen-referenda` and `--escrow-court-public-key` only with `--replace-network`, check the key as the operator key is checked, add both to the replacement record, and name both in the `--plan-only` text |
-| `scripts/taira_deploy_host.py` | `initialize`: the exact field set becomes five fields, checked again on the host, and both go to `prepare_genesis`. The signed decision and the later comparison copy the whole record, so they follow |
+| `scripts/taira_deploy_host.py` | `initialize`: the field set also accepts both values, checked again on the host, and both go to `prepare_genesis`. The signed decision and the later comparison copy the whole record, so they follow |
 | `scripts/taira_deploy_genesis.py` | `prepare_genesis` and `_generate`: pass the options to `iroha … taira seat-parliament`, and compare the `founding_recipe` and `escrow_court` of its report with the request before signing |
 | `scripts/tests/deploy_taira_test.py`, `scripts/tests/taira_deploy_genesis_test.py` | the three-field records, and one refused combination for each new option |
 
@@ -358,7 +358,7 @@ A replacement that an older controller recorded has three fields and must stay r
 written and dated by the owner:
 
 > The replacement also founds citizen referenda with
-> `runtime_sccp_citizen_referenda_foundation_v1`, appoints ACCOUNT as the first member of
+> `runtime_sccp_solana_citizen_referenda_foundation_v1`, appoints ACCOUNT as the first member of
 > the escrow court, and gives ballot stakes and slashed stakes fresh accounts without a
 > key. The single use, the archive, the running original network and the separate
 > go-ahead for the cutover are unchanged.

@@ -14,10 +14,6 @@ struct SignedBlockPrefixArchiveV1 {
     target_head_block_cid: Vec<u8>,
     target_block_count: u64,
     target_source_chain_blake3: [u8; 32],
-    ipfs_authenticator_handle: String,
-    ipfs_authenticator_revision: u64,
-    ipfs_authenticator_policy_digest: [u8; 32],
-    ipfs_authenticator_public_key: [u8; 32],
     checkpoint_store_handle: String,
     checkpoint_store_revision: u64,
     checkpoint_store_policy_digest: [u8; 32],
@@ -73,25 +69,11 @@ struct CheckpointBodyV1 {
     block_count: u64,
     head_bytes: Vec<u8>,
     head_bytes_blake3: [u8; 32],
-    head_ipfs_cid: String,
     source_chain_blake3: [u8; 32],
     mirror_blake3: [u8; 32],
     published_at_unix: u64,
     archive_head: BlockPrefixArchiveHeadV1,
     mirror_blocks: Vec<PublishedBlockV1>,
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "sorafs_node::governance_service::IntentBlockV1")]
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
-struct IntentBlockV1 {
-    sequence: u64,
-    governance_block_cid: Vec<u8>,
-    governance_node_cid: Vec<u8>,
-    payload_kind: String,
-    timestamp: u64,
-    encoded_blake3: [u8; 32],
-    encoded_len: u64,
-    ipfs_cid: Option<String>,
 }
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "sorafs_node::governance_service::PublishIntentBodyV1")]
@@ -107,8 +89,7 @@ struct PublishIntentBodyV1 {
     previous_public_head_blake3: Option<[u8; 32]>,
     created_at_unix: u64,
     archive_head: BlockPrefixArchiveHeadV1,
-    blocks: Vec<IntentBlockV1>,
-    head_ipfs_cid: Option<String>,
+    blocks: Vec<PublishedBlockV1>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CheckpointCommitmentV1 {

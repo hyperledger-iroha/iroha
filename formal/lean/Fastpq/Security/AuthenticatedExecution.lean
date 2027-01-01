@@ -13,6 +13,7 @@ same request and to the two roots of the selected effect. -/
 
 -- Rust: crates/iroha_core/src/fastpq/lane/source.rs::fn prepare_owned<
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn verify_finalized_source(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn offers_original(&self)
 -- Rust: crates/fastpq_prover/src/backend/compact_execution_effect_batch.rs::fn segment_context(
 -- Rust: crates/fastpq_prover/src/backend/compact_public_api.rs::fn verify_frame_committed(
 

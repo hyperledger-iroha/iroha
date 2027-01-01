@@ -23,6 +23,8 @@ norito = { workspace = true, default-features = false, features = [
 rustls = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "rustls"] }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+# Solana's JSON-RPC carries accounts and transactions as base64.
+base64 = { workspace = true, features = ["alloc"] }
 hex = { workspace = true, features = ["std"] }
 zeroize = { workspace = true }
 # TON ADNL-TCP handshake: x25519 key agreement, Ed25519 identities and AES-256-CTR framing.

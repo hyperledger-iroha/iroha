@@ -2799,6 +2799,7 @@ async fn run_custody_or_activation_scenario(
             let deadline = Instant::now() + WAIT;
             let observer = admin.clone();
             read_on_dedicated_thread(move || {
+                let nominal_epoch_ms = committee_staking::nominal_epoch_ms(&observer)?;
                 committee_status::submit_and_observe_until(
                     &owner.client,
                     &observer,
@@ -2808,7 +2809,9 @@ async fn run_custody_or_activation_scenario(
                             ExitPublicLaneValidator {
                                 lane_id: LaneId::SINGLE,
                                 validator: owner.account,
-                                release_at_ms: committee_staking::finite_release_deadline()?,
+                                release_at_ms: committee_staking::finite_release_deadline(
+                                    nominal_epoch_ms,
+                                )?,
                             },
                             FeePaymentIntent::authority(Vec::new(), None),
                         )

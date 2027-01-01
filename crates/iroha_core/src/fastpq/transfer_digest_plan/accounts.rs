@@ -108,6 +108,8 @@ struct AccountRow {
 pub(super) struct Accounts {
     rows: Option<ChargedBuffer<AccountRow>>,
     hints: Option<ChargedBuffer<u8>>,
+    /// Hide all projections until the owning Network plan accepts these rows.
+    pub(super) staged: bool,
 }
 
 impl Accounts {
@@ -118,6 +120,7 @@ impl Accounts {
         Self {
             rows: ChargedBuffer::new(count.min(MAX_ACCOUNTS), budget).ok(),
             hints: None,
+            staged: false,
         }
     }
 
@@ -194,15 +197,16 @@ impl Accounts {
     /// Build only after all sorted insertions and both payment run admissions.
     /// A single byte points at one of at most 256 rows. Unfilled slots suggest
     /// row zero. Collisions and misses still use the original ordered search.
-    pub(super) fn index(&mut self, budget: &AllocationBudget) {
+    /// Report missing backing so staging can give up all speculative charges.
+    pub(super) fn index(&mut self, budget: &AllocationBudget) -> bool {
         let Some(rows) = self.rows.as_ref().map(|rows| rows.as_slice()) else {
-            return;
+            return false;
         };
         if rows.len() < 8 {
-            return;
+            return true;
         }
         let Ok(mut hints) = ChargedBuffer::new(ACCOUNT_HINTS, budget) else {
-            return;
+            return false;
         };
         for _ in 0..ACCOUNT_HINTS {
             hints.push_reserved(0);
@@ -212,10 +216,11 @@ impl Accounts {
                 u8::try_from(index).expect("bounded account projection");
         }
         self.hints = Some(hints);
+        true
     }
 
     fn find(&self, id: &AccountId) -> Option<&AccountRow> {
-        if !norito::core::unmetered_encode_root() {
+        if self.staged || !norito::core::unmetered_encode_root() {
             return None;
         }
         let rows = self.rows.as_ref()?.as_slice();
@@ -287,7 +292,7 @@ mod tests {
             for slot in (0..=u8::MAX).rev() {
                 accounts.observe(&account(slot, 0)).unwrap();
             }
-            accounts.index(&budget);
+            assert_eq!(accounts.index(&budget), extra == ACCOUNT_HINTS);
             assert_eq!(budget.reserved_bytes(), rows + extra);
             if let Some(hints) = &accounts.hints {
                 assert_eq!(
@@ -334,7 +339,7 @@ mod tests {
     #[test]
     fn only_original_accounts_reuse_projections_without_mutable_state() {
         let budget = AllocationBudget::new(1 << 20);
-        let mut plan = PreparedTransferDigests(None, Accounts::new(1000, &budget));
+        let mut plan = PreparedTransferDigests(None, Accounts::new(1000, &budget), None);
         assert_eq!(
             budget.reserved_bytes(),
             MAX_ACCOUNTS * size_of::<AccountRow>()

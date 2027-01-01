@@ -640,6 +640,8 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
     let mut gateway_base_url_override: Option<String> = None;
     let mut peer_discovery_enabled = true;
     let mut summary_out: Option<PathBuf> = None;
+    let mut replicas: Option<u16> = None;
+    let mut retention_secs: Option<u64> = None;
     for arg in raw_args {
         if arg == "--no-peer-discovery" {
             peer_discovery_enabled = false;
@@ -665,6 +667,16 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
                 );
             }
             "--payload" => payload_path = Some(PathBuf::from(value)),
+            "--replicas" => {
+                replicas = Some(value.parse().ok().filter(|count| *count != 0).ok_or_else(
+                    || "--replicas must be a positive number of providers".to_owned(),
+                )?);
+            }
+            "--retention-secs" => {
+                retention_secs = Some(value.parse().map_err(|_| {
+                    "--retention-secs must be a whole number of seconds".to_owned()
+                })?);
+            }
             "--client-config" => client_config_path = Some(PathBuf::from(value)),
             "--torii-url" => torii_url_override = Some(value.to_string()),
             "--name" => name = Some(value.to_string()),
@@ -683,6 +695,16 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
     {
         return Err("select exactly one deployment source".into());
     }
+    let requested_policy = if replicas.is_none() && retention_secs.is_none() {
+        None
+    } else if payload_path.is_none() {
+        return Err("--replicas and --retention-secs apply to --payload only; other sources already carry a signed or prepared policy".into());
+    } else {
+        Some(deploy_publication::payload_pin_policy(
+            replicas,
+            retention_secs,
+        )?)
+    };
     let prepared =
         deploy_prepared::select(prepared_path, prepared_digest, payload_path.as_deref())?;
     let client_config_path = client_config_path.ok_or_else(|| {
@@ -769,7 +791,10 @@ fn deploy(raw_args: Vec<String>) -> Result<(), String> {
             &pack_summary_path,
             &manifest_path,
             &manifest_json_path,
-            da_package.as_ref().map(|package| package.policy),
+            da_package
+                .as_ref()
+                .map(|package| package.policy)
+                .or(requested_policy),
         )
     };
     let mut receipt = Map::new();
@@ -1155,16 +1180,7 @@ fn build_deploy_artifacts(
         .car_size(stats.car_size)
         .pin_policy(match negotiated_policy {
             Some(policy) => policy,
-            None => PinPolicy {
-                min_replicas: 1,
-                storage_class: StorageClass::Hot,
-                retention_epoch: deploy_publication::default_deploy_retention_epoch(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| "system clock precedes Unix epoch".to_owned())?
-                        .as_secs(),
-                )?,
-            },
+            None => deploy_publication::payload_pin_policy(None, None)?,
         })
         .build()
         .map_err(format_manifest_error)?;
@@ -1404,6 +1420,8 @@ fn discover_publish_peers(client: &HttpClient, torii_base_url: &Url) -> PublishP
         error: None,
     }
 }
+/// Read every packaged file back until one of them is wrong. The publication is not verified
+/// then, and the rest of a large recording would only repeat the same error.
 fn verify_gateway_deploy(
     client: &HttpClient,
     gateway_base_url: &str,
@@ -1423,8 +1441,12 @@ fn verify_gateway_deploy(
             ]));
         }
     };
+    let succeeded = |check: &Value| check.get("success").and_then(Value::as_bool) == Some(true);
     let mut checks = Vec::new();
     for expectation in expectations {
+        if checks.last().is_some_and(|check| !succeeded(check)) {
+            break;
+        }
         let (url, label) = match expectation.path.as_ref() {
             Some(path) => match gateway_url_for_file(gateway_base_url, cid_base32, path) {
                 Ok(url) => (url, path.join("/")),
@@ -1439,8 +1461,9 @@ fn verify_gateway_deploy(
             },
             None => (root_url.clone(), "/".to_string()),
         };
-        checks.push(fetch_gateway_check(client, &url, &label, expectation));
+        checks.push(gateway_check(client, &url, &label, expectation));
     }
+    let unchecked = expectations.len().saturating_sub(checks.len());
     if checks.is_empty() {
         checks.push(Value::Object(Map::from_iter([
             ("success".into(), Value::from(false)),
@@ -1450,23 +1473,46 @@ fn verify_gateway_deploy(
             ),
         ])));
     }
-    let success = checks
-        .iter()
-        .all(|check| check.get("success").and_then(Value::as_bool) == Some(true));
+    let success = checks.iter().all(succeeded);
     let mut map = Map::new();
     insert_value!(map["success"] = success);
+    insert_value!(map["unchecked_files"] = unchecked as u64);
     insert_value!(map["gateway_base_url"] = gateway_base_url.to_string());
     insert_value!(map["root_url"] = root_url);
     insert_json!(map["checks"] = Value::Array(checks));
     Value::Object(map)
 }
-fn fetch_gateway_check(
+/// Attempts to read one file from a gateway, and the pause after the first one. It doubles.
+const GATEWAY_ATTEMPTS: u32 = 5;
+const GATEWAY_RETRY_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+/// Check one file. A recording has thousands of them, and one dropped connection or a busy
+/// gateway does not undo a publication that was paid and completed.
+fn gateway_check(
     client: &HttpClient,
     url: &str,
     label: &str,
     expectation: &GatewayExpectation,
 ) -> Value {
+    let mut pause = GATEWAY_RETRY_PAUSE;
+    for _ in 1..GATEWAY_ATTEMPTS {
+        let (check, temporary) = fetch_gateway_check(client, url, label, expectation);
+        if !temporary {
+            return check;
+        }
+        std::thread::sleep(pause);
+        pause *= 2;
+    }
+    fetch_gateway_check(client, url, label, expectation).0
+}
+/// Read one file once. The second value tells whether a later attempt can end differently.
+fn fetch_gateway_check(
+    client: &HttpClient,
+    url: &str,
+    label: &str,
+    expectation: &GatewayExpectation,
+) -> (Value, bool) {
     let mut map = Map::new();
+    let mut temporary = true;
     insert_value!(map["path"] = label.to_string());
     insert_value!(map["url"] = url.to_string());
     insert_value!(map["expected_bytes"] = expectation.bytes);
@@ -1474,16 +1520,25 @@ fn fetch_gateway_check(
     match client.get(url).send() {
         Ok(response) => {
             let status = response.status();
+            temporary = status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                );
             let (actual, actual_hash) =
                 match hash_gateway_response_bounded(response, expectation.bytes) {
                     Ok(result) => result,
                     Err(err) => {
+                        let broken = matches!(err, GatewayBodyError::Broken(_));
                         insert_value!(map["status"] = status.as_u16() as u64);
                         insert_value!(map["success"] = false);
                         insert_value!(
                             map["error"] = format!("failed to read gateway response: {err}")
                         );
-                        return Value::Object(map);
+                        return (
+                            Value::Object(map),
+                            temporary || broken && status == StatusCode::OK,
+                        );
                     }
                 };
             let length_ok = expectation.bytes == actual;
@@ -1500,7 +1555,7 @@ fn fetch_gateway_check(
             insert_value!(map["error"] = err.to_string());
         }
     }
-    Value::Object(map)
+    (Value::Object(map), temporary)
 }
 const PUBLISH_RESPONSE_MAX_BYTES: u64 = 1024 * 1024;
 fn read_publish_response_bounded(
@@ -1527,33 +1582,44 @@ fn read_publish_response_bounded(
     }
     Ok(bytes)
 }
+/// Why the body of a gateway answer has no hash.
+#[derive(Debug)]
+enum GatewayBodyError {
+    /// It is longer than the published file, so it is another one.
+    TooLong,
+    /// The connection ended early or stalled.
+    Broken(std::io::Error),
+}
+impl std::fmt::Display for GatewayBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLong => f.write_str("the answer is longer than the published file"),
+            Self::Broken(error) => write!(f, "the answer broke off: {error}"),
+        }
+    }
+}
 fn hash_gateway_response_bounded(
     response: reqwest::blocking::Response,
     expected_bytes: u64,
-) -> Result<(u64, String), String> {
+) -> Result<(u64, String), GatewayBodyError> {
     if response
         .content_length()
         .is_some_and(|length| length > expected_bytes)
     {
-        return Err("gateway response exceeds the exact expected asset size".to_owned());
+        return Err(GatewayBodyError::TooLong);
     }
-    let maximum = expected_bytes
-        .checked_add(1)
-        .ok_or_else(|| "gateway response byte limit overflow".to_owned())?;
-    let mut reader = response.take(maximum);
+    let mut reader = response.take(expected_bytes.saturating_add(1));
     let mut hasher = blake3::Hasher::new();
     let mut count = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("failed to read bounded gateway response: {error}"))?;
+        let read = reader.read(&mut buffer).map_err(GatewayBodyError::Broken)?;
         if read == 0 {
             break;
         }
         count += read as u64;
         if count > expected_bytes {
-            return Err("gateway response exceeds the exact expected asset size".to_owned());
+            return Err(GatewayBodyError::TooLong);
         }
         hasher.update(&buffer[..read]);
     }
@@ -3030,7 +3096,7 @@ fn format_car_error(err: CarWriteError) -> String {
 fn usage() -> String {
     "Usage:
   sorafs_cli da-recover --gateway=URL [--gateway=URL...] --cid=BASE32 --manifest-hash=HEX --output=PATH
-  sorafs_cli deploy (--payload=PATH | --da-source=TICKET_DIRECTORY | --prepared-package=PATH --prepared-package-blake3-hex=HEX32) --client-config=PATH --finality-checkpoint=PATH [--provider-url=URL...] [--client-deadline-secs=N] [--stage-providers=N] [--torii-url=URL] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
+  sorafs_cli deploy (--payload=PATH [--replicas=N] [--retention-secs=N] | --da-source=TICKET_DIRECTORY | --prepared-package=PATH --prepared-package-blake3-hex=HEX32) --client-config=PATH --finality-checkpoint=PATH [--provider-url=URL...] [--client-deadline-secs=N] [--stage-providers=N] [--torii-url=URL] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
   sorafs_cli car pack --input=PATH --car-out=PATH [--chunker-handle=HANDLE] [--plan-out=PATH] [--summary-out=PATH]
   sorafs_cli manifest build --summary=PATH --manifest-out=PATH --pin-retention-epoch=UNIX_SECS [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--metadata key=value]
     Offline manifests require a positive absolute retention epoch beyond the intended replication deadline. Deploy derives a future expiry for immediate publication; stored artifacts do not refresh their expiry.

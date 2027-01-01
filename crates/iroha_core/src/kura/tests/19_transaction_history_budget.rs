@@ -85,3 +85,22 @@ fn transaction_history_budget_test_stores_have_finite_independent_pools() {
     assert_eq!(second_budget.reserved_bytes(), 1);
     drop(other);
 }
+
+#[test]
+fn transaction_history_budget_of_a_test_chain_can_be_raised_and_observed() {
+    let kura = Kura::blank_kura_for_testing();
+    let default = iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES.get();
+    assert_eq!(
+        kura.transaction_history_usage_for_testing(),
+        (0, usize::try_from(default).unwrap())
+    );
+    kura.set_transaction_history_bytes_for_testing(nonzero!(19_usize));
+    let reserved = kura.transaction_history_budget().try_reserve_bytes(19);
+    assert_eq!(kura.transaction_history_usage_for_testing(), (19, 19));
+    assert!(matches!(
+        kura.transaction_history_budget().try_reserve_bytes(1),
+        Err(iroha_allocation::AllocationRefusal::Capacity { .. })
+    ));
+    drop(reserved);
+    assert_eq!(kura.transaction_history_usage_for_testing(), (0, 19));
+}

@@ -90,20 +90,12 @@ SUMMARY_SCHEMA = "sorafs.governance_dag.rollout_evidence_gate.v1"
 MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_EVIDENCE_AGE_SECS = 7 * 24 * 60 * 60
 DEFAULT_MAX_ROUTE_LATENCY_MS = 1_500
-DEFAULT_MAX_PIN_LAG_SECS = 30 * 60
 DEFAULT_MAX_HEAD_AGE_SECS = 30 * 60
 DEFAULT_MIN_BLOCKS = 4
 DEFAULT_MIN_PAYLOAD_KINDS = 6
 HEX64_LEN = 64
-KUBO_UNIXFS_PROFILE = "kubo_unixfs_v1_balanced_raw_leaves"
-KUBO_UNIXFS_CHUNK_SIZE_BYTES = 1024 * 1024
-KUBO_UNIXFS_MAX_LINKS_PER_NODE = 1024
-KUBO_CID_VERSION = 1
-KUBO_CID_MULTIHASH = "sha2-256"
 MIRROR_RETENTION_MAX_ENTRIES = 65_536
 MIRROR_RETENTION_MAX_BYTES = 512 * 1024 * 1024
-STEADY_AUDIT_MAX_ENTRIES_PER_POLL = 64
-STEADY_AUDIT_MAX_BYTES_PER_POLL = 16 * 1024 * 1024
 INGRESS_ENFORCEMENT = "exclusive_authenticated_receiver"
 REPLAY_POSTURE = "shared_sealed_atomic_consume_until_expiry"
 BLOCK_REF_LABEL_PATTERN = re.compile(
@@ -154,7 +146,6 @@ REQUIRED_METRICS = (
     "sorafs_governance_dag_last_publish_timestamp_seconds",
     "sorafs_governance_dag_backlog",
     "sorafs_governance_dag_head_age_seconds",
-    "sorafs_governance_dag_ipfs_pin_lag_seconds",
     "sorafs_governance_dag_validation_failure_total",
     "sorafs_governance_dag_mirror_drift",
 )
@@ -173,10 +164,7 @@ INGRESS_QUALIFICATION_DIGEST_FIELDS = (
     "replay_namespace_digest_hex",
     "replica_set_digest_hex",
 )
-INGRESS_BINDING_DIGEST_FIELDS = (
-    "kubo_ingress_binding_digest_hex",
-    "signed_head_ingress_binding_digest_hex",
-)
+INGRESS_BINDING_DIGEST_FIELDS = ("signed_head_ingress_binding_digest_hex",)
 REQUIRED_PAYLOAD_KIND_SET = frozenset(REQUIRED_PAYLOAD_KINDS)
 
 SENSITIVE_KEYS = {
@@ -259,20 +247,11 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "publisher_service": COMMON_EVIDENCE_REQUIRED_FIELDS
     + (
         "dag_builder_daemonized",
-        "kubo_unixfs_profile",
-        "unixfs_chunk_size_bytes",
-        "unixfs_raw_leaves",
-        "unixfs_balanced_layout",
-        "unixfs_max_links_per_node",
-        "cid_version",
-        "cid_multihash",
-        "locally_derived_cids_verified",
         "signed_http_head_cas_enabled",
         "strong_single_etag_verified",
         "conditional_cas_readback_verified",
         "signed_head_verified",
         "parent_chain_verified",
-        "objects_pinned",
         "authenticated_ingress_qualified",
         "ingress_enforcement",
         "replay_posture",
@@ -280,11 +259,9 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "receiver_policy_digest_hex",
         "replay_namespace_digest_hex",
         "replica_set_digest_hex",
-        "kubo_ingress_binding_digest_hex",
         "signed_head_ingress_binding_digest_hex",
         "public_head_cid_hex",
         "policy_digest_hex",
-        "pin_lag_seconds",
         "head_age_seconds",
         "block_count",
         "block_refs",
@@ -302,6 +279,8 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "block_lookup_verified",
         "node_lookup_verified",
         "digest_lookup_verified",
+        "block_bytes_lookup_verified",
+        "archive_chain_verified",
         "retention_max_entries",
         "retention_max_bytes",
         "exact_retained_source_suffix_verified",
@@ -319,10 +298,8 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "checkpoint_recovery_verified",
         "derived_mirror_recovery_verified",
         "recovered_head_matches_public_head",
-        "post_loss_repair_verified",
-        "head_object_repaired_with_same_cid",
-        "block_object_repaired_with_same_cid",
-        "public_head_unchanged_during_repair",
+        "damaged_source_withdraws_readiness",
+        "public_head_unchanged_during_recovery",
         "checkpoint_digest_hex",
         "raw_checkpoint_included",
     ),
@@ -346,11 +323,8 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "dashboard_provisioned",
         "alert_rules_installed",
         "publication_metrics_present",
-        "first_full_audit_verified",
-        "readiness_withheld_until_full_audit",
-        "bounded_rotating_audit_verified",
-        "audit_max_entries_per_poll",
-        "audit_max_bytes_per_poll",
+        "readiness_withheld_until_verified",
+        "steady_state_audit_verified",
         "critical_alerts_firing",
         "metrics",
         "metric_count",
@@ -359,8 +333,7 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "publication_e2e": COMMON_EVIDENCE_REQUIRED_FIELDS
     + (
         "public_head_cid_hex",
-        "local_kubo_tests_passed",
-        "deterministic_unixfs_profile_verified",
+        "local_restart_and_tamper_tests_passed",
         "signed_http_head_resolved",
         "strong_single_etag_cas_verified",
         "authenticated_ingress_qualification_verified",
@@ -368,8 +341,8 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "block_replay_verified",
         "duplicate_payload_rejected",
         "invalid_parent_quarantined",
-        "post_loss_same_cid_repair_verified",
-        "bounded_rotating_audit_verified",
+        "damaged_source_withdraws_readiness",
+        "steady_state_audit_verified",
         "fresh_torii_reads_verified",
         "stopped_service_reads_rejected",
         "publisher_key_failure_tested",
@@ -393,7 +366,6 @@ EVIDENCE_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "receiver_policy_digest_hex",
         "replay_namespace_digest_hex",
         "replica_set_digest_hex",
-        "kubo_ingress_binding_digest_hex",
         "signed_head_ingress_binding_digest_hex",
         "retention_max_entries",
         "retention_max_bytes",
@@ -410,7 +382,6 @@ class ValidationOptions:
     now_unix: int
     max_evidence_age_secs: int
     max_route_latency_ms: int
-    max_pin_lag_secs: int
     max_head_age_secs: int
     min_blocks: int
     min_payload_kinds: int
@@ -429,7 +400,6 @@ FINGERPRINT_FIELDS: tuple[str, ...] = (
     "receiver_policy_digest_hex",
     "replay_namespace_digest_hex",
     "replica_set_digest_hex",
-    "kubo_ingress_binding_digest_hex",
     "signed_head_ingress_binding_digest_hex",
     "metric_count",
     "metrics",
@@ -618,30 +588,11 @@ def validate_publisher_service(
     options: ValidationOptions,
 ) -> None:
     require_bool_true(payload, "dag_builder_daemonized", errors)
-    require_string_equal(payload, "kubo_unixfs_profile", KUBO_UNIXFS_PROFILE, errors)
-    require_exact_positive_int(
-        payload,
-        "unixfs_chunk_size_bytes",
-        KUBO_UNIXFS_CHUNK_SIZE_BYTES,
-        errors,
-    )
-    require_bool_true(payload, "unixfs_raw_leaves", errors)
-    require_bool_true(payload, "unixfs_balanced_layout", errors)
-    require_exact_positive_int(
-        payload,
-        "unixfs_max_links_per_node",
-        KUBO_UNIXFS_MAX_LINKS_PER_NODE,
-        errors,
-    )
-    require_exact_positive_int(payload, "cid_version", KUBO_CID_VERSION, errors)
-    require_string_equal(payload, "cid_multihash", KUBO_CID_MULTIHASH, errors)
-    require_bool_true(payload, "locally_derived_cids_verified", errors)
     require_bool_true(payload, "signed_http_head_cas_enabled", errors)
     require_bool_true(payload, "strong_single_etag_verified", errors)
     require_bool_true(payload, "conditional_cas_readback_verified", errors)
     require_bool_true(payload, "signed_head_verified", errors)
     require_bool_true(payload, "parent_chain_verified", errors)
-    require_bool_true(payload, "objects_pinned", errors)
     require_bool_true(payload, "authenticated_ingress_qualified", errors)
     require_string_equal(payload, "ingress_enforcement", INGRESS_ENFORCEMENT, errors)
     require_string_equal(payload, "replay_posture", REPLAY_POSTURE, errors)
@@ -650,7 +601,6 @@ def validate_publisher_service(
         require_nonzero_digest(payload, field, errors)
     require_hex(payload, "public_head_cid_hex", HEX64_LEN, errors)
     require_nonzero_digest(payload, "policy_digest_hex", errors)
-    require_maximum_int(payload, "pin_lag_seconds", options.max_pin_lag_secs, errors)
     require_maximum_int(payload, "head_age_seconds", options.max_head_age_secs, errors)
     require_minimum_int(payload, "block_count", options.min_blocks, errors)
     require_string_inventory_count_match(
@@ -692,6 +642,8 @@ def validate_mirror_datastore(payload: dict[str, Any], errors: list[str]) -> Non
     require_bool_true(payload, "block_lookup_verified", errors)
     require_bool_true(payload, "node_lookup_verified", errors)
     require_bool_true(payload, "digest_lookup_verified", errors)
+    require_bool_true(payload, "block_bytes_lookup_verified", errors)
+    require_bool_true(payload, "archive_chain_verified", errors)
     require_exact_positive_int(
         payload,
         "retention_max_entries",
@@ -719,10 +671,8 @@ def validate_operator_recovery(payload: dict[str, Any], errors: list[str]) -> No
     require_bool_true(payload, "checkpoint_recovery_verified", errors)
     require_bool_true(payload, "derived_mirror_recovery_verified", errors)
     require_bool_true(payload, "recovered_head_matches_public_head", errors)
-    require_bool_true(payload, "post_loss_repair_verified", errors)
-    require_bool_true(payload, "head_object_repaired_with_same_cid", errors)
-    require_bool_true(payload, "block_object_repaired_with_same_cid", errors)
-    require_bool_true(payload, "public_head_unchanged_during_repair", errors)
+    require_bool_true(payload, "damaged_source_withdraws_readiness", errors)
+    require_bool_true(payload, "public_head_unchanged_during_recovery", errors)
     require_hex(payload, "checkpoint_digest_hex", HEX64_LEN, errors)
     require_false(payload, "raw_checkpoint_included", errors)
 
@@ -759,21 +709,8 @@ def validate_observability(payload: dict[str, Any], errors: list[str]) -> None:
     require_bool_true(payload, "dashboard_provisioned", errors)
     require_bool_true(payload, "alert_rules_installed", errors)
     require_bool_true(payload, "publication_metrics_present", errors)
-    require_bool_true(payload, "first_full_audit_verified", errors)
-    require_bool_true(payload, "readiness_withheld_until_full_audit", errors)
-    require_bool_true(payload, "bounded_rotating_audit_verified", errors)
-    require_exact_positive_int(
-        payload,
-        "audit_max_entries_per_poll",
-        STEADY_AUDIT_MAX_ENTRIES_PER_POLL,
-        errors,
-    )
-    require_exact_positive_int(
-        payload,
-        "audit_max_bytes_per_poll",
-        STEADY_AUDIT_MAX_BYTES_PER_POLL,
-        errors,
-    )
+    require_bool_true(payload, "readiness_withheld_until_verified", errors)
+    require_bool_true(payload, "steady_state_audit_verified", errors)
     require_false(payload, "critical_alerts_firing", errors)
     require_string_coverage(payload, "metrics", "", REQUIRED_METRICS, errors)
     require_only_required_values(payload, "metrics", "", REQUIRED_METRICS, errors)
@@ -788,8 +725,7 @@ def validate_publication_e2e(
     options: ValidationOptions,
 ) -> None:
     require_hex(payload, "public_head_cid_hex", HEX64_LEN, errors)
-    require_bool_true(payload, "local_kubo_tests_passed", errors)
-    require_bool_true(payload, "deterministic_unixfs_profile_verified", errors)
+    require_bool_true(payload, "local_restart_and_tamper_tests_passed", errors)
     require_bool_true(payload, "signed_http_head_resolved", errors)
     require_bool_true(payload, "strong_single_etag_cas_verified", errors)
     require_bool_true(payload, "authenticated_ingress_qualification_verified", errors)
@@ -797,8 +733,8 @@ def validate_publication_e2e(
     require_bool_true(payload, "block_replay_verified", errors)
     require_bool_true(payload, "duplicate_payload_rejected", errors)
     require_bool_true(payload, "invalid_parent_quarantined", errors)
-    require_bool_true(payload, "post_loss_same_cid_repair_verified", errors)
-    require_bool_true(payload, "bounded_rotating_audit_verified", errors)
+    require_bool_true(payload, "damaged_source_withdraws_readiness", errors)
+    require_bool_true(payload, "steady_state_audit_verified", errors)
     require_bool_true(payload, "fresh_torii_reads_verified", errors)
     require_bool_true(payload, "stopped_service_reads_rejected", errors)
     require_bool_true(payload, "publisher_key_failure_tested", errors)
@@ -949,7 +885,6 @@ def build_summary(
     valid_receiver_policy_digests: set[str] = set()
     valid_replay_namespace_digests: set[str] = set()
     valid_replica_set_digests: set[str] = set()
-    valid_kubo_ingress_binding_digests: set[str] = set()
     valid_signed_head_ingress_binding_digests: set[str] = set()
     ingress_qualification_bound_artifacts: list[tuple[str, dict[str, Any]]] = []
     valid_checkpoint_digests: set[str] = set()
@@ -1005,11 +940,6 @@ def build_summary(
                 replica_set_digest = fingerprint.get("replica_set_digest_hex")
                 if isinstance(replica_set_digest, str):
                     valid_replica_set_digests.add(replica_set_digest)
-                kubo_ingress_binding_digest = fingerprint.get(
-                    "kubo_ingress_binding_digest_hex"
-                )
-                if isinstance(kubo_ingress_binding_digest, str):
-                    valid_kubo_ingress_binding_digests.add(kubo_ingress_binding_digest)
                 signed_head_ingress_binding_digest = fingerprint.get(
                     "signed_head_ingress_binding_digest_hex"
                 )
@@ -1059,11 +989,6 @@ def build_summary(
         errors,
         label="valid_replica_set_digests",
     )
-    valid_kubo_ingress_binding_digests = require_single_active_digest(
-        valid_kubo_ingress_binding_digests,
-        errors,
-        label="valid_kubo_ingress_binding_digests",
-    )
     valid_signed_head_ingress_binding_digests = require_single_active_digest(
         valid_signed_head_ingress_binding_digests,
         errors,
@@ -1091,7 +1016,6 @@ def build_summary(
         ("receiver_policy_digest_hex", valid_receiver_policy_digests),
         ("replay_namespace_digest_hex", valid_replay_namespace_digests),
         ("replica_set_digest_hex", valid_replica_set_digests),
-        ("kubo_ingress_binding_digest_hex", valid_kubo_ingress_binding_digests),
         (
             "signed_head_ingress_binding_digest_hex",
             valid_signed_head_ingress_binding_digests,
@@ -1146,7 +1070,6 @@ def build_summary(
         "thresholds": {
             "max_evidence_age_secs": options.max_evidence_age_secs,
             "max_route_latency_ms": options.max_route_latency_ms,
-            "max_pin_lag_secs": options.max_pin_lag_secs,
             "max_head_age_secs": options.max_head_age_secs,
             "min_blocks": options.min_blocks,
             "min_payload_kinds": options.min_payload_kinds,
@@ -1160,9 +1083,6 @@ def build_summary(
         "valid_receiver_policy_digests": sorted(valid_receiver_policy_digests),
         "valid_replay_namespace_digests": sorted(valid_replay_namespace_digests),
         "valid_replica_set_digests": sorted(valid_replica_set_digests),
-        "valid_kubo_ingress_binding_digests": sorted(
-            valid_kubo_ingress_binding_digests
-        ),
         "valid_signed_head_ingress_binding_digests": sorted(
             valid_signed_head_ingress_binding_digests
         ),
@@ -1217,11 +1137,6 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_MAX_ROUTE_LATENCY_MS,
     )
     parser.add_argument(
-        "--max-pin-lag-secs",
-        type=positive_int_arg,
-        default=DEFAULT_MAX_PIN_LAG_SECS,
-    )
-    parser.add_argument(
         "--max-head-age-secs",
         type=positive_int_arg,
         default=DEFAULT_MAX_HEAD_AGE_SECS,
@@ -1257,7 +1172,6 @@ def main(argv: list[str] | None = None) -> int:
         now_unix=args.now_unix,
         max_evidence_age_secs=args.max_evidence_age_secs,
         max_route_latency_ms=args.max_route_latency_ms,
-        max_pin_lag_secs=args.max_pin_lag_secs,
         max_head_age_secs=args.max_head_age_secs,
         min_blocks=args.min_blocks,
         min_payload_kinds=args.min_payload_kinds,

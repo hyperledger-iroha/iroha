@@ -338,6 +338,113 @@ fn boundary_encodings() -> Vec<[u8; 32]> {
 
 // ------------------------------------------------------------------ vectors
 
+/// Include the native release kernel in debug differential coverage when available.
+fn strict_group_row(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let strict = Ed25519Sha512::verify_uncached_with_strict_key(message, signature, key);
+    #[cfg(all(
+        debug_assertions,
+        feature = "ed25519-native",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if super::super::native::available() {
+        assert_eq!(
+            super::super::native::verify_borrowed(key, signature, message),
+            strict
+        );
+    }
+    assert_eq!(
+        strict.is_ok(),
+        baseline_admission(key, message, signature).is_ok()
+    );
+    strict.is_ok()
+}
+
+/// Vary both the inversion boundaries and the table shape for the same signed
+/// inputs. Compare every slot, including stale destinations on failed rows.
+#[test]
+fn grouped_evidence_matches_strict_admission_across_run_shapes() {
+    let signer = SigningKey::from_bytes(&[81; 32]);
+    let public = signer.verifying_key().to_bytes();
+    let key = crate::ed25519_parse_public_key(&public).unwrap();
+    let messages: Vec<_> = (0..=255_u8).map(|i| [i; 32]).collect();
+    let mut signatures: Vec<_> = messages.iter().map(|m| signer.sign(m).to_bytes()).collect();
+    let seed = key
+        .verify_equation_for_evidence(&messages[0], &signatures[0])
+        .unwrap();
+    // Every invalid public key must be refused before table construction.
+    // Exercise the same encodings as commitments interspersed with valid rows.
+    for (i, encoding) in boundary_encodings().into_iter().enumerate() {
+        let valid = baseline_key(&encoding).is_ok();
+        assert_eq!(crate::ed25519_parse_public_key(&encoding).is_ok(), valid);
+        if !valid {
+            assert!(!strict_group_row(&encoding, &messages[0], &signatures[0]));
+        }
+        signatures[2 * i + 1][..32].copy_from_slice(&encoding);
+    }
+    signatures[0][32..].copy_from_slice(&ORDER);
+    signatures[16][32] ^= 1;
+    signatures.swap(62, 64);
+    signatures[128][31] ^= 0x80;
+    let expected: Vec<_> = messages
+        .iter()
+        .zip(&signatures)
+        .map(|(m, s)| strict_group_row(&public, m, s))
+        .collect();
+    for width in [1, 7, 8, 15, 16, 33, 63, 64, 65, 127, 156, 256] {
+        let mut slots = vec![Some(seed); messages.len()];
+        for ((ms, ss), out) in messages
+            .chunks(width)
+            .zip(signatures.chunks(width))
+            .zip(slots.chunks_mut(width))
+        {
+            key.verify_equations_for_evidence(
+                out.iter_mut()
+                    .enumerate()
+                    .map(|(i, slot)| (ms[i].as_slice(), ss[i].as_slice(), slot)),
+            );
+        }
+        for (i, proof) in slots.iter().enumerate() {
+            assert_eq!(proof.is_some(), expected[i], "width={width}, row={i}");
+            if let Some(proof) = proof {
+                assert!(proof.matches(&messages[i], &signatures[i], &key));
+            }
+        }
+    }
+}
+
+/// A = B makes the folded correction zero. Only the first row is valid.
+/// The identity satisfies the point equation and the mixed point satisfies
+/// its cofactored form, neither of which suffices for strict acceptance.
+#[test]
+fn grouped_evidence_requires_nonidentity_and_uncofactored_equality() {
+    let message = [17; 32];
+    let base = ED25519_BASEPOINT_POINT.compress().to_bytes();
+    let key = crate::ed25519_parse_public_key(&base).unwrap();
+    let identity = EIGHT_TORSION[0].compress().to_bytes();
+    let mixed = (ED25519_BASEPOINT_POINT + EIGHT_TORSION[1])
+        .compress()
+        .to_bytes();
+    let signatures = [
+        signature_bytes(&base, &(Scalar::ONE + challenge(&base, &base, &message))),
+        signature_bytes(&identity, &challenge(&identity, &base, &message)),
+        signature_bytes(&mixed, &(Scalar::ONE + challenge(&mixed, &base, &message))),
+    ];
+    let expected = signatures.map(|s| strict_group_row(&base, &message, &s));
+    assert_eq!(expected, [true, false, false]);
+    for count in [3, 8, 16, 63, 64, 65, 157] {
+        let mut slots = vec![None; count];
+        key.verify_equations_for_evidence(
+            slots
+                .iter_mut()
+                .enumerate()
+                .map(|(i, slot)| (message.as_slice(), signatures[i % 3].as_slice(), slot)),
+        );
+        for (i, proof) in slots.iter().enumerate() {
+            assert_eq!(proof.is_some(), expected[i % 3], "count={count}, row={i}");
+        }
+    }
+}
+
 #[test]
 fn fixed_signature_vectors() {
     // RFC 8032 section 7.1, tests 1, 2 and 3, and the iroha_crypto Ed25519 known answer.

@@ -536,6 +536,27 @@ contract SccpTairaXor {
         return MAX_WRAPPED_SUPPLY;
     }
 
+    /// @notice Token metadata as a JSON data URI (ERC-7572). The description tells holders which
+    /// Taira network redeems the token: a Taira reset strands the supply (§4.18).
+    function contractURI() external view returns (string memory) {
+        return string.concat(
+            'data:application/json;utf8,{"name":"Taira XOR","symbol":"tXOR","decimals":9,',
+            '"description":"Taira test XOR; redeemable only on Taira network ',
+            _upperHex(TAIRA_NETWORK_ID),
+            '"}'
+        );
+    }
+
+    /// @dev The 64 uppercase hexadecimal digits of `word`, as in a Taira `NetworkId` literal.
+    function _upperHex(bytes32 word) private pure returns (string memory) {
+        bytes16 digits = "0123456789ABCDEF";
+        bytes memory text = new bytes(64);
+        for (uint256 i = 0; i < 64; ++i) {
+            text[i] = digits[(uint256(word) >> (252 - 4 * i)) & 0xf];
+        }
+        return string(text);
+    }
+
     // ---------------------------------------------------------------------
     // ERC-20 surface
     // ---------------------------------------------------------------------

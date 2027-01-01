@@ -1,7 +1,7 @@
 //! A full connection table must stay open to the peers that a node needs.
 use super::*;
 
-type Network = NetworkBase<DummyMsg, ChaCha20Poly1305>;
+type Network = NetworkBase<DummyMsg, Aes256Gcm>;
 
 /// Offer one accepted connection and return its eviction notice if it was admitted.
 fn ask(network: &mut Network, conn_id: ConnectionId, ip: &str) -> Option<oneshot::Receiver<()>> {

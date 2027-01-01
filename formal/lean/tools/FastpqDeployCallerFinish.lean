@@ -92,7 +92,8 @@ theorem completed (src : Source disk b a s cache) (img : DeployConsumer.Image di
       Resident a s cache b out.mem (after a t d) ∧ Access a out.mem ∧
       (∃ buf, out.cpu = atCopy (sp a) s buf) ∧
       ScalarWords.load 8 (get (bytes out.mem) (sp a+304) 64) = ChallengeProgram.ivWords ∧
-      PlatformMapped.readBlock a out.mem = some (SignatureInput.Sha.pad (sig.take 32 ++ k ++ msg)) := by
+      PlatformMapped.readBlock a out.mem = some (SignatureInput.Sha.pad (sig.take 32 ++ k ++ msg)) ∧
+      batch s (posted a m t 128) ((imports.zip (PlatformTrace.jobs a reg)).drop 5) = some out.mem := by
   intro t
   have room := PlatformBorrow.regions borrow
   have low : 1344 ≤ a.sp := borrow.room
@@ -116,7 +117,7 @@ theorem completed (src : Source disk b a s cache) (img : DeployConsumer.Image di
   have stable := batch_allow tail
   simp only [posted,changeData,allow_replace] at stable
   exact ⟨_,done check e mark moved rest tail,final,acc.same stable,⟨_,rfl⟩,
-    DeployPadReturn.seed localStack len key size final,returnedBlock (raw:=sig.take 32 ++ k ++ msg) (d:=d) t limit final (by simp [len,key,size]) buf last⟩
+    DeployPadReturn.seed localStack len key size final,returnedBlock (raw:=sig.take 32 ++ k ++ msg) (d:=d) t limit final (by simp [len,key,size]) buf last,tail⟩
 #print axioms completed
 end
 end Fastpq.Security.DeployCaller

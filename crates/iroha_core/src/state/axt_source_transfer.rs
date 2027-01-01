@@ -12,9 +12,10 @@ use iroha_data_model::{
         FastpqPublicTransferDeltaV1,
     },
     nexus::{
-        AxtAnchoredSpendV1, AxtFinalizedSpendAnchorV1, AxtProofEnvelope, AxtSourceEvidenceV1,
-        AxtSourceTransferOccurrenceV1, MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
-        axt_ordered_transaction_slice_digest_v1, axt_source_transfer_digest_v1,
+        AxtAnchoredSpendV1, AxtAnchoredSpendValidationErrorV1, AxtFinalizedSpendAnchorV1,
+        AxtProofEnvelope, AxtSourceEvidenceV1, AxtSourceTransferOccurrenceV1,
+        MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1, axt_ordered_transaction_slice_digest_v1,
+        axt_source_transfer_digest_v1,
     },
 };
 use thiserror::Error;
@@ -121,22 +122,15 @@ pub enum FinalizedAxtSourceTransferErrorV1 {
     TransferFacts,
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "used directly as a `map_err` function"
+)]
 fn proof_error(error: fastpq_prover::Error) -> FinalizedAxtSourceTransferErrorV1 {
-    use FinalizedAxtSourceTransferErrorV1 as Error;
-    use fastpq_prover::Error as Proof;
-    match error {
-        Proof::AllocationAdmission(original)
-        | Proof::AllocationBacking(iroha_allocation::PrepaidBufferError::Allocation(
-            iroha_allocation::ChargedBufferError::Admission(original),
-        )) => Error::Deferred(original.into()),
-        Proof::LocalAllocationUnavailable { .. }
-        | Proof::AllocationBacking(_)
-        | Proof::AllocationReservation(_)
-        | Proof::AllocationForeignPool => {
-            Error::Deferred(ivm::error::ExecutionDeferral::AllocationUnavailable.into())
-        }
-        _ => Error::SourceProof,
-    }
+    crate::execution_attempt::fastpq_deferral(&error).map_or(
+        FinalizedAxtSourceTransferErrorV1::SourceProof,
+        FinalizedAxtSourceTransferErrorV1::Deferred,
+    )
 }
 
 /// Resolve only within the current, continuously active incarnation.
@@ -211,7 +205,12 @@ impl State {
         let anchor = &spend.authorization.anchor;
         ivm_abi::axt::validate_model_remote_spend_intent(&draft.intent)
             .map_err(|_| Error::InvalidClaim)?;
-        spend.issuer_payload_v1().map_err(|_| Error::InvalidClaim)?;
+        spend.issuer_payload_v1().map_err(|error| match error {
+            AxtAnchoredSpendValidationErrorV1::LocalProofDecode(original) => {
+                Error::Deferred(original.into())
+            }
+            _ => Error::InvalidClaim,
+        })?;
         if block.header().height().get() != anchor.finalized_height
             || block.hash() != anchor.block_header_hash
             || axt_ordered_transaction_slice_digest_v1(block.external_entrypoints_slice())
@@ -389,7 +388,7 @@ impl State {
             committed.commitment().execution.ordinary_writes_root,
             opening,
             effects,
-        ) {
+        )? {
             return Err(Error::OrdinaryEffects);
         }
         // The signed receipt binds the two complete World roots. D7 binds

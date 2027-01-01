@@ -8,9 +8,10 @@ use iroha_data_model::{
     block::SignedBlock,
     fastpq::{
         FastpqExecutionEffectContextV1, FastpqExecutionEffectKindV1, FastpqExecutionEffectsV1,
-        FastpqOrdinarySourceStatementLeafV1, FastpqOrdinarySourceStatementOpeningV1,
-        FastpqSourceExecutionEntryV1, FastpqSourceExecutionKindV1, FastpqSourceLaneV1,
-        FastpqSourceRouteV1, FastpqSourceStatementContextV1, TransferTranscript,
+        FastpqExecutionTransferV1, FastpqOrdinarySourceStatementLeafV1,
+        FastpqOrdinarySourceStatementOpeningV1, FastpqSourceExecutionEntryV1,
+        FastpqSourceExecutionKindV1, FastpqSourceLaneV1, FastpqSourceRouteV1,
+        FastpqSourceStatementContextV1, TransferDeltaTranscript, TransferTranscript,
         execution_effects_digest_v1, verify_fastpq_ordinary_source_statement_opening_v1,
     },
     nexus::{
@@ -19,19 +20,22 @@ use iroha_data_model::{
     },
 };
 
-use super::State;
+use super::{FinalizedAxtSourceTransferErrorV1, State};
 
 /// The caller authenticates this exact result-bearing block, its network and
 /// ordinary write root, and supplies witnesses decoded under cumulative limits.
 /// This verifies quantity coverage only. A complete State receipt, issuer
 /// authorization and a valid FASTPQ proof are separate obligations.
+///
+/// # Errors
+/// Returns only this node's own decode refusal. A mismatch is `Ok(false)`.
 pub(super) fn verify_ordinary_source(
     block: &SignedBlock,
     spend: &AxtAnchoredSpendV1,
     ordinary_writes_root: Hash,
     opening: &FastpqOrdinarySourceStatementOpeningV1,
     effects: &FastpqExecutionEffectsV1,
-) -> bool {
+) -> Result<bool, FinalizedAxtSourceTransferErrorV1> {
     let anchor = &spend.authorization.anchor;
     let occurrence = &spend.draft.source_occurrence;
     let index = occurrence.source_tx_index as usize;
@@ -44,10 +48,10 @@ pub(super) fn verify_ordinary_source(
         || opening.membership.audit_path().len() > 32
         || (opening.manifest.executed_entry_count as usize) < block.network_entrypoint_count()
     {
-        return false;
+        return Ok(false);
     }
     let Some(input) = block.network_entrypoint_at(index) else {
-        return false;
+        return Ok(false);
     };
     // A Network output follows governance block-start rows. The D7 source
     // inventory starts with Network calls and omits those non-call rows.
@@ -55,11 +59,11 @@ pub(super) fn verify_ordinary_source(
         .network_execution_output_at(occurrence.source_tx_index)
         .is_some_and(|(_, output)| output.result().is_ok())
     {
-        return false;
+        return Ok(false);
     }
     let call = Hash::from(input.execution_call_hash());
     let Some(transcripts) = block.fastpq_transcripts().get(&call) else {
-        return false;
+        return Ok(false);
     };
     // The committed inventory appends protocol-purpose entries only for
     // applied transcripts, after the ordinary execution-call entries.
@@ -69,7 +73,7 @@ pub(super) fn verify_ordinary_source(
         .checked_add(block.fastpq_transcripts().len())
         .and_then(|count| u32::try_from(count).ok())
     else {
-        return false;
+        return Ok(false);
     };
     let source = FastpqSourceStatementContextV1 {
         network_id: anchor.network_id,
@@ -86,14 +90,18 @@ pub(super) fn verify_ordinary_source(
     };
     if effects.context != (FastpqExecutionEffectContextV1 { source, entry })
         || !transfers_match(transcripts, effects, spend)
-        || State::verify_axt_source_transfer_in_block_v1(block, spend).is_err()
     {
-        return false;
+        return Ok(false);
+    }
+    match State::verify_axt_source_transfer_in_block_v1(block, spend) {
+        Ok(()) => {}
+        Err(error @ FinalizedAxtSourceTransferErrorV1::Deferred(_)) => return Err(error),
+        Err(_) => return Ok(false),
     }
     // The ordered digest enforces contiguous effect ordinals and includes
     // non-transfer effects, authority, purpose, scope and asset incarnation.
     let Ok(digest) = execution_effects_digest_v1(effects) else {
-        return false;
+        return Ok(false);
     };
     let expected = FastpqOrdinarySourceStatementLeafV1 {
         source,
@@ -111,13 +119,30 @@ pub(super) fn verify_ordinary_source(
         perm_root: opening.leaf.perm_root,
         tx_set_hash: anchor.transaction_set_digest.into(),
     };
-    verify_fastpq_ordinary_source_statement_opening_v1(
+    Ok(verify_fastpq_ordinary_source_statement_opening_v1(
         opening,
         &expected,
         ordinary_writes_root,
         max_entries,
         max_entries,
-    )
+    ))
+}
+
+/// Compare one certified quantity effect with its original transcript row, value by value.
+pub(crate) fn transfer_leg_matches(
+    leg: &FastpqExecutionTransferV1,
+    delta: &TransferDeltaTranscript,
+) -> bool {
+    leg.source.asset == leg.destination.asset
+        && leg.source.asset.definition == delta.asset_definition
+        && leg.source.account == delta.from_account
+        && leg.destination.account == delta.to_account
+        && leg.source.scope == leg.destination.scope
+        && leg.amount == delta.amount
+        && leg.source_before == delta.from_balance_before
+        && leg.source_after == delta.from_balance_after
+        && leg.destination_before == delta.to_balance_before
+        && leg.destination_after == delta.to_balance_after
 }
 
 /// Match every transfer once, in order. Mint, burn and retirement still
@@ -152,18 +177,7 @@ fn transfers_match(
             let Some((authority, leg)) = transfers.next() else {
                 return false;
             };
-            if authority != transcript.authority_digest
-                || leg.source.asset != leg.destination.asset
-                || leg.source.asset.definition != delta.asset_definition
-                || leg.source.account != delta.from_account
-                || leg.destination.account != delta.to_account
-                || leg.source.scope != leg.destination.scope
-                || leg.amount != delta.amount
-                || leg.source_before != delta.from_balance_before
-                || leg.source_after != delta.from_balance_after
-                || leg.destination_before != delta.to_balance_before
-                || leg.destination_after != delta.to_balance_after
-            {
+            if authority != transcript.authority_digest || !transfer_leg_matches(leg, delta) {
                 return false;
             }
             if pair == selected
@@ -190,14 +204,17 @@ fn transfers_match(
 
 #[cfg(test)]
 mod contract;
-#[cfg(any(test, feature = "iroha-core-tests"))]
-pub(in crate::state) mod positive;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        fastpq::{FastpqSourceOpeningBuildLimits, fastpq_ordinary_source_statement_opening_v1},
+        fastpq::{
+            AxtIssuanceAuthorityV1, AxtIssuanceBundleV1, AxtIssuanceErrorV1, AxtIssuanceTermsV1,
+            AxtUnsignedIssuanceV1, FastpqSourceOpeningBuildLimits, check_issuance_rules,
+            encode_axt_issuance_v1, fastpq_ordinary_source_statement_opening_v1,
+            prepare_axt_issuance_v1,
+        },
         runtime::child_admin::certified_tests::axt as governed,
         state::axt_spend_issuer::tests::{deploy, fixture_for, issuer_world, sign_public_spend},
         sumeragi::test_chain::{CertifiedTestChain, Signers, TestChainConfig},
@@ -210,7 +227,11 @@ mod tests {
         domain::Domain,
         fastpq::FastpqPublicTransferDeltaV1,
         isi::{Log, Mint, Register, Transfer},
-        nexus::{axt_ordered_transaction_slice_digest_v1, axt_source_transfer_digest_v1},
+        nexus::{
+            AxtDescriptor, GroupBinding, HandleBudget, axt_ordered_transaction_slice_digest_v1,
+            axt_source_transfer_digest_v1,
+        },
+        smart_contract::ContractArtifactId,
     };
     use iroha_model_base::{domain::DomainId, topology::DataSpaceId};
     use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID};
@@ -417,6 +438,7 @@ mod tests {
         assert_eq!(root, committed.commitment().execution.ordinary_writes_root);
         assert_eq!(opening.leaf.entry_index, 1);
         let effects = original.entry(statement).unwrap().effects();
+        let payer_account = chain.genesis_account().clone();
         let FastpqExecutionEffectKindV1::Transfer(leg) = &effects.effects[1 + pair].kind else {
             panic!("expected a transfer after the mint");
         };
@@ -510,7 +532,7 @@ mod tests {
             |draft, anchor| sign_public_spend(draft, anchor, template.authorization.nonce, issuer);
         // Compare the bounded issuer read against the original worker handoff.
         // Only the durable read supplies the evidence used to authorize redemption.
-        let (archived_anchor, archived_receipt, evidence) = chain
+        let archived = chain
             .state()
             .axt_transfer_evidence_v1(
                 committed.height(),
@@ -521,8 +543,10 @@ mod tests {
                 4 * 1024 * 1024,
             )
             .expect("recover both exact openings and the original effects from certified history");
-        assert_eq!(archived_anchor, anchor);
-        assert_eq!(archived_receipt, draft.source_receipt);
+        assert_eq!(archived.anchor, anchor);
+        assert_eq!(archived.receipt, draft.source_receipt);
+        assert_eq!(&archived.transcripts, transcripts);
+        let evidence = archived.evidence.clone();
         assert_eq!(
             evidence,
             iroha_data_model::nexus::AxtSourceEvidenceV1 {
@@ -539,18 +563,112 @@ mod tests {
             super::super::decode_source_evidence(&spend.source_evidence).unwrap(),
             evidence
         );
+        let target =
+            ContractArtifactId::new(anchor.dataspace_id, Hash::prehashed(context.code_root));
+        let mut authority = AxtIssuanceAuthorityV1 {
+            observed_height: committed.height(),
+            observed_block: block.hash(),
+            observed_slot: 1,
+            context,
+            issuer_public_key: issuer.public_key().clone(),
+            target_lane: anchor.lane_id,
+            handle_era: spend.draft.handle.handle_era,
+            next_handle_counter: 1,
+            source_dataspace: alias.to_owned(),
+            target,
+            slot_length_ms: 1,
+            max_clock_skew_ms: 0,
+        };
+        if deployed.is_some() {
+            // The exporter reads the same authority from State that this test derives itself.
+            let read = |target: &ContractArtifactId| {
+                chain.state().axt_issuance_authority_v1(&archived, target)
+            };
+            let current = read(&target).expect("current issuing authority");
+            authority.observed_slot = current.observed_slot;
+            authority.slot_length_ms = current.slot_length_ms;
+            authority.max_clock_skew_ms = current.max_clock_skew_ms;
+            assert_eq!(current, authority);
+            let absent = ContractArtifactId::new(anchor.dataspace_id, Hash::new(b"not deployed"));
+            assert!(matches!(
+                read(&absent),
+                Err(AxtIssuanceErrorV1::MissingAuthority(
+                    "deployed target contract"
+                ))
+            ));
+        }
+        let bundle = AxtIssuanceBundleV1 {
+            source: archived.clone(),
+            authority,
+        };
+        let terms = AxtIssuanceTermsV1 {
+            descriptor: AxtDescriptor {
+                dsids: vec![anchor.dataspace_id],
+                touches: Vec::new(),
+            },
+            budget: HandleBudget {
+                remaining: 10_u64.into(),
+                per_use: Some(5_u64.into()),
+            },
+            group_binding: GroupBinding {
+                composability_group_id: b"settlement".to_vec(),
+                epoch_id: 1,
+            },
+            first_handle_counter: None,
+            expiry_slot: spend.authorization.expiry_slot,
+            max_clock_skew_ms: None,
+        };
+        if deployed.is_some() {
+            let exported = |target: &ContractArtifactId| {
+                chain
+                    .state()
+                    .axt_issuance_bundle_v1(committed.height(), 1, payment_hash, target)
+            };
+            assert_eq!(exported(&target).expect("export the source call"), bundle);
+            assert!(exported(&ContractArtifactId::new(home, Hash::new(b"other"))).is_err());
+        }
+        if scenario == Scenario::Source {
+            check_issuance_rules(&bundle, &terms, &payer_account);
+        }
         let prove = || {
-            let spends = positive::prove_axt_transfers_for_testing(
-                issuer,
-                anchor,
-                archived_receipt,
-                &evidence,
-                transcripts,
-                alias,
-                context,
-                spend.draft.handle.handle_era,
-                spend.authorization.expiry_slot,
-            );
+            let issuance = prepare_axt_issuance_v1(bundle.clone(), terms.clone())
+                .expect("check the exported source call")
+                .prove_with(|batch, binding, bytes| {
+                    Ok(
+                        crate::unit_test_support::prove_axt_bound_batch_with_tree_bytes(
+                            batch, binding, bytes,
+                        ),
+                    )
+                })
+                .expect("prove the exported source call");
+            let file = encode_axt_issuance_v1(&issuance).unwrap();
+            let decoded: AxtUnsignedIssuanceV1 = norito::decode_canonical(&file).unwrap();
+            assert_eq!(decoded, issuance);
+            if combined {
+                // The proof covers the terms, so any later change to them is refused.
+                let mut changed = decoded.clone();
+                changed.terms.expiry_slot += 1;
+                assert!(changed.verify().is_err());
+                // Matching public values around altered proof bytes are not a proof.
+                let mut forged = decoded.clone();
+                let mut envelope: iroha_data_model::nexus::AxtProofEnvelope =
+                    norito::decode_canonical(&forged.proof.payload).unwrap();
+                let mut artifact: iroha_data_model::fastpq::FastpqAxtCompactArtifactV1 =
+                    norito::decode_canonical(&envelope.proof).unwrap();
+                *artifact.bundle_frame.last_mut().unwrap() ^= 1;
+                envelope.proof = norito::encode_canonical(&artifact).unwrap();
+                forged.proof.payload = norito::encode_canonical(&envelope).unwrap();
+                assert!(matches!(
+                    forged.verify(),
+                    Err(AxtIssuanceErrorV1::Prover(_))
+                ));
+            }
+            let issuance = decoded.verify().expect("verify the proved issuance");
+            assert!(matches!(
+                issuance.sign(&ALICE_KEYPAIR),
+                Err(AxtIssuanceErrorV1::IssuerKeyMismatch)
+            ));
+            let spends = issuance.sign(issuer).expect("sign the proved issuance");
             // The original template selects the last transfer with the first handle.
             assert_eq!(spends[0].draft.handle, spend.draft.handle);
             assert_eq!(
@@ -576,6 +694,7 @@ mod tests {
                      opening: &FastpqOrdinarySourceStatementOpeningV1,
                      effects: &FastpqExecutionEffectsV1| {
             verify_ordinary_source(block, spend, root, opening, effects)
+                .expect("reach a verdict on the ordinary source")
         };
         assert!(valid(&spend, root, &opening, effects));
         use super::super::FinalizedAxtSourceTransferErrorV1 as Error;

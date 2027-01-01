@@ -98,6 +98,8 @@ struct ExecutionOutputProducer<'owner, 'state, 'source> {
     >,
     network_resolved: Vec<bool>,
     network_sources: Option<network::FrozenNetworkSources<'source>>,
+    // Audited payments of this block. Present only while runs are expected.
+    payments: Option<network::RepeatablePayments<'source>>,
     source_entries: Vec<OwnedExecutionSource>,
     source_routes: Vec<crate::queue::RoutingDecision>,
     internal_dataspace: Option<iroha_model_base::topology::DataSpaceId>,
@@ -275,6 +277,7 @@ impl<'owner, 'state, 'source> ExecutionOutputProducer<'owner, 'state, 'source> {
             rows: Vec::new(),
             network_resolved: Vec::new(),
             network_sources: None,
+            payments: None,
             source_entries: Vec::new(),
             source_routes: Vec::new(),
             internal_dataspace: None,
@@ -479,6 +482,8 @@ mod time;
 
 #[path = "output_network.rs"]
 mod network;
+#[cfg(test)]
+pub(crate) use network::payments_in_runs;
 
 #[path = "repair_rehearsal.rs"]
 mod repair_rehearsal;

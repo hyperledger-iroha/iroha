@@ -127,6 +127,7 @@ pub const ADDITIONS: &[Addition] = &[
     CITIZEN_REFERENDA_KEYLESS,
     PARLIAMENT_ECONOMICS,
     APPLICATION_POLLS,
+    MLDSA_APPLICATION_POLLS,
 ];
 
 /// Only this selected owner recognizes the self-enrollment metadata selector.
@@ -136,6 +137,13 @@ pub const APPLICATION_POLLS: Addition = Addition {
     instructions: &[],
     rebinds: &[iroha_data_model::isi::SetKeyValueBox::WIRE_ID],
     storage: &[],
+};
+
+/// Independent metadata owner for direct ML-DSA-65 enrollment on an ML-DSA
+/// consensus schedule. No existing metadata owner acquires these semantics.
+pub const MLDSA_APPLICATION_POLLS: Addition = Addition {
+    module: "iroha.governance.application_polls_mldsa.v1",
+    ..APPLICATION_POLLS
 };
 
 /// Signed, governed facility operations and their authenticated records.

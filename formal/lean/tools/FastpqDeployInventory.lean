@@ -17,6 +17,7 @@ behavior for the join that returns the parallel rows in index order. -/
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn prepare(block:
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn prepare_leaves(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn dense_leaf(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn dense_original(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn leaf(
 namespace Fastpq.Security.DeployInventory
 open SourceAdmission (Hash Source Entry Leaf)

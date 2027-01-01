@@ -236,17 +236,20 @@ eligibility.
 
 After the primary campaign, `capture` writes a separate `refusals/`
 directory in each mode. The [supplement](../../../../scripts/parliament_ballot_worker_refusals.py)
-replays 15 controls for each accepted fixture. It checks the two
-input copy boundaries, one byte below the observed peak, acceptance
-at that peak with the same allocation trace, five semantic refusals
-and two wrong proof lengths with recomputed frame checksums. It also
-supplies each input once as a missing file and once as a directory.
+replays all six original journals per mode. For each new peak in live
+rounded bytes, including both input copies, it tests a limit one byte
+below that peak. A limit equal to the final peak must reproduce the
+accepted or late-invalid outcome and the same allocation trace.
+Each accepted fixture also gets five semantic refusals and two wrong
+proof lengths with recomputed frame checksums. The supplement supplies
+each input once as a missing file and once as a directory.
 All four retrieval errors must identify the failed input and leave
 the debit and arena allocation count at zero.
 The ledger checks the exact copy and drop order and rejects any
 intervening reuse of either input address. It replays the
-commands, child output, fatal control pages and journals from these
-45 calls per mode. They never enter the cold samples.
+commands, child output, fatal control pages and journals. The number
+of calls depends on the recorded peaks. These calls stay outside the
+cold samples.
 The independent site counter also runs the seven reframed controls for
 each valid fixture, bringing the counter series to 78 cases per mode.
 The three derived-field mismatches all return `context_check`. The

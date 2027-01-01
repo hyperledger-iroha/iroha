@@ -72,6 +72,85 @@ fn smoke_leader_proposes_after_pace() {
     assert_eq!(executes(&out).len(), 1);
 }
 
+/// A timeout can leave the actual worker building. Only the new request may supply
+/// the payload, but pacing charges from the first request after the idle gap.
+#[test]
+fn pace_excludes_empty_wait_and_keeps_work_across_a_build_deadline() {
+    let mut h = H::new(4, pick::leader(0));
+    h.run_until(1_000);
+    h.built(b"");
+    assert_eq!(h.core.pm.build_started, None);
+    let idle_deadline = h.core.view_deadline();
+    h.run_until(2_000);
+    h.payload_ready();
+    let expired = h.last_build.unwrap();
+    assert_eq!(h.core.pm.build_started, Some(2_000));
+    h.run_until(2_250);
+    let late = h.built(b"late");
+    assert!(proposals(&late).is_empty());
+    assert!(h.core.proposal.is_none());
+    h.payload_ready();
+    assert_ne!(h.last_build, Some(expired));
+    assert_eq!(h.core.view_deadline(), idle_deadline);
+    assert_eq!(h.core.pm.build_started, Some(2_000));
+    assert_eq!(proposals(&h.built(b"current")).len(), 1);
+}
+
+/// §9.1: the clock floor moves only a build that is still scheduled, and no view timer. Once
+/// requested, only the start of the measured work moves: past the parent's application and
+/// past every wait for the floor.
+#[test]
+fn a_clock_floor_moves_only_a_scheduled_build() {
+    let mut h = H::new(4, pick::leader(0));
+    let view_deadline = h.core.view_deadline();
+    h.core.aim_proposal(0, 2, 400);
+    assert_eq!(h.core.build_deadline(), Some(1_000), "another height");
+    h.core.aim_proposal(0, 1, 700);
+    assert_eq!(h.core.build_deadline(), Some(0), "nothing observed yet");
+    h.core.pm.begin_build(0, 0);
+    h.core.pm.record_leader_commit(100, 300, 1_000);
+    h.core.aim_proposal(0, 1, 700);
+    assert_eq!(h.core.build_deadline(), Some(700 - 131));
+    assert_eq!(h.core.view_deadline(), view_deadline);
+    h.run_until(568);
+    assert_eq!(h.last_build, None);
+    h.run_until(569);
+    let request = h.last_build.expect("the aimed build is requested");
+    let deadline = h.core.build_deadline();
+    h.core.aim_proposal(580, 1, 900);
+    assert_eq!(h.core.build_deadline(), deadline);
+    assert_eq!(h.core.pm.build_started, Some(580));
+    h.core.exclude_build_wait(2, 50);
+    assert_eq!(h.core.pm.build_started, Some(580), "another height");
+    h.core.exclude_build_wait(1, 50);
+    h.now = 700;
+    let sent = proposals(&h.built(b"work"));
+    assert_eq!((sent.len(), h.last_build), (1, Some(request)));
+    let block = h.bodies[&sent[0].block_hash(&h.v.crypto)].clone();
+    h.now = 900;
+    let commit = h.qc_q(VoteKind::Commit, 0, &block);
+    qc_msg(&mut h, commit);
+    assert_eq!(h.core.tip.height, 1);
+    // Turns of 70 ms + 200 ms and 100 ms + 200 ms; 200 ms stand in for the missing third.
+    assert_eq!(h.core.pm.lead(1_000), 100 + 31);
+    assert_eq!(h.core.pm.pace(1_000), 1_000 - 270);
+}
+
+/// §6.10: an idle leader still wakes at once for new work, whatever floor is known.
+#[test]
+fn a_clock_floor_never_holds_back_an_idle_wakeup() {
+    let mut h = H::new(4, pick::leader(0));
+    h.run_until(1_000);
+    h.built(b"");
+    let (idle, retry) = (h.last_build, h.core.build_deadline());
+    h.core.aim_proposal(1_000, 1, 1_900);
+    assert_eq!(h.core.build_deadline(), retry);
+    h.run_until(1_050);
+    assert_eq!(h.last_build, idle);
+    h.payload_ready();
+    assert_ne!(h.last_build, idle);
+}
+
 use crate::{
     api::ConfigError,
     message::{PayloadRequest, Status, SyncRequest, SyncResponse},
@@ -85,6 +164,29 @@ fn prop(h: &mut H, view: u64, block: &AvailableBody, justify: Option<TimeoutCert
 fn qc_msg(h: &mut H, qc: Qc) -> Vec<Action> {
     let from = h.others(1, &[])[0];
     h.deliver(from, WireMessage::Qc(qc))
+}
+
+/// A follower can time the held proposal only if that exact block commits. A delayed
+/// first sample stays capped even when a later height has a longer cadence.
+#[test]
+fn pacing_fallback_requires_the_committed_hash_and_caps_local_elapsed_time() {
+    for (twin, delay, expected) in [
+        (true, 300, 2_000),
+        (false, 300, 1_700),
+        (false, 1_250, 1_000),
+    ] {
+        let mut h = H::new(4, pick::set_b(0));
+        let held = h.block(0, b"A");
+        let other = h.block(0, b"B");
+        prop(&mut h, 0, &held, None);
+        h.exec_all();
+        assert_eq!(h.core.t_prop, Some(h.now));
+        h.now += delay;
+        let commit = h.qc_q(VoteKind::Commit, 0, if twin { &other } else { &held });
+        qc_msg(&mut h, commit);
+        assert_eq!(h.core.tip.height, 1);
+        assert_eq!(h.core.pm.pace(2_000), expected);
+    }
 }
 
 fn status_to(actions: &[Action]) -> Vec<Vec<PublicKey>> {

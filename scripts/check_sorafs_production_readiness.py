@@ -3846,10 +3846,6 @@ def validate_governance_dag_bound_artifact_metadata(
         ("valid_replay_namespace_digests", "replay_namespace_digest_hex"),
         ("valid_replica_set_digests", "replica_set_digest_hex"),
         (
-            "valid_kubo_ingress_binding_digests",
-            "kubo_ingress_binding_digest_hex",
-        ),
-        (
             "valid_signed_head_ingress_binding_digests",
             "signed_head_ingress_binding_digest_hex",
         ),

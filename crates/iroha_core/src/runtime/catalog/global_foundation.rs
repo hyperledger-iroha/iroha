@@ -22,7 +22,7 @@ struct Recipe {
     modules: &'static [&'static str],
     /// One wire of each native addition, which binds it to its own implementation. Those
     /// implementations give the marker its meaning, whichever predecessor the native code was
-    /// composed against.
+    /// composed against. An addition that binds no wire is named by its verifier module.
     owners: &'static [&'static str],
 }
 
@@ -42,6 +42,22 @@ const SCCP: Recipe = Recipe {
     name: "runtime_sccp_foundation_v1",
     modules: &[additions::SCCP_RISK.module, SECOND_TON_TESTNET_VERIFIER],
     owners: &[additions::SCCP_RISK.instructions[0]],
+};
+
+/// The first verifier of Solana, whose events Taira's own validators attest. It binds no
+/// instruction, and no network has it from the baseline.
+const SOLANA_VERIFIER: &str = "iroha.sccp.light_client.solana-mainnet.v1";
+
+/// The additions of [`SCCP`] and the verifier of Solana. The verifier is what tells the two
+/// apart, so it marks this recipe.
+const SCCP_SOLANA: Recipe = Recipe {
+    name: "runtime_sccp_solana_foundation_v1",
+    modules: &[
+        additions::SCCP_RISK.module,
+        SECOND_TON_TESTNET_VERIFIER,
+        SOLANA_VERIFIER,
+    ],
+    owners: &[additions::SCCP_RISK.instructions[0], SOLANA_VERIFIER],
 };
 
 /// The SoraFS reliability rules, which rebind existing instructions and add none.
@@ -70,6 +86,22 @@ const SCCP_CITIZEN_REFERENDA: Recipe = Recipe {
     ],
     owners: &[
         additions::SCCP_RISK.instructions[0],
+        additions::CITIZEN_REFERENDA.instructions[0],
+    ],
+};
+
+/// The additions of [`SCCP_SOLANA`] followed by those of [`CITIZEN_REFERENDA`].
+const SCCP_SOLANA_CITIZEN_REFERENDA: Recipe = Recipe {
+    name: "runtime_sccp_solana_citizen_referenda_foundation_v1",
+    modules: &[
+        additions::SCCP_RISK.module,
+        SECOND_TON_TESTNET_VERIFIER,
+        SOLANA_VERIFIER,
+        additions::CITIZEN_REFERENDA.module,
+    ],
+    owners: &[
+        additions::SCCP_RISK.instructions[0],
+        SOLANA_VERIFIER,
         additions::CITIZEN_REFERENDA.instructions[0],
     ],
 };
@@ -115,12 +147,14 @@ const LOCAL_TIME_IRONWOOD: Recipe = Recipe {
 };
 
 /// Every foundation of this release.
-const RECIPES: [Recipe; 9] = [
+const RECIPES: [Recipe; 11] = [
     PRIVATE_SWAP,
     SCCP,
+    SCCP_SOLANA,
     SORAFS_RELIABILITY,
     CITIZEN_REFERENDA,
     SCCP_CITIZEN_REFERENDA,
+    SCCP_SOLANA_CITIZEN_REFERENDA,
     NPOS_ELECTION,
     STAKING_COMMISSION,
     AXT_SOURCE_RECEIPTS,
@@ -286,6 +320,13 @@ impl ReleaseCatalog {
                         .iter()
                         .find(|binding| binding.wire_id == *owner)
                         .map(|binding| binding.implementation)
+                        .or_else(|| {
+                            self.sccp_verifiers()
+                                .find(|(module, services, _)| {
+                                    module == owner && *services == selection.services_profile
+                                })
+                                .map(|(_, _, id)| id)
+                        })
                         .filter(|id| !self.baseline_definitions.contains(id))
                         .ok_or_else(|| {
                             failure(
@@ -345,13 +386,22 @@ impl ReleaseCatalog {
     }
 
     /// Whether the selection installed before genesis execution provisions the SCCP
-    /// route inventory, with or without citizen referenda.
+    /// route inventory, with or without Solana's verifier and citizen referenda.
     pub(crate) fn is_sccp_foundation(
         &self,
         selection: &RootSelectionV1,
     ) -> Result<bool, CatalogError> {
-        Ok(selection == &self.sccp_foundation()?.selection
-            || selection == &self.compiled_recipe(&SCCP_CITIZEN_REFERENDA)?.selection)
+        for recipe in [
+            &SCCP,
+            &SCCP_CITIZEN_REFERENDA,
+            &SCCP_SOLANA,
+            &SCCP_SOLANA_CITIZEN_REFERENDA,
+        ] {
+            if selection == &self.compiled_recipe(recipe)?.selection {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn compiled_recipe(&self, recipe: &Recipe) -> Result<&GlobalFoundation, CatalogError> {
@@ -408,6 +458,17 @@ pub fn sccp_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
     genesis_parameter(&SCCP)
 }
 
+/// Canonical parameter for signing into an original global genesis to select everything that
+/// [`sccp_genesis_parameter_v1`] selects and the verifier of Solana. The verifier stays dormant
+/// until governance enacts Solana's first profile. It cannot activate or change a running
+/// network, which adopts the verifier through a governed change set.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn sccp_solana_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&SCCP_SOLANA)
+}
+
 /// Canonical parameter for signing into an original global genesis to select the
 /// baseline plus the complete SoraFS reliability bundle: payload-priced pins, independent
 /// placement, metered delivery and authorized replacement of lost copies. Omit it for the
@@ -442,6 +503,17 @@ pub fn sccp_citizen_referenda_genesis_parameter_v1() -> Result<CustomParameter, 
     genesis_parameter(&SCCP_CITIZEN_REFERENDA)
 }
 
+/// Canonical parameter for signing into an original global genesis to select everything that
+/// [`sccp_solana_genesis_parameter_v1`] selects and citizen referenda. It cannot activate or
+/// change a running network.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn sccp_solana_citizen_referenda_genesis_parameter_v1() -> Result<CustomParameter, CatalogError>
+{
+    genesis_parameter(&SCCP_SOLANA_CITIZEN_REFERENDA)
+}
+
 /// Sign this parameter into an original global genesis to select nomination-weighted
 /// Phragmén elections. A running network requires a governed runtime change set.
 ///
@@ -471,7 +543,7 @@ mod tests {
     /// on every start. Each new composition needs its own recipe.
     #[test]
     fn a_published_recipe_keeps_its_signed_bytes() {
-        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 8] = [
+        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 10] = [
             (
                 private_swap_genesis_parameter_v1,
                 "runtime_private_swap_foundation_v1",
@@ -498,6 +570,16 @@ mod tests {
                 "a4039daa02247fa81f99f2ea83c0433a88667ef07626aebee4433ad7cee8e1f7",
             ),
             (
+                sccp_solana_genesis_parameter_v1,
+                "runtime_sccp_solana_foundation_v1",
+                "52b4dd2a557c739f8c25ea2032947146a2b34c9427d568a10c37f7113ee580af",
+            ),
+            (
+                sccp_solana_citizen_referenda_genesis_parameter_v1,
+                "runtime_sccp_solana_citizen_referenda_foundation_v1",
+                "eb41937ea5c7c8730f23db9d1f45531c5a68857aaa0f6222d7c915b8288317a7",
+            ),
+            (
                 npos_election_genesis_parameter_v1,
                 "runtime_npos_election_foundation_v1",
                 "58d0567649d90c9d7c5343cc3f257b739705ac9d1d12babde0cae85241e6170f",
@@ -510,7 +592,7 @@ mod tests {
             (
                 axt_source_receipts_genesis_parameter_v1,
                 "runtime_axt_source_receipts_foundation_v1",
-                "3721db57df98e733b6f93ae470b186cc8af313168152ef92e3edf396a4835065",
+                "9d1e75a1e63b2a76cfa365d40ea1ff54734b1d7103974bad92db683c8d45e727",
             ),
         ];
         assert_eq!(recipes.len() + 1, RECIPES.len());
@@ -649,6 +731,45 @@ mod tests {
             .global_foundations
             .retain(|entry| entry.parameter.id() != sccp.parameter.id());
         assert!(partial.is_sccp_foundation(&combined.selection).is_err());
+    }
+
+    /// A network founded with Solana's verifier runs what a network founded without it runs
+    /// after it adopted the verifier. Only the verifier tells the two foundings apart.
+    #[test]
+    fn a_solana_recipe_is_an_sccp_foundation_that_adopted_the_verifier() {
+        let catalog = release_catalog().expect("release catalog");
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0; 32]),
+        ));
+        for (without, with) in [
+            (&SCCP, &SCCP_SOLANA),
+            (&SCCP_CITIZEN_REFERENDA, &SCCP_SOLANA_CITIZEN_REFERENDA),
+        ] {
+            let founded = catalog.compiled_recipe(without).expect("compiled recipe");
+            let found = catalog.compiled_recipe(with).expect("compiled recipe");
+            let adopted = catalog
+                .activation(
+                    SOLANA_VERIFIER,
+                    &founded.selection,
+                    &founded.definitions,
+                    network,
+                    2,
+                    [0x51; 32],
+                )
+                .expect("an SCCP network can adopt the verifier")
+                .apply(&founded.selection, &founded.definitions)
+                .expect("the change set applies");
+            assert_eq!(adopted.selection, found.selection);
+            let markers: Vec<_> = found
+                .implementations
+                .difference(&founded.implementations)
+                .collect();
+            assert_eq!(markers.len(), 1);
+            assert!(!founded.definitions.contains_key(markers[0]));
+            assert!(founded.implementations.is_subset(&found.implementations));
+            assert!(catalog.is_sccp_foundation(&found.selection).unwrap());
+            assert_eq!(catalog.unsupported(&found.selection), None);
+        }
     }
 
     /// The combined recipe is what an SCCP network becomes when it adopts citizen referenda, so
