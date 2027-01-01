@@ -1,5 +1,24 @@
 // Runtime storage-budget and fail-closed daemon configuration regressions.
 #[test]
+fn check_safety_record_is_a_separate_offline_config_report() {
+    let args = crate::Args::try_parse_from(["iroha3d", "--check-config", "--check-safety-record"])
+        .expect("offline record check");
+    assert!(args.startup.check_safety_record);
+    assert!(crate::Args::try_parse_from(["iroha3d", "--check-safety-record"]).is_err());
+    for flag in ["--json", "--check-storage", "--check-replay"] {
+        assert!(
+            crate::Args::try_parse_from([
+                "iroha3d",
+                "--check-config",
+                "--check-safety-record",
+                flag
+            ])
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn the_keyed_state_rehearsal_needs_a_replay_and_excludes_other_continuations() {
     let accepted =
         crate::Args::try_parse_from(["iroha3d", "--check-replay", "--rehearse-taira-keyed-state"])
@@ -127,6 +146,7 @@ fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode() -> e
         genesis_manifest_json: None,
         startup: StartupArgs {
             check_config: false,
+            check_safety_record: false,
             json: false,
             managed_wait_for_generation: false,
             check_storage: false,

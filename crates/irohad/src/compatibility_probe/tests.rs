@@ -178,6 +178,19 @@ fn check_storage_leaves_snapshots_to_check_replay() {
 }
 
 #[test]
+fn check_safety_record_refuses_an_absent_store_without_creating_it() {
+    let directory = tempfile::tempdir().expect("temporary Kura");
+    let config = storage_config(directory.path());
+    let chain =
+        CertifiedTestChain::start(TestChainConfig::new(iroha_core::state::World::new(), 1_000))
+            .expect("test genesis");
+    let before = tree(directory.path());
+    let error = run_check_safety_record(&config, chain.committed(1).block()).unwrap_err();
+    assert!(format!("{error:?}").contains("missing Kura store"));
+    assert_eq!(tree(directory.path()), before);
+}
+
+#[test]
 fn config_compatibility_without_genesis_is_pending() {
     let config = minimal_config();
     let compatibility = config_compatibility_v1(&config, None, crate::test_build_metadata())

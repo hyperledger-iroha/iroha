@@ -477,6 +477,94 @@ impl FileRecordStore {
     }
 }
 
+/// Inspect the durable records of a stopped validator without installing keys or opening
+/// the store for writing. Return the configured key's root height and the number of records,
+/// including other instances and retired keys. This does not check installation provenance.
+///
+/// # Errors
+/// Refuses an explicit contradiction of the configured key, a missing root record, corrupt
+/// or misplaced records, unsafe file custody and I/O failures.
+pub fn inspect_safety_records(
+    records_dir: &Path,
+    root: &Hash32,
+    key: &PublicKey,
+) -> io::Result<(u64, usize)> {
+    use iroha_sumeragi::safety::{MAX_RECORD_BYTES, RecordError, read_record};
+    use std::io::Read as _;
+
+    let store = iroha_fs::OwnerDirectory::open(records_dir)?;
+    let crypto = super::crypto::BlsCrypto::new();
+    let root_name = hex::encode(root.0);
+    let key_name = FileRecordStore::record_name(key);
+    let marker = Path::new(&key_name).with_extension("contradicted");
+    let mut root_height = None;
+    let mut count = 0;
+    store.visit_entries(|instance| {
+        // Any entry carrying this name blocks the active signer, regardless of its type.
+        if instance == marker.as_os_str() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, ContradictedKey));
+        }
+        if instance == STORE_ID_FILE
+            || matches!(
+                Path::new(instance).extension().and_then(|ext| ext.to_str()),
+                Some(TEMP_SUFFIX | "contradicted")
+            )
+        {
+            return Ok(());
+        }
+        let directory = store.open_child(instance)?;
+        directory.visit_entries(|name| {
+            if Path::new(name).extension().and_then(|ext| ext.to_str()) != Some(RECORD_EXTENSION) {
+                return Ok(());
+            }
+            let invalid = |error: RecordError| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Sumeragi safety record {instance:?}/{name:?}: {error}"),
+                )
+            };
+            let file = directory
+                .open_retained_regular_optional(name)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "Sumeragi safety record disappeared",
+                    )
+                })?;
+            let length = file.file().metadata()?.len();
+            if length > MAX_RECORD_BYTES as u64 {
+                return Err(invalid(RecordError::TooLarge));
+            }
+            let mut bytes = vec![0; length as usize];
+            file.file().read_exact(&mut bytes)?;
+            file.revalidate()?;
+            if instance == root_name.as_str() && name == key_name.as_str() {
+                root_height = read_record(&crypto, root, key, &RecordState::Present(bytes))
+                    .map_err(invalid)?
+                    .map(|record| record.height);
+            } else {
+                // Retired keys need not be configured. Their identities must still name
+                // the exact instance directory and record file the driver would use.
+                let record = SafetyRecord::decode(&crypto, &bytes).map_err(invalid)?;
+                if instance != hex::encode(record.instance.0).as_str() {
+                    return Err(invalid(RecordError::WrongInstance));
+                }
+                if name != FileRecordStore::record_name(&record.key).as_str() {
+                    return Err(invalid(RecordError::WrongKey));
+                }
+            }
+            count += 1;
+            Ok(())
+        })
+    })?;
+    root_height.map(|height| (height, count)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing root Sumeragi safety record",
+        )
+    })
+}
+
 impl RecordStore for FileRecordStore {
     fn load(&self, instance: &Hash32, key: &PublicKey) -> io::Result<RecordState> {
         match fs::read(self.record_path(instance, key)) {
@@ -933,6 +1021,126 @@ mod tests {
             LogEntry::Key { key, generated, .. } if key == k => Some(*generated),
             _ => None,
         })
+    }
+
+    fn native_record(instance: Hash32, key: &PublicKey, height: u64) -> Vec<u8> {
+        SafetyRecord::fresh(
+            instance,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            key.clone(),
+            height,
+            None,
+        )
+        .encode(&crate::sumeragi::crypto::BlsCrypto::new())
+        .unwrap()
+    }
+
+    #[test]
+    fn inspect_safety_records_counts_lanes_and_retired_keys_without_installing() {
+        let node = Node::new();
+        let store = node.open();
+        let dir = node.records().canonicalize().unwrap();
+        let active = PublicKey::new(vec![7; iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES]).unwrap();
+        let retired = key(2);
+        let bytes = native_record(I, &active, 8);
+        store.write(&I, &active, &bytes).unwrap();
+        store
+            .write(&J, &active, &native_record(J, &active, 3))
+            .unwrap();
+        store
+            .write(&I, &retired, &native_record(I, &retired, 6))
+            .unwrap();
+        store.mark_contradiction(&retired).unwrap();
+        fs::write(
+            store.instance_dir(&I).join("unfinished.record.tmp"),
+            b"torn",
+        )
+        .unwrap();
+        assert_eq!(inspect_safety_records(&dir, &I, &active).unwrap(), (8, 3));
+        assert_eq!(fs::read(store.record_path(&I, &active)).unwrap(), bytes);
+        assert!(!dir.join(STORE_ID_FILE).exists());
+        assert!(!node.log().exists());
+        let error = inspect_safety_records(&dir, &I, &retired).unwrap_err();
+        assert!(error.get_ref().unwrap().is::<ContradictedKey>());
+    }
+
+    #[test]
+    fn inspect_safety_records_requires_the_configured_root_without_creating_it() {
+        let node = Node::new();
+        let dir = node.records().canonicalize().unwrap();
+        let store = node.open();
+        let active = key(1);
+        let retired = key(2);
+        store
+            .write(&J, &active, &native_record(J, &active, 4))
+            .unwrap();
+        store
+            .write(&I, &retired, &native_record(I, &retired, 5))
+            .unwrap();
+        let error = inspect_safety_records(&dir, &I, &active).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!store.record_path(&I, &active).exists());
+        let missing = dir.join("missing");
+        assert!(inspect_safety_records(&missing, &I, &active).is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn inspect_safety_records_refuses_corruption_oversize_and_misplaced_records() {
+        let node = Node::new();
+        let store = node.open();
+        let dir = node.records().canonicalize().unwrap();
+        let active = key(1);
+        let other = key(2);
+        let mut corrupt = native_record(I, &active, 5);
+        *corrupt.last_mut().unwrap() ^= 1;
+        let check = |reason| {
+            let error = inspect_safety_records(&dir, &I, &active).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("invalid Sumeragi safety record"));
+            assert!(error.to_string().contains(reason), "{error}");
+        };
+        store.write(&I, &active, &corrupt).unwrap();
+        check("Checksum");
+        store
+            .write(
+                &I,
+                &active,
+                &vec![0; iroha_sumeragi::safety::MAX_RECORD_BYTES + 1],
+            )
+            .unwrap();
+        check("TooLarge");
+        store
+            .write(&I, &active, &native_record(I, &other, 5))
+            .unwrap();
+        check("WrongKey");
+        store
+            .write(&I, &active, &native_record(I, &active, 5))
+            .unwrap();
+        store
+            .write(&J, &other, &native_record(I, &other, 5))
+            .unwrap();
+        check("WrongInstance");
+        store
+            .write(&J, &other, &native_record(J, &active, 5))
+            .unwrap();
+        check("WrongKey");
+        store.write(&J, &other, &corrupt).unwrap();
+        check("Checksum");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_safety_records_refuses_an_indirect_root_record() {
+        let node = Node::new();
+        let store = node.open();
+        let dir = node.records().canonicalize().unwrap();
+        let active = key(1);
+        let target = node.dir.path().join("outside");
+        fs::write(&target, native_record(I, &active, 4)).unwrap();
+        fs::create_dir(store.instance_dir(&I)).unwrap();
+        std::os::unix::fs::symlink(target, store.record_path(&I, &active)).unwrap();
+        assert!(inspect_safety_records(&dir, &I, &active).is_err());
     }
 
     #[test]
