@@ -35961,6 +35961,17 @@
           ]
         },
         {
+          "reason": "Retries of the node-local background walk that extends the contract-event index while its builder lock or the shared history pool is busy. Five busy pages in a row are retried, with a wait that doubles from 25 to 800 milliseconds; the next one ends the walk, and a later request resumes the kept build. A page with progress resets the count. No transaction, block or query is rejected by this count.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/routing/contract_event_index.rs",
+              "sites": {
+                "busy < 5": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The resource-names proof partitions its original request budget into eight units and allocates two units to journal bytes, clamped to the separately pinned native-finality journal ceiling. This is local response-accounting arithmetic; exhaustion returns the original capacity refusal and does not relax proof, authentication or consensus validity.",
           "files": [
             {
