@@ -2,33 +2,33 @@
   "versions": [
     "current"
   ],
-  "generatedAt": "2026-12-30T17:20:20.000Z",
+  "generatedAt": "2027-01-01T07:20:14.000Z",
   "entries": [
     {
       "label": "latest",
       "path": "torii.json",
-      "bytes": 5024365,
-      "sha256": "22cb03be328e4a016e6db935eb609be06e974a362dba07a599e4522346589ae8",
-      "blake3": "e16703698a1f45cfb9744a5b2042a65766bd998020036d08ab8066cc12d635ad",
+      "bytes": 5038577,
+      "sha256": "acb7ebecc63c5b2444c2cb32fbfcc48e841aef550cbf4101db872f90cf9bbe46",
+      "blake3": "f7573f3506c42ba0dbdaab208c8bfc9db5c0a38c71d6ec4fccbc4e2088987190",
       "signed": false,
       "manifestPath": "manifest.json",
       "signatureAlgorithm": null,
       "signaturePublicKeyHex": null,
       "signatureHex": null,
-      "updatedAt": "2026-12-30T17:20:20.000Z"
+      "updatedAt": "2027-01-01T07:20:14.000Z"
     },
     {
       "label": "current",
       "path": "versions/current/torii.json",
-      "bytes": 5024365,
-      "sha256": "22cb03be328e4a016e6db935eb609be06e974a362dba07a599e4522346589ae8",
-      "blake3": "e16703698a1f45cfb9744a5b2042a65766bd998020036d08ab8066cc12d635ad",
+      "bytes": 5038577,
+      "sha256": "acb7ebecc63c5b2444c2cb32fbfcc48e841aef550cbf4101db872f90cf9bbe46",
+      "blake3": "f7573f3506c42ba0dbdaab208c8bfc9db5c0a38c71d6ec4fccbc4e2088987190",
       "signed": false,
       "manifestPath": "versions/current/manifest.json",
       "signatureAlgorithm": null,
       "signaturePublicKeyHex": null,
       "signatureHex": null,
-      "updatedAt": "2026-12-30T17:20:20.000Z"
+      "updatedAt": "2027-01-01T07:20:14.000Z"
     }
   ]
 }
