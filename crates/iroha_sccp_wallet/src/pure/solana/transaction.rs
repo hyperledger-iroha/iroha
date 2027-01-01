@@ -191,6 +191,15 @@ impl SolanaMessageV1 {
         &self.bytes
     }
 
+    /// The transaction with zeros instead of signatures, for a trial run. Nobody can send it.
+    #[must_use]
+    pub fn unsigned(&self) -> Vec<u8> {
+        let mut out = vec![self.signers.len().to_le_bytes()[0]];
+        out.resize(1 + 64 * self.signers.len(), 0);
+        out.extend_from_slice(&self.bytes);
+        out
+    }
+
     /// The signed transaction. Its first signature is its id.
     ///
     /// # Errors
@@ -323,6 +332,9 @@ mod tests {
 
         let signed = message.sign(&[&owner, &payer]).expect("a transaction");
         assert_eq!((signed[0], &signed[129..]), (2, message.as_bytes()));
+        let trial = message.unsigned();
+        assert_eq!((trial[0], &trial[129..]), (2, message.as_bytes()));
+        assert_eq!(trial[1..129], [0; 128]);
         for (index, signer) in message.signers().iter().enumerate() {
             let at = 1 + 64 * index;
             let signature = Signature::from_slice(&signed[at..at + 64]).expect("a signature");

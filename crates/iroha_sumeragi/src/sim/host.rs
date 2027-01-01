@@ -327,6 +327,11 @@ pub trait Host {
     fn deliver(&mut self, event: Event);
     /// Whether an input is queued.
     fn has_input(&self) -> bool;
+    /// Height and payload size of a manifest at the front of the fake priority driver.
+    /// Hosts with their own scheduler make their own dispatch decisions.
+    fn next_manifest(&self) -> Option<(u64, u32)> {
+        None
+    }
     /// The next input to handle at local time `now`: the due `Tick` first (O5), then the queued
     /// inputs by priority. `None` if there is nothing to do.
     fn next_input(&mut self, now: Millis) -> Option<Event>;
@@ -436,6 +441,10 @@ impl Host for FakeHost {
 
     fn has_input(&self) -> bool {
         !self.lanes.is_empty()
+    }
+
+    fn next_manifest(&self) -> Option<(u64, u32)> {
+        self.lanes.next_manifest()
     }
 
     fn next_input(&mut self, now: Millis) -> Option<Event> {

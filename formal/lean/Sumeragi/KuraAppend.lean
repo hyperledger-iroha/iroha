@@ -989,6 +989,7 @@ private def Part.rustCheck : Part → String
             .map_err(codec)?;"
 
 private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
+        self.kura.settle_early_body();
         let mut retire = RetireOnRefusal(Some((&self.staging, &qc.block_hash)));
         if !body.admitted_to(&self.execution_budget) {
             return Err(invalid(\"publication uses another allocation pool\").into());

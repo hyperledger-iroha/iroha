@@ -5,6 +5,7 @@ crates/iroha_config/src/parameters/actual.rs	/// TODO(P2): reserved for the depl
 crates/iroha_config/src/parameters/defaults.rs	// TODO(ws70): re-check these entries against the live global config before release;
 crates/iroha_config/src/parameters/defaults.rs	// TODO(ws70): verify terms of use and route coverage of every compiled endpoint (spec §13 item 10).
 crates/iroha_config/src/parameters/defaults.rs	/// TODO(S8): decoded native proof/history graphs need original funded owners.
+crates/iroha_config/src/parameters/defaults.rs	/// the benchmark network. TODO: remove with the durable membership history.
 crates/iroha_config/src/parameters/user.rs	// TODO(F.4): the plan author decided `enabled` and `assume_valid` are
 crates/iroha_config/src/parameters/user.rs	// TODO(R.12): the canonical policy declares its class; check the tape
 crates/iroha_core/src/smartcontracts/isi/sorafs_release_manifest_authority.rs	//! TODO: Implement the purpose-owned State transition and Kura-backed Check proof as one

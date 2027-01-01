@@ -545,7 +545,7 @@ fn admitted_ingress_eviction_refunds_only_after_pending_and_ingress_mutexes_rele
     handle.shared.wake.take_pending();
     // The fully admitted second frame evicts the first actual owned witness.
     // The pressure owner stays live; only real ingress retirement can wake us.
-    assert!(handle.deliver_message(peer, second));
+    assert!(handle.deliver_message(peer.clone(), second));
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     assert_eq!(probe.blocked.load(Ordering::SeqCst), 0);
     assert!(

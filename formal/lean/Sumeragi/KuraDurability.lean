@@ -314,6 +314,92 @@ theorem persist_recovery_progress (f : Frame) (io : AppendIO)
   cases stage : io.staged <;>
     simp_all [persist,publicationStep,sync,syncOrder,publish]
 
+/-! ### Bodies written before their certificate
+
+A stored frame is `head ++ body ++ field`. The head has a fixed size, and only the head and
+the last field depend on the certificate. The bytes of an early body lie above the marked
+journals, so no publication above refers to them before the append. -/
+
+/-- The place of a sealed execution and its certificate-free length and hash. -/
+structure EarlySlot where
+  height : Nat
+  start : Nat
+  identity : Nat × Nat
+  deriving DecidableEq, Repr
+
+/-- Bytes from the frame's start up to its certificate field. -/
+structure EarlyBody where
+  slot : EarlySlot
+  head : Bytes
+  body : Bytes
+  synced : Bool
+  deriving DecidableEq, Repr
+
+/-- What an append writes around an early body. -/
+structure EarlyRest where
+  slot : EarlySlot
+  head : Bytes
+  field : Bytes
+  deriving DecidableEq, Repr
+
+/-- Overwrite the head in place and add the field behind the body. Any difference leaves the
+whole frame to the ordinary append. -/
+def EarlyBody.finish (early : EarlyBody) (rest : EarlyRest) : Option Bytes :=
+  if early.synced = true ∧ early.slot = rest.slot ∧ rest.head.length = early.head.length then
+    some (rest.head ++ (early.head ++ early.body).drop rest.head.length ++ rest.field)
+  else none
+
+theorem finish_exact {early : EarlyBody} {rest : EarlyRest} {bytes : Bytes}
+    (h : early.finish rest = some bytes) :
+    early.synced = true ∧ early.slot = rest.slot ∧
+      bytes = rest.head ++ early.body ++ rest.field := by
+  unfold EarlyBody.finish at h
+  split at h
+  · rename_i accepted
+    obtain ⟨synced,slot,size⟩ := accepted
+    cases h
+    exact ⟨synced,slot,by rw [size,List.drop_left]⟩
+  · contradiction
+
+/-- If the measured identity binds the two certificate-free frames in question, a finished
+early body is the frame of exactly the certified execution. -/
+theorem finish_own_frame {measure : Bytes → Nat × Nat} {absent sealedHead body : Bytes}
+    {early : EarlyBody} {rest : EarlyRest} {bytes : Bytes}
+    (written : early.slot.identity = measure (early.head ++ early.body ++ absent))
+    (certified : rest.slot.identity = measure (sealedHead ++ body ++ absent))
+    (size : early.head.length = sealedHead.length)
+    (binds : measure (early.head ++ early.body ++ absent) = measure (sealedHead ++ body ++ absent) →
+      early.head ++ early.body ++ absent = sealedHead ++ body ++ absent)
+    (h : early.finish rest = some bytes) : bytes = rest.head ++ body ++ rest.field := by
+  obtain ⟨_,slot,exact⟩ := finish_exact h
+  have same := binds (written.symm.trans ((congrArg EarlySlot.identity slot).trans certified))
+  have whole := List.append_cancel_right same
+  rw [exact,(List.append_inj whole size).2]
+
+/-- Length of the data file that readers may use while an early body lies behind it. -/
+def readable (dataLen : Nat) : Option EarlyBody → Nat
+  | none => dataLen
+  | some early => min dataLen early.slot.start
+
+theorem early_body_unreadable (published : Nat) (early : EarlyBody)
+    (behind : early.slot.start = published) (written : Nat) :
+    readable (published + written) (some early) = published := by
+  simp [readable,behind]
+
+/-- Another height, offset, identity or an unfinished write never reaches the journal. -/
+private def earlyControl : Bool :=
+  let slot : EarlySlot := ⟨7,100,3,41⟩
+  let early : EarlyBody := ⟨slot,[1,2],[3,4],true⟩
+  let rest : EarlyRest := ⟨slot,[8,9],[5]⟩
+  early.finish rest == some [8,9,3,4,5] &&
+    ({early with synced := false}.finish rest).isNone &&
+    (early.finish {rest with slot := {slot with height := 8}}).isNone &&
+    (early.finish {rest with slot := {slot with start := 99}}).isNone &&
+    (early.finish {rest with slot := {slot with identity := (3,42)}}).isNone &&
+    (early.finish {rest with head := [8]}).isNone
+
+example : earlyControl = true := by decide +kernel
+
 structure Snapshot where
   /-- Dense entries, indexed from zero, read while block_data.lock() is held. The
   lock is released after the read. `Attempt.underWriter` says what keeps the second
@@ -505,7 +591,7 @@ def rustRules : List (String × String) := [
     if self.journal_sync_failed {
     return Err(Error::DaBlockRewriteCommitStateUnknown {
     detail: \"a sync of the canonical block journals failed; their durable state is \\
-    unknown until the store is opened again\"
+                         unknown until the store is opened again\"
     .to_owned(),
     });
     }

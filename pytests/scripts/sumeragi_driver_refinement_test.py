@@ -151,6 +151,9 @@ def test_the_proof_guide_names_existing_rendered_rules():
     ("kuraSyncJournals", "FsyncTarget::Hashes", "FsyncTarget::Index"),
     ("kuraSyncSequence", "self.journal_sync_failed = true;", ""),
     ("kuraRefusedStore", "self.journal_sync_failed", "false"),
+    # Rust matches the complete continued string token, including its indentation.
+    ("kuraRefusedStore", "\n                         unknown until the store is opened again",
+     "\n    unknown until the store is opened again"),
     ("kuraAppendRefuses", "self.ensure_journal_syncs_succeeded()?;", ""),
     ("kuraMarkerRefuses", "self.ensure_journal_syncs_succeeded()?;", ""),
     ("kuraPruneRefuses", "self.ensure_journal_syncs_succeeded()?;", ""),
@@ -659,7 +662,7 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("kuraOutputRows", "self.outputs.get(index)?", "self.outputs.get(0)?"),
     ("kuraOutputRows", "slots.as_slice().get(index)?", "slots.as_slice().get(0)?"),
     ("kuraOutputRows", "!std::ptr::eq(fastpq_transcripts, self.transcripts)", "false"),
-    ("kuraIndexedTree", "lower[index * 2 + 1]", "lower[index * 2]"),
+    ("kuraIndexedTree", "let start = index * 128;", "let start = index * 64;"),
     ("kuraMintSeal", "None => MeasuredOutputAttachment::measure(block)?,", "None => { let attachment = MeasuredOutputAttachment::measure(&*block)?; block.retain_unchecked(); attachment }"),
     ("kuraMerkleView", "return Err(MerkleError::InconsistentCachedNodes);", "continue;"),
     ("route", "for action in actions {", "for action in actions.into_iter().rev() {"),

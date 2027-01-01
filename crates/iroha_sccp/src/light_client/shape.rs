@@ -91,6 +91,10 @@ const TON: Shape = Fields(&[Sequence(&Fields(&[
     Bytes,
 ]))]);
 
+// The derive writes a field declared as `[u8; N]` in one piece. Only an alias such as `H256`
+// goes through the array codec, which gives every byte a prefix (`ByteArray`).
+const SOLANA: Shape = Fields(&[Scalar(8), Fields(&[Scalar(8), Scalar(4), Scalar(96)])]);
+
 /// A cursor cannot allocate, recurse on wire-selected types, or read outside its source slice.
 pub(super) struct Cursor<'a> {
     rest: &'a [u8],
@@ -197,6 +201,7 @@ pub(super) fn keeper_network(bytes: &[u8]) -> Option<SccpNetworkV1> {
         1 => (&BSC, SccpNetworkV1::BscMainnet),
         2 => (&TON, SccpNetworkV1::TonMainnet),
         4 => (&TON, SccpNetworkV1::TonTestnet),
+        5 => (&SOLANA, SccpNetworkV1::SolanaMainnet),
         // Backfill can never be an exempt keeper advance, whether or not its body is valid.
         _ => return None,
     };

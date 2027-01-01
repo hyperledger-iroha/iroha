@@ -278,8 +278,9 @@ impl ExecutionSelectionStorage for MeteredWalk {
     }
 }
 
-#[test]
-fn charged_dependency_walk_keeps_ties_restrictions_and_canonical_order() {
+/// A root that binds each of its three interfaces to another implementation, and the one
+/// implementation [`Root`] does not name.
+fn tied_root() -> (Root, DefinitionId) {
     let mut root = root(true);
     let mut alternative = root.catalog[&root.bundle].clone();
     let DefinitionDescriptorV1::Implementation(descriptor) = &mut alternative else {
@@ -299,6 +300,12 @@ fn charged_dependency_walk_keeps_ties_restrictions_and_canonical_order() {
         .unwrap()
         .implementation = alternate;
     root.selection.check_closure(&root.catalog).unwrap();
+    (root, alternate)
+}
+
+#[test]
+fn charged_dependency_walk_keeps_ties_restrictions_and_canonical_order() {
+    let (mut root, alternate) = tied_root();
     let capture =
         CompletionCaptureV1::capture_native(&root.selection, &root.catalog, &[TRANSFER], 10)
             .unwrap();
@@ -367,6 +374,243 @@ fn charged_dependency_walk_reports_unpublished_children_before_inactive_parents(
         check(&root.selection, &root.catalog),
         ObligationError::Unpublished(root.bundle)
     );
+}
+
+/// The outcome of a walk in a pool that may refuse. A refusal keeps no protocol verdict.
+#[derive(Debug, PartialEq, Eq)]
+enum Attempt {
+    Verdict(ObligationError),
+    Refused,
+}
+
+impl From<ObligationError> for Attempt {
+    fn from(error: ObligationError) -> Self {
+        Self::Verdict(error)
+    }
+}
+
+/// Meter every walk and index in a bounded pool, and materialize the result outside it.
+struct BoundedWalk(AllocationBudget);
+
+impl ExecutionSelectionStorage for BoundedWalk {
+    type Error = Attempt;
+
+    fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Self::Error>> {
+        Some((&self.0, |_| Attempt::Refused))
+    }
+
+    fn begin(&mut self, _: usize) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn array<T>(&mut self, len: usize) -> Result<Vec<T>, Self::Error> {
+        Ok(OrdinaryStorage.array(len)?)
+    }
+}
+
+/// Retry `attempt` with one more byte until its pool admits it. Every refusal on the way
+/// must be a refusal and must return all its charges.
+fn admitted_after_every_refusal<T: std::fmt::Debug>(
+    mut attempt: impl FnMut(&mut BoundedWalk) -> Result<T, Attempt>,
+) -> T {
+    let mut storage = BoundedWalk(AllocationBudget::new(0));
+    for limit in 0..1 << 16 {
+        storage.0.set_limit_bytes(limit);
+        let outcome = attempt(&mut storage);
+        assert_eq!(storage.0.reserved_bytes(), 0);
+        match outcome {
+            Ok(value) => {
+                assert_ne!(limit, 0, "the first allocation must be charged");
+                assert_eq!(storage.0.peak_reserved_bytes(), limit);
+                return value;
+            }
+            Err(outcome) => assert_eq!(outcome, Attempt::Refused, "at {limit} bytes"),
+        }
+    }
+    panic!("the pool never admitted the walk")
+}
+
+#[test]
+fn charged_captures_match_the_ordinary_ones() {
+    let (tied, _) = tied_root();
+    for root in [root(false), root(true), tied] {
+        for wires in [&[TRANSFER][..], &[LOG], &[MINT, TRANSFER], &[LOG, MINT]] {
+            for hosts in [false, true] {
+                let ordinary = if hosts {
+                    CompletionCaptureV1::capture(
+                        &root.selection,
+                        &root.catalog,
+                        &effects(wires),
+                        10,
+                    )
+                } else {
+                    CompletionCaptureV1::capture_native(&root.selection, &root.catalog, wires, 10)
+                }
+                .unwrap();
+                ordinary.validate().unwrap();
+                assert_eq!(ordinary.host_profiles.contains(&root.host), hosts);
+                let mut storage = MeteredWalk(AllocationBudget::new(1 << 20));
+                let charged = CompletionCaptureV1::capture_roots(
+                    &root.selection,
+                    &root.catalog,
+                    wires.iter().copied(),
+                    10,
+                    hosts,
+                    &mut storage,
+                )
+                .unwrap();
+                assert_eq!(charged, ordinary);
+                assert_eq!(storage.0.reserved_bytes(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_capture_walk_is_no_verdict_and_succeeds_when_the_pool_admits_it() {
+    let (root, _) = tied_root();
+    let capture = |selection: &RootSelectionV1, storage: &mut BoundedWalk| {
+        CompletionCaptureV1::capture_native_with(selection, &root.catalog, &[TRANSFER], 10, storage)
+    };
+    assert_eq!(
+        admitted_after_every_refusal(|storage| capture(&root.selection, storage)),
+        CompletionCaptureV1::capture_native(&root.selection, &root.catalog, &[TRANSFER], 10)
+            .unwrap()
+    );
+    // A verdict the ordinary walk reaches is still the verdict once the pool admits the walk.
+    let mut unbound = root.selection.clone();
+    unbound.bindings.clear();
+    let mut storage = BoundedWalk(AllocationBudget::new(1 << 20));
+    assert_eq!(
+        capture(&unbound, &mut storage),
+        Err(Attempt::Verdict(ObligationError::Unbound(
+            TRANSFER.to_owned()
+        )))
+    );
+    assert_eq!(storage.0.reserved_bytes(), 0);
+}
+
+#[test]
+fn a_capture_lists_at_most_its_bound_of_nested_bindings() {
+    let mut root = root(false);
+    let DefinitionDescriptorV1::Implementation(bundle) = &root.catalog[&root.bundle] else {
+        unreachable!()
+    };
+    let event = bundle.events[0];
+    let services = root.selection.services_profile;
+    let wires: Vec<_> = (0..2 * MAX_NESTED_BINDINGS + 3)
+        .map(|index| format!("iroha.test.wide.{index:03}"))
+        .collect();
+    let interfaces: Vec<_> = wires
+        .iter()
+        .map(|wire| interface(&mut root.catalog, wire, event))
+        .collect();
+    // The default answers more interfaces than the other implementation, whose bindings the
+    // capture therefore lists. The other one leads to no interface the default does not.
+    let (usual, listed) = interfaces.split_at(MAX_NESTED_BINDINGS + 2);
+    let other = implementation(
+        &mut root.catalog,
+        "iroha.test.wide.other",
+        vec![listed[0]],
+        Vec::new(),
+        root.table,
+        event,
+        services,
+    );
+    for (nested, expected) in [
+        (MAX_NESTED_BINDINGS, Ok(MAX_NESTED_BINDINGS)),
+        (MAX_NESTED_BINDINGS + 1, Err(ObligationError::TooWide)),
+    ] {
+        let default = implementation(
+            &mut root.catalog,
+            "iroha.test.wide.default",
+            usual.to_vec(),
+            interfaces[..usual.len() + nested].to_vec(),
+            root.table,
+            event,
+            services,
+        );
+        let mut selection = root.selection.clone();
+        selection.bindings = wires
+            .iter()
+            .zip(&interfaces)
+            .enumerate()
+            .map(|(index, (wire_id, interface))| BindingV1 {
+                wire_id: wire_id.clone(),
+                interface: *interface,
+                implementation: if index < usual.len() { default } else { other },
+            })
+            .collect();
+        let ordinary =
+            CompletionCaptureV1::capture_native(&selection, &root.catalog, &[&wires[0]], 10);
+        assert_eq!(
+            ordinary.clone().map(|capture| capture.nested.len()),
+            expected
+        );
+        let mut storage = BoundedWalk(AllocationBudget::new(1 << 20));
+        let charged = CompletionCaptureV1::capture_native_with(
+            &selection,
+            &root.catalog,
+            &[&wires[0]],
+            10,
+            &mut storage,
+        );
+        assert_eq!(charged, ordinary.map_err(Attempt::Verdict));
+        assert_eq!(storage.0.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn a_funded_closure_check_refuses_without_a_verdict_and_then_agrees_with_the_ordinary_one() {
+    let before = root(false);
+    let after = root(true);
+    let capture =
+        CompletionCaptureV1::capture_native(&before.selection, &before.catalog, &[TRANSFER], 10)
+            .unwrap();
+    for (successor, catalog, broken) in [
+        (&before.selection, &before.catalog, false),
+        (&after.selection, &after.catalog, true),
+    ] {
+        let ordinary = capture
+            .broken_by(&before.selection, successor, catalog)
+            .unwrap();
+        assert_eq!(ordinary.is_some(), broken);
+        assert_eq!(
+            admitted_after_every_refusal(|storage| {
+                capture.broken_by_with(&before.selection, successor, catalog, storage)
+            }),
+            ordinary
+        );
+    }
+}
+
+#[test]
+fn funded_closures_accumulate_their_union_once() {
+    let (root, _) = tied_root();
+    let captures = [TRANSFER, LOG].map(|wire| {
+        let mut selection = root.selection.clone();
+        if wire == LOG {
+            // Let the captures differ, so that the second adds a definition of its own.
+            selection.active.retain(|id| *id != root.host);
+        }
+        CompletionCaptureV1::capture(&selection, &root.catalog, &effects(&[wire]), 10).unwrap()
+    });
+    assert_ne!(captures[0], captures[1]);
+    let expected: BTreeSet<_> = captures
+        .iter()
+        .flat_map(|capture| capture.closure(&root.catalog).unwrap())
+        .collect();
+    for order in [[0, 1], [1, 0]] {
+        let ids = admitted_after_every_refusal(|storage| {
+            let scratch = storage.dependency_scratch().unwrap();
+            let mut ids = ChargedBuffer::new(0, scratch.0).map_err(scratch.1)?;
+            for index in order {
+                captures[index].extend_closure(&root.catalog, &mut ids, scratch)?;
+            }
+            Ok(ids.as_slice().to_vec())
+        });
+        assert!(ids.iter().eq(&expected));
+    }
 }
 
 #[test]

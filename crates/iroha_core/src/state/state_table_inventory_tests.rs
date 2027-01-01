@@ -10294,6 +10294,11 @@ fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
     let owners = domain_owners();
     for (literal, path, owner) in [
         (
+            r"iroha.sccp.light_client.solana-mainnet.v1",
+            "crates/iroha_core/src/runtime/catalog/global_foundation.rs",
+            DomainOwner::Other(Use::Name),
+        ),
+        (
             r"iroha.sccp.light_client.ton-testnet.v2",
             "crates/iroha_core/src/runtime/catalog/global_foundation.rs",
             DomainOwner::Other(Use::Name),

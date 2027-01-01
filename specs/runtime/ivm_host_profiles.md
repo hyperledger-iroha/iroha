@@ -78,6 +78,9 @@ and binds the first caller only after both records pass. A refused pair leaves
 the earlier spends and their charges intact. Exceeding the output limit still
 blocks export. Existing profiles reject `0xB6`.
 
+The [issuing steps](../amx.md#issuing-spends) write the argument for either
+profile: one spend for `axt::stage_anchored_spend`, two for this operation.
+
 ## Oracle candidate gas
 
 The ABI V1 Oracle candidate remains unavailable for selection. Its separate

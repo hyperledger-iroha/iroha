@@ -2736,6 +2736,8 @@ MODEL_SHARED_BLOCK_STAGES = (("original immutable shared block controls", (
     'block::shared::tests::shared_block_moves_original_graph_and_retains_credit_through_final_clone',
     'block::shared::tests::shared_block_refusal_returns_same_graph_and_prepaid_shortage_preserves_parent',
     'block::shared::tests::prepaid_shared_block_shell_can_be_cancelled_or_initialized_without_new_admission',
+    'block::shared::tests::amx_shared_wire_keeps_exact_table_storage_until_last_reader',
+    'block::shared::tests::amx_shared_wire_partial_refusal_preserves_original_source_and_retry',
 )),)
 DATA_MODEL_STAGES += MODEL_SHARED_BLOCK_STAGES
 DATA_MODEL_STAGES += (("original canonical block constructor custody", (

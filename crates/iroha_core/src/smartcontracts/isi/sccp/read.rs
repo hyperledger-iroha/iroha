@@ -347,7 +347,10 @@ mod tests {
         let mut stx = block.transaction();
         let genesis = light_client_profiles(&*stx.world, 4);
         let networks: Vec<_> = genesis.iter().map(|status| status.network).collect();
-        assert_eq!(networks, SCCP_LC_PROFILE_NETWORKS_V1.to_vec());
+        let mut expected = SCCP_LC_PROFILE_NETWORKS_V1.to_vec();
+        // Solana has no version until the Parliament activates the first one.
+        expected.retain(|network| !network.is_attested());
+        assert_eq!(networks, expected);
         let catalog = SccpLcProfileCatalogV1::compiled();
         for status in &genesis {
             assert_eq!(status.version, 1);

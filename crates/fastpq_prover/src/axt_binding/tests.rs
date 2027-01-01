@@ -1759,6 +1759,14 @@ fn compact_artifact_decoder_enforces_canonical_bytes_and_restores_layout() {
     let payload = compact_codec_fixture();
     let canonical = encode_canonical_norito(&payload).unwrap();
     assert_eq!(decode_axt_fastpq_payload(&canonical).unwrap(), payload);
+    let exhausted =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    assert!(matches!(
+        norito::core::with_decode_limits_scope(exhausted, || {
+            Error::keeping_local_decodes(|| decode_axt_fastpq_payload(&canonical))
+        }),
+        Err(Error::LocalDecode(_))
+    ));
     let mut cases = vec![alternate_norito_bytes(&payload), vec![]];
     for length in [5, norito::core::Header::SIZE - 1] {
         cases.push(canonical[..length].to_vec());

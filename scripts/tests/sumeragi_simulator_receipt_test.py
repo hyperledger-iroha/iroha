@@ -80,7 +80,7 @@ def test_nightly_success(signing, capsys):
     lines, inventory = transcript(signing)
     receipt.check_receipt("\n".join(lines), inventory, signing)
     output = capsys.readouterr().out
-    assert ("420000" in output) == (not signing)
+    assert ("430000" in output) == (not signing)
     workflow = (ROOT / ".github/workflows/nightly_sumeragi.yml").read_text()
     assert "sim:: --show-output" in workflow
     assert "machine::tests::signing:: availability::artifact::tests::det_signing_refusal_ --show-output" in workflow

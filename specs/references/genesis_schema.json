@@ -3932,6 +3932,10 @@
       {
         "discriminant": 70,
         "tag": "ton_testnet_kusd"
+      },
+      {
+        "discriminant": 71,
+        "tag": "solana_mainnet"
       }
     ]
   },

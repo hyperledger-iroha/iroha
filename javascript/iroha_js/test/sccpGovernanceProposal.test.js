@@ -403,11 +403,11 @@ test("SCCP KUSD route actions are its own and its light client is ton_testnet's"
 });
 
 test("SCCP trusted checkpoints support EVM networks and exact u64 bounds", () => {
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
+  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_mainnet"]) {
     const value = actionFixture("install_trusted_checkpoint", actionPayload("install_trusted_checkpoint", network));
     value.payload.proposal.base_revisions[0].subject = subject("light_client", network);
-    if (tonNetworks.has(network)) {
-      assert.throws(() => normalizeGovernanceProposalWireV1(value), /TON/u);
+    if (tonNetworks.has(network) || network === "solana_mainnet") {
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), /EVM network/u);
     } else {
       for (const number of [0, Number.MAX_SAFE_INTEGER]) {
         const checkpoint = value.payload.proposal.actions[0].payload.checkpoint;
@@ -779,6 +779,54 @@ test("SCCP TON light-client derived fields must be exactly zero", () => {
     value.payload.proposal.actions[0].payload.params[field] = 0;
     assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
   }
+});
+
+test("SCCP Solana proposals follow the rules of the attested network", () => {
+  const name = "solana_mainnet";
+  const solana = (action, payload) => {
+    const value = actionFixture(action, payload);
+    value.payload.proposal.base_revisions[0].subject = subject(
+      action === "register_route" ? "route" : "light_client", name);
+    return value;
+  };
+  const accepted = (value) => assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
+  const refused = (value, reason) => assert.throws(() => normalizeGovernanceProposalWireV1(value), reason);
+  const register = () => solana("register_route", {
+    ...actionPayload("register_route"),
+    network: external(name),
+    deployment: { family: "solana", deployment: {
+      program: Array(32).fill(1), route: Array(32).fill(2), program_hash: Array(32).fill(0),
+    } },
+    max_wrapped_supply: ((1n << 64n) - 1n).toString(),
+  });
+  accepted(register());
+  for (const [field, bytes] of [
+    ["program", Array(32).fill(0)], ["route", Array(32).fill(0)], ["route", Array(32).fill(1)],
+    ["program_hash", Array(31).fill(0)],
+  ]) {
+    const value = register();
+    value.payload.proposal.actions[0].payload.deployment.deployment[field] = bytes;
+    refused(value, TypeError);
+  }
+  const large = register();
+  large.payload.proposal.actions[0].payload.max_wrapped_supply = (1n << 64n).toString();
+  refused(large, /max_wrapped_supply/u);
+  for (const network of ["bsc_mainnet", "ton_mainnet"]) {
+    const value = register();
+    value.payload.proposal.actions[0].payload.deployment = actionPayload("register_route", network).deployment;
+    refused(value, /family must match/u);
+  }
+  // Its light client starts with a profile that Parliament activates and keeps no checkpoints.
+  const activate = actionPayload("activate_light_client_profile", name);
+  accepted(solana("activate_light_client_profile", { ...activate, version: 1 }));
+  refused(solana("activate_light_client_profile", { ...activate, version: 0 }), TypeError);
+  const initialize = (params) => {
+    const payload = actionPayload("initialize_light_client", name);
+    return solana("initialize_light_client", { ...payload, params: { ...payload.params, ...params } });
+  };
+  accepted(initialize({ ws_bound_ms: 86_400_000, checkpoint_stride: 0 }));
+  refused(initialize({ ws_bound_ms: 0, checkpoint_stride: 0 }), TypeError);
+  refused(initialize({ ws_bound_ms: 86_400_000, checkpoint_stride: 1 }), /must be zero/u);
 });
 
 test("SCCP bootstrap bytes require canonical base64 and the exact 1 MiB limit", () => {

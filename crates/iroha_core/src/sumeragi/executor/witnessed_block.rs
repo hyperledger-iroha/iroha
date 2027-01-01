@@ -165,6 +165,8 @@ impl Worker<'_> {
     }
 
     fn release_append_result(&mut self) {
+        // An early body borrows the same scratch. This also ends its helper with the worker.
+        self.state.kura().settle_early_body();
         #[cfg(test)]
         assert!(!PANIC_ON_RELEASE.replace(false), "injected release panic");
         if let Some(finishing) = &mut self.finishing {

@@ -118,7 +118,12 @@ def test_unknown_shapes_are_unsupported(gate, reducer_mir, header, old, new):
     ("::clone(_1: &AggregateWire)", "_3 = &((*_1).0: types::signatures::SignatureBytes<102579>);",
      "_3 = &((*_1).0: types::signatures::SignatureBytes<3309>);"),
     ("::clone(_1: &signatures::Storage)", "Storage::Pq(move _6)", "Storage::Pq(move _4)"),
-    ("::clone(_1: &SharedBytes<D>)", "Owner::Admitted(move _9)", "Owner::Admitted(move _6)"),
+    ("::clone(_1: &SharedBytes<D>)", "Owner::<1>::Admitted(move _10, move _11)",
+     "Owner::<1>::Admitted(move _6, move _11)"),
+    ("::clone(_1: &SharedBytes<D>)", "<[OnceLock<Hash32>; 1] as Clone>::clone(copy _9)",
+     "<[OnceLock<Hash32>; 1] as Clone>::clone(copy _8)"),
+    ("::clone(_1: &SharedBytes<D>)", "Option::<ChargedBuffer<u8>>::None",
+     "Option::<ChargedBuffer<u8>>::Some(move _10)"),
 ])
 def test_signature_clone_keeps_original_authenticated_material(gate, reducer_mir, header, old, new):
     mutated = replace_in_item(reducer_mir, header, old, new)

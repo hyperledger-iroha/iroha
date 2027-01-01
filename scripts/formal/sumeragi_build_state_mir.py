@@ -8,7 +8,7 @@ again before proposing. The other own-proposal paths need bodies stored
 under their hash (`keyed`). This translator
 reads, from the unoptimized dev-profile MIR of `iroha_sumeragi`:
 
-* the complete normal blocks of `retry_excluded_high` and its closures,
+* the complete normal blocks of `aim_proposal`, `retry_excluded_high` and its closures,
   `request_build`, `build_tick`, `wait_for_work`,
   `on_payload_built`, `on_control_witness_built`, `on_payload_ready`,
   `reset_view`, `put_body`, `wanted_body_hash`, `on_body` and the retain
@@ -67,6 +67,7 @@ STRUCTS = own.STRUCTS
 
 # Complete normal-block programs.
 PROGRAMS = {
+    "aim": ("propose.rs", "aim_proposal"),
     "retry": ("propose.rs", "retry_excluded_high"),
     "retryTc": ("propose.rs", "retry_excluded_high::{closure#0}"),
     "retryHash": ("propose.rs", "retry_excluded_high::{closure#0}::{closure#0}"),
@@ -89,7 +90,7 @@ WINDOWS = {
     "enter": ("round.rs", "enter_height", (22, 23, 24, 26, 27, 29, 30, 31, 32, 33, 35, 36, 37, 39, 41,
                                            43, 66, 67, 68, 69, 71, 72)),
     "restore": ("restart.rs", "restore_round", tuple(range(0, 24))),
-    "commit": ("round.rs", "commit_height", (35, 36)),
+    "commit": ("round.rs", "commit_height", (34, 35)),
     "prune": ("mod.rs", "prune_bodies", (0, 1, 2)),
     "flush": ("round.rs", "flush_pending_apply", (12, 13, 14)),
 }
@@ -99,6 +100,8 @@ ORDER = ("Gt", "Ge", "Lt", "Le")
 BOOL = ("false", "true")
 OPERATORS = {
     # name: (program, pattern with one group, allowed values or None for a decimal literal)
+    "aimOffset": ("aim", r"checked_add\(move _10, const (\d+)_u64\)", None),
+    "aimHeight": ("aim", r"_7 = <@Option<u64> as PartialEq>::(eq|ne)\(move _8, move _11\)", ("eq", "ne")),
     "retryDue": ("retry", r"_7 = (Ge|Gt|Le|Lt)\(move _8, move _9\)", ORDER),
     "retryView": ("retryTc", r"_3 = <@Option<u64> as PartialEq>::(eq|ne)\(move _4, move _7\)", ("eq", "ne")),
     "retryHashEq": ("retryHash", r"_0 = <Hash32 as PartialEq>::(eq|ne)\(move _3, copy _4\)", ("eq", "ne")),
@@ -132,6 +135,8 @@ def _window(text, labels, what):
 def programs(mir):
     out = {alias: common.program(mir, MACHINE + path, name, None, STRUCTS)
            for alias, (path, name) in PROGRAMS.items()}
+    # The driver supplies (now, height, floor). Pin the height operand's position and type.
+    common.find(mir, MACHINE + "propose.rs", "aim_proposal", "_1: &mut Core, _2: u64, _3: u64, _4: u64")
     # rustc prints only the two source variables for this three-field closure.
     # Its three disjoint captures have distinct types. Check the sole borrowed hash
     # comes from the requested argument (_18 = &_2 at bb6) as well as the closure's
@@ -178,6 +183,7 @@ STORE_WRITES = [
 # The functions that write a projected field, by field, and the model of each.
 MODELS = {
     "propose": "proposeEffect",
+    "aim_proposal": "aimProposal",
     "retry_excluded_high": "retryExcludedHigh",
     "request_build": "requestBuild",
     "build_tick": "buildTick",
@@ -264,6 +270,7 @@ def blank(mir):
 # For each modeled function, the modeled functions it reaches through unmodeled callees.
 MODELED_CALLS = {
     "propose": {"propose_block", "request_build"},
+    "aim_proposal": set(),
     "retry_excluded_high": {"request_build"},
     "request_build": set(),
     "build_tick": {"request_build", "wait_for_work"},
@@ -406,6 +413,22 @@ def reused(mir):
 
 # Reviewed normal blocks, windows and inventories. `@name` marks a value read from the MIR.
 EXPECTED = {
+    'aim': """()
+bb0: _6 = &Core.halted; _5 = @Option::<HaltReason>::is_some(move _6) => bb1;
+bb1: switchInt(move _5) -> [0: bb2, otherwise: bb14];
+bb2: _10 = copy (Core.tip.0: u64); _9 = core::num::<impl u64>::checked_add(move _10, const @aimOffset_u64) => bb3;
+bb3: _8 = &_9; _12 = @Option::<u64>::Some(copy _3); _11 = &_12; _7 = <@Option<u64> as PartialEq>::@aimHeight(move _8, move _11) => bb4;
+bb4: switchInt(move _7) -> [0: bb5, otherwise: bb14];
+bb5: _14 = &mut Core.pm; _16 = copy Core.now; _15 = <u64 as std::cmp::Ord>::max(move _16, copy _2) => bb6;
+bb6: _13 = Pacemaker::aim(move _14, move _15, copy _4) => bb7;
+bb7: _17 = copy Core.awaiting; switchInt(move _17) -> [0: bb8, otherwise: bb14];
+bb8: _19 = discriminant(Core.build); switchInt(move _19) -> [1: bb10, otherwise: bb9];
+bb9: _18 = const false; goto -> bb11;
+bb10: _18 = const true; goto -> bb11;
+bb11: switchInt(move _18) -> [0: bb14, otherwise: bb12];
+bb12: _21 = &Core.pm; _22 = copy Core.t_enter; _23 = copy ((Core.cfg.2: types::ChainParams).0: u64); _20 = Pacemaker::propose_time(move _21, move _22, move _23) => bb13;
+bb13: _24 = Build::Scheduled(copy _20); Core.build = move _24; goto -> bb14;
+bb14: return;""",
     'retry': """()
 bb0: _3 = copy Core.repropose; switchInt(move _3) -> [0: bb9, otherwise: bb1];
 bb1: _5 = &Core.build; _6 = const machine::propose::<impl machine::Core>::retry_excluded_high::promoted[0]; _4 = <Build as PartialEq>::eq(move _5, move _6) => bb2;
@@ -641,8 +664,8 @@ bb20: _40 = &mut Core.alternate_tc; _41 = &SafetyRecord.alternate_tc; _39 = <@Op
 bb21: _43 = &_2; _42 = SafetyRecord::timeout_view(move _43) => bb22;
 bb22: Core.timeout_view = move _42; _45 = copy Core.view; _44 = @restoreView(copy _31, move _45); switchInt(move _44) -> [0: bb27, otherwise: bb23];
 bb23: Core.view = copy _31; _47 = &Core.topo; _46 = Topology::round(move _47, copy _31) => bb24;""",
-    'commit': """bb35: _73 = @Option::<Retx>::None; _74 = @Option::<Retx>::None; Core.retx = [move _73, move _74]; _75 = Build::Idle; Core.build = move _75; _76 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb36;
-bb36: Core.fresh_build = move _76; _78 = &mut Core.control_received; _77 = BTreeMap::<types::PublicKey, u64>::clear(move _78) => bb38;""",
+    'commit': """bb34: _71 = @Option::<Retx>::None; _72 = @Option::<Retx>::None; Core.retx = [move _71, move _72]; _73 = Build::Idle; Core.build = move _73; _74 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb35;
+bb35: Core.fresh_build = move _74; _76 = &mut Core.control_received; _75 = BTreeMap::<types::PublicKey, u64>::clear(move _76) => bb37;""",
     'prune': """bb0: _3 = &(*_1); _2 = Core::needed_bodies(move _3, const true) => bb1;
 bb1: _5 = &mut Core.blocks; _7 = &_2; _6 = {closure prune_bodies::{closure#0}} { keep: move _7 }; _4 = BTreeMap::<Hash32, AvailableBody>::retain::<{closure prune_bodies::{closure#0}}>(move _5, move _6) => bb2;
 bb2: _9 = &(*_1); _8 = Core::needed_bodies(move _9, const false) => bb3;""",
@@ -653,6 +676,7 @@ bb14: _41 = const true; _23 = move ((_24 as Some).0: machine::PendingApply); _29
 round.rs::enter_height | Core.view = const 0_u64;
 timeout.rs::advance_to | Core.view = copy _;
 propose.rs::propose | Core.build = move _;
+propose.rs::aim_proposal | Core.build = move _;
 propose.rs::request_build | Core.build = move _;
 propose.rs::request_build | Core.fresh_build = move _;
 propose.rs::request_build | Core.fresh_build = move _;
@@ -696,6 +720,7 @@ proposal.rs::put_body | _ = &mut Core.blocks;
 round.rs::flush_pending_apply | _ = &mut Core.blocks;
 mod.rs::prune_bodies | _ = &mut Core.blocks;""",
     'calls': """advance_to | propose reset_view
+aim_proposal |\x20
 build_tick | request_build wait_for_work
 commit_height | enter_height
 enter_height | propose reset_view restore_round
@@ -743,7 +768,8 @@ nothing when `tc.view.checked_add(1)` is `None` and its replacement test is
 (`leader_eligible()`, `Core.now`, `Core.next_req`, the deadlines, the payload and
 template checks, `record_matches_tip`, `SafetyRecord::resume_view`) are observations.
 
-Read from the MIR: `build_tick`'s tests `now ⟪tickScheduled⟫ at` (Scheduled), `deadline ⟪tickDeadline⟫ MAX`
+Read from the MIR: `aim_proposal`'s guard `tip.height.checked_add(⟪aimOffset⟫) ⟪aimHeight⟫ Some(height)`;
+`build_tick`'s tests `now ⟪tickScheduled⟫ at` (Scheduled), `deadline ⟪tickDeadline⟫ MAX`
 and `now ⟪tickRequested⟫ deadline` (Requested), `now ⟪tickIdle⟫ until` (IdleWait) and its
 `too_large` constant `⟪tickTooLarge⟫`; `request_build`'s `ready` constant `⟪requestReady⟫`;
 `on_payload_built`'s request test `⟪builtReq⟫` and its no-payload `too_large` constant `⟪builtNone⟫`;
@@ -779,6 +805,24 @@ def blankSt : St := ⟨0, .idle, false, none⟩
 
 /-- `reset_view` (bb0–bb1): `build = Build::Idle; fresh_build = None`. -/
 def resetView (s : St) : St := { s with build := .idle, fresh := false }
+
+/-- Observations at an `aim_proposal` hint from the driver. -/
+structure AimIn where
+  halted : Bool
+  tipHeight : UInt64
+  height : UInt64
+  awaiting : Bool
+  /-- The result of `propose_time` after `Pacemaker::aim`. -/
+  due : UInt64
+
+/-- The hint can retime a scheduled build of the next height. The pacemaker's timing
+history itself is outside the build-state projection. -/
+def aimProposal (i : AimIn) (s : St) : St :=
+  match s.build with
+  | .scheduled _ =>
+    if i.halted || checkedAdd i.tipHeight ⟪aimOffset⟫ ⟪aimHeight⟫ some i.height || i.awaiting then s
+    else { s with build := .scheduled i.due }
+  | _ => s
 
 /-- Observations of one `request_build()` call. -/
 structure RequestIn where
@@ -960,7 +1004,7 @@ def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
       else s
   | _ => s
 
-/-- `commit_height` (bb35–bb36): `build = Build::Idle; fresh_build = None`. -/
+/-- `commit_height` (bb34–bb35): `build = Build::Idle; fresh_build = None`. -/
 def commitClear (s : St) : St := { s with build := .idle, fresh := false }
 
 /-- `advance_to(w, _)` (bb0–bb2): `view = w; reset_view()` unless `w ⟪advanceOp⟫ view` or awaiting. -/
@@ -1062,7 +1106,7 @@ end Sumeragi.CompiledBuildStateProgram
 def render(ops, actual, advance):
     o = {}
     for name, value in ops.items():
-        o[name] = value if name in ("requestReady", "tickTooLarge", "builtNone", "readyFlag", "enterView") \
+        o[name] = value if name in ("aimOffset", "requestReady", "tickTooLarge", "builtNone", "readyFlag", "enterView") \
             else LEAN_OPS[value]
     o["advanceOp"] = LEAN_OPS[advance]
     o["writers"] = own._lean_strings(actual["writers"].splitlines())

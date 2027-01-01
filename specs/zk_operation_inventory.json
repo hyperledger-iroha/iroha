@@ -11921,7 +11921,7 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "budget_ledger.get(&record.budget_key).ok_or_else(|| { json::Error::InvalidField { field: \"world.axt_replay_ledger\"",
-     "what": "Each replay record refers to a retained permanent budget family.",
+     "what": "Each replay record refers to a budget family that is still retained.",
      "state_field": "world.axt_replay_ledger"
     },
     {
@@ -11933,7 +11933,7 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "record .validate_for_key(key) .map_err(|error| json::Error::InvalidField { field: \"world.axt_handle_budget_ledger\"",
-     "what": "Validate every permanent budget record against its key.",
+     "what": "Validate every retained budget record against its key.",
      "state_field": "world.axt_handle_budget_ledger"
     },
     {
@@ -12489,7 +12489,7 @@
      "count": 2,
      "route": "restore"
     },
-    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "restore"},
+    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 1, "route": "restore"},
     {
      "token": "restore_rebuild",
      "name": "validate_restored_game_history",
@@ -13369,7 +13369,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 9},
+    "census": {"blake2b": 9, "iroha_hash": 10},
     "native": [
      {
       "role": "governance hash scheme",

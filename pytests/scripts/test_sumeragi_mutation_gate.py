@@ -10311,6 +10311,59 @@ def test_empty_offer_requires_the_lane_worker_assertion_and_its_fixture_join():
         assert not gate.expected_test_failure(name, expected, wrong)
 
 
+def isolated_report(name, assertion, *, stdout=None, prefix="  | "):
+    """Write what libtest captures when `run_in_isolated_harness` relays a failed child."""
+    child = stdout or (
+        f"\nrunning 1 test\ntest {name} ... FAILED\n\nfailures:\n\nfailures:\n    {name}\n\n"
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19698 filtered out; finished in 8.55s\n\n"
+    )
+    quote = lambda text: "".join(f"{prefix}{line}\n" for line in text.splitlines())
+    return (
+        f"---- {name} stdout ----\n\n"
+        f"thread '{name}' (11) panicked at crates/iroha_core/src/unit_test_support.rs:240:5:\n"
+        f"{name} failed in its isolated harness\nstdout:\n{quote(child)}\n"
+        f"stderr:\n{quote('warning: `--logfile` is deprecated' + chr(10) + assertion)}\n"
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\n"
+        f"failures:\n    {name}\n\n"
+    )
+
+
+@pytest.mark.parametrize("mid", ["HC1125", "HC1126"])
+def test_early_body_kills_require_the_assertion_of_the_isolated_child(mid):
+    rule = causal_rule(mid)
+    name, = rule.tests
+    expected, = rule.causes
+    body = named_rust_function((ROOT / expected.source).read_text(), name.rsplit("::", 1)[-1])
+    assert "run_in_isolated_harness" in body and expected.cause in body
+    support = (ROOT / gate.ISOLATED_HARNESS_SOURCE).read_text()
+    assert '"{exact} failed in its isolated harness\\nstdout:\\n{}\\nstderr:\\n{}"' in support
+    assert 'writeln!(diagnostic, "  | {line}")' in support
+
+    def caught(output):
+        panics, valid = gate.captured_test_panics(output)
+        return valid and gate.expected_test_failure(name, expected, panics[name])
+
+    def panic(message=expected.cause, source=expected.source, thread=name):
+        return f"\nthread '{thread}' (12) panicked at {source}:264:9:\n{message}\n"
+
+    assert caught(isolated_report(name, panic()))
+    for wrong in ("", panic("unrelated assertion"), panic(source="crates/iroha_core/src/kura.rs"),
+                  panic(thread="another-thread"), panic() + panic(), panic() + panic("a later failure"),
+                  panic() + "\nthread 'x' panicked at an unknown place:\nno line number\n"):
+        assert not caught(isolated_report(name, wrong))
+    for stdout in (
+        f"running 1 test\ntest {name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.0s\n",
+        "running 1 test\ntest other ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.0s\n",
+        f"running 2 tests\ntest {name} ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.0s\n",
+        f"running 1 test\ntest {name} ... FAILED\n",
+    ):
+        assert not caught(isolated_report(name, panic(), stdout=stdout))
+    assert not caught(isolated_report(name, panic(), prefix="  > "))
+    relayed = isolated_report(name, panic())
+    assert not caught(relayed.replace("unit_test_support.rs", "another_support.rs"))
+    assert not caught(relayed.replace(f"{name} failed in its", "other::test failed in its"))
+
+
 def test_original_evidence_lend_requires_the_publication_worker_and_fixture_join():
     name, = causal_rule("HC919").tests
     expected, = causal_rule("HC919").causes

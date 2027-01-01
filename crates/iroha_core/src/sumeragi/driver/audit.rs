@@ -16,10 +16,11 @@
 //! - `sumeragi global proposal attempt` (DEBUG) records one builder call, including
 //!   refusals. A local attempt has no certified identity or signing authority.
 //!
-//! The fields are stable; hashes and keys are lowercase hex. `signed` lists what the record
-//! says its key signed at `height` (`-` when nothing), comma-separated:
+//! Hashes and keys are lowercase hex. `signed` lists the durable signing state at
+//! `height` (`-` when empty), comma-separated:
 //!
-//! - `proposal:<view>:<block>`: the last proposal;
+//! - `reserved_proposal:<view>:<block>` for an unsigned proposal reservation, or
+//!   `proposal:<view>:<block>` once the record also holds the signature;
 //! - `prepare:<view>:<block>:<result>`: the last Prepare with persisted signature bytes;
 //!   an unsigned reservation is not a signed vote;
 //! - `lock:<view>:<block>:<result>`: the lock, which also records every Commit
@@ -328,10 +329,14 @@ impl fmt::Display for Signed<'_> {
         let record = self.0;
         let mut entries: Vec<String> = Vec::with_capacity(4);
         if let Some(proposal) = &record.proposal {
-            entries.push(format!(
-                "proposal:{}:{}",
-                proposal.view, proposal.block_hash
-            ));
+            let kind = if record.proposal_signature.is_some()
+                || cfg!(all(test, sumeragi_core_mutation = "HC1127"))
+            {
+                "proposal"
+            } else {
+                "reserved_proposal"
+            };
+            entries.push(format!("{kind}:{}:{}", proposal.view, proposal.block_hash));
         }
         if let Some(vote) = &record.prepare
             && record.prepare_signature.is_some()
@@ -501,13 +506,28 @@ mod tests {
             exclusion: None,
             justify: None,
         });
+        let signer = iroha_sumeragi::testing::FakeSigner::with_key(record.key.clone(), None);
+        let attachments =
+            iroha_sumeragi::preimage::att_digest(&FakeCrypto::new(), None, None, None);
+        record.proposal_signature = Some(
+            signer
+                .sign(&iroha_sumeragi::preimage::prop_preimage(
+                    &record.instance,
+                    &record.epoch,
+                    record.height,
+                    1,
+                    &Hash32([0xb1; 32]),
+                    &attachments,
+                ))
+                .unwrap(),
+        );
         record.prepare = Some(RecordedVote {
             view: 1,
             block_hash: Hash32([0xb1; 32]),
             result: Hash32([0xc1; 32]),
         });
         record.prepare_signature = Some(
-            iroha_sumeragi::testing::FakeSigner::with_key(record.key.clone(), None)
+            signer
                 .sign(&iroha_sumeragi::preimage::vote_preimage(
                     VoteKind::Prepare,
                     &record.instance,
@@ -550,6 +570,33 @@ mod tests {
     fn signed_of_a_fresh_record_is_a_dash() {
         let record = SafetyRecord::fresh(INSTANCE, TEST_EPOCH.id, key(), 3, None);
         assert_eq!(Signed(&record).to_string(), "-");
+    }
+
+    #[test]
+    fn durable_proposal_distinguishes_reservation_from_signature() {
+        let mut record = signed_record();
+        assert!(record.proposal_signature_verifies(&FakeCrypto::new()));
+        record.prepare = None;
+        record.prepare_signature = None;
+        record.lock = None;
+        record.timeout = None;
+        let signature = record.proposal_signature.take().unwrap();
+        let lines = Capture::lines(|| {
+            record_durable(&record);
+            record.proposal_signature = Some(signature);
+            record_durable(&record);
+        });
+        assert_eq!(lines.len(), 2);
+        let block = hex32(0xb1);
+        assert_eq!(
+            lines[0].field("signed"),
+            Some(format!("reserved_proposal:1:{block}").as_str()),
+            "an unsigned durable proposal must remain a reservation in the audit"
+        );
+        assert_eq!(
+            lines[1].field("signed"),
+            Some(format!("proposal:1:{block}").as_str())
+        );
     }
 
     #[test]

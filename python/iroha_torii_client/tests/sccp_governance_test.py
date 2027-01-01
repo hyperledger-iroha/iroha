@@ -15,7 +15,8 @@ from iroha_torii_client.governance_proposals import GovernanceProposalKind
 from sumeragi_exact_json_test_support import RecordingSession
 
 TON_NETWORKS = ("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
-NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet")
+SOLANA = "solana_mainnet"
+NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", SOLANA)
 SAFE_MAX = (1 << 53) - 1
 # Expected subjects follow the Rust SccpGovernanceActionV1::subject inventory.
 SUBJECTS = {
@@ -91,6 +92,15 @@ def action_payload(action, name="bsc_mainnet"):
                     },
                 },
             }
+        if name == SOLANA:
+            deployment = {
+                "family": "solana",
+                "deployment": {
+                    "program": [2] * 32,
+                    "route": [1] * 32,
+                    "program_hash": [0] * 32,
+                },
+            }
         return {
             **key,
             "revision": 1,
@@ -110,7 +120,7 @@ def action_payload(action, name="bsc_mainnet"):
             "params": {
                 **key,
                 "ws_bound_ms": 0 if name in TON_NETWORKS else 1,
-                "checkpoint_stride": 0 if name in TON_NETWORKS else 1,
+                "checkpoint_stride": 0 if name in (*TON_NETWORKS, SOLANA) else 1,
                 "set_retention_ms": 1,
                 "checkpoint_prune_after_ms": 1,
                 **{
@@ -464,7 +474,7 @@ def test_kusd_route_has_its_own_subjects_and_no_light_client(action):
 def test_registration_and_light_client_network_boundaries(name):
     value = fixture("register_route", name)
     body = value["payload"]["proposal"]["actions"][0]["payload"]
-    cap = (1 << (96 if name in TON_NETWORKS else 128)) - 1
+    cap = (1 << (96 if name in TON_NETWORKS else 64 if name == SOLANA else 128)) - 1
     body["max_wrapped_supply"] = str(cap)
     body["revision"] = (1 << 32) - 1
     for field in ("generation", "start_height", "until_ms"):
@@ -481,6 +491,45 @@ def test_registration_and_light_client_network_boundaries(name):
     body["bootstrap"]["bytes"] = base64.b64encode(bytes(1_048_577)).decode("ascii")
     with pytest.raises(TypeError):
         read(value)
+
+
+def test_solana_follows_the_rules_of_the_attested_network():
+    value = fixture("register_route", SOLANA)
+    body = value["payload"]["proposal"]["actions"][0]["payload"]
+    read(value)
+    for field, invalid in (
+        ("program", [0] * 32),
+        ("route", [0] * 32),
+        ("route", [2] * 32),
+        ("program_hash", [0] * 31),
+    ):
+        changed = copy.deepcopy(value)
+        deployed = changed["payload"]["proposal"]["actions"][0]["payload"]["deployment"]
+        deployed["deployment"][field] = invalid
+        with pytest.raises(TypeError):
+            read(changed)
+    for other in ("bsc_mainnet", "ton_mainnet"):
+        body["deployment"] = action_payload("register_route", other)["deployment"]
+        with pytest.raises(TypeError, match="family must match"):
+            read(value)
+    # Its light client starts with a profile that Parliament activates and keeps no checkpoints.
+    value = fixture("activate_light_client_profile", SOLANA)
+    body = value["payload"]["proposal"]["actions"][0]["payload"]
+    body["version"] = 1
+    read(value)
+    body["version"] = 0
+    with pytest.raises(TypeError):
+        read(value)
+    with pytest.raises(TypeError, match="EVM network"):
+        read(fixture("install_trusted_checkpoint", SOLANA))
+    value = fixture("initialize_light_client", SOLANA)
+    params = value["payload"]["proposal"]["actions"][0]["payload"]["params"]
+    for field, invalid in (("ws_bound_ms", 0), ("checkpoint_stride", 1)):
+        saved, params[field] = params[field], invalid
+        with pytest.raises(TypeError):
+            read(value)
+        params[field] = saved
+    read(value)
 
 
 def test_ton_code_depth_and_derived_light_client_fields():

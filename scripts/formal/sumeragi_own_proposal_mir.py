@@ -489,39 +489,38 @@ bb24: goto -> bb11;""",
 bb0: _4 = no_retag copy (_1.0: &std::collections::BTreeMap<types::Hash32, availability::artifact::custody::AvailableBody>); _3 = &Qc.block_hash; _0 = BTreeMap::<Hash32, AvailableBody>::get::<Hash32>(copy _4, copy _3) => bb1;
 bb1: return;""",
     'authoring': """()
-bb0: _69 = const false; _68 = const false; _67 = const false; _66 = const false; _65 = const false; _69 = const true; _8 = &(*_1); _7 = propose::<impl Core>::leader_eligible(move _8) => bb1;
-bb1: _9 = discriminant(_7); switchInt(move _9) -> [1: bb2, 0: bb3, otherwise: bb43];
+bb0: _68 = const false; _67 = const false; _66 = const false; _65 = const false; _64 = const false; _68 = const true; _8 = &(*_1); _7 = propose::<impl Core>::leader_eligible(move _8) => bb1;
+bb1: _9 = discriminant(_7); switchInt(move _9) -> [1: bb2, 0: bb3, otherwise: bb42];
 bb2: _6 = copy ((_7 as Some).0: machine::Me); _12 = copy Core.view; _11 = @authoringZero(move _12, const 0_u64); switchInt(move _11) -> [0: bb5, otherwise: bb4];
-bb3: _5 = Build::Idle; Core.build = move _5; goto -> bb27;
-bb4: _68 = const true; _10 = @Option::<TimeoutCert>::None; goto -> bb12;
+bb3: _5 = Build::Idle; Core.build = move _5; goto -> bb26;
+bb4: _67 = const true; _10 = @Option::<TimeoutCert>::None; goto -> bb12;
 bb5: _14 = &Core.high_tc; _13 = <@Option<TimeoutCert> as Clone>::clone(move _14) => bb6;
-bb6: _65 = const true; _15 = discriminant(_13); switchInt(move _15) -> [1: bb8, 0: bb7, otherwise: bb43];
-bb7: _70 = discriminant(_13); switchInt(move _70) -> [1: bb31, 0: bb26, otherwise: bb43];
+bb6: _64 = const true; _15 = discriminant(_13); switchInt(move _15) -> [1: bb8, 0: bb7, otherwise: bb42];
+bb7: _69 = discriminant(_13); switchInt(move _69) -> [1: bb30, 0: bb25, otherwise: bb42];
 bb8: _17 = &((_13 as Some).0: message::TimeoutCert); _21 = copy TimeoutCert.view; _20 = core::num::<impl u64>::checked_add(move _21, const @authoringOffset_u64) => bb9;
 bb9: _19 = &_20; _24 = copy Core.view; _23 = @Option::<u64>::Some(move _24); _22 = &_23; _18 = <@Option<u64> as PartialEq>::@authoringEq(move _19, move _22) => bb10;
 bb10: switchInt(move _18) -> [0: bb7, otherwise: bb11];
-bb11: _65 = const false; _16 = move ((_13 as Some).0: message::TimeoutCert); _68 = const true; _10 = @Option::<TimeoutCert>::Some(copy _16); _65 = const false; goto -> bb12;
-bb12: _26 = copy Core.instance; _63 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _71 = copy (_63.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _73 = copy _71 as *const () (PtrToPtr); _74 = copy _73 as usize (Transmute); _75 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _76 = BitAnd(copy _74, copy _75); _77 = Eq(copy _76, const 0_usize); assert(copy _77, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _74) success bb41;
-bb13: _32 = payload_hash(copy _33, copy _34) => bb14;
-bb14: _40 = &_3; _39 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _40) => bb15;
-bb15: _38 = PtrMetadata(copy _39); _37 = <u32 as TryFrom<usize>>::try_from(move _38) => bb16;
-bb16: _36 = std::result::Result::<u32, TryFromIntError>::unwrap_or(move _37, const core::num::<impl u32>::MAX) => bb17;
-bb17: _41 = copy Me.index; _43 = &Core.topo; _44 = &(Core.cfg.1: types::Committee); _45 = copy Core.view; _42 = Topology::skipped_leader_keys(move _43, copy _44, move _45) => bb18;
-bb18: _46 = copy (*_4); _67 = const true; _25 = BlockHeader { instance: move _26, epoch: move _27, height: move _28, origin_view: move _29, parent_hash: move _30, parent_result: move _31, payload_hash: move _32, availability_digest: const types::Hash32::ZERO, payload_len: move _36, proposer: move _41, skipped_leaders: move _42, control_witness: move _46 }; _50 = &_25; _49 = <BlockHeader as Clone>::clone(move _50) => bb19;
-bb19: _68 = const false; _51 = move _10; _48 = (move _49, move _51); _66 = const true; _47 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::Some(move _48); _54 = &mut Core.fresh_build; _53 = @Option::<FreshBuild>::as_mut(move _54) => bb20;
-bb20: _55 = const "original source retained"; _52 = @Option::<&mut FreshBuild>::expect(move _53, move _55) => bb21;
-bb21: drop(FreshBuild.authoring) => bb22;
-bb22: _66 = const false; FreshBuild.authoring = move _47; _66 = const false; _57 = &mut Core.out; _60 = &Core.cfg; _59 = <HeightConfig as Clone>::clone(move _60) => bb24;
-bb24: _67 = const false; _61 = move _25; _69 = const false; _62 = move _3; _58 = Action::AuthorPayload { req: copy _2, config: move _59, header: move _61, payload: move _62 }; _56 = @Vec::<Action>::push(move _57, move _58) => bb25;
-bb25: _67 = const false; _68 = const false; goto -> bb28;
-bb26: _65 = const false; _68 = const false; goto -> bb27;
-bb27: drop(_3) => bb28;
-bb28: return;
-bb31: switchInt(copy _65) -> [0: bb26, otherwise: bb32];
-bb32: drop(((_13 as Some).0: message::TimeoutCert)) => bb26;
-bb41: _78 = copy _71 as *const () (PtrToPtr); _79 = copy _78 as usize (Transmute); _80 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _81 = Eq(copy _79, const 0_usize); _82 = BitAnd(copy _81, copy _80); _83 = Not(copy _82); assert(copy _83, "null pointer dereference occurred") success bb42;
-bb42: _27 = copy ((*_71).1: types::EpochId); _28 = copy Core.height; _29 = copy Core.view; _30 = copy (Core.tip.1: types::Hash32); _31 = copy (Core.tip.2: types::Hash32); _64 = no_retag copy Core.crypto; _72 = copy (_64.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _33 = &(*_72); _35 = &_3; _34 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _35) => bb13;
-bb43: unreachable;""",
+bb11: _64 = const false; _16 = move ((_13 as Some).0: message::TimeoutCert); _67 = const true; _10 = @Option::<TimeoutCert>::Some(copy _16); _64 = const false; goto -> bb12;
+bb12: _26 = copy Core.instance; _62 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _70 = copy (_62.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _72 = copy _70 as *const () (PtrToPtr); _73 = copy _72 as usize (Transmute); _74 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _75 = BitAnd(copy _73, copy _74); _76 = Eq(copy _75, const 0_usize); assert(copy _76, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _73) success bb40;
+bb13: _39 = &_3; _38 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _39) => bb14;
+bb14: _37 = PtrMetadata(copy _38); _36 = <u32 as TryFrom<usize>>::try_from(move _37) => bb15;
+bb15: _35 = std::result::Result::<u32, TryFromIntError>::unwrap_or(move _36, const core::num::<impl u32>::MAX) => bb16;
+bb16: _40 = copy Me.index; _42 = &Core.topo; _43 = &(Core.cfg.1: types::Committee); _44 = copy Core.view; _41 = Topology::skipped_leader_keys(move _42, copy _43, move _44) => bb17;
+bb17: _45 = copy (*_4); _66 = const true; _25 = BlockHeader { instance: move _26, epoch: move _27, height: move _28, origin_view: move _29, parent_hash: move _30, parent_result: move _31, payload_hash: move _32, availability_digest: const types::Hash32::ZERO, payload_len: move _35, proposer: move _40, skipped_leaders: move _41, control_witness: move _45 }; _49 = &_25; _48 = <BlockHeader as Clone>::clone(move _49) => bb18;
+bb18: _67 = const false; _50 = move _10; _47 = (move _48, move _50); _65 = const true; _46 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::Some(move _47); _53 = &mut Core.fresh_build; _52 = @Option::<FreshBuild>::as_mut(move _53) => bb19;
+bb19: _54 = const "original source retained"; _51 = @Option::<&mut FreshBuild>::expect(move _52, move _54) => bb20;
+bb20: drop(FreshBuild.authoring) => bb21;
+bb21: _65 = const false; FreshBuild.authoring = move _46; _65 = const false; _56 = &mut Core.out; _59 = &Core.cfg; _58 = <HeightConfig as Clone>::clone(move _59) => bb23;
+bb23: _66 = const false; _60 = move _25; _68 = const false; _61 = move _3; _57 = Action::AuthorPayload { req: copy _2, config: move _58, header: move _60, payload: move _61 }; _55 = @Vec::<Action>::push(move _56, move _57) => bb24;
+bb24: _66 = const false; _67 = const false; goto -> bb27;
+bb25: _64 = const false; _67 = const false; goto -> bb26;
+bb26: drop(_3) => bb27;
+bb27: return;
+bb30: switchInt(copy _64) -> [0: bb25, otherwise: bb31];
+bb31: drop(((_13 as Some).0: message::TimeoutCert)) => bb25;
+bb40: _77 = copy _70 as *const () (PtrToPtr); _78 = copy _77 as usize (Transmute); _79 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _80 = Eq(copy _78, const 0_usize); _81 = BitAnd(copy _80, copy _79); _82 = Not(copy _81); assert(copy _82, "null pointer dereference occurred") success bb41;
+bb41: _27 = copy ((*_70).1: types::EpochId); _28 = copy Core.height; _29 = copy Core.view; _30 = copy (Core.tip.1: types::Hash32); _31 = copy (Core.tip.2: types::Hash32); _63 = no_retag copy Core.crypto; _71 = copy (_63.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _33 = &(*_71); _34 = &_3; _32 = <dyn crypto::Crypto as crypto::Crypto>::hash_payload(move _33, copy _34) => bb13;
+bb42: unreachable;""",
     'authored': """()
 bb0: _110 = const false; _109 = const false; _108 = const false; _110 = const true; _4 = copy Core.awaiting; switchInt(move _4) -> [0: bb1, otherwise: bb72];
 bb1: _8 = &(*_1); _7 = propose::<impl Core>::leader_eligible(move _8) => bb2;
@@ -831,6 +830,7 @@ timeout.rs::advance_to | propose(copy _)
 timers.rs::rebroadcast | resend_recorded_proposal(copy _)""",
     'stateWriters': """proposal.rs::try_prepare | _ = &mut Core.safety;
 propose.rs::propose | Core.build = move _;
+propose.rs::aim_proposal | Core.build = move _;
 propose.rs::request_build | Core.build = move _;
 propose.rs::request_build | Core.fresh_build = move _;
 propose.rs::request_build | Core.fresh_build = move _;

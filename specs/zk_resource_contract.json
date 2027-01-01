@@ -27589,15 +27589,13 @@
         ]
       },
       {
-        "reason": "SCCP product record shapes: canonical Taira account bytes and the exclusive 2^96 TON amount value bound. An amount value is not a byte, count or work ceiling. The transfer/control leaf and payload limits have moved to the native read owner and are classified there. This census does not certify SCCP validation or custody.",
+        "reason": "SCCP product record shape: canonical Taira account bytes. The transfer/control leaf and payload limits have moved to the native read owner and are classified there. This census does not certify SCCP validation or custody.",
         "path": "crates/iroha_sccp/src/v1/constants.rs",
         "symbols": [
-          "MAX_TAIRA_ACCOUNT_BYTES",
-          "TON_AMOUNT_BOUND"
+          "MAX_TAIRA_ACCOUNT_BYTES"
         ],
         "exprs": {
-          "MAX_TAIRA_ACCOUNT_BYTES": "1024",
-          "TON_AMOUNT_BOUND": "1 << 96"
+          "MAX_TAIRA_ACCOUNT_BYTES": "1024"
         }
       },
       {
@@ -29030,6 +29028,30 @@
         }
       },
       {
+        "reason": "AXT spend issuance runs outside consensus, on the operator's node and the issuer's machine, and its output enters the chain only through an ordinary signed transaction. The frame ceiling bounds the bundle and unsigned issuance files these commands read and write. The source ceilings bound one read of the node's own certified block: the entry ceiling equals the finalized-transaction count of an AXT witness, which a constant assertion checks, and the manifest holds only counts and digests. One source call may be issued as at most two spends, the pair an anchored redemption accepts. A redeemed proof and its spend keep their listed ceilings (proof.axt_proof_blob_max_payload_bytes and transaction.max_tx_bytes), so no value here enlarges what validators accept.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/fastpq/axt_issuance.rs",
+            "symbols": [
+              "MAX_AXT_ISSUANCE_FRAME_BYTES_V1",
+              "MAX_SOURCE_WRITES",
+              "MAX_SOURCE_WRITE_BYTES",
+              "MAX_SOURCE_ENTRIES",
+              "MAX_SOURCE_MANIFEST_BYTES",
+              "MAX_TRANSFERS"
+            ],
+            "exprs": {
+              "MAX_AXT_ISSUANCE_FRAME_BYTES_V1": "8 * 1024 * 1024",
+              "MAX_SOURCE_WRITES": "1 << 20",
+              "MAX_SOURCE_WRITE_BYTES": "256 * 1024 * 1024",
+              "MAX_SOURCE_ENTRIES": "65_536",
+              "MAX_SOURCE_MANIFEST_BYTES": "4 * 1024",
+              "MAX_TRANSFERS": "2"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Nexus/AMX context projection: the 1 MiB cap bounds the canonical policy-context preimage, while the other limit-named constants are string field tags, not numeric limits. The committed policy fields have their own listed owners and this context does not enlarge any carrier allowance.",
         "files": [
           {
@@ -29092,20 +29114,6 @@
         ]
       },
       {
-        "reason": "The genesis profile version is a format discriminator with value 1, not a resource limit.",
-        "files": [
-          {
-            "path": "crates/iroha_data_model/src/sccp/light_client.rs",
-            "symbols": [
-              "SCCP_LC_GENESIS_PROFILE_VERSION_V1"
-            ],
-            "exprs": {
-              "SCCP_LC_GENESIS_PROFILE_VERSION_V1": "1"
-            }
-          }
-        ]
-      },
-      {
         "reason": "SCCP protocol time windows and the fixed exempt-quota value: these constrain committed protocol policy values, not signed-carrier bytes or generic proof work. Per-transaction and per-block SCCP verifier work limits are separate listed bounds.",
         "files": [
           {
@@ -29134,7 +29142,7 @@
               "SCCP_MIN_EPOCH_MS_V1": "3_600_000",
               "SCCP_MIN_HEARTBEAT_MS_V1": "3_600_000",
               "SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1": "86_400_000",
-              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "2 + super::registry::SCCP_SOURCE_CHAINS_V1.len() as u32",
+              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "{ let chains = super::registry::SCCP_SOURCE_CHAINS_V1; let (mut quotas, mut index) = (2, 0); while index < chains.len() { if !chains[index].is_attested() { quotas += 1; } index += 1; } quotas }",
               "SCCP_MIN_FAST_PAUSE_SEAT_ACCEPT_WINDOW_MS_V1": "600_000",
               "SCCP_MIN_FAST_PAUSE_ENDORSE_WINDOW_MS_V1": "300_000",
               "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1": "86_400_000",
@@ -30896,16 +30904,6 @@
         }
       },
       {
-        "path": "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs",
-        "reason": "Each SCCP source network has checkpoint and validator-set cursors. This count divides the fixed pruning budget among them.",
-        "symbols": [
-          "STREAMS"
-        ],
-        "exprs": {
-          "STREAMS": "2 * SCCP_LC_PROFILE_NETWORKS_V1.len()"
-        }
-      },
-      {
         "reason": "Milliseconds per day for economic windows, daily limits and offline test vectors. This unit conversion does not constrain proof or carrier size.",
         "files": [
           {
@@ -31843,17 +31841,8 @@
         ]
       },
       {
-        "reason": "Durations. The clock skew that Torii's data-availability ingest allows between a publisher's Taikai issue time and its own queue time, and how long the payload worker keeps a response to a peer whose transport admits none of its frames. The requester repeats an unanswered request on its own timer, and the submitter may sign a manifest with a correct time. A time window is not a byte, count or work bound.",
+        "reason": "The payload worker drops a response when the peer's transport admits no frame for this long. The requester retries on its own timer. This duration controls local scheduling.",
         "files": [
-          {
-            "path": "crates/iroha_torii/src/da/ingest.rs",
-            "symbols": [
-              "ISSUE_TIME_SKEW_SECS"
-            ],
-            "exprs": {
-              "ISSUE_TIME_SKEW_SECS": "5 * 60"
-            }
-          },
           {
             "path": "crates/iroha_core/src/sumeragi/driver/payload_worker.rs",
             "symbols": [
@@ -31952,6 +31941,18 @@
         ],
         "exprs": {
           "ANSWERS": "256"
+        }
+      },
+      {
+        "path": "crates/iroha_torii/src/sccp/solana/service.rs",
+        "reason": "The body of a request for a Solana attestation names one address or one time, and a peer answers with one signature or a reason. A longer message is refused before it is read. Neither is a transaction, a proof or a block, so these two sizes decide neither admission nor validity.",
+        "symbols": [
+          "MAX_REQUEST_BYTES",
+          "MAX_SHARE_BYTES"
+        ],
+        "exprs": {
+          "MAX_REQUEST_BYTES": "1024",
+          "MAX_SHARE_BYTES": "4 * 1024"
         }
       }
     ],
@@ -32202,6 +32203,12 @@
               "path": "crates/iroha_torii/src/lib_iso_native_payment.rs",
               "sites": {
                 "*height >= 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/kura/early_body.rs",
+              "sites": {
+                "height < 2": 1
               }
             },
             {
@@ -32766,17 +32773,6 @@
                 "cut.tip.height() < 2": 1,
                 "tip.height() >= 2": 1,
                 "tip.height() < 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "SCCP snapshot restoration checks early payouts against one tenth of the route's maximum wrapped supply. This is an economic allowance in asset units.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/state/sccp_snapshot_state.rs",
-              "sites": {
-                "used > cap / 10": 1
               }
             }
           ]
@@ -35405,12 +35401,6 @@
               "sites": {
                 "height >= chain.height() + 2": 1
               }
-            },
-            {
-              "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary/positive.rs",
-              "sites": {
-                "(1..=2).contains(&pairs)": 1
-              }
             }
           ]
         },
@@ -37375,12 +37365,12 @@
           ]
         },
         {
-          "reason": "Kura writes the retained execution result directly only when the size hint fits the archive cap and half the executed block wire bound, which leaves room for one doubling. A larger hint returns no retained frame, and the ordinary canonical writer encodes the same block. The written payload is measured against the archive cap again, and the append keeps its wire and disk limits.",
+          "reason": "Kura writes the retained execution result directly only when the size hint fits the archive cap and half the executed block wire bound, which leaves room for one doubling. A larger hint returns no retained frame, and the ordinary canonical writer encodes the same block. A body written before its certificate is finished only within the same two limits. Otherwise the append writes the whole frame. The written payload is measured against the archive cap again, and the append keeps its wire and disk limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/kura/retained_result.rs",
               "sites": {
-                "hint as u64 > MAX_EXECUTED_BLOCK_WIRE_BYTES / 2": 1
+                "len as u64 <= MAX_EXECUTED_BLOCK_WIRE_BYTES / 2": 1
               }
             }
           ]

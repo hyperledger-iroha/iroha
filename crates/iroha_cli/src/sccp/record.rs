@@ -337,6 +337,13 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
                 margin,
             )?
         }
+        SccpDeploymentV1::Solana(deployment) => solana::SolanaDestination::connect(
+            &context.sccp_config()?,
+            &args.rpc_url,
+            &deployment,
+            destination,
+        )?
+        .record_preflight(&client, &original, revision, &parameters, current, margin)?,
         SccpDeploymentV1::Ton(deployment) => {
             original.verify_registered_ton_minter(network, revision, |height| {
                 client.client().get_sumeragi_finality_proof(

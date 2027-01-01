@@ -125,7 +125,7 @@ fn builder(operator: &AccountId, genesis: Genesis) -> Result<NetworkBuilder> {
         });
     if genesis != Genesis::WithoutFoundation {
         network = network.with_genesis_instruction(SetParameter::new(Parameter::Custom(
-            iroha_core::runtime::catalog::sccp_genesis_parameter_v1()?,
+            iroha_core::runtime::catalog::sccp_solana_genesis_parameter_v1()?,
         )));
     }
     if genesis == Genesis::WithoutOperator {

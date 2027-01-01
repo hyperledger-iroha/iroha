@@ -40,6 +40,7 @@ fn advances() -> Vec<SccpLcAdvanceV1> {
                 SccpLcAdvanceV1::Ton(advance) | SccpLcAdvanceV1::TonTestnet(advance) => {
                     advance.hops.extend_from_within(..);
                 }
+                SccpLcAdvanceV1::Solana(advance) => advance.seconds *= 2,
                 SccpLcAdvanceV1::Backfill { segment } => {
                     *segment = SccpLcSegmentV1::Bsc(BscHeaderSegmentV1 {
                         headers: headers(&[3, 0, 200]),
@@ -157,6 +158,17 @@ fn proofs() -> Vec<SccpSourceProofV1> {
             values.push(SccpSourceProofV1::TonTestnet(proof));
         }
     }
+    values.push(SccpSourceProofV1::Solana(
+        crate::solana::proof::SolanaSourceProofV1 {
+            program: [1; 32],
+            record: vec![2; 300],
+            attestation: crate::solana::attestation::SolanaAttestationV1 {
+                generation: 3,
+                signers: 7,
+                signature: [4; 96],
+            },
+        },
+    ));
     values
 }
 
@@ -205,7 +217,7 @@ fn advances_ask_for_the_work_of_the_decoded_value() {
 #[test]
 fn source_proofs_ask_for_the_work_of_the_decoded_value() {
     let proofs = proofs();
-    assert_eq!(proofs.len(), 16);
+    assert_eq!(proofs.len(), 17);
     for value in proofs {
         let bytes = value.to_bytes().expect("bounded");
         assert_eq!(source_proof(&bytes), value.work(bytes.len()), "{value:?}");

@@ -396,11 +396,15 @@ MODELS = {
         ),
     },
     "Sumeragi.AvailabilityReturn": {
+        **PAYLOAD_HASH,
+        "preimage": PAYLOAD_PREIMAGE,
         "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
             "fn chunk_range(", "fn row_bytes(", "fn stripe_range(", "fn reconstruct_with_backend(",
         ),
         "crates/iroha_sumeragi/src/availability/artifact/custody.rs": ("fn reconstruct(",),
-        "crates/iroha_sumeragi/src/availability/artifact.rs": ("fn check_payload(",),
+        "crates/iroha_sumeragi/src/availability/artifact.rs": (
+            *ORDERED_ROWS, "fn check_codeword(", "fn check_payload(", "impl HashedPayload<'_> {",
+        ),
     },
     "Sumeragi.AvailabilityFieldDecoder": {
         "crates/iroha_primitives/src/erasure/rs16.rs": ("fn interpolation_row(",),
@@ -566,6 +570,7 @@ MODELS = {
         ),
     },
     "Sumeragi.LaneSafety": {
+        "crates/iroha_core/src/tx.rs": ("fn regate(",),
         "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
             "fn merge_window_closed(",
             "fn load(", "fn expand_from_view<", "fn own_input_covered(",
@@ -815,7 +820,7 @@ MODELS = {
         "types": ("pub struct Hash32(", "pub struct EpochId {", "pub struct EpochConfig {"),
     },
     "Sumeragi.CompiledOwnProposal": {
-        "machine/propose": ("fn leader_eligible(", "fn propose(", "fn request_build(",
+        "machine/propose": ("fn leader_eligible(", "fn propose(", "fn aim_proposal(", "fn request_build(",
                             "fn request_authoring(", "fn on_payload_authored(", "fn propose_block(",
                             "fn send_proposal(", "fn resend_recorded_proposal(", "fn try_repropose("),
         "machine/proposal": ("fn accept_proposal(", "fn put_body("),
@@ -868,7 +873,7 @@ MODELS = {
         "machine/mod": ("fn n(&self) -> usize {",),
     },
     "Sumeragi.CompiledBuildState": {
-        "machine/propose": ("fn request_build(", "fn build_tick(", "fn on_payload_built(",
+        "machine/propose": ("fn aim_proposal(", "fn request_build(", "fn build_tick(", "fn on_payload_built(",
                             "fn wait_for_work(", "fn on_control_witness_built(",
                             "fn on_payload_authored(",
                             "fn on_payload_ready(", "fn propose_block("),

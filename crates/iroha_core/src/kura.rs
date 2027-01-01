@@ -6,6 +6,7 @@ mod block_hash_range;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 mod certificate_corruption_test_support;
 pub(crate) mod checkpoint_prefix;
+mod early_body;
 mod fastpq_artifact_store;
 pub(crate) mod history_checkpoints;
 mod journal_scan;
@@ -341,6 +342,8 @@ pub struct Kura {
     transaction_entrypoint_index: ResidentMutex<TransactionEntrypointIndex>,
     /// Strict decoder inputs for recurring parent reads. This never authenticates a slot.
     pub(crate) parent_frames: iroha_data_model::sumeragi_finality::ParentWireCache,
+    /// The helper that writes a large executed body before its certificate.
+    early_bodies: early_body::EarlyBodies,
     /// Authenticated native identities of checkpoint heights for off-chain
     /// history reads; node-local and never consensus authority.
     history_checkpoints: history_checkpoints::HistoryCheckpoints,
@@ -1725,6 +1728,7 @@ impl Kura {
                 &resource_inventory,
             ),
             parent_frames: Default::default(),
+            early_bodies: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::new(
                 config.history_checkpoint_cache_capacity.get(),
             ),
@@ -1963,6 +1967,7 @@ impl Kura {
                 &resource_inventory,
             ),
             parent_frames: Default::default(),
+            early_bodies: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::default(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
@@ -5349,6 +5354,9 @@ impl Kura {
                 drop(prune_guard);
             }
             if should_exit {
+                if let Err(error) = kura.abandon_early_body() {
+                    warn!(?error, "could not remove an unused block body on shutdown");
+                }
                 let _prune_guard = kura.prune_lock.lock();
                 if kura.prune_recovery_is_required() {
                     error!("Kura writer stopped because canonical prune recovery requires restart");
@@ -6498,7 +6506,7 @@ impl Kura {
     ) -> Result<u64> {
         let reusable = proposal.as_ref().is_some_and(|p| p.covers(block));
         let wire = AppendProposal::encode(proposal.as_deref_mut(), block)?;
-        let frame_len = u64::try_from(wire.as_framed().len())?;
+        let frame_len = wire.frame_len();
         if let Some(proposal) = proposal {
             proposal.budgeted = reusable.then_some(wire);
         }
@@ -6949,7 +6957,8 @@ impl Kura {
             let last = block_store.read_block_index(persisted as u64 - 1)?;
             last.start.saturating_add(last.length)
         };
-        let data_file_len = block_store.data_file_len()?;
+        // An early body waits for its append, which counts the whole frame itself.
+        let data_file_len = block_store.published_data_len()?;
         let index_file_len = block_store.index_file_len()?;
         let hashes_file_len = block_store.hashes_file_len()?;
         let indexed_index_len = persisted_u64.saturating_mul(BlockIndex::SIZE);
@@ -6980,12 +6989,19 @@ impl Kura {
         let mut measured = proposal.as_mut().map(|p| AppendProposal {
             compared: p.compared,
             result: p.result.take(),
+            opening: p.opening,
             budgeted: None,
         });
         self.ensure_disk_usage_initialized()?;
         let (persisted_count, unindexed_bytes) = self.persisted_count_and_unindexed_bytes()?;
         let pending = self.pending_block_bytes(persisted_count, unindexed_bytes)?;
-        let used = self.kura_total_disk_usage_bytes()?;
+        // The requirement below counts the frame of an early body again. The writer lock keeps
+        // another execution of this height from adding bytes between the two readings.
+        let used = {
+            let _writer = self.lock_block_store_for_write();
+            self.kura_total_disk_usage_bytes()?
+                .saturating_sub(self.early_tail_bytes()?)
+        };
         let required = [
             pending,
             self.membership_storage.pending_bytes(),
@@ -7021,6 +7037,8 @@ impl Kura {
         }
         if let (Some(proposal), Some(measured)) = (proposal, measured) {
             proposal.budgeted = measured.budgeted;
+            // Kept only behind an early body, in case the journal needs the whole frame.
+            proposal.result = measured.result;
         }
         Ok(())
     }
@@ -8173,6 +8191,9 @@ impl BlockStore {
             checkpoint_prefix: None,
             commit_marker_count: 0,
             commit_marker_pending: None,
+            early_body: None,
+            #[cfg(any(test, feature = "iroha-core-tests"))]
+            early_bodies_finished: 0,
             journal_sync_failed: false,
             deferred_da_recovery_fault: None,
             #[cfg(test)]
@@ -8187,6 +8208,8 @@ impl BlockStore {
             crash_next_da_rewrite_after_marker: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_journal_sync: None,
+            #[cfg(test)]
+            fail_next_early_write: false,
             #[cfg(test)]
             fail_next_commit_marker_write: AtomicBool::new(false),
             #[cfg(test)]
@@ -10399,6 +10422,7 @@ impl BlockStore {
         self.data_file = None;
         self.index_file = None;
         self.hashes_file = None;
+        self.early_body = None;
         self.invalidate_data_mmap();
     }
     fn next_fsync_wait(&self) -> Option<Duration> {
@@ -10607,8 +10631,9 @@ impl BlockStore {
             }
         }
     }
-    /// Return the length of the data file, with a mapping that covers a read ending at
-    /// `end` whenever the file does and the platform grants one.
+    /// Return the readable length of the data file, with a mapping that covers a read ending
+    /// at `end` whenever the file does and the platform grants one. An early body is not
+    /// readable and never mapped, so writing it leaves every kept mapping valid.
     ///
     /// A mapping is kept while the file is at least as long as the mapping and the read
     /// ends inside it. Every writer that changes or cuts bytes below the mapped length
@@ -10617,7 +10642,7 @@ impl BlockStore {
     /// is not an error: the caller then reads the requested range from the file.
     fn ensure_data_mmap(&mut self, end: u64) -> Result<u64> {
         self.ensure_data_file_present()?;
-        let len = self.data_file_len()?;
+        let len = self.published_data_len()?;
         if len == 0 {
             self.invalidate_data_mmap();
             return Ok(len);
@@ -11063,6 +11088,7 @@ impl BlockStore {
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(());
         }
+        self.early_body = None;
         if count == 0 {
             self.invalidate_data_mmap();
             let data_file = self.ensure_data_file()?;
@@ -11197,6 +11223,7 @@ impl BlockStore {
         block_data: &[u8],
     ) -> Result<()> {
         self.invalidate_data_mmap();
+        self.early_body = None;
         let data_file = self.ensure_data_file()?;
         let end = start_location_in_data_file + block_data.len() as u64;
         let current_len = data_file.try_io(|file| file.metadata().map(|meta| meta.len()))?;
@@ -11485,6 +11512,45 @@ impl BlockStore {
         result
     }
 
+    /// Offset where the frame at this zero-based height begins, after the last inline body.
+    fn append_start(&mut self, start_height: u64) -> Result<u64> {
+        if start_height == 0 {
+            return Ok(0);
+        }
+        let mut idx = start_height.saturating_sub(1);
+        loop {
+            let entry = self.read_block_index(idx)?;
+            if !entry.is_evicted() && !self.valid_checkpoint_omission(idx + 1, &entry) {
+                return entry
+                    .start
+                    .checked_add(entry.length)
+                    .ok_or(Error::CorruptedBlockRange {
+                        start: entry.start,
+                        length: entry.length,
+                        data_len: entry.start,
+                    });
+            }
+            if idx == 0 {
+                return Ok(0);
+            }
+            idx = idx.saturating_sub(1);
+        }
+    }
+
+    /// Whether an append moves this body to a DA sidecar because the inline journals would
+    /// pass the disk limit.
+    fn append_evicts(
+        start: u64,
+        len: u64,
+        block_count_after: u64,
+        max_disk_usage_bytes: u64,
+    ) -> bool {
+        let metadata_bytes =
+            block_count_after.saturating_mul(BlockIndex::SIZE + SIZE_OF_BLOCK_HASH);
+        let projected_inline_bytes = start.saturating_add(len).saturating_add(metadata_bytes);
+        max_disk_usage_bytes > 0 && projected_inline_bytes > max_disk_usage_bytes
+    }
+
     #[allow(clippy::too_many_lines)]
     fn append_block_batch_at<B: core::ops::Deref<Target = SignedBlock>>(
         &mut self,
@@ -11503,27 +11569,7 @@ impl BlockStore {
             batch_len = blocks.len(),
             "append_block_batch start"
         );
-        let start_location_in_data_file = if start_height == 0 {
-            0
-        } else {
-            let mut idx = start_height.saturating_sub(1);
-            loop {
-                let entry = self.read_block_index(idx)?;
-                if !entry.is_evicted() && !self.valid_checkpoint_omission(idx + 1, &entry) {
-                    break entry.start.checked_add(entry.length).ok_or(
-                        Error::CorruptedBlockRange {
-                            start: entry.start,
-                            length: entry.length,
-                            data_len: entry.start,
-                        },
-                    )?;
-                }
-                if idx == 0 {
-                    break 0;
-                }
-                idx = idx.saturating_sub(1);
-            }
-        };
+        let start_location_in_data_file = self.append_start(start_height)?;
         debug!(
             start_height,
             start_location_in_data_file, "append_block_batch computed start location"
@@ -11532,6 +11578,8 @@ impl BlockStore {
         let mut lengths = Vec::with_capacity(blocks.len());
         let mut offsets = Vec::with_capacity(blocks.len());
         let mut hashes = Vec::with_capacity(blocks.len());
+        // The two ends of a frame whose body these journals already hold.
+        let mut early_rest = None;
         for (idx, block) in blocks.iter().enumerate() {
             debug!(
                 start_height,
@@ -11545,16 +11593,37 @@ impl BlockStore {
                     .take()
                     .filter(|wire| blocks.len() == 1 && p.covers(block) && wire.current())
             });
-            let wire = if let Some(wire) = budgeted {
+            let mut wire = if let Some(wire) = budgeted {
                 #[cfg(test)]
                 APPEND_FRAME_REUSES.set(APPEND_FRAME_REUSES.get() + 1);
                 wire
             } else {
                 AppendProposal::encode(proposal.as_mut(), block)?
             };
-            let frame = wire.into_vec();
-            let frame_len = u64::try_from(frame.len())?;
-            frames.push(frame);
+            if let Some(identity) = wire.early_identity() {
+                let height = start_height.saturating_add(1);
+                let start = start_location_in_data_file;
+                if blocks.len() != 1
+                    || Self::append_evicts(start, wire.frame_len(), height, max_disk_usage_bytes)
+                    || !self.can_finish_early_body(height, start, identity)?
+                {
+                    if let Some(proposal) = &mut proposal {
+                        proposal.opening = None;
+                    }
+                    wire = AppendProposal::encode(proposal.as_mut(), block)?;
+                }
+            }
+            if let Some(proposal) = &mut proposal {
+                proposal.result = None;
+            }
+            let frame_len = wire.frame_len();
+            frames.push(match wire.into_bytes() {
+                retained_result::WireBytes::Whole(frame) => frame,
+                retained_result::WireBytes::Rest(rest) => {
+                    early_rest = Some(rest);
+                    Vec::new()
+                }
+            });
             lengths.push(frame_len);
             hashes.push(block.hash());
             debug!(
@@ -11575,10 +11644,7 @@ impl BlockStore {
             let block_count_after = start_height
                 .saturating_add(u64::try_from(idx)?)
                 .saturating_add(1);
-            let metadata_bytes =
-                block_count_after.saturating_mul(BlockIndex::SIZE + SIZE_OF_BLOCK_HASH);
-            let projected_inline_bytes = cursor.saturating_add(*len).saturating_add(metadata_bytes);
-            let evict = max_disk_usage_bytes > 0 && projected_inline_bytes > max_disk_usage_bytes;
+            let evict = Self::append_evicts(cursor, *len, block_count_after, max_disk_usage_bytes);
             evicted.push(evict);
             if evict {
                 offsets.push(EVICTED_BLOCK_START);
@@ -11586,7 +11652,6 @@ impl BlockStore {
                     start_height,
                     block_idx = idx,
                     frame_len = *len,
-                    projected_inline_bytes,
                     max_disk_usage_bytes,
                     "append_block_batch sidecarring block body"
                 );
@@ -11607,6 +11672,10 @@ impl BlockStore {
             frames = frames.len(),
             "append_block_batch preparing to write data"
         );
+        if early_rest.is_none() {
+            // Every whole write starts from the same file as it does without early bodies.
+            self.withdraw_early_body()?;
+        }
         let rewrite_stage = self.prepare_da_block_rewrite_stage(
             start_height,
             &frames,
@@ -11615,17 +11684,24 @@ impl BlockStore {
             &hashes,
         )?;
         // A mapping of the data file outlives only an append that extends the file: no
-        // staged rewrite, the file ends exactly where the new frames start, and the
+        // staged rewrite, the readable file ends exactly where the new frames start, and the
         // mapping ends at or before that offset. Every other write changes or cuts bytes
         // a mapping may show, so the mapping is dropped before the first journal write.
         let append_extends_mapped_file = self.data_mmap.is_some()
             && rewrite_stage.is_none()
             && self.data_mmap_len <= start_location_in_data_file
             && self
-                .data_file_len()
+                .published_data_len()
                 .is_ok_and(|len| len == start_location_in_data_file);
         if !append_extends_mapped_file {
             self.invalidate_data_mmap();
+        }
+        // The bytes now belong to this append. A failure leaves them like any other
+        // unindexed suffix, and the next attempt writes the whole frame.
+        self.early_body = None;
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        {
+            self.early_bodies_finished += usize::from(early_rest.is_some());
         }
         let journal_result = (|| -> Result<()> {
             let data_file = self.ensure_data_file()?;
@@ -11640,6 +11716,12 @@ impl BlockStore {
                         continue;
                     }
                     file.write_all(frame)?;
+                }
+                if let Some(rest) = &early_rest {
+                    file.write_all(&rest.head)?;
+                    let field = start_location_in_data_file.saturating_add(rest.field_at);
+                    file.seek(SeekFrom::Start(field))?;
+                    file.write_all(&rest.field)?;
                 }
                 debug!(start_height, "append_block_batch flushing data file");
                 file.flush()?;
@@ -12208,6 +12290,7 @@ pub(crate) mod tests {
     include!("kura/tests/15_remaining_physical_writer_tests.rs");
     include!("kura/tests/16_resource_file_admission_tests.rs");
     include!("kura/tests/23_resident_body_limit.rs");
+    include!("kura/tests/24_early_body.rs");
     #[cfg(any(
         windows,
         all(unix, not(any(target_os = "redox", target_os = "espidf")))

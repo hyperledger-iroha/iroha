@@ -7676,13 +7676,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         dsid: DataSpaceId,
         lane: LaneId,
     ) -> ivm::VMError {
-        if matches!(
-            error,
-            fastpq_prover::Error::LocalAllocationUnavailable { .. }
-        ) {
-            return ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
-                ivm::error::ExecutionDeferral::AllocationUnavailable,
-            ));
+        if let Some(deferred) = crate::execution_attempt::fastpq_deferral(error) {
+            return deferred.into_vm_error();
         }
         self.record_axt_reject(
             AxtRejectReason::Proof,
@@ -10300,10 +10295,14 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
         let spend: AxtAnchoredSpendV1 = decode_canonical_norito(tlv.payload)?;
         let dsid = spend.draft.intent.asset_dsid;
-        if !state_view.expected_dsids().contains(&dsid)
-            || spend.draft.handle.axt_binding != AxtBinding::new(state_view.binding())
-            || spend.issuer_payload_v1().is_err()
-        {
+        let consistent = state_view.expected_dsids().contains(&dsid)
+            && spend.draft.handle.axt_binding == AxtBinding::new(state_view.binding())
+            && match ivm_abi::axt::check_anchored_spend_binding(&spend) {
+                Ok(()) => true,
+                Err(error) if error.execution_deferral().is_some() => return Err(error),
+                Err(_) => false,
+            };
+        if !consistent {
             self.record_axt_reject(
                 AxtRejectReason::Proof,
                 Some(dsid),

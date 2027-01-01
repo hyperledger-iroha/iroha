@@ -75,7 +75,9 @@ struct Bank {
 /// Later payments that runs complete in one block without another interruption.
 /// The payment at each full evidence table stays ordinary, because it grows it.
 fn after_growth(inputs: usize) -> usize {
-    let growths = (7..).take_while(|&power| 1 << power < inputs).count();
+    let growths = (7..usize::BITS)
+        .take_while(|&power| 1 << power < inputs)
+        .count();
     inputs - 128 - growths
 }
 

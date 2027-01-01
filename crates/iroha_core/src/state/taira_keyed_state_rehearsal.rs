@@ -1,14 +1,16 @@
 //! Finite rehearsal of Taira's two keyed State steps on an authenticated disposable replay State.
 //!
 //! This needs no validator key. Four throwaway keys stand in for the committee, in the discarded
-//! overlay only, so each exact compiled change set can be scheduled through its certified handler,
-//! attested and taken through `change_set::activate_due` against real replayed State. Once the
+//! overlay only, so each exact compiled change set can be scheduled as its network schedules it,
+//! attested and taken through `change_set::activate_due` against real replayed State. A selection
+//! the owner's certificate covers schedules through the certified handler. Any other one, public
+//! Taira's included, schedules through the enactment of an approved SORA Parliament proposal. Once the
 //! keyed profile is selected the complete State is captured twice, as the cutover block captures
 //! its execution and published images, and the report names the root, the schema, the time each
 //! capture took and what the captures charged to this node's pools. No SignedBlock, vote, QC,
 //! finality authorization or publication owner is constructed. It answers whether this State and
 //! this node's configuration can take the transition; it does not exercise the certificates' real
-//! signatures, the live roster or transaction admission.
+//! signatures, the Parliament's votes and endorsements, the live roster or transaction admission.
 //!
 //! The root covers this node's effective policy cells. Seats whose rehearsals of the same height
 //! report different roots would not agree on the cutover block; the per-cell digests name the cell.
@@ -22,12 +24,17 @@ use iroha_crypto::{Algorithm, KeyPair, Signature};
 use iroha_data_model::{
     account::AccountId,
     block::BlockHeader,
+    governance::types::RuntimeUpgradeProposal,
     isi::{
         InstructionBox, runtime_upgrade::AttestRuntimeSupportV1,
         taira_keyed_state::ScheduleTairaKeyedStateV1,
     },
+    parameter::runtime_upgrade_policy::RuntimeUpgradePolicyV1,
     runtime::{
-        lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1},
+        lifecycle::{
+            ChangeSetStatusV1, ChangeSetV1, RuntimeNoticeV1, RuntimeUpgradeActionV1,
+            SupportAttestationV1,
+        },
         taira_keyed_state::{
             TAIRA_KEYED_STATE_VERSION_V1, TairaKeyedStateCertificateV1, TairaKeyedStatePlanV1,
         },
@@ -40,13 +47,16 @@ use norito::derive::JsonSerialize;
 
 use crate::{
     runtime::{
-        change_set::{PublishedDefinitions, activate_due, lapse_reason, record_attestation},
-        keyed_state::{KeyedStateStep, taira_next_change_set},
+        change_set::{
+            PublishedDefinitions, activate_due, anonymous, lapse_reason, notice_for,
+            record_attestation,
+        },
+        keyed_state::{KeyedStateRoute, KeyedStateStep, next_approvable_step},
         lifecycle_activation::committed_policy,
     },
     smartcontracts::Execute as _,
     state::{
-        State, StateBlock, StateReadOnly, WorldReadOnly,
+        State, StateBlock, StateReadOnly, StateTransaction, WorldReadOnly,
         authority_registry::{keyed_commitment::TableShape, original_stream::capture_keyed_image},
     },
 };
@@ -56,6 +66,8 @@ use crate::{
 pub struct TairaKeyedStateRehearsalReport {
     /// Fixed diagnostic scope; no consensus execution authorization is implied.
     pub scope: String,
+    /// How this network approves the steps: `certificate` or `parliament`.
+    pub route: String,
     /// Exact authenticated native parent height.
     pub parent_height: u64,
     /// Selection the first rehearsed step starts from.
@@ -96,9 +108,12 @@ pub struct TairaKeyedStateStepReport {
     pub published_definitions: u64,
     /// Digest of those definitions, for comparison with what the signing tool drafted.
     pub published_digest: String,
-    /// Canonical bytes of the plan, against the certificate bound.
-    pub plan_bytes: u64,
-    /// Lane policy verdict on this State's own configuration for the signed schedule.
+    /// Canonical bytes of the plan, against the certificate bound; absent on the Parliament route,
+    /// which has no plan.
+    pub plan_bytes: Option<u64>,
+    /// Lane policy verdict on this State's own configuration for the signed schedule. The three
+    /// verdicts read `not rehearsed` on the Parliament route, where admission follows the
+    /// enactment receipt of a real vote.
     pub lane_policy_schedule: String,
     /// Verdict for a validator's attestation before this step's certificate is retained.
     pub lane_policy_attestation_unscheduled: String,
@@ -211,6 +226,32 @@ fn step_name(step: KeyedStateStep) -> &'static str {
     }
 }
 
+/// Record `change_set` as this network's SORA Parliament records an approved proposal, under the
+/// notice its committed policy requires.
+fn enact_proposal(
+    operator: &AccountId,
+    change_set: &ChangeSetV1,
+    tx: &mut StateTransaction<'_, '_>,
+) -> Result<(), String> {
+    let policy = RuntimeUpgradePolicyV1::from_custom_parameter(
+        tx.world
+            .parameters()
+            .custom()
+            .get(RuntimeUpgradePolicyV1::parameter_id())
+            .ok_or("the runtime upgrade policy is not committed")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let proposal = RuntimeUpgradeProposal {
+        proposal_operator: operator.clone(),
+        action: RuntimeUpgradeActionV1::Schedule(change_set.clone()),
+        notice: notice_for(&policy, change_set),
+        proposed_ms: crate::runtime::change_set::block_ms(tx),
+    };
+    anonymous::enact(tx, &proposal)
+        .map_err(|error| tx.attempt_error_to_instruction_error(error))
+        .map_err(|error| format!("enactment refused: {error}"))
+}
+
 /// Capture the complete keyed State of the overlay twice, retaining the first image through the
 /// second as the cutover block retains its execution image through the published one.
 ///
@@ -284,9 +325,11 @@ impl State {
     /// writes history.
     ///
     /// # Errors
-    /// Refuses non-temporary stores, missing or mismatched native history, a selection that is
-    /// neither Taira's Time and Ironwood selection nor its kernel adoption, or a changed committed
-    /// State. A step that lapses or a capture that refuses is a result in the report, not an error.
+    /// Refuses non-temporary stores, missing or mismatched native history, a selection from which
+    /// no keyed State step can be approved, or a changed committed State. The
+    /// certificate covers only Taira's Time and Ironwood selection and its kernel adoption; the
+    /// Parliament route needs a Parliament that can enact proposals. A step that lapses or a
+    /// capture that refuses is a result in the report, not an error.
     #[allow(clippy::too_many_lines)]
     pub fn rehearse_taira_keyed_state(&self) -> Result<TairaKeyedStateRehearsalReport, String> {
         if !self.kura.is_temporary_staging() {
@@ -318,8 +361,8 @@ impl State {
             .id()
             .map_err(|error| error.to_string())?;
         let predecessor_kernel = view.world().runtime_selection().kernel.to_string();
-        // Refuse a State that stands at neither predecessor before opening an overlay.
-        taira_next_change_set(
+        // Refuse a State from which no step can be approved before opening an overlay.
+        let (first_route, _, _) = next_approvable_step(
             network,
             view.world().runtime_selection(),
             &PublishedDefinitions(view.world().runtime_definitions()),
@@ -365,8 +408,8 @@ impl State {
             // The kernel adoption and the profile cutover, each at the start of the next height.
             for _ in 0..2 {
                 effective_height = effective_height.checked_add(1).ok_or("height overflow")?;
-                let now_ms = time_ms.saturating_add(1_000 * (effective_height - height));
-                let Ok((step, change_set)) = taira_next_change_set(
+                let block_ms = time_ms.saturating_add(1_000 * (effective_height - height));
+                let Ok((route, step, change_set)) = next_approvable_step(
                     network,
                     block.world.runtime_selection(),
                     &PublishedDefinitions(block.world.runtime_definitions()),
@@ -376,31 +419,7 @@ impl State {
                     break;
                 };
                 let id = change_set.id().map_err(|error| error.to_string())?;
-                let plan = TairaKeyedStatePlanV1 {
-                    version: TAIRA_KEYED_STATE_VERSION_V1,
-                    chain_id: chain_id.clone(),
-                    network_id: network,
-                    operation_id: [0x53; 32],
-                    change_set: change_set.clone(),
-                    notice: RuntimeNoticeV1 {
-                        blocks: 1,
-                        ms: 0,
-                        approval_cushion_ms: 0,
-                    },
-                    committee: std::array::from_fn(|index| keys[index].public_key().clone()),
-                    expires_at_unix_ms: u64::MAX,
-                    authorization_digest: [0x57; 32],
-                    release_digest: [0x54; 32],
-                    source_closure_digest: [0x55; 32],
-                };
-                let plan_bytes = plan.to_bytes().map_err(|error| error.to_string())?;
-                let plan_id = plan.id().map_err(|error| error.to_string())?;
-                let signing = plan.signing_bytes().map_err(|error| error.to_string())?;
-                let signatures = std::array::from_fn(|index| {
-                    Signature::new(keys[index].private_key(), &signing)
-                });
-                let certificate = TairaKeyedStateCertificateV1 { plan, signatures };
-                let support = |key: &KeyPair| {
+                let support = |key: &KeyPair, valid_until: u64| {
                     SupportAttestationV1 {
                         network,
                         root: change_set.root,
@@ -409,49 +428,98 @@ impl State {
                         successor: change_set.successor,
                         tested_checkpoint: tip.height(),
                         valid_from: tip.height(),
-                        valid_until: effective_height.saturating_add(1),
+                        valid_until,
                         release: [0x56; 32],
                         validator: key.public_key().clone(),
                     }
                     .sign(key.private_key())
                     .map_err(|error| error.to_string())
                 };
-                let lane_policy_schedule;
-                let lane_policy_attestation_unscheduled;
-                let lane_policy_attestation_scheduled;
+                let certify = || -> Result<_, String> {
+                    let plan = TairaKeyedStatePlanV1 {
+                        version: TAIRA_KEYED_STATE_VERSION_V1,
+                        chain_id: chain_id.clone(),
+                        network_id: network,
+                        operation_id: [0x53; 32],
+                        change_set: change_set.clone(),
+                        notice: RuntimeNoticeV1 {
+                            blocks: 1,
+                            ms: 0,
+                            approval_cushion_ms: 0,
+                        },
+                        committee: std::array::from_fn(|index| keys[index].public_key().clone()),
+                        expires_at_unix_ms: u64::MAX,
+                        authorization_digest: [0x57; 32],
+                        release_digest: [0x54; 32],
+                        source_closure_digest: [0x55; 32],
+                    };
+                    let plan_bytes = plan.to_bytes().map_err(|error| error.to_string())?;
+                    let plan_id = plan.id().map_err(|error| error.to_string())?;
+                    let signing = plan.signing_bytes().map_err(|error| error.to_string())?;
+                    let signatures = std::array::from_fn(|index| {
+                        Signature::new(keys[index].private_key(), &signing)
+                    });
+                    Ok((
+                        TairaKeyedStateCertificateV1 { plan, signatures },
+                        plan_id,
+                        plan_bytes.len(),
+                    ))
+                };
+                let mut plan_bytes = None;
+                let mut lane_policy_schedule = "not rehearsed".to_owned();
+                let mut lane_policy_attestation_unscheduled = lane_policy_schedule.clone();
+                let mut lane_policy_attestation_scheduled = lane_policy_schedule.clone();
+                let now_ms;
                 {
                     let mut tx = block
                         .try_transaction()
                         .map_err(|error| format!("transaction admission refused: {error:?}"))?;
-                    lane_policy_schedule = verdict(crate::tx::lane_policy_verdict(
-                        &signed_by_first_key([ScheduleTairaKeyedStateV1 {
-                            certificate: certificate.clone(),
+                    if route == KeyedStateRoute::Certificate {
+                        let (certificate, plan_id, bytes) = certify()?;
+                        plan_bytes = Some(u64::try_from(bytes).unwrap_or(u64::MAX));
+                        lane_policy_schedule = verdict(crate::tx::lane_policy_verdict(
+                            &signed_by_first_key([ScheduleTairaKeyedStateV1 {
+                                certificate: certificate.clone(),
+                            }
+                            .into()]),
+                            &tx,
+                        ));
+                        let first_attestation = signed_by_first_key([AttestRuntimeSupportV1 {
+                            attestation: support(&keys[0], effective_height.saturating_add(1))?,
                         }
-                        .into()]),
-                        &tx,
-                    ));
-                    let first_attestation = signed_by_first_key([AttestRuntimeSupportV1 {
-                        attestation: support(&keys[0])?,
+                        .into()]);
+                        lane_policy_attestation_unscheduled =
+                            verdict(crate::tx::lane_policy_verdict(&first_attestation, &tx));
+                        tx.taira_keyed_state_entrypoint = Some((step, plan_id));
+                        (ScheduleTairaKeyedStateV1 { certificate })
+                            .execute(&authority, &mut tx)
+                            .map_err(|error| format!("schedule refused: {error}"))?;
+                        tx.taira_keyed_state_entrypoint = None;
+                        lane_policy_attestation_scheduled =
+                            verdict(crate::tx::lane_policy_verdict(&first_attestation, &tx));
+                    } else {
+                        enact_proposal(&authority, &change_set, &mut tx)?;
                     }
-                    .into()]);
-                    lane_policy_attestation_unscheduled =
-                        verdict(crate::tx::lane_policy_verdict(&first_attestation, &tx));
-                    tx.taira_keyed_state_entrypoint = Some((step, plan_id));
-                    (ScheduleTairaKeyedStateV1 { certificate })
-                        .execute(&authority, &mut tx)
-                        .map_err(|error| format!("schedule refused: {error}"))?;
-                    tx.taira_keyed_state_entrypoint = None;
-                    lane_policy_attestation_scheduled =
-                        verdict(crate::tx::lane_policy_verdict(&first_attestation, &tx));
                     let mut record = tx
                         .world
                         .runtime_change_sets
                         .get(&id)
                         .cloned()
                         .ok_or("the schedule recorded nothing")?;
+                    let window_end = record
+                        .support_window_end()
+                        .ok_or("the support window overflows")?;
                     for key in &keys {
-                        record_attestation(&mut record, support(key)?);
+                        record_attestation(&mut record, support(key, window_end)?);
                     }
+                    // The first block time that satisfies the recorded notice.
+                    now_ms = block_ms
+                        .max(record.proposed_ms.saturating_add(record.notice.ms))
+                        .max(
+                            record
+                                .approved_ms
+                                .saturating_add(record.notice.approval_cushion_ms),
+                        );
                     tx.world.runtime_change_sets.insert(id, record);
                     tx.apply();
                 }
@@ -481,7 +549,7 @@ impl State {
                         .unwrap_or(u64::MAX),
                     published_digest: crate::runtime::ironwood::published_digest(&change_set)
                         .map_err(|error| error.to_string())?,
-                    plan_bytes: u64::try_from(plan_bytes.len()).unwrap_or(u64::MAX),
+                    plan_bytes,
                     lane_policy_schedule,
                     lane_policy_attestation_unscheduled,
                     lane_policy_attestation_scheduled,
@@ -545,6 +613,7 @@ impl State {
         let (steps, keyed_selected, capture, capture_error, lifecycle_lineage) = attempted?;
         Ok(TairaKeyedStateRehearsalReport {
             scope: "keyless_keyed_state_discarded_overlay".into(),
+            route: first_route.name().into(),
             parent_height: tip.height(),
             predecessor: predecessor.to_string(),
             predecessor_kernel,

@@ -25,8 +25,8 @@ use iroha_data_model::{
         governance::SccpGovernanceSubjectV1,
         inbound::SccpInboundRecordV1,
         light_client::{
-            SCCP_LC_GENESIS_PROFILE_VERSION_V1, SccpLcCheckpointV1, SccpLcProfileActivationV1,
-            SccpLightClientV1,
+            SccpLcCheckpointV1, SccpLcProfileActivationV1, SccpLightClientV1,
+            sccp_lc_genesis_profile_version_v1,
         },
         outbound::SccpOutboundMessageRecordV1,
         params::{SCCP_MESSAGES_MAX_PER_BLOCK_V1, SccpParametersV1},
@@ -407,10 +407,10 @@ storage_map! {
 }
 storage_map! {
     /// Parliament-activated light-client profile versions by `(network, version)` (§4.13.2):
-    /// a source chain, a version above the genesis version 1 and a nonzero profile hash.
+    /// a source chain, a version above the one from genesis and a nonzero profile hash.
     light_client_profiles => sccp_light_client_profiles: (SccpNetworkV1, u32) => SccpLcProfileActivationV1,
     valid((network, version), activation) => network.is_source_chain()
-        && *version > SCCP_LC_GENESIS_PROFILE_VERSION_V1
+        && *version > sccp_lc_genesis_profile_version_v1(*network)
         && activation.profile_hash != [0; 32]
 }
 

@@ -4,8 +4,7 @@ use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::nexus::{
     AxtAnchoredSpendV1, AxtDescriptor, AxtHandleReplayKey, AxtProofEnvelope, AxtProofFragment,
     AxtRemoteSpendClaimV1, TouchManifest, compute_descriptor_binding,
-    compute_remote_spend_claim_commitment_v1, proof_envelope_shape_matches_manifest,
-    validate_descriptor,
+    compute_remote_spend_claim_commitment_v1, proof_envelope_for_manifest, validate_descriptor,
 };
 use norito::{decode_from_bytes, json, to_bytes};
 #[derive(Debug, Clone, norito::json::JsonDeserialize)]
@@ -63,7 +62,9 @@ fn envelope_fixtures_align_with_descriptor_binding() {
         let manifest_root = iroha_crypto::Hash::new(to_bytes(&manifest).expect("manifest encodes"));
         let manifest_root_bytes: [u8; 32] = *manifest_root.as_ref();
         assert!(
-            proof_envelope_shape_matches_manifest(&proof.proof, proof.dsid, manifest_root_bytes),
+            proof_envelope_for_manifest(&proof.proof, proof.dsid, manifest_root_bytes)
+                .expect("no local decode refusal")
+                .is_some(),
             "proof should bind to manifest root for dsid {}",
             proof.dsid.as_u64()
         );

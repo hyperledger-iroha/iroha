@@ -2,10 +2,46 @@
   "description": "Reviewed exceptions to scripts/check_execution_deferral_erasure.py. Each reason explains the scope of the call or how it preserves the deferral. Remove an entry when its finding disappears.",
   "entries": [
     {
+      "path": "crates/iroha_core/src/smartcontracts/isi/sorafs.rs",
+      "function": "seed_eligible_auto_replication_providers_for_test",
+      "kind": "reserve-erasure",
+      "reason": "Fixture builder compiled only for tests and the iroha-core-tests feature."
+    },
+    {
+      "path": "crates/iroha_core/src/smartcontracts/isi/triggers/set_lifecycle_journal.rs",
+      "function": "new",
+      "kind": "reserve-erasure",
+      "reason": "AllocationBudget pool reservation, not a Vec allocation; LifecycleJournalFailure::Allocation is classified as a deferral in state/output_lifecycle.rs."
+    },
+    {
+      "path": "crates/iroha_data_model/src/nexus/axt/source_receipt.rs",
+      "function": "axt_source_receipt_opening_v1",
+      "kind": "decode-erasure",
+      "reason": "Issuer-side reader outside block execution: None ends the local export with SourceReceipt and no ledger verdict. Admission verifies the opening without this decode."
+    },
+    {
+      "path": "crates/ivm/src/core_host.rs",
+      "function": "handle_axt_verify_ds_proof",
+      "kind": "decode-erasure",
+      "reason": "Test-only pointer-ABI host; the node executes contracts through iroha_core's CoreHost."
+    },
+    {
       "path": "crates/ivm/src/mock_wsv.rs",
       "function": "decode_dataspace_reg",
       "kind": "decode-erasure",
       "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
+    },
+    {
+      "path": "crates/ivm/src/mock_wsv.rs",
+      "function": "syscall",
+      "kind": "decode-erasure",
+      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
+    },
+    {
+      "path": "crates/ivm/src/schema_registry.rs",
+      "function": "decode_to_json",
+      "kind": "decode-erasure",
+      "reason": "Used only by the two mock hosts; the Core host decodes contract JSON itself."
     },
     {
       "path": "crates/ivm/src/value_record.rs",
@@ -21,21 +57,15 @@
     },
     {
       "path": "crates/ivm_abi/src/axt.rs",
+      "function": "derive_amount_commitment",
+      "kind": "decode-erasure",
+      "reason": "No production caller; the commitment is compared only in this crate's tests."
+    },
+    {
+      "path": "crates/ivm_abi/src/axt.rs",
       "function": "resolve_handle_amount_components",
       "kind": "decode-erasure",
       "reason": "No production caller; its Copy error cannot carry the refusal owner and Core hosts decode AXT envelopes themselves. TODO at the site."
-    },
-    {
-      "path": "crates/iroha_core/src/smartcontracts/isi/sorafs.rs",
-      "function": "seed_eligible_auto_replication_providers_for_test",
-      "kind": "reserve-erasure",
-      "reason": "Fixture builder compiled only for tests and the iroha-core-tests feature."
-    },
-    {
-      "path": "crates/iroha_core/src/smartcontracts/isi/triggers/set_lifecycle_journal.rs",
-      "function": "new",
-      "kind": "reserve-erasure",
-      "reason": "AllocationBudget pool reservation, not a Vec allocation; LifecycleJournalFailure::Allocation is classified as a deferral in state/output_lifecycle.rs."
     }
   ]
 }

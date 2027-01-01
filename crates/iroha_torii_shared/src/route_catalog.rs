@@ -5085,6 +5085,18 @@ pub mod sccp {
         public_get("sccp.committee.read", "/v1/sccp/committees/{generation}");
     /// Read every route with its escrow, stranded balance and revisions.
     pub const REGISTRY: RouteDescriptor = public_get("sccp.registry.read", "/v1/sccp/registry");
+    /// Have the committee sign a Solana record or clock. The request changes no State.
+    pub const SOLANA_ATTESTATIONS: RouteDescriptor = RouteDescriptor::new(
+        "sccp.solana.attestations",
+        HttpMethod::Post,
+        "/v1/sccp/solana/attestations",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI)
+    .with_cors_options(true);
     /// Read effective forgery holds, quarantine and reconciliation accounting.
     pub const FORGERY_HOLD: RouteDescriptor =
         public_get("sccp.forgery_hold.read", "/v1/sccp/forgery-hold");
@@ -5174,6 +5186,7 @@ pub mod sccp {
         LIGHT_CLIENT_SETS,
         LIGHT_CLIENT_CHECKPOINTS,
         REGISTRY,
+        SOLANA_ATTESTATIONS,
         FORGERY_HOLD,
         FAST_PAUSE,
         EVIDENCE_ANCHOR,

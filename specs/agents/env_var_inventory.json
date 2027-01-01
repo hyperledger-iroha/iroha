@@ -1,6 +1,6 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1527,
+  "total_refs": 1528,
   "unique_vars": 428,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
@@ -858,7 +858,7 @@
         "build": 4,
         "example": 4,
         "prod": 60,
-        "test": 686,
+        "test": 687,
         "tool": 9
       },
       "paths": [
@@ -1795,6 +1795,11 @@
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_core/src/frame_identity_tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_core/src/governance/economic_participation/tests.rs",
           "scope": "test"
         },
         {

@@ -2632,9 +2632,25 @@ state_test! { sync axt_replay_ledger_rejects_missing_budget_family
     assert!(
         error
             .to_string()
-            .contains("missing permanent budget family"),
+            .contains("missing budget family"),
         "unexpected missing-family error: {error}"
     );
+}
+state_test! { sync axt_restore_accepts_a_family_pruned_with_its_last_guard
+    let (state, replay_key, replay_record) = state_with_axt_replay_record();
+    {
+        let mut guards = state.world.axt_replay_ledger.block();
+        assert!(guards.remove(replay_key).is_some());
+        guards.commit();
+        let mut budgets = state.world.axt_handle_budget_ledger.block();
+        assert!(budgets.remove(replay_record.budget_key.clone()).is_some());
+        budgets.commit();
+    }
+    let snapshot = norito::json::to_value(&state).expect("serialize pruned AXT ledgers");
+    let restored = deserialize_state_snapshot_value(snapshot)
+        .expect("a guard and its family that expired together restore as absent");
+    assert!(restored.world.axt_replay_ledger.view().get(&replay_key).is_none());
+    assert!(restored.world.axt_handle_budget_ledger.view().get(&replay_record.budget_key).is_none());
 }
 state_test! { sync axt_replay_ledger_rejects_mismatched_budget_family
     let (state, replay_key, mut replay_record) = state_with_axt_replay_record();
@@ -28614,6 +28630,79 @@ let _ev = ev;
         external_events_before,
         "denied raw trigger must not emit an externally observable execute event"
     );
+}
+state_test! { sync contract_call_trigger_defers_when_its_program_cannot_be_prepared
+    let manifest_signing =
+        crate::manifest_signing_test_support::ManifestSigningFixture::new();
+    // Retain nothing, so the callback has to prepare its program again.
+    let _cache_limits = ivm::ivm_cache::CacheLimitsGuard::new(ivm::ivm_cache::CacheLimits {
+        capacity: 0,
+        max_bytes: 0,
+        max_decoded_ops: 0,
+    });
+    use crate::smartcontracts::code::{activate_instance, register_code_bytes, register_manifest};
+    use iroha_data_model::{
+        events::execute_trigger::ExecuteTriggerEvent,
+        smart_contract::ContractAddress,
+    };
+    use iroha_test_samples::ALICE_KEYPAIR;
+    let state = authenticate_trigger_fixture(blank_state());
+    let_row! { (code, mut manifest) = kotodama_lang::compiler::Compiler::new() .compile_source_with_manifest(r#"
+        seiyaku DeferredTrigger {
+          kotoage fn run() authorize(anyone) {
+            ledger::account::set_metadata(
+              account: context::seiyaku_subject(),
+              key: Name::parse("deferred_trigger"),
+              value: context::trigger_event()
+            );
+          }
+          trigger deferred_callback -> run { on execute trigger deferred_callback; }
+        }
+    "#) .expect("compile the callback") };
+    let trigger_id: TriggerId = "deferred_callback".parse().unwrap();
+    let_row! { address = ContractAddress::derive(state.network_id_ref(), &ALICE_ID, 0, DataSpaceId::UNIVERSAL) .expect("derive contract address") };
+    let subject = address.subject_id();
+    let_row! { block1 = ValidBlock::new_unverified_for_tests(state.view().latest_block().expect("completed original State read").expect("original trigger parent").as_ref().clone()) };
+    {
+        let mut state_block = state.block(block1.as_ref().header());
+        let mut stx = state_block.transaction_for_callback_testing();
+        Register::account(new_sample_account(&ALICE_ID)).execute(&ALICE_ID, &mut stx).unwrap();
+        let_row! { deployment: Permission = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode .into() };
+        Grant::account_permission(deployment, ALICE_ID.clone()).execute(&ALICE_ID, &mut stx).unwrap();
+        let_row! { code_hash = register_code_bytes(&ALICE_ID, DataSpaceId::UNIVERSAL, code, &mut stx).expect("register contract bytecode") };
+        manifest.code_hash = Some(code_hash);
+        let manifest = manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest");
+        register_manifest(&ALICE_ID, DataSpaceId::UNIVERSAL, manifest, &mut stx).expect("register contract manifest");
+        stx.world.bind_inactive_contract_subject_for_testing(address.clone(), ALICE_ID.clone());
+        activate_instance(&ALICE_ID, address.clone(), 1, code_hash, &mut stx).expect("activate contract instance");
+        stx.apply_callback_for_testing().expect("capture successful component callbacks");
+        state_block.commit_world_overlay_for_testing().unwrap();
+    }
+    let event = ExecuteTriggerEvent {
+        trigger_id: trigger_id.clone(),
+        authority: subject.clone(),
+        args: Json::from(norito::json!({"note": "retry"})),
+    };
+    let marker: Name = "deferred_trigger".parse().unwrap();
+    let_row! { block2 = trigger_component_block(&state, 2) };
+    let budget = state.ivm_execution_budget();
+    let limit = budget.limit_bytes();
+    let mut state_block = state.block(block2.as_ref().header());
+    {
+        let mut stx = state_block.transaction_for_callback_testing();
+        budget.set_limit_bytes(0);
+        let refused = stx.execute_called_trigger(&trigger_id, &event);
+        budget.set_limit_bytes(limit);
+        refused.expect_err("the program cannot be prepared without memory");
+        assert!(
+            stx.is_execution_deferred(),
+            "a node without memory records an unfinished attempt, never a trigger verdict"
+        );
+    }
+    let mut stx = state_block.transaction_for_callback_testing();
+    stx.execute_called_trigger(&trigger_id, &event).expect("the same callback completes on retry");
+    assert!(!stx.is_execution_deferred());
+    assert_eq!(stx.world.account(&subject).unwrap().metadata().get(&marker), Some(&event.args));
 }
 state_test! { sync contract_call_trigger_enforces_entrypoint_and_hold_before_argument_decode
     let manifest_signing =

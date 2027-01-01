@@ -669,6 +669,25 @@ pub fn validate_model_asset_handle(handle: &ModelAssetHandle) -> Result<(), VMEr
     }
     Ok(())
 }
+/// Check the internally consistent public binding of one signed anchored spend.
+///
+/// This authenticates neither signature nor the claimed source.
+///
+/// # Errors
+/// Returns `PermissionDenied` for an inconsistent spend. When this node could not finish
+/// decoding the inline proof, returns the original refusal as [`VmDeferral::DecodeDeferred`].
+pub fn check_anchored_spend_binding(spend: &AxtAnchoredSpendV1) -> Result<(), VMError> {
+    use iroha_data_model::nexus::AxtAnchoredSpendValidationErrorV1 as Error;
+    spend
+        .issuer_payload_v1()
+        .map(drop)
+        .map_err(|error| match error {
+            Error::LocalProofDecode(original) => {
+                VMError::Deferred(VmDeferral::DecodeDeferred(original))
+            }
+            _ => VMError::Trap(VmTrap::PermissionDenied),
+        })
+}
 /// Validate a signed model remote-spend intent's context-free invariants.
 ///
 /// # Errors
@@ -1067,17 +1086,17 @@ impl HostAxtState {
     ///
     /// # Errors
     ///
-    /// Rejects a spend outside the active descriptor, malformed static
-    /// binding, or a local allocation failure before the vector grows.
+    /// Rejects a spend outside the active descriptor or with a malformed static binding.
+    /// A local decode or allocation failure defers before the vector grows.
     pub fn record_spend(&mut self, spend: AxtAnchoredSpendV1) -> Result<(), VMError> {
         if !self.expected_dsids.contains(&spend.draft.intent.asset_dsid)
             || spend.draft.handle.axt_binding != AxtBinding::new(self.binding)
             || validate_model_asset_handle(&spend.draft.handle).is_err()
             || validate_model_remote_spend_intent(&spend.draft.intent).is_err()
-            || spend.issuer_payload_v1().is_err()
         {
             return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
+        check_anchored_spend_binding(&spend)?;
         if self.spends.len() >= iroha_data_model::nexus::MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1 {
             return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
@@ -2486,6 +2505,22 @@ mod tests {
             .unwrap();
         assert_eq!(combined.spends(), spends);
         combined.validate_commit().unwrap();
+        // This node's own decode refusal is no verdict on the spend and stages nothing.
+        let exhausted =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        norito::core::with_decode_limits_scope(exhausted, || {
+            for refused in [
+                check_anchored_spend_binding(&spends[0]),
+                state.record_spend(spends[0].clone()),
+                state.record_spend_pair([spends[0].clone(), spends[1].clone()]),
+            ] {
+                assert!(matches!(
+                    refused,
+                    Err(VMError::Deferred(VmDeferral::DecodeDeferred(_)))
+                ));
+            }
+        });
+        assert!(state.spends().is_empty());
         assert!(matches!(
             state.record_spend(wrong_binding),
             Err(VMError::Trap(VmTrap::PermissionDenied))

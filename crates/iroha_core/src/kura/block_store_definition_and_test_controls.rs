@@ -278,6 +278,11 @@ pub struct BlockStore {
     checkpoint_prefix: Option<checkpoint_prefix::InstalledPrefix>,
     commit_marker_count: u64,
     commit_marker_pending: Option<u64>,
+    /// Bytes above the last indexed frame for a block that has no certificate yet.
+    early_body: Option<early_body::EarlyBody>,
+    /// Appends that wrote only the header and the certificate around an early body.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    early_bodies_finished: usize,
     /// A sync of the canonical journals failed. The kernel may have dropped their pages and may
     /// report a later sync as successful, so this store publishes nothing until it is opened again.
     journal_sync_failed: bool,
@@ -302,6 +307,9 @@ pub struct BlockStore {
     /// Test hook for refusing the next sync of one canonical block journal.
     #[cfg(test)]
     fail_next_journal_sync: Option<FsyncTarget>,
+    /// Test hook for refusing the next write of an early body.
+    #[cfg(test)]
+    fail_next_early_write: bool,
     /// Test hook for failing before the next atomic commit-marker write.
     #[cfg(test)]
     fail_next_commit_marker_write: AtomicBool,

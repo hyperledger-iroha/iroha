@@ -45,6 +45,10 @@ pub fn advance(frame: &SccpLcAdvanceBytesV1) -> SccpVerifierWorkV1 {
                 ton_block(block)
             })
         }
+        5 => {
+            let [_seconds, _attestation] = fields(body)?;
+            Some(super::solana::advance_work())
+        }
         3 => match variant(body)? {
             (0 | 1, segment) => header_segment(segment),
             _ => None,
@@ -88,6 +92,10 @@ pub fn source_proof(frame: &SccpSourceProofBytesV1) -> SccpVerifierWorkV1 {
                         .saturating_add(each(shard_blocks, |_| Some(()))?),
                     ..anchor
                 }
+            }
+            4 => {
+                let [_program, _record, _attestation] = fields(body)?;
+                super::solana::proof_work()
             }
             _ => return None,
         };

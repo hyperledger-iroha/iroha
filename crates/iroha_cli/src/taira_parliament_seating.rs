@@ -880,16 +880,17 @@ pub fn require_seated_genesis<'a>(
     Ok(census)
 }
 
-/// Whether a genesis with these parameters founds citizen referenda, alone or with SCCP.
+/// Whether a genesis with these parameters founds citizen referenda, alone or with SCCP. This
+/// asks for every recipe that contains them, also one that a seating no longer selects.
 fn founds_citizen_referenda(parameters: &Parameters) -> Result<bool> {
-    for operator in [false, true] {
-        if let Some(selection) = founding_selection(operator, true)?
-            && parameters.custom().contains_key(selection.id())
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    use iroha_core::runtime::catalog;
+    Ok([
+        catalog::citizen_referenda_genesis_parameter_v1()?,
+        catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
+        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?,
+    ]
+    .iter()
+    .any(|recipe| parameters.custom().contains_key(recipe.id())))
 }
 
 /// Refuse a genesis that founds citizen referenda under a profile their voters cannot use.
@@ -1286,9 +1287,9 @@ fn founding_selection(operator: bool, referenda: bool) -> Result<Option<CustomPa
     use iroha_core::runtime::catalog;
     Ok(match (operator, referenda) {
         (false, false) => None,
-        (true, false) => Some(catalog::sccp_genesis_parameter_v1()?),
+        (true, false) => Some(catalog::sccp_solana_genesis_parameter_v1()?),
         (false, true) => Some(catalog::citizen_referenda_genesis_parameter_v1()?),
-        (true, true) => Some(catalog::sccp_citizen_referenda_genesis_parameter_v1()?),
+        (true, true) => Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?),
     })
 }
 
@@ -1304,6 +1305,8 @@ fn other_founding_recipe(
         catalog::sccp_genesis_parameter_v1()?,
         catalog::citizen_referenda_genesis_parameter_v1()?,
         catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
+        catalog::sccp_solana_genesis_parameter_v1()?,
+        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?,
         catalog::npos_election_genesis_parameter_v1()?,
     ]
     .into_iter()

@@ -1,11 +1,7 @@
 //! Addresses of the Solana program's accounts, which anyone can compute.
 
-use curve25519_dalek::edwards::CompressedEdwardsY;
-use iroha_sccp::v1::hashes::keccak256;
-use sha2::{Digest as _, Sha256};
+use iroha_sccp::solana::address::program_address as find;
 
-/// Bytes of a route's deployment parameters.
-pub const ROUTE_PARAMS_LEN: usize = 132;
 /// The system program (`11111111111111111111111111111111`).
 pub const SYSTEM_PROGRAM: [u8; 32] = [0; 32];
 /// The SPL Token program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
@@ -28,42 +24,6 @@ pub const UPGRADEABLE_LOADER: [u8; 32] = [
     0x02, 0xa8, 0xf6, 0x91, 0x4e, 0x88, 0xa1, 0xb0, 0xe2, 0x10, 0x15, 0x3e, 0xf7, 0x63, 0xae, 0x2b,
     0x00, 0xc2, 0xb9, 0x3d, 0x16, 0xc1, 0x24, 0xd2, 0xc0, 0x53, 0x7a, 0x10, 0x04, 0x80, 0x00, 0x00,
 ];
-
-/// Domain of the hash that names a route by its parameters.
-const ROUTE_TAG: &[u8] = b"SCCP/SOLANA/ROUTE/V1";
-/// Suffix that separates program addresses from other hashes.
-const MARKER: &[u8] = b"ProgramDerivedAddress";
-
-/// The address that `program` owns for `seeds` with this bump seed, or `None` when it is a point
-/// of the curve and could have a private key.
-fn with_bump(program: &[u8; 32], seeds: &[&[u8]], bump: u8) -> Option<[u8; 32]> {
-    let mut hash = Sha256::new();
-    for seed in seeds {
-        hash.update(seed);
-    }
-    hash.update([bump]);
-    hash.update(program);
-    hash.update(MARKER);
-    let address: [u8; 32] = hash.finalize().into();
-    CompressedEdwardsY(address)
-        .decompress()
-        .is_none()
-        .then_some(address)
-}
-
-/// `Pubkey::find_program_address`: the address with the highest bump seed that is no point of the
-/// curve. `None` has a probability of about `2^-256`.
-fn find(program: &[u8; 32], seeds: &[&[u8]]) -> Option<[u8; 32]> {
-    (0..=u8::MAX)
-        .rev()
-        .find_map(|bump| with_bump(program, seeds, bump))
-}
-
-/// The route that `program` creates for these deployment parameters.
-#[must_use]
-pub fn route(program: &[u8; 32], params: &[u8; ROUTE_PARAMS_LEN]) -> Option<[u8; 32]> {
-    find(program, &[b"route", &keccak256(&[ROUTE_TAG, params])])
-}
 
 /// The token mint of a route.
 #[must_use]
@@ -132,33 +92,6 @@ mod tests {
         address::encode(&address.expect("an address"))
     }
 
-    /// The vectors of the Solana SDK's own `create_program_address` test.
-    #[test]
-    fn addresses_match_the_solana_sdk() {
-        let program = address::decode("BPFLoaderUpgradeab1e11111111111111111111111")
-            .expect("the loader's address");
-        for (seed, bump, expected) in [
-            (
-                "".as_bytes(),
-                1,
-                "BwqrghZA2htAcqq8dzP1WDAhTXYTYWj7CHxF5j7TDBAe",
-            ),
-            (
-                "☉".as_bytes(),
-                0,
-                "13yWmRpaTR4r5nAktwLqMpRNr28tnVUZw26rTvPSSB19",
-            ),
-            // `["Talking", "Squirrels"]`: the last letter takes the place of the bump seed.
-            (
-                "TalkingSquirrel".as_bytes(),
-                b's',
-                "2fnQrngrQT4SeLcdToJAD96phoEjNL2man2kfRLCASVk",
-            ),
-        ] {
-            assert_eq!(text(with_bump(&program, &[seed], bump)), expected);
-        }
-    }
-
     #[test]
     fn programs_have_their_published_addresses() {
         for (program, text) in [
@@ -213,12 +146,6 @@ mod tests {
         };
         let known = |name: &str| word(&fixture["addresses"][name]);
         let (program, route) = (known("program"), known("route"));
-        let params = fixture["addresses"]["params"].as_str().expect("parameters");
-        let params: [u8; ROUTE_PARAMS_LEN] = hex::decode(params.trim_start_matches("0x"))
-            .expect("hex")
-            .try_into()
-            .expect("132 bytes");
-        assert_eq!(super::route(&program, &params), Some(route));
         assert_eq!(mint(&program, &route), Some(known("mint")));
         let owner = word(&fixture["burns"][0]["sender"]);
         assert_eq!(

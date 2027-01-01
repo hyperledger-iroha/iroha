@@ -27,6 +27,7 @@ pub mod endpoints;
 pub mod evm;
 pub mod http;
 pub mod limits;
+pub mod solana;
 pub mod ton;
 
 pub use beacon::BeaconClient;

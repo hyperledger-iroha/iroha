@@ -2336,7 +2336,7 @@ test("browser-only Connect verifies approval and raw signature using native Tori
     baseUrl, chainDiscriminant: 753, networkId,
   }).awaitApproval({ sid: preview.sidBase64Url, appSession: session });
   await assert.rejects(project(browser.NetworkId.parse(preview.networkId.literal)), (error) =>
-    error.code === "invalid_account_id" && error.cause?.nativeStatus === "browser_unavailable");
+    error.code === "ERR_IROHA_NATIVE_BINDING" && error.nativeStatus === "browser_unavailable");
   await assert.rejects(project(browser.NetworkId.fromBytes(new Uint8Array(32).fill(3))), (error) =>
     error.code === "invalid_wallet_approval" && error.cause?.message.includes("another network"));
   await assert.rejects(project(preview.networkId, "https://other-torii.example"), (error) =>

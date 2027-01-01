@@ -121,6 +121,9 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, be
     # select_keys installs a record on a key conflict.
     (SELECT_KEYS, "((*_1).32: std::option::Option<safety::SafetyRecord>) = move _29;\n        _32",
      "((*_1).32: std::option::Option<safety::SafetyRecord>) = move _47;\n        _32", "select_keys"),
+    # The key lookup must use the filtered selection.
+    (SELECT_KEYS, ">(move _43, move _45) -> [return: bb28, unwind: bb36];",
+     ">(move _44, move _45) -> [return: bb28, unwind: bb36];", "select_keys"),
     # SafetyRecord::fresh starts with a timeout reservation.
     (FRESH, "timeout: move _12,", "timeout: move _5,", "not None"),
     # A fresh key cannot carry an alternate TC. The older-TC path must still run the lock step.

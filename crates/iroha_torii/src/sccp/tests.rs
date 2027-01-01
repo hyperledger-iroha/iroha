@@ -750,7 +750,10 @@ async fn capabilities_list_paths_profiles_and_limits() {
     let capabilities: SccpCapabilitiesV1 =
         decode(respond(Some(&norito_accept()), offered.data())).await;
     assert_eq!(capabilities.limits, SccpReadLimitsV1::v1());
-    assert_eq!(capabilities.profiles.len(), 4);
+    assert_eq!(
+        capabilities.profiles.len(),
+        iroha_sccp::light_client::profile::SCCP_LC_PROFILE_NETWORKS_V1.len()
+    );
     assert!(
         capabilities
             .profiles

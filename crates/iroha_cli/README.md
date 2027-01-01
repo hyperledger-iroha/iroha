@@ -331,6 +331,19 @@ reject duplicate decoded JSON keys. `contract debug-call` and
 `contract debug-view` print their whole report on stdout and exit 1 when the
 run fails.
 
+`iroha offline axt prove` and `iroha offline axt sign` turn an AXT issuance
+exported by `iroha3d --check-replay --axt-issuance-request` into the contract
+argument that redeems its spends. `prove` takes `--bundle`, `--bundle-sha256`,
+`--terms` and `--output`, and uses no key. `sign` takes `--issuance`,
+`--issuance-sha256`, `--issuer-key-file` and `--output`. It verifies the complete
+issuance before it opens the key file. The key file holds one canonical private
+key, is owned by the caller and has mode 0600 or 0400. Both commands run without a
+client configuration, write one new file in an existing owner-private directory and
+submit nothing. The terms file is closed JSON with `descriptor`, `budget`,
+`group_binding`, `expiry_slot`, `first_handle_counter` and `max_clock_skew_ms`; set
+the last two to `null` for the exported counter and no extra skew. See
+[issuing spends](../../specs/amx.md#issuing-spends) for the counter order and limits.
+
 `iroha offline registration-package` verifies and packages a successful Global
 KAGEMUSHA token registration without submitting or signing a transaction. Supply
 an owner-private `--input-dir` containing sealed `scheme.norito`,

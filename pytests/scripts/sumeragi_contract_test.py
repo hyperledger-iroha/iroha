@@ -43,12 +43,30 @@ def test_ordered_rows_and_payload_hash_bind_their_helpers(contract):
         f"{node}/crypto/funded.rs::fn hash_payload(",
         f"{node}/driver/mod.rs::fn hash_payload(",
     }
-    for name in ("AvailabilitySafety", "AvailabilityCustody", "AvailabilityLiveness", "Chain"):
+    for name in ("AvailabilitySafety", "AvailabilityCustody", "AvailabilityLiveness", "AvailabilityReturn", "Chain"):
         model = f"Sumeragi.{name}"
         pins = contract.reviewed_sources(model)[model]
         assert stop <= pins.keys()
         if name != "AvailabilitySafety":
             assert digest <= pins.keys()
+        if name == "AvailabilityReturn":
+            artifact = f"{core}/availability/artifact"
+            assert {
+                f"{artifact}/custody.rs::fn reconstruct(",
+                f"{artifact}.rs::fn check_codeword(",
+                f"{artifact}.rs::fn check_payload(",
+                f"{artifact}.rs::impl HashedPayload<'_> {{",
+            } <= pins.keys()
+
+
+def test_build_rescheduling_and_held_refusals_are_reviewed(contract):
+    """Track rescheduling wherever a writer inventory constrains the build state."""
+    for name in ("Pacemaker", "CompiledOwnProposal", "CompiledBuildState"):
+        model = f"Sumeragi.{name}"
+        pins = contract.reviewed_sources(model)[model]
+        assert "crates/iroha_sumeragi/src/machine/propose.rs::fn aim_proposal(" in pins
+    lane = "Sumeragi.LaneSafety"
+    assert "crates/iroha_core/src/tx.rs::fn regate(" in contract.reviewed_sources(lane)[lane]
 
 
 def test_availability_checks_all_its_pins_without_changing_other_models(contract, monkeypatch, tmp_path, capsys):

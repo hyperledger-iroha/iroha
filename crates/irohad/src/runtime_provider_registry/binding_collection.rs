@@ -307,18 +307,16 @@ fn collect_storage_security_bindings(
                 governance_service,
             )?),
         )?;
-    } else {
-        if governance_service.head_authenticator_handle.is_some()
-            || governance_service.head_authenticator_revision.is_some()
-            || governance_service
-                .head_authenticator_policy_digest
-                .is_some()
-            || governance_service.head_request_auth_public_key.is_some()
-        {
-            return Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-                IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
-            ));
-        }
+    } else if governance_service.head_authenticator_handle.is_some()
+        || governance_service.head_authenticator_revision.is_some()
+        || governance_service
+            .head_authenticator_policy_digest
+            .is_some()
+        || governance_service.head_request_auth_public_key.is_some()
+    {
+        return Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
+            IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
+        ));
     }
     let checkpoint_store_configured = governance_service.checkpoint_store_handle.is_some()
         || governance_service.checkpoint_store_revision.is_some()

@@ -17,7 +17,7 @@ use super::{
         SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionStepV1, SccpAdmissionView,
         SccpExemptClassV1,
     },
-    light_clients::{WorldLightClientView, admission_profiles},
+    light_clients::admission_profiles,
     store,
 };
 use crate::state::WorldReadOnly;
@@ -307,7 +307,7 @@ pub fn preverify(
             .map_err(|error| SccpAdmissionRejectV1::from_attempt(error.into()))?;
     // The light client the bundled advances move is the route's source chain's.
     let network = submit.network.source_chain();
-    let original = WorldLightClientView(world);
+    let original = view.attested_light_clients(world);
     let mut total_work = iroha_sccp::light_client::SccpVerifierWorkV1::default();
     let mut reserve_work =
         |work: iroha_sccp::light_client::SccpVerifierWorkV1| -> Result<(), SccpAdmissionRejectV1> {

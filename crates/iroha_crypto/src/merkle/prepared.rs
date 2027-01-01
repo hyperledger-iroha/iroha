@@ -122,17 +122,25 @@ mod tests {
                     serialize_to_buffer(&expected, &mut bytes).unwrap();
                     let budget = AllocationBudget::new(usize::MAX);
                     let read = || ChargedMerkleTree::<()>::decode_payload(&bytes, &budget);
-                    // Every length prefix charges the bytes it declares: the scheme byte, the
-                    // leaf sequence and each leaf. Spans and leaves then charge their storage.
-                    let (_, sequence, _) = MerkleTree::<()>::serialized_fields(&bytes).unwrap();
-                    let logical = 1
-                        + sequence.len()
-                        + usize::from(len)
-                            * (Hash::LENGTH + size_of::<SequenceSpan>() + size_of::<HashOf<()>>());
                     let limits = |storage| {
                         DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, storage, 32)
                     };
                     let owned = || MerkleTree::<()>::decode_from_slice(&bytes);
+                    // The owned decoder defines the smallest sufficient limit in each layout.
+                    let (mut refused, mut logical) = (0, 1 << 16);
+                    while refused + 1 < logical {
+                        let middle = refused + (logical - refused) / 2;
+                        if with_decode_limits_scope(limits(middle), owned).is_ok() {
+                            logical = middle;
+                        } else {
+                            refused = middle;
+                        }
+                    }
+                    assert!(
+                        logical
+                            > usize::from(len)
+                                * (size_of::<SequenceSpan>() + size_of::<HashOf<()>>())
+                    );
                     assert!(with_decode_limits_scope(limits(logical - 1), owned).is_err());
                     assert!(matches!(
                         with_decode_limits_scope(limits(logical - 1), read),

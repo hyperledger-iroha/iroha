@@ -509,7 +509,7 @@ impl<'state> StateBlock<'state> {
             current_axt_slot_from_block(&this._curr_block, this.nexus.axt.slot_length_ms);
         let axt_replay_retention_slots = this.nexus.axt.replay_retention_slots.get();
         if world_effects.is_none() && this.execution_output_plan.is_none() {
-            this.prune_axt_replay_ledger(current_axt_slot, axt_replay_retention_slots);
+            this.prune_expired_axt_guards(current_axt_slot, axt_replay_retention_slots);
         }
         let state_ref = this.state_ref;
         #[cfg(feature = "telemetry")]

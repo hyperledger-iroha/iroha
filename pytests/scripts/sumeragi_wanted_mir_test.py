@@ -1,5 +1,6 @@
 """Normal-path MIR controls for wanted-body lookup, original custody and configuration."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -10,8 +11,10 @@ import sumeragi_wanted_mir as gate
 
 
 @pytest.fixture(scope="module")
-def actual(sumeragi_reducer_mir):
-    return gate.programs(sumeragi_reducer_mir)
+def actual(request):
+    retained = os.environ.get("SUMERAGI_REDUCER_MIR")
+    mir = Path(retained).read_text(encoding="utf-8") if retained else request.getfixturevalue("sumeragi_reducer_mir")
+    return gate.programs(mir)
 
 
 def test_production_normal_paths_match(actual):
@@ -33,6 +36,7 @@ def test_production_normal_paths_match(actual):
             "::<impl ByteSequence<SharedBytes<AvailabilityDomain>>>",
         ),
         ("pool", "0: bb3, otherwise: bb2", "0: bb2, otherwise: bb3"),
+        ("bytes", "(*_3) as Admitted).0", "(*_3) as Admitted).1"),
         ("bytes", "belongs_to(copy _5, copy _2)", "belongs_to(copy _5, copy _1)"),
         ("sourceConfig", "&AvailabilitySource.config", "&AvailabilitySource.block_hash"),
         ("sourceConfig", "<SourceConfig as Deref>::deref", "<SourceConfig as Borrow>::borrow"),

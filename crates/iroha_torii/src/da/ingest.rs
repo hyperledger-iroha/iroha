@@ -76,8 +76,6 @@ const META_DA_REGISTRY_OWNER: &str = "da.registry.owner";
 const RETIRED_TAIKAI_CACHE_HINT_KEY: &str = "taikai.cache_hint";
 const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 const SECS_PER_MONTH: u64 = 30 * 24 * 60 * 60;
-/// How far a publisher's clock may run ahead of this node's.
-const ISSUE_TIME_SKEW_SECS: u64 = 5 * 60;
 struct FreshReplayReservation {
     cache: Arc<ReplayCache>,
     reservation: Option<ReplayReservation>,
@@ -886,7 +884,6 @@ fn compute_da_manifest_candidate(
         rent_policy,
         chunking_observer,
     )?;
-    require_current_issuance(manifest.manifest.issued_at_unix, queued_at_secs)?;
     let candidate = persistence::DaIngestServerAssignmentV1::try_new(
         request,
         queued_at_secs,
@@ -3991,22 +3988,15 @@ fn resolve_manifest_with_observer(
         })?;
         let supplied_taikai_issued_at_unix = matches!(request.blob_class, BlobClass::TaikaiSegment)
             .then_some(manifest.issued_at_unix);
-        if supplied_taikai_issued_at_unix == Some(0) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "caller-supplied Taikai manifest issued_at_unix must be greater than zero"
-                    .to_owned(),
-            ));
-        }
-        // Retention starts at the later of both times and storage is reclaimed only after it, so
-        // a time from the far future would hold this node's source budget for good.
-        if supplied_taikai_issued_at_unix
-            .is_some_and(|issued| issued > queued_at_unix.saturating_add(ISSUE_TIME_SKEW_SECS))
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "caller-supplied Taikai manifest issued_at_unix is in the future".to_owned(),
-            ));
+        if let Some(issued) = supplied_taikai_issued_at_unix {
+            if issued == 0 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "caller-supplied Taikai manifest issued_at_unix must be greater than zero"
+                        .to_owned(),
+                ));
+            }
+            require_current_issuance(issued, queued_at_unix)?;
         }
         let expected_ipa = ipa_commitment_from_chunks(&chunk_commitments)?;
         let ipa_commitment = if manifest.ipa_commitment.is_zero() {

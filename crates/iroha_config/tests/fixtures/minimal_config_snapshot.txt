@@ -594,7 +594,7 @@ Root {
                     },
                     Warm: RetentionPolicy {
                         hot_retention_secs: 21600,
-                        cold_retention_secs: 2592000,
+                        cold_retention_secs: 21600,
                         required_replicas: 4,
                         storage_class: Warm,
                         governance_tag: GovernanceTag(
@@ -603,7 +603,7 @@ Root {
                     },
                     Cold: RetentionPolicy {
                         hot_retention_secs: 3600,
-                        cold_retention_secs: 15552000,
+                        cold_retention_secs: 86400,
                         required_replicas: 3,
                         storage_class: Cold,
                         governance_tag: GovernanceTag(
@@ -2088,6 +2088,10 @@ Root {
                 bsc: [
                     "https://bsc-dataseed.bnbchain.org/",
                     "https://bsc-rpc.publicnode.com/",
+                ],
+                solana: [
+                    "https://api.mainnet-beta.solana.com/",
+                    "https://solana-rpc.publicnode.com/",
                 ],
                 ton_liteservers: [
                     "5.9.10.47:19949:n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=",

@@ -326,6 +326,11 @@ pub trait SccpAdmissionView {
     fn sccp_verifier_limits(&self) -> &iroha_config::parameters::actual::Sccp;
     /// Return the live Taira `NetworkId`, which message ids bind.
     fn taira_network_id(&self) -> iroha_data_model::NetworkId;
+    /// Read the light clients of `world` with the committee that attests now (§4.13.6).
+    fn attested_light_clients<'world, W: WorldReadOnly + ?Sized>(
+        &self,
+        world: &'world W,
+    ) -> super::light_clients::AttestedLightClientView<'world, W>;
     /// Return the Taira time of the latest committed block (admission-time freshness checks).
     fn committed_time_ms(&self) -> u64;
     /// Exact original executed time for pause expiry, distinct from fee observation time.
@@ -344,6 +349,15 @@ impl<T: StateReadOnly + ?Sized> SccpAdmissionView for T {
     }
     fn taira_network_id(&self) -> iroha_data_model::NetworkId {
         *self.network_id()
+    }
+    fn attested_light_clients<'world, W: WorldReadOnly + ?Sized>(
+        &self,
+        world: &'world W,
+    ) -> super::light_clients::AttestedLightClientView<'world, W> {
+        let network_id = *self.network_id().as_bytes();
+        let instance =
+            super::light_clients::consensus_instance(&network_id, self.chain_id().as_str());
+        super::light_clients::AttestedLightClientView::new(world, network_id, instance)
     }
     fn committed_time_ms(&self) -> u64 {
         self.query_ledger_time_ms()
@@ -478,8 +492,8 @@ pub fn exempt_cap(world: &(impl WorldReadOnly + ?Sized)) -> Option<u32> {
 /// Return whether a block whose eligible SCCP transactions have `classes`
 /// ([`exempt_class_of_entrypoint`]), in block order, respects the per-block caps of the parent
 /// state `world` (§4.19): at most one keepalive, one forgery evidence and one keeper advance
-/// per source chain, and at most `max_exempt_transactions_per_block` less those fixed quotas of
-/// self-claims.
+/// per source chain, and at most `max_exempt_transactions_per_block` less the fixed quotas
+/// ([`SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1`]) of self-claims.
 ///
 /// This is the rule [`SccpExemptBlockBudgetV1`] applies during proposal selection, so a block
 /// its proposer built always passes.
@@ -1036,8 +1050,8 @@ mod tests {
         .collect::<Vec<_>>();
         assert_eq!(
             others.len() + claims,
-            parameters.max_exempt_transactions_per_block as usize,
-            "the quotas fill the cap exactly"
+            parameters.max_exempt_transactions_per_block as usize + 1,
+            "the quotas fill the cap exactly, and Solana's advance comes on top"
         );
         for class in others {
             assert!(budget.admit(Some(class)), "{class:?} behind the claims");

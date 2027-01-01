@@ -1631,9 +1631,11 @@ def require_block_start_construction(state: str) -> None:
          "original armed State owner writer retirement", "2e13183a5b1d2bf71b0e24ebe42df5cecc2f97025d4930b9a9c8f0be410b53e1"),
         (state_path, "impl Drop for StateBlock<'_>", None, (),
          "original armed State owner refund and notice order", "777282508d62d77ce46bdcf1b6bd52824be655d44dab69a9b92940e3e89866ba"),
+        # The replacement shares the ordinary carrier's pre-acquisition reservation.
+        # It still authenticates against the acquired predecessor before DA rewind.
         (state_path, "fn block_and_revert_with_pristine_carrier_stage_inner<E: std::fmt::Debug>(",
          "impl State", (replacement_lint, gate),
-         "conditional replacement acquisition and handoff", "5a0236b8bf7dee43546ec3fe4d7295bfd3944c94feb44c6c02d221e564f9b4d9"),
+         "conditional replacement acquisition and handoff", "f063f687b16720f400975d913a091dc2b48dbf1c0d4025de182566778997d186"),
     )
     for location, declaration, owner, attributes, obligation, expected in owners:
         item = construction_rust_item(sources[location], declaration, location, owner, attributes)
@@ -1967,11 +1969,31 @@ def require_retired_parliament_release_exposure() -> None:
                 raise RuntimeError(f"{path}: current Parliament handler body changed: {name}")
     startup = rust_item(daemon, "async fn activate_with_runtime_deps(", daemon_path)
     builder = rust_item(startup, "let runtime_deps = (|| {", daemon_path)
+    # The only additional attachment is the SCCP Solana attestor. Its setter
+    # preserves the other dependencies and absence keeps the original builder.
+    setter = construction_rust_item(located_torii, "pub fn with_solana_attestor(", torii_path,
+                                    "impl ToriiRuntimeDeps", ("#[must_use]",))
+    if rust_token_digest(setter) != rust_token_digest("""
+        pub fn with_solana_attestor(mut self, attestor: Arc<sccp::solana::SolanaAttestor>) -> Self {
+            self.solana_attestor = Some(attestor);
+            self
+        }
+    """):
+        raise RuntimeError(f"{torii_path}: unexpected work in the Solana attestor setter")
+    continuation = compact_rust("""
+        )();
+        let runtime_deps = if let Some(attestor) = solana_attestor {
+            runtime_deps.with_solana_attestor(attestor)
+        } else {
+            runtime_deps
+        };
+        let queue_backpressure = queue.backpressure_handle();
+    """)
     # BLS-normal and ML-DSA-65 nodes use their own key for both private
     # settlement signers. The builder installs no Parliament share provider.
     if (compact_rust(mask_rust(startup)).count("letruntime_deps=(||{") != 1
             or rust_token_digest(builder) != "4b2d9d93cab975f812570a11edf7485432adb219992a4f91b49f64d8f83cebd9"
-            or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(")();letqueue_backpressure=")):
+            or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(continuation)):
         raise RuntimeError(f"{daemon_path}: current Torii dependency construction changed")
 
 
@@ -2096,9 +2118,10 @@ def require_block_start_phase_call_order(state: str) -> None:
         raise RuntimeError(f"{state_path}: start phases changed their reviewed complete entry bodies")
 
 
-# The ordinary carrier uses the original pre-block World. Its admission failure
-# remains a local deferral, as in the replacement path before DA rewind.
-BLOCK_START_CONSTRUCTOR_DIGEST = "77686d9024bb5c4fd837c0dba49dad91894167867bb910db92f693139b1dcb8f"
+# Only a full history pool can reclaim a pending merge and retry the same
+# reservation once. Membership refusal stays local and precedes acquisition.
+# The original pre-block World still fills the admitted carrier before either callback.
+BLOCK_START_CONSTRUCTOR_DIGEST = "e5f147a0347e2615034f321710fd0c38760005d2c038f8a33ad9dc8c22641461"
 
 
 def require_block_start_world_transition_refusals(located: str, constructor: str) -> None:
@@ -3660,7 +3683,9 @@ impl<'state> StateBlock<'state> {
 # The original block also retains its authenticated genesis runtime foundation.
 # The keyed cut retains its exact tip for a post-publication export notice.
 # Slash telemetry borrows the charged amounts after lifecycle release.
-ORIGINAL_PUBLICATION_OWNER_DIGEST = "b73038155e54b7068a58aa7e7a237eaf5c2bc1af08153cb6768425864656ce40"
+# Without prepared effects or an output plan the first attempt prunes expired
+# AXT guards and their unreferenced budget families before freezing the World.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "99d7a9167b7ca905282bd774de4e223942de62f2acf9210b151abdac6deebd9e"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"

@@ -3,8 +3,10 @@
 struct AppendProposal<'a> {
     /// The comparison covers the same immutable graph until storage finishes.
     compared: retained_result::Comparison<'a>,
-    /// Consumed on the first encoding, even if quota or storage later refuses.
+    /// Consumed on the first whole encoding, even if quota or storage later refuses.
     result: Option<retained_result::AppendResult>,
+    /// The body that the journal may already hold for this height.
+    opening: Option<retained_result::Opening>,
     /// Only a complete canonical frame can cross the quota handoff.
     budgeted: Option<retained_result::StoredWire>,
 }
@@ -15,13 +17,23 @@ impl AppendProposal<'_> {
         self.compared.covers(block)
     }
 
-    /// Retire the image before calling the fallback writer or returning
-    /// the frame. No journal write, barrier or marker needs the scratch.
+    /// Finish an early body, or retire the image before calling the fallback
+    /// writer or returning the whole frame. Only the append knows whether the
+    /// journal still holds that body, so it retires the image of a finished one.
+    /// No journal write, barrier or marker needs the scratch.
     fn encode(
         proposal: Option<&mut Self>,
         block: &SignedBlock,
     ) -> std::result::Result<retained_result::StoredWire, norito::Error> {
         let compared = if let Some(proposal) = proposal {
+            if let Some(opening) = &proposal.opening
+                && let Some(wire) = proposal
+                    .result
+                    .as_ref()
+                    .and_then(|image| image.try_finish(block, proposal.compared, opening))
+            {
+                return Ok(wire);
+            }
             if let Some(wire) = proposal
                 .result
                 .take()
@@ -421,6 +433,8 @@ impl Kura {
         block: &iroha_data_model::block::SharedSignedBlock,
         mut witness: Option<PreparedIndexWitness<'_>>,
     ) -> Result<()> {
+        // Its helper lends the image and takes the writer lock, so wait before both.
+        self.settle_early_body();
         // Freed after every lock and every deferred notification below, on each return.
         let mut evicted = Evicted::new(self);
         // The caller has already withdrawn the image and kept its payload pin.
@@ -492,6 +506,7 @@ impl Kura {
             }
         }
 
+        let opening = self.block_store.lock().early_opening(actual_height);
         // The quota encoder may hand its exact allocation to an uncontended
         // writer. Both sides check the live graph, registry and codec scope.
         let mut proposal = witness
@@ -500,6 +515,7 @@ impl Kura {
             .map(|compared| AppendProposal {
                 compared,
                 result,
+                opening,
                 budgeted: None,
             });
         self.check_storage_budget(block, proposal.as_mut())?;

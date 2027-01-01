@@ -729,6 +729,15 @@ Run these with a new binary before it replaces an old one:
   The new private directory contains the unchanged signed checkpoint, a sparse Kura store with
   certified prefix proofs and actual H+1, and a final `checkpoint-transfer.json` inventory.
   Direct read-only restore uses the exporter's public snapshot key and Merkle chunk size.
+- `--check-replay --axt-issuance-request <request.json> --axt-issuance-output <new-file>`
+  exports one finalized source call and the current issuing authority after a matched replay,
+  for [issuing AXT spends](../../specs/amx.md#issuing-spends). The closed JSON request has
+  `schema` (`iroha.axt-issuance-export-request.v1`), `network_id`, `source_height`,
+  `source_tx_index`, `source_call` and `target` (`dataspace_id` and `code_hash` of the deployed
+  contract that will redeem). The call must contain one or two equal transfers of one asset. The
+  output needs an existing owner-private parent outside every node and configuration store. The
+  command prints the transfers, issuer, next handle counter and SHA-256, uses no issuer key and
+  signs nothing. The file contains all quantity effects of the call, including fees.
 - `--receive-runtime-checkpoint-from <Torii-origin> --runtime-checkpoint-output <new-directory>`
   downloads a served package and checks the complete State at H and actual H+1 on a Strict copy.
   With `snapshot.mode = "read_write"`, the recipient signs an immutable copy of H with its own

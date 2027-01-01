@@ -189,6 +189,8 @@ impl Drop for RetireOnRefusal<'_> {
 impl KuraBlockStore {
     /// Select only after the historical, committed-retry and height checks.
     pub(super) fn write(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
+        // An early body borrows the staged result while it is written.
+        self.kura.settle_early_body();
         let mut retire = RetireOnRefusal(Some((&self.staging, &qc.block_hash)));
         if !body.admitted_to(&self.execution_budget) {
             return Err(invalid("publication uses another allocation pool").into());

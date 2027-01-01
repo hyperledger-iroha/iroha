@@ -88,7 +88,7 @@ pub(super) fn prove_claim(
     let now = authority.source_verification_time_ms(wall_clock_ms());
     let mut evidence = build(
         &original,
-        original.replay(),
+        original.replay()?,
         builder,
         event,
         payload,

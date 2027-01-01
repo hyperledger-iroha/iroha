@@ -112,8 +112,7 @@ mod tests {
     use super::*;
 
     fn bytes(value: &Value) -> Vec<u8> {
-        let text = value.as_str().expect("a hex string");
-        hex::decode(text.trim_start_matches("0x")).expect("hex")
+        crate::decode_hex_bytes(value.as_str().expect("a hex string")).expect("hex")
     }
 
     /// The account that the program writes at a deployment with the shared vectors' parameters.

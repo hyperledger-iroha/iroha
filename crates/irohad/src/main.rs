@@ -34,6 +34,7 @@ mod panic_recovery;
 mod peers_gossiper_topology_sync;
 /// `--check-replay`: replay a copy of the stopped node's store with this build.
 mod replay_check;
+pub use replay_check::axt_issuance_export::AxtIssuanceExportArgs;
 pub use replay_check::fee_evidence_export::Options as FeeEvidenceExportArgs;
 /// Selection of the supervised execution vote role for one launch.
 #[path = "main/enrolled_seat.rs"]
@@ -1043,6 +1044,9 @@ pub struct StartupArgs {
     /// Offline, operator-only finality anchors and authenticated fee windows.
     #[command(flatten)]
     pub fee_evidence: FeeEvidenceExportArgs,
+    /// Offline export of one finalized source call for AXT issuance.
+    #[command(flatten)]
+    pub axt_issuance: AxtIssuanceExportArgs,
     /// Require this registered account to retain `SoraCloud` deployment authority
     /// after executing the exact signed genesis during offline validation.
     #[arg(long, value_name = "ACCOUNT_ID", requires = "check_config")]
@@ -4791,6 +4795,19 @@ impl Iroha {
                 config.common.key_pair.clone(), supervisor.shutdown_signal(),
             ));
         }
+        // Torii and the keeper share the node's Solana attestor, which signs with the node key.
+        #[cfg(any(unix, windows))]
+        let solana_attestor = if emergency_fast {
+            None
+        } else {
+            sccp_keeper::solana::attestor(
+                config.sccp.light_client_keeper.clone(),
+                config.common.key_pair.clone(),
+            )
+            .await
+        };
+        #[cfg(not(any(unix, windows)))]
+        let solana_attestor: Option<Arc<iroha_torii::SolanaAttestor>> = None;
         // The SCCP keeper is a supervised task of its own and never aborts the node: its
         // public RPC delays neither block production nor any other task.
         #[cfg(any(unix, windows))]
@@ -4801,6 +4818,7 @@ impl Iroha {
                 &PeerId::new(config.common.key_pair.public_key().clone()),
                 &config.sccp.keeper,
                 config.sccp.light_client_keeper.clone(),
+                solana_attestor.clone(),
                 supervisor.shutdown_signal(),
             )
         {
@@ -5150,6 +5168,11 @@ impl Iroha {
             runtime_deps
         }
         })();
+        let runtime_deps = if let Some(attestor) = solana_attestor {
+            runtime_deps.with_solana_attestor(attestor)
+        } else {
+            runtime_deps
+        };
         let queue_backpressure = queue.backpressure_handle();
         // Start proof lanes before Torii begins accepting submissions so one-time GPU setup happens
         // during node startup instead of the first hot-path transaction burst.
@@ -8854,6 +8877,14 @@ fn run_main_with_config_guard(
                 &config,
                 pq_runtime.is_some(),
                 output,
+                args.config.as_deref(),
+            );
+        }
+        if let Some(request) = &args.startup.axt_issuance.axt_issuance_request {
+            return args.startup.axt_issuance.run(
+                &config,
+                pq_runtime.is_some(),
+                request,
                 args.config.as_deref(),
             );
         }
@@ -13937,6 +13968,7 @@ mod tests {
                     ironwood_context_export_request: None,
                     ironwood_context_export_output: None,
                     fee_evidence: Default::default(),
+                    axt_issuance: Default::default(),
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,
@@ -14043,6 +14075,7 @@ mod tests {
                     ironwood_context_export_request: None,
                     ironwood_context_export_output: None,
                     fee_evidence: Default::default(),
+                    axt_issuance: Default::default(),
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,

@@ -562,7 +562,11 @@ fn a_founding_selection_covers_exactly_what_the_network_needs() {
     use iroha_core::runtime::catalog;
     for (operator, referenda, expected) in [
         (false, false, None),
-        (true, false, Some(catalog::sccp_genesis_parameter_v1())),
+        (
+            true,
+            false,
+            Some(catalog::sccp_solana_genesis_parameter_v1()),
+        ),
         (
             false,
             true,
@@ -571,7 +575,7 @@ fn a_founding_selection_covers_exactly_what_the_network_needs() {
         (
             true,
             true,
-            Some(catalog::sccp_citizen_referenda_genesis_parameter_v1()),
+            Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()),
         ),
     ] {
         assert_eq!(
@@ -583,6 +587,33 @@ fn a_founding_selection_covers_exactly_what_the_network_needs() {
 }
 
 #[test]
+fn every_recipe_with_referenda_founds_them() {
+    use iroha_core::runtime::catalog;
+    for (recipe, founds) in [
+        (catalog::citizen_referenda_genesis_parameter_v1(), true),
+        (catalog::sccp_citizen_referenda_genesis_parameter_v1(), true),
+        (
+            catalog::sccp_solana_citizen_referenda_genesis_parameter_v1(),
+            true,
+        ),
+        (catalog::sccp_genesis_parameter_v1(), false),
+        (catalog::sccp_solana_genesis_parameter_v1(), false),
+        (catalog::npos_election_genesis_parameter_v1(), false),
+    ] {
+        let recipe = recipe.unwrap();
+        let name = recipe.id().to_string();
+        let mut parameters = Parameters::default();
+        parameters.set_parameter(Parameter::Custom(recipe));
+        assert_eq!(
+            founds_citizen_referenda(&parameters).unwrap(),
+            founds,
+            "{name}"
+        );
+    }
+    assert!(!founds_citizen_referenda(&Parameters::default()).unwrap());
+}
+
+#[test]
 fn a_second_founding_recipe_is_found_whichever_it_is() {
     use iroha_core::runtime::catalog;
     let recipes = [
@@ -591,6 +622,8 @@ fn a_second_founding_recipe_is_found_whichever_it_is() {
         catalog::sccp_genesis_parameter_v1().unwrap(),
         catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
         catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
+        catalog::sccp_solana_genesis_parameter_v1().unwrap(),
+        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap(),
         catalog::npos_election_genesis_parameter_v1().unwrap(),
     ];
     for selected in &recipes {
@@ -1493,7 +1526,7 @@ fn seat_parliament_founds_every_civic_office_within_the_canonical_genesis() {
     assert_eq!(fhe_governance_grants(&after), [governor]);
     assert_eq!(
         report["founding_recipe"].as_str(),
-        Some("runtime_sccp_citizen_referenda_foundation_v1")
+        Some("runtime_sccp_solana_citizen_referenda_foundation_v1")
     );
 
     // Other tools read the citizen manifest, so it has no new field.
@@ -1929,12 +1962,12 @@ fn sccp_genesis_instruction_uses_taira_defaults_and_a_fresh_nonce() {
 
 /// The founding selection that lets an operator activate the routes it registers.
 fn sccp_foundation() -> iroha_data_model::parameter::CustomParameter {
-    iroha_core::runtime::catalog::sccp_genesis_parameter_v1().unwrap()
+    iroha_core::runtime::catalog::sccp_solana_genesis_parameter_v1().unwrap()
 }
 
 /// The founding selection of an operator's network whose citizens also hold referenda.
 fn combined_foundation() -> iroha_data_model::parameter::CustomParameter {
-    iroha_core::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()
+    iroha_core::runtime::catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap()
 }
 
 #[test]

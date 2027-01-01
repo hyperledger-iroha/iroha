@@ -2,7 +2,8 @@
 //! implemented the escrow identity and recognition.
 //!
 //! One core-created escrow account per route, derived from the live `NetworkId` without the
-//! revision and created at genesis. Core rejects every non-SCCP debit, credit, registration or
+//! revision and created at genesis, or with the first profile of a network whose events the
+//! validators attest. Core rejects every non-SCCP debit, credit, registration or
 //! unregistration of it (the guards live in `asset.rs` and `domain.rs` and call
 //! [`is_escrow`]), and `balance(escrow(route)) = Σ_r liability(r) + stranded(route)`.
 //!
@@ -16,7 +17,10 @@
 
 use super::{Error, store};
 use crate::{
-    smartcontracts::{Execute, isi::asset::isi as asset_isi},
+    smartcontracts::{
+        Execute,
+        isi::{asset::isi as asset_isi, helpers::ensure_custody_account},
+    },
     state::{StateReadOnly, StateTransaction, WorldReadOnly},
 };
 use iroha_data_model::{
@@ -71,8 +75,15 @@ pub(super) const BASELINE_ROUTES: [SccpNetworkV1; 4] = [
 ];
 
 /// The signed SCCP foundation also provisions the separate TON testnet KUSD escrow.
-/// Extending the route registry requires reviewing the founding inventory.
-pub(super) const FOUNDATION_ROUTES: [SccpNetworkV1; 5] = SCCP_ROUTE_NETWORKS_V1;
+/// A network with attested events is in no founding list: the activation of its first profile
+/// opens its route. Extending this list requires reviewing the founding inventory.
+pub(super) const FOUNDATION_ROUTES: [SccpNetworkV1; 5] = [
+    SccpNetworkV1::EthereumMainnet,
+    SccpNetworkV1::BscMainnet,
+    SccpNetworkV1::TonMainnet,
+    SccpNetworkV1::TonTestnet,
+    SccpNetworkV1::TonTestnetKusd,
+];
 
 /// Create the route escrow accounts and empty routes (genesis, §4.1).
 ///
@@ -122,6 +133,37 @@ pub(super) fn create_escrows_for(
         })?;
         store::routes::insert(state_transaction, network, route)?;
     }
+    Ok(())
+}
+
+/// Open the route of a network with attested events, when its first profile is enacted
+/// (§4.13.6). Such a network is in no founding list, and `Register<Account>` refuses its escrow
+/// after genesis, so the escrow is created like every other protocol custody.
+///
+/// # Errors
+///
+/// Fails for any other network, and when the route or its escrow account already exists.
+pub(super) fn open_attested_route(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+) -> Result<(), Error> {
+    let refuse = |reason: &str| {
+        Error::InvariantViolation(format!("SCCP: {} {reason}", network.profile_key()).into())
+    };
+    if !network.is_attested() {
+        return Err(refuse("gets its route from the founding block only"));
+    }
+    if store::routes::contains(&*state_transaction.world, &network) {
+        return Err(refuse("already has its route"));
+    }
+    let escrow = escrow_account(state_transaction.network_id(), network)
+        .ok_or_else(|| refuse("has no route"))?;
+    let route =
+        SccpRouteV1::empty(network, escrow.clone()).ok_or_else(|| refuse("has no route"))?;
+    if !ensure_custody_account(&escrow, state_transaction)? {
+        return Err(refuse("already has an escrow account"));
+    }
+    store::routes::insert(state_transaction, network, route)?;
     Ok(())
 }
 
@@ -456,7 +498,7 @@ mod tests {
             "one escrow per route network"
         );
         let network_id = *stx.network_id();
-        for network in SCCP_ROUTE_NETWORKS_V1 {
+        for network in FOUNDATION_ROUTES {
             let escrow = escrow_account(&network_id, network).expect("route");
             assert!(
                 stx.world.account(&escrow).is_ok(),
@@ -502,12 +544,37 @@ mod tests {
     }
 
     #[test]
+    fn only_an_attested_network_opens_its_route_after_genesis() {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        for network in FOUNDATION_ROUTES {
+            let error = open_attested_route(&mut stx, network).expect_err("a founding route");
+            assert!(error.to_string().contains("founding block"), "{error}");
+        }
+        let network = SccpNetworkV1::SolanaMainnet;
+        let escrow = escrow_account(stx.network_id(), network).expect("route");
+        open_attested_route(&mut stx, network).expect("the first profile opens the route");
+        let route = store::routes::get(&*stx.world, &network).expect("a route");
+        assert_eq!(route.escrow, escrow);
+        assert!(route.revisions.is_empty());
+        assert!(stx.world.account(&escrow).is_ok());
+        assert!(stx.world.account_controller(&escrow).is_none());
+        assert!(is_escrow(&*stx.world, &escrow));
+        let error = open_attested_route(&mut stx, network).expect_err("open already");
+        assert!(error.to_string().contains("already has"), "{error}");
+        Unregister::account(escrow)
+            .execute(&authority(1), &mut stx)
+            .expect_err("the escrow stays");
+    }
+
+    #[test]
     fn escrow_accounts_cannot_be_registered_or_unregistered_ordinarily() {
         let state = blank_state();
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
         create_escrows_for(&mut stx, &FOUNDATION_ROUTES).expect("escrows");
-        for network in SCCP_ROUTE_NETWORKS_V1 {
+        for network in FOUNDATION_ROUTES {
             let escrow = escrow_account(stx.network_id(), network).expect("route");
             assert!(
                 Register::account(Account::new(escrow.clone()))

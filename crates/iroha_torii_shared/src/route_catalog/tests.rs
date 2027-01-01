@@ -969,7 +969,13 @@ mod tests {
         }
         for route in sccp::ROUTES {
             assert!(CATALOGED_ROUTES.contains(route));
-            assert_eq!(route.method(), HttpMethod::Get);
+            // Asking for signatures has a body. It changes nothing on Taira either.
+            let method = if *route == sccp::SOLANA_ATTESTATIONS {
+                HttpMethod::Post
+            } else {
+                HttpMethod::Get
+            };
+            assert_eq!(route.method(), method);
             assert_eq!(route.effect(), RouteEffect::ReadOnly);
             assert_eq!(route.admission(), AdmissionPolicy::Public);
             assert_eq!(route.surface(), ApiSurface::Public);

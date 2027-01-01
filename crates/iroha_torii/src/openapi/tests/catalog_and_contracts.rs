@@ -452,6 +452,16 @@ fn sccp_governance_openapi_tracks_the_v1_parliament_proposal() {
             "bucket_code"
         ]
     );
+    let solana = schemas
+        .get("SccpSolanaDeploymentV1")
+        .and_then(Value::as_object)
+        .and_then(|schema| schema.get("required"))
+        .and_then(Value::as_array)
+        .expect("Solana deployment required fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(solana, ["program", "route", "program_hash"]);
 }
 #[test]
 fn production_constants_embedded_in_openapi_remain_frozen() {

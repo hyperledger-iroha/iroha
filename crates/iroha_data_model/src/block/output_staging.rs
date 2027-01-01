@@ -460,22 +460,30 @@ where
 
     fn install(&mut self, result: SealedResult, budget: &AllocationBudget) {
         // Failure of either physical allocation drops the entire image.
-        let admit = || {
-            let mut credit = budget.try_reserve_bytes(self.control_bytes()?).ok()?;
-            // The same prepaid layout as ChargedShared, with exclusive
-            // access after the only handle has left the staging slot.
-            let charge = credit.try_split(StagedResult::layout()).ok()?;
-            let image = StagedResult::try_new(result, charge)
-                .map_err(|(result, charge, _)| {
-                    // As in ChargedShared, refund the refused control first.
-                    drop(charge);
-                    result
-                })
-                .ok()?;
-            ChargedShared::from_reservation(T::from(image), &mut credit).ok()
-        };
-        *self = admit();
+        *self = self
+            .control_bytes()
+            .and_then(|bytes| attach(result, bytes, budget));
     }
+}
+
+/// Fund and allocate both controls of one image, or drop it.
+fn attach<T: From<StagedResult>>(
+    result: SealedResult,
+    control_bytes: usize,
+    budget: &AllocationBudget,
+) -> Option<ChargedShared<T>> {
+    let mut credit = budget.try_reserve_bytes(control_bytes).ok()?;
+    // The same prepaid layout as ChargedShared, with exclusive
+    // access after the only handle has left the staging slot.
+    let charge = credit.try_split(StagedResult::layout()).ok()?;
+    let image = StagedResult::try_new(result, charge)
+        .map_err(|(result, charge, _)| {
+            // As in ChargedShared, refund the refused control first.
+            drop(charge);
+            result
+        })
+        .ok()?;
+    ChargedShared::from_reservation(T::from(image), &mut credit).ok()
 }
 
 /// A retained proposal and its installed result must use this same scope.

@@ -2,12 +2,17 @@
 //!
 //! A node first reads what is asked for itself. Only when that gives a statement does it ask the
 //! other members, so a request for an unregistered account never reaches them.
+//!
+//! Every asker has a lane of its own ([`SolanaAskerV1`]): the node's light-client duty, the public
+//! route, each committee member, and the other nodes together. What fills one lane holds up no
+//! other.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fmt,
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -23,12 +28,26 @@ use iroha_sccp::solana::{
     request::{SolanaAttestationRequestV1, SolanaAttestedV1, SolanaShareV1},
     statement::{SolanaDeploymentRefV1, SolanaStatementContextV1},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
-/// Reads of Solana that a node does at the same time for the public, and as many for its peers.
+mod service;
+pub use service::{MAX_REQUEST_BYTES, committee_state, handler_attestations};
+#[cfg(feature = "connect")]
+pub(crate) use service::{MAX_SHARE_BYTES, admit_peer, answer_peer, connect};
+
+/// Requests that a node handles at the same time for one other node. A node asks every member once
+/// for each request that it collects, so [`places`] gives its own two lanes as many together.
+const PLACES: usize = 16;
+/// Requests of all other nodes that wait or run at the same time: those of 31 members and of the
+/// nodes outside the committee.
+#[cfg(feature = "connect")]
+pub(crate) const PEER_REQUESTS: usize = 32 * PLACES;
+/// Reads of Solana that a node does at the same time for one asker.
 const READS_AT_ONCE: usize = 4;
 /// How long a request waits for one of them.
 const READ_QUEUE: Duration = Duration::from_secs(2);
+/// How long the whole committee has for one request, below the timeout of an HTTP route.
+const COLLECT: Duration = Duration::from_secs(50);
 /// Complete answers that a node remembers. They stay valid until the committee changes.
 const ANSWERS: usize = 256;
 
@@ -61,6 +80,10 @@ impl SolanaCommitteeStateV1 {
 /// Why there is no attestation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SolanaCollectError {
+    /// This node has no usable Solana endpoints.
+    NoEndpoint,
+    /// Solana has no active profile and no route.
+    Inactive,
     /// This node could not make the statement.
     Own(SolanaMemberError),
     /// Too few members signed before the deadline.
@@ -77,6 +100,10 @@ pub enum SolanaCollectError {
 impl fmt::Display for SolanaCollectError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoEndpoint => {
+                formatter.write_str("this node reads no Solana endpoints; ask another one")
+            }
+            Self::Inactive => formatter.write_str("Solana is not active on this network"),
             Self::Own(error) => error.fmt(formatter),
             Self::TooFew { signed, needed } => write!(
                 formatter,
@@ -96,13 +123,72 @@ impl From<SolanaMemberError> for SolanaCollectError {
 }
 
 type Answer = (u64, SolanaAttestationRequestV1, SolanaAttestedV1);
+type Outcome = Result<SolanaAttestedV1, SolanaCollectError>;
+/// One request of one asker to the committee of a generation.
+type Asking = (SolanaAskerV1, u64, SolanaAttestationRequestV1);
+
+/// The share of one member, or why there is none.
+pub type Asked = Pin<Box<dyn Future<Output = Result<SolanaShareV1, String>> + Send>>;
+/// Asks the member with a consensus key for its share before a deadline.
+pub type Ask = Box<dyn Fn([u8; 48], SolanaAttestationRequestV1, Instant) -> Asked + Send + Sync>;
 
 /// The Solana part of a node: it signs as a member and collects the signatures of the others.
 pub struct SolanaAttestor {
     member: Arc<SolanaMemberV1<Box<dyn SolanaReads + Send + Sync>>>,
-    public_reads: Arc<Semaphore>,
-    peer_reads: Arc<Semaphore>,
+    /// The lanes in use.
+    lanes: Mutex<BTreeMap<SolanaAskerV1, Lane>>,
+    /// The requests that are being collected.
+    collecting: Mutex<Vec<(Asking, broadcast::Sender<Outcome>)>>,
     answers: Mutex<VecDeque<Answer>>,
+    ask: OnceLock<Ask>,
+}
+
+/// Requests that one asker may have at the same time.
+const fn places(asker: SolanaAskerV1) -> usize {
+    match asker {
+        SolanaAskerV1::Own => PLACES / 4,
+        SolanaAskerV1::Public => PLACES - PLACES / 4,
+        SolanaAskerV1::Member(_) | SolanaAskerV1::Peer => PLACES,
+    }
+}
+
+/// What one asker may use at the same time.
+#[derive(Debug, Clone)]
+struct Lane {
+    places: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+}
+
+impl Lane {
+    fn new(asker: SolanaAskerV1) -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(places(asker))),
+            reads: Arc::new(Semaphore::new(READS_AT_ONCE)),
+        }
+    }
+
+    /// A permit holds its semaphore, so nobody else has an idle one.
+    fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.places) == 1 && Arc::strong_count(&self.reads) == 1
+    }
+}
+
+/// The one of several equal requests that is collected. The others wait for its outcome, or start
+/// again when it was given up.
+struct Leading<'a> {
+    collecting: &'a Mutex<Vec<(Asking, broadcast::Sender<Outcome>)>>,
+    asking: Asking,
+    outcome: broadcast::Sender<Outcome>,
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        locked(self.collecting).retain(|(asking, _)| *asking != self.asking);
+    }
+}
+
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl fmt::Debug for SolanaAttestor {
@@ -119,24 +205,93 @@ impl SolanaAttestor {
     pub fn new(reads: Box<dyn SolanaReads + Send + Sync>, key_pair: KeyPair) -> Option<Self> {
         Some(Self {
             member: Arc::new(SolanaMemberV1::new(reads, key_pair)?),
-            public_reads: Arc::new(Semaphore::new(READS_AT_ONCE)),
-            peer_reads: Arc::new(Semaphore::new(READS_AT_ONCE)),
+            lanes: Mutex::default(),
+            collecting: Mutex::default(),
             answers: Mutex::default(),
+            ask: OnceLock::new(),
         })
     }
 
-    /// This node's own signature, for another node that collects.
+    /// Solana's finalized clock in seconds, as this node reads it. Blocks on the endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Why the endpoints gave no agreed answer.
+    pub fn clock_seconds(&self) -> Result<u64, String> {
+        self.member.reads().clock_seconds()
+    }
+
+    /// Give the attestor its way to the other members. Only the first call counts.
+    pub fn connect(&self, ask: Ask) {
+        if self.ask.set(ask).is_err() {
+            iroha_logger::warn!("the Solana attestor already has a peer network");
+        }
+    }
+
+    /// The committee's attestation for `asker` over the peer network of [`Self::connect`].
+    ///
+    /// # Errors
+    ///
+    /// Any [`SolanaCollectError`].
+    pub async fn attest(
+        &self,
+        asker: SolanaAskerV1,
+        state: SolanaCommitteeStateV1,
+        request: SolanaAttestationRequestV1,
+    ) -> Result<SolanaAttestedV1, SolanaCollectError> {
+        let deadline = Instant::now() + COLLECT;
+        let ask = |key| match self.ask.get() {
+            Some(ask) => ask(key, request, deadline),
+            None => Box::pin(async { Err("this node has no peer network yet".to_owned()) }),
+        };
+        self.collect(asker, Arc::new(state), request, deadline, ask)
+            .await
+    }
+
+    /// Take a place for one request of `asker`, or `None` while it has as many as it may.
+    fn place(&self, asker: SolanaAskerV1) -> Option<OwnedSemaphorePermit> {
+        self.lane(asker).places.try_acquire_owned().ok()
+    }
+
+    fn lane(&self, asker: SolanaAskerV1) -> Lane {
+        let mut lanes = locked(&self.lanes);
+        lanes.retain(|_, lane| !lane.is_idle());
+        lanes
+            .entry(asker)
+            .or_insert_with(|| Lane::new(asker))
+            .clone()
+    }
+
+    /// This node's own signature, for `asker`, another node that collects. The caller holds a
+    /// [`Self::place`] of that node.
+    #[cfg(any(feature = "connect", test))]
     ///
     /// # Errors
     ///
     /// Any [`SolanaCollectError`] except [`SolanaCollectError::TooFew`].
-    pub async fn share(
+    async fn share(
         &self,
+        asker: SolanaAskerV1,
         state: Arc<SolanaCommitteeStateV1>,
         request: SolanaAttestationRequestV1,
     ) -> Result<SolanaShareV1, SolanaCollectError> {
-        let (_, share) = self.own(state, request, SolanaAskerV1::Peer).await?;
+        let (_, share) = self.own(state, request, asker).await?;
         Ok(share?)
+    }
+
+    /// Join the equal request of the same asker that is being collected, or lead.
+    fn lead_or_join(&self, asking: Asking) -> Result<Leading<'_>, broadcast::Receiver<Outcome>> {
+        let mut collecting = locked(&self.collecting);
+        if let Some((_, outcome)) = collecting.iter().find(|(known, _)| *known == asking) {
+            return Err(outcome.subscribe());
+        }
+        let (outcome, _) = broadcast::channel(1);
+        collecting.push((asking, outcome.clone()));
+        Ok(Leading {
+            collecting: &self.collecting,
+            asking,
+            outcome,
+        })
     }
 
     /// The committee's attestation. `ask` requests the share of the member with a key.
@@ -144,23 +299,55 @@ impl SolanaAttestor {
     /// # Errors
     ///
     /// Any [`SolanaCollectError`].
-    pub async fn collect<A, F>(
+    async fn collect<A, F>(
         &self,
+        asker: SolanaAskerV1,
         state: Arc<SolanaCommitteeStateV1>,
         request: SolanaAttestationRequestV1,
         deadline: Instant,
         ask: A,
-    ) -> Result<SolanaAttestedV1, SolanaCollectError>
+    ) -> Outcome
     where
-        A: Fn([u8; 48]) -> F,
-        F: Future<Output = Result<SolanaShareV1, String>>,
+        A: Fn([u8; 48]) -> F + Send + Sync,
+        F: Future<Output = Result<SolanaShareV1, String>> + Send,
     {
-        if let Some(answer) = self.known(state.generation, &request) {
-            return Ok(answer);
+        loop {
+            if let Some(answer) = self.known(state.generation, &request) {
+                return Ok(answer);
+            }
+            let mut other = match self.lead_or_join((asker, state.generation, request)) {
+                Ok(leading) => {
+                    let _place = self.place(asker).ok_or(SolanaMemberError::Busy)?;
+                    let outcome = self
+                        .collect_now(asker, &state, request, deadline, &ask)
+                        .await;
+                    // Without others there is no receiver.
+                    let _ = leading.outcome.send(outcome.clone());
+                    return outcome;
+                }
+                Err(other) => other,
+            };
+            match tokio::time::timeout_at(deadline.into(), other.recv()).await {
+                Ok(Ok(outcome)) => return outcome,
+                Ok(Err(_)) => {}
+                Err(_) => return Err(SolanaMemberError::Busy.into()),
+            }
         }
-        let (statement, own) = self
-            .own(Arc::clone(&state), request, SolanaAskerV1::Public)
-            .await?;
+    }
+
+    async fn collect_now<A, F>(
+        &self,
+        asker: SolanaAskerV1,
+        state: &Arc<SolanaCommitteeStateV1>,
+        request: SolanaAttestationRequestV1,
+        deadline: Instant,
+        ask: &A,
+    ) -> Outcome
+    where
+        A: Fn([u8; 48]) -> F + Send + Sync,
+        F: Future<Output = Result<SolanaShareV1, String>> + Send,
+    {
+        let (statement, own) = self.own(Arc::clone(state), request, asker).await?;
         let own = own.ok();
         let others = state
             .keys
@@ -188,11 +375,7 @@ impl SolanaAttestor {
         asker: SolanaAskerV1,
     ) -> Result<(SolanaStatementV1, Result<SolanaShareV1, SolanaMemberError>), SolanaCollectError>
     {
-        let slots = match asker {
-            SolanaAskerV1::Public => &self.public_reads,
-            SolanaAskerV1::Peer => &self.peer_reads,
-        };
-        let permit = tokio::time::timeout(READ_QUEUE, Arc::clone(slots).acquire_owned())
+        let permit = tokio::time::timeout(READ_QUEUE, self.lane(asker).reads.acquire_owned())
             .await
             .map_err(|_| SolanaMemberError::Busy)?
             .map_err(|_| SolanaCollectError::Internal)?;
@@ -210,16 +393,12 @@ impl SolanaAttestor {
         }
     }
 
-    fn answers(&self) -> MutexGuard<'_, VecDeque<Answer>> {
-        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn known(
         &self,
         generation: u64,
         request: &SolanaAttestationRequestV1,
     ) -> Option<SolanaAttestedV1> {
-        self.answers()
+        locked(&self.answers)
             .iter()
             .find(|(of, asked, _)| *of == generation && asked == request)
             .map(|(_, _, answer)| answer.clone())
@@ -231,7 +410,7 @@ impl SolanaAttestor {
         request: SolanaAttestationRequestV1,
         answer: SolanaAttestedV1,
     ) {
-        let mut answers = self.answers();
+        let mut answers = locked(&self.answers);
         answers.retain(|(of, asked, _)| *of == generation && *asked != request);
         if answers.len() >= ANSWERS {
             answers.pop_front();
@@ -301,7 +480,7 @@ where
             iroha_logger::debug!(%reason, "a validator did not attest a Solana statement");
         }
     }
-    shares.finish().ok_or(SolanaCollectError::TooFew {
+    shares.finish().ok_or_else(|| SolanaCollectError::TooFew {
         signed: shares.signed(),
         needed: shares.needed(),
     })
@@ -386,12 +565,8 @@ mod tests {
             }
         }
 
-        /// Ask node 0, while the members at `down` do not answer.
-        async fn collect(
-            &self,
-            request: SolanaAttestationRequestV1,
-            down: &[usize],
-        ) -> Result<SolanaAttestedV1, SolanaCollectError> {
+        /// Node 0 collects for the public, while the members at `down` do not answer.
+        async fn collect(&self, request: SolanaAttestationRequestV1, down: &[usize]) -> Outcome {
             let ask = |key: [u8; 48]| async move {
                 self.asked.fetch_add(1, Ordering::SeqCst);
                 let index = self.state.keys.binary_search(&key).expect("a member");
@@ -399,14 +574,19 @@ mod tests {
                     return Err("down".to_owned());
                 }
                 self.nodes[index]
-                    .share(Arc::clone(&self.state), request)
+                    .share(self.member(0), Arc::clone(&self.state), request)
                     .await
                     .map_err(|error| error.to_string())
             };
             let deadline = Instant::now() + Duration::from_secs(20);
+            let state = Arc::clone(&self.state);
             self.nodes[0]
-                .collect(Arc::clone(&self.state), request, deadline, ask)
+                .collect(SolanaAskerV1::Public, state, request, deadline, ask)
                 .await
+        }
+
+        fn member(&self, index: usize) -> SolanaAskerV1 {
+            SolanaAskerV1::Member(self.state.keys[index])
         }
 
         fn verifier(&self) -> SolanaVerifierV1<'_> {
@@ -448,6 +628,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_connected_network_is_asked() {
+        let network = Arc::new(Network::new());
+        let state = (*network.state).clone();
+        let node = &network.nodes[0];
+        assert_eq!(
+            node.attest(SolanaAskerV1::Own, state.clone(), RECORD).await,
+            Err(SolanaCollectError::TooFew {
+                signed: 1,
+                needed: 3
+            })
+        );
+        let others = Arc::downgrade(&network);
+        node.connect(Box::new(move |key, request, _| {
+            let network = others.upgrade().expect("the network");
+            Box::pin(async move {
+                let index = network.state.keys.binary_search(&key).expect("a member");
+                network.nodes[index]
+                    .share(network.member(0), Arc::clone(&network.state), request)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }));
+        assert!(node.attest(SolanaAskerV1::Own, state, RECORD).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn a_known_answer_asks_nobody() {
         let network = Network::new();
         let first = network.collect(RECORD, &[]).await.expect("an answer");
@@ -470,17 +676,77 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn busy_public_reads_do_not_stop_a_peer() {
+    async fn a_full_lane_stops_nobody_else() {
         let network = Network::new();
         let node = &network.nodes[0];
         let slots = u32::try_from(READS_AT_ONCE).expect("a small number");
-        let _all = node.public_reads.acquire_many(slots).await.expect("open");
-        assert_eq!(
-            network.collect(RECORD, &[]).await,
-            Err(SolanaCollectError::Own(SolanaMemberError::Busy))
-        );
+        let busy = Err(SolanaCollectError::Own(SolanaMemberError::Busy));
+        for asker in [SolanaAskerV1::Public, network.member(1)] {
+            let reads = node.lane(asker).reads;
+            let _all = reads.acquire_many_owned(slots).await.expect("open");
+            let state = Arc::clone(&network.state);
+            assert_eq!(node.share(asker, state, RECORD).await.map(drop), busy);
+            for other in [SolanaAskerV1::Own, network.member(2), SolanaAskerV1::Peer] {
+                let state = Arc::clone(&network.state);
+                assert!(node.share(other, state, RECORD).await.is_ok(), "{other:?}");
+            }
+        }
+        // The same for the places.
+        let _all: Vec<_> = (0..places(SolanaAskerV1::Public))
+            .map(|_| node.place(SolanaAskerV1::Public).expect("a place"))
+            .collect();
+        assert_eq!(network.collect(RECORD, &[]).await.map(drop), busy);
         assert_eq!(network.asked.load(Ordering::SeqCst), 0);
-        assert!(node.share(Arc::clone(&network.state), RECORD).await.is_ok());
+        for other in [SolanaAskerV1::Own, network.member(2), SolanaAskerV1::Peer] {
+            assert!(node.place(other).is_some());
+        }
+    }
+
+    #[test]
+    fn idle_lanes_are_forgotten_and_two_lanes_fill_one() {
+        let network = Network::new();
+        let node = &network.nodes[0];
+        let held = node.place(network.member(1)).expect("a place");
+        for index in 0..4 {
+            drop(node.place(network.member(index)));
+        }
+        assert!(locked(&node.lanes).len() <= 2, "one in use and the last");
+        drop(held);
+        drop(node.place(SolanaAskerV1::Peer));
+        assert_eq!(locked(&node.lanes).len(), 1);
+        assert_eq!(
+            places(SolanaAskerV1::Own) + places(SolanaAskerV1::Public),
+            places(network.member(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn equal_requests_are_collected_once() {
+        let network = Network::new();
+        let all = futures_util::future::join_all((0..40).map(|_| network.collect(RECORD, &[])));
+        let mut outcomes = all.await;
+        assert!(outcomes[0].is_ok());
+        outcomes.dedup();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(network.asked.load(Ordering::SeqCst), 3);
+        assert!(locked(&network.nodes[0].collecting).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_on_when_the_first_one_is_given_up() {
+        let network = Network::new();
+        let node = &network.nodes[0];
+        let asking = (SolanaAskerV1::Public, network.state.generation, RECORD);
+        let Ok(leading) = node.lead_or_join(asking) else {
+            panic!("nobody else asks");
+        };
+        let give_up = async {
+            tokio::task::yield_now().await;
+            assert_eq!(leading.outcome.receiver_count(), 1);
+            drop(leading);
+        };
+        let (outcome, ()) = tokio::join!(network.collect(RECORD, &[]), give_up);
+        assert!(outcome.is_ok());
     }
 
     #[tokio::test]
@@ -524,9 +790,9 @@ mod tests {
             let request = SolanaAttestationRequestV1::Clock { seconds: index };
             node.remember(1, request, answer.clone());
         }
-        assert_eq!(node.answers().len(), ANSWERS);
+        assert_eq!(locked(&node.answers).len(), ANSWERS);
         node.remember(2, CLOCK, answer.clone());
-        assert_eq!(node.answers().len(), 1);
+        assert_eq!(locked(&node.answers).len(), 1);
         assert_eq!(node.known(2, &CLOCK), Some(answer));
         assert_eq!(node.known(1, &CLOCK), None);
     }

@@ -33,7 +33,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
     io::{BufRead as _, BufReader, Write as _},
-    num::{NonZeroU32, NonZeroU64},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::PathBuf,
     process::{Child, Command},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
@@ -108,6 +108,9 @@ impl BlockProfile {
 /// may be inflated by swap-in work.
 const MAJOR_FAULT_FLAG: u64 = 100;
 
+/// Smallest frame that a node writes before its certificate.
+const EARLY_BODY_BYTES: u64 = 1024 * 1024;
+
 /// Phases in execution order. `qc_probe`, `prepare_repeat`, `async_tail` and `readback` are
 /// measurement aids (see the specification section); the others are pipeline work.
 /// `publish_ack` is the prefix of `publish` through State acknowledgement, before readback.
@@ -177,6 +180,25 @@ impl Workload {
     }
 }
 
+/// Which blocks write their body before the certificate. A node always does for large blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlyBody {
+    On,
+    Off,
+    /// Both ways in one process, as on, off, off, on, so that slow drift affects both alike.
+    Alternate,
+}
+
+impl EarlyBody {
+    fn writes(self, rep: usize) -> bool {
+        match self {
+            Self::On => true,
+            Self::Off => false,
+            Self::Alternate => matches!(rep % 4, 0 | 3),
+        }
+    }
+}
+
 struct Options {
     profile: BlockProfile,
     sizes: Vec<usize>,
@@ -188,6 +210,8 @@ struct Options {
     label: String,
     threads: bool,
     settle_max_ms: u64,
+    early_body: EarlyBody,
+    history_bytes: usize,
     sample_dir: Option<PathBuf>,
     sample_phases: Vec<String>,
     sample_size: usize,
@@ -227,6 +251,8 @@ OPTIONS
   --label TEXT          label copied into every JSON line (for A/B runs)
   --no-threads          skip per-thread CPU snapshots (lower overhead on 1-input blocks)
   --settle-max-ms N     longest wait for background threads after publication, default 5000
+  --early-body MODE     on (default, as a node), off, or alternate (on, off, off, on by repetition)
+  --history-bytes N     `kura.transaction_history_bytes`, default 0 (the shipped limit, about 60 full blocks)
   --sample-dir DIR      run /usr/bin/sample during selected phases (perturbs timings)
   --sample-phases LIST  phases to sample, default assemble,availability,execute,prepare,append,publish
   --sample-size N       sample only blocks of this size, default to the signed input limit
@@ -247,6 +273,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
         label: String::new(),
         threads: true,
         settle_max_ms: 5_000,
+        early_body: EarlyBody::On,
+        history_bytes: 0,
         sample_dir: None,
         sample_phases: [
             "assemble",
@@ -303,6 +331,15 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
             "--settle-max-ms" => {
                 options.settle_max_ms = number(args.next(), "--settle-max-ms") as u64;
             }
+            "--early-body" => {
+                options.early_body = match args.next().as_deref() {
+                    Some("on") => EarlyBody::On,
+                    Some("off") => EarlyBody::Off,
+                    Some("alternate") => EarlyBody::Alternate,
+                    other => panic!("--early-body needs on, off or alternate, not {other:?}"),
+                };
+            }
+            "--history-bytes" => options.history_bytes = number(args.next(), "--history-bytes"),
             "--sample-dir" => {
                 options.sample_dir = Some(PathBuf::from(args.next().expect("--sample-dir DIR")));
             }
@@ -956,6 +993,8 @@ struct BlockRecord {
     n: usize,
     rep: usize,
     measured: bool,
+    /// The append found this block's body in place and wrote only its certificate.
+    early_body: bool,
     phases: Vec<(&'static str, PhaseSample)>,
 }
 
@@ -1014,6 +1053,11 @@ impl Bench {
         let config = genesis_config(&pairs, options.profile);
         let chain = CertifiedTestChain::start(config)
             .unwrap_or_else(|failure| panic!("benchmark genesis did not start: {failure:?}"));
+        if let Some(bytes) = NonZeroUsize::new(options.history_bytes) {
+            chain
+                .kura()
+                .set_transaction_history_bytes_for_testing(bytes);
+        }
         let mut balances = HashMap::new();
         for pair in &pairs {
             balances.insert(
@@ -1174,6 +1218,14 @@ impl Bench {
             .expect("committed crypto policy")
             .clone();
         let (_clock, time_source) = TimeSource::new_mock(block_time);
+        let early = self.options.early_body.writes(rep);
+        if !early || self.options.early_body == EarlyBody::Alternate {
+            // The default size limit applies again after `Some` of the store's own minimum.
+            self.chain
+                .kura()
+                .set_smallest_early_body_for_testing(early.then_some(EARLY_BODY_BYTES));
+        }
+        let finished = self.chain.kura().early_bodies_finished_for_testing();
         let label = format!("{}-n{n}-r{rep}-h{height}", workload.label());
         let sample_dir = self.options.sample_dir.clone();
         let interval = self.options.sample_interval_ms;
@@ -1396,6 +1448,7 @@ impl Bench {
             n,
             rep,
             measured,
+            early_body: self.chain.kura().early_bodies_finished_for_testing() > finished,
             phases,
         };
         self.emit(
@@ -1554,16 +1607,18 @@ impl Bench {
         let swap_mib = clocks::swap_used_mib();
         let memory_free = clocks::memory_free_percent();
         let n = record.n as f64;
+        let (history, history_limit) = self.chain.kura().transaction_history_usage_for_testing();
         let (major, minor) = record.faults();
         let paging = major >= MAJOR_FAULT_FLAG;
         println!(
-            "block workload={} n={} rep={} height={height} measured={} proposal_bytes={proposal_bytes} wire_bytes={wire_bytes} proof_response_bytes={proof_bytes} load1={:.1} swap_used_mib={swap_mib:.0} memory_free_pct={memory_free:.0} major_faults={major}{} settled={quiet}",
+            "block workload={} n={} rep={} height={height} measured={} proposal_bytes={proposal_bytes} wire_bytes={wire_bytes} proof_response_bytes={proof_bytes} load1={:.1} swap_used_mib={swap_mib:.0} memory_free_pct={memory_free:.0} major_faults={major}{} settled={quiet} early_body={} history_bytes={history} history_limit={history_limit}",
             record.workload.label(),
             record.n,
             record.rep,
             record.measured,
             load[0],
-            if paging { " PAGING" } else { "" }
+            if paging { " PAGING" } else { "" },
+            record.early_body,
         );
         println!(
             "  {:<24} {:>10} {:>10} {:>11} {:>11} {:>10} {:>7}  busiest thread",
@@ -1604,6 +1659,8 @@ impl Bench {
         object.insert("wire_hash".into(), Value::from(wire_hash.to_string()));
         object.insert("proposal_bytes".into(), Value::from(proposal_bytes));
         object.insert("settled".into(), Value::from(quiet));
+        object.insert("early_body".into(), Value::from(record.early_body));
+        object.insert("history_limit".into(), Value::from(history_limit));
         object.insert("load1".into(), Value::from(load[0]));
         object.insert("max_rss_bytes".into(), Value::from(clocks::max_rss_bytes()));
         object.insert("swap_used_mib".into(), Value::from(swap_mib));
@@ -1954,6 +2011,8 @@ mod tests {
         );
         assert_eq!(defaults.payers, DEFAULT_PAYERS);
         assert!(defaults.threads && defaults.sample_dir.is_none());
+        assert_eq!(defaults.early_body, EarlyBody::On);
+        assert_eq!(defaults.history_bytes, 0);
         let custom = args(&[
             "--sizes",
             "2,4",
@@ -1978,7 +2037,17 @@ mod tests {
             "20",
             "--settle-max-ms",
             "7",
+            "--early-body",
+            "alternate",
+            "--history-bytes",
+            "4096",
         ]);
+        let modes = [EarlyBody::On, EarlyBody::Off, custom.early_body];
+        assert_eq!(
+            modes.map(|mode| [0, 1, 2, 3, 4].map(|rep| mode.writes(rep))),
+            [[true; 5], [false; 5], [true, false, false, true, true]]
+        );
+        assert_eq!(custom.history_bytes, 4096);
         assert_eq!(custom.sizes, vec![2, 4]);
         assert_eq!(custom.workloads, vec![Workload::Shared]);
         assert_eq!((custom.reps, custom.warmup_size, custom.payers), (5, 0, 8));
@@ -2254,6 +2323,7 @@ mod tests {
             n: 1,
             rep: 0,
             measured: true,
+            early_body: false,
             phases,
         };
         // qc_probe=1 admission=2 assemble=3 availability=4 execute=5 prepare=6 append=7

@@ -1,14 +1,15 @@
 //! Reconcile signed AXT spend uses with the original execution seal and its World journals.
 
 use super::*;
-use crate::state::{
-    StateReadOnly, consensus_lane_dataspace_at_height, current_axt_slot_from_block,
+use crate::{
+    execution_attempt::ExecutionAttemptError,
+    state::{StateReadOnly, consensus_lane_dataspace_at_height, current_axt_slot_from_block},
 };
 use iroha_data_model::nexus::{
-    AxtAnchoredSpendReplayKeyV1, AxtAnchoredSpendV1, AxtHandleBudgetKey, AxtHandleBudgetRecord,
-    AxtHandleCounterRecord, AxtHandleIssuerContextV1, AxtHandleReplayKey, AxtReplayRecord,
-    AxtSourceTransferReplayKeyV1, AxtSourceTransferReplayRecordV1,
-    MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
+    AxtAnchoredSpendReplayKeyV1, AxtAnchoredSpendV1, AxtAnchoredSpendValidationErrorV1,
+    AxtHandleBudgetKey, AxtHandleBudgetRecord, AxtHandleCounterRecord, AxtHandleIssuerContextV1,
+    AxtHandleReplayKey, AxtReplayRecord, AxtSourceTransferReplayKeyV1,
+    AxtSourceTransferReplayRecordV1, MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
 };
 use ivm_abi::{axt, error::VmTrap};
 
@@ -104,6 +105,19 @@ struct Journals {
 
 type Mismatch = (AxtRejectReason, &'static str);
 
+/// Reject an invalid spend binding, but defer when this node could not decode its proof.
+fn binding_error(
+    error: AxtAnchoredSpendValidationErrorV1,
+    mismatch: Mismatch,
+) -> ExecutionAttemptError<Mismatch> {
+    match error {
+        AxtAnchoredSpendValidationErrorV1::LocalProofDecode(original) => {
+            ExecutionAttemptError::Deferred(original.into())
+        }
+        _ => mismatch.into(),
+    }
+}
+
 impl Journals {
     /// Verify both permanent identities and the exact expiring family link.
     /// The budget starts at the first block preimage even on repeated uses.
@@ -113,12 +127,16 @@ impl Journals {
         spend: &AxtAnchoredSpendV1,
         slot: u64,
         expiry: u64,
-    ) -> Result<(), Mismatch> {
+    ) -> Result<(), ExecutionAttemptError<Mismatch>> {
         let draft = &spend.draft;
         let dsid = draft.intent.asset_dsid;
         let nonce = spend.replay_key_v1();
-        let transfer = AxtSourceTransferReplayKeyV1::from_spend_v1(spend)
-            .map_err(|_| (AxtRejectReason::Proof, "invalid AXT transfer identity"))?;
+        let transfer = AxtSourceTransferReplayKeyV1::from_spend_v1(spend).map_err(|error| {
+            binding_error(
+                error,
+                (AxtRejectReason::Proof, "invalid AXT transfer identity"),
+            )
+        })?;
         let handle = AxtHandleReplayKey::from_handle(dsid, &draft.handle);
         if !self
             .claims
@@ -127,7 +145,7 @@ impl Journals {
             || !self.transfers.insert(transfer)
             || !self.handles.insert(handle)
         {
-            return Err((AxtRejectReason::Duplicate, "repeated AXT spend identity"));
+            return Err((AxtRejectReason::Duplicate, "repeated AXT spend identity").into());
         }
         let world = &state.world;
         let family = AxtHandleBudgetKey::from_handle(&draft.handle);
@@ -157,7 +175,8 @@ impl Journals {
             return Err((
                 AxtRejectReason::ReplayCache,
                 "AXT replay records differ from execution",
-            ));
+            )
+                .into());
         }
         let amount = draft.intent.op.amount.as_ref().ok_or((
             AxtRejectReason::Budget,
@@ -178,7 +197,8 @@ impl Journals {
     }
 
     /// No unadvertised debits or rewrites may share the authenticated output.
-    /// Expired compact guards are the only permitted deletions.
+    /// The only permitted deletions are expired compact guards and an expired budget
+    /// family whose last guard this block removed.
     fn check_final(&self, state: &StateBlock<'_>, slot: u64) -> Result<(), Mismatch> {
         let world = &state.world;
         let retention = state.nexus.axt.replay_retention_slots.get();
@@ -201,14 +221,29 @@ impl Journals {
         {
             return Err((AxtRejectReason::ReplayCache, "unmatched AXT replay update"));
         }
+        // Families named by a guard this block removed and by no remaining guard.
+        let mut released: BTreeSet<_> = world
+            .axt_replay_ledger
+            .touched_entries()
+            .filter(|row| row.after.is_none())
+            .filter_map(|row| row.before.map(|record| &record.budget_key))
+            .collect();
+        if !released.is_empty() {
+            for (_, record) in world.axt_replay_ledger.iter() {
+                released.remove(&record.budget_key);
+            }
+        }
         if self
             .budgets
             .iter()
             .any(|(key, expected)| world.axt_handle_budget_ledger.get(key) != Some(expected))
-            || world
-                .axt_handle_budget_ledger
-                .touched_entries()
-                .any(|row| row.before != row.after && !self.budgets.contains_key(row.key))
+            || world.axt_handle_budget_ledger.touched_entries().any(|row| {
+                row.before != row.after
+                    && !self.budgets.contains_key(row.key)
+                    && !(row.after.is_none()
+                        && row.before.is_some_and(|record| record.is_expired(slot))
+                        && released.contains(row.key))
+            })
         {
             return Err((
                 AxtRejectReason::Budget,
@@ -312,6 +347,12 @@ pub(super) fn validate_executed_spends(
         for spend in &envelope.spends {
             let dsid = spend.draft.intent.asset_dsid;
             let invalid = |mismatch| reject(dsid, envelope.lane, mismatch);
+            let failed = |error| match error {
+                ExecutionAttemptError::Rejected(mismatch) => invalid(mismatch),
+                ExecutionAttemptError::Deferred(original) => {
+                    BlockValidationError::ExecutionDeferred(original)
+                }
+            };
             if !envelope.descriptor.dsids.contains(&dsid)
                 || spend.draft.handle.axt_binding != envelope.binding
                 || envelope.proofs.iter().any(|fragment| fragment.dsid == dsid)
@@ -327,10 +368,10 @@ pub(super) fn validate_executed_spends(
             let counter = next.get_mut(&dsid).ok_or_else(|| {
                 invalid((AxtRejectReason::SubNonce, "no block-start AXT counter"))
             })?;
-            let expiry = check_authority(state, spend, policy, slot, counter).map_err(invalid)?;
+            let expiry = check_authority(state, spend, policy, slot, counter).map_err(failed)?;
             journals
                 .check_use(state, spend, slot, expiry)
-                .map_err(invalid)?;
+                .map_err(failed)?;
         }
     }
     journals.check_final(state, slot).map_err(batch_error)
@@ -345,7 +386,7 @@ fn check_authority(
     policy: &AxtPolicyEntry,
     slot: u64,
     next: &mut u64,
-) -> Result<u64, Mismatch> {
+) -> Result<u64, ExecutionAttemptError<Mismatch>> {
     let handle = &spend.draft.handle;
     let dsid = spend.draft.intent.asset_dsid;
     let anchor = &spend.authorization.anchor;
@@ -355,13 +396,15 @@ fn check_authority(
         return Err((
             AxtRejectReason::PolicyDenied,
             "malformed AXT handle or intent",
-        ));
+        )
+            .into());
     }
     if spend.source_evidence.is_empty() || state.check_axt_source_selector_v1(anchor).is_err() {
         return Err((
             AxtRejectReason::Proof,
             "AXT source differs from prior committed execution",
-        ));
+        )
+            .into());
     }
     if handle.target_lane != policy.target_lane
         || consensus_lane_dataspace_at_height(
@@ -373,13 +416,15 @@ fn check_authority(
         return Err((
             AxtRejectReason::Lane,
             "AXT spend differs from block-start route",
-        ));
+        )
+            .into());
     }
     if policy.manifest_root == [0; 32] || handle.manifest_view_root != policy.manifest_root {
         return Err((
             AxtRejectReason::Manifest,
             "AXT handle differs from block-start policy",
-        ));
+        )
+            .into());
     }
     if !state
         .axt_handle_counter_at_block_start(dsid)
@@ -391,7 +436,8 @@ fn check_authority(
         return Err((
             AxtRejectReason::SubNonce,
             "AXT counter differs from block-start policy",
-        ));
+        )
+            .into());
     }
     let issuer = state
         .axt_block_start_snapshot()
@@ -421,10 +467,13 @@ fn check_authority(
     };
     spend
         .verify_issuer_signatures_v1(context, *anchor, &issuer.public_key)
-        .map_err(|_| {
-            (
-                AxtRejectReason::PolicyDenied,
-                "AXT issuer authentication failed",
+        .map_err(|error| {
+            binding_error(
+                error,
+                (
+                    AxtRejectReason::PolicyDenied,
+                    "AXT issuer authentication failed",
+                ),
             )
         })?;
     let timing = state.nexus.axt;
@@ -441,7 +490,7 @@ fn check_authority(
             .max_clock_skew_ms
             .is_some_and(|requested| u64::from(requested) > timing.max_clock_skew_ms)
     {
-        return Err((AxtRejectReason::Expiry, "invalid AXT slot or clock skew"));
+        return Err((AxtRejectReason::Expiry, "invalid AXT slot or clock skew").into());
     }
     let mut counter = AxtHandleCounterRecord::try_from_parts(*next, policy.active_handle_era)
         .map_err(|_| {
@@ -466,6 +515,7 @@ fn check_authority(
 mod tests {
     use super::*;
     use crate::block::commit::axt_validation_tests::{signed_spend, test_block, test_state};
+    use crate::execution_attempt::expect_completed_rejection;
     use iroha_data_model::nexus::{AxtBinding, AxtSpendNonceV1};
 
     #[test]
@@ -508,6 +558,7 @@ mod tests {
             assert_eq!(
                 Journals::default()
                     .check_use(&scope, &spend, slot, expiry)
+                    .map_err(expect_completed_rejection)
                     .unwrap_err()
                     .0,
                 AxtRejectReason::ReplayCache
@@ -531,7 +582,11 @@ mod tests {
             Some(&total)
         );
         assert_eq!(
-            journals.check_use(&scope, &spend, 99, 100).unwrap_err().0,
+            journals
+                .check_use(&scope, &spend, 99, 100)
+                .map_err(expect_completed_rejection)
+                .unwrap_err()
+                .0,
             AxtRejectReason::Duplicate
         );
         let mut extra = nonce;
@@ -551,9 +606,94 @@ mod tests {
         assert_eq!(
             Journals::default()
                 .check_use(&scope, &spend, 99, 100)
+                .map_err(expect_completed_rejection)
                 .unwrap_err()
                 .0,
             AxtRejectReason::ReplayCache
+        );
+    }
+
+    #[test]
+    fn budget_family_deletion_needs_expiry_and_its_last_guard() {
+        let spend = signed_spend(AxtBinding::new([7; 32]));
+        let dsid = spend.draft.intent.asset_dsid;
+        let first = AxtHandleReplayKey::from_handle(dsid, &spend.draft.handle);
+        let mut next = first;
+        next.sub_nonce += 1;
+        let family = AxtHandleBudgetKey::from_handle(&spend.draft.handle);
+        let amount = spend.draft.intent.op.amount.as_ref().unwrap();
+        let guard = AxtReplayRecord {
+            dataspace: dsid,
+            budget_key: family.clone(),
+            used_slot: 1,
+            retain_until_slot: 2,
+        };
+        let state = test_state();
+        let mut total = AxtHandleBudgetRecord::empty();
+        total.try_consume(&family, amount, 2).unwrap();
+        let mut parent = state.world.block();
+        parent.axt_replay_ledger.insert(first, guard.clone());
+        parent.axt_replay_ledger.insert(next, guard);
+        parent
+            .axt_handle_budget_ledger
+            .insert(family.clone(), total);
+        parent.commit();
+        let slot = 3 + state.view().nexus().axt.replay_retention_slots.get();
+        let block = test_block(Vec::new(), AxtPolicySnapshot::default());
+        let mut scope = state.block(block.header());
+        let budget = |scope: &StateBlock<'_>, slot| {
+            Journals::default()
+                .check_final(scope, slot)
+                .map_err(|(reason, _)| reason)
+        };
+        scope.world.axt_handle_budget_ledger.remove(family.clone());
+        assert_eq!(budget(&scope, slot), Err(AxtRejectReason::Budget));
+        scope.world.axt_replay_ledger.remove(first);
+        assert_eq!(
+            budget(&scope, slot),
+            Err(AxtRejectReason::Budget),
+            "another guard still names the family"
+        );
+        scope.world.axt_replay_ledger.remove(next);
+        assert_eq!(budget(&scope, slot), Ok(()));
+        assert_eq!(budget(&scope, 2), Err(AxtRejectReason::ReplayCache));
+        // A family charged in this block can never leave with it.
+        let mut charged = Journals::default();
+        let mut record = AxtHandleBudgetRecord::empty();
+        record.try_consume(&family, amount, 2).unwrap();
+        charged.budgets.insert(family, record);
+        assert_eq!(
+            charged.check_final(&scope, slot).unwrap_err().0,
+            AxtRejectReason::Budget
+        );
+    }
+
+    #[test]
+    fn local_proof_decode_refusal_defers_the_use_and_leaves_no_journal_entry() {
+        let spend = signed_spend(AxtBinding::new([7; 32]));
+        let state = test_state();
+        let block = test_block(Vec::new(), AxtPolicySnapshot::default());
+        let scope = state.block(block.header());
+        let mut journals = Journals::default();
+        let exhausted =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::core::with_decode_limits_scope(exhausted, || {
+            journals.check_use(&scope, &spend, 99, 100)
+        });
+        assert!(matches!(
+            refused,
+            Err(ExecutionAttemptError::Deferred(original)) if original.decode_refusal().is_some()
+        ));
+        assert!(journals.claims.is_empty() && journals.nonces.is_empty());
+        let mut malformed = spend;
+        malformed.draft.proof.as_mut().unwrap().payload.truncate(8);
+        assert_eq!(
+            journals
+                .check_use(&scope, &malformed, 99, 100)
+                .map_err(expect_completed_rejection)
+                .unwrap_err()
+                .0,
+            AxtRejectReason::Proof
         );
     }
 
@@ -575,6 +715,7 @@ mod tests {
             spend.source_evidence = evidence;
             assert_eq!(
                 check_authority(&scope, &spend, &policy, 99, &mut next)
+                    .map_err(expect_completed_rejection)
                     .unwrap_err()
                     .0,
                 AxtRejectReason::Proof

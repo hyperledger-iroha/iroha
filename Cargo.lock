@@ -5701,6 +5701,7 @@ name = "iroha_sccp_rpc"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "aes",
+ "base64 0.23.1",
  "ctr",
  "curve25519-dalek",
  "ed25519-dalek",
@@ -5724,6 +5725,7 @@ name = "iroha_sccp_wallet"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "ed25519-dalek",
+ "halo2curves",
  "hex",
  "iroha",
  "iroha_config",
@@ -5736,6 +5738,7 @@ dependencies = [
  "iroha_sccp_rpc",
  "norito",
  "rustix 1.1.6",
+ "sha2 0.11.1",
  "tempfile",
  "zeroize",
 ]

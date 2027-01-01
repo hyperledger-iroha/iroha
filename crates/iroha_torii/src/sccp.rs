@@ -12,6 +12,7 @@
 //! request allocation, deadline and cancellation ownership through response publication.
 
 pub mod native;
+pub mod solana;
 pub use native::{
     handler_capabilities, handler_committee, handler_control_proof, handler_controls,
     handler_current_committee, handler_evidence, handler_evidence_anchor, handler_evidence_page,

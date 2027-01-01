@@ -129,6 +129,7 @@ and wire definitions below describe that candidate, not a claim of release or li
    | Sumeragi kinds `0x01`–`0x05`; RS16 statements | `DST_SIG` | `SHA-256(P)`, allowlist only |
    | Consensus-key proof of possession | w3f transcript | `H("iroha:bls:pop:v1" ‖ pk)` |
    | Parliament candidate testing consent ([§12.3](parliament_private_ballot_design.md#123-shipping-under-the-live-upgrade-foundation)) | w3f transcript | `PARLIAMENT_CANDIDATE_ACTIVATION_SIGNATURE_DOMAIN_V1` followed by the canonical Norito plan. Verify four individual signatures in roster order. |
+   | SCCP attestation of a Solana record or clock value (`specs/sccp.md` §4.13.6) | w3f transcript | the statement itself, which starts with `SCCP/SOLANA/RECORD/V1` or `SCCP/SOLANA/CLOCK/V1` and names the network, the instance and the Solana cluster. An aggregate counts only with exactly `q` signers of the current committee. |
    | P2P handshake and relay digests; Torii finality attestation; block-header signatures; `SignatureOf`; genesis signature; consensus-key lifecycle certificates; private settlement; jurisdiction; BLS account controllers; SoraFS | w3f transcript (unchanged) | unchanged bytes |
 
    Only the consensus API hashes under `DST_SIG`, so no signature obtained in another context (a
@@ -1820,6 +1821,10 @@ key, `timeout_view < v`, and no proposal recorded at `(h, v)`.
    refusal retains the same body and owner. Persist the successful signature before broadcasting
    or accepting the proposal locally, under the existing durability barrier. A certified
    re-proposal keeps `Q`'s header unchanged and is exempt from the fresh proposal clock check.
+   The durable audit labels the unsigned reservation `reserved_proposal` and the
+   record containing the signature `proposal`. Both bind the same view and block.
+   A later reservation may advance the view. At the same view a successful signature
+   cannot become an unsigned reservation again.
 
 The leader does not wait for its own execution or parent apply to request work. A builder that
 must wait for apply supplies `PayloadReady` when work becomes includable. Retired heartbeat and
@@ -2793,6 +2798,11 @@ turns in exchange for no absence records in headers.
   an honest node's current view at `t_g` and `k*` is as in L3 (views may fail until
   `T(L) ≥ T_req`; every leader is honest, so the first such view commits).
 - **P6** Under the F29 flood, every `Tick` is handled within `ε_tick` of `next_wakeup()`.
+  Before starting an indivisible manifest verification, the simulator checks the cost of
+  the table and all its signed rows against the next timer. If finishing would exceed
+  the tick budget, the queued message keeps its place until the timer fires or new
+  input changes the selection. After a tick, the next verification may proceed without
+  yielding again. The simulator charges the full verification cost when it runs.
 
 ### 8.3 Scenario checklist
 
@@ -3891,7 +3901,18 @@ it. The unchanged original source can finish the same backing without reencoding
   only after archive capture succeeds. The executor accepts one Queue identity for its
   lifetime. A different attachment is refused even while signing, validation or result
   encoding waits for resources. A retry retains the original notification buffers.
-  Restaging the same immutable block preserves its successful append receipt. State verifies
+  Restaging the same immutable block preserves its successful append receipt.
+  A sealed execution fixes every byte of its stored frame except the frame header and the
+  last field, the commit certificate. A node may therefore write a large body to its final
+  place, above the committed journals, before the certificate exists. These bytes are not
+  part of the store: the commit marker does not count them, no reader is served from them, and
+  a clean stop or the next start cuts them off like the bytes of an interrupted append. The append writes the header
+  and the certificate field around them only when the height, the offset and the
+  certificate-free length and hash measured at the seal are those of the certified execution
+  (HC1125). Otherwise it writes the whole frame. The hash, the index entry, the marker and
+  their syncs follow the certificate in both cases, so `BlockApplied` has the same durable
+  basis. A failed sync of an early body refuses every later append until the store is opened
+  again, like a failed sync of a journal (HC1126). State verifies
   the canonical executed wire of any independently restored Kura block against the witness,
   even when its header and certificate match. A `Retryable` refusal retains that owner.
   Certificate authority-read, input-journal and certificate-part/control
@@ -4957,6 +4978,7 @@ and MS30.
 | ML45 | `Pacemaker::pace` — charges only the time after proposal acceptance, not the build | `sim::tests::det_l45_rotating_leaders_charge_build_time_once`: n=4 without a clock floor, 120 ms builds; after three rotations first commits are 980 to 1020 ms apart | none; F41 leaders know their floors | direct assertion (commit intervals) |
 | ML46 | `Pacemaker::lead` — starts the longest recent build time before the clock floor, without the guard | `pacemaker::tests::det_l46_the_build_starts_ahead_of_the_floor`: after builds of 90, 160 and 110 ms the start is 191 ms before the floor, inside `[t_enter, t_enter + block_time]`, and the long build leaves after three newer turns | F41 | direct assertion (start time), exact cadence |
 | ML47 | `Pacemaker::exclude_wait` — counts the wait for the clock floor as build time | `pacemaker::tests::det_l47_waiting_for_the_floor_is_not_build_time`: 20 turns of 120 ms work that wait for their floor keep `lead` at 151 ms | none; a longer lead only costs freshness | direct assertion (`lead`) |
+| ML48 | Fake driver starts a manifest verification that overruns a pending tick | `det_l12_tick_ahead_of_flood` keeps tick lateness within 90 ms with four seats and 8 ms per pairing | F29 deterministic flood | O-PERF P6 |
 | ML26 | `on_proposal` step 2 — no early timeout on proven leader equivocation (evidence only) | `det_l25_equivocating_leader_early_timeout`: n=4, X in set A; twin B of the held A (both signed by `L(h, 0)`), with and without X's Prepare of A first → `ProposalEquivocation` evidence and exactly one timeout at view 0 (`hq = None`); no further vote at view 0, even with PQC(A); the twin again → nothing; `q − 1` other timeouts → view 1 at once; not equivocation (no evidence, no timeout): a same signed proposal with a damaged availability carrier of A, B signed by another member, B carrying A's signature, twins of view 0 after X entered view 1 | F5 | direct assertion, O-LIVE |
 
 Some controls cover several mutations. For example, `det_s2_s27_prepare_once_across_restart`
@@ -5927,6 +5949,8 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1110 | Admit any candidate key suite outside the committed list | `smartcontracts::isi::staking::tests::a_key_outside_the_committed_list_follows_staking_admission` |
 | HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
 | HC1114 | Kura releases the block store before the appender owns the resident chain | `kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain` | The appender takes the resident chain while it still holds the block store. A reader that finds a block in the durable store therefore finds it in the resident chain. |
+| HC1125 | Kura finishes the early body of another execution | `kura::tests::early_body_of_another_execution_is_never_finished` | Two executions of one height can be sealed before one of them is certified. The append compares the measured identity of the body in the journal with that of the certified execution, and otherwise writes the whole frame. |
+| HC1126 | Kura forgets a failed sync of an early body | `kura::tests::a_failed_early_body_sync_refuses_every_later_append` | After a failed sync the operating system may drop the written pages and report the next sync of the same file as successful. The store refuses every later append until it is opened again. |
 | HC889 | Redraw unavailable seats immediately after a cancelled preparation | `sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats` | With credentials, a missing seat proof requires fresh consent bound to the certified cancellation. Without credentials, defer nonincumbent targets for one draw. The incumbent quorum and all-seat activation checks are unchanged. |
 | HC842 | Publish a challenge without a subsequent response block | `state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block` | The same certified DKG and target owner can publish at B−2. At B−1 a first publication is rejected and leaves progress untouched. |
 | HC845 | Restore an obsolete readiness suspension after a later draw | `state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat` | A later frozen seat proves the earlier suspension no longer applies. Restoring the old cancellation would reuse its renewal challenge. |
@@ -5969,6 +5993,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1039 | Let fresh certified work occupy the direct FIFO's entire share | `sumeragi::lanes::merge::tests::lane_sweep::saturated_lane_prefix_keeps_ready_global_inputs_in_the_same_block` | Ready direct work can share a full block with a continuously backlogged lane. |
 | HC1040 | Reuse the demand from a completed empty offer | `sumeragi::executor::payload_owner::tests::empty_offer_resamples_direct_demand_in_the_same_view` | A fresh offer in the same view samples newly admitted work and retains its original storage interest. The gate requires the demand assertion on the lane fixture worker and the failed join in the named test. |
 | HC1045 | Reserve a proposal while a Queue mutation prevents checking the original lease | `sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection` | A busy Queue defers reservation and the cleared fence permits reuse of the original paid selection. |
+| HC1127 | Report an unsigned proposal reservation as a durable signature | `sumeragi::driver::audit::tests::durable_proposal_distinguishes_reservation_from_signature` | The audit distinguishes the first reservation from the successful retry at the identical view and block. |
 | HC1065 | Certify fresh work beyond the original incarnation's merge window | `sumeragi::lanes::merge::tests::lane_sweep::recovered_lane_waits_for_its_own_merge_before_certifying_more_work` | The recovered builder waits across views and selects the original queued input when Global advances its frontier. |
 | HC1066 | Suppress readiness when the live lane's proposal window grows | `sumeragi::driver::tests::threaded::retirement_tests::shorter_merge_rotation_wakes_the_original_waiting_lane` | A sibling leaving rotation reopens capacity for queued work with no new arrival or timer tick. |
 | HC1067 | Use a Queue view from a different height than the lane's sampled merge frontier | `sumeragi::lanes::executor::queue_lease_tests::global_advance_between_frontier_and_queue_retries_the_original_admission` | A Global advance before selection forces a new frontier check. The original admission remains queued and charged until the matching selection. |

@@ -131,6 +131,14 @@ example : (Record.exec e alice 1 0 5 31).succeeds
 example : decideInbound e { pending with released := fun _ => 96 } ledger 77 =
     .hold .held none := by decide +kernel
 
+/-- An attested network releases nothing before its delay, and at most a tenth of the cap after it. -/
+example :
+    let s := { s0 with clock := 100, released := fun _ => 4, unlock := fun _ => some 100 }
+    releaseAllowed s 77 8 0 100 6 = true ∧ releaseAllowed s 77 8 0 100 7 = false ∧
+    releaseAllowed { s with clock := 99 } 77 8 0 100 1 = false ∧
+    releaseAllowed { s with clock := 99 } 77 1 0 100 6 = true ∧
+    releaseAllowed s 77 1 0 100 96 = true := by decide +kernel
+
 example : (SubmitInbound.exec e wire alice 1 0 0 4).succeeds
     (w { s0 with cutoff := fun _ => some 49 }) = false := by decide +kernel
 
@@ -158,6 +166,27 @@ example : decideRefund e shortPool ledger 1 true = .release alice none 3 ∧
 
 example : decideRefund e { shortPool with refundShortfall := fun _ => some (0, 5) }
     ledger 1 true = .strand 0 := by decide +kernel
+
+private def attestedRefund : OutRec := { shortRefund with network := 8 }
+
+private def attestedPool (cap clock : Nat) : State Unit :=
+  { s0 with
+    clock := clock
+    routes := [(8, ⟨escrow, 0, [(0, { rev0 with liability := 5, cap := cap })]⟩)]
+    outbound := fun _ => some attestedRefund
+    pendingOut := fun _ => 1
+    refunds := fun _ => 5
+    unlock := fun _ => some 100
+    released := fun _ => 0 }
+
+/-- A refund of an attested network waits for its delay and counts the whole lock. -/
+example :
+    decideRefund e (attestedPool 50 99) ledger 1 true = .hold .held none ∧
+    decideRefund e (attestedPool 49 100) ledger 1 true = .hold .held none ∧
+    decideRefund e (attestedPool 50 100) ledger 1 true = .release alice none 5 ∧
+    (refundAfter 1 attestedRefund (.release alice none 5) (attestedPool 50 100)).released (8, 0) = 5 ∧
+    (refundAfter 1 attestedRefund (.release alice none 5) (attestedPool 50 100)).unlock 1 = none := by
+  decide +kernel
 
 example : Void.freezes { s0 with
     routes := [(1, ⟨escrow, 0, [(0, { rev0 with activation := .inboundOnly, destinationFrozen := true })]⟩)] }

@@ -188,8 +188,6 @@ def test_check_mode_passes(production, capsys):
     # another method discards events
     ("answer", EXEC, r"std::vec::Vec::<iroha_sumeragi::api::Event>::push\(move (_\d+), move _\d+\)",
      r"std::vec::Vec::<iroha_sumeragi::api::Event>::clear(move \1)"),
-    # take_events drains another field
-    ("take_events", EXEC, r"\(\*_1\)\.40:", "(*_1).39:"),
     # collect reorders local
     ("collect", KERNEL, r"VecDeque::<iroha_sumeragi::api::Event>::push_back\(",
      "VecDeque::<iroha_sumeragi::api::Event>::push_front("),
@@ -198,6 +196,17 @@ def test_wrong_operations_are_rejected(production, name, receiver, pattern, repl
     gate, mir = production
     with pytest.raises(gate.Unsupported):
         gate.generate_all(mutate(mir, name, receiver, pattern, replacement))
+
+
+def test_take_events_must_drain_the_event_field(production):
+    gate, mir = production
+    # Scheduling hints can move both fields. Target the actual emitted projections.
+    fields = gate.aggregate_layout(gate.functions(mir), "ExecSched")
+    events = fields.index("events")
+    other = fields.index("arrived_during_build")
+    changed = mutate(mir, "take_events", EXEC, rf"\(\*_1\)\.{events}:", f"(*_1).{other}:")
+    with pytest.raises(gate.Unsupported, match="events writers"):
+        gate.generate_all(changed)
 
 
 @pytest.mark.parametrize(("name", "receiver", "pattern", "replacement", "message"), [

@@ -273,9 +273,9 @@ A genesis accepts one founding recipe. The seating command selects it:
 | `--sccp-operator-public-key` | `--citizen-referenda` | Recipe |
 | --- | --- | --- |
 | no | no | none |
-| yes | no | `runtime_sccp_foundation_v1` |
+| yes | no | `runtime_sccp_solana_foundation_v1` |
 | no | yes | `runtime_citizen_referenda_foundation_v1` |
-| yes | yes | `runtime_sccp_citizen_referenda_foundation_v1` |
+| yes | yes | `runtime_sccp_solana_citizen_referenda_foundation_v1` |
 
 `--citizen-referenda` also registers the two fresh custody accounts of
 [point 2](#settle-first) and copies the voting rules of
@@ -314,7 +314,7 @@ output is the same as before.
    Then re-sign genesis as in the
    [seating example](../../configs/soranexus/taira/README.md#genesis-citizens).
 2. Check the command's report: `founding_recipe` is
-   `runtime_sccp_citizen_referenda_foundation_v1`, `escrow_court` is the intended account,
+   `runtime_sccp_solana_citizen_referenda_foundation_v1`, `escrow_court` is the intended account,
    and `bond_escrow_account`, `slash_receiver_account` and `citizenship_escrow_account` are
    three different new accounts. `prepare-public-inputs` checks the signed network again.
 3. Prepare the host as described in
@@ -358,7 +358,7 @@ A replacement that an older controller recorded has three fields and must stay r
 written and dated by the owner:
 
 > The replacement also founds citizen referenda with
-> `runtime_sccp_citizen_referenda_foundation_v1`, appoints ACCOUNT as the first member of
+> `runtime_sccp_solana_citizen_referenda_foundation_v1`, appoints ACCOUNT as the first member of
 > the escrow court, and gives ballot stakes and slashed stakes fresh accounts without a
 > key. The single use, the archive, the running original network and the separate
 > go-ahead for the cutover are unchanged.

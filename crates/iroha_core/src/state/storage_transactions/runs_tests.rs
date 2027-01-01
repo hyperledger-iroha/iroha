@@ -18,7 +18,7 @@ fn pool() -> AllocationBudget {
 
 fn tip(budget: &AllocationBudget, keys: impl IntoIterator<Item = u64>, at: usize) -> Tip {
     let keys: Vec<Key> = keys.into_iter().map(ground).collect();
-    admit_tip(budget, keys.into_iter(), height(at)).unwrap()
+    admit_tip(budget, keys.iter().copied(), height(at)).unwrap()
 }
 
 fn list(budget: &AllocationBudget, runs: Vec<Run>) -> List {

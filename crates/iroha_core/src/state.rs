@@ -162,9 +162,10 @@ use iroha_data_model::{
         FeeSponsorEnrollment, FeeSponsorEnrollmentKey, FeeSponsorProgram, FeeSponsorProgramId,
         FeeSponsorProgramLifecycle, FeeSponsorProgramRevision, FeeSponsorProgramRevisionKey,
         FeeSponsorVault, FeeSponsorVaultKey, LaneCatalog, LaneLifecycleParameterV1,
-        LaneLifecyclePlan, MAX_ACTIVE_EXECUTION_LANES, PublicLaneStakeShare,
-        PublicLaneValidatorRecord, PublicLaneValidatorStatus, UniversalAccountId,
-        VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX, VerifiedFeeSponsorVaultAllocation,
+        LaneLifecyclePlan, MAX_ACTIVE_EXECUTION_LANES, MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
+        PublicLaneStakeShare, PublicLaneValidatorRecord, PublicLaneValidatorStatus,
+        UniversalAccountId, VERIFIED_FEE_SPONSOR_VAULT_ALLOCATION_STATE_KEY_PREFIX,
+        VerifiedFeeSponsorVaultAllocation,
     },
     nft::{NftEntry, NftValue},
     oracle::{
@@ -355,8 +356,7 @@ mod acquisition_fixture_tests;
 pub(crate) const MAX_AXT_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
 mod axt_source_transfer;
 pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
-#[cfg(any(test, feature = "iroha-core-tests"))]
-pub use axt_source_transfer::ordinary::positive::prove_axt_transfers_for_testing;
+pub(crate) use axt_source_transfer::ordinary::transfer_leg_matches;
 mod axt_spend_issuer;
 mod block_proofs;
 mod bounded_authority;
@@ -15449,30 +15449,33 @@ impl<'state> StateBlock<'state> {
     ) -> Result<(), json::BoundedJsonError> {
         json::JsonSerialize::json_serialize_to(&self.state_ref.world.external_event_buf, out)
     }
-    /// Serialize the replay ledger exactly as this commit will publish it.
+    /// Serialize the replay and budget ledgers exactly as this commit will publish them.
     ///
     /// Ordinary expiry is projected without pruning the live block overlay or
     /// changing witness timing. `None` means the staged serializer is already exact.
     #[cfg(test)]
-    pub(crate) fn json_serialize_committed_axt_replay_ledger(&self) -> Option<String> {
+    pub(crate) fn json_serialize_committed_axt_guards(&self) -> Option<[String; 2]> {
         let current_slot =
             current_axt_slot_from_block(&self._curr_block, self.nexus.axt.slot_length_ms);
         let retention_slots = self.nexus.axt.replay_retention_slots.get();
-        let changes: BTreeMap<_, _> = self
-            .world
-            .axt_replay_ledger
-            .iter()
-            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
-            .map(|(key, _)| (*key, None))
-            .collect();
-        if changes.is_empty() {
+        let (guards, families) = self.expired_axt_guards(
+            current_slot,
+            retention_slots,
+            MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
+        );
+        if guards.is_empty() {
             return None;
         }
-        let mut out = String::new();
+        let mut out = [String::new(), String::new()];
         mv::json::json_serialize_storage_block_with_changes(
             &self.world.axt_replay_ledger,
-            &changes,
-            &mut out,
+            &guards.into_iter().map(|key| (key, None)).collect(),
+            &mut out[0],
+        );
+        mv::json::json_serialize_storage_block_with_changes(
+            &self.world.axt_handle_budget_ledger,
+            &families.into_iter().map(|key| (key, None)).collect(),
+            &mut out[1],
         );
         Some(out)
     }
@@ -15818,17 +15821,71 @@ impl<'state> StateBlock<'state> {
     ) -> BTreeMap<HashOf<TransactionEntrypoint>, Vec<data_pre::AssetBatchTransferOutcome>> {
         core::mem::take(&mut self.batch_transfer_outcomes)
     }
-    fn prune_axt_replay_ledger(&mut self, current_slot: u64, retention_slots: u64) {
-        let expired: Vec<_> = self
-            .world
-            .axt_replay_ledger
-            .iter()
-            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
+    /// Remove expired exact-use guards, then each budget family whose last guard went.
+    ///
+    /// One block removes at most as many guards as it can admit spends, so a backlog
+    /// cannot grow without end. Later blocks remove the rest. Repeating this call in
+    /// the same block changes nothing.
+    fn prune_expired_axt_guards(&mut self, current_slot: u64, retention_slots: u64) {
+        self.prune_expired_axt_guards_up_to(
+            current_slot,
+            retention_slots,
+            MAX_REMOTE_SPEND_INTENT_COMMITMENTS_V1,
+        );
+    }
+    fn prune_expired_axt_guards_up_to(
+        &mut self,
+        current_slot: u64,
+        retention_slots: u64,
+        limit: usize,
+    ) {
+        let (guards, families) = self.expired_axt_guards(current_slot, retention_slots, limit);
+        for key in guards {
             self.world.axt_replay_ledger.remove(key);
         }
+        for family in families {
+            self.world.axt_handle_budget_ledger.remove(family);
+        }
+    }
+    /// Select expired guards in key order and the expired families only they name.
+    ///
+    /// `limit` counts guards this block already removed. A family stays while any
+    /// remaining guard names it, because restore requires both records together.
+    fn expired_axt_guards(
+        &self,
+        current_slot: u64,
+        retention_slots: u64,
+        limit: usize,
+    ) -> (BTreeSet<AxtHandleReplayKey>, BTreeSet<AxtHandleBudgetKey>) {
+        let ledger = &self.world.axt_replay_ledger;
+        let removed = ledger
+            .touched_entries()
+            .filter(|row| row.before.is_some() && row.after.is_none())
+            .count();
+        let mut guards = BTreeSet::new();
+        let mut families = BTreeSet::new();
+        for (key, record) in ledger
+            .iter()
+            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
+            .take(limit.saturating_sub(removed))
+        {
+            guards.insert(*key);
+            families.insert(record.budget_key.clone());
+        }
+        if !families.is_empty() {
+            for (key, record) in ledger.iter() {
+                if !guards.contains(key) {
+                    families.remove(&record.budget_key);
+                }
+            }
+            families.retain(|family| {
+                self.world
+                    .axt_handle_budget_ledger
+                    .get(family)
+                    .is_some_and(|record| record.is_expired(current_slot))
+            });
+        }
+        (guards, families)
     }
     /// Derive the current AXT policy snapshot for this block scope.
     #[must_use]
@@ -30333,20 +30390,6 @@ impl State {
         self.transactions.latest_height()
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
-    /// Prune the AXT replay ledger using the provided slot and retention window (test helper).
-    pub fn prune_axt_replay_ledger_for_tests(&mut self, current_slot: u64, retention_slots: u64) {
-        let mut block = self.world.axt_replay_ledger.block();
-        let expired: Vec<_> = block
-            .iter()
-            .filter(|(_, record)| record.is_expired(current_slot, retention_slots))
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
-            block.remove(key);
-        }
-        block.commit();
-    }
-    #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Insert an AXT replay record (test helper).
     pub fn insert_axt_replay_entry_for_tests(
         &mut self,
@@ -42784,7 +42827,7 @@ impl<'state> StateBlock<'state> {
             .map_err(|_| TransactionsBlockError::AxtCounterRatchet)?;
         let current_axt_slot =
             current_axt_slot_from_block(&this._curr_block, this.nexus.axt.slot_length_ms);
-        this.prune_axt_replay_ledger(
+        this.prune_expired_axt_guards(
             current_axt_slot,
             this.nexus.axt.replay_retention_slots.get(),
         );
@@ -43199,7 +43242,7 @@ impl<'state> StateBlock<'state> {
             let current_slot =
                 current_axt_slot_from_block(&self._curr_block, self.nexus.axt.slot_length_ms);
             let retention_slots = self.nexus.axt.replay_retention_slots.get();
-            self.prune_axt_replay_ledger(current_slot, retention_slots);
+            self.prune_expired_axt_guards(current_slot, retention_slots);
         }
         Ok(())
     }
@@ -48163,16 +48206,23 @@ impl StateTransaction<'_, '_> {
             }
             return Ok(Some(ResolvedIvmTriggerProgram::Generic(summary)));
         }
+        // This node's own refusal is an unfinished attempt, never a verdict on the artifact.
+        let admission_error = |error: ivm::VMError| {
+            match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
+                Ok(reason) => self.world.defer_execution(reason),
+                Err(error) => crate::smartcontracts::ivm::program_admission_error(error),
+            }
+        };
         let parsed = ivm::ProgramMetadata::parse_for_profile(
             bytecode.as_ref(),
             crate::smartcontracts::ivm::artifact_profile(&self.world, bytecode.as_ref()),
         )
-        .map_err(crate::smartcontracts::ivm::program_admission_error)?;
+        .map_err(&admission_error)?;
         if parsed.contract_interface.is_some() {
             let prepared = self
                 .pipeline_ivm_prepared_cache
                 .get_or_prepare_in_world(&self.world, code_hash, bytecode.as_ref())
-                .map_err(crate::smartcontracts::ivm::program_admission_error)?;
+                .map_err(&admission_error)?;
             if prepared.artifact() != bytecode.as_ref() {
                 return Err(ValidationFail::NotPermitted(format!(
                     "prepared trigger artifact `{code_hash}` does not match authoritative trigger bytecode"
@@ -48189,12 +48239,7 @@ impl StateTransaction<'_, '_> {
                     parsed.header_len,
                 )
             })
-            .map_err(|error| {
-                match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
-                    Ok(reason) => self.world.defer_execution(reason),
-                    Err(error) => crate::smartcontracts::ivm::program_admission_error(error),
-                }
-            })?;
+            .map_err(&admission_error)?;
             if summary.code_hash != code_hash || summary.program() != bytecode.as_ref() {
                 return Err(ValidationFail::NotPermitted(format!(
                     "generic trigger artifact `{code_hash}` does not match authoritative trigger bytecode"
@@ -48556,7 +48601,11 @@ impl StateTransaction<'_, '_> {
                     let mut cache = self.ivm_cache.lock();
                     if let Some(summary) = cache
                         .cached_program_summary_in_world(&self.world, identity.code_hash)
-                        .map_err(|e| ValidationFail::InternalError(e.to_string()))?
+                        .map_err(|error| {
+                            self.vm_error_to_validation_fail(error, |error| {
+                                ValidationFail::InternalError(error.to_string())
+                            })
+                        })?
                     {
                         summary
                     } else {
@@ -48582,7 +48631,11 @@ impl StateTransaction<'_, '_> {
                                 identity.code_hash
                             ))
                         })?
-                        .map_err(|e| ValidationFail::InternalError(e.to_string()))?
+                        .map_err(|error| {
+                            self.vm_error_to_validation_fail(error, |error| {
+                                ValidationFail::InternalError(error.to_string())
+                            })
+                        })?
                     }
                 };
                 let live_code = self

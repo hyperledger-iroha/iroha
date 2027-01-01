@@ -2103,6 +2103,43 @@ def test_construction_keeps_original_static_policy_and_unverified_initial_state(
         guard.require_block_start_construction(state)
 
 
+@pytest.mark.parametrize("replacement", (False, True), ids=("ordinary", "replacement"))
+@pytest.mark.parametrize("mutation", ("pool", "retry", "refusal", "world", "late_fill"))
+def test_block_start_carrier_admission_preserves_the_original_cut(replacement: bool, mutation: str) -> None:
+    """Both owners reserve from the history pool and fill before effects on the acquired cut."""
+    source = guard.read(STATE_PATH)
+    if replacement:
+        declaration = "fn block_and_revert_with_pristine_carrier_stage_inner<E: std::fmt::Debug>("
+        check = guard.require_block_start_construction
+        failure = "start construction changed conditional replacement acquisition and handoff"
+        world = "&acquired.fields().world"
+        boundary = "let mut state_block ="
+    else:
+        declaration = START_CONSTRUCTOR
+        check = guard.require_block_start_phase_call_order
+        failure = "start phases changed their reviewed complete entry bodies"
+        world = "&sb.world"
+        boundary = "let pinned_sortition_anchors ="
+    item = guard.rust_item(source, declaration, STATE_PATH)
+    if mutation == "late_fill":
+        fill = guard.rust_item(item, "if let (Some(source), Some(prepaid)) =", STATE_PATH)
+        assert item.count(boundary) == 1
+        # Move the original check past the rewind or pristine callback.
+        changed = item.replace(fill, "", 1).replace(boundary, fill + "\n" + boundary, 1)
+    else:
+        original, substitute = {
+            "pool": ("&self.kura.transaction_history_budget()", "&self.ivm_execution_budget()"),
+            "retry": ("storage_transactions::is_pool_full,", "|_| true,"),
+            "refusal": (".map_err(StateBlockStartError::Membership)?", ".ok().flatten()"),
+            "world": (f".fill_from_preblock({world}, source)", ".fill_from_preblock(&other.world, source)"),
+        }[mutation]
+        assert item.count(original) == 1
+        changed = item.replace(original, substitute, 1)
+    assert changed != item
+    with pytest.raises(RuntimeError, match=failure):
+        check(source.replace(item, changed, 1))
+
+
 @pytest.mark.parametrize("mutation", ("foreign_policy", "foreign_reason", "misclassified", "callback_first"))
 def test_replacement_construction_refuses_intrinsic_policy_before_callback(mutation: str) -> None:
     """The replacement path has the same refusal ownership as ordinary construction."""
@@ -2658,7 +2695,7 @@ WORLD_VALIDATION_SUCCESS = "retained World validation success must stay with its
 @pytest.mark.parametrize("mutation", (
     "world_refusal", "world_policy_validation_refusal", "world_live_validation_refusal",
     "world_universal_validation_refusal", "world_validation_after_tiered_capture",
-    "world_validation_before_freeze",
+    "world_validation_before_freeze", "repeat_guard_pruning", "ignore_guard_retention",
     "foreign_world_effects", "shadowed_world_effects", "geometry_refusal", "world_drop", "hash_drop", "swapped_commits",
     "writer_removed", "generation_removed", "writer_early_drop", "conditional_world",
     "conditional_transitions", "transitions_after_snapshot",
@@ -2687,6 +2724,12 @@ def test_prepared_commit_rejects_refusal_publication_or_replay_regressions(
     if mutation == "world_refusal":
         changed = _replace_propagated_refusal(
             commit, "world_commit::PreparedWorldCommit::prepare_overlay_mutations(", "})?")
+    elif mutation == "repeat_guard_pruning":
+        changed = commit.replace("if world_effects.is_none() && this.execution_output_plan.is_none() {",
+                                 "if this.execution_output_plan.is_none() {", 1)
+    elif mutation == "ignore_guard_retention":
+        changed = commit.replace("this.prune_expired_axt_guards(current_axt_slot, axt_replay_retention_slots);",
+                                 "this.prune_expired_axt_guards(current_axt_slot, 0);", 1)
     elif mutation in ("world_policy_validation_refusal", "world_live_validation_refusal",
                       "world_universal_validation_refusal"):
         stage = mutation.removeprefix("world_").removesuffix("_validation_refusal")
@@ -5810,6 +5853,16 @@ def test_retired_parliament_release_exposure_refuses_resurrection(
      ".with_private_settlement_phase_signer(private_phase_signer).with_renamed_release_provider(provider);"),
     (DAEMON_PATH, ".with_private_settlement_phase_signer(private_phase_signer);",
      ".with_renamed_release_provider(provider).with_private_settlement_phase_signer(private_phase_signer);"),
+    (DAEMON_PATH, "runtime_deps.with_solana_attestor(attestor)",
+     "runtime_deps.with_solana_attestor(attestor).with_renamed_release_provider(provider)"),
+    (DAEMON_PATH, "if let Some(attestor) = solana_attestor {",
+     "if let Some(attestor) = other_attestor {"),
+    (DAEMON_PATH, "runtime_deps.with_solana_attestor(attestor)\n        } else {\n            runtime_deps",
+     "runtime_deps.with_solana_attestor(attestor)\n        } else {\n            other_deps"),
+    ("crates/iroha_torii/src/lib.rs", "self.solana_attestor = Some(attestor);",
+     "self.solana_attestor = Some(attestor); self.release_share_inline();"),
+    ("crates/iroha_torii/src/lib.rs", "    pub fn with_solana_attestor(",
+     "    #[cfg(any())]\n    pub fn with_solana_attestor("),
 ))
 def test_retired_release_cannot_hide_in_current_registered_owners(
     path: str, original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,

@@ -19,7 +19,8 @@ nothing when `tc.view.checked_add(1)` is `None` and its replacement test is
 (`leader_eligible()`, `Core.now`, `Core.next_req`, the deadlines, the payload and
 template checks, `record_matches_tip`, `SafetyRecord::resume_view`) are observations.
 
-Read from the MIR: `build_tick`'s tests `now ≥ at` (Scheduled), `deadline != MAX`
+Read from the MIR: `aim_proposal`'s guard `tip.height.checked_add(1) != Some(height)`;
+`build_tick`'s tests `now ≥ at` (Scheduled), `deadline != MAX`
 and `now ≥ deadline` (Requested), `now ≥ until` (IdleWait) and its
 `too_large` constant `false`; `request_build`'s `ready` constant `false`;
 `on_payload_built`'s request test `!=` and its no-payload `too_large` constant `false`;
@@ -55,6 +56,24 @@ def blankSt : St := ⟨0, .idle, false, none⟩
 
 /-- `reset_view` (bb0–bb1): `build = Build::Idle; fresh_build = None`. -/
 def resetView (s : St) : St := { s with build := .idle, fresh := false }
+
+/-- Observations at an `aim_proposal` hint from the driver. -/
+structure AimIn where
+  halted : Bool
+  tipHeight : UInt64
+  height : UInt64
+  awaiting : Bool
+  /-- The result of `propose_time` after `Pacemaker::aim`. -/
+  due : UInt64
+
+/-- The hint can retime a scheduled build of the next height. The pacemaker's timing
+history itself is outside the build-state projection. -/
+def aimProposal (i : AimIn) (s : St) : St :=
+  match s.build with
+  | .scheduled _ =>
+    if i.halted || checkedAdd i.tipHeight 1 != some i.height || i.awaiting then s
+    else { s with build := .scheduled i.due }
+  | _ => s
 
 /-- Observations of one `request_build()` call. -/
 structure RequestIn where
@@ -236,7 +255,7 @@ def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
       else s
   | _ => s
 
-/-- `commit_height` (bb35–bb36): `build = Build::Idle; fresh_build = None`. -/
+/-- `commit_height` (bb34–bb35): `build = Build::Idle; fresh_build = None`. -/
 def commitClear (s : St) : St := { s with build := .idle, fresh := false }
 
 /-- `advance_to(w, _)` (bb0–bb2): `view = w; reset_view()` unless `w ≤ view` or awaiting. -/
@@ -325,6 +344,7 @@ def writers : List String := [
   "round.rs::enter_height | Core.view = const 0_u64;",
   "timeout.rs::advance_to | Core.view = copy _;",
   "propose.rs::propose | Core.build = move _;",
+  "propose.rs::aim_proposal | Core.build = move _;",
   "propose.rs::request_build | Core.build = move _;",
   "propose.rs::request_build | Core.fresh_build = move _;",
   "propose.rs::request_build | Core.fresh_build = move _;",
@@ -371,6 +391,7 @@ def writers : List String := [
 /-- Each modeled function and its model here. -/
 def models : List (String × String) := [
   ("advance_to", "advanceTo"),
+  ("aim_proposal", "aimProposal"),
   ("build_tick", "buildTick"),
   ("commit_height", "commitClear"),
   ("enter_height", "enterHeight"),
@@ -392,6 +413,7 @@ def models : List (String × String) := [
 /-- For each modeled function, the modeled functions it reaches through unmodeled callees. -/
 def modelCalls : List (String × List String) := [
   ("advance_to", ["propose", "reset_view"]),
+  ("aim_proposal", []),
   ("build_tick", ["request_build", "wait_for_work"]),
   ("commit_height", ["enter_height"]),
   ("enter_height", ["propose", "reset_view", "restore_round"]),

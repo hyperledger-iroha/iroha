@@ -1460,7 +1460,9 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert!(compared.covers_stored_wire(&stored));
-                assert!(image.matched_proposal(&wire.to_vec()).is_none());
+                // Equal bytes in another allocation are not the pinned proposal.
+                let copy = wire.to_vec();
+                assert!(image.matched_proposal(&copy).is_none());
                 assert!(image.matched_proposal(&wire[..wire.len() - 1]).is_none());
                 let fits = image.proposal_pin_fits_for_test();
                 let sealed = image.matched_proposal(wire);

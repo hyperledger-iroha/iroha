@@ -44,6 +44,7 @@ pub struct SolanaSourceProofV1 {
 /// A later finalized clock and the signatures over it.
 #[derive(
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
@@ -73,6 +74,13 @@ pub enum SolanaProofError {
     BadClock,
     /// The record proves nothing that Taira acts on: a checkpoint that installed no successor.
     NoEvent,
+    /// The proof or the bootstrap is for another Solana cluster than the profile.
+    OtherCluster,
+    /// The source time is outside the time that the profile supports.
+    UnsupportedTime {
+        /// Source time (ms).
+        source_ms: u64,
+    },
     /// The source time is ahead of Taira's block time.
     InFuture {
         /// Source time (ms).
@@ -89,6 +97,11 @@ impl fmt::Display for SolanaProofError {
             Self::Attestation(error) => error.fmt(formatter),
             Self::BadClock => formatter.write_str("the attested clock is no whole step"),
             Self::NoEvent => formatter.write_str("the checkpoint installed no successor"),
+            Self::OtherCluster => formatter.write_str("another Solana cluster is named"),
+            Self::UnsupportedTime { source_ms } => write!(
+                formatter,
+                "source time {source_ms} ms is outside the supported time"
+            ),
             Self::InFuture {
                 source_ms,
                 taira_now_ms,
@@ -166,25 +179,13 @@ impl SolanaVerifierV1<'_> {
         Ok((advance.seconds > head_seconds).then_some(next))
     }
 
-    /// The point that stands for `seconds` of the clock, for events and for the head. Equal
-    /// seconds always have equal points.
+    /// The [`clock_point`] of `seconds` on the verifier's cluster.
     ///
     /// # Errors
     ///
     /// [`SolanaProofError::BadClock`] when the time does not fit milliseconds.
     pub fn point(&self, seconds: u64) -> Result<SccpLcPointV1, SolanaProofError> {
-        let source_time_ms = seconds
-            .checked_mul(1_000)
-            .ok_or(SolanaProofError::BadClock)?;
-        Ok(SccpLcPointV1 {
-            source_height: seconds,
-            block_hash: keccak256(&[
-                POINT_DOMAIN,
-                &self.context.genesis_hash,
-                &seconds.to_be_bytes(),
-            ]),
-            source_time_ms,
-        })
+        clock_point(&self.context.genesis_hash, seconds)
     }
 
     fn check_time(&self, source_ms: u64) -> Result<(), SolanaProofError> {
@@ -196,6 +197,26 @@ impl SolanaVerifierV1<'_> {
         }
         Ok(())
     }
+}
+
+/// The point that stands for `seconds` of a cluster's clock, for events and for the head. Equal
+/// seconds always have equal points.
+///
+/// # Errors
+///
+/// [`SolanaProofError::BadClock`] when the time does not fit milliseconds.
+pub fn clock_point(
+    genesis_hash: &[u8; 32],
+    seconds: u64,
+) -> Result<SccpLcPointV1, SolanaProofError> {
+    let source_time_ms = seconds
+        .checked_mul(1_000)
+        .ok_or(SolanaProofError::BadClock)?;
+    Ok(SccpLcPointV1 {
+        source_height: seconds,
+        block_hash: keccak256(&[POINT_DOMAIN, genesis_hash, &seconds.to_be_bytes()]),
+        source_time_ms,
+    })
 }
 
 #[cfg(test)]
@@ -369,7 +390,7 @@ pub(crate) mod tests {
         }
         let moved = SolanaLcAdvanceV1 {
             seconds: seconds - 600,
-            ..advance.clone()
+            ..advance
         };
         assert_eq!(
             verifier.advance(0, &moved),
@@ -378,10 +399,7 @@ pub(crate) mod tests {
             ))
         );
         for seconds in [0, seconds + 1, u64::MAX] {
-            let odd = SolanaLcAdvanceV1 {
-                seconds,
-                ..advance.clone()
-            };
+            let odd = SolanaLcAdvanceV1 { seconds, ..advance };
             assert_eq!(verifier.advance(0, &odd), Err(SolanaProofError::BadClock));
         }
     }

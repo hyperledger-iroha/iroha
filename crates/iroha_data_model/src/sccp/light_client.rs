@@ -36,6 +36,8 @@ pub const SCCP_LC_BSC_SET_RETENTION_MS_V1: u64 = 2 * SCCP_LC_BSC_WS_BOUND_MS_V1;
 /// Default retention of a superseded TON validator epoch (7 d). It stays fresh until its round
 /// ends and the validators' stake is released, about a day after it began.
 pub const SCCP_LC_TON_SET_RETENTION_MS_V1: u64 = 604_800_000;
+/// How long Solana's light client stays usable for new locks without an attested clock (24 h).
+pub const SCCP_LC_SOLANA_WS_BOUND_MS_V1: u64 = 86_400_000;
 /// Permanent-checkpoint stride for Ethereum and BSC, in source blocks.
 pub const SCCP_LC_EVM_CHECKPOINT_STRIDE_V1: u64 = 8_192;
 /// Default bound on finality updates in one advance (Ethereum `LightClientUpdate`s, BSC set
@@ -58,8 +60,20 @@ pub const SCCP_LC_DEFAULT_MAX_ADVANCE_BYTES_V1: u32 = 1_048_576;
 /// Default bound on the canonical bytes of one inbound or void proof.
 pub const SCCP_LC_DEFAULT_MAX_PROOF_BYTES_V1: u32 = 1_048_576;
 
-/// Compiled light-client profile version every network runs before any activation (§4.13.2).
+/// Compiled light-client profile version every network runs before any activation (§4.13.2),
+/// except one with attested events: see [`sccp_lc_genesis_profile_version_v1`].
 pub const SCCP_LC_GENESIS_PROFILE_VERSION_V1: u32 = 1;
+
+/// Return the profile version `network` runs before any activation: 0, which is none, for a
+/// network with attested events. Every activated version is above it.
+#[must_use]
+pub const fn sccp_lc_genesis_profile_version_v1(network: SccpNetworkV1) -> u32 {
+    if network.is_attested() {
+        0
+    } else {
+        SCCP_LC_GENESIS_PROFILE_VERSION_V1
+    }
+}
 
 /// Stored parameters of one light client (§4.13.1).
 ///
@@ -129,8 +143,8 @@ pub enum SccpLightClientParamsError {
         /// Offending field.
         field: &'static str,
     },
-    /// A TON field whose value is derived or unused is nonzero.
-    #[error("light-client parameter `{field}` must be zero for TON")]
+    /// A field whose value the network derives or does not use is nonzero.
+    #[error("light-client parameter `{field}` must be zero for this network")]
     TonDerivedFieldNonZero {
         /// Offending field.
         field: &'static str,
@@ -174,6 +188,15 @@ impl SccpLightClientParamsV1 {
                 SCCP_LC_TON_MAX_SEGMENT_HEADERS_V1,
                 SCCP_LC_TON_MAX_ANCESTRY_HEADERS_V1,
             ),
+            // An attested clock and attested records carry no headers. One is the least that
+            // `validate` accepts.
+            SccpNetworkV1::SolanaMainnet => (
+                SCCP_LC_SOLANA_WS_BOUND_MS_V1,
+                SCCP_LC_SOLANA_WS_BOUND_MS_V1,
+                0,
+                1,
+                1,
+            ),
         };
         Some(Self {
             network,
@@ -193,8 +216,8 @@ impl SccpLightClientParamsV1 {
     /// Check the parameters independently of world state.
     ///
     /// The network names an external source chain, every `u64` is at most `2^53 − 1`, and every
-    /// bound is nonzero, except that TON's `ws_bound_ms` and `checkpoint_stride` are exactly zero
-    /// (derived bound, no permanent checkpoints). `set_retention_ms` covers `ws_bound_ms`, so
+    /// bound is nonzero, except that TON's `ws_bound_ms` and the `checkpoint_stride` of TON and
+    /// Solana are exactly zero (derived bound, no permanent checkpoints). `set_retention_ms` covers `ws_bound_ms`, so
     /// that no set is pruned while it can still verify a proof.
     ///
     /// # Errors
@@ -207,12 +230,15 @@ impl SccpLightClientParamsV1 {
         if let Some(field) = self.first_json_u64_field(SCCP_JSON_SAFE_U64_MAX_V1) {
             return Err(SccpLightClientParamsError::ExceedsJsonSafeInteger { field });
         }
-        let is_ton = self.network.is_ton();
-        for (field, value) in [
-            ("ws_bound_ms", self.ws_bound_ms),
-            ("checkpoint_stride", self.checkpoint_stride),
+        for (field, value, unused) in [
+            ("ws_bound_ms", self.ws_bound_ms, self.network.is_ton()),
+            (
+                "checkpoint_stride",
+                self.checkpoint_stride,
+                !self.network.is_evm(),
+            ),
         ] {
-            match (is_ton, value) {
+            match (unused, value) {
                 (true, 0) | (false, 1..) => {}
                 (true, _) => {
                     return Err(SccpLightClientParamsError::TonDerivedFieldNonZero { field });
@@ -852,6 +878,7 @@ mod tests {
             let retention = match network {
                 SccpNetworkV1::EthereumMainnet => 28,
                 SccpNetworkV1::BscMainnet => 10,
+                SccpNetworkV1::SolanaMainnet => 1,
                 _ => 7,
             };
             assert_eq!(defaults.set_retention_ms, retention * DAY_MS);
@@ -892,7 +919,9 @@ mod tests {
                 let mut candidate = params(network);
                 set(&mut candidate);
                 let result = candidate.validate();
-                if network.is_ton() && matches!(field, "ws_bound_ms" | "checkpoint_stride") {
+                if (network.is_ton() && field == "ws_bound_ms")
+                    || (!network.is_evm() && field == "checkpoint_stride")
+                {
                     assert_eq!(result, Ok(()), "{network:?} {field}");
                 } else {
                     assert_eq!(
@@ -1125,6 +1154,13 @@ mod tests {
             assert!(object.contains_key(field), "{field}");
         }
         assert_eq!(SCCP_LC_GENESIS_PROFILE_VERSION_V1, 1);
+        for (network, version) in [
+            (SccpNetworkV1::EthereumMainnet, 1),
+            (SccpNetworkV1::TonTestnet, 1),
+            (SccpNetworkV1::SolanaMainnet, 0),
+        ] {
+            assert_eq!(sccp_lc_genesis_profile_version_v1(network), version);
+        }
     }
 
     #[test]

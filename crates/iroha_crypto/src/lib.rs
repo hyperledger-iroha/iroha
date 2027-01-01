@@ -1919,6 +1919,34 @@ pub fn bls_normal_verify_preaggregated_same_message(
         &pk_bytes,
     )
 }
+/// Whether 32 bytes encode a point of the Ed25519 curve, so that a private key may exist for them.
+/// Solana gives its programs only addresses that encode none.
+#[must_use]
+pub fn is_ed25519_point(bytes: &[u8; 32]) -> bool {
+    curve25519_dalek::edwards::CompressedEdwardsY(*bytes)
+        .decompress()
+        .is_some()
+}
+/// Verify a pre-aggregated BLS (normal) signature over one message with the keys of a committee
+/// that is already in committed state, given as raw compressed bytes.
+///
+/// The caller vouches that every key's Proof-of-Possession (`PoP`) was verified when the key was
+/// admitted. For keys of any other origin use [`bls_normal_verify_preaggregated_same_message`].
+///
+/// # Errors
+/// Returns `Err(Error::BadSignature)` for no key, a repeated key, or on parse/verify failure.
+#[cfg(feature = "bls")]
+pub fn bls_normal_verify_committed_same_message(
+    message: &[u8],
+    aggregated_signature: &[u8],
+    public_keys: &[&[u8]],
+) -> Result<(), Error> {
+    signature::bls::verify_preaggregated_same_message_normal(
+        message,
+        aggregated_signature,
+        public_keys,
+    )
+}
 /// A BLS-normal public key whose Proof-of-Possession (`PoP`) verified, parsed once.
 ///
 /// Each constructor verifies the `PoP` first, so the

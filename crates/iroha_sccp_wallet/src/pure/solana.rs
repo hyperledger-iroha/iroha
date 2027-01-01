@@ -6,14 +6,18 @@
 //! voids or applies the control. A certificate that brings a new committee does not fit one
 //! transaction and goes through a [`SolanaBufferV1`].
 
-use iroha_sccp::v1::{
-    constants::{MAX_BLOCK_PATH, MAX_HISTORY_PATH, MAX_TAIRA_ACCOUNT_BYTES},
-    destination::{BlockRefV1, ControlProofV1, MessageProofV1, TairaCertificateV1},
-    finality::{QcFixedV1, SccpFinalityHeaderV1, commit_message, commit_preimage, outer_result},
+use iroha_sccp::{
+    solana::{address, member::SolanaAccountV1, route::PARAMS_LEN},
+    v1::{
+        constants::{MAX_BLOCK_PATH, MAX_HISTORY_PATH, MAX_TAIRA_ACCOUNT_BYTES},
+        destination::{BlockRefV1, ControlProofV1, MessageProofV1, TairaCertificateV1},
+        finality::{
+            QcFixedV1, SccpFinalityHeaderV1, commit_message, commit_preimage, outer_result,
+        },
+    },
 };
 use iroha_sccp_rpc::solana::addresses::{
-    self, ASSOCIATED_TOKEN_PROGRAM, METADATA_PROGRAM, ROUTE_PARAMS_LEN, SYSTEM_PROGRAM,
-    TOKEN_PROGRAM,
+    self, ASSOCIATED_TOKEN_PROGRAM, METADATA_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
 };
 
 use super::{
@@ -26,6 +30,7 @@ use super::{
     rotation::VerifiedRotationV1,
 };
 
+pub mod claim;
 pub mod hints;
 pub mod transaction;
 
@@ -51,6 +56,10 @@ const BUFFER_PART: usize = 800;
 const DAILY_SHARE: u64 = 10;
 
 /// Why a Solana instruction or transaction could not be built.
+#[expect(
+    variant_size_differences,
+    reason = "a refused amount names the largest one inline"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolanaError {
     /// The bundle was verified for another purpose.
@@ -146,11 +155,8 @@ impl SolanaDeploymentV1 {
     /// # Errors
     ///
     /// [`SolanaError::NoAddress`].
-    pub fn from_params(
-        program: [u8; 32],
-        params: &[u8; ROUTE_PARAMS_LEN],
-    ) -> Result<Self, SolanaError> {
-        let route = addresses::route(&program, params).ok_or(SolanaError::NoAddress)?;
+    pub fn from_params(program: [u8; 32], params: &[u8; PARAMS_LEN]) -> Result<Self, SolanaError> {
+        let route = address::route(&program, params).ok_or(SolanaError::NoAddress)?;
         Self::new(program, route)
     }
 
@@ -191,7 +197,7 @@ impl SolanaDeploymentV1 {
     pub fn init(
         &self,
         payer: [u8; 32],
-        params: &[u8; ROUTE_PARAMS_LEN],
+        params: &[u8; PARAMS_LEN],
         keys: &[[u8; 48]],
     ) -> Result<InstructionV1, SolanaError> {
         let described = addresses::metadata(&self.mint).ok_or(SolanaError::NoAddress)?;
@@ -478,6 +484,21 @@ impl SolanaDeploymentV1 {
     }
 }
 
+/// First bytes of a buffer account.
+const BUFFER_MAGIC: &[u8; 8] = b"SCCPBUF1";
+
+/// What a buffer's account holds before the wallet writes to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolanaBufferStateV1 {
+    /// Exactly the instruction: nothing is left to write.
+    Filled,
+    /// Nothing yet, or another content of the same length, which [`SolanaBufferV1::parts`]
+    /// overwrites.
+    Writable,
+    /// Something of another length: [`SolanaBufferV1::close`] it first.
+    Occupied,
+}
+
 /// An instruction whose data does not fit one transaction, sent in parts and run from an account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolanaBufferV1 {
@@ -519,6 +540,25 @@ impl SolanaBufferV1 {
             program: self.call.program,
             accounts,
             data,
+        }
+    }
+
+    /// Address of the buffer's account.
+    #[must_use]
+    pub const fn address(&self) -> [u8; 32] {
+        self.address
+    }
+
+    /// What `account`, read at [`Self::address`], holds.
+    #[must_use]
+    pub fn state(&self, account: Option<&SolanaAccountV1>) -> SolanaBufferStateV1 {
+        let Some(account) = account.filter(|account| account.owner == self.call.program) else {
+            return SolanaBufferStateV1::Writable;
+        };
+        match account.data.strip_prefix(BUFFER_MAGIC) {
+            Some(held) if held == self.call.data => SolanaBufferStateV1::Filled,
+            Some(held) if held.len() == self.call.data.len() => SolanaBufferStateV1::Writable,
+            _ => SolanaBufferStateV1::Occupied,
         }
     }
 

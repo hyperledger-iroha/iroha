@@ -16,7 +16,8 @@ use iroha_data_model::{
     sccp::{
         deployment::SccpCommitteePinV1,
         deployment::{
-            SccpDeploymentV1, SccpEvmDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1,
+            SccpDeploymentV1, SccpEvmDeploymentV1, SccpSolanaDeploymentV1, SccpTonCodeRefV1,
+            SccpTonDeploymentV1,
         },
         governance::{
             SCCP_GOVERNANCE_MAX_ACTIONS_V1, SCCP_GOVERNANCE_MEMO_MAX_BYTES_V1,
@@ -60,8 +61,9 @@ const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
 const TON_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
-const EXTERNAL: [SccpNetworkV1; 5] = [ETH, BSC, TON, TON_TEST, TON_KUSD];
-const NETWORKS: [SccpNetworkV1; 6] = [TAIRA, ETH, BSC, TON, TON_TEST, TON_KUSD];
+const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaMainnet;
+const EXTERNAL: [SccpNetworkV1; 6] = [ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA];
+const NETWORKS: [SccpNetworkV1; 7] = [TAIRA, ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA];
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -99,6 +101,14 @@ fn ton(master_account: [u8; 32]) -> SccpDeploymentV1 {
         minter_code: code(1),
         wallet_code: code(2),
         bucket_code: code(3),
+    })
+}
+
+fn solana(route: [u8; 32]) -> SccpDeploymentV1 {
+    SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+        program: [0x47; 32],
+        route,
+        program_hash: [0xc1; 32],
     })
 }
 
@@ -429,6 +439,10 @@ fn value_type_schema_names_are_stable() {
             "iroha_data_model::sccp::deployment::SccpTonDeploymentV1",
         ),
         (
+            SccpSolanaDeploymentV1::nominal_name(),
+            "iroha_data_model::sccp::deployment::SccpSolanaDeploymentV1",
+        ),
+        (
             SccpDeploymentV1::nominal_name(),
             "iroha_data_model::sccp::deployment::SccpDeploymentV1",
         ),
@@ -549,11 +563,12 @@ fn every_type_roundtrips_through_binary_frame_and_json() {
     }));
 
     roundtrip(&code(7));
-    for deployment in [evm([0x22; 20]), ton([0x24; 32])] {
+    for deployment in [evm([0x22; 20]), ton([0x24; 32]), solana([0x25; 32])] {
         roundtrip(&deployment);
         match deployment {
             SccpDeploymentV1::Evm(inner) => roundtrip(&inner),
             SccpDeploymentV1::Ton(inner) => roundtrip(&inner),
+            SccpDeploymentV1::Solana(inner) => roundtrip(&inner),
         }
     }
 
@@ -942,10 +957,21 @@ fn retired_tron_network_and_deployment_family_do_not_decode() {
 #[test]
 fn deployments_fit_exactly_their_networks() {
     let cases = [
-        (evm([0x22; 20]), [false, true, true, false, false, false]),
-        (ton([0x33; 32]), [false, false, false, true, true, true]),
-        (evm([0; 20]), [false; 6]),
-        (ton([0; 32]), [false; 6]),
+        (
+            evm([0x22; 20]),
+            [false, true, true, false, false, false, false],
+        ),
+        (
+            ton([0x33; 32]),
+            [false, false, false, true, true, true, false],
+        ),
+        (
+            solana([0x44; 32]),
+            [false, false, false, false, false, false, true],
+        ),
+        (evm([0; 20]), [false; 7]),
+        (ton([0; 32]), [false; 7]),
+        (solana([0; 32]), [false; 7]),
     ];
     for (deployment, fits) in cases {
         for (network, expected) in NETWORKS.into_iter().zip(fits) {
@@ -1878,6 +1904,17 @@ fn register_route_cap_bounds() {
         assert_eq!(
             validate(vec![register_with(TON, ton([0x33; 32]), cap)]),
             Err(SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action: 0 })
+        );
+    }
+    let most = u128::from(u64::MAX);
+    assert_eq!(
+        validate(vec![register_with(SOLANA, solana([0x33; 32]), most)]),
+        Ok(())
+    );
+    for cap in [most + 1, u128::MAX] {
+        assert_eq!(
+            validate(vec![register_with(SOLANA, solana([0x33; 32]), cap)]),
+            Err(SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge { action: 0 })
         );
     }
     assert_eq!(

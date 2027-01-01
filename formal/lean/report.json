@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4194,
+  "proved": 4196,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -26598,6 +26598,8 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance/registration.rs::pub(super) fn validate_available(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn ensure_route_asset(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn open_attested_route(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn release_stranded(",
     "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn shared_rejection_in("
@@ -28016,7 +28018,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Initialize.exact_profiles",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce s t : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    w.fam.escrows.sccp = some s →\n      w.fam.escrows.combined = some t →\n        have nets :=\n          Iroha.Isi.Governance.Sccp.Initialize.registrations w.fam.escrows\n            (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t));\n        w'.ledger = Iroha.Isi.Governance.Sccp.withAccounts w.ledger (List.map (fun x ↦ x.snd) nets) ∧\n          w'.fam.base.routes = Iroha.Isi.Governance.Sccp.Initialize.routes nets w.fam.base.routes",
+     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat} {ids : List Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    w.fam.escrows.foundations = List.map some ids →\n      have nets :=\n        Iroha.Isi.Governance.Sccp.Initialize.registrations w.fam.escrows (decide (w.fam.escrows.selection ∈ ids));\n      w'.ledger = Iroha.Isi.Governance.Sccp.withAccounts w.ledger (List.map (fun x ↦ x.snd) nets) ∧\n        w'.fam.base.routes = Iroha.Isi.Governance.Sccp.Initialize.routes nets w.fam.base.routes",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -28132,6 +28134,7 @@
     "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn source_chain(self)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) fn returnable(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn supported_client(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn usable_in_transaction(",
     "crates/iroha_sccp/src/light_client/mod.rs::pub fn weak_subjectivity_deadline_ms_admitted<",
@@ -28212,6 +28215,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {a : Iroha.AccountId} {n r q recipient : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Record.exec e a n r q recipient).run w = Except.ok ((), w') →\n    Iroha.Isi.Governance.Sccp.enabled w.fam = true ∧\n      w.fam.degraded = 0 ∧\n        w.fam.fastTaira n = false ∧\n          w.fam.fastDestination (n, r) = false ∧\n            ∃ x,\n              Iroha.Isi.Governance.Sccp.rev w.fam n r = some x ∧\n                x.activation = Iroha.Isi.Governance.Sccp.Activation.bidirectional ∧\n                  x.destinationPaused = false ∧ x.forged = false ∧ x.quarantine = false ∧ x.liability + q ≤ x.cap",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Record.returnable",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {a : Iroha.AccountId} {n r q recipient : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  Iroha.Isi.Governance.Sccp.attested n = true →\n    (Iroha.Isi.Governance.Sccp.Record.exec e a n r q recipient).run w = Except.ok ((), w') →\n      ∃ x, Iroha.Isi.Governance.Sccp.rev w.fam n r = some x ∧ q ≤ x.cap / 10",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -28332,7 +28348,13 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn charge_self_claim_fee(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn release_allowed(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn permits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn permits_on(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn permits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) fn permits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::fn daily_limit(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) fn unlock(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) const RELEASE_DELAY_MS",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn is_attested(self)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn record_release(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn discharged(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn rotate(",
@@ -28411,6 +28433,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {v : Iroha.Isi.Governance.Sccp.Wire} {a : Iroha.AccountId} {i : Nat}\n  {w : Iroha.World (Iroha.Isi.Governance.Sccp.State P)} {m : Iroha.Isi.Governance.Sccp.InRec},\n  w.fam.inbound i = some m →\n    m.status.isPending = false →\n      ∀ (w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)),\n        (Iroha.Isi.Governance.Sccp.Settle.exec e v a (Iroha.Isi.Governance.Sccp.Settle.Target.inbound i)).run w ≠\n          Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Settle.attested_limit",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {v : Iroha.Isi.Governance.Sccp.Wire} {a : Iroha.AccountId}\n  {t : Iroha.Isi.Governance.Sccp.Settle.Target} {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Settle.exec e v a t).run w = Except.ok ((), w') →\n    ∀ {n r : Nat},\n      Iroha.Isi.Governance.Sccp.attested n = true →\n        w'.fam.released (n, r) ≠ w.fam.released (n, r) →\n          ∃ x i unlock,\n            Iroha.Isi.Governance.Sccp.rev w.fam n r = some x ∧\n              w'.fam.released (n, r) ≤ x.cap / 10 ∧ w.fam.unlock i = some unlock ∧ unlock ≤ w.fam.clock",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -53062,9 +53097,11 @@
     "crates/iroha_core/src/state.rs::pub(crate) fn is_consensus_owned_custom_parameter(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const PRIVATE_SWAP: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_SOLANA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SORAFS_RELIABILITY: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_SOLANA_CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const AXT_SOURCE_RECEIPTS: Recipe",

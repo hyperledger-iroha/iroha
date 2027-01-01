@@ -59,6 +59,8 @@ pub const MAX_HISTORY_SIZE: u64 = 1 << 32;
 pub const MAX_VOID_FROZEN_RANGE_EVM: u64 = 256;
 /// Maximum `sccp_void_frozen` range on TON (one bucket).
 pub const MAX_VOID_FROZEN_RANGE_TON: u64 = 512;
+/// Most nonces that one frozen void on Solana names.
+pub const MAX_VOID_FROZEN_RANGE_SOLANA: u64 = 1;
 
 // ---------------------------------------------------------------------------------------------
 // Payload layout (§3.1, §3.2)
@@ -78,6 +80,8 @@ pub const CODEC_EVM_ADDRESS20: u8 = 2;
 pub const CODEC_TAIRA_ACCOUNT: u8 = 3;
 /// Codec 7: 36-byte TON account (`i32` workchain 0 ‖ account id).
 pub const CODEC_TON_ACCOUNT36: u8 = 7;
+/// Account codec of a Solana address: 32 bytes, not all zero.
+pub const CODEC_SOLANA_ADDRESS32: u8 = 8;
 /// Maximum canonical-text length.
 pub const MAX_CANONICAL_TEXT_BYTES: usize = 256;
 /// Maximum Taira account payload length.
@@ -105,6 +109,8 @@ pub const TAG_TON: u8 = 0x44;
 pub const TAG_TON_TESTNET: u8 = 0x45;
 /// `ton-testnet-kusd` profile tag.
 pub const TAG_TON_TESTNET_KUSD: u8 = 0x46;
+/// `solana-mainnet` profile tag.
+pub const TAG_SOLANA: u8 = 0x47;
 /// SCCP domain of Taira.
 pub const DOMAIN_SORA_TAIRA: u32 = 0;
 /// SCCP domain of Ethereum.
@@ -117,6 +123,8 @@ pub const DOMAIN_TON: u32 = 4;
 pub const DOMAIN_TON_TESTNET: u32 = 6;
 /// SCCP domain of Taira KUSD on TON testnet.
 pub const DOMAIN_TON_TESTNET_KUSD: u32 = 7;
+/// SCCP domain of Solana mainnet.
+pub const DOMAIN_SOLANA: u32 = 8;
 /// Ethereum mainnet chain id.
 pub const ETHEREUM_CHAIN_ID: u64 = 1;
 /// BSC mainnet chain id.
@@ -134,6 +142,8 @@ pub const ROUTE_ID_TON_TESTNET: &str =
 /// Route id of the Taira KUSD route on TON testnet.
 pub const ROUTE_ID_TON_TESTNET_KUSD: &str =
     iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1;
+/// Route id of the Solana route.
+pub const ROUTE_ID_SOLANA: &str = iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_SOL_XOR_V1;
 
 // ---------------------------------------------------------------------------------------------
 // secp256k1 (§0, §3.8)

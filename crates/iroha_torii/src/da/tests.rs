@@ -3930,11 +3930,11 @@ fn supplied_taikai_manifest_rejects_a_future_issue_time() {
             &DaRentPolicyV1::default(),
         )
     };
-    resolve(queued_at + ISSUE_TIME_SKEW_SECS).expect("a slightly fast clock is accepted");
-    for issued_at_unix in [queued_at + ISSUE_TIME_SKEW_SECS + 1, u64::MAX] {
+    resolve(queued_at + ISSUANCE_CLOCK_SKEW_SECS).expect("a slightly fast clock is accepted");
+    for issued_at_unix in [queued_at + ISSUANCE_CLOCK_SKEW_SECS + 1, u64::MAX] {
         let error = resolve(issued_at_unix).expect_err("a future issue time must reject");
-        assert_eq!(error.0, StatusCode::BAD_REQUEST);
-        assert!(error.1.contains("is in the future"), "{}", error.1);
+        assert_eq!(error.0, StatusCode::TOO_EARLY);
+        assert!(error.1.contains("in the future"), "{}", error.1);
     }
 }
 

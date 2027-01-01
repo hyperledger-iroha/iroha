@@ -33,6 +33,16 @@ pub struct SolanaOutcomeV1 {
     pub succeeded: bool,
 }
 
+/// A blockhash that a transaction can name, and how long it can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolanaBlockhashV1 {
+    /// The blockhash.
+    pub hash: [u8; 32],
+    /// The last block height at which a transaction that names it can be included. Once a
+    /// finalized block is higher, a transaction without an outcome never gets one.
+    pub last_valid_height: u64,
+}
+
 /// The id of a signed transaction: its first signature.
 #[must_use]
 pub fn transaction_id(raw: &[u8]) -> Option<String> {
@@ -43,7 +53,7 @@ pub fn transaction_id(raw: &[u8]) -> Option<String> {
         .then(|| address::encode(signature))
 }
 
-fn object(fields: &[(&str, Value)]) -> Value {
+pub(super) fn object(fields: &[(&str, Value)]) -> Value {
     let fields = fields
         .iter()
         .map(|(name, value)| ((*name).to_owned(), value.clone()));
@@ -69,11 +79,18 @@ fn failure(map: &Map) -> Result<Option<String>, RpcError> {
         .transpose()
 }
 
-fn blockhash_answer(answer: &Value) -> Result<[u8; 32], RpcError> {
+fn blockhash_answer(answer: &Value) -> Result<SolanaBlockhashV1, RpcError> {
     const WHAT: &str = "getLatestBlockhash";
     let value = expect_object(contextual(answer, WHAT)?, WHAT)?;
-    address::decode(required_str(value, "blockhash", WHAT)?)
-        .ok_or_else(|| invalid_response("getLatestBlockhash.blockhash is no hash"))
+    Ok(SolanaBlockhashV1 {
+        hash: address::decode(required_str(value, "blockhash", WHAT)?)
+            .ok_or_else(|| invalid_response("getLatestBlockhash.blockhash is no hash"))?,
+        last_valid_height: required(value, "lastValidBlockHeight", WHAT)?
+            .as_u64()
+            .ok_or_else(|| {
+                invalid_response("getLatestBlockhash.lastValidBlockHeight is no number")
+            })?,
+    })
 }
 
 fn trial_answer(answer: &Value) -> Result<SolanaTrialV1, RpcError> {
@@ -134,7 +151,7 @@ impl SolanaClient {
     ///
     /// # Errors
     /// Any [`RpcError`].
-    pub fn latest_blockhash(&self) -> Result<[u8; 32], RpcError> {
+    pub fn latest_blockhash(&self) -> Result<SolanaBlockhashV1, RpcError> {
         let config = object(&[("commitment", Value::from("finalized"))]);
         self.transport
             .json_rpc_then("getLatestBlockhash", vec![config], |answer| {
@@ -142,7 +159,22 @@ impl SolanaClient {
             })
     }
 
-    /// Runs a signed transaction without sending it.
+    /// The height of the newest finalized block.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn finalized_height(&self) -> Result<u64, RpcError> {
+        let config = object(&[("commitment", Value::from("finalized"))]);
+        self.transport
+            .json_rpc_then("getBlockHeight", vec![config], |answer| {
+                answer
+                    .as_u64()
+                    .ok_or_else(|| invalid_response("getBlockHeight is no number"))
+            })
+    }
+
+    /// Runs a transaction without sending it. Give it one without signatures: an endpoint can
+    /// broadcast whatever it is shown.
     ///
     /// # Errors
     /// Any [`RpcError`]. A transaction that fails is a [`SolanaTrialV1::failure`].
@@ -150,7 +182,7 @@ impl SolanaClient {
         let config = object(&[
             ("encoding", Value::from("base64")),
             ("commitment", Value::from("confirmed")),
-            ("sigVerify", Value::from(true)),
+            ("sigVerify", Value::from(false)),
         ]);
         let params = vec![Value::from(base64_text(raw)), config];
         self.transport
@@ -232,12 +264,16 @@ mod tests {
         let value = format!(r#"{{"blockhash":"{hash}","lastValidBlockHeight":3}}"#);
         assert_eq!(
             blockhash_answer(&in_context(&value)).expect("a hash"),
-            [9; 32]
+            SolanaBlockhashV1 {
+                hash: [9; 32],
+                last_valid_height: 3,
+            }
         );
         for answer in [
             json(&format!(r#"{{"value":{value}}}"#)),
             in_context("null"),
             in_context(r#"{"blockhash":"1"}"#),
+            in_context(&format!(r#"{{"blockhash":"{hash}"}}"#)),
         ] {
             assert!(blockhash_answer(&answer).is_err());
         }
@@ -245,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_trial_shows_its_units_and_failure() {
-        let trial = |text| trial_answer(&in_context(text));
+        let trial = |text: &str| trial_answer(&in_context(text));
         assert_eq!(
             trial(r#"{"err":null,"logs":[],"unitsConsumed":688450}"#).expect("a trial"),
             SolanaTrialV1 {
@@ -264,7 +300,7 @@ mod tests {
 
     #[test]
     fn an_outcome_is_final_only_when_finalized() {
-        let outcome = |text| outcome_answer(&in_context(text));
+        let outcome = |text: &str| outcome_answer(&in_context(text));
         assert_eq!(outcome("[null]").expect("an answer"), None);
         for (status, error, finalized, succeeded) in [
             ("processed", "null", false, true),

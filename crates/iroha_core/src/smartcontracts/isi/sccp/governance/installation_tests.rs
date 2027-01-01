@@ -605,6 +605,14 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
             Some(catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()),
             true,
         ),
+        (
+            Some(catalog::sccp_solana_genesis_parameter_v1().unwrap()),
+            true,
+        ),
+        (
+            Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap()),
+            true,
+        ),
     ] {
         let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
             config.genesis_parameters.push(Parameter::Custom(
@@ -621,7 +629,7 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
             super::super::risk::require_selected(&*stx.world).is_ok(),
             founded
         );
-        // Every signed chain has an operator. Only the two recipes that include SCCP
+        // Every signed chain has an operator. Only the recipes that include SCCP
         // authorize a fifth registration and its corresponding empty route.
         let kusd = SccpNetworkV1::TonTestnetKusd;
         let escrow = super::super::escrow::escrow_account(stx.network_id(), kusd).unwrap();

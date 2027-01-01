@@ -60,7 +60,7 @@ function pinRows() {
     transfers: native.transfers.length, evmTransfers: native.transfers.filter((row) => row.log).length,
     voids: native.voids.length, voidLogs: native.voids.reduce((sum, row) => sum + row.logs.length, 0),
   }, {
-    directions: 10, evmDirections: 4, refusals: 35, treeLeaves: 512, treeRoots: 18,
+    directions: 12, evmDirections: 4, refusals: 35, treeLeaves: 512, treeRoots: 18,
     treePaths: 665, negatives: 6, examples: 3, historyLeaves: 40, historyRoots: 40,
     historyPaths: 820, transfers: 5, evmTransfers: 2, voids: 2, voidLogs: 4,
   });

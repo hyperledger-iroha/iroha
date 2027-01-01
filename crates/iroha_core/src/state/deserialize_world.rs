@@ -9244,8 +9244,7 @@ fn decode_world_fields_for_chain(
                 let budget_record = budget_ledger.get(&record.budget_key).ok_or_else(|| {
                     json::Error::InvalidField {
                         field: "world.axt_replay_ledger".to_owned(),
-                        message: "AXT replay record references a missing permanent budget family"
-                            .to_owned(),
+                        message: "AXT replay record references a missing budget family".to_owned(),
                     }
                 })?;
                 budget_record
@@ -10528,8 +10527,7 @@ fn parse_world_for_chain(
     proof_tag_index::rebuild(&mut world)?;
     verifying_key_index::validate_verifying_key_index(&world)?;
     validate_asset_transfer_control_persistence_v1(&world)?;
-    crate::runtime::native_amx_capture::validate_persistence(&world.view())
-        .map_err(|error| norito::json::Error::Message(error.to_string()))?;
+    crate::runtime::native_amx_capture::restore(&world.view(), execution_budget)?;
     crate::runtime::native_game_capture::validate_persistence(&world.view())
         .map_err(|error| norito::json::Error::Message(error.to_string()))?;
     crate::runtime::native_escrow_capture::validate_persistence(&world.view())

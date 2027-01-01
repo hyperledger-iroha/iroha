@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1527** · Unique variables: **428**
+Total references: **1528** · Unique variables: **428**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -237,7 +237,7 @@ Total references: **1527** · Unique variables: **428**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 60, test: 686, tool: 9)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 60, test: 687, tool: 9)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -426,6 +426,7 @@ Total references: **1527** · Unique variables: **428**
 - test: crates/iroha_core/src/executor_tests.rs — `std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");`
 - test: crates/iroha_core/src/fastpq/mod.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core/src/frame_identity_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_core/src/governance/economic_participation/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_core/src/governance/economic_participation/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core/src/governance/parliament_anonymous/lifecycle_tests.rs — `env!("CARGO_MANIFEST_DIR"),`

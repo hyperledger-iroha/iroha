@@ -45,6 +45,7 @@ impl BlockStore {
             return Err(Error::CanonicalBlockWireMismatch { height });
         }
         self.invalidate_data_mmap();
+        self.early_body = None;
         let logical_count = self.read_index_count_from_len()?;
         let durable_count = self.read_durable_index_count()?;
         let pruned_index_count = height.min(logical_count).min(durable_count);

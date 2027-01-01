@@ -5,6 +5,7 @@ use crate::light_client::{
     SccpVerifierWorkV1, bsc, ethereum,
     profile::*,
     proof::SccpLcSegmentV1,
+    solana::{self, SolanaContext},
     state::{
         SccpLcStateView,
         admitted::{SccpLcAdmittedDeltaV1, SccpLcDeltaBuilderV1, SccpLcDeltaCapacityV1},
@@ -33,7 +34,7 @@ impl PreparedLcFrameV1<SccpLcBootstrapDataV1> {
     #[must_use]
     pub fn work(&self) -> SccpVerifierWorkV1 {
         let (native_headers, native_header_bytes) = match &self.value {
-            SccpLcBootstrapDataV1::Ethereum(_) => (0, 0),
+            SccpLcBootstrapDataV1::Ethereum(_) | SccpLcBootstrapDataV1::Solana(_) => (0, 0),
             SccpLcBootstrapDataV1::Bsc(value) => (
                 2,
                 (value.checkpoint_header.len() as u64)
@@ -139,7 +140,7 @@ impl PreparedLcFrameV1<SccpLcBootstrapDataV1> {
             SccpLcDeltaCapacityV1 {
                 new_sets: 1,
                 superseded_sets: 1,
-                checkpoints: usize::from(!network.is_ton()),
+                checkpoints: usize::from(network.is_evm()),
                 set_bytes: self.maximum,
             },
             &self.budget,
@@ -288,6 +289,7 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
             SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
                 ton::claims_progress(value, head)
             }
+            SccpLcAdvanceV1::Solana(value) => solana::claims_progress(value, head),
             SccpLcAdvanceV1::Backfill { .. } => false,
         }
     }
@@ -324,6 +326,7 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
             SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
                 (value.hops.len().min(TON_MAX_HOPS_PER_ADVANCE), 0)
             }
+            SccpLcAdvanceV1::Solana(_) => (0, 0),
             SccpLcAdvanceV1::Backfill { .. } => (0, 1),
         };
         let mut output = SccpLcDeltaBuilderV1::new(
@@ -361,6 +364,9 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
                     &memory,
                     &mut output,
                 )?
+            }
+            SccpLcAdvanceV1::Solana(value) => {
+                SolanaContext::new(profiles, view, now)?.advance(&lc.head, value)?
             }
             SccpLcAdvanceV1::Backfill {
                 segment: SccpLcSegmentV1::Ethereum(value),
@@ -434,7 +440,9 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                 superseded_sets: 0,
                 checkpoints: if matches!(
                     self.value,
-                    SccpSourceProofV1::Ton(_) | SccpSourceProofV1::TonTestnet(_)
+                    SccpSourceProofV1::Ton(_)
+                        | SccpSourceProofV1::TonTestnet(_)
+                        | SccpSourceProofV1::Solana(_)
                 ) {
                     0
                 } else {
@@ -475,6 +483,9 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                     now,
                     &memory,
                 )?
+            }
+            SccpSourceProofV1::Solana(value) => {
+                SolanaContext::new(profiles, view, now)?.proof(route, value)?
             }
         };
         Ok(SccpAdmittedProofV1 {

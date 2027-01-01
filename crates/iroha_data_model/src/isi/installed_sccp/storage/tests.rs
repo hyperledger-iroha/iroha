@@ -261,8 +261,13 @@ fn bare_layout_is_fixed_and_both_decoders_must_accept_the_row() {
 
 #[test]
 fn source_rejects_expanded_route_even_inside_keys_and_values() {
+    for new in [Expanded::TonTestnetKusd, Expanded::SolanaMainnet] {
+        refuses_expanded_network(new);
+    }
+}
+
+fn refuses_expanded_network(new: Expanded) {
     let id = root(2);
-    let new = Expanded::TonTestnetKusd;
     let escrow = sccp_network_escrow_account_id_v1(&id, new).unwrap();
     macro_rules! refuse {
         ($name:literal, $key:expr, $value:expr) => {
@@ -297,6 +302,48 @@ fn source_rejects_expanded_route_even_inside_keys_and_values() {
     let mut invalid = client();
     invalid.params.network = new;
     refuse!("light_clients", Expanded::TonTestnet, invalid);
+}
+
+#[test]
+fn source_rejects_an_expanded_deployment_under_an_installed_route() {
+    use crate::sccp::{
+        deployment::{
+            SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1, SccpSolanaDeploymentV1,
+        },
+        registry::SccpRouteRevisionV1,
+    };
+    let id = root(2);
+    let network = Expanded::EthereumMainnet;
+    let escrow = sccp_network_escrow_account_id_v1(&id, network).unwrap();
+    let project = |deployment| {
+        let mut route = SccpRouteV1::empty(network, escrow.clone()).unwrap();
+        let pin = SccpCommitteePinV1 {
+            generation: 1,
+            committee_root: [2; 32],
+            start_height: 1,
+            until_ms: 9,
+        };
+        route
+            .revisions
+            .insert(1, SccpRouteRevisionV1::staged(1, deployment, pin, 1_000, 5));
+        let (key, value) = (encode(&network).unwrap(), encode(&route).unwrap());
+        table("world.sccp_routes")
+            .project(&id, &key, &value)
+            .map(|(_, copied)| assert_eq!(copied, value))
+    };
+    project(SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
+        address: [3; 20],
+        runtime_code_hash: [4; 32],
+    }))
+    .expect("an installed deployment keeps its bytes");
+    assert!(matches!(
+        project(SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+            program: [3; 32],
+            route: [4; 32],
+            program_hash: [5; 32],
+        })),
+        Err(MigrationError::Source(_))
+    ));
 }
 
 #[test]

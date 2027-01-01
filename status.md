@@ -117,8 +117,13 @@ Monetary transfer and live deployment qualification remain gated.
 
 The Solana destination program (`contracts/solana/sccp`, `specs/sccp.md` §5.6)
 passes a complete run on a local Agave 4.4.2 validator and is neither audited nor
-deployed. Taira has no Solana profile yet, so no route to
-Solana can be registered; its validators will attest Solana events (§13 item 21).
+deployed. Taira's side (§4.13.6) is implemented: a network takes it up by activating
+the first Solana profile, and no public network has done so.
+
+On local networks of four validators whose genesis seats an operator, XOR moves
+from Taira to Ethereum, the TON testnet and Solana. Burns on synthetic Ethereum and
+TON chains release on Taira, and the committee attests a burn that stand-in Solana
+endpoints report (`integration_tests/tests/sccp_lanes`).
 
 Native retail idle settlement now retains an original pre-output FASTPQ source
 owner and exact receipt permits. Its bounded share of the frozen native pool

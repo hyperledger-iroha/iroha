@@ -186,6 +186,8 @@ pub struct SccpLightClientKeeperEndpoints {
     pub ethereum_beacon: Vec<Url>,
     /// BNB Smart Chain JSON-RPC endpoints.
     pub bsc: Vec<Url>,
+    /// Solana JSON-RPC endpoints. A validator attests what at least two origins answer alike.
+    pub solana: Vec<Url>,
     /// TON mainnet liteservers reached over ADNL-TCP.
     pub ton_liteservers: Vec<SccpTonLiteserver>,
     /// TON testnet liteservers reached over ADNL-TCP.
@@ -201,6 +203,7 @@ impl SccpLightClientKeeperEndpoints {
             ),
             ethereum_beacon: compiled_http_endpoints(defaults::sccp::endpoints::ETHEREUM_BEACON),
             bsc: compiled_http_endpoints(defaults::sccp::endpoints::BSC),
+            solana: compiled_http_endpoints(defaults::sccp::endpoints::SOLANA),
             ton_liteservers: compiled_ton_liteservers(defaults::sccp::endpoints::TON_LITESERVERS),
             ton_testnet_liteservers: compiled_ton_liteservers(
                 defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
@@ -225,6 +228,7 @@ impl fmt::Debug for SccpLightClientKeeperEndpoints {
             .field("ethereum_execution", &urls(&self.ethereum_execution))
             .field("ethereum_beacon", &urls(&self.ethereum_beacon))
             .field("bsc", &urls(&self.bsc))
+            .field("solana", &urls(&self.solana))
             .field("ton_liteservers", &self.ton_liteservers)
             .field("ton_testnet_liteservers", &self.ton_testnet_liteservers)
             .finish()
@@ -533,6 +537,7 @@ mod tests {
                 defaults::sccp::endpoints::ETHEREUM_BEACON,
             ),
             (&endpoints.bsc, defaults::sccp::endpoints::BSC),
+            (&endpoints.solana, defaults::sccp::endpoints::SOLANA),
         ] {
             assert!(!list.is_empty());
             assert_eq!(list.len(), compiled.len());
@@ -567,6 +572,7 @@ mod tests {
             &endpoints.ethereum_execution,
             &endpoints.ethereum_beacon,
             &endpoints.bsc,
+            &endpoints.solana,
         ] {
             let unique: std::collections::BTreeSet<_> = list.iter().map(Url::as_str).collect();
             assert_eq!(unique.len(), list.len());

@@ -9,6 +9,7 @@ DIRECTORY = "crates/iroha_core/src/kura"
 DURABLE = f"{DIRECTORY}/durable_block_and_atomic_sidecar_io.rs"
 WIRE = f"{DIRECTORY}/canonical_wire_identity.rs"
 FSYNC = f"{DIRECTORY}/canonical_cache_and_outbox.rs"
+EARLY = f"{DIRECTORY}/early_body.rs"
 
 RULES = {
     "kuraConfirmMarker": (KURA, "BlockStore", "fn confirm_commit_marker("),
@@ -45,9 +46,30 @@ WIRING = {
     "kuraReadSyncedMarker": (KURA, "BlockStore", "fn read_synced_commit_marker("),
     "kuraSyncMarker": (KURA, "BlockStore", "fn sync_commit_marker_file("),
     "kuraSyncMarkerAfter": (KURA, "BlockStore", "fn sync_commit_marker_file_after("),
+    "kuraAppendStart": (KURA, "BlockStore", "fn append_start("),
+    # A body written before its certificate stays above the committed journals until the
+    # append compares its slot and writes the header and the certificate field.
+    "kuraEarlyBegin": (EARLY, "Kura", "pub(crate) fn begin_early_body("),
+    "kuraEarlyHelper": (EARLY, "Job", "fn run("),
+    "kuraEarlySettle": (EARLY, "EarlyBodies", "pub(crate) fn settle("),
+    "kuraEarlyWrite": (EARLY, "Kura", "pub(super) fn write_early_body("),
+    "kuraEarlyPiece": (EARLY, "Kura", "fn write_early_piece("),
+    "kuraEarlyAccount": (EARLY, "Kura", "fn account_early_change("),
+    "kuraEarlyAbandon": (EARLY, "Kura", "pub(super) fn abandon_early_body("),
+    "kuraEarlySync": (EARLY, "Kura", "fn sync_early_body("),
+    "kuraEarlySlot": (EARLY, None, "struct Slot {"),
+    "kuraEarlyPublished": (EARLY, "BlockStore", "pub(super) fn published_data_len("),
+    "kuraEarlyReserve": (EARLY, "BlockStore", "fn reserve_early_body("),
+    "kuraEarlyHolds": (EARLY, "BlockStore", "fn holds_early_body("),
+    "kuraEarlyOpening": (EARLY, "BlockStore", "pub(super) fn early_opening("),
+    "kuraEarlyMatch": (EARLY, "BlockStore", "pub(super) fn can_finish_early_body("),
+    "kuraEarlyWithdraw": (EARLY, "BlockStore", "pub(super) fn withdraw_early_body("),
 }
 
-ATTRIBUTES = {"kuraAppendBatch": "#[allow(clippy::too_many_lines)]"}
+ATTRIBUTES = {
+    "kuraAppendBatch": "#[allow(clippy::too_many_lines)]",
+    "kuraEarlySlot": "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+}
 
 ARMS = {
     "kuraMarkerReadback": ("kuraCommitPending", "if readback.as_ref() == Some(&expected_marker) {"),
@@ -68,6 +90,7 @@ BINDING_TOKENS = {
     "kuraModule": ("crates/iroha_core/src/lib.rs",
                    "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod kura;"),
     "kuraEvictedSlot": (KURA, "const EVICTED_BLOCK_START: u64 = u64::MAX;"),
+    "kuraEarlyModule": (KURA, "mod early_body;"),
 }
 
 def check_includes(text: str, masked: str) -> None:

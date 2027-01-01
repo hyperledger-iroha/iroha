@@ -79,6 +79,7 @@ mod resource_names_state;
 mod response_memory_custody;
 /// SCCP v1 public read API.
 mod sccp;
+pub use sccp::solana::{SolanaAttestor, committee_state as solana_committee_state};
 mod sns_lease;
 mod staking_preparation;
 #[cfg(all(feature = "app_api", feature = "bench"))]
@@ -2985,6 +2986,7 @@ struct AppState {
     vpn_receipts: Arc<DashMap<AccountId, Vec<vpn::VpnReceiptRecord>>>,
     vpn_state_lock: Arc<std::sync::Mutex<vpn::VpnRuntimeState>>,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
+    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
     #[cfg(feature = "connect")]
     torii_proxy_pending: PendingToriiProxyRequests,
     #[cfg(feature = "connect")]
@@ -13466,13 +13468,16 @@ async fn handler_internal_torii_proxy_request(
             "internal Torii proxy requests require an authenticated operator-signature identity",
         );
     };
-    if matches!(&request.request, ToriiProxyRequestKindV1::HostedHttp(_)) {
-        // Tenants decide how long these run. They have their own lane on the peer transport and
-        // must not occupy this bridge's memory reservation.
+    if matches!(
+        &request.request,
+        ToriiProxyRequestKindV1::HostedHttp(_) | ToriiProxyRequestKindV1::SolanaShare(_)
+    ) {
+        // Tenants and the endpoints of Solana decide how long these run. They have their own lanes
+        // on the peer transport and must not occupy this bridge's memory reservation.
         return torii_proxy_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_proxy_request",
-            "hosted HTTP requests use the peer transport",
+            "hosted HTTP and Solana share requests use the peer transport",
         );
     }
     let immediate_sender_peer_id = Some(PeerId::new(authenticated_operator.0));
@@ -16085,7 +16090,8 @@ fn should_execute_incoming_torii_proxy_request_locally(
         ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::SignedQueryFanout { .. }
         | ToriiProxyRequestKindV1::Read(_)
-        | ToriiProxyRequestKindV1::ReadFanout(_) => true,
+        | ToriiProxyRequestKindV1::ReadFanout(_)
+        | ToriiProxyRequestKindV1::SolanaShare(_) => true,
         ToriiProxyRequestKindV1::SubmitTransaction { .. }
         | ToriiProxyRequestKindV1::SignedQuery { .. }
         | ToriiProxyRequestKindV1::HostedHttp(_) => {
@@ -20048,6 +20054,7 @@ fn torii_proxy_request_kind_name(request: &ToriiProxyRequestKindV1) -> &'static 
         ToriiProxyRequestKindV1::Read(_) => "read",
         ToriiProxyRequestKindV1::ReadFanout(_) => "read_fanout",
         ToriiProxyRequestKindV1::HostedHttp(_) => "hosted_http",
+        ToriiProxyRequestKindV1::SolanaShare(_) => "solana_share",
     }
 }
 #[cfg(feature = "connect")]
@@ -20066,7 +20073,8 @@ fn torii_proxy_attempt_timeout(request: &ToriiProxyRequestKindV1) -> Duration {
         | ToriiProxyRequestKindV1::SignedQuery { .. }
         | ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::Read(_)
-        | ToriiProxyRequestKindV1::HostedHttp(_) => DEFAULT_ROUTE_TIMEOUT,
+        | ToriiProxyRequestKindV1::HostedHttp(_)
+        | ToriiProxyRequestKindV1::SolanaShare(_) => DEFAULT_ROUTE_TIMEOUT,
         ToriiProxyRequestKindV1::SignedQueryFanout { .. }
         | ToriiProxyRequestKindV1::ReadFanout(_) => DEFAULT_ROUTE_TIMEOUT + Duration::from_secs(5),
     }
@@ -22908,6 +22916,20 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         let (status, code, message) = IncomingProxyRefusal::UntrustedIngress.answer();
         return torii_proxy_error_response(status, code, message);
     }
+    // A share comes from this node's own key, so the request is never forwarded.
+    if let ToriiProxyRequestKindV1::SolanaShare(asked) = &proxy_request.request {
+        let Some(peer) = immediate_sender_peer_id
+            .as_ref()
+            .filter(|peer| torii_proxy_authenticated_peer_is_trusted(app.as_ref(), peer))
+        else {
+            return torii_proxy_error_response(
+                StatusCode::FORBIDDEN,
+                "torii_proxy_peer_not_trusted",
+                "a Solana share is only for a registered peer",
+            );
+        };
+        return sccp::solana::answer_peer(app, peer, *asked).await;
+    }
     // Fanout request variants carry the potentially large signed-query byte
     // vector. Dispatch them by ownership before the legacy proxy context clone
     // below so ingress never duplicates that vector merely to select a route.
@@ -23132,6 +23154,9 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::SignedQueryFanout { .. } => {
             unreachable!("signed fanout variants dispatch before proxy context cloning")
+        }
+        ToriiProxyRequestKindV1::SolanaShare(_) => {
+            unreachable!("a Solana share is answered before routing")
         }
         #[cfg(feature = "app_api")]
         ToriiProxyRequestKindV1::Read(read_request) => {
@@ -37227,6 +37252,7 @@ pub struct Torii {
     account_onboarding: Option<AccountOnboardingSigner>,
     vpn_relay_trust: Option<Arc<VpnRelayTrust>>,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
+    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
 }
 /// Optional runtime-owned Torii dependencies that are not present in all embeddings.
 ///
@@ -37251,6 +37277,7 @@ pub struct ToriiRuntimeDeps {
         Arc<dyn privacy_issuance_api::BootleLanternIssuanceRuntimeProviderRegistryV1>,
     >,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
+    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
     sorafs_node: Option<sorafs_node::NodeHandle>,
     sorafs_provider_attestation_inventory: Option<Arc<dyn sorafs_node::MusubiProviderAttestationInventoryReaderV1>>,
     #[cfg(feature = "app_api")]
@@ -37380,6 +37407,7 @@ impl ToriiRuntimeDeps {
             private_settlement_phase_signer: None,
             bootle_lantern_issuance_provider_registry: None,
             soracloud_runtime: None,
+            solana_attestor: None,
             sorafs_node: None,
             sorafs_provider_attestation_inventory: None,
             #[cfg(feature = "app_api")]
@@ -37517,6 +37545,12 @@ impl ToriiRuntimeDeps {
     #[must_use]
     pub fn with_soracloud_runtime(mut self, runtime: SharedSoracloudRuntime) -> Self {
         self.soracloud_runtime = Some(runtime);
+        self
+    }
+    /// Attach the node's Solana attestor. Torii connects it to the other validators.
+    #[must_use]
+    pub fn with_solana_attestor(mut self, attestor: Arc<sccp::solana::SolanaAttestor>) -> Self {
+        self.solana_attestor = Some(attestor);
         self
     }
     /// Attach a prebuilt embedded `SoraFS` node handle.
@@ -39632,6 +39666,7 @@ impl Torii {
             LIGHT_CLIENT_SETS => public_get(sccp::handler_light_client_sets);
             LIGHT_CLIENT_CHECKPOINTS => public_get(sccp::handler_light_client_checkpoints);
             REGISTRY => public_get(sccp::handler_registry);
+            SOLANA_ATTESTATIONS => limited_public_post(sccp::solana::handler_attestations, sccp::solana::MAX_REQUEST_BYTES);
             FORGERY_HOLD => public_get(sccp::handler_forgery_hold);
             FAST_PAUSE => public_get(sccp::handler_fast_pause);
             EVIDENCE_ANCHOR => public_get(sccp::handler_evidence_anchor);
@@ -41114,6 +41149,7 @@ impl Torii {
             PIPELINE_STATUS_CACHE_TTL,
         ));
         let soracloud_runtime = runtime_deps.soracloud_runtime.clone();
+        let solana_attestor = runtime_deps.solana_attestor.clone();
         let shared_sorafs_node = runtime_deps.sorafs_node.clone();
         #[cfg(feature = "app_api")]
         let shared_sorafs_stream_token_signer_client =
@@ -42727,6 +42763,7 @@ ingress,
             account_onboarding,
             vpn_relay_trust,
             soracloud_runtime,
+            solana_attestor,
         };
 
         torii.validate_startup_configuration()?;
@@ -43812,6 +43849,7 @@ ingress,
             vpn_receipts: Arc::new(DashMap::new()),
             vpn_state_lock: Arc::new(std::sync::Mutex::new(vpn::VpnRuntimeState::default())),
             soracloud_runtime: self.soracloud_runtime.clone(),
+            solana_attestor: self.solana_attestor.clone(),
             #[cfg(feature = "connect")]
             torii_proxy_pending: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             #[cfg(feature = "connect")]
@@ -43881,6 +43919,8 @@ ingress,
                 )
             });
         }
+        #[cfg(feature = "connect")]
+        sccp::solana::connect(&app_state);
         let router = self.compose_api_router(&(app_state), cors_layer)?;
         if let Some(spooler) = app_state.da_spooler.as_ref() {
             spooler

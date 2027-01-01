@@ -10,7 +10,7 @@
 use std::{fmt, num::NonZeroU32, sync::OnceLock, thread};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use iroha_config::parameters::actual::SccpSecretHeader;
+use iroha_config::parameters::actual::{SccpLightClientKeeper, SccpSecretHeader};
 use iroha_sccp::solana::{
     address,
     member::{SolanaAccountV1, SolanaReads},
@@ -27,7 +27,10 @@ use crate::{
 };
 
 pub mod addresses;
+pub mod history;
+mod program;
 mod wallet;
+pub use program::{SolanaProgramError, code_hash, final_code};
 pub use wallet::{SolanaOutcomeV1, SolanaTrialV1, transaction_id};
 
 /// Account of the clock (`SysvarC1ock11111111111111111111111111111111`).
@@ -258,6 +261,22 @@ impl SolanaWitness {
         })
     }
 
+    /// The witness of a node with the endpoints of `[sccp.light_client_keeper]`.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn from_keeper_config(
+        keeper: &SccpLightClientKeeper,
+        genesis_hash: [u8; 32],
+    ) -> Result<Self, RpcError> {
+        Self::new(
+            &keeper.endpoints.solana,
+            &keeper.secret_headers,
+            HttpConfig::from_keeper_config(keeper),
+            genesis_hash,
+        )
+    }
+
     /// Ask every endpoint of the right cluster at the same time and keep the answers.
     fn ask<T: Send>(&self, read: impl Fn(&SolanaClient) -> Result<T, RpcError> + Sync) -> Vec<T> {
         thread::scope(|scope| {
@@ -474,6 +493,15 @@ mod tests {
     }
 
     #[test]
+    fn the_compiled_endpoints_make_a_witness_and_one_operator_does_not() {
+        let mut keeper = SccpLightClientKeeper::default();
+        let witness = SolanaWitness::from_keeper_config(&keeper, GENESIS).expect("a witness");
+        assert!(witness.sources.len() >= WITNESS_AGREEMENT);
+        keeper.endpoints.solana.truncate(1);
+        SolanaWitness::from_keeper_config(&keeper, GENESIS).expect_err("a single operator");
+    }
+
+    #[test]
     fn two_agreeing_endpoints_are_enough() {
         let mut late = Answers::new();
         late.record = None;
@@ -608,7 +636,10 @@ mod tests {
         );
         // The scenario ends with 31 keys and a second header of height 1201, which stopped the route.
         let state = SolanaRouteV1::parse(&route, &of_route.data).expect("a route");
-        assert_eq!(addresses::route(&program, &state.params), Some(route));
+        assert_eq!(
+            iroha_sccp::solana::address::route(&program, &state.params),
+            Some(route)
+        );
         assert_eq!(addresses::mint(&program, &route), Some(state.mint));
         assert_eq!((state.revision, state.supply_cap), (1, 10_000_000_000));
         assert_eq!(state.keys.len(), 31);

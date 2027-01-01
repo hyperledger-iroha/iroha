@@ -38,7 +38,7 @@ pub(super) fn validate(
     for (word, &(network, id)) in current.iter() {
         if !network.is_external()
             || *word == [0; 32]
-            || (!network.is_ton() && word[..12] != [0; 12])
+            || (network.is_evm() && word[..12] != [0; 12])
             || routes.current().get(&network).is_none()
         {
             return Err(mismatch().into());

@@ -19,12 +19,10 @@ use iroha_data_model::{
         rekey::{AccountAlias, AccountRekeyRecord},
     },
     asset::{AssetDefinition, AssetDefinitionId, AssetId},
+    bridge::SccpNetworkV1,
     nft::NftId,
     nft_market::NftCustodyPurposeV1,
-    sccp::{
-        escrow::SCCP_XOR_ASSET_ID_TEXT,
-        registry::{SCCP_SOURCE_CHAINS_V1, route_id_for},
-    },
+    sccp::{escrow::SCCP_XOR_ASSET_ID_TEXT, registry::route_id_for},
     smart_contract::{ContractAddress, ContractLifecycleControlV1},
     sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
 };
@@ -158,8 +156,13 @@ fn protocol(rekey: &mut AdoptionRekey) -> Checked<()> {
             )?;
         }
     }
-    // The retired chain carried one XOR route per source chain and no other asset.
-    for network in SCCP_SOURCE_CHAINS_V1 {
+    // The retired chain carried one XOR route for each of these chains and no other asset.
+    for network in [
+        SccpNetworkV1::EthereumMainnet,
+        SccpNetworkV1::BscMainnet,
+        SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
+    ] {
         let route = route_id_for(network).ok_or(107u32)?;
         add(
             domains::SCCP_ROUTE_ESCROW,

@@ -36,13 +36,14 @@ pub struct RefundArgs {
     /// Original outbound message identity.
     #[arg(long)]
     message_id: String,
-    /// Destination transaction hash; TON uses lt:hash.
+    /// Destination transaction hash; TON uses lt:hash. Solana: the address of the void's record,
+    /// which `void` prints.
     #[arg(long)]
     tx_hash: Option<String>,
     /// Event position within the transaction (receipt log or TON external message).
     #[arg(long, default_value_t = 0)]
     event_index: u16,
-    /// EVM JSON-RPC endpoint or TON liteserver list.
+    /// EVM or Solana JSON-RPC endpoints, or TON liteserver list.
     #[arg(long, default_value = "")]
     rpc_url: String,
     /// Ethereum beacon API for the original active profile.
@@ -172,10 +173,18 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
                 message_index: args.event_index,
             }
         }
+        iroha::data_model::sccp::deployment::SccpDeploymentV1::Solana(deployment) => {
+            SourceEventRefV1::Solana {
+                program: deployment.program,
+                route: deployment.route,
+                record: solana::parse_address(&tx_hash)?,
+            }
+        }
     };
     let profiles = original.light_client_profiles(&client)?;
-    let builder = source_builder(
+    let builder = evidence_builder(
         &context.sccp_config()?,
+        &client,
         &profiles,
         record.network,
         &args.rpc_url,
@@ -293,6 +302,8 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
                 .as_deref()
                 .ok_or_else(|| eyre!("TON burns require --ton-wallet"))?,
         )?)
+    } else if network == SccpNetworkV1::SolanaMainnet {
+        solana::commands::owner(&args.key_file)?
     } else {
         hex::encode(evm::load_key(&args.key_file)?.address())
     };
@@ -311,6 +322,23 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
     )?;
     let client = blocking(context)?;
     let original = origin::authenticate_origin(context, &client, &args.origin)?;
+    if network == SccpNetworkV1::SolanaMainnet {
+        return solana::commands::Session::open(
+            context,
+            (&client, &original),
+            &flow,
+            args.revision,
+            &args.rpc_url,
+            &args.key_file,
+        )?
+        .burn(
+            context,
+            amount,
+            &recipient,
+            flows::evidence("verified.burn_intent", &identity)?,
+            || burn_guard::preflight(&client, &original, network, args.revision, &recipient),
+        );
+    }
     if network.is_ton() {
         let (iroha::data_model::sccp::deployment::SccpDeploymentV1::Ton(deployment), _) =
             route_deployment(&client, &original, network, Some(args.revision))?
@@ -454,6 +482,17 @@ pub(super) fn void(context: &mut impl RunContext, args: &VoidArgs) -> Result<()>
         .outbound()
         .ok_or_else(|| eyre!("the message is not outbound"))?
         .record;
+    if record.network == SccpNetworkV1::SolanaMainnet {
+        return solana::commands::Session::open(
+            context,
+            (&client, &original),
+            &flow,
+            record.revision,
+            &args_transfer.rpc_url,
+            key_file,
+        )?
+        .void(context, record, id, &args_transfer.at, args.frozen);
+    }
     if record.network.is_ton() {
         let (destination, wallet) = ton_destination(
             &context.sccp_config()?,

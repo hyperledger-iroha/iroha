@@ -211,11 +211,18 @@ state_test! { sync ordinary_block_seals_axt_replay_pruning_before_atomic_commit
     );
     let_row! { outdated = axt_replay_record_for_key(&key, 1, 2) };
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, Signers};
-    let mut world = World::new();
-    world.axt_replay_ledger.insert(key, outdated.clone());
-    let mut config = TestChainConfig::new(world, 0);
-    config.nexus = Some(nexus);
-    let mut chain = CertifiedTestChain::start(config).unwrap();
+    let family = outdated.budget_key.clone();
+    let start = || {
+        let mut world = World::new();
+        world.axt_replay_ledger.insert(key, outdated.clone());
+        world.axt_handle_budget_ledger.insert(
+            family.clone(), consumed_axt_budget_record_for_key(&family, 1, 2),
+        );
+        let mut config = TestChainConfig::new(world, 0);
+        config.nexus = Some(nexus.clone());
+        CertifiedTestChain::start(config).unwrap()
+    };
+    let mut chain = start();
     let state = Arc::clone(chain.state());
     let proposal = chain.proposal(None, Vec::new());
     assert!(proposal.axt_envelopes().is_none());
@@ -226,14 +233,18 @@ state_test! { sync ordinary_block_seals_axt_replay_pruning_before_atomic_commit
     pending.prepare_publication_for_inspection(Signers::Quorum)
         .expect("real history contention retains finalized original metadata before visibility");
     let inspect_state = Arc::clone(&state);
+    let (expected, expected_family) = (outdated.clone(), family.clone());
     let (staged_bytes, staged_hash) = pending.inspect_prepared(move |original| {
         let staged = original.state;
         let state = inspect_state;
         assert_eq!(
             state.world.axt_replay_ledger.view().get(&key).cloned(),
-            Some(outdated),
+            Some(expected),
             "preparing the sealed overlay must not mutate committed replay state"
         );
+        assert!(state.world.axt_handle_budget_ledger.view().get(&expected_family).is_some());
+        assert!(staged.world.axt_handle_budget_ledger.get(&expected_family).is_none(),
+            "the family leaves in the same sealed surface as its last guard");
         assert!(staged.world.axt_replay_ledger.get(&key).is_none(),
             "the final publication seal includes deterministic replay pruning");
         let bytes = crate::snapshot::canonical_staged_state_snapshot_bytes(staged);
@@ -249,6 +260,7 @@ state_test! { sync ordinary_block_seals_axt_replay_pruning_before_atomic_commit
         state.world.axt_replay_ledger.view().get(&key).is_none(),
         "ordinary block commit should prune expired AXT replay entries"
     );
+    assert!(state.world.axt_handle_budget_ledger.view().get(&family).is_none());
     let committed_bytes = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let committed_hash = crate::snapshot::canonical_state_snapshot_hash(&state).expect("stable valid fixture snapshot");
     assert_eq!(
@@ -264,6 +276,99 @@ state_test! { sync ordinary_block_seals_axt_replay_pruning_before_atomic_commit
         staged_bytes.len(),
         committed_bytes.len(),
     );
+    // The next block certifies the pruned State root, so replay must remove the same rows.
+    chain.commit(Vec::new());
+    let mut replay = start();
+    replay.replay_from(&chain).expect("replay past the pruning block");
+    assert_eq!(replay.committed(replay.height()).result(), chain.committed(chain.height()).result());
+    let restored = replay.state().world.axt_handle_budget_ledger.view();
+    assert!(restored.get(&family).is_none());
+}
+// Three expired uses in two families: the first family has two guards.
+fn expired_axt_guards_fixture() -> (State, [AxtHandleReplayKey; 3], [AxtHandleBudgetKey; 2]) {
+    let state = blank_state();
+    let key = |seed: u8, nonce| {
+        AxtHandleReplayKey::from_parts(
+            DataSpaceId::new(43),
+            axt_replay_incarnation_for_test(0xC1),
+            [seed; 32],
+            3,
+            nonce,
+            LaneId::SINGLE,
+        )
+    };
+    let keys = [key(0xC1, 1), key(0xC1, 2), key(0xC2, 3)];
+    assert!(keys.is_sorted());
+    let first = axt_replay_record_for_key(&keys[0], 4, 10);
+    let second = AxtReplayRecord {
+        used_slot: 9,
+        ..first.clone()
+    };
+    let third = axt_replay_record_for_key(&keys[2], 5, 10);
+    let families = [first.budget_key.clone(), third.budget_key.clone()];
+    {
+        let mut guards = state.world.axt_replay_ledger.block();
+        for (key, record) in keys.iter().zip([first, second, third]) {
+            guards.insert(*key, record);
+        }
+        guards.commit();
+        let mut budgets = state.world.axt_handle_budget_ledger.block();
+        for family in &families {
+            budgets.insert(
+                family.clone(),
+                consumed_axt_budget_record_for_key(family, 1, 10),
+            );
+        }
+        budgets.commit();
+    }
+    (state, keys, families)
+}
+fn axt_guards_left(
+    block: &StateBlock<'_>,
+    keys: &[AxtHandleReplayKey; 3],
+    families: &[AxtHandleBudgetKey; 2],
+) -> ([bool; 3], [bool; 2]) {
+    (
+        keys.each_ref()
+            .map(|key| block.world.axt_replay_ledger.get(key).is_some()),
+        families
+            .each_ref()
+            .map(|key| block.world.axt_handle_budget_ledger.get(key).is_some()),
+    )
+}
+state_test! { sync expired_axt_family_outlives_every_guard_that_names_it
+    let (state, keys, families) = expired_axt_guards_fixture();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1, 0));
+    block.prune_expired_axt_guards(10, 1);
+    assert_eq!(axt_guards_left(&block, &keys, &families), ([true; 3], [true; 2]), "slot 10 is still valid");
+    assert!(!block.world.axt_replay_ledger.is_dirty() && !block.world.axt_handle_budget_ledger.is_dirty(),
+        "a block with nothing expired writes neither ledger");
+    // Slot 11 passes the signed expiry. The second use at slot 9 keeps its longer retention.
+    block.prune_expired_axt_guards(11, 5);
+    assert_eq!(axt_guards_left(&block, &keys, &families), ([false, true, false], [true, false]));
+    block.prune_expired_axt_guards(14, 5);
+    assert_eq!(axt_guards_left(&block, &keys, &families), ([false, true, false], [true, false]));
+    block.prune_expired_axt_guards(15, 5);
+    assert_eq!(axt_guards_left(&block, &keys, &families), ([false; 3], [false; 2]));
+}
+state_test! { sync expired_axt_guards_leave_in_key_order_under_the_block_limit
+    let (state, keys, families) = expired_axt_guards_fixture();
+    {
+        let mut dropped = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1, 0));
+        dropped.prune_expired_axt_guards(100, 1);
+        assert_eq!(axt_guards_left(&dropped, &keys, &families), ([false; 3], [false; 2]));
+    }
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1, 0));
+    assert_eq!(axt_guards_left(&block, &keys, &families), ([true; 3], [true; 2]), "a dropped block restores both ledgers");
+    for _ in 0..2 {
+        // Publication preparation may repeat. The second call must not spend a new allowance.
+        block.prune_expired_axt_guards_up_to(100, 1, 1);
+        assert_eq!(axt_guards_left(&block, &keys, &families), ([false, true, true], [true; 2]));
+    }
+    block.prune_expired_axt_guards_up_to(100, 1, 2);
+    assert_eq!(axt_guards_left(&block, &keys, &families), ([false, false, true], [false, true]));
+    block.prune_expired_axt_guards(100, 1);
+    assert_eq!(axt_guards_left(&block, &keys, &families), ([false; 3], [false; 2]));
 }
 
 state_test! { sync committed_storage_projections_omit_absent_and_empty_changes
@@ -274,7 +379,7 @@ state_test! { sync committed_storage_projections_omit_absent_and_empty_changes
     );
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1, 0));
     assert!(!block.has_finalized_world_tail_for_snapshot());
-    assert!(block.json_serialize_committed_axt_replay_ledger().is_none());
+    assert!(block.json_serialize_committed_axt_guards().is_none());
     assert!(block.json_serialize_committed_smart_contract_state().is_none());
     block.stage_da_pin_intent_bundle(1, Vec::new()).unwrap();
     assert!(block.json_serialize_committed_smart_contract_state().is_none());

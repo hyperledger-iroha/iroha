@@ -1069,8 +1069,10 @@ mod tests {
 
     #[test]
     fn publisher_scopes_listener_credentials_to_the_configured_origin() -> Result<()> {
-        let (primary, primary_server) = spawn_ingest_server(vec![vec![], vec![]]);
-        let (mirror, mirror_server) = spawn_ingest_server(vec![vec![], vec![]]);
+        // Torii answers with a JSON object. The publisher refuses anything else.
+        let answers = || vec![b"{}".to_vec(); 2];
+        let (primary, primary_server) = spawn_ingest_server(answers());
+        let (mirror, mirror_server) = spawn_ingest_server(answers());
         let mut config = crate::fallback_config();
         config.torii_api_url = primary.join("/")?;
         config.basic_auth = Some(BasicAuth {

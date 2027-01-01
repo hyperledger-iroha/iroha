@@ -85,11 +85,11 @@ def test_done_entries_hold_evidence_and_f4_open_entries_say_why() -> None:
 def test_axt_allocation_deferral_is_separate_from_unsupported_coverage(tree_scan) -> None:
     """Keep local AXT allocation and history deferrals separate from unsupported rows."""
     for identifier, path, token, expected, status in (
-        ("axt.local_resource", "state/axt_source_transfer.rs", "local_resource", 3, "local_resource"),
+        ("axt.local_resource", "state/axt_source_transfer.rs", "local_resource", 1, "local_resource"),
         ("axt.local_resource", "state/axt_source_transfer.rs", "unavailable", 1, "local_resource"),
         ("axt.local_resource", "state/axt_spend_issuer.rs", "local_resource", 1, "local_resource"),
         ("axt.local_resource", "block/valid/axt_spend.rs", "local_resource", 1, "local_resource"),
-        ("fastpq.unavailable", "state/fastpq_quantity_capture/commitment_journal.rs", "unsupported", 12, "unsupported"),
+        ("fastpq.unavailable", "state/fastpq_quantity_capture/commitment_journal.rs", "unsupported", 13, "unsupported"),
     ):
         key = (f"crates/iroha_core/src/{path}", "unavailable", token)
         assert tree_scan.rows[key] == expected

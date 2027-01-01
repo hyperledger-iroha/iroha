@@ -611,6 +611,10 @@ MUTATIONS = [
       ["det_l11_pending_apply_after_peers_moved_on"], ["f16"]),
     m("ML12", "fake driver scheduler: FIFO ingress without O5 lanes",
       ["det_l12_tick_ahead_of_flood"], ["f29"]),
+    m("ML48", "fake driver scheduler: begin a manifest verification across the tick deadline",
+      ["sim::tests::det_l12_tick_ahead_of_flood"],
+      causes=(ExpectedFailure("a queued signed manifest must preserve the 90 ms tick deadline",
+          "crates/iroha_sumeragi/src/sim/tests.rs"),)),
     m("ML13", "fresh payload building suppressed after view 0",
       ["det_l13_late_views_build_nonempty_work"], ["f19"]),
     m("ML14", "fake builder ignores PayloadRejected", ["det_l14_poison_quarantined_strong"],
@@ -841,6 +845,14 @@ CORE_MUTATIONS = [
       ["kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain"],
       causes=(ExpectedFailure("the durable store must stay closed until the appender owns the resident chain",
           "crates/iroha_core/src/kura/tests/20_append_reader_locks.rs"),)),
+    m("HC1125", "Kura finishes the early body of another execution",
+      ["kura::tests::early_body_of_another_execution_is_never_finished"],
+      causes=(ExpectedFailure("a certificate must finish only the body of its own execution",
+          "crates/iroha_core/src/kura/tests/24_early_body.rs"),)),
+    m("HC1126", "Kura forgets a failed sync of an early body",
+      ["kura::tests::a_failed_early_body_sync_refuses_every_later_append"],
+      causes=(ExpectedFailure("an unconfirmed early body must refuse every later append",
+          "crates/iroha_core/src/kura/tests/24_early_body.rs"),)),
     m("HC817", "Merge builder reserves a fresh lane frame's inputs but not its executed bytes",
       ["sumeragi::lanes::merge::tests::executed_wire_budget::bulky_lane_frames_merge_across_global_blocks_within_the_executed_wire_limit"],
       causes=(ExpectedFailure("every global block merging lane work executes within the executed-wire limit",
@@ -1523,6 +1535,10 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::payload_worker_tests::foreign_author_instance_is_rejected_before_any_signature"],
       causes=(ExpectedFailure("a foreign author request reached the original signer",
           "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"),)),
+    m("HC1127", "Audit an unsigned proposal reservation as signed",
+      ["sumeragi::driver::audit::tests::durable_proposal_distinguishes_reservation_from_signature"],
+      causes=(ExpectedFailure("an unsigned durable proposal must remain a reservation in the audit",
+          "crates/iroha_core/src/sumeragi/driver/audit.rs"),)),
     m("HC1045", "Reserve while the original Queue mutation fence is busy",
       ["sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection"],
       causes=(ExpectedFailure("a busy queue must defer the unreserved lane proposal",
@@ -4196,12 +4212,47 @@ def serial_test_terminals(output):
     return results, valid and pending is None
 
 
+PANIC_HEADER = re.compile(r"^thread '[^']+'(?: \(\d+\))? panicked at [^\n]+:\n", re.M)
+PANIC = re.compile(r"^thread '([^']+)'(?: \(\d+\))? panicked at (.+):[0-9]+:[0-9]+:\n([^\n]*)", re.M)
+ISOLATED_HARNESS_SOURCE = "crates/iroha_core/src/unit_test_support.rs"
+
+
+def listed_panics(text):
+    """List each panic, and whether every panic header had the complete form."""
+    panics = [dict(thread=panic.group(1), source=panic.group(2), message=panic.group(3))
+              for panic in PANIC.finditer(text)]
+    return panics, len(panics) == len(PANIC_HEADER.findall(text))
+
+
+def isolated_child_panics(name, panics, body):
+    """Read the assertion of a test that `run_in_isolated_harness` ran in its own process.
+
+    The parent only relays the child's exit and quotes both child streams, each line behind
+    `  | `. Unless they show this one test failing alone, the parent's own panic stays.
+    """
+    relay = dict(thread=name, source=ISOLATED_HARNESS_SOURCE,
+                 message=f"{name} failed in its isolated harness")
+    if panics != [relay]:
+        return None
+    report = re.search(
+        r"^" + re.escape(relay["message"]) + r"\nstdout:\n((?:  \| [^\n]*\n)*)\nstderr:\n((?:  \| [^\n]*\n)*)",
+        body, re.M)
+    if report is None:
+        return None
+    stdout, stderr = (re.sub(r"^  \| ", "", quoted, flags=re.M) for quoted in report.groups())
+    terminals, terminals_valid = serial_test_terminals(stdout)
+    completions = [found[:5] for found in TEST_COMPLETION.findall(stdout)]
+    if (not terminals_valid or [found[:2] for found in terminals] != [(name, "FAILED")]
+            or TEST_RUNNING.findall(stdout) != ["1"] or completions != [("FAILED", "0", "1", "0", "0")]):
+        return None
+    child, complete = listed_panics(stderr)
+    return child if child and complete else None
+
+
 def captured_test_panics(output):
     """Keep each panic inside its exact libtest captured-output owner."""
     headers = list(re.finditer(r"^---- (\S+) stdout ----$", output, re.M))
     boundaries = list(re.finditer(r"^(?:---- \S+ stdout ----|failures:|test result:.*)$", output, re.M))
-    generic = re.compile(r"^thread '[^']+'(?: \(\d+\))? panicked at [^\n]+:\n", re.M)
-    exact = re.compile(r"^thread '([^']+)'(?: \(\d+\))? panicked at (.+):[0-9]+:[0-9]+:\n([^\n]*)", re.M)
     result = {}
     accounted = 0
     valid = True
@@ -4209,11 +4260,11 @@ def captured_test_panics(output):
         name = header.group(1)
         end = next((boundary.start() for boundary in boundaries if boundary.start() > header.start()), len(output))
         body = output[header.end():end]
-        panics = list(exact.finditer(body))
-        valid = valid and name not in result and len(panics) == len(list(generic.finditer(body)))
-        result[name] = [dict(thread=panic.group(1), source=panic.group(2), message=panic.group(3)) for panic in panics]
+        panics, complete = listed_panics(body)
+        valid = valid and name not in result and complete
         accounted += len(panics)
-    return result, valid and accounted == len(list(generic.finditer(output)))
+        result[name] = isolated_child_panics(name, panics, body) or panics
+    return result, valid and accounted == len(PANIC_HEADER.findall(output))
 
 
 def expected_test_failure(name, expected, panics):

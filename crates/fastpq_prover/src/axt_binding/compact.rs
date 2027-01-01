@@ -14,6 +14,7 @@ use crate::{
 };
 use iroha_data_model::fastpq::{
     FastpqAxtCompactArtifactV1, FastpqAxtPreProofMirrorsV1, FastpqAxtPublicMetadataV1,
+    FastpqCompactArtifactDecodeError,
 };
 
 pub(super) fn prepare(
@@ -62,10 +63,12 @@ pub(super) fn prepare(
         .metadata
         .get(AXT_FASTPQ_SOURCE_TRANSFER_OCCURRENCES_METADATA_KEY)
     {
-        metadata.source_transfer_occurrences =
-            norito::decode_canonical(encoded).map_err(|_| Error::InvalidAxtBinding {
+        metadata.source_transfer_occurrences = Error::decoding(
+            || norito::decode_canonical(encoded),
+            |_| Error::InvalidAxtBinding {
                 details: "source transfer occurrences must use canonical Norito".into(),
-            })?;
+            },
+        )?;
     }
     let remote_spend_claims = batch
         .metadata
@@ -149,15 +152,17 @@ pub(super) fn verify_bound(
     binding: &AxtFastpqBinding,
 ) -> Result<()> {
     enforce_axt_fastpq_payload_limit(bytes)?;
-    let artifact = prepare(batch, binding)?;
-    offline_compact::verify_quantity_axt_artifact(
-        bytes,
-        expected(&artifact)?,
-        context(&artifact),
-        VerificationLimits::default(),
-    )
-    .map(|_| ())
-    .map_err(verification_error)
+    Error::keeping_local_decodes(|| {
+        let artifact = prepare(batch, binding)?;
+        offline_compact::verify_quantity_axt_artifact(
+            bytes,
+            expected(&artifact)?,
+            context(&artifact),
+            VerificationLimits::default(),
+        )
+        .map(|_| ())
+        .map_err(verification_error)
+    })
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<FastpqAxtCompactArtifactV1> {
@@ -167,17 +172,31 @@ pub(super) fn decode(bytes: &[u8]) -> Result<FastpqAxtCompactArtifactV1> {
         offline_compact::quantity_profile_id(),
         VerificationLimits::default().transport,
     )
-    .map_err(|error| Error::InvalidAxtBinding {
-        details: format!("invalid canonical AXT artifact: {error}"),
-    })
+    .map_err(transport_error)
+}
+
+/// Leave this node's own refusal to the enclosing [`Error::keeping_local_decodes`].
+///
+/// The artifact decoder's scopes have retired here, so a limit that still matches an active
+/// scope belongs to the caller. Every other failure is a verdict on the artifact.
+fn transport_error(error: FastpqCompactArtifactDecodeError) -> Error {
+    match error {
+        FastpqCompactArtifactDecodeError::Norito(original)
+            if matches!(original, norito::Error::AllocationFailed { .. })
+                || norito::core::decode_error_matches_active_limits(&original) =>
+        {
+            Error::Encode(original)
+        }
+        error => Error::InvalidAxtBinding {
+            details: format!("invalid canonical AXT artifact: {error}"),
+        },
+    }
 }
 
 fn verification_error(error: VerificationError) -> Error {
     match error {
         VerificationError::Verify(error) => error,
-        VerificationError::Transport(error) => Error::InvalidAxtBinding {
-            details: format!("invalid canonical AXT artifact: {error}"),
-        },
+        VerificationError::Transport(error) => transport_error(error),
     }
 }
 

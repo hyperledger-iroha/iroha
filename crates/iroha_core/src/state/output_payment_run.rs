@@ -553,7 +553,7 @@ impl<'source> RepeatablePayments<'source> {
     }
 
     fn is_refused(&self, payer: &AccountId) -> bool {
-        self.refused.iter().any(|&refused| refused == payer)
+        self.refused.contains(&payer)
     }
 
     /// Whether nothing known so far keeps this payment out of a run.

@@ -54,6 +54,9 @@ where
                 output,
             )?
         }
+        SccpLcBootstrapDataV1::Solana(value) => {
+            solana::verify_bootstrap_into(profiles.solana()?, value, now, output)?
+        }
     };
     Ok(InitialMetadata {
         light_client: SccpLightClientV1 {
@@ -112,7 +115,10 @@ where
                         memory,
                     )? <= now
                 }
-                SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => false,
+                // An aged Solana client still advances, so only a frozen one starts again.
+                SccpNetworkV1::SolanaMainnet
+                | SccpNetworkV1::SoraTaira
+                | SccpNetworkV1::TonTestnetKusd => false,
             };
             if !stale {
                 return Err(SccpLcError::UnexpectedLightClientState { network, expected }.into());
@@ -135,7 +141,9 @@ where
             SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
                 ton::aged_supersession_native(view, &installed, memory)?
             }
-            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
+            SccpNetworkV1::SolanaMainnet
+            | SccpNetworkV1::SoraTaira
+            | SccpNetworkV1::TonTestnetKusd => None,
         };
         if let Some(row) = supersession {
             output

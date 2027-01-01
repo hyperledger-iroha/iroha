@@ -33,7 +33,7 @@ TON_TESTNET = Profile("ton-testnet", 0x45, 6, "taira_ton_testnet_xor", 7)
 TON_TESTNET_KUSD = Profile("ton-testnet-kusd", 0x46, 7, "taira_ton_testnet_kusd", 7, "kusd")
 SOLANA = Profile("solana-mainnet", 0x47, 8, "taira_sol_xor", 8)
 PROFILES = (TAIRA, ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD, SOLANA)
-EXTERNAL = (ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD)
+EXTERNAL = (ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD, SOLANA)
 # The TON profiles with the `GLOBALID` each minter's profile tag fixes (§2.1, §5.3.1).
 TON_GLOBAL_IDS = {TON: -239, TON_TESTNET: -3, TON_TESTNET_KUSD: -3}
 BY_NAME = {p.name: p for p in PROFILES}

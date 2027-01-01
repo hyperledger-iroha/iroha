@@ -745,6 +745,7 @@ fn compared_paid_append_matches_typed_journals_at_every_publication_boundary() {
             proposal.map(|compared| AppendProposal {
                 compared,
                 result: image.then(|| result.for_journal()),
+                opening: None,
                 budgeted: None,
             })
         };
@@ -828,6 +829,7 @@ fn compared_paid_append_matches_typed_journals_at_every_publication_boundary() {
             let proposal = reuse.then_some(AppendProposal {
                 compared: proof,
                 result: sealed.then(|| result.for_journal()),
+                opening: None,
                 budgeted: None,
             });
             store
@@ -955,6 +957,7 @@ fn quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_gra
         let mut proposal = AppendProposal {
             compared: retained_result::Comparison::fresh(&compared),
             result: None,
+            opening: None,
             budgeted: None,
         };
         Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = exact - 1;
@@ -1012,6 +1015,7 @@ fn quota_checked_frame_retires_on_contention_and_never_skips_metered_work() {
     let mut proposal = Some(AppendProposal {
         compared: retained_result::Comparison::fresh(&compared),
         result: None,
+        opening: None,
         budgeted: None,
     });
     norito::with_decode_limits_scope(

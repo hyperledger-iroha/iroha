@@ -865,6 +865,15 @@ fn ivm_trigger_respects_the_remaining_block_gas() {
 }
 #[test]
 fn generic_trigger_resolution_retains_original_allocation_refusal() {
+    assert_trigger_resolution_retains_refusal(false);
+}
+
+#[test]
+fn contract_trigger_resolution_retains_original_allocation_refusal() {
+    assert_trigger_resolution_retains_refusal(true);
+}
+
+fn assert_trigger_resolution_retains_refusal(contract: bool) {
     use iroha_allocation::AllocationRefusal;
     use iroha_data_model::{
         events::time::{ExecutionTime, TimeEventFilter},
@@ -906,9 +915,18 @@ fn generic_trigger_resolution_retains_original_allocation_refusal() {
     Register::account(new_sample_account(&ALICE_ID))
         .execute(&ALICE_ID, &mut transaction)
         .unwrap();
-    let bytecode = IvmBytecode::from_compiled(assemble_ivm_header(
-        &encoding::wide::encode_halt().to_le_bytes(),
-    ));
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    let bytecode = IvmBytecode::from_compiled(if contract {
+        metadata.insert(
+            "contract_entrypoint".parse().unwrap(),
+            iroha_primitives::json::Json::new("run".to_owned()),
+        );
+        kotodama_lang::compiler::Compiler::new()
+            .compile_source("seiyaku Refused { kotoage fn run() authorize(anyone) {} }")
+            .expect("compile contract trigger")
+    } else {
+        assemble_ivm_header(&encoding::wide::encode_halt().to_le_bytes())
+    });
     let blob_hash = HashOf::new(&bytecode);
     Register::trigger(Trigger::new(
         "generic_allocation_refusal".parse().unwrap(),
@@ -918,11 +936,18 @@ fn generic_trigger_resolution_retains_original_allocation_refusal() {
             ALICE_ID.clone(),
             TimeEventFilter::new(ExecutionTime::PreCommit),
         )
-        .unwrap(),
+        .unwrap()
+        .with_metadata(metadata),
     ))
     .execute(&ALICE_ID, &mut transaction)
     .unwrap();
     let budget = state.ivm_execution_budget();
+    // Registration prepared the contract. A restarted node resolves it from an empty cache.
+    transaction.pipeline_ivm_prepared_cache =
+        crate::smartcontracts::ivm::cache::PreparedContractCache::with_execution_budget(
+            1,
+            budget.clone(),
+        );
     let original_limit = budget.limit_bytes();
     budget.set_limit_bytes(0);
     assert!(transaction.resolve_ivm_trigger_program(&blob_hash).is_err());
@@ -939,8 +964,12 @@ fn generic_trigger_resolution_retains_original_allocation_refusal() {
     assert_eq!(transaction.last_tx_gas_used, 0);
     budget.set_limit_bytes(original_limit);
     assert!(matches!(
-        transaction.resolve_ivm_trigger_program(&blob_hash),
-        Ok(Some(ResolvedIvmTriggerProgram::Generic(_)))
+        (
+            contract,
+            transaction.resolve_ivm_trigger_program(&blob_hash)
+        ),
+        (false, Ok(Some(ResolvedIvmTriggerProgram::Generic(_))))
+            | (true, Ok(Some(ResolvedIvmTriggerProgram::Contract(_))))
     ));
     let retained = transaction.borrow_execution_deferral().unwrap();
     assert_eq!(retained.reason(), original_reason);

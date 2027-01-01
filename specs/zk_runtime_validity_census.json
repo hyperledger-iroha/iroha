@@ -1488,6 +1488,7 @@
     ["crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs", "chain_literal", "TairaGlobal", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "bsc-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ethereum-mainnet", 1],
+    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "solana-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "sora-taira", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-testnet", 1],
@@ -2825,8 +2826,9 @@
    "gates": "anchored AXT: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`UnsupportedServices` rejects a service profile that cannot resolve the selected AXT source receipts definition. `AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
+   "note": "`UnsupportedAmount` (crates/iroha_core/src/fastpq/axt_issuance.rs) refuses to issue a spend for an amount that is zero, fractional or wider than 128 bits, before any proof exists. `UnsupportedServices` rejects a service profile that cannot resolve the selected AXT source receipts definition. `AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
    "sites": [
+    ["crates/iroha_core/src/fastpq/axt_issuance.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/nexus/axt.rs", "unavailable", "unavailable", 1]
    ]
@@ -2851,14 +2853,14 @@
      "name": "local_fastpq_allocation_refusal_does_not_record_axt_rejection"
     },
     {
-     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "name": "only_local_allocation_failure_defers_the_attempt"
+     "path": "crates/iroha_core/src/execution_attempt.rs",
+     "name": "fastpq_deferral_keeps_every_local_refusal_and_no_verdict"
     }
    ],
    "sites": [
     ["crates/fastpq_prover/src/axt_binding/source_occurrence.rs", "unavailable", "local_resource", 3],
     ["crates/iroha_core/src/block/valid/axt_spend.rs", "unavailable", "local_resource", 1],
-    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 3],
+    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/state/axt_spend_issuer.rs", "unavailable", "local_resource", 1]
    ]
@@ -4590,6 +4592,7 @@
     ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "unavailable", "suspended", 7],
     ["crates/iroha_core/src/sumeragi/evidence/sccp_record.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/sumeragi/penalties/sccp.rs", "activation", "activation", 2],
+    ["crates/iroha_data_model/src/isi/installed_sccp.rs", "activation", "activation", 4],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "activation", 5],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "lifecycle", 6],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "unavailable", "suspended", 3],
@@ -4597,7 +4600,7 @@
     ["crates/iroha_data_model/src/sccp/events.rs", "activation", "activation", 6],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "suspended", 1],
     ["crates/iroha_data_model/src/sccp/generation.rs", "activation", "activation", 2],
-    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 19],
+    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 20],
     ["crates/iroha_data_model/src/sccp/governance.rs", "unavailable", "suspended", 6],
     ["crates/iroha_data_model/src/sccp/light_client.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/native.rs", "activation", "activation", 5],
@@ -6380,6 +6383,7 @@
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
+    ["crates/iroha_torii/src/sccp/solana/service.rs", "unavailable", "unavailable", 1],
     ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "unavailable", "unavailable", 6],
@@ -7793,7 +7797,7 @@
    "application": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bfv-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "bfv-test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 117},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 118},
    "consensus": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "crypto-parity-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
@@ -7948,7 +7952,7 @@
  },
  "summary": {
   "entries": 256,
-  "sites": 1705,
+  "sites": 1709,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 134, "open": 40, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 155, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

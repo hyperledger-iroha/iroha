@@ -11,8 +11,11 @@ use super::risk::{DAY_MS, rotate};
 
 /// Liability time between the proof of an attested event and the release it allows.
 pub(super) const RELEASE_DELAY_MS: u64 = DAY_MS;
-/// The part of a revision's cap that may be released within a liability day and the day before.
-const DAILY_SHARE: u128 = 10;
+
+/// What a revision may release within a liability day and the day before it: a tenth of its cap.
+pub(crate) fn daily_limit(cap: u128) -> u128 {
+    cap / 10
+}
 
 /// When an event proven at liability time `proven` may release value.
 pub(super) fn unlock(proven: u64) -> Option<u64> {
@@ -38,7 +41,7 @@ pub(super) fn permits(
             .released_previous
             .checked_add(risk.released_today)
             .and_then(|used| used.checked_add(amount))
-            .is_some_and(|total| total <= cap / DAILY_SHARE)
+            .is_some_and(|total| total <= daily_limit(cap))
 }
 
 /// Whether a transfer of `amount` could ever come back under [`permits`].
@@ -46,7 +49,7 @@ pub(super) fn permits(
 /// Taira refuses a larger lock, because neither its refund nor its redemption in one burn could
 /// be released.
 pub(super) fn returnable(cap: u128, amount: u128) -> bool {
-    amount <= cap / DAILY_SHARE
+    amount <= daily_limit(cap)
 }
 
 #[cfg(test)]

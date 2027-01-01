@@ -5217,6 +5217,12 @@ pub mod sccp {
             "https://bsc-dataseed.bnbchain.org",
             "https://bsc-rpc.publicnode.com",
         ];
+        /// Solana mainnet JSON-RPC endpoints of different operators. A validator attests an event
+        /// only if two of them agree, so one operator must not appear twice.
+        pub const SOLANA: &[&str] = &[
+            "https://api.mainnet-beta.solana.com",
+            "https://solana-rpc.publicnode.com",
+        ];
         /// TON mainnet liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`, copied from
         /// the `liteservers` array of `https://ton.org/global-config.json` (signed-integer IP
         /// converted to dotted form).

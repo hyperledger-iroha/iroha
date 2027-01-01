@@ -17,9 +17,9 @@ use super::{
     deployment::SccpCommitteePinV1,
     deployment::SccpDeploymentV1,
     light_client::{
-        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SCCP_LC_GENESIS_PROFILE_VERSION_V1, SccpLcBootstrapV1,
-        SccpLcCheckpointDataV1, SccpLcInitExpectationV1, SccpLightClientParamsError,
-        SccpLightClientParamsV1,
+        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcBootstrapV1, SccpLcCheckpointDataV1,
+        SccpLcInitExpectationV1, SccpLightClientParamsError, SccpLightClientParamsV1,
+        sccp_lc_genesis_profile_version_v1,
     },
     native::SccpNativeDataError,
     params::{SccpParametersError, SccpParametersV1},
@@ -519,7 +519,8 @@ pub struct SccpFreezeLightClientActionV1 {
 pub struct SccpActivateLightClientProfileActionV1 {
     /// External source chain.
     pub network: SccpNetworkV1,
-    /// Compiled profile version; at least 2 and above the network's newest recorded version.
+    /// Compiled profile version, above the network's newest recorded version. It is at least 2,
+    /// or at least 1 for a network with attested events, which has none from genesis.
     pub version: u32,
     /// Keccak-256 of the version's canonical profile bytes; the enacting release must compile
     /// the version with exactly this hash.
@@ -763,6 +764,12 @@ pub enum SccpGovernanceStaticError {
     /// A TON `RegisterRoute` carries `max_wrapped_supply ≥ 2^96`.
     #[error("action {action} registers a TON max_wrapped_supply of 2^96 or more")]
     TonMaxWrappedSupplyTooLarge {
+        /// Index of the offending action.
+        action: usize,
+    },
+    /// A Solana `RegisterRoute` carries a `max_wrapped_supply` above the largest token amount.
+    #[error("action {action} registers a Solana max_wrapped_supply of 2^64 or more")]
+    SolanaMaxWrappedSupplyTooLarge {
         /// Index of the offending action.
         action: usize,
     },
@@ -1049,6 +1056,13 @@ impl SccpGovernanceActionV1 {
                 {
                     return Err(SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action });
                 }
+                if register.network == SccpNetworkV1::SolanaMainnet
+                    && u64::try_from(register.max_wrapped_supply).is_err()
+                {
+                    return Err(SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge {
+                        action,
+                    });
+                }
                 if !register.deployment.fits_network(register.network) {
                     return Err(SccpGovernanceStaticError::DeploymentNetworkMismatch { action });
                 }
@@ -1120,7 +1134,7 @@ impl SccpGovernanceActionV1 {
                 .validate()
                 .map_err(|error| SccpGovernanceStaticError::InvalidParameters { action, error }),
             Self::ActivateLightClientProfile(activate) => {
-                if activate.version <= SCCP_LC_GENESIS_PROFILE_VERSION_V1 {
+                if activate.version <= sccp_lc_genesis_profile_version_v1(activate.network) {
                     return Err(
                         SccpGovernanceStaticError::GenesisLightClientProfileVersion {
                             action,
@@ -1134,7 +1148,7 @@ impl SccpGovernanceActionV1 {
                 Ok(())
             }
             Self::InstallTrustedCheckpoint(install) => {
-                if install.network.is_ton() {
+                if !install.network.is_evm() {
                     return Err(SccpGovernanceStaticError::TonTrustedCheckpoint { action });
                 }
                 Ok(())

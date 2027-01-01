@@ -55,7 +55,7 @@ fn hash_to_field(message: &[u8; 32]) -> [Fq2; 2] {
 
 /// One field element under the simplified SWU map.
 struct Mapped {
-    /// `t² + t` for `t = Z·u²`, or one where that is zero.
+    /// `s² + s` for `s = Z·u²` and the mapped element `u`, or one where that is zero.
     denominator: Fq2,
     /// `x` on the isogenous curve.
     x: Fq2,
@@ -63,16 +63,16 @@ struct Mapped {
     root: Fq2,
 }
 
-fn map(u: Fq2) -> Option<Mapped> {
+fn map(element_of_message: Fq2) -> Option<Mapped> {
     let (a, b) = (element(0, 240), element(1_012, 1_012));
     let z = -element(2, 1);
-    let t = z * u.square();
-    let sum = t.square() + t;
+    let scaled = z * element_of_message.square();
+    let sum = scaled.square() + scaled;
     let (denominator, x) = match invert(sum) {
         Some(inverse) => (sum, -b * invert(a)? * (Fq2::ONE + inverse)),
         None => (Fq2::ONE, b * invert(z * a)?),
     };
-    [x, t * x].into_iter().find_map(|x| {
+    [x, scaled * x].into_iter().find_map(|x| {
         let root: Option<Fq2> = ((x.square() + a) * x + b).sqrt().into();
         Some(Mapped {
             denominator,
@@ -106,6 +106,29 @@ pub fn for_message(message: &[u8; 32]) -> Option<[u8; HINT_LEN]> {
     Some(out)
 }
 
+/// Whether two hints are the same up to the signs of the roots, which are free because the program
+/// selects them from the message.
+#[cfg(test)]
+pub(super) fn agree(left: &[u8], right: &[u8]) -> bool {
+    let read = |bytes: &[u8]| {
+        let half = |at: usize| {
+            let half: &[u8; 48] = bytes[at..at + 48].try_into().expect("half an element");
+            Option::<Fq>::from(Fq::from_bytes(half)).expect("a canonical element")
+        };
+        Fq2::new(half(48), half(0))
+    };
+    left.len() == HINT_LEN
+        && right.len() == HINT_LEN
+        && left
+            .chunks(96)
+            .zip(right.chunks(96))
+            .enumerate()
+            .all(|(index, (left, right))| {
+                let (left, right) = (read(left), read(right));
+                left == right || matches!(index, 1 | 2) && left == -right
+            })
+}
+
 #[cfg(test)]
 mod tests {
     use norito::json::Value;
@@ -120,16 +143,7 @@ mod tests {
             .expect("the field's length")
     }
 
-    fn read(bytes: &[u8]) -> Fq2 {
-        let half = |at: usize| {
-            let half: &[u8; 48] = bytes[at..at + 48].try_into().expect("half an element");
-            Option::<Fq>::from(Fq::from_bytes(half)).expect("a canonical element")
-        };
-        Fq2::new(half(48), half(0))
-    }
-
-    /// `fixtures/sccp/solana_v1.json` holds hints of the program's Python reference. The sign of a
-    /// root is free, because the program selects it from the message.
+    /// `fixtures/sccp/solana_v1.json` holds hints of the program's Python reference.
     #[test]
     fn hints_match_the_shared_vectors() {
         let fixture: Value =
@@ -140,11 +154,10 @@ mod tests {
         for row in rows {
             let known: [u8; HINT_LEN] = bytes(&row["hints"]);
             let found = for_message(&bytes(&row["message"])).expect("hints");
-            for (index, (known, found)) in known.chunks(96).zip(found.chunks(96)).enumerate() {
-                let (known, found) = (read(known), read(found));
-                let root = matches!(index, 1 | 2);
-                assert!(known == found || root && known == -found, "hint {index}");
-            }
+            assert!(agree(&known, &found));
+            let mut wrong = found;
+            wrong[HINT_LEN - 1] ^= 1;
+            assert!(!agree(&known, &wrong));
         }
     }
 }

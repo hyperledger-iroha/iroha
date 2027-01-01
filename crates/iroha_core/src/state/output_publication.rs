@@ -829,7 +829,7 @@ impl StateBlock<'_> {
         self.finalize_axt_asset_incarnations()?;
         self.finalize_axt_policy_transition_ratchets()
             .map_err(|error| error.to_string())?;
-        self.prune_axt_replay_ledger(
+        self.prune_expired_axt_guards(
             current_axt_slot_from_block(&self._curr_block, self.nexus.axt.slot_length_ms),
             self.nexus.axt.replay_retention_slots.get(),
         );

@@ -403,6 +403,17 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
             tx.check_axt_source_selector_v1(&wrong),
             Err(Error::SourceAnchor)
         ));
+        // Another root's finalized transfer has no authority here, whatever it proves there.
+        wrong = anchor;
+        wrong.network_id = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"another root")),
+        );
+        wrong.genesis_hash = *wrong.network_id.as_bytes();
+        wrong.validate().expect("a well-formed foreign anchor");
+        assert!(matches!(
+            tx.check_axt_source_selector_v1(&wrong),
+            Err(Error::SourceAnchor)
+        ));
     }
     assert!(matches!(
         check(&sign(

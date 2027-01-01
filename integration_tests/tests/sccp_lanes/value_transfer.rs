@@ -53,7 +53,7 @@ use iroha_sccp::{
 };
 
 const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
-const REVISION: u32 = 1;
+pub(super) const REVISION: u32 = 1;
 const XOR: u128 = 1_000_000_000;
 /// The two weakest of the four validators stand to lose 1,000 XOR each, which covers the cap.
 const CAP: u128 = 1_000 * XOR;
@@ -66,11 +66,11 @@ const SLOTS_PER_PERIOD: u64 = 8_192;
 /// The holder on Ethereum.
 const HOLDER: [u8; 20] = [0x55; 20];
 
-fn no_fee() -> FeePaymentIntent {
+pub(super) fn no_fee() -> FeePaymentIntent {
     FeePaymentIntent::authority(Vec::new(), None)
 }
 
-fn genesis_parameter(parameter: CustomParameter) -> SetParameter {
+pub(super) fn genesis_parameter(parameter: CustomParameter) -> SetParameter {
     SetParameter::new(Parameter::Custom(parameter))
 }
 
@@ -86,7 +86,7 @@ fn newest_signature_slot(now_ms: u64) -> u64 {
 }
 
 /// Units of XOR that `account` holds. An account that holds none has no asset entry.
-fn balance(client: &Client, account: &AccountId) -> Result<u128> {
+pub(super) fn balance(client: &Client, account: &AccountId) -> Result<u128> {
     let id = AssetId::new(sccp_taira_xor_asset_definition_id(), account.clone());
     let asset = match client.client().query_single(FindAssetById::new(id)) {
         Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
@@ -98,13 +98,13 @@ fn balance(client: &Client, account: &AccountId) -> Result<u128> {
 }
 
 /// Submit `instructions` as Alice and return the height at which they are committed.
-fn commit(client: &Client, instructions: Vec<InstructionBox>) -> Result<u64> {
+pub(super) fn commit(client: &Client, instructions: Vec<InstructionBox>) -> Result<u64> {
     client.submit_all(instructions, no_fee())?;
     Ok(client.client().get_sumeragi_status()?.committed_height)
 }
 
 /// Enact `action` as the test-network operator.
-fn enact(
+pub(super) fn enact(
     client: &Client,
     subject: SccpGovernanceSubjectV1,
     revision: u64,
@@ -119,7 +119,7 @@ fn enact(
 }
 
 /// Run `check` on every validator once it has applied `height`.
-fn on_every_peer(
+pub(super) fn on_every_peer(
     network: &Network,
     height: u64,
     check: impl Fn(&Client) -> Result<()>,
@@ -134,21 +134,21 @@ fn on_every_peer(
 }
 
 /// Check the locked value as the registry and the escrow each report it.
-fn check_locked(client: &Client, units: u128) -> Result<()> {
+pub(super) fn check_locked(client: &Client, network: SccpNetworkV1, units: u128) -> Result<()> {
     let route = native_read::read(client, routes::REGISTRY, |bounded| {
         bounded.sccp().registry()
     })?
     .into_iter()
-    .find(|route| route.network == NETWORK)
-    .ok_or_else(|| eyre!("the registry has no Ethereum route"))?;
+    .find(|route| route.network == network)
+    .ok_or_else(|| eyre!("the registry has no route to {}", network.profile_key()))?;
     let revision = &route.revisions[&REVISION];
     ensure!(
         revision.liability == units,
         "liability {} instead of {units}",
         revision.liability
     );
-    let escrow = sccp_network_escrow_account_id_v1(client.client().network_id(), NETWORK)
-        .ok_or_else(|| eyre!("Ethereum has an escrow"))?;
+    let escrow = sccp_network_escrow_account_id_v1(client.client().network_id(), network)
+        .ok_or_else(|| eyre!("the network has an escrow"))?;
     ensure!(route.escrow == escrow);
     let held = balance(client, &escrow)?;
     ensure!(held == units, "the escrow holds {held} instead of {units}");
@@ -306,7 +306,7 @@ fn four_validators_move_xor_to_ethereum_and_back() -> Result<()> {
                 revision: REVISION,
             }),
         )?;
-        on_every_peer(&network, open, |client| check_locked(client, 0))?;
+        on_every_peer(&network, open, |client| check_locked(client, NETWORK, 0))?;
 
         // Taira to Ethereum.
         let sent = u128::from(SENT) * XOR;
@@ -329,7 +329,7 @@ fn four_validators_move_xor_to_ethereum_and_back() -> Result<()> {
             destination_word: deployment.destination_word(),
         };
         on_every_peer(&network, locked, |client| {
-            check_locked(client, sent)?;
+            check_locked(client, NETWORK, sent)?;
             ensure!(balance(client, &ALICE_ID)? == alice - sent);
             let page = native_read::read(client, routes::OUTBOUND_BY_NONCE, |bounded| {
                 bounded.sccp().outbound(NETWORK, REVISION, 0, 16)
@@ -401,7 +401,7 @@ fn four_validators_move_xor_to_ethereum_and_back() -> Result<()> {
         let claimed = client.client().get_sumeragi_status()?.committed_height;
         let fee = SccpParametersV1::taira_default().inbound_self_claim_fee;
         let check_released = |client: &Client| -> Result<()> {
-            check_locked(client, sent - returned)?;
+            check_locked(client, NETWORK, sent - returned)?;
             ensure!(balance(client, &recipient_id)? == returned - fee);
             // Alice's account is also the fee sink of this network.
             ensure!(balance(client, &ALICE_ID)? == alice - sent + fee);

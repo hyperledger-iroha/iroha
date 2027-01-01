@@ -92,6 +92,14 @@ pub(in crate::light_client) fn fixtures() -> Vec<SccpLcAdvanceV1> {
         SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 { steps: vec![] }),
         SccpLcAdvanceV1::Ton(TonLcAdvanceV1 { hops: vec![] }),
         SccpLcAdvanceV1::TonTestnet(TonLcAdvanceV1 { hops: vec![] }),
+        SccpLcAdvanceV1::Solana(crate::solana::proof::SolanaLcAdvanceV1 {
+            seconds: 600,
+            attestation: crate::solana::attestation::SolanaAttestationV1 {
+                generation: 3,
+                signers: 7,
+                signature: [9; 96],
+            },
+        }),
         SccpLcAdvanceV1::Backfill {
             segment: SccpLcSegmentV1::Ethereum(EthereumHeaderSegmentV1 {
                 headers: vec![vec![1, 2, 3], vec![]],

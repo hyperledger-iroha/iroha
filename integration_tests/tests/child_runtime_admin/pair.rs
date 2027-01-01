@@ -2,8 +2,10 @@
 
 use super::*;
 use iroha_core::{
-    fastpq::FastpqSourceOpeningBuildLimits,
-    state::{State, StorageReadOnly as _, WorldReadOnly as _, prove_axt_transfers_for_testing},
+    fastpq::{
+        AxtIssuanceTermsV1, AxtUnsignedIssuanceV1, encode_axt_issuance_v1, prepare_axt_issuance_v1,
+    },
+    state::{State, StorageReadOnly as _, WorldReadOnly as _},
 };
 use iroha_data_model::{
     ValidationFail,
@@ -13,10 +15,10 @@ use iroha_data_model::{
     fastpq::TransferTranscript,
     isi::space_directory::PublishSpaceDirectoryManifest,
     nexus::{
-        AssetPermissionManifest, AxtAnchoredSpendV1, AxtHandleIssuerContextV1,
-        AxtSourceTransferReplayKeyV1, MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1, ManifestVersion,
-        UniversalAccountId,
+        AssetPermissionManifest, AxtAnchoredSpendV1, AxtDescriptor, AxtSourceTransferReplayKeyV1,
+        GroupBinding, HandleBudget, ManifestVersion, UniversalAccountId,
     },
+    smart_contract::ContractArtifactId,
     transaction::error::TransactionRejectionReason,
 };
 use iroha_executor_data_model::permission::{
@@ -154,73 +156,49 @@ fn transfer(network: &Network, owner: &KeyPair) -> Result<Source> {
     source.ok_or_else(|| eyre!("no certified source input"))
 }
 
+/// The three operator steps: export from a replayed store, prove without a key, then sign.
+/// Each step sees only the file that the previous one encoded.
 fn prove(
     state: &State,
     deployment: &Deployment,
     source: &Source,
     manifest_root: [u8; 32],
 ) -> Result<Vec<AxtAnchoredSpendV1>> {
-    let limits = FastpqSourceOpeningBuildLimits {
-        max_ordinary_writes: 1_024,
-        max_ordinary_write_bytes: 1 << 20,
-        max_executed_entries: 16,
-        max_statements: 16,
-        manifest_decode: norito::DecodeLimits::new(1_024, 32_768, 65_536, 524_288, 32),
-    };
-    let (anchor, receipt, evidence) = state.axt_transfer_evidence_v1(
-        source.height,
-        0,
-        source.call,
-        limits,
-        source.height,
-        source
-            .height
-            .checked_mul(MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1)
-            .ok_or_else(|| eyre!("source read budget overflow"))?,
-    )?;
-    ensure!(anchor.network_id == *state.network_id_ref() && anchor.dataspace_id == home());
-    let world = state.world_view();
-    let policy = world
-        .axt_policies()
-        .get(&home())
-        .copied()
-        .ok_or_else(|| eyre!("issuer policy absent"))?;
-    ensure!(policy.manifest_root == manifest_root && policy.target_lane == anchor.lane_id);
-    let counter = world
-        .axt_handle_counters()
-        .get(&home())
-        .copied()
-        .ok_or_else(|| eyre!("issuer counter absent"))?;
-    ensure!(counter.next() == 1 && counter.authorization_generation() == policy.active_handle_era);
-    let context = AxtHandleIssuerContextV1 {
-        network_id: anchor.network_id,
-        asset_dsid: home(),
-        asset_definition_incarnation: world
-            .axt_asset_incarnations()
-            .get(&principal()?)
-            .copied()
-            .ok_or_else(|| eyre!("missing principal incarnation"))?,
-        issuer: uaid(),
-        issuer_manifest_root: manifest_root,
-        code_root: deployment.code_hash().into(),
-        abi_version: 1,
-        abi_hash: deployment.abi_hash(),
-    };
-    drop(world);
-    // Authorize a bounded interval from the certified timestamp in real ledger slots.
-    let expiry =
-        (source.timestamp_ms + 3_600_000) / state.nexus_snapshot().axt.slot_length_ms.get();
-    let spends = prove_axt_transfers_for_testing(
-        &issuer(),
-        anchor,
-        receipt,
-        &evidence,
-        &source.transcripts,
-        LABEL,
-        context,
-        counter.authorization_generation(),
-        expiry,
+    let target = ContractArtifactId::new(home(), deployment.code_hash());
+    let bundle = state.axt_issuance_bundle_v1(source.height, 0, source.call, &target)?;
+    let authority = &bundle.authority;
+    ensure!(bundle.source.transcripts == source.transcripts);
+    ensure!(
+        authority.context.issuer == uaid()
+            && authority.context.issuer_manifest_root == manifest_root
+            && authority.context.abi_hash == deployment.abi_hash()
+            && authority.issuer_public_key == *issuer().public_key()
+            && authority.source_dataspace == LABEL
+            && authority.next_handle_counter == 1
     );
+    let terms = AxtIssuanceTermsV1 {
+        descriptor: AxtDescriptor {
+            dsids: vec![home()],
+            touches: Vec::new(),
+        },
+        budget: HandleBudget {
+            remaining: 10_u64.into(),
+            per_use: Some(5_u64.into()),
+        },
+        group_binding: GroupBinding {
+            composability_group_id: b"settlement".to_vec(),
+            epoch_id: 1,
+        },
+        first_handle_counter: None,
+        // Authorize a bounded interval from the certified timestamp in real ledger slots.
+        expiry_slot: (source.timestamp_ms + 3_600_000) / authority.slot_length_ms,
+        max_clock_skew_ms: None,
+    };
+    let exported = encode_axt_issuance_v1(&bundle)?;
+    let unsigned = prepare_axt_issuance_v1(norito::decode_canonical(&exported)?, terms)?.prove()?;
+    let proved = encode_axt_issuance_v1(&unsigned)?;
+    let unsigned: AxtUnsignedIssuanceV1 = norito::decode_canonical(&proved)?;
+    let spends = unsigned.verify()?.sign(&issuer())?;
     ensure!(spends.len() == 2);
     Ok(spends)
 }

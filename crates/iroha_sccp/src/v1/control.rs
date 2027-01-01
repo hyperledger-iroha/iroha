@@ -143,7 +143,8 @@ pub fn check_control_constraints(leaf: &ControlLeafV1) -> Result<(), ControlLeaf
     }
 }
 
-/// Whether `target` is a profile a revision-5 control can address: Ethereum, BSC or TON.
+/// Whether `target` is a profile a revision-5 control can address: Ethereum, BSC, TON or
+/// Solana.
 ///
 /// Taira has no lane to itself. The TRON profile was removed from the first release: its
 /// tag `0x43` is unassigned and every decoder rejects it (`specs/sccp.md` §2.1).
@@ -155,6 +156,7 @@ const fn is_control_target(target: SccpNetworkV1) -> bool {
             | SccpNetworkV1::TonMainnet
             | SccpNetworkV1::TonTestnet
             | SccpNetworkV1::TonTestnetKusd
+            | SccpNetworkV1::SolanaMainnet
     )
 }
 
@@ -670,10 +672,12 @@ mod tests {
             }
         }
         // Four spec examples, then two (revision, nonce) pairs and six pause states per target.
-        assert_eq!(
-            checked,
-            4 + crate::v1::network::EXTERNAL_NETWORKS.len() * 2 * 6
-        );
+        // Solana's control leaves are in `solana_v1.json`.
+        let targets = crate::v1::network::EXTERNAL_NETWORKS
+            .into_iter()
+            .filter(|network| !network.is_attested())
+            .count();
+        assert_eq!(checked, 4 + targets * 2 * 6);
     }
 
     /// The `rejected` rows: Taira's recording answer and, where the fields still have a

@@ -1535,6 +1535,9 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
             entries.push(("ext_out_body", hex(&body)));
             entries.push(("normalized", transfer_normalized(&TON_MINTER, &payload)));
         }
+        SccpNetworkV1::SolanaMainnet => {
+            unreachable!("a Solana record is no log; see `solana_v1.json`")
+        }
         SccpNetworkV1::SoraTaira => unreachable!("Taira is no inbound source"),
     }
     obj(entries)
@@ -1594,7 +1597,14 @@ fn native_transfer_event_fixture() -> Value {
         ),
         (
             "transfers",
-            Value::Array(EXTERNAL_NETWORKS.into_iter().map(transfer_vector).collect()),
+            Value::Array(
+                EXTERNAL_NETWORKS
+                    .into_iter()
+                    // The records of an attested network are in `solana_v1.json`.
+                    .filter(|network| !network.is_attested())
+                    .map(transfer_vector)
+                    .collect(),
+            ),
         ),
         (
             "voids",

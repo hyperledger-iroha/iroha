@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 48 changed files and three additions
+[The delta](source-delta.json) binds 50 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -14,6 +14,8 @@ membership alone cannot establish which providers reached a binary.
 The workspace now uses a local Apple Blocks dependency for Metal.
 That patch and the lockfile edits to the CLI, Core and adoption importer leave the
 211-package proof dependency closure unchanged.
+The package optimization overrides apply to development and test builds.
+They leave the release and deploy profiles used for timing unchanged.
 
 The transport dependency on `aes-gcm` uses its built-in AES provider only
 with `iroha_crypto/p2p-accel`. That provider enables the defaults of the
@@ -37,6 +39,10 @@ Taira plan identifiers. Neither those identifiers nor the newly exported
 charged Merkle tree occur in a vote or registration frame.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
+The bounded prefix helper still debits one field. The exact-copy helpers
+for bulk readers leave the positional ballot decoder unchanged. The
+parallel hash module leaves the single network marker check and its
+diagnostic unchanged.
 
 The signed transaction and its payload each borrow one record decoder.
 The decoder retains the layout and reads the current budget layers for
@@ -46,6 +52,10 @@ must consume its entire field. The payload still binds the attachment
 descriptor after the final extent check. These changes preserve the four
 envelope fields, nine payload fields and their order. A shared thread-local
 lookup supplies no evidence about the size of native thread storage.
+Reusing a prepared intent or a prior signature check during block
+admission leaves the signed registration frame and its witness unchanged.
+The economic draw-request lapse uses tag 9 in the lifecycle receipt.
+It carries one body and leaves the seal and vote encodings unchanged.
 
 The instruction pair reads the outer name field, the UTF-8 name and
 the framed payload field in order. Its byte vector still charges a
@@ -152,9 +162,12 @@ The crypto crate now exposes file custody and message authentication
 helpers. Only crate tests record the cleared session key on drop. Direct
 registration uses none of these paths. Its witness encoding, field lengths
 and charges are unchanged.
-It also exports batch checks for BLS committees and Ed25519 signatures, which
-may use helper threads. Only SCCP proof verification calls them. A direct
-registration still checks its one witness on the calling thread.
+SCCP proof verification uses batch checks for BLS committees and Ed25519
+signatures, which may use helper threads. Solana attestations use a
+separate aggregate check for committed committee keys. Solana address
+validation also uses a separate point check. Direct registration
+still checks its one witness on the calling thread. The SCCP wallet and
+RPC dependency changes leave the proof dependency closure unchanged.
 
 For a single Ed25519 witness the unmetered compact root encoder can reuse
 a successful length for a 32-byte key. The cache retains a length only.

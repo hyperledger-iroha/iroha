@@ -376,6 +376,7 @@ def callSites : List String := [
 def stateWriters : List String := [
   "proposal.rs::try_prepare | _ = &mut Core.safety;",
   "propose.rs::propose | Core.build = move _;",
+  "propose.rs::aim_proposal | Core.build = move _;",
   "propose.rs::request_build | Core.build = move _;",
   "propose.rs::request_build | Core.fresh_build = move _;",
   "propose.rs::request_build | Core.fresh_build = move _;",

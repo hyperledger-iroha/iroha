@@ -16,6 +16,13 @@ fn captured_roots() -> Roots {
         CertifiedTestChain::start(config).unwrap()
     })
 }
+/// Check the live captures in the pool the transaction executes in.
+fn validate(tx: &StateTransaction<'_, '_>) -> Result<(), native_amx_capture::Error> {
+    native_amx_capture::validate_persistence(
+        &*tx.world,
+        tx.pipeline_ivm_prepared_cache.execution_budget(),
+    )
+}
 fn header(chain: &CertifiedTestChain, time_ms: u64) -> BlockHeader {
     BlockHeader::new(
         std::num::NonZeroU64::new(chain.height() + 1).unwrap(),
@@ -125,7 +132,7 @@ fn selected_amx_begin_and_expiry_writer_refusals_leave_original_rows_and_capture
         .1
         .clone();
     assert_eq!(capture.tx, id);
-    native_amx_capture::validate_persistence(&*tx.world).unwrap();
+    validate(&tx).unwrap();
     let due = transaction.deadline + 1;
     assert!(
         super::super::super::captured::expire_with(&mut tx, id, due, 3_001, |_| Err(
@@ -601,7 +608,7 @@ fn selected_amx_restore_and_shared_cohorts_refuse_missing_or_substituted_origina
     assert_eq!(roots.global.commit_at(3_500, vec![signed]), vec![true]);
     let mut block = roots.global.state().block(header(&roots.global, 4_000));
     let mut tx = block.transaction();
-    native_amx_capture::validate_persistence(&*tx.world).unwrap();
+    validate(&tx).unwrap();
     let captures: Vec<_> = tx
         .world
         .runtime_amx_captures
@@ -609,7 +616,7 @@ fn selected_amx_restore_and_shared_cohorts_refuse_missing_or_substituted_origina
         .map(|(id, record)| (*id, record.clone()))
         .collect();
     tx.world.runtime_amx_captures.remove(captures[0].0);
-    assert!(native_amx_capture::validate_persistence(&*tx.world).is_err());
+    assert!(validate(&tx).is_err());
     assert!(native_amx_capture::guard_global_handoff(&mut tx, FIRST).is_err());
     tx.world
         .runtime_amx_captures
@@ -632,7 +639,7 @@ fn selected_amx_restore_and_shared_cohorts_refuse_missing_or_substituted_origina
     )
     .unwrap();
     tx.world.runtime_amx_captures.insert(captures[1].0, wrong);
-    assert!(native_amx_capture::validate_persistence(&*tx.world).is_err());
+    assert!(validate(&tx).is_err());
     assert!(native_amx_capture::guard_global_handoff(&mut tx, FIRST).is_err());
     assert_eq!(tx.world.sumeragi_amx(), &before);
 }
@@ -682,7 +689,7 @@ fn selected_native_amx_capture_does_not_retain_an_unrelated_ivm_host_profile() {
         None
     );
     *tx.world.runtime_selection.get_mut() = after;
-    native_amx_capture::validate_persistence(&*tx.world).unwrap();
+    validate(&tx).unwrap();
     super::super::super::captured::expire_with(
         &mut tx,
         transaction.id().unwrap(),

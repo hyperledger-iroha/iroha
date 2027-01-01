@@ -20,7 +20,7 @@ and native-certificate calldata against the current Rust verifier.
 
 | File | Content |
 |---|---|
-| `payload_v1.json` | All five profiles, eight directions, amount/codec bounds and malformed payload refusals. |
+| `payload_v1.json` | All seven profiles, twelve directions, amount/codec bounds and malformed payload refusals. |
 | `commitment_tree_v1.json` | 512 mixed transfer and 199-byte control leaves, exact preimages, every path for 1–17 and 512 leaves, and node/leaf/index/count/path confusion refusals. |
 | `history_v1.json` | 40 history leaves, every prefix root, right-bagged peaks and paths. |
 | `evm_calldata_v1.json` | Genuine BLS certificates, exact committee handoff, direct/historical/stored-checkpoint proofs, current calldata and views, source logs and malformed burn/void calldata. |

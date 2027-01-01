@@ -59,6 +59,7 @@ pub enum SolanaAttestedV1 {
 /// One member's signature over the requested statement.
 #[derive(
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
@@ -77,7 +78,7 @@ pub struct SolanaShareV1 {
 mod address_text {
     use norito::json::{Error, Parser, write_json_string};
 
-    use crate::solana::{address, attestation::SolanaAttestationV1};
+    use crate::solana::address;
 
     pub fn serialize(value: &[u8; 32], out: &mut String) {
         write_json_string(&address::encode(value), out);
@@ -92,7 +93,7 @@ mod address_text {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solana::address;
+    use crate::solana::{address, attestation::SolanaAttestationV1};
 
     #[test]
     fn requests_round_trip_in_both_encodings() {
@@ -128,7 +129,7 @@ mod tests {
         let record = SolanaAttestedV1::Record(SolanaSourceProofV1 {
             program: [4; 32],
             record: vec![1, 2, 3],
-            attestation: attestation.clone(),
+            attestation,
         });
         let clock = SolanaAttestedV1::Clock(SolanaLcAdvanceV1 {
             seconds: 600,

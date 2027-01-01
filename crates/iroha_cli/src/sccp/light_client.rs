@@ -90,16 +90,23 @@ pub(super) fn resolve_profiles(
 ) -> Result<SccpChainProfilesV1> {
     let catalog = SccpLcProfileCatalogV1::compiled();
     eyre::ensure!(
-        rows.len() == SCCP_LC_PROFILE_NETWORKS_V1.len(),
-        "capabilities must name all {} light-client profiles",
-        SCCP_LC_PROFILE_NETWORKS_V1.len()
+        rows.iter()
+            .all(|row| SCCP_LC_PROFILE_NETWORKS_V1.contains(&row.network)),
+        "capabilities name a light-client profile of an unknown network"
     );
     let mut active = catalog.genesis();
     for network in SCCP_LC_PROFILE_NETWORKS_V1 {
         let mut matching = rows.iter().filter(|row| row.network == network);
-        let row = matching
-            .next()
-            .ok_or_else(|| eyre!("missing {} active profile", network.profile_key()))?;
+        let Some(row) = matching.next() else {
+            // An attested network has no profile until the first one is activated. The policy
+            // hash below still covers a row that was left out.
+            eyre::ensure!(
+                network.is_attested(),
+                "missing {} active profile",
+                network.profile_key()
+            );
+            continue;
+        };
         eyre::ensure!(matching.next().is_none(), "duplicate active profile");
         active = active.with(
             network,
@@ -179,6 +186,7 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
     let heights = backfill_range(args.first_height, args.checkpoint_height, maximum)?;
     let rpc = super::evm::connect_chain_config(&context.sccp_config()?, &args.rpc_url, network)?;
     let now = super::wall_clock_ms();
+    let replay = view.replay()?;
     let advance = iroha_sccp_rpc::builders::build_verified(
         rpc.transport().endpoints(),
         || {
@@ -193,7 +201,7 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
             };
             backfill_bytes(segment)
         },
-        |advance| view.replay().advance(advance, now).map(|_| ()),
+        |advance| replay.clone().advance(advance, now).map(|_| ()),
     )?;
     context.finish(vec![InstructionBox::from(AdvanceSccpLightClientV1 {
         network,

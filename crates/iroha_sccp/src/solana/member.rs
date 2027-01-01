@@ -2,7 +2,8 @@
 //!
 //! The member signs only what it read itself. Reads are limited, because anyone may ask and
 //! every read costs calls to the operator's endpoints. What has been read never changes: records
-//! are immutable and the finalized clock never goes back.
+//! are immutable and the finalized clock never goes back. Every asker has its own limit, so one of
+//! them cannot use up the reads of another.
 
 use core::fmt;
 use std::{
@@ -24,6 +25,9 @@ use crate::v1::committee::KEY_LEN;
 const REMEMBERED: usize = 1_024;
 /// How long a member refuses an account that it could not read, without asking again.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a clock answers for the times before it. Then the member reads it again, because
+/// [`CLOCK_WINDOW_SECONDS`] counts from the present clock.
+const CLOCK_FRESH: Duration = Duration::from_secs(60);
 /// How far behind the finalized clock a clock statement may be. Every earlier time is true as
 /// well, so without a limit anyone could ask for millions of different statements.
 const CLOCK_WINDOW_SECONDS: u64 = 2 * 60 * 60;
@@ -32,13 +36,17 @@ const READS_PER_WINDOW: usize = 20;
 /// The window of [`READS_PER_WINDOW`].
 const READ_WINDOW: Duration = Duration::from_secs(1);
 
-/// Who asks. Each has its own limit of reads, so that useless requests of the public cannot stop
-/// the members from answering each other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Who asks. Each has its own limit of reads. So useless requests of the public stop neither the
+/// node's own duty nor the answers to other members, and a faulty member stops only itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SolanaAskerV1 {
+    /// The node itself, for its light-client duty.
+    Own,
     /// Anyone, through the public route.
     Public,
-    /// Another node, which has already read the same account itself.
+    /// The member of the current committee with this consensus key.
+    Member([u8; KEY_LEN]),
+    /// The other registered nodes, together.
     Peer,
 }
 
@@ -152,23 +160,19 @@ struct Memory {
     unread: BTreeMap<[u8; 32], (Instant, String)>,
     clock: u64,
     clock_read: Option<Instant>,
-    public_reads: VecDeque<Instant>,
-    peer_reads: VecDeque<Instant>,
+    clock_unread: Option<(Instant, String)>,
+    /// Starts of the reads within the last [`READ_WINDOW`].
+    reads: BTreeMap<SolanaAskerV1, VecDeque<Instant>>,
 }
 
 impl Memory {
     /// Count a read that starts at `now`, or refuse it.
     fn admit(&mut self, asker: SolanaAskerV1, now: Instant) -> Result<(), SolanaMemberError> {
-        let reads = match asker {
-            SolanaAskerV1::Public => &mut self.public_reads,
-            SolanaAskerV1::Peer => &mut self.peer_reads,
-        };
-        while reads
-            .front()
-            .is_some_and(|start| now.saturating_duration_since(*start) >= READ_WINDOW)
-        {
-            reads.pop_front();
-        }
+        self.reads.retain(|_, reads| {
+            reads.retain(|start| now.saturating_duration_since(*start) < READ_WINDOW);
+            !reads.is_empty()
+        });
+        let reads = self.reads.entry(asker).or_default();
         if reads.len() >= READS_PER_WINDOW {
             return Err(SolanaMemberError::Busy);
         }
@@ -221,6 +225,11 @@ impl<R: SolanaReads> SolanaMemberV1<R> {
             key,
             memory: Mutex::default(),
         })
+    }
+
+    /// Where this member reads Solana.
+    pub const fn reads(&self) -> &R {
+        &self.reads
     }
 
     /// Read what `request` names and return the statement about it. Blocks on the endpoints.
@@ -338,8 +347,8 @@ impl<R: SolanaReads> SolanaMemberV1<R> {
         }
     }
 
-    /// The newest finalized clock that this member knows. It reads again only when that is before
-    /// `needed`, and at most once in [`RETRY_AFTER`].
+    /// The newest finalized clock that this member knows. It reads again when that is before
+    /// `needed` or older than [`CLOCK_FRESH`], and at most once in [`RETRY_AFTER`].
     fn clock(
         &self,
         needed: u64,
@@ -348,22 +357,33 @@ impl<R: SolanaReads> SolanaMemberV1<R> {
     ) -> Result<u64, SolanaMemberError> {
         {
             let mut memory = self.memory();
-            let read_just_now = memory
-                .clock_read
-                .is_some_and(|read| now.saturating_duration_since(read) < RETRY_AFTER);
-            if memory.clock >= needed || read_just_now {
+            let within = |at: Instant, time| now.saturating_duration_since(at) < time;
+            if memory.clock_read.is_some_and(|read| {
+                within(read, RETRY_AFTER) || (memory.clock >= needed && within(read, CLOCK_FRESH))
+            }) {
                 return Ok(memory.clock);
+            }
+            if let Some((since, reason)) = &memory.clock_unread
+                && within(*since, RETRY_AFTER)
+            {
+                return Err(SolanaMemberError::Unread(reason.clone()));
             }
             memory.admit(asker, now)?;
         }
-        let seconds = self
-            .reads
-            .clock_seconds()
-            .map_err(SolanaMemberError::Unread)?;
+        let answer = self.reads.clock_seconds();
         let mut memory = self.memory();
-        memory.clock = memory.clock.max(seconds);
-        memory.clock_read = Some(now);
-        Ok(memory.clock)
+        match answer {
+            Ok(seconds) => {
+                memory.clock = memory.clock.max(seconds);
+                memory.clock_read = Some(now);
+                memory.clock_unread = None;
+                Ok(memory.clock)
+            }
+            Err(reason) => {
+                memory.clock_unread = Some((now, reason.clone()));
+                Err(SolanaMemberError::Unread(reason))
+            }
+        }
     }
 }
 
@@ -416,7 +436,8 @@ mod tests {
     /// Answers from fields that a test changes, and counts the reads.
     struct Chain {
         account: RefCell<Result<SolanaAccountV1, String>>,
-        clock: Cell<u64>,
+        /// `None` while the endpoints give no clock.
+        clock: Cell<Option<u64>>,
         reads: Cell<usize>,
     }
 
@@ -424,7 +445,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 account: RefCell::new(Ok(record(DEPLOYMENT.program, DEPLOYMENT.route))),
-                clock: Cell::new(1_200),
+                clock: Cell::new(Some(1_200)),
                 reads: Cell::new(0),
             }
         }
@@ -438,7 +459,7 @@ mod tests {
 
         fn clock_seconds(&self) -> Result<u64, String> {
             self.reads.set(self.reads.get() + 1);
-            Ok(self.clock.get())
+            self.clock.get().ok_or_else(|| "no clock".to_owned())
         }
     }
 
@@ -460,7 +481,7 @@ mod tests {
         let mut pairs: Vec<_> = (0_u8..4)
             .map(|index| KeyPair::from_seed(vec![b'm', index], Algorithm::BlsNormal))
             .collect();
-        pairs.sort_by_key(|pair| key(pair));
+        pairs.sort_by_key(key);
         pairs
     }
 
@@ -594,7 +615,7 @@ mod tests {
         *chain.account.borrow_mut() = Err("not there".to_owned());
         let member = member(&chain);
         let start = Instant::now();
-        let ask = |after| member.statement(&view(&[]), &RECORD, PUBLIC, start + after);
+        let ask = |after: Duration| member.statement(&view(&[]), &RECORD, PUBLIC, start + after);
         let unread = Err(SolanaMemberError::Unread("not there".to_owned()));
         assert_eq!(ask(Duration::ZERO), unread);
         *chain.account.borrow_mut() = Ok(record(DEPLOYMENT.program, DEPLOYMENT.route));
@@ -612,7 +633,7 @@ mod tests {
         let chain = Chain::new();
         let member = member(&chain);
         let start = Instant::now();
-        let ask = |seconds, after| {
+        let ask = |seconds, after: Duration| {
             let request = SolanaAttestationRequestV1::Clock { seconds };
             member
                 .statement(&view(&[]), &request, PUBLIC, start + after)
@@ -628,17 +649,47 @@ mod tests {
         assert_eq!(ask(2_400, now), not_yet);
         assert_eq!(chain.reads.get(), 1, "one read answers all of them");
         // An endpoint that falls behind does not take back what was finalized.
-        chain.clock.set(1_000);
+        chain.clock.set(Some(1_000));
         assert_eq!(ask(1_800, RETRY_AFTER), not_yet);
         assert_eq!(chain.reads.get(), 2);
-        chain.clock.set(1_800);
+        chain.clock.set(Some(1_800));
         assert_eq!(ask(1_800, 2 * RETRY_AFTER).ok(), CONTEXT.clock(1_800));
+    }
+
+    #[test]
+    fn a_failed_clock_read_waits_too_and_an_old_clock_is_read_again() {
+        let chain = Chain::new();
+        chain.clock.set(None);
+        let member = member(&chain);
+        let start = Instant::now();
+        let ask = |seconds, after: Duration| {
+            let request = SolanaAttestationRequestV1::Clock { seconds };
+            member
+                .statement(&view(&[]), &request, PUBLIC, start + after)
+                .map(drop)
+        };
+        let unread = Err(SolanaMemberError::Unread("no clock".to_owned()));
+        assert_eq!(ask(600, Duration::ZERO), unread);
+        chain.clock.set(Some(1_200));
+        assert_eq!(ask(600, RETRY_AFTER / 2), unread);
+        assert_eq!(chain.reads.get(), 1);
+        assert_eq!(ask(600, RETRY_AFTER), Ok(()));
+        // Within a minute the known clock answers. Later the window counts from the present one.
+        let finalized = 1_800 + CLOCK_WINDOW_SECONDS;
+        chain.clock.set(Some(finalized));
+        assert_eq!(ask(600, CLOCK_FRESH), Ok(()));
+        assert_eq!(chain.reads.get(), 2);
+        assert_eq!(
+            ask(600, RETRY_AFTER + CLOCK_FRESH),
+            Err(SolanaMemberError::TooOld { finalized })
+        );
+        assert_eq!(chain.reads.get(), 3);
     }
 
     #[test]
     fn old_clocks_are_not_signed() {
         let chain = Chain::new();
-        chain.clock.set(60_000 + CLOCK_WINDOW_SECONDS);
+        chain.clock.set(Some(60_000 + CLOCK_WINDOW_SECONDS));
         let member = member(&chain);
         let ask = |seconds| {
             let request = SolanaAttestationRequestV1::Clock { seconds };
@@ -658,7 +709,7 @@ mod tests {
         let chain = Chain::new();
         let member = member(&chain);
         let start = Instant::now();
-        let ask = |index: u8, asker, after| {
+        let ask = |index: u8, asker, after: Duration| {
             let request = SolanaAttestationRequestV1::Record {
                 address: [index; 32],
             };
@@ -670,8 +721,17 @@ mod tests {
         }
         assert_eq!(ask(20, PUBLIC, now), Err(SolanaMemberError::Busy));
         assert!(ask(3, PUBLIC, now).is_ok(), "known records stay free");
-        assert!(ask(20, SolanaAskerV1::Peer, now).is_ok());
-        assert!(ask(21, PUBLIC, READ_WINDOW).is_ok());
+        for (index, asker) in [
+            (20, SolanaAskerV1::Own),
+            (21, SolanaAskerV1::Peer),
+            (22, SolanaAskerV1::Member([1; KEY_LEN])),
+            (23, SolanaAskerV1::Member([2; KEY_LEN])),
+        ] {
+            assert!(ask(index, asker, now).is_ok(), "{asker:?} has its own");
+        }
+        assert_eq!(member.memory().reads.len(), 5);
+        assert!(ask(24, PUBLIC, READ_WINDOW).is_ok());
+        assert_eq!(member.memory().reads.len(), 1, "the others start anew");
     }
 
     #[test]

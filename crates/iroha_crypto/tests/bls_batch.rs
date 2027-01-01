@@ -6,9 +6,9 @@ use iroha_crypto::{
     BlsSmallPublicKey, KeyGenOption, KeyPair, bls_normal_aggregate_signatures,
     bls_normal_pop_prove, bls_normal_verify_aggregate_multi_message,
     bls_normal_verify_aggregate_same_message, bls_normal_verify_batch_deterministic,
-    bls_normal_verify_preaggregated_same_message, bls_small_pop_prove,
-    bls_small_verify_aggregate_multi_message, bls_small_verify_aggregate_same_message,
-    bls_small_verify_batch_deterministic,
+    bls_normal_verify_committed_same_message, bls_normal_verify_preaggregated_same_message,
+    bls_small_pop_prove, bls_small_verify_aggregate_multi_message,
+    bls_small_verify_aggregate_same_message, bls_small_verify_batch_deterministic,
 };
 use w3f_bls::serialize::SerializableToBytes as _;
 fn bls_normal_keypair() -> (BlsNormalPublicKey, BlsNormalPrivateKey) {
@@ -130,6 +130,24 @@ fn bls_normal_preaggregated_same_message_roundtrip() {
         bls_normal_aggregate_signatures(&[]).is_err(),
         "empty aggregate must be rejected"
     );
+}
+#[test]
+fn bls_normal_committed_same_message_checks_keys_and_message() {
+    let members = [bls_normal_keypair(), bls_normal_keypair()];
+    let message = b"committed-message";
+    let [first, second] = members
+        .each_ref()
+        .map(|(_, secret)| bls_normal_sign(message, secret));
+    let aggregate = bls_normal_aggregate_signatures(&[&first, &second]).expect("an aggregate");
+    let [first, second] = members.each_ref().map(|(public, _)| public.to_bytes());
+    let keys: [&[u8]; 2] = [&first, &second];
+    bls_normal_verify_committed_same_message(message, &aggregate, &keys)
+        .expect("both members signed");
+    let refused: [&[&[u8]]; 3] = [&keys[..1], &[], &[keys[0], keys[0]]];
+    for keys in refused {
+        assert!(bls_normal_verify_committed_same_message(message, &aggregate, keys).is_err());
+    }
+    assert!(bls_normal_verify_committed_same_message(b"other", &aggregate, &keys).is_err());
 }
 #[test]
 fn bls_normal_same_message_rejects_duplicate_public_keys() {

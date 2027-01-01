@@ -104,12 +104,12 @@ fn prepare(matched: &MatchedReplay<'_>, height: u64, file: &str) -> Result<Prepa
     {
         return Err("Taira checkpoint replay tip or configured genesis mismatch".into());
     }
+    let checkpoint = build_taira_checkpoint(&view, height).map_err(|error| error.to_string())?;
     let boundary = matched
         .state
         .kura()
         .taira_encoding_boundary()
         .ok_or("missing Taira archive boundary")?;
-    let checkpoint = build_taira_checkpoint(&view, height).map_err(|error| error.to_string())?;
     let bytes = checkpoint
         .encode_canonical()
         .map_err(|error| error.to_string())?;

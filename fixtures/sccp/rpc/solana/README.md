@@ -11,3 +11,16 @@ for that run only.
 `US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx` does not exist. `owner` burned with nonce 0.
 
 `crates/iroha_sccp_rpc/src/solana.rs` tests its reader and its address derivation against them.
+
+`transactions_v1.json` holds 11 signed transactions that the same program accepted in a second run,
+each with its blockhash and the values that formed it. `payer` and `holder` have the seeds
+SHA-256(`sccp local validator payer`) and SHA-256(`sccp local validator holder`), as in
+`contracts/solana/sccp/local_validator.py`. The three `submit, new keys` rows and its two parts send
+the certificate `buffered` through a buffer. The tests of `crates/iroha_sccp_wallet/src/pure/solana.rs`
+build the same transactions.
+
+`history_v1.json` holds what an endpoint answers about the route and the buffer of a third run of
+the same program: `getSignaturesForAddress` for both, and `getTransaction` (`json`) for every
+transaction in them, without the fields that no reader uses. `certificates` are the certificates in
+the program's own logs of that run, newest first. `crates/iroha_sccp_rpc/src/solana/history.rs` has
+to find the same ones in the instructions.

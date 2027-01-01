@@ -98,7 +98,8 @@ const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
 const TON_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
-const EXTERNAL: [SccpNetworkV1; 5] = [ETH, BSC, TON, TON_TEST, TON_KUSD];
+const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaMainnet;
+const EXTERNAL: [SccpNetworkV1; 6] = [ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA];
 const ACTIVATIONS: [SccpRouteActivationV1; 5] = [
     SccpRouteActivationV1::Staged,
     SccpRouteActivationV1::Bidirectional,

@@ -3710,13 +3710,8 @@ pub(crate) mod valid {
         dataspace: DataSpaceId,
         lane: LaneId,
     ) -> BlockValidationError {
-        if matches!(
-            error,
-            fastpq_prover::Error::LocalAllocationUnavailable { .. }
-        ) {
-            return BlockValidationError::ExecutionDeferred(
-                ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-            );
+        if let Some(deferred) = crate::execution_attempt::fastpq_deferral(error) {
+            return BlockValidationError::ExecutionDeferred(deferred);
         }
         BlockValidationError::AxtEnvelopeValidationFailed(AxtEnvelopeValidationDetails {
             message: format!("{context}: {error}"),
@@ -4545,6 +4540,13 @@ pub(crate) mod valid {
         /// Detach the private owner just before the certificate-only move or retirement.
         pub(crate) fn take_sealed_result(&mut self) -> Option<ResultHandle> {
             self.sealed_wire.as_mut()?.1.take()
+        }
+
+        /// Share the measurement and the result of this execution's seal.
+        #[cfg(test)]
+        pub(crate) fn sealed_result(&self) -> Option<((u64, iroha_crypto::Hash), ResultHandle)> {
+            let (identity, image) = self.sealed_wire.as_ref()?;
+            Some((*identity, image.clone()?))
         }
 
         /// Observe whether the original mutation-invalidated attachment survived.
@@ -5621,6 +5623,10 @@ pub(crate) mod valid {
                 return WithEvents::new(Err((Box::new(block), Box::new(error))));
             }
             state_block.stage_payment_digests(payment_digests);
+            // The seal compares this exact buffer, so an early body may lend its bytes.
+            let signed_source = amx_legs
+                .as_ref()
+                .and_then(|legs| legs.proposal_wire_owner());
             let tx_start = Instant::now();
             let sealed_wire = match Self::execute_and_record_canonical_outputs_in_context(
                 proposal,
@@ -5641,6 +5647,15 @@ pub(crate) mod valid {
             };
             // Keep the attachment immutable until it moves into ValidBlock.
             let block = block;
+            // Every byte except the certificate is now fixed. Storing it early changes no
+            // verdict, and an execution that is refused below leaves only unindexed bytes.
+            if let Some((identity, Some(image))) = &sealed_wire
+                && let Some(source) = signed_source
+            {
+                state_block
+                    .kura_handle()
+                    .begin_early_body(&block, *identity, image, source);
+            }
             if let Some(timings) = timings.as_deref_mut() {
                 timings.execution_tx_ms = to_ms(tx_start.elapsed());
             }

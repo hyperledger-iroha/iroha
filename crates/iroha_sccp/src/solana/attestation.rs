@@ -65,6 +65,7 @@ impl std::error::Error for SolanaAttestationError {}
 /// One aggregate signature of exactly `n − f` members over the same statement.
 #[derive(
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,

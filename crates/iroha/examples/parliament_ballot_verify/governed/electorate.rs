@@ -662,12 +662,18 @@ mod tests {
             attempt_state_digest: Digest512::new([2; 64]),
             board: None,
         };
-        assert_eq!(rehearsal_item(&receipt, attempt, true).unwrap(), receipt.item);
+        assert_eq!(
+            rehearsal_item(&receipt, attempt, true).unwrap(),
+            receipt.item
+        );
         assert!(rehearsal_item(&receipt, attempt, false).is_err());
         let foreign = GovernanceAttemptId::new([3; 32]);
         assert!(rehearsal_item(&receipt, foreign, true).is_err());
         receipt.status = GovernanceAttemptStatusV1::Rejected;
-        for item in [Item::RejectExhausted { slot: 7 }, Item::LapseRequest { body }] {
+        for item in [
+            Item::RejectExhausted { slot: 7 },
+            Item::LapseRequest { body },
+        ] {
             receipt.item = item;
             assert_eq!(
                 rehearsal_item(&receipt, attempt, true)

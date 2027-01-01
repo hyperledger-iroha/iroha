@@ -66,10 +66,23 @@ def decideBounce (e : Env P) (s : State P) (n r q : Nat) : Decision :=
   else if (rev s n t).any Rev.forged then .refuse .policy
   else .bounce t q
 
-/-- The first tenth of the cap is available before the liability-clock grace expires. -/
+/-- `risk::enroll`: when a message proven now is released without the early restriction. -/
+def unlockAt (s : State P) (n : Nat) : Nat := s.clock + if attested n then attestedDelay else s.grace
+
+/-- `risk::permits_on`. The first tenth of the cap is available before the liability-clock grace
+expires. An attested event releases nothing before its delay and at most a tenth of the cap after
+it, because a false one cannot be proven later. -/
 def releaseAllowed (s : State P) (i n r cap q : Nat) : Bool :=
   (s.unlock i).any fun unlock =>
-    decide (s.released (n, r) + q ≤ if unlock ≤ s.clock then cap else cap / 10)
+    if attested n then decide (unlock ≤ s.clock ∧ s.released (n, r) + q ≤ cap / 10)
+    else decide (s.released (n, r) + q ≤ if unlock ≤ s.clock then cap else cap / 10)
+
+theorem attested_release {s : State P} {i n r cap q : Nat} (hn : attested n = true)
+    (h : releaseAllowed s i n r cap q = true) :
+    ∃ unlock, s.unlock i = some unlock ∧ unlock ≤ s.clock ∧ s.released (n, r) + q ≤ cap / 10 := by
+  obtain ⟨unlock, hu, hp⟩ := (Option.any_eq_true ..).1 h
+  simp only [hn, if_true, decide_eq_true_eq] at hp
+  exact ⟨unlock, hu, hp⟩
 
 /-- `settle_inbound` up to its effect. -/
 def decideInbound (e : Env P) (s : State P) (l : Ledger) (i : Nat) : Decision :=

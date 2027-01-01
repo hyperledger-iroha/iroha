@@ -78,7 +78,7 @@ impl Fixture {
         FIXTURE
             .get_or_init(|| {
                 let recipe =
-                    iroha_core::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1()
+                    iroha_core::runtime::catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()
                         .expect("compiled recipe");
                 let custody = fixture_ballot_custody();
                 let court = AccountId::new(key(103, Algorithm::Ed25519).public_key().clone());
