@@ -662,8 +662,16 @@ async fn open_mirrored_stream(
     Ok((stream, first, second))
 }
 
-#[tokio::test]
-async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+#[test]
+fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(taikai_two_operators_recover_from_surviving_custody_after_ingress_loss),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        check_surviving_custody,
+    )
+}
+
+async fn check_surviving_custody() -> Result<()> {
     let Some(network) =
         start_network_async_or_skip(streaming_network()?, "taikai_two_operators").await?
     else {
@@ -933,8 +941,16 @@ async fn check_paid_pin_restart() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+#[test]
+fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(taikai_full_spool_retries_the_same_fragment_after_finalized_expiry),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        check_full_spool_retry,
+    )
+}
+
+async fn check_full_spool_retry() -> Result<()> {
     // One short data shard, two parity shards, one staging extent and
     // four blocks for the directory, completion and publication markers.
     const ONE_TICKET: i64 = 48 * 1024;
@@ -1002,7 +1018,11 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
                     "{reason}"
                 );
                 for path in previous.iter().flat_map(|(_, receipt)| paths(receipt)) {
-                    assert!(path.try_exists()?, "lost before finality: {path:?}");
+                    assert!(
+                        path.try_exists()?,
+                        "lost before finality: {}",
+                        path.display()
+                    );
                 }
             }
             let client = network.client();
@@ -1022,13 +1042,21 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
             }
             let (signed, receipt, _) = confirm_live_fragment(&network, fragment).await?;
             for path in paths(&receipt) {
-                assert!(path.try_exists()?, "missing live ticket: {path:?}");
+                assert!(
+                    path.try_exists()?,
+                    "missing live ticket: {}",
+                    path.display()
+                );
             }
             live.push((signed, receipt));
         }
         for (expired, receipt) in &previous {
             for path in paths(receipt) {
-                assert!(!path.try_exists()?, "expired ticket remains: {path:?}");
+                assert!(
+                    !path.try_exists()?,
+                    "expired ticket remains: {}",
+                    path.display()
+                );
             }
             // Expiry retires local media custody while preserving the signed history.
             let rejected = post_ingest(&network, expired).await?;
