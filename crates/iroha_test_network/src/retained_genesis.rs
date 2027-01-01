@@ -225,8 +225,15 @@ impl RetainedGenesis {
             original.0.encode_wire()? == self.originals.signed_wire,
             "native admission changed the retained signed original"
         );
+        // Validators refuse a genesis without outputs. A retained original that has them is
+        // offered unchanged; a resultless proposal is offered with the outputs derived above.
+        let offered = if original.0.has_results() {
+            original
+        } else {
+            GenesisBlock(executed)
+        };
         Ok(ValidatedNetworkGenesis::new(
-            original,
+            offered,
             hashes,
             Some(self.manifest.clone()),
             &profile,
@@ -495,9 +502,11 @@ mod tests {
     {
         let (generated, originals, mut owners) = retained_fixture();
         owners.reverse();
-        let signatures = originals.signed_wire.clone();
+        let founded_wire = generated.genesis().0.encode_wire()?;
         let signs_before = config::genesis_signing_count();
         let input = RetainedNetworkGenesis::new(originals.clone(), owners)?;
+        let proposal = input.genesis.block().0;
+        assert!(proposal.is_resultless_proposal());
         let expected_roster = genesis_committee_peers(input.genesis.validated.block())?;
         let network =
             crate::tests::build_with_isolated_permit(recipe_with_same_runtime(&generated, input));
@@ -514,7 +523,12 @@ mod tests {
             expected_roster
         );
         for _ in 0..2 {
-            assert_eq!(network.genesis().0.encode_wire()?, signatures);
+            // Validators refuse a genesis without outputs: they receive the same signed
+            // proposal with its derived outputs, while custody keeps the original bytes.
+            let offered = network.genesis().0;
+            assert!(offered.has_results());
+            assert!(proposal.checked_resultless_proposal_eq(&offered)?);
+            assert_eq!(offered.encode_wire()?, founded_wire);
             let returned = network.native_genesis_provisioning_bundle()?;
             assert_eq!(returned.signed_wire, originals.signed_wire);
             assert_eq!(returned.manifest_json, originals.manifest_json);
@@ -526,7 +540,7 @@ mod tests {
             .enable_all()
             .build()?;
         let prepared = runtime.block_on(PreparedPeerGenesis::prepare(network.genesis()))?;
-        assert_eq!(prepared.bytes.as_ref(), originals.signed_wire.as_slice());
+        assert_eq!(prepared.bytes.as_ref(), founded_wire.as_slice());
         let layers = network
             .config_layers()
             .map(Cow::into_owned)
@@ -539,7 +553,7 @@ mod tests {
                 1,
             ))?;
             let first = peer.dir.join("run-1-genesis.nrt");
-            assert_eq!(fs::read(&first)?, originals.signed_wire);
+            assert_eq!(fs::read(&first)?, founded_wire);
             let retained_path = peer.restart_genesis_file(false).expect("restart original");
             assert_eq!(retained_path, first);
             runtime.block_on(peer.write_run_config(
@@ -548,7 +562,7 @@ mod tests {
                 Some(&retained_path),
                 2,
             ))?;
-            assert_eq!(fs::read(&retained_path)?, originals.signed_wire);
+            assert_eq!(fs::read(&retained_path)?, founded_wire);
             assert!(!peer.dir.join("run-2-genesis.nrt").exists());
             assert!(!peer.is_running());
         }

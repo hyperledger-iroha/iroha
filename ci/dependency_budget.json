@@ -836,7 +836,7 @@
     "schema_version": 1
   },
   "baseline": {
-    "manifest_fingerprint": "sha256:a4ddc2e62ec51cbf8696345bc65a4521338b019dcce2b40276bc9fe4e309f654",
+    "manifest_fingerprint": "sha256:781503e657ba47ed59e79348da3f5808b5241915d45c2e745e6287d8b3d3a41d",
     "refresh_command": "python3 scripts/check_dependency_budget.py --config ci/dependency_budget.json --write-baseline"
   },
   "denied_required_packages": [
@@ -863,15 +863,15 @@
     "iroha-cli-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1201,
-        "declared_external_dependency_edges": 672,
-        "declared_external_packages": 152,
+        "declared_dependency_edges": 1206,
+        "declared_external_dependency_edges": 675,
+        "declared_external_packages": 153,
         "declared_local_packages": 104,
         "declared_path_packages": 5,
         "declared_workspace_packages": 99,
-        "required_dependency_edges": 1023,
-        "required_external_dependency_edges": 531,
-        "required_external_packages": 110,
+        "required_dependency_edges": 1028,
+        "required_external_dependency_edges": 534,
+        "required_external_packages": 111,
         "required_local_packages": 97,
         "required_path_packages": 3,
         "required_workspace_packages": 94
@@ -883,18 +883,18 @@
     "iroha-data-model-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 287,
-        "declared_external_dependency_edges": 213,
-        "declared_external_packages": 95,
-        "declared_local_packages": 34,
+        "declared_dependency_edges": 293,
+        "declared_external_dependency_edges": 218,
+        "declared_external_packages": 99,
+        "declared_local_packages": 35,
         "declared_path_packages": 2,
-        "declared_workspace_packages": 32,
-        "required_dependency_edges": 216,
-        "required_external_dependency_edges": 149,
-        "required_external_packages": 62,
-        "required_local_packages": 30,
+        "declared_workspace_packages": 33,
+        "required_dependency_edges": 221,
+        "required_external_dependency_edges": 153,
+        "required_external_packages": 66,
+        "required_local_packages": 31,
         "required_path_packages": 2,
-        "required_workspace_packages": 28
+        "required_workspace_packages": 29
       },
       "roots": [
         "iroha_data_model"
@@ -903,18 +903,18 @@
     "iroha-model-base-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 183,
-        "declared_external_dependency_edges": 145,
-        "declared_external_packages": 82,
-        "declared_local_packages": 25,
+        "declared_dependency_edges": 189,
+        "declared_external_dependency_edges": 150,
+        "declared_external_packages": 86,
+        "declared_local_packages": 26,
         "declared_path_packages": 1,
-        "declared_workspace_packages": 24,
-        "required_dependency_edges": 122,
-        "required_external_dependency_edges": 91,
-        "required_external_packages": 47,
-        "required_local_packages": 21,
+        "declared_workspace_packages": 25,
+        "required_dependency_edges": 127,
+        "required_external_dependency_edges": 95,
+        "required_external_packages": 51,
+        "required_local_packages": 22,
         "required_path_packages": 1,
-        "required_workspace_packages": 20
+        "required_workspace_packages": 21
       },
       "roots": [
         "iroha_model_base"
@@ -923,18 +923,18 @@
     "iroha-sdk-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 422,
-        "declared_external_dependency_edges": 282,
-        "declared_external_packages": 115,
-        "declared_local_packages": 45,
+        "declared_dependency_edges": 428,
+        "declared_external_dependency_edges": 287,
+        "declared_external_packages": 119,
+        "declared_local_packages": 46,
         "declared_path_packages": 2,
-        "declared_workspace_packages": 43,
-        "required_dependency_edges": 321,
-        "required_external_dependency_edges": 196,
-        "required_external_packages": 76,
-        "required_local_packages": 40,
+        "declared_workspace_packages": 44,
+        "required_dependency_edges": 326,
+        "required_external_dependency_edges": 200,
+        "required_external_packages": 80,
+        "required_local_packages": 41,
         "required_path_packages": 2,
-        "required_workspace_packages": 38
+        "required_workspace_packages": 39
       },
       "roots": [
         "iroha"
@@ -943,15 +943,15 @@
     "iroha3d-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1199,
-        "declared_external_dependency_edges": 682,
-        "declared_external_packages": 160,
+        "declared_dependency_edges": 1202,
+        "declared_external_dependency_edges": 684,
+        "declared_external_packages": 161,
         "declared_local_packages": 101,
         "declared_path_packages": 5,
         "declared_workspace_packages": 96,
-        "required_dependency_edges": 988,
-        "required_external_dependency_edges": 534,
-        "required_external_packages": 119,
+        "required_dependency_edges": 991,
+        "required_external_dependency_edges": 536,
+        "required_external_packages": 120,
         "required_local_packages": 91,
         "required_path_packages": 3,
         "required_workspace_packages": 88
@@ -963,15 +963,15 @@
     "workspace-all-targets": {
       "include_root_dev_dependencies": true,
       "limits": {
-        "declared_dependency_edges": 2403,
-        "declared_external_dependency_edges": 1240,
-        "declared_external_packages": 201,
+        "declared_dependency_edges": 2408,
+        "declared_external_dependency_edges": 1243,
+        "declared_external_packages": 202,
         "declared_local_packages": 152,
         "declared_path_packages": 5,
         "declared_workspace_packages": 147,
-        "required_dependency_edges": 2195,
-        "required_external_dependency_edges": 1083,
-        "required_external_packages": 162,
+        "required_dependency_edges": 2200,
+        "required_external_dependency_edges": 1086,
+        "required_external_packages": 163,
         "required_local_packages": 150,
         "required_path_packages": 3,
         "required_workspace_packages": 147

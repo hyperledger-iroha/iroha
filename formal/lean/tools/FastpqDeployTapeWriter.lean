@@ -16,7 +16,7 @@ allocations, and the transport policy and Kura I/O to the same file. -/
 -- Rust: crates/iroha_core/src/query/native_context_archive/fastpq_source.rs::let projection = SourceRef {
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(crate) fn admit_quantity_archive(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::impl AdmittedQuantityArchive {
--- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn checked_entry<'a>(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/original_rows.rs::pub(super) fn checked_entry(
 -- Rust: crates/norito/src/core.rs::impl EntryCount {
 -- Rust: crates/norito/src/core.rs::pub fn write_element_sequence<T, I>(
 namespace Fastpq.Security.DeployTapeWriter

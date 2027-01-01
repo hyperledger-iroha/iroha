@@ -310,6 +310,7 @@ fn actual_certified_final_tip_replay_recreates_tapes_without_successor() {
         history_checkpoint_cache_capacity: defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
         block_hash_history_bytes: defaults::kura::BLOCK_HASH_HISTORY_BYTES,
         transaction_history_bytes: defaults::kura::TRANSACTION_HISTORY_BYTES,
+        resident_block_bytes: defaults::kura::RESIDENT_BLOCK_BYTES,
         membership_storage: defaults::kura::MEMBERSHIP_STORAGE_POLICY,
         fastpq_artifacts: defaults::kura::FASTPQ_ARTIFACT_POLICY,
         debug_output_new_blocks: false,

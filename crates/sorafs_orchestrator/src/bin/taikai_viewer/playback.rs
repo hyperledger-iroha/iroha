@@ -3,7 +3,11 @@
 //! The caller pins the publisher and stream-opening transaction independently of the media.
 //! This consumer does not attest payment, replication or the current on-chain authority state.
 
-use super::{ParsedArgs, SegmentInput, StagedOutput, read_bounded_regular_file};
+use super::{
+    ParsedArgs, SegmentInput, StagedOutput,
+    hls::{self, Media, Presentation, Rendition, Slot},
+    read_bounded_regular_file,
+};
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     account::AccountId,
@@ -17,15 +21,15 @@ use iroha_data_model::{
         TaikaiTrackMetadata,
     },
 };
-use sorafs_car::verifier::VerifiedCanonicalCarV1;
+use sorafs_car::taikai_publication::{MAX_INIT_SEGMENT_BYTES, META_TAIKAI_INIT_SEGMENT};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
     num::NonZeroUsize,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Track = (TaikaiEventId, TaikaiStreamId, TaikaiRenditionId);
 
 #[derive(Default)]
@@ -66,8 +70,45 @@ impl Options {
         if self.output.is_some() && !signed {
             return Err("HLS playback requires a pinned publisher and stream transaction".into());
         }
-        if self.output.is_none() && (!self.initializers.is_empty() || self.live_window.is_some()) {
-            return Err("--init and --live-window require --hls-out".into());
+        if self.output.is_none() && !self.initializers.is_empty() {
+            return Err("--init requires --hls-out".into());
+        }
+        let remote = !args.remote.operators.is_empty();
+        if remote {
+            if !signed || self.output.is_none() {
+                return Err(
+                    "--operator requires --publisher-key, --stream-transaction-hash and --hls-out"
+                        .into(),
+                );
+            }
+            if !args.segments.is_empty() || self.da_chunk_size.is_some() {
+                return Err("--segment and --da-chunk-size describe local files and cannot be combined with --operator".into());
+            }
+        } else if args.remote.recording || args.remote.exit_after_idle.is_some() {
+            return Err("--recording and --exit-after-idle require --operator".into());
+        }
+        if self.live_window.is_some() && (!remote || args.remote.recording) {
+            return Err("--live-window requires --operator and excludes --recording".into());
+        }
+        if args.remote.recording && args.remote.exit_after_idle.is_some() {
+            return Err("--exit-after-idle applies to live playback only".into());
+        }
+        if args.remote.allow_gaps && !args.remote.recording {
+            return Err("--allow-gaps requires --recording".into());
+        }
+        // Players start three fragments before the end. The upper bound keeps the state small.
+        if self
+            .live_window
+            .is_some_and(|window| !(3..=300).contains(&window.get()))
+        {
+            return Err("--live-window must be between 3 and 300 fragments".into());
+        }
+        if args
+            .remote
+            .exit_after_idle
+            .is_some_and(|idle| idle > std::time::Duration::from_secs(86_400))
+        {
+            return Err("--exit-after-idle must not exceed 86400 seconds".into());
         }
         if signed
             && (args.rebuffer_events != 0
@@ -128,6 +169,52 @@ impl Options {
         }
         Ok(Some(manifest))
     }
+
+    /// The initialization segment of a fragment. The signed envelope carries it. A pinned
+    /// `--init` file supplies one that the publisher left out, and checks one that is there.
+    pub(super) fn initializer<'a>(
+        &self,
+        envelope: &'a TaikaiSegmentEnvelopeV1,
+    ) -> Result<Cow<'a, [u8]>> {
+        let id = envelope.rendition_id.to_string();
+        let pinned = self.initializers.get(&id);
+        if let Some(init) = signed_init(&envelope.metadata)? {
+            if pinned.is_some_and(|(digest, _)| blake3::hash(init).as_bytes() != digest) {
+                return Err(format!(
+                    "the signed CMAF initializer of `{id}` differs from its --init pin"
+                )
+                .into());
+            }
+            return Ok(Cow::Borrowed(init));
+        }
+        let (digest, path) = pinned.ok_or_else(|| {
+            format!("`{id}` was published without --init-segment; add --init {id}=BLAKE3_HEX=PATH")
+        })?;
+        let init = read_bounded_regular_file(path, "CMAF initializer", 8 * 1024 * 1024)?;
+        if init.is_empty() || blake3::hash(&init).as_bytes() != digest {
+            return Err("CMAF initializer differs from pinned digest".into());
+        }
+        Ok(Cow::Owned(init))
+    }
+}
+
+fn signed_init(metadata: &ExtraMetadata) -> Result<Option<&[u8]>> {
+    let mut entries = metadata
+        .items
+        .iter()
+        .filter(|entry| entry.key == META_TAIKAI_INIT_SEGMENT);
+    let Some(entry) = entries.next() else {
+        return Ok(None);
+    };
+    if entries.next().is_some()
+        || entry.visibility != MetadataVisibility::Public
+        || !matches!(entry.encryption, MetadataEncryption::None)
+        || entry.value.is_empty()
+        || entry.value.len() > MAX_INIT_SEGMENT_BYTES
+    {
+        return Err("the envelope carries an invalid CMAF initializer".into());
+    }
+    Ok(Some(&entry.value))
 }
 
 fn bound_stream(metadata: &ExtraMetadata, stream: &TaikaiStreamBindingV1) -> bool {
@@ -144,7 +231,7 @@ fn bound_stream(metadata: &ExtraMetadata, stream: &TaikaiStreamBindingV1) -> boo
         && entry.value == stream.transaction_hash.to_string().as_bytes()
 }
 
-fn authenticate_bytes(
+pub(super) fn authenticate_bytes(
     envelope: &TaikaiSegmentEnvelopeV1,
     manifest_bytes: &[u8],
     ssm_bytes: &[u8],
@@ -187,41 +274,53 @@ fn authenticate_bytes(
     Ok(manifest)
 }
 
+/// Local fragments in presentation order.
 #[derive(Default)]
 pub(super) struct Timeline {
-    tracks: BTreeMap<Track, Rendition>,
+    tracks: BTreeMap<Track, Recorded>,
 }
 
-struct Rendition {
+struct Recorded {
     track: TaikaiTrackMetadata,
+    codec: Option<String>,
     fragments: BTreeMap<u64, Fragment>,
+    inits: BTreeMap<String, Vec<u8>>,
 }
 
 struct Fragment {
     start: u64,
     end: u64,
-    bytes: u64,
-    uri: String,
-    media: Option<StagedOutput>,
+    media: Option<(Media, StagedOutput)>,
+}
+
+/// Facts of a finished recording.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Recording {
+    pub(super) slots: u64,
+    pub(super) max_skew_micros: u64,
 }
 
 impl Timeline {
+    /// Add one verified payload and stage it if there is an output directory.
     pub(super) fn push(
         &mut self,
         envelope: &TaikaiSegmentEnvelopeV1,
-        car: &VerifiedCanonicalCarV1<'_>,
-        output: Option<&Path>,
+        payload: &[u8],
+        digest: blake3::Hash,
+        options: &Options,
     ) -> Result<()> {
         let key = (
             envelope.event_id.clone(),
             envelope.stream_id.clone(),
             envelope.rendition_id.clone(),
         );
-        let rendition = self.tracks.entry(key).or_insert_with(|| Rendition {
+        let recorded = self.tracks.entry(key).or_insert_with(|| Recorded {
             track: envelope.track.clone(),
+            codec: None,
             fragments: BTreeMap::new(),
+            inits: BTreeMap::new(),
         });
-        if rendition.track != envelope.track {
+        if recorded.track != envelope.track {
             return Err("rendition metadata changed without a new rendition identity".into());
         }
         let sequence = envelope.segment_sequence;
@@ -229,210 +328,141 @@ impl Timeline {
         let end = start
             .checked_add(u64::from(envelope.segment_duration.as_micros()))
             .ok_or("Taikai presentation interval overflow")?;
-        let uri = format!(
-            "media-{}-{sequence}-{}.m4s",
-            blake3::hash(envelope.rendition_id.as_name().as_ref().as_bytes()),
-            car.payload_digest()
-        );
-        let media = output
-            .map(|directory| {
-                StagedOutput::from_reader(
-                    &directory.join(&uri),
-                    "CMAF fragment",
-                    car.payload_reader(),
-                )
+        let media = options
+            .output
+            .as_deref()
+            .map(|directory| -> Result<_> {
+                let id = envelope.rendition_id.to_string();
+                let init = options.initializer(envelope)?;
+                let (media, codec) = hls::describe(&id, sequence, start, &init, payload, digest);
+                recorded.codec = recorded.codec.take().or(codec);
+                recorded
+                    .inits
+                    .entry(media.init.clone())
+                    .or_insert_with(|| init.into_owned());
+                let path = directory.join(&media.uri);
+                let staged = StagedOutput::prepare_public(&path, "CMAF fragment", payload)?;
+                Ok((media, staged))
             })
             .transpose()?;
-        let fragment = Fragment {
-            start,
-            end,
-            uri,
-            media,
-            bytes: car.stats().payload_bytes,
-        };
-        if rendition.fragments.insert(sequence, fragment).is_some() {
+        let fragment = Fragment { start, end, media };
+        if recorded.fragments.insert(sequence, fragment).is_some() {
             return Err("duplicate Taikai segment identity".into());
         }
         Ok(())
     }
 
-    /// Archives require complete contiguous sequences. A live refresh advertises only
-    /// the latest common suffix after a gap, so every selected rendition can switch
-    /// at the same boundary and no missing fragment is silently relabelled.
-    pub(super) fn finish(self, options: &Options, staged: &mut Vec<StagedOutput>) -> Result<usize> {
-        let mut gaps = 0;
-        for rendition in self.tracks.values() {
-            let mut prev: Option<(u64, u64)> = None;
-            for (&sequence, fragment) in &rendition.fragments {
-                if let Some((previous, end)) = prev {
+    /// Check that every rendition is contiguous and, with an output directory, write one
+    /// complete presentation in which all renditions cover the same slots. `allow_gaps`
+    /// lists a missing fragment as a gap instead of failing.
+    pub(super) fn finish(
+        self,
+        options: &Options,
+        allow_gaps: bool,
+        staged: &mut Vec<StagedOutput>,
+    ) -> Result<Recording> {
+        for recorded in self.tracks.values() {
+            let mut previous: Option<(u64, u64)> = None;
+            for (&sequence, fragment) in &recorded.fragments {
+                if let Some((last, end)) = previous {
                     if fragment.start < end {
                         return Err("Taikai presentation intervals overlap or regress".into());
                     }
-                    if sequence - previous != 1 || fragment.start != end {
-                        if options.live_window.is_none() {
-                            return Err("Taikai archive has a sequence or presentation gap; repair the missing segment before playback".into());
-                        }
-                        gaps += 1;
+                    let follows = sequence - last == 1;
+                    if !follows && !allow_gaps || follows && fragment.start != end {
+                        return Err("Taikai recording has a sequence or presentation gap; repair the missing segment before playback".into());
                     }
                 }
-                prev = Some((sequence, fragment.end));
+                previous = Some((sequence, fragment.end));
             }
         }
         let Some(output) = options.output.as_deref() else {
-            return Ok(gaps);
+            return Ok(Recording::default());
         };
-        let ((event, stream, _), reference) = self
+        let ((event, stream, _), _) = self
             .tracks
             .first_key_value()
             .ok_or("empty Taikai presentation")?;
-        let mut common: BTreeSet<u64> = reference.fragments.keys().copied().collect();
-        for ((e, s, _), rendition) in &self.tracks {
-            if e != event || s != stream || rendition.track.kind == TaikaiTrackKind::Data {
+        let mut spans = BTreeMap::new();
+        for ((e, s, _), recorded) in &self.tracks {
+            if e != event || s != stream || recorded.track.kind == TaikaiTrackKind::Data {
                 return Err("HLS output requires a single audio/video stream".into());
             }
-            common.retain(|seq| rendition.fragments.contains_key(seq));
-            if options.live_window.is_none() && common.len() != rendition.fragments.len() {
-                return Err("archive renditions do not cover the same sequence range".into());
-            }
-        }
-        if options.live_window.is_none() && common.len() != reference.fragments.len() {
-            return Err("archive renditions do not cover the same sequence range".into());
-        }
-        if options.initializers.len() != self.tracks.len() {
-            return Err("provide one trusted --init for every HLS rendition".into());
-        }
-        let last = *common
-            .last()
-            .ok_or("HLS renditions have no complete segment in common")?;
-        let mut first = last;
-        let mut discontinuity = false;
-        for &sequence in common.iter().rev().skip(1) {
-            if sequence + 1 != first
-                || reference.fragments[&sequence].end != reference.fragments[&first].start
-            {
-                discontinuity = true;
-                break;
-            }
-            if options
-                .live_window
-                .is_some_and(|limit| last - first >= limit.get() as u64 - 1)
-            {
-                break;
-            }
-            first = sequence;
-        }
-        for sequence in first..=last {
-            let slot = &reference.fragments[&sequence];
-            for rendition in self.tracks.values() {
-                let other = &rendition.fragments[&sequence];
-                if (slot.start, slot.end) != (other.start, other.end) {
+            for (&sequence, fragment) in &recorded.fragments {
+                let span = (fragment.start, fragment.end);
+                if *spans.entry(sequence).or_insert(span) != span {
                     return Err("HLS rendition timestamps do not align for switching".into());
                 }
             }
         }
-        let mut audio = Vec::new();
-        let mut video = Vec::new();
-        let mut lists = Vec::new();
-        for ((_, _, id), mut rendition) in self.tracks {
-            let (expected, init_path) = options
-                .initializers
-                .get(&id.to_string())
-                .ok_or("missing trusted rendition initializer")?;
-            let init = read_bounded_regular_file(init_path, "CMAF initializer", 8 * 1024 * 1024)?;
-            if init.is_empty() || blake3::hash(&init).as_bytes() != expected {
-                return Err("CMAF initializer differs from pinned digest".into());
+        if !allow_gaps
+            && self
+                .tracks
+                .values()
+                .any(|recorded| recorded.fragments.len() != spans.len())
+        {
+            return Err("recorded renditions do not cover the same sequence range".into());
+        }
+        let mut slots = hls::contiguous_slots(&spans)?;
+        let mut renditions = BTreeMap::new();
+        let mut inits = BTreeSet::new();
+        for ((_, _, id), recorded) in self.tracks {
+            let id = id.to_string();
+            let mut previous: Option<Media> = None;
+            let mut fragments = recorded.fragments;
+            for slot in &mut slots {
+                let Some(fragment) = fragments.remove(&slot.sequence) else {
+                    continue;
+                };
+                let (media, output) = fragment.media.ok_or("missing verified CMAF output")?;
+                slot.discontinuity |= previous
+                    .as_ref()
+                    .is_some_and(|previous| hls::restarts(previous, &media));
+                previous = Some(media.clone());
+                slot.media.insert(id.clone(), media);
+                staged.push(output);
             }
-            let label = blake3::hash(id.as_name().as_ref().as_bytes());
-            let init_uri = format!("init-{label}-{}.mp4", hex::encode(expected));
-            staged.push(StagedOutput::prepare(
-                &output.join(&init_uri),
-                "CMAF initializer",
-                &init,
-            )?);
-            let mut durations = String::new();
-            let mut max_duration = 0;
-            let mut peak = u64::from(rendition.track.average_bitrate_kbps) * 1000;
-            for (_, fragment) in rendition.fragments.range_mut(first..=last) {
-                staged.push(
-                    fragment
-                        .media
-                        .take()
-                        .ok_or("missing verified CMAF output")?,
-                );
-                let duration = fragment.end - fragment.start;
-                max_duration = max_duration.max(duration);
-                peak = peak.max((fragment.bytes * 8_000_000).div_ceil(duration));
-                writeln!(
-                    durations,
-                    "#EXTINF:{}.{:06},\n{}",
-                    duration / 1_000_000,
-                    duration % 1_000_000,
-                    fragment.uri
-                )?;
+            for (uri, init) in recorded.inits {
+                if inits.insert(uri.clone()) {
+                    let path = output.join(uri);
+                    staged.push(StagedOutput::prepare_public(
+                        &path,
+                        "CMAF initializer",
+                        &init,
+                    )?);
+                }
             }
-            let mut list = format!(
-                "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{first}\n",
-                max_duration.div_ceil(1_000_000)
+            renditions.insert(
+                id,
+                Rendition {
+                    track: recorded.track,
+                    codec: recorded.codec,
+                },
             );
-            if options.live_window.is_none() {
-                list.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n");
-            }
-            if discontinuity {
-                list.push_str("#EXT-X-DISCONTINUITY\n");
-            }
-            writeln!(list, "#EXT-X-MAP:URI=\"{init_uri}\"")?;
-            list.push_str(&durations);
-            if options.live_window.is_none() {
-                list.push_str("#EXT-X-ENDLIST\n");
-            }
-            let uri = format!("track-{label}.m3u8");
-            lists.push(StagedOutput::prepare(
-                &output.join(&uri),
-                "HLS media playlist",
-                list.as_bytes(),
+        }
+        let lists = Presentation {
+            renditions: &renditions,
+            slots: &slots,
+            discontinuities: 0,
+            target_secs: slots.iter().map(hls::target_secs).max().unwrap_or(1),
+            recording: true,
+            ended: true,
+        }
+        .playlists()?;
+        for (name, text) in lists {
+            staged.push(StagedOutput::prepare_public(
+                &output.join(name),
+                "HLS playlist",
+                text.as_bytes(),
             )?);
-            if let Some(size) = rendition.track.resolution {
-                video.push((uri, peak, size));
-            } else {
-                audio.push((uri, peak));
-            }
         }
-        let mut master = "#EXTM3U\n#EXT-X-VERSION:7\n".to_string();
-        if video.is_empty() {
-            for (uri, peak) in audio {
-                writeln!(master, "#EXT-X-STREAM-INF:BANDWIDTH={peak}\n{uri}")?;
-            }
-        } else {
-            let mut audio_peak = 0;
-            for (index, (uri, peak)) in audio.iter().enumerate() {
-                let default = if index == 0 { "YES" } else { "NO" };
-                writeln!(
-                    master,
-                    "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"audio-{index}\",DEFAULT={default},AUTOSELECT=YES,URI=\"{uri}\""
-                )?;
-                audio_peak = audio_peak.max(*peak);
-            }
-            let group = if audio.is_empty() {
-                ""
-            } else {
-                ",AUDIO=\"audio\""
-            };
-            for (uri, peak, size) in video {
-                writeln!(
-                    master,
-                    "#EXT-X-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{}{group}\n{uri}",
-                    peak + audio_peak,
-                    size.width,
-                    size.height
-                )?;
-            }
-        }
-        staged.extend(lists);
-        staged.push(StagedOutput::prepare(
-            &output.join("master.m3u8"),
-            "HLS master playlist",
-            master.as_bytes(),
-        )?);
-        Ok(gaps)
+        Ok(Recording {
+            slots: slots.len() as u64,
+            max_skew_micros: slots
+                .iter()
+                .filter_map(Slot::skew_micros)
+                .max()
+                .unwrap_or(0),
+        })
     }
 }

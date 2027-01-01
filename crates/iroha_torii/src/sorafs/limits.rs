@@ -373,10 +373,13 @@ mod tests {
     #[test]
     fn quota_subject_state_is_hard_bounded() {
         let limiter = ActionLimiter::new(Duration::from_mins(1), 1).unwrap();
+        // One fixed instant: on a busy host the loop can outlast the window, and expired subjects
+        // would then leave the map before the count.
+        let now = Instant::now();
         for index in 0..MAX_QUOTA_SUBJECTS + 128 {
             let mut subject = [0_u8; 32];
             subject[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            assert!(limiter.allow(&subject));
+            assert!(limiter.allow_at(&subject, now));
         }
         assert_eq!(limiter.buckets.len(), MAX_QUOTA_SUBJECTS);
     }

@@ -4,6 +4,7 @@ import FastpqLedgerReplay
 grammar covers successful typed identity calls. Only the optional identity,
 optional authenticated alias and data returned by the read view are
 observable here. The two projections are passed to the extracted visitor.
+`history.get` returns the height by value from the newest run that holds a key.
 TODO: verify the extractor, the read view implementation, the origin of
 sealed authentication and the compiler lowering of these fragments. -/
 namespace Fastpq.Security.LedgerSource
@@ -25,7 +26,6 @@ local syntax:100 rsLedger:100 ".height" : rsLedger
 local syntax:100 rsLedger:100 ".transactions" : rsLedger
 local syntax:100 rsLedger:100 ".contains" "(" ident ")" : rsLedger
 local syntax:100 rsLedger:100 ".get" "(" ident ")" : rsLedger
-local syntax:100 rsLedger:100 ".copied" "(" ")" : rsLedger
 local syntax:100 rsLedger:100 ".filter" "(" "|" ident "|" rsLedger ")" : rsLedger
 local syntax:90 "!" rsLedger:90 : rsLedger
 local syntax:90 "*" rsLedger:90 : rsLedger
@@ -44,7 +44,6 @@ local macro_rules
   | `(ledger!{ $t:rsLedger .transactions }) => `(Tip.keys (ledger!{ $t }))
   | `(ledger!{ $t:rsLedger .contains($i:ident) }) => `(List.contains (ledger!{ $t }) $i)
   | `(ledger!{ $m:rsLedger .get($i:ident) }) => `(List.lookup $i (ledger!{ $m }))
-  | `(ledger!{ $v:rsLedger .copied() }) => `(ledger!{ $v })
   | `(ledger!{ $v:rsLedger .filter(|$i:ident| $p:rsLedger) }) =>
     `(Option.filter (fun $i => ledger!{ $p }) (ledger!{ $v }))
   | `(ledger!{ !$a:rsLedger }) => `(!(ledger!{ $a }))
@@ -85,10 +84,7 @@ def membership_at_cut (latest : Option Tip) (history : List (Hash × UInt64))
     if !undo_latest && latest .transactions .contains(key) {
         Some(latest .height)
     } else {
-        history
-            .get(key)
-            .copied()
-            .filter(|height| *height < latest .height)
+        history .get(key) .filter(|height| *height < latest .height)
     }
 }
 

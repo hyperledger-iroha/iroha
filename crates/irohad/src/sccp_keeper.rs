@@ -20,7 +20,7 @@
 //! a warning instead of being submitted. Several keepers are harmless: the advance carries the
 //! expected state hash, so only the first one moves the head and the rest fail admission
 //! instead of paying. Ethereum and BSC advances use HTTP endpoints, TON advances ADNL
-//! liteservers.
+//! liteservers. Solana's clock comes from HTTP endpoints and the committee's signatures.
 //!
 //! **Progress keepalives** (`[sccp.keeper].keepalive`, §4.7.4) run independently of
 //! remote light clients for heartbeats, reconciliation and committed scheduled Time outputs.
@@ -34,8 +34,8 @@
 //! after it. Bounded cursors visit pending generations and
 //! route revisions fairly, without cloning their histories.
 //!
-//! **Destination watch** (`[sccp.keeper].watch`) reads bounded EVM log ranges and TON
-//! transaction pages, including older-history backfill. Dense EVM pages shrink toward
+//! **Destination watch** (`[sccp.keeper].watch`) reads bounded EVM log ranges and TON and
+//! Solana transaction pages, including older-history backfill. Dense EVM pages shrink toward
 //! the edge being scanned. A generation ahead of local State schedules a bounded rescan
 //! once the local committee catches up, so it cannot hide the original rotation.
 //! Before submission the keeper checks certificates against original State and the
@@ -87,6 +87,8 @@ mod keepalive;
 mod key_store;
 #[path = "sccp_keeper/l5.rs"]
 mod l5;
+#[path = "sccp_keeper/solana.rs"]
+pub mod solana;
 #[path = "sccp_keeper/watch.rs"]
 mod watch;
 
@@ -130,6 +132,7 @@ use iroha_sccp_rpc::{
     endpoints::endpoint_seed,
     ton::LiteClient,
 };
+use iroha_torii::SolanaAttestor;
 use tokio::task::{JoinHandle, JoinSet};
 
 use self::key_store::KeyStore;
@@ -167,6 +170,7 @@ pub fn start(
     peer: &PeerId,
     config: &SccpKeeper,
     light_client_config: SccpLightClientKeeper,
+    solana_attestor: Option<Arc<SolanaAttestor>>,
     shutdown_signal: ShutdownSignal,
 ) -> Option<Child> {
     health::Health::Unconfigured(false).report();
@@ -198,6 +202,7 @@ pub fn start(
     // Seeds the starting endpoints and jitter per node, so validators sharing the compiled
     // endpoint lists spread over them.
     let seed = endpoint_seed(peer.to_string().as_bytes());
+    let solana = solana_attestor.map(|attestor| solana::source(attestor, Arc::clone(&state)));
     let host = Arc::new(NodeHost {
         state,
         queue,
@@ -205,7 +210,7 @@ pub fn start(
         l5_cursors: parking_lot::Mutex::default(),
     });
     if !config.keepalive && !config.watch {
-        return start_advances(host, light_client_config, seed, shutdown_signal);
+        return start_advances(host, light_client_config, solana, seed, shutdown_signal);
     }
     let keepalive_host = keepalive::NodeKeeper {
         host: Arc::clone(&host),
@@ -221,7 +226,7 @@ pub fn start(
         let advances = async move {
             if light_client_config.enabled {
                 let config = Arc::new(light_client_config);
-                let lanes = build(Arc::clone(&config), seed).await;
+                let lanes = build(Arc::clone(&config), solana, seed).await;
                 run(lanes, host, config, advance_shutdown).await;
             } else {
                 advance_shutdown.receive().await;
@@ -254,6 +259,7 @@ pub fn start(
 fn start_advances<H: KeeperHost>(
     host: Arc<H>,
     config: SccpLightClientKeeper,
+    solana: Option<Arc<dyn AdvanceSource>>,
     seed: u64,
     shutdown_signal: ShutdownSignal,
 ) -> Option<Child> {
@@ -263,7 +269,7 @@ fn start_advances<H: KeeperHost>(
     }
     let config = Arc::new(config);
     let task = tokio::task::spawn(async move {
-        let lanes = build(Arc::clone(&config), seed).await;
+        let lanes = build(Arc::clone(&config), solana, seed).await;
         run(lanes, host, config, shutdown_signal).await;
     });
     Some(Child::new(task, OnShutdown::Wait(SHUTDOWN_WAIT)))
@@ -476,6 +482,25 @@ fn any_route_lagging(
         .fold(false, |any, (route, cursor)| lagging(route, cursor) | any)
 }
 
+/// Whether the light client of `network` is too old to be advanced. An attested one never is: the
+/// current committee signs the next clock whatever the last one was (`specs/sccp.md` §4.13.6).
+fn needs_new_start(
+    profiles: &SccpChainProfilesV1,
+    world: &impl iroha_core::state::WorldReadOnly,
+    network: SccpNetworkV1,
+    now_ms: u64,
+) -> Result<bool, iroha_sccp::light_client::SccpLcError> {
+    if network.is_attested() {
+        return Ok(false);
+    }
+    iroha_sccp::light_client::is_aged_with_profiles(
+        profiles,
+        &WorldLightClientView(world),
+        network,
+        now_ms,
+    )
+}
+
 impl KeeperHost for NodeHost {
     fn local(&self, network: SccpNetworkV1) -> Local {
         let view = self.state.view();
@@ -490,12 +515,7 @@ impl KeeperHost for NodeHost {
             .and_then(|height| admission_profiles(world, height).ok());
         let aged = light_client.is_some()
             && profiles.as_ref().is_some_and(|profiles| {
-                iroha_sccp::light_client::is_aged_with_profiles(
-                    profiles,
-                    &WorldLightClientView(world),
-                    network,
-                    view.query_ledger_time_ms(),
-                ) == Ok(true)
+                needs_new_start(profiles, world, network, view.query_ledger_time_ms()) == Ok(true)
             });
         let l5_lagging = light_client.is_some_and(|client| {
             // An idle Taira makes no blocks, so its ledger time can stand still while the
@@ -541,15 +561,16 @@ impl KeeperHost for NodeHost {
             );
             eyre::ensure!(
                 current.frozen.is_none()
-                    && !iroha_sccp::light_client::is_aged_with_profiles(
+                    && !needs_new_start(
                         profiles,
-                        &WorldLightClientView(world),
+                        world,
                         advance.network,
                         view.query_ledger_time_ms()
                     )?,
                 "the light client now requires recovery"
             );
             let authority = AccountId::new(self.key.public_key().clone());
+            // The keeper's own watch paces its proofs.
             if let Err(error) = preverify_keeper_advance(world, &view, height, &advance, &authority)
             {
                 if !error.source_data_rejected {
@@ -1118,9 +1139,13 @@ impl Drop for Attempt<'_> {
 /// internal runtime thread and blocks until it runs, which must never happen on an async
 /// worker thread: debug builds panic there and release builds block the worker. A panic while
 /// building leaves the keeper without lanes, because the node never aborts over SCCP.
-async fn build(config: Arc<SccpLightClientKeeper>, seed: u64) -> Vec<Lane> {
+async fn build(
+    config: Arc<SccpLightClientKeeper>,
+    solana: Option<Arc<dyn AdvanceSource>>,
+    seed: u64,
+) -> Vec<Lane> {
     match join_recoverable(spawn_blocking_recoverable(move || {
-        build_lanes(&config, seed)
+        build_lanes(&config, solana.as_ref(), seed)
     }))
     .await
     {
@@ -1141,11 +1166,15 @@ async fn build(config: Arc<SccpLightClientKeeper>, seed: u64) -> Vec<Lane> {
 /// the starting endpoints, the failover jitter and the lanes' schedules.
 ///
 /// Blocks while the HTTP clients start, so async callers use [`build`].
-fn build_lanes(config: &SccpLightClientKeeper, seed: u64) -> Vec<Lane> {
+fn build_lanes(
+    config: &SccpLightClientKeeper,
+    solana: Option<&Arc<dyn AdvanceSource>>,
+    seed: u64,
+) -> Vec<Lane> {
     let mut lanes = Vec::new();
     for network in CHAINS {
         let budget = PollBudget::new();
-        match build_source(config, network, seed, &budget) {
+        match build_source(config, solana, network, seed, &budget) {
             Ok(source) => lanes.push(Lane::new(
                 network,
                 source,
@@ -1166,9 +1195,10 @@ fn build_lanes(config: &SccpLightClientKeeper, seed: u64) -> Vec<Lane> {
 }
 
 /// The advance builder of `network` over the keeper's endpoints, every transport bounded by
-/// `budget`.
+/// `budget`. The one of Solana is the node's own `solana`.
 fn build_source(
     config: &SccpLightClientKeeper,
+    solana: Option<&Arc<dyn AdvanceSource>>,
     network: SccpNetworkV1,
     seed: u64,
     budget: &PollBudget,
@@ -1199,6 +1229,7 @@ fn build_source(
                     .with_budget(budget.clone()),
             )))
         }
+        SccpNetworkV1::SolanaMainnet => Arc::clone(solana.ok_or("this node attests nothing")?),
         SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
             return Err(format!("{} is not a source chain", network.profile_key()));
         }
@@ -1815,7 +1846,7 @@ mod tests {
             ..SccpLightClientKeeper::default()
         };
         let host = Arc::new(FakeHost::default());
-        assert!(start_advances(host, config, 0, ShutdownSignal::new()).is_none());
+        assert!(start_advances(host, config, None, 0, ShutdownSignal::new()).is_none());
     }
 
     /// An empty node: committed state without SCCP and a local queue.
@@ -1854,7 +1885,16 @@ mod tests {
         assert_eq!(config.key_dir_path(), key_dir);
         let started = |config: &SccpKeeper, light_client: SccpLightClientKeeper| {
             let (state, queue) = node();
-            start(state, queue, &peer, config, light_client, shutdown.clone()).is_some()
+            start(
+                state,
+                queue,
+                &peer,
+                config,
+                light_client,
+                None,
+                shutdown.clone(),
+            )
+            .is_some()
         };
         let idle = || SccpLightClientKeeper {
             enabled: false,
@@ -1955,6 +1995,25 @@ mod tests {
             network,
             expected_state_hash: None,
             advance: advance.to_bytes().expect("bounded advance"),
+        }
+    }
+
+    #[test]
+    fn only_a_light_client_with_a_signing_set_needs_a_new_start() {
+        let world = iroha_core::state::World::default();
+        for network in ROUTES {
+            let age = needs_new_start(
+                SccpChainProfilesV1::genesis(),
+                &world.view(),
+                network,
+                u64::MAX,
+            );
+            // The others look for the signing set of their client, and there is none here.
+            assert_eq!(
+                age.ok(),
+                network.is_attested().then_some(false),
+                "{network:?}"
+            );
         }
     }
 
@@ -2201,15 +2260,45 @@ mod tests {
         assert_eq!(networks, CHAINS);
     }
 
+    /// Any source, as Solana's comes from the node and not from the configuration.
+    fn node_source() -> Option<Arc<dyn AdvanceSource>> {
+        Some(Arc::new(parking_lot::Mutex::new(EthereumBuilder::new(
+            SccpChainProfilesV1::genesis().ethereum,
+            BeaconClient::new(transport()),
+            EvmClient::new(transport()),
+        ))))
+    }
+
+    fn transport() -> HttpTransport {
+        let config = SccpLightClientKeeper::default();
+        HttpTransport::from_keeper_config(&config, HttpEndpointKind::Bsc, 1).expect("a transport")
+    }
+
+    #[tokio::test]
+    async fn a_node_without_an_attestor_keeps_the_other_chains() {
+        let lanes = build(Arc::new(SccpLightClientKeeper::default()), None, 1).await;
+        let networks: Vec<_> = lanes.iter().map(Lane::network).collect();
+        let others = CHAINS
+            .into_iter()
+            .filter(|chain| *chain != SccpNetworkV1::SolanaMainnet);
+        assert_eq!(networks, others.collect::<Vec<_>>());
+    }
+
     #[tokio::test]
     async fn the_default_keeper_builds_inside_a_current_thread_runtime() {
-        let lanes = build(Arc::new(SccpLightClientKeeper::default()), 1).await;
+        let source = tokio::task::spawn_blocking(node_source)
+            .await
+            .expect("a source");
+        let lanes = build(Arc::new(SccpLightClientKeeper::default()), source, 1).await;
         assert_default_lanes(&lanes);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_default_keeper_builds_inside_a_multi_thread_runtime() {
-        let lanes = build(Arc::new(SccpLightClientKeeper::default()), 1).await;
+        let source = tokio::task::spawn_blocking(node_source)
+            .await
+            .expect("a source");
+        let lanes = build(Arc::new(SccpLightClientKeeper::default()), source, 1).await;
         assert_default_lanes(&lanes);
         // The lanes, like the keeper task that owns them, are dropped on an async worker.
         drop(lanes);

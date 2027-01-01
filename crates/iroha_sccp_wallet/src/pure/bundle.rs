@@ -243,6 +243,11 @@ impl VerifiedMessageBundleV1 {
     pub const fn is_checkpoint(&self) -> bool {
         self.certificate.is_checkpoint()
     }
+    /// The verified certificate, for a destination that stores it before it is used.
+    #[must_use]
+    pub const fn certificate(&self) -> &VerifiedCertificateV1 {
+        &self.certificate
+    }
     /// The destination nonce whose consumed bit must be checked before submitting.
     #[must_use]
     pub fn nonce(&self) -> u64 {

@@ -1,9 +1,10 @@
 //! Source codecs for retained SCCP rows and instructions.
 //!
 //! The five-variant network is closed even inside event filters, proposal
-//! revisions and light-client bootstrap evidence. Reading a source frame
-//! cannot introduce a network that only the successor knows. Unaffected
-//! fields share their original codecs.
+//! revisions and light-client bootstrap evidence. So are the two deployments
+//! that a route could bind. Reading a source frame cannot introduce a network
+//! or a deployment that only the successor knows. Unaffected fields share
+//! their original codecs.
 
 use crate::{
     NetworkId,
@@ -11,15 +12,16 @@ use crate::{
     isi::sccp::SccpSettleInboundV1,
     sccp::{
         control::SccpTransferLeafRefV1,
-        deployment::{SccpCommitteePinV1, SccpDeploymentV1},
+        deployment::{SccpCommitteePinV1, SccpEvmDeploymentV1, SccpTonDeploymentV1},
         governance::{SccpDeploymentProgressV1, SccpSetParametersActionV1},
         inbound::{SccpInboundStatusV1, SccpSourceLocatorV1, SccpSourceProofBytesV1},
         light_client::{
             SccpLcAdvanceBytesV1, SccpLcCheckpointDataV1, SccpLcEvidenceBytesV1,
             SccpLcFreezeReasonV1, SccpLcHeadV1, SccpLcInitExpectationV1,
         },
+        native::SccpQuarantineV1,
         outbound::SccpOutboundStatusV1,
-        registry::SccpRouteRevisionV1,
+        registry::SccpRouteActivationV1,
     },
 };
 use iroha_primitives::numeric::Numeric;
@@ -210,6 +212,57 @@ pub struct SccpOutboundMessageRecordV1 {
     pub leaf: [u8; 32],
     /// Lifecycle status.
     pub status: SccpOutboundStatusV1,
+}
+
+/// Installed SccpDeploymentV1 with the original two destination families.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sccp::deployment::SccpDeploymentV1")]
+pub enum SccpDeploymentV1 {
+    /// Ethereum or BSC contract.
+    #[codec(index = 0)]
+    #[norito(rename = "evm")]
+    Evm(SccpEvmDeploymentV1),
+    /// TON Jetton master.
+    #[codec(index = 2)]
+    #[norito(rename = "ton")]
+    Ton(SccpTonDeploymentV1),
+}
+
+/// Installed SccpRouteRevisionV1 with the original two destination families.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::sccp::registry::SccpRouteRevisionV1")]
+pub struct SccpRouteRevisionV1 {
+    /// Revision number, starting at 1.
+    pub revision: u32,
+    /// Bound destination deployment.
+    pub deployment: SccpDeploymentV1,
+    /// §3.4 destination word of the deployment.
+    pub destination_word: [u8; 32],
+    /// Independently authenticated initial native committee (§4.14.3 P1–P5).
+    pub initial_committee: SccpCommitteePinV1,
+    /// Activation state.
+    pub activation: SccpRouteActivationV1,
+    /// Set by a proven frozen void (§4.16).
+    pub destination_frozen: bool,
+    /// Pause state of the latest control message (§4.14.6).
+    pub destination_paused: bool,
+    /// Next control nonce; starts at 1.
+    pub next_control_nonce: u64,
+    /// Supply cap in Taira units (equal to token units); equals the contract cap.
+    pub max_wrapped_supply: u128,
+    /// XOR locked for this revision and not yet released or refunded.
+    pub liability: u128,
+    /// Next outbound nonce; dense from 0.
+    pub next_outbound_nonce: u64,
+    /// Taira height of the enacted `RegisterRoute`.
+    pub registered_at_height: u64,
+    /// Lowest generation whose forgery still holds this revision (§4.10).
+    pub forgery_floor: u64,
+    /// Permanent Parliament quarantine, retained even after reconciliation.
+    #[norito(required)]
+    pub quarantine: Option<SccpQuarantineV1>,
+    /// Whether the revision ever left `Staged`; `RemoveStaged` requires `false`.
+    pub ever_activated: bool,
 }
 
 /// Installed SccpRouteV1 with the original five-network domain.

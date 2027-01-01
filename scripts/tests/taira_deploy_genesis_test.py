@@ -61,6 +61,10 @@ elif "seat-parliament" in args:
     assert ("--sccp-operator-public-key" in args) == operator.exists()
     if operator.exists():
         assert arg("--sccp-operator-public-key") == operator.read_text()
+    governor = Path("fhe-governor")
+    assert ("--fhe-governor-public-key" in args) == governor.exists()
+    if governor.exists():
+        assert arg("--fhe-governor-public-key") == governor.read_text()
     touch(Path("seated"))
 elif args[:2] == ["genesis", "sign"]:
     assert Path("seated").exists()
@@ -223,6 +227,13 @@ class FreshGenesisTests(unittest.TestCase):
         key = "ed0120" + "A" * 64
         (self.out / "bridge-operator").write_text(key)
         self.assertEqual(self.prepare(sccp_operator=key)["qualification_scope"], "full_inrou")
+
+    def test_fhe_governor_is_seated_beside_the_bridge_operator(self):
+        operator, governor = "ed0120" + "A" * 64, "ed0120" + "B" * 64
+        (self.out / "bridge-operator").write_text(operator)
+        (self.out / "fhe-governor").write_text(governor)
+        self.assertEqual(self.prepare(sccp_operator=operator, fhe_governor=governor)["qualification_scope"],
+                         "full_inrou")
 
     def test_ovh_slots_rebase_public_clients_without_mutating_native_bundle(self):
         (self.out / "alternate-ports").touch()

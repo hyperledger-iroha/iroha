@@ -389,13 +389,7 @@ pub fn apply_policy(policy: &ZkValidityPolicyV1, zk: &mut Zk) -> Result<(), ZkVa
         registry_max_vk_entries: confidential.registry_max_vk_entries,
         registry_max_params_entries: confidential.registry_max_params_entries,
         registry_max_delta_per_block: confidential.registry_max_delta_per_block,
-        gas: ConfidentialGas {
-            proof_base: gas.proof_base,
-            per_public_input: gas.per_public_input,
-            per_proof_byte: gas.per_proof_byte,
-            per_nullifier: gas.per_nullifier,
-            per_commitment: gas.per_commitment,
-        },
+        gas: node_gas(gas),
     };
     *zk = applied;
     Ok(())
@@ -457,6 +451,26 @@ pub fn committed(
         .get(&ZkValidityPolicyV1::parameter_id())
         .map(|custom| from_committed_payload(custom.payload()))
         .transpose()
+}
+
+fn node_gas(gas: &ZkVerificationGasV1) -> ConfidentialGas {
+    ConfidentialGas {
+        proof_base: gas.proof_base,
+        per_public_input: gas.per_public_input,
+        per_proof_byte: gas.per_proof_byte,
+        per_nullifier: gas.per_nullifier,
+        per_commitment: gas.per_commitment,
+    }
+}
+
+/// The verification gas schedule that a chain with these committed `parameters` charges. A
+/// client that holds the parameters prices a transaction with it as a validator does.
+///
+/// # Errors
+/// See [`committed`].
+pub fn committed_gas(parameters: &Parameters) -> Result<ConfidentialGas, ZkValidityPolicyError> {
+    let policy = committed(parameters)?.unwrap_or_else(ZkValidityPolicyV1::protocol_default);
+    Ok(node_gas(&policy.gas))
 }
 
 /// The ZK settings validation reads: `installed` with the committed policy of
@@ -738,6 +752,20 @@ mod tests {
         // The committed schedule is part of the returned settings; a State
         // without the policy still reads the protocol default.
         assert_ne!(first.gas.proof_base, crate::gas::DEFAULT_ZK_GAS.proof_base);
+        // A client that holds the parameters alone prices with the same schedule.
+        for parameters in [&parameters, &Parameters::default()] {
+            let block = effective_zk(default_zk_config(), parameters).gas;
+            let client = committed_gas(parameters).expect("a readable policy");
+            for rate in [
+                |gas: &ConfidentialGas| gas.proof_base,
+                |gas: &ConfidentialGas| gas.per_public_input,
+                |gas: &ConfidentialGas| gas.per_proof_byte,
+                |gas: &ConfidentialGas| gas.per_nullifier,
+                |gas: &ConfidentialGas| gas.per_commitment,
+            ] {
+                assert_eq!(rate(&client), rate(&block));
+            }
+        }
         assert_eq!(
             effective_zk(default_zk_config(), &Parameters::default())
                 .gas

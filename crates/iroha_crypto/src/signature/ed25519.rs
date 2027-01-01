@@ -11,7 +11,8 @@
 //! deterministic transcript and check subgroup membership for every commitment.
 //!
 //! Grouped evidence may build a temporary key table immediately for
-//! eight or more inputs. That table expires at the end of the run.
+//! eight or more inputs. Runs of at least 64 use wider groups and fold
+//! pairs of rows together. The key table expires at the end of the run.
 //! When a table cannot be reserved, direct arithmetic checks each equation.
 //!
 //! [RFC 8032 §5.1.7]: https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7

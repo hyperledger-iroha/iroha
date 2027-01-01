@@ -32,7 +32,6 @@ DIGEST = "ab" * 32
 DIGEST_2 = "cd" * 32
 DIGEST_3 = "ef" * 32
 DIGEST_4 = "12" * 32
-DIGEST_5 = "34" * 32
 DEPLOYMENT_ID = "governance-dag-production-a"
 ENVIRONMENT = "production"
 CHECKER = TopologyBoundChecker(
@@ -89,20 +88,11 @@ def publisher_service(*, head_age: int = 300, block_count: int = 6) -> dict:
     payload.update(
         {
             "dag_builder_daemonized": True,
-            "kubo_unixfs_profile": MODULE.KUBO_UNIXFS_PROFILE,
-            "unixfs_chunk_size_bytes": MODULE.KUBO_UNIXFS_CHUNK_SIZE_BYTES,
-            "unixfs_raw_leaves": True,
-            "unixfs_balanced_layout": True,
-            "unixfs_max_links_per_node": MODULE.KUBO_UNIXFS_MAX_LINKS_PER_NODE,
-            "cid_version": MODULE.KUBO_CID_VERSION,
-            "cid_multihash": MODULE.KUBO_CID_MULTIHASH,
-            "locally_derived_cids_verified": True,
             "signed_http_head_cas_enabled": True,
             "strong_single_etag_verified": True,
             "conditional_cas_readback_verified": True,
             "signed_head_verified": True,
             "parent_chain_verified": True,
-            "objects_pinned": True,
             "authenticated_ingress_qualified": True,
             "ingress_enforcement": MODULE.INGRESS_ENFORCEMENT,
             "replay_posture": MODULE.REPLAY_POSTURE,
@@ -110,11 +100,9 @@ def publisher_service(*, head_age: int = 300, block_count: int = 6) -> dict:
             "receiver_policy_digest_hex": DIGEST,
             "replay_namespace_digest_hex": DIGEST_2,
             "replica_set_digest_hex": DIGEST_3,
-            "kubo_ingress_binding_digest_hex": DIGEST_4,
-            "signed_head_ingress_binding_digest_hex": DIGEST_5,
+            "signed_head_ingress_binding_digest_hex": DIGEST_4,
             "public_head_cid_hex": DIGEST,
             "policy_digest_hex": DIGEST,
-            "pin_lag_seconds": 120,
             "head_age_seconds": head_age,
             "block_count": block_count,
             "block_refs": block_refs(block_count),
@@ -138,6 +126,8 @@ def mirror_datastore(*, drift: bool = False) -> dict:
             "block_lookup_verified": True,
             "node_lookup_verified": True,
             "digest_lookup_verified": True,
+            "block_bytes_lookup_verified": True,
+            "archive_chain_verified": True,
             "retention_max_entries": MODULE.MIRROR_RETENTION_MAX_ENTRIES,
             "retention_max_bytes": MODULE.MIRROR_RETENTION_MAX_BYTES,
             "exact_retained_source_suffix_verified": True,
@@ -161,10 +151,8 @@ def operator_recovery() -> dict:
             "checkpoint_recovery_verified": True,
             "derived_mirror_recovery_verified": True,
             "recovered_head_matches_public_head": True,
-            "post_loss_repair_verified": True,
-            "head_object_repaired_with_same_cid": True,
-            "block_object_repaired_with_same_cid": True,
-            "public_head_unchanged_during_repair": True,
+            "damaged_source_withdraws_readiness": True,
+            "public_head_unchanged_during_recovery": True,
             "checkpoint_digest_hex": DIGEST,
             "raw_checkpoint_included": False,
         }
@@ -219,11 +207,8 @@ def observability(*, critical: bool = False) -> dict:
             "dashboard_provisioned": True,
             "alert_rules_installed": True,
             "publication_metrics_present": True,
-            "first_full_audit_verified": True,
-            "readiness_withheld_until_full_audit": True,
-            "bounded_rotating_audit_verified": True,
-            "audit_max_entries_per_poll": MODULE.STEADY_AUDIT_MAX_ENTRIES_PER_POLL,
-            "audit_max_bytes_per_poll": MODULE.STEADY_AUDIT_MAX_BYTES_PER_POLL,
+            "readiness_withheld_until_verified": True,
+            "steady_state_audit_verified": True,
             "critical_alerts_firing": critical,
             "metrics": [
                 "sorafs_governance_dag_publish_total",
@@ -231,7 +216,6 @@ def observability(*, critical: bool = False) -> dict:
                 "sorafs_governance_dag_last_publish_timestamp_seconds",
                 "sorafs_governance_dag_backlog",
                 "sorafs_governance_dag_head_age_seconds",
-                "sorafs_governance_dag_ipfs_pin_lag_seconds",
                 "sorafs_governance_dag_validation_failure_total",
                 "sorafs_governance_dag_mirror_drift",
             ],
@@ -247,8 +231,7 @@ def publication_e2e(*, block_count: int = 6) -> dict:
     payload.update(
         {
             "public_head_cid_hex": DIGEST,
-            "local_kubo_tests_passed": True,
-            "deterministic_unixfs_profile_verified": True,
+            "local_restart_and_tamper_tests_passed": True,
             "signed_http_head_resolved": True,
             "strong_single_etag_cas_verified": True,
             "authenticated_ingress_qualification_verified": True,
@@ -256,8 +239,8 @@ def publication_e2e(*, block_count: int = 6) -> dict:
             "block_replay_verified": True,
             "duplicate_payload_rejected": True,
             "invalid_parent_quarantined": True,
-            "post_loss_same_cid_repair_verified": True,
-            "bounded_rotating_audit_verified": True,
+            "damaged_source_withdraws_readiness": True,
+            "steady_state_audit_verified": True,
             "fresh_torii_reads_verified": True,
             "stopped_service_reads_rejected": True,
             "publisher_key_failure_tested": True,
@@ -287,8 +270,7 @@ def governance_approval() -> dict:
             "receiver_policy_digest_hex": DIGEST,
             "replay_namespace_digest_hex": DIGEST_2,
             "replica_set_digest_hex": DIGEST_3,
-            "kubo_ingress_binding_digest_hex": DIGEST_4,
-            "signed_head_ingress_binding_digest_hex": DIGEST_5,
+            "signed_head_ingress_binding_digest_hex": DIGEST_4,
             "retention_max_entries": MODULE.MIRROR_RETENTION_MAX_ENTRIES,
             "retention_max_bytes": MODULE.MIRROR_RETENTION_MAX_BYTES,
             "config_source": "iroha_config",
@@ -358,7 +340,7 @@ def test_complete_rollout_evidence_passes(tmp_path: Path) -> None:
 def test_evidence_payloads_are_schema_closed(tmp_path: Path) -> None:
     write_complete_evidence(tmp_path)
     payload = publisher_service()
-    payload["ipns_head_publication_enabled"] = True
+    payload["unreviewed_head_publication_enabled"] = True
     write_json(tmp_path / "publisher-service.json", payload)
     summary = tmp_path / "summary.json"
 
@@ -368,7 +350,7 @@ def test_evidence_payloads_are_schema_closed(tmp_path: Path) -> None:
     errors = result["required"]["publisher_service"]["artifacts"][0]["errors"]
     assert (
         "publisher_service payload contains unknown fields: "
-        "ipns_head_publication_enabled"
+        "unreviewed_head_publication_enabled"
     ) in errors
 
 
@@ -386,18 +368,10 @@ def test_dashboard_route_rows_are_schema_closed(tmp_path: Path) -> None:
     assert "routes[0] contains unknown fields: cached_body" in errors
 
 
-def test_publisher_requires_fixed_unixfs_and_signed_http_contract(
+def test_publisher_requires_the_signed_http_head_contract(
     tmp_path: Path,
 ) -> None:
     cases = (
-        ("kubo_unixfs_profile", "legacy-kubo-default"),
-        ("unixfs_chunk_size_bytes", MODULE.KUBO_UNIXFS_CHUNK_SIZE_BYTES // 2),
-        ("unixfs_max_links_per_node", MODULE.KUBO_UNIXFS_MAX_LINKS_PER_NODE - 1),
-        ("cid_version", 0),
-        ("cid_multihash", "blake3-256"),
-        ("unixfs_raw_leaves", False),
-        ("unixfs_balanced_layout", False),
-        ("locally_derived_cids_verified", False),
         ("signed_http_head_cas_enabled", False),
         ("strong_single_etag_verified", False),
         ("conditional_cas_readback_verified", False),
@@ -424,7 +398,6 @@ def test_publisher_requires_qualified_exclusive_ingress_and_shared_replay(
         ("receiver_policy_digest_hex", "not-a-digest"),
         ("replay_namespace_digest_hex", "not-a-digest"),
         ("replica_set_digest_hex", "not-a-digest"),
-        ("kubo_ingress_binding_digest_hex", "not-a-digest"),
         ("signed_head_ingress_binding_digest_hex", "not-a-digest"),
     )
     for field, invalid in cases:
@@ -446,7 +419,6 @@ def test_governance_approval_must_bind_publisher_ingress_qualification(
         "receiver_policy_digest_hex",
         "replay_namespace_digest_hex",
         "replica_set_digest_hex",
-        "kubo_ingress_binding_digest_hex",
         "signed_head_ingress_binding_digest_hex",
     ):
         case_dir = tmp_path / field
@@ -497,7 +469,6 @@ def test_governance_only_gate_requires_publisher_policy_and_ingress_anchors(
         "receiver_policy_digest_hex",
         "replay_namespace_digest_hex",
         "replica_set_digest_hex",
-        "kubo_ingress_binding_digest_hex",
         "signed_head_ingress_binding_digest_hex",
     ):
         assert (
@@ -543,7 +514,6 @@ def test_publisher_security_identity_digests_reject_zero(tmp_path: Path) -> None
         "receiver_policy_digest_hex",
         "replay_namespace_digest_hex",
         "replica_set_digest_hex",
-        "kubo_ingress_binding_digest_hex",
         "signed_head_ingress_binding_digest_hex",
     ):
         case_dir = tmp_path / field
@@ -624,7 +594,7 @@ def test_fixed_retention_contract_is_exact_across_mirror_and_approval(
         assert any(error.startswith(f"{field} must equal") for error in errors)
 
 
-def test_rollout_requires_repair_audit_and_live_fresh_read_guarantees(
+def test_rollout_requires_recovery_audit_and_live_fresh_read_guarantees(
     tmp_path: Path,
 ) -> None:
     cases = (
@@ -632,13 +602,37 @@ def test_rollout_requires_repair_audit_and_live_fresh_read_guarantees(
             "operator_recovery",
             "operator-recovery.json",
             operator_recovery,
-            "post_loss_repair_verified",
+            "damaged_source_withdraws_readiness",
         ),
         (
             "operator_recovery",
             "operator-recovery.json",
             operator_recovery,
-            "head_object_repaired_with_same_cid",
+            "public_head_unchanged_during_recovery",
+        ),
+        (
+            "mirror_datastore",
+            "mirror-datastore.json",
+            mirror_datastore,
+            "block_bytes_lookup_verified",
+        ),
+        (
+            "mirror_datastore",
+            "mirror-datastore.json",
+            mirror_datastore,
+            "archive_chain_verified",
+        ),
+        (
+            "observability",
+            "observability.json",
+            observability,
+            "readiness_withheld_until_verified",
+        ),
+        (
+            "observability",
+            "observability.json",
+            observability,
+            "steady_state_audit_verified",
         ),
         (
             "mirror_datastore",
@@ -676,25 +670,10 @@ def test_rollout_requires_repair_audit_and_live_fresh_read_guarantees(
         assert run_gate(case_dir) == 1
 
 
-def test_rotating_audit_budgets_are_fixed_v1_values(tmp_path: Path) -> None:
-    for field, invalid in (
-        ("audit_max_entries_per_poll", MODULE.STEADY_AUDIT_MAX_ENTRIES_PER_POLL + 1),
-        ("audit_max_bytes_per_poll", MODULE.STEADY_AUDIT_MAX_BYTES_PER_POLL - 1),
-    ):
-        case_dir = tmp_path / field
-        case_dir.mkdir()
-        write_complete_evidence(case_dir)
-        payload = observability()
-        payload[field] = invalid
-        write_json(case_dir / "observability.json", payload)
-
-        assert run_gate(case_dir) == 1
-
-
-def test_retired_ipns_publication_schema_is_not_recognized(tmp_path: Path) -> None:
+def test_unknown_publication_schema_is_not_recognized(tmp_path: Path) -> None:
     path = write_json(
-        tmp_path / "retired.json",
-        base("sorafs.governance_dag.ipfs_ipns_e2e_canary.v1"),
+        tmp_path / "unknown.json",
+        base("sorafs.governance_dag.unknown_e2e_canary.v1"),
     )
 
     assert CHECKER(["--evidence", str(path), "--now-unix", str(NOW_UNIX)]) == 1
@@ -1296,7 +1275,6 @@ def test_dashboard_route_latency_fails(tmp_path: Path) -> None:
 def test_rollout_timing_evidence_must_be_integer_units(tmp_path: Path) -> None:
     write_complete_evidence(tmp_path)
     publisher = publisher_service()
-    publisher["pin_lag_seconds"] = 12.5
     publisher["head_age_seconds"] = 120.5
     write_json(tmp_path / "publisher-service.json", publisher)
     dashboard = dashboard_api()
@@ -1311,7 +1289,6 @@ def test_rollout_timing_evidence_must_be_integer_units(tmp_path: Path) -> None:
         "errors"
     ]
     dashboard_errors = payload["required"]["dashboard_api"]["artifacts"][0]["errors"]
-    assert "pin_lag_seconds must be a non-negative integer" in publisher_errors
     assert "head_age_seconds must be a non-negative integer" in publisher_errors
     assert "routes[0].latency_ms must be a non-negative integer" in dashboard_errors
 

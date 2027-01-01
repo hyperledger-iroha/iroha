@@ -5,7 +5,7 @@
 //! `SUMERAGI_SIM_SEED_BASE`, or `SUMERAGI_SIM_SEED` for exactly one seed.
 
 use super::{
-    byz::Strategy,
+    byz::{NetRule, Strategy},
     host::{FakeHost, Host, Start},
     run,
     scenario::{Perf, Profile, Scenario},
@@ -220,6 +220,74 @@ fn sim_is_deterministic() {
     assert_eq!(a.stats.bytes, b.stats.bytes);
     let tips = |w: &World| -> Vec<_> { w.oracle.refs[0].values().map(|b| b.bh).collect() };
     assert_eq!(tips(&a), tips(&b));
+}
+
+/// The intervals between first commits of heights 14 to 25, after three complete rotations.
+fn settled_intervals(world: &World) -> Vec<Millis> {
+    let chain = &world.oracle.refs[0];
+    let leaders: std::collections::BTreeSet<_> = (14_u64..=25)
+        .map(|height| chain[&height].header.proposer)
+        .collect();
+    assert_eq!(leaders.len(), 4);
+    (14_u64..=25)
+        .map(|height| chain[&height].at - chain[&(height - 1)].at)
+        .collect()
+}
+
+/// Signed block times in commit order, with their heights.
+fn signed_times(world: &World) -> Vec<(u64, u64)> {
+    let guard = world.clock_guard.as_ref().unwrap();
+    guard
+        .certified
+        .iter()
+        .map(|time| (time.height, time.t))
+        .collect()
+}
+
+/// Without a clock floor the rotating leaders charge their build time once (ML45). Members
+/// commit up to a few network delays apart, so the interval is near the cadence, not exact.
+#[test]
+fn det_l45_rotating_leaders_charge_build_time_once() {
+    let world =
+        run(scenarios::steady_cadence("L45", 45, (120, 120))).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        settled_intervals(&world)
+            .iter()
+            .all(|gap| (980..=1_020).contains(gap)),
+        "rotating leaders must charge their build time once"
+    );
+}
+
+/// F41 (§9.1): builds that differ by less than the guard of 1/32 of the cadence always wait
+/// finished at their clock floor. Signed times step by exactly the cadence and so do first
+/// commits. Every parent is applied long before its child's floor, so even a leader without
+/// observations signs exactly the floor.
+#[test]
+fn f41_early_builds_keep_the_exact_cadence() {
+    sweep("F41", scenarios::f41, |world| {
+        assert_eq!(settled_intervals(world), vec![1_000; 12]);
+        let times = signed_times(world);
+        assert!(times.len() > 25);
+        for pair in times.windows(2) {
+            assert_eq!(pair[1], (pair[0].0 + 1, pair[0].1 + 1_000));
+        }
+    });
+}
+
+/// Builds that vary far more than the guard may leave late, but the selection still precedes
+/// the floor, so they never move a signed time.
+#[test]
+fn early_builds_sign_every_floor_under_heavy_build_noise() {
+    for seed in seed_iter(default_seeds()) {
+        let mut scenario = scenarios::steady_cadence("heavy build noise", seed, (40, 400));
+        scenario.clock_guard = scenarios::f41(seed).clock_guard;
+        let world = run(scenario).unwrap_or_else(|e| panic!("{e}"));
+        let times = signed_times(&world);
+        assert!(times.len() > 14, "too few committed heights");
+        for pair in times.windows(2).skip(12) {
+            assert_eq!(pair[1], (pair[0].0 + 1, pair[0].1 + 1_000), "seed {seed}");
+        }
+    }
 }
 
 macro_rules! scenario_test {
@@ -1043,29 +1111,78 @@ fn f36_late_leaders() {
 
 #[test]
 fn det_l30_crashed_proxy_latency_is_not_late_body_latency() {
+    use crate::pacemaker::{effective_t_max, view_timeout};
+
     let mut scenario = scenarios::f36(1813);
     // Bound normal post-body delivery below T(0)/2, while a crashed proxy plus the
     // stage retry and both certificate exchanges crosses it. Explicit link delay makes
     // the positive latency control independent of a particular safety-write event race.
     scenario.net.delay_min = 150;
     scenario.net.delay_max = 150;
-    let world = run(scenario).expect("crashed proxy recovery stays within O-PERF");
-    for replica in world.honest() {
+    let mut world = World::new(scenario);
+    let local = world.instances[0].local;
+    let t_max = effective_t_max(&local, &world.instances[0].config(1));
+    let honest = world.honest();
+    let mut executions = std::collections::BTreeMap::new();
+    let mut delayed = vec![[None; 2]; world.replicas.len()];
+    // An uncertified Execute requires both the proposal and its body. Observing it
+    // gives a lower bound on the time spent waiting for this same view's commit.
+    for now in world.heal_at.saturating_sub(t_max)..=world.duration {
+        world.run_until(now);
+        if world.failure.is_some() {
+            break;
+        }
+        for &r in &honest {
+            let replica = &world.replicas[r];
+            let Some(core) = replica.host.core() else {
+                continue;
+            };
+            let clock = world.machines[replica.machine].clock;
+            if let Some((job, _)) = &replica.exec.running
+                && !job.certified
+            {
+                executions.entry((r, job.bh)).or_insert_with(|| {
+                    let status = core.status();
+                    (clock.local(now), status.view, status.start_level)
+                });
+            }
+            if now >= world.heal_at
+                && world.oracle.reps[r].last_commit == now
+                && let Some(qc) = core.committed_qc()
+                && let Some(&(started, view, level)) = executions.get(&(r, qc.block_hash))
+                && qc.view == view
+                && level < 2
+                && core.status().start_level == level + 1
+                && clock.local(now) - started > view_timeout(local.t_base, t_max, level) / 2
+            {
+                delayed[r][usize::try_from(level).unwrap()].get_or_insert(qc.height);
+            }
+        }
+    }
+    world
+        .run()
+        .expect("crashed proxy recovery stays within O-PERF");
+    for &replica in &honest {
         assert_eq!(
             world.oracle.reps[replica].max_start_level_before_heal, 0,
             "late body delivery alone must not raise replica {replica}'s start level"
         );
     }
-    // Retrying votes through the stage ladder genuinely exceeds T(0)/2 after the
-    // original body arrives; §9.2 must continue adapting to that post-body latency.
+    // The same replica must see two different slow heights after the crash.
+    assert!(
+        delayed
+            .iter()
+            .any(|heights| matches!(heights, [Some(first), Some(second)] if first < second)),
+        "expected two level raises on delayed commits: {delayed:?}"
+    );
+    let raised = honest
+        .into_iter()
+        .map(|replica| world.oracle.reps[replica].max_start_level)
+        .max();
     assert_eq!(
-        world
-            .honest()
-            .into_iter()
-            .map(|replica| world.oracle.reps[replica].max_start_level)
-            .max(),
-        Some(1),
-        "post-body certificate delay through a crashed proxy must still raise the start level"
+        raised,
+        Some(2),
+        "post-body certificate delays through a crashed proxy must raise the start level twice"
     );
 }
 
@@ -1147,25 +1264,50 @@ fn f31_amx_two_phase_commit() {
 }
 
 /// Stalled AMX work may be refused as stale; the original refusal is not an injected fault.
-/// Seed 1475 is the retained 10,000-seed O-FAULT failure. The time-floor and manifest
-/// recovery rules moved its timeline, so seed 1562 pins a run that still reaches an
-/// uncertified CT5 refusal on an honest machine.
+/// Retain the original O-FAULT seed 1475 and its successor 1562 as settlement checks.
+/// For seed 1480 the stall of instance 0 begins just before a leader sends a block
+/// with due work and ends between two rounds of repeated
+/// timeouts. The replicas ask for that block, now more than twenty seconds old, and execute it
+/// before they leave its view.
 #[test]
 fn f31_stale_due_work_refusal_recovers_and_settles() {
-    for (seed, refuses) in [(1_475, false), (1_562, true)] {
-        let mut world = World::new(scenarios::f31(seed));
+    const HEAL: Millis = 29_650;
+    for seed in [1_475, 1_562, 1_480] {
+        let mut scenario = scenarios::f31(seed);
+        if seed == 1_480 {
+            let Some(NetRule::StallInstance { from, until, .. }) = scenario
+                .net_rules
+                .iter_mut()
+                .find(|rule| matches!(rule, NetRule::StallInstance { inst: 0, .. }))
+            else {
+                panic!("F31 must stall instance 0");
+            };
+            (*from, *until) = (9_200, HEAL);
+            let (_, deadline) = scenario
+                .checks
+                .stalled
+                .iter_mut()
+                .find(|(inst, _)| *inst == 0)
+                .expect("F31 must track recovery of instance 0");
+            *deadline = HEAL;
+        }
+        let mut world = World::new(scenario);
         world.run().unwrap_or_else(|report| panic!("{report}"));
-        let refused = world
-            .clock_guard
-            .as_ref()
-            .unwrap()
-            .events
-            .iter()
-            .any(|event| !event.certified && event.rule == super::world::GuardRule::StaleDueWork);
-        assert!(
-            refused || !refuses,
-            "seed {seed} no longer reaches a CT5 refusal"
-        );
+        if seed == 1_480 {
+            let guard = world
+                .clock_guard
+                .as_ref()
+                .expect("F31 runs the clock guard");
+            assert!(
+                guard.events.iter().any(|event| {
+                    event.at >= HEAL
+                        && world.replicas[event.replica].inst == 0
+                        && !event.certified
+                        && event.rule == super::world::GuardRule::StaleDueWork
+                }),
+                "seed {seed} must reach an uncertified CT5 refusal after instance 0 recovers"
+            );
+        }
         let amx = world.amx.as_ref().unwrap();
         assert!(!amx.seen.settled.is_empty(), "seed {seed}");
         assert!(
@@ -1301,7 +1443,8 @@ fn det_l12_tick_ahead_of_flood() {
         sc.checks.progress = 3;
         sc
     };
-    let world = run(build(false)).unwrap_or_else(|e| panic!("{e}"));
+    let mut world = World::new(build(false));
+    let result = world.run();
     let late = |w: &World| -> Millis {
         w.honest()
             .iter()
@@ -1310,6 +1453,14 @@ fn det_l12_tick_ahead_of_flood() {
             .unwrap_or(0)
     };
     let eps = world.bounds(0, 0).eps_tick;
+    // Four seats, q=3, 8 ms per pairing. Hold the original 2 + (q + 8) * 8
+    // deadline even when the manifest table plus its six rows take 112 ms.
+    assert!(
+        late(&world) <= 90,
+        "a queued signed manifest must preserve the 90 ms tick deadline\nactual lateness {} ms",
+        late(&world)
+    );
+    result.unwrap_or_else(|e| panic!("{e}"));
     assert!(
         late(&world) <= eps,
         "priority lanes: {} ≤ {eps}",
@@ -1319,6 +1470,11 @@ fn det_l12_tick_ahead_of_flood() {
     fifo.checks.perf = Perf::None;
     fifo.checks.liveness = false;
     fifo.run_until(30_000);
+    eprintln!(
+        "maximum tick lateness in ms, priority {}, FIFO {}",
+        late(&world),
+        late(&fifo)
+    );
     assert!(
         late(&fifo) > eps,
         "FIFO ingress must be detected: tick lateness {} vs ε {eps}",

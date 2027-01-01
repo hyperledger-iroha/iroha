@@ -49,6 +49,7 @@ def state0 : State :=
     catalogs := cats
     parentNpos := .ok (some ⟨⟨1⟩, 1, 4, Q, Q, 1, 10, 1, 1, 10⟩)
     cadenceMs := 1000
+    epochBlocks := 10
     terms := fun m => .ok (if m == 1 then some ⟨some 100,500⟩ else none)
     commissionOnly := some false
     npos := .ok (some ⟨⟨1⟩, 1, 4, Q, Q, 1, 10, 1, 1, 10⟩)

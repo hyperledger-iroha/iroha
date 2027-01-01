@@ -23,26 +23,18 @@ from check_sorafs_governance_dag_rollout_evidence import (  # noqa: E402
     BLOCK_REF_LABEL_PATTERN,
     DEFAULT_MAX_EVIDENCE_AGE_SECS,
     DEFAULT_MAX_HEAD_AGE_SECS,
-    DEFAULT_MAX_PIN_LAG_SECS,
     DEFAULT_MAX_ROUTE_LATENCY_MS,
     DEFAULT_MIN_BLOCKS,
     DEFAULT_MIN_PAYLOAD_KINDS,
     FORBIDDEN_INVENTORY_LABEL_MARKERS,
     INGRESS_ENFORCEMENT,
     KIND_BY_NAME,
-    KUBO_CID_MULTIHASH,
-    KUBO_CID_VERSION,
-    KUBO_UNIXFS_CHUNK_SIZE_BYTES,
-    KUBO_UNIXFS_MAX_LINKS_PER_NODE,
-    KUBO_UNIXFS_PROFILE,
     MIRROR_RETENTION_MAX_BYTES,
     MIRROR_RETENTION_MAX_ENTRIES,
     REPLAY_POSTURE,
     REQUIRED_DASHBOARD_ROUTES,
     REQUIRED_METRICS,
     REQUIRED_PAYLOAD_KINDS,
-    STEADY_AUDIT_MAX_BYTES_PER_POLL,
-    STEADY_AUDIT_MAX_ENTRIES_PER_POLL,
     ValidationOptions,
     validate_evidence_payload,
 )
@@ -91,15 +83,11 @@ TRUE_CLAIMS: dict[str, tuple[str, ...]] = {
     ),
     "publisher_service": (
         "dag_builder_daemonized",
-        "unixfs_raw_leaves",
-        "unixfs_balanced_layout",
-        "locally_derived_cids_verified",
         "signed_http_head_cas_enabled",
         "strong_single_etag_verified",
         "conditional_cas_readback_verified",
         "signed_head_verified",
         "parent_chain_verified",
-        "objects_pinned",
         "authenticated_ingress_qualified",
         "ingress_scope_binding_verified",
     ),
@@ -111,6 +99,8 @@ TRUE_CLAIMS: dict[str, tuple[str, ...]] = {
         "block_lookup_verified",
         "node_lookup_verified",
         "digest_lookup_verified",
+        "block_bytes_lookup_verified",
+        "archive_chain_verified",
         "exact_retained_source_suffix_verified",
         "fresh_checkpoint_coherent_reads_verified",
         "liveness_bound_reader_verified",
@@ -121,10 +111,8 @@ TRUE_CLAIMS: dict[str, tuple[str, ...]] = {
         "checkpoint_recovery_verified",
         "derived_mirror_recovery_verified",
         "recovered_head_matches_public_head",
-        "post_loss_repair_verified",
-        "head_object_repaired_with_same_cid",
-        "block_object_repaired_with_same_cid",
-        "public_head_unchanged_during_repair",
+        "damaged_source_withdraws_readiness",
+        "public_head_unchanged_during_recovery",
     ),
     "dashboard_api": (
         "service_mirror_capability_installed",
@@ -138,13 +126,11 @@ TRUE_CLAIMS: dict[str, tuple[str, ...]] = {
         "dashboard_provisioned",
         "alert_rules_installed",
         "publication_metrics_present",
-        "first_full_audit_verified",
-        "readiness_withheld_until_full_audit",
-        "bounded_rotating_audit_verified",
+        "readiness_withheld_until_verified",
+        "steady_state_audit_verified",
     ),
     "publication_e2e": (
-        "local_kubo_tests_passed",
-        "deterministic_unixfs_profile_verified",
+        "local_restart_and_tamper_tests_passed",
         "signed_http_head_resolved",
         "strong_single_etag_cas_verified",
         "authenticated_ingress_qualification_verified",
@@ -152,8 +138,8 @@ TRUE_CLAIMS: dict[str, tuple[str, ...]] = {
         "block_replay_verified",
         "duplicate_payload_rejected",
         "invalid_parent_quarantined",
-        "post_loss_same_cid_repair_verified",
-        "bounded_rotating_audit_verified",
+        "damaged_source_withdraws_readiness",
+        "steady_state_audit_verified",
         "fresh_torii_reads_verified",
         "stopped_service_reads_rejected",
         "publisher_key_failure_tested",
@@ -367,22 +353,15 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
     elif args.kind == "publisher_service":
         payload.update(
             {
-                "kubo_unixfs_profile": KUBO_UNIXFS_PROFILE,
-                "unixfs_chunk_size_bytes": KUBO_UNIXFS_CHUNK_SIZE_BYTES,
-                "unixfs_max_links_per_node": KUBO_UNIXFS_MAX_LINKS_PER_NODE,
-                "cid_version": KUBO_CID_VERSION,
-                "cid_multihash": KUBO_CID_MULTIHASH,
                 "ingress_enforcement": INGRESS_ENFORCEMENT,
                 "replay_posture": REPLAY_POSTURE,
                 "receiver_policy_digest_hex": args.receiver_policy_digest_hex,
                 "replay_namespace_digest_hex": args.replay_namespace_digest_hex,
                 "replica_set_digest_hex": args.replica_set_digest_hex,
-                "kubo_ingress_binding_digest_hex": args.kubo_ingress_binding_digest_hex,
                 "signed_head_ingress_binding_digest_hex": (
                     args.signed_head_ingress_binding_digest_hex
                 ),
                 "policy_digest_hex": args.policy_digest_hex,
-                "pin_lag_seconds": args.pin_lag_seconds,
                 "head_age_seconds": args.head_age_seconds,
                 "block_count": args.block_count,
                 "block_refs": args.block_refs,
@@ -412,8 +391,6 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
     elif args.kind == "observability":
         payload.update(
             {
-                "audit_max_entries_per_poll": STEADY_AUDIT_MAX_ENTRIES_PER_POLL,
-                "audit_max_bytes_per_poll": STEADY_AUDIT_MAX_BYTES_PER_POLL,
                 "metrics": args.metrics,
                 "metric_count": len(args.metrics),
             }
@@ -435,7 +412,6 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
                 "receiver_policy_digest_hex": args.receiver_policy_digest_hex,
                 "replay_namespace_digest_hex": args.replay_namespace_digest_hex,
                 "replica_set_digest_hex": args.replica_set_digest_hex,
-                "kubo_ingress_binding_digest_hex": args.kubo_ingress_binding_digest_hex,
                 "signed_head_ingress_binding_digest_hex": (
                     args.signed_head_ingress_binding_digest_hex
                 ),
@@ -469,14 +445,11 @@ def validate_kind_inputs(args: argparse.Namespace, errors: list[str]) -> None:
         ):
             validate_hex64(value, option=option, errors=errors)
     if args.kind in INGRESS_BINDING_DIGEST_KINDS:
-        for value, option in (
-            (args.kubo_ingress_binding_digest_hex, "--kubo-ingress-binding-digest-hex"),
-            (
-                args.signed_head_ingress_binding_digest_hex,
-                "--signed-head-ingress-binding-digest-hex",
-            ),
-        ):
-            validate_hex64(value, option=option, errors=errors)
+        validate_hex64(
+            args.signed_head_ingress_binding_digest_hex,
+            option="--signed-head-ingress-binding-digest-hex",
+            errors=errors,
+        )
     args.verified_claims = validate_name_set(
         split_csv_values(args.verified_claim),
         allowed=TRUE_CLAIMS[args.kind],
@@ -498,7 +471,6 @@ def validate_kind_inputs(args: argparse.Namespace, errors: list[str]) -> None:
         if source_count and source_count != len(args.payload_kinds):
             errors.append("--source-count must match unique --payload-kind count")
     elif args.kind == "publisher_service":
-        required_positive(args.pin_lag_seconds, option="--pin-lag-seconds", errors=errors)
         required_positive(args.head_age_seconds, option="--head-age-seconds", errors=errors)
         block_count = required_positive(args.block_count, option="--block-count", errors=errors)
         args.block_refs = validate_reviewed_inventory(
@@ -579,8 +551,6 @@ def validate_inputs(args: argparse.Namespace) -> list[str]:
     )
     if args.route_latency_ms > DEFAULT_MAX_ROUTE_LATENCY_MS:
         errors.append(f"--route-latency-ms must be <= {DEFAULT_MAX_ROUTE_LATENCY_MS}")
-    if args.pin_lag_seconds is not None and args.pin_lag_seconds > DEFAULT_MAX_PIN_LAG_SECS:
-        errors.append(f"--pin-lag-seconds must be <= {DEFAULT_MAX_PIN_LAG_SECS}")
     if args.head_age_seconds is not None and args.head_age_seconds > DEFAULT_MAX_HEAD_AGE_SECS:
         errors.append(f"--head-age-seconds must be <= {DEFAULT_MAX_HEAD_AGE_SECS}")
     if args.block_count is not None and args.block_count < DEFAULT_MIN_BLOCKS:
@@ -596,7 +566,6 @@ def validation_options(args: argparse.Namespace) -> ValidationOptions:
         now_unix=args.now_unix,
         max_evidence_age_secs=DEFAULT_MAX_EVIDENCE_AGE_SECS,
         max_route_latency_ms=DEFAULT_MAX_ROUTE_LATENCY_MS,
-        max_pin_lag_secs=DEFAULT_MAX_PIN_LAG_SECS,
         max_head_age_secs=DEFAULT_MAX_HEAD_AGE_SECS,
         min_blocks=DEFAULT_MIN_BLOCKS,
         min_payload_kinds=DEFAULT_MIN_PAYLOAD_KINDS,
@@ -678,7 +647,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verified-claim", action="append", default=[])
     parser.add_argument("--source-count", type=positive_int_arg)
     parser.add_argument("--payload-kind", action="append", default=[])
-    parser.add_argument("--pin-lag-seconds", type=non_negative_int_arg)
     parser.add_argument("--head-age-seconds", type=non_negative_int_arg)
     parser.add_argument("--block-count", type=positive_int_arg)
     parser.add_argument("--block-ref", action="append", default=[])
@@ -692,7 +660,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--receiver-policy-digest-hex")
     parser.add_argument("--replay-namespace-digest-hex")
     parser.add_argument("--replica-set-digest-hex")
-    parser.add_argument("--kubo-ingress-binding-digest-hex")
     parser.add_argument("--signed-head-ingress-binding-digest-hex")
     raw_args = sys.argv[1:] if argv is None else argv
     try:

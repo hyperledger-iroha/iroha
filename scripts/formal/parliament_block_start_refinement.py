@@ -120,7 +120,9 @@ CONTEXT = {
     "pristine": "12bb7e70c25295a6dfbe4acda90d987ae76a596cb8d6e94cc5414660cc65ef5c",
     "owned": "d2b896824f0ca996909471c458c5eea0f8fc912b107e917617755f11f4b4140d",
     "carrier": "55fdaeff19109e313d2a31920bac29856b54edd29530ebed2664a81d3e6fb07d",
-    "start": "a787ba1476ce47dcdefc57f62bea27a888e50357c2baaefb3dc76e53b7ccf54e",
+    # A full history pool may make an uninstalled merge give way and repeat the
+    # carrier reservation once. This precedes construction and changes no State.
+    "start": "7f3ad06594cbc70f5fcfc02f5e4e1b9b693ee6de2b5d48d38e935130429a4859",
     # SlashObservations starts empty. Its reserved rows transfer at apply_prepared.
     "construct": "2de9a1ef9db3fb051f09e9d749f4f678ee32ad0a9fc5138781e3226e9ba9a735",
     # The migration child takes the original height's lane map. The transaction

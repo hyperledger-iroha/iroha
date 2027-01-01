@@ -42,11 +42,16 @@ signed receipt and exact pin scope. Clients select the response format with
 | 202 Accepted | Local ingest completed. The response reports `pending_pin_authorization`, `accepted` for generic DA or `published` for live Taikai. |
 | 400 Bad Request | Schema/size violation (see validation checks). |
 | 401 Unauthorized | Missing or invalid canonical account authentication. |
-| 409 Conflict | Duplicate `client_blob_id` with mismatched metadata. |
-| 413 Payload Too Large | Exceeds configured blob length limit. |
-| 429 Too Many Requests | Rate limit hit, or the producer already holds its share of the compute lane. |
-| 503 Service Unavailable | Every place in the bounded compute lane is taken; retry later. |
-| 507 Insufficient Storage | The retained source budget is full, or the producer holds its share of it. |
+| 403 Forbidden | The clock of the client differs by more than the allowed skew, the account may not use this lane or upload, or the named transaction does not open this stream for this signer. |
+| 408 Request Timeout | The upload session is unknown or has expired. Start it again. |
+| 409 Conflict | Duplicate `client_blob_id` with mismatched metadata, or a live sequence that has already expired. |
+| 410 Gone | The paid stream was idle for too long and is closed on this node. Open a new one. |
+| 413 Payload Too Large | Exceeds configured blob length limit, or the block with the opening transaction is too large to authenticate the opening. The second case is final; open the stream again. |
+| 422 Unprocessable Content | The uploaded parts do not have the declared digest. |
+| 425 Too Early | The transaction that opens the stream is not committed on this node yet; retry. Also a manifest that was issued more than 300 seconds in the future; correct the clock of the publisher. |
+| 429 Too Many Requests | Rate limit hit, or this producer already has its share of uploads or of requests in progress; retry later. |
+| 503 Service Unavailable | The queue for ingest compute capacity is full, or the same request, sequence or stream is still being processed; retry later. |
+| 507 Insufficient Storage | The storage budget of the node, of the account or of the stream is used up; retry after media expires. |
 | 500 Internal Error | Unexpected failure (logged + alert). |
 
 ```
@@ -270,16 +275,16 @@ and checking any supplied manifest.
    Signature verification, normalization, chunking, RS16 generation, manifest
    construction, and PDP construction run on blocking workers behind
    `torii.da_ingest.max_concurrent_compute_jobs` (default `1`). The owned
-   semaphore permit remains inside the physical worker, so cancelling an HTTP
-   request cannot admit replacement work while its detached computation is
-   still running. A request takes one place in the lane before any of this
-   work and keeps it until its last job has ended. Its jobs then wait for a
-   slot in arrival order. There are four places for each slot, and one producer
-   may hold as many places as there are slots. A producer above that share
-   receives `429` and a full lane answers `503`, both before any work, so
-   decoded payloads never collect in an unbounded wait queue. Resumable uploads
-   take the same place and keep at most one restored payload per slot in
-   memory.
+   permit and the producer's place stay with the physical worker until it
+   finishes, even when the client cancels. A resumed upload keeps its place
+   and its separate memory reservation through the ingest of the restored
+   payload. Up to `torii.da_ingest.max_queued_compute_jobs` (default
+   `16`) requests wait for a permit, so decoded payloads cannot accumulate
+   without a bound. The accounts that wait are served in turn. If the queue is
+   full, the last request of the account with the most requests receives `503`,
+   or the new one if no account has at least two more. Accounts whose stream
+   opening this node has not authenticated yet wait in a line of their own. They
+   get at most every second turn and a quarter of a full queue.
 5. Compare `retention_policy.required_replicas` with the configured replication
    policy. The prepared receipt records the effective replica count.
 6. Require the exact genesis-derived `NetworkId`, bind `owner` to the
@@ -707,40 +712,41 @@ qualification campaign have separate failure domains. [Four-validator rehearsal]
 
 ### Retained source custody
 
-`torii.da_ingest.source_storage_budget_bytes` defaults to 4 GiB per manifest
-spool. Before writing any source shard, Torii durably reserves the ticket in
-`source-quota/`. The charge covers each shard rounded to 4 KiB, a 4 KiB
-metadata allowance per shard, the directory and completion marker, and one
-staged shard. Taikai tickets also reserve two 4 KiB blocks for the publication
-marker and its directory entry. The journal holds at most 4,096 tickets. Private control files
-and filesystem-specific allocation overhead are additional. Each manifest
-spool needs capacity for this budget alongside multipart staging, receipts
-and other services sharing its filesystem.
+`torii.da_ingest.source_storage_budget_bytes` limits the retained sources of a manifest
+spool and defaults to 32 GiB. Anyone can open paid streams, so all of them together use at
+most three quarters of it, and Torii stops them while 2 GiB of the file system are still free. `stream_storage_budget_bytes` limits the part that one paid
+stream may use and defaults to 6 GiB. The streams of one account share at most half of the part
+for paid streams, or one stream budget if that is more. Before writing any source shard, Torii durably
+reserves the ticket in `source-quota/`. The charge covers each shard rounded to 4 KiB, a
+4 KiB metadata allowance per shard, the directory, the completion marker and the ledger row.
+The budget must also have room for the shard that is being written. A paid Taikai fragment is also charged for its signed evidence files:
+16 blocks of 4 KiB, three copies of its shard list and six of its request metadata. There is no
+limit on the number of tickets. The ledger keeps one small file per ticket, grouped by
+deadline, so its cost does not grow with the spool. Filesystem allocation overhead is
+additional. Each manifest spool needs capacity for this budget alongside multipart staging,
+receipts and other services sharing its filesystem.
 
-Identical retries reuse the original charge, including after restart. A full
-spool refuses new custody with HTTP 507. For a paid Taikai request, Torii
-holds a provisional replay reservation until the source quota check succeeds.
-It freezes the signed server assignment under the quota and writer locks
-before charging the ticket. A capacity refusal leaves the sequence available
-and the publisher can retry identical bytes after the spool drains. An
+For ordinary DA the ledger tracks retained bytes by producer. A producer can use
+any free space for its first ticket. Each further ticket must leave at least one
+free byte for every three bytes that producer holds after admission. A refusal
+returns HTTP 507. Paid media uses the stream and account budgets above.
+
+Identical retries reuse the original charge, including after restart. A full budget refuses
+new custody with HTTP 507 and names the setting that applies. For a paid Taikai request,
+Torii holds a provisional replay reservation until the quota check succeeds. It freezes the
+signed server assignment under the quota and writer locks before charging the ticket. A
+refusal leaves the sequence available and the publisher can retry identical bytes later. An
 existing assignment always keeps its original deadline.
 
-One producer cannot use up the budget. The journal records the producer of each
-ticket. A producer's first ticket needs only free space. With each further
-ticket it may hold at most three times what it leaves free, in bytes and in
-tickets. A single producer therefore keeps at most three quarters of the budget
-and two keep at most three sevenths each. A producer above its share is refused
-with HTTP 507 while the others can still ingest.
-
-A new admission can reclaim up to
-four expired tickets using finalized block time. The deadline is the later of
-the frozen server assignment and manifest issuance plus the longer negotiated
-hot or cold period. Active source writers, verified receipt readers and queued
-receipt commits hold a filesystem lease. The journal persists the greatest
-authorized retirement deadline before unlinking shards, so a delayed request
-with an earlier chain snapshot cannot reinstate retired custody. Expiry removes source shards and
-preserves the manifest and receipt history. An idle spool retains expired data
-within its configured budget until another admission triggers reclamation.
+The deadline is the later of the frozen server assignment and manifest issuance plus the
+longer negotiated hot or cold period. A worker reclaims expired tickets whenever finalized
+block time advances. An admission that finds the budget full also reclaims once before it
+refuses. Active source writers, verified receipt readers and queued receipt commits hold a
+filesystem lease. The ledger persists the greatest authorized retirement deadline before
+unlinking shards, so a delayed request with an earlier chain snapshot cannot reinstate
+retired custody. For generic DA, expiry removes the source shards and preserves the manifest
+and receipt history. For paid media it removes the evidence as well, in sequence order. See
+[storage and retirement](../taikai_ingest_plan.md#storage-and-retirement).
 
 ### Resumable DA uploads
 
@@ -756,8 +762,11 @@ owner, lane and replay partition. Finish also checks the signed media scope.
 standard padded base64 bytes. Parts are 1 MiB except for the last part.
 Identical retries are idempotent and conflicting replacements fail. Torii
 stores progress in private directories under `manifest_store_dir/uploads`.
-Each producer can hold one session. Sixteen sessions bound staged payloads
-to 1 GiB. Expired slots are reclaimed on access or capacity pressure.
+A producer holds one session for ordinary DA and one for each paid stream, at
+most four together. Another one gets 429 until a session ends or expires.
+Sixteen sessions bound staged payloads to 1 GiB. Expired sessions are removed
+when a new one begins. Their owner gets 408 and starts again. A paid stream
+that is closed on this node gets 410 at `Begin`.
 
 `Finish` carries the original signed request with its payload field empty.
 Torii verifies length and wire digest, restores the transmitted bytes, then

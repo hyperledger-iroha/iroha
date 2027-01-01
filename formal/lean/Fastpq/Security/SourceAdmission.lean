@@ -6,6 +6,7 @@ Wire fields outside the transcript list, transcript bodies and execution
 commitments are parameters compared at their full equality types. -/
 
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(crate) fn verify_finalized_source(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn offers_original(&self)
 -- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect.rs::pub fn prepare_source_execution_effect_view(
 -- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect.rs::fn check_source_leaf(
 -- Rust: crates/fastpq_prover/src/gadgets/public_transfer_statement.rs::fn require_marked(

@@ -58,8 +58,9 @@ struct Dials {
 /// repeated dial needs no new ones.
 async fn dial<F, U, S>(guard: RelayTarget, connect: &F, dials: &Mutex<Dials>) -> io::Result<S>
 where
-    F: Fn(RelayTarget) -> U,
-    U: Future<Output = io::Result<S>>,
+    F: Fn(RelayTarget) -> U + Sync,
+    U: Future<Output = io::Result<S>> + Send,
+    S: Send,
 {
     let end = Instant::now() + GUARD_TIMEOUT;
     loop {
@@ -160,8 +161,8 @@ impl PrivateReader {
         connect: F,
     ) -> io::Result<Vec<u8>>
     where
-        F: Fn(RelayTarget) -> U,
-        U: Future<Output = io::Result<S>>,
+        F: Fn(RelayTarget) -> U + Send + Sync,
+        U: Future<Output = io::Result<S>> + Send,
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         self.paths.teardown_all(unix_now()?);

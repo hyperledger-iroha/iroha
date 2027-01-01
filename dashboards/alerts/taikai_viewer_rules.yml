@@ -30,6 +30,19 @@ groups:
           description: >
             Segment error rate is {{ $value }} errors per second over the 5-minute window.
             Inspect taikai_ingest_errors_total counters for reasons.
+      - alert: TaikaiCustodyNearlyFull
+        expr: torii_da_custody_used / torii_da_custody_limit > 0.8
+        for: 5m
+        labels:
+          severity: warn
+          service: taikai-viewer
+        annotations:
+          summary: "A Torii operator is running out of room for DA media"
+          description: >
+            {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its limit for
+            {{ $labels.resource }}. At 100% it answers HTTP 507 (storage) or 503 (streams) until
+            media expires in finalized time. Raise the limit in torii.da_ingest or add an operator.
+            For free_space the disk itself is nearly full: free some of it or use a larger one.
       - alert: TaikaiCekRotationLag
         expr: taikai_viewer_cek_rotation_seconds_ago > 180
         for: 15m

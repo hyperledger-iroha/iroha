@@ -3,14 +3,14 @@
 Do not edit. Normal-return semantics: `none` marks a path without a normal return.
 
 Compiled bodies:
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:581:1: 581:15>::done`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:593:1: 593:15>::done`
 * `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:201:1: 201:14>::into_recovery_refusal`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:581:1: 581:15>::commit`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:581:1: 581:15>::take_events`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:581:1: 581:15>::new`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:593:1: 593:15>::commit`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:593:1: 593:15>::take_events`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:593:1: 593:15>::new`
 
 Checked over the driver slice:
-* BlockApplied: one construction, done bb632, guarded by running Commit, completion Committed, result Ok, popped front
+* BlockApplied: one construction, done bb633, guarded by running Commit, completion Committed, result Ok, popped front
 * commits: commit push_back, done pop_front
 * applied: written only by done
 * events: fresh non-BlockApplied pushes in answer, done, execute, require_recovery, transactions_available; taken only by take_events

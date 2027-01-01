@@ -5969,7 +5969,7 @@ mod tests {
         fn qualification(&self) -> Result<TransparencyRuntimeProviderQualificationV1, String> {
             self.qualification_calls.fetch_add(1, Ordering::SeqCst);
             if self.qualification_error.load(Ordering::SeqCst) {
-                return Err("kubo_authorization=must-never-escape".to_owned());
+                return Err("anchor_authorization=must-never-escape".to_owned());
             }
             Ok(TransparencyRuntimeProviderQualificationV1::new(
                 self.revision.load(Ordering::SeqCst),

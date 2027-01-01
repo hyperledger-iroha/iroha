@@ -157,7 +157,8 @@ fn vote(vote: &Vote<'_>, sig: &Signature, states: &mut [State]) -> Option<Digest
     Some(value)
 }
 
-/// Votes are consecutive in logical order. Unused path and tail rows remain zero.
+/// Votes and their public paths follow descending path length. Signatures
+/// and merge targets retain QC-major indexing. Unused rows remain zero.
 pub(super) fn inputs(batch: &Batch, signatures: &[Signature]) -> Option<(Statement, Vec<State>)> {
     let tree = Tree::new(batch)?;
     if tree.statement.count != signatures.len() || PUBLIC_LEAF + 1 + tree.parents.len() > OPENINGS {
@@ -167,13 +168,14 @@ pub(super) fn inputs(batch: &Batch, signatures: &[Signature]) -> Option<(Stateme
     states
         .par_chunks_exact_mut(LOCAL)
         .enumerate()
-        .try_for_each(|(slot, chunk)| {
+        .try_for_each(|(rank, chunk)| {
+            let slot = tree.order[rank];
             let v = &tree.votes[slot];
             let value = vote(v, &signatures[slot], chunk)?;
             if v.levels < LOG_LIFETIME && value != sig_path(&signatures[v.target])[v.levels] {
                 return None;
             }
-            let mut node = slot;
+            let mut node = rank;
             for (row, level) in chunk[PUBLIC_LEAF + 1..OPENINGS]
                 .iter_mut()
                 .zip(&tree.parents)
@@ -186,10 +188,14 @@ pub(super) fn inputs(batch: &Batch, signatures: &[Signature]) -> Option<(Stateme
     // Each retiring right subtree must also have received the correct
     // left digest and the same upper path as its owner. Check all redundant
     // signature bytes without rehashing a single shared parent.
+    let mut rank_of = vec![0; tree.order.len()];
+    for (rank, &slot) in tree.order.iter().enumerate() {
+        rank_of[slot] = rank;
+    }
     for (v, sig) in tree.votes.iter().zip(signatures) {
         let j = v.levels;
         if j < LOG_LIFETIME {
-            let owner = states[v.target * LOCAL + TREE + j].map(u64::to_le_bytes);
+            let owner = states[rank_of[v.target] * LOCAL + TREE + j].map(u64::to_le_bytes);
             let path = sig_path(sig);
             if path[j] != owner.as_flattened()[PREFIX_LEN..PREFIX_LEN + N]
                 || path[j + 1..] != sig_path(&signatures[v.target])[j + 1..]
@@ -238,14 +244,17 @@ mod tests {
     }
 
     #[test]
-    fn pre_states_match_upstream_chain_leaf_and_root_in_slot_order() {
+    fn pre_states_match_upstream_chain_leaf_and_root_in_rank_order() {
         let (batch, signatures) = crate::fixture::generate(4, 2);
         let (statement, states) = inputs(&batch, &signatures).unwrap();
         assert_eq!(states.len(), 6 * LOCAL);
         assert_eq!(Some(statement), super::super::public::prepare(&batch));
         let tree = Tree::new(&batch).unwrap();
+        assert_eq!(tree.order, [0, 1, 2, 5, 3, 4]);
         let mut seen_digits = [false; CHAIN_LEN];
-        for (slot, seat, message) in batch.jobs() {
+        let jobs = batch.jobs();
+        for (rank, &slot) in tree.order.iter().enumerate() {
+            let (_, seat, message) = jobs[slot];
             let sig = &signatures[slot];
             let pp = pk_public_param(&batch.keys[seat]);
             let root = pk_root(&batch.keys[seat]);
@@ -253,7 +262,7 @@ mod tests {
             let digest = message_digest(sig_randomizer(sig), pp, root, e, &message);
             let digits = codeword(&digest).unwrap();
             let ends = chain_ends(pp, e, &digits, sig_chain_values(sig));
-            let rows = &states[slot * LOCAL..][..LOCAL];
+            let rows = &states[rank * LOCAL..][..LOCAL];
             let after = |mut state: State| {
                 keccak_f(&mut state);
                 digest_of(&state)
@@ -304,9 +313,10 @@ mod tests {
             assert_eq!(value, expected);
             assert!(rows[TREE + v.levels..AUX].iter().all(|s| *s == [0; 25]));
 
+            assert_eq!(rows[127], single(&v.leaf()));
             let mut child = after(rows[127]);
             for (level, row) in rows[128..131].iter().enumerate() {
-                let at = 2 + ((slot >> level) & 1) * 32;
+                let at = 2 + ((rank >> level) & 1) * 32;
                 let raw = row.map(u64::to_le_bytes);
                 assert_eq!(&raw.as_flattened()[at..at + 32], &child);
                 child = after(*row);
@@ -327,7 +337,8 @@ mod tests {
 
     #[test]
     fn witness_rejects_mismatched_inputs_and_invalid_paths() {
-        let (batch, mut signatures) = crate::fixture::generate(4, 2);
+        let (batch, mut signatures) = crate::fixture::generate(4, 3);
+        assert!(inputs(&batch, &signatures).is_some());
         assert!(inputs(&batch, &signatures[1..]).is_none());
         signatures.swap(0, 1);
         assert!(inputs(&batch, &signatures).is_none());
@@ -342,7 +353,8 @@ mod tests {
             .votes
             .iter()
             .enumerate()
-            .find(|(_, v)| v.levels < LOG_LIFETIME)
+            // Exercise an owner whose state moved away from its QC-major slot.
+            .find(|(_, v)| v.levels < LOG_LIFETIME && tree.order[v.target] != v.target)
             .unwrap();
         // Both sides of a merge and the discarded tail are still checked.
         for (i, level) in [

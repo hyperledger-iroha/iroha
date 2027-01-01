@@ -1120,6 +1120,30 @@ pub struct ControlPlaneSnapshot {
     /// Services whose ledger state cannot be projected. The others are unaffected.
     pub service_errors: Vec<ControlPlaneServiceError>,
     pub recent_audit_events: Vec<ControlPlaneAuditEvent>,
+    /// Whether the fields that only a Soracloud manager may read were left out.
+    pub sensitive_fields_hidden: bool,
+}
+impl ControlPlaneSnapshot {
+    /// Leave out what only an account that manages Soracloud may read.
+    ///
+    /// Config and secret changes go as a whole: they carry the config values and the secret
+    /// envelopes, which have their own restricted reads.
+    fn hide_sensitive_fields(&mut self) {
+        for event in &mut self.recent_audit_events {
+            event.state_key = None;
+            event.config_mutations.clear();
+            event.secret_mutations.clear();
+            event.break_glass_reason = None;
+        }
+        for revision in self
+            .services
+            .iter_mut()
+            .filter_map(|service| service.latest_revision.as_mut())
+        {
+            revision.required_secret_names.clear();
+        }
+        self.sensitive_fields_hidden = true;
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalReadRouteMatch {
@@ -6133,7 +6157,20 @@ pub fn control_plane_snapshot(
         services,
         service_errors,
         recent_audit_events: audit.recent,
+        sensitive_fields_hidden: false,
     })
+}
+/// The control-plane status of all services, with what `caller` may read.
+pub fn control_plane_snapshot_for_caller(
+    app: &SharedAppState,
+    caller: &crate::app_auth::VerifiedCanonicalRequest,
+    audit_limit: usize,
+) -> Result<ControlPlaneSnapshot, SoracloudError> {
+    let mut snapshot = control_plane_snapshot(app, None, audit_limit)?;
+    if !manages_soracloud(app.state.view().world(), &caller.account) {
+        snapshot.hide_sensitive_fields();
+    }
+    Ok(snapshot)
 }
 /// What a status response needs from the audit log, collected in one pass.
 struct AuditIndex<'world> {
@@ -6822,6 +6859,30 @@ pub async fn handle_service_config_delete(
         )],
     )
 }
+/// Report whether `account` manages every Soracloud service, apartment and health record.
+///
+/// Soracloud records no owner account. Its owners are the accounts that may change the resource,
+/// and only this permission changes an agent apartment or records a health access.
+fn manages_soracloud(world: &impl WorldReadOnly, account: &AccountId) -> bool {
+    iroha_core::smartcontracts::isi::soracloud::soracloud_management_authority_is_authorized(
+        world, account,
+    )
+}
+/// Report whether `account` manages Soracloud or holds one of `operations` for `service`.
+///
+/// A grant counts only while governance has the delegated permission active.
+fn manages_service(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+    service: &Name,
+    operations: &[iroha_core::runtime::soracloud_service_permission::Operation],
+) -> bool {
+    manages_soracloud(world, account)
+        || (iroha_core::runtime::soracloud_service_permission::active(world.runtime_selection())
+            && operations.iter().any(|operation| {
+                world.account_contains_inherent_permission(account, &operation.token(service))
+            }))
+}
 /// Report whether `account` may read the config values of `service`.
 ///
 /// A release delegate can already run code with access to them.
@@ -6830,18 +6891,47 @@ fn may_read_service_config(
     account: &AccountId,
     service: &Name,
 ) -> bool {
-    use iroha_core::{
-        runtime::soracloud_service_permission::{Operation, active},
-        smartcontracts::isi::soracloud::soracloud_management_authority_is_authorized,
-    };
+    use iroha_core::runtime::soracloud_service_permission::Operation;
 
-    soracloud_management_authority_is_authorized(world, account)
-        || (active(world.runtime_selection())
-            && [Operation::Config, Operation::Release]
-                .iter()
-                .any(|operation| {
-                    world.account_contains_inherent_permission(account, &operation.token(service))
-                }))
+    manages_service(
+        world,
+        account,
+        service,
+        &[Operation::Config, Operation::Release],
+    )
+}
+/// Report whether `account` may read the names, keys and sizes of the secrets of `service`.
+///
+/// A release delegate can already run code with access to them.
+fn may_read_service_secrets(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+    service: &Name,
+) -> bool {
+    use iroha_core::runtime::soracloud_service_permission::Operation;
+
+    manages_service(
+        world,
+        account,
+        service,
+        &[Operation::Secret, Operation::Release],
+    )
+}
+/// Refuse a caller who does not manage Soracloud. `what` names the data being read.
+///
+/// The refusal comes before any lookup, so it does not tell whether the resource exists.
+fn require_soracloud_manager(
+    app: &SharedAppState,
+    caller: &crate::app_auth::VerifiedCanonicalRequest,
+    what: &str,
+) -> Result<(), SoracloudError> {
+    if manages_soracloud(app.state.view().world(), &caller.account) {
+        Ok(())
+    } else {
+        Err(SoracloudError::forbidden(format!(
+            "reading {what} requires CanManageSoracloud"
+        )))
+    }
 }
 pub async fn handle_service_config_status(
     State(app): State<SharedAppState>,
@@ -7034,6 +7124,7 @@ pub async fn handle_service_secret_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     NoritoQuery(query): NoritoQuery<ServiceSecretStatusQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
@@ -7060,6 +7151,12 @@ pub async fn handle_service_secret_status(
         Ok(secret_name) => secret_name,
         Err(err) => return err.into_response(),
     };
+    if !may_read_service_secrets(app.state.view().world(), &caller.account, &service_name) {
+        return SoracloudError::forbidden(format!(
+            "reading the secrets of service `{service_name}` requires CanManageSoracloud, or a secret or release grant for this service"
+        ))
+        .into_response();
+    }
     match authoritative_service_secret_status_response(
         &app,
         service_name.as_ref(),
@@ -8038,12 +8135,16 @@ pub async fn handle_agent_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     NoritoQuery(query): NoritoQuery<AgentStatusQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
     if let Err(err) =
         crate::check_access(&app, &headers, Some(remote_ip), "v1/soracloud/agent/status").await
     {
+        return err.into_response();
+    }
+    if let Err(err) = require_soracloud_manager(&app, &caller, "agent apartment status") {
         return err.into_response();
     }
     match authoritative_agent_status_response(&app, query.apartment_name.as_deref()) {
@@ -8277,6 +8378,7 @@ pub async fn handle_agent_mailbox_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     NoritoQuery(query): NoritoQuery<AgentMailboxStatusQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
@@ -8288,6 +8390,9 @@ pub async fn handle_agent_mailbox_status(
     )
     .await
     {
+        return err.into_response();
+    }
+    if let Err(err) = require_soracloud_manager(&app, &caller, "agent mailboxes") {
         return err.into_response();
     }
     match authoritative_agent_mailbox_status_response(&app, &query.apartment_name) {
@@ -8340,6 +8445,7 @@ pub async fn handle_agent_autonomy_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     NoritoQuery(query): NoritoQuery<AgentAutonomyStatusQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
@@ -8353,6 +8459,9 @@ pub async fn handle_agent_autonomy_status(
     {
         return err.into_response();
     }
+    if let Err(err) = require_soracloud_manager(&app, &caller, "agent autonomy runs") {
+        return err.into_response();
+    }
     match authoritative_agent_autonomy_status_response(&app, &query.apartment_name) {
         Ok(response) => JsonBody(response).into_response(),
         Err(err) => err.into_response(),
@@ -8362,6 +8471,7 @@ pub async fn handle_health_compliance_report(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     NoritoQuery(query): NoritoQuery<HealthComplianceReportQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
@@ -8373,6 +8483,9 @@ pub async fn handle_health_compliance_report(
     )
     .await
     {
+        return err.into_response();
+    }
+    if let Err(err) = require_soracloud_manager(&app, &caller, "health compliance reports") {
         return err.into_response();
     }
     let limit = match query.limit {
@@ -10223,6 +10336,7 @@ mod tests {
             services: vec![service],
             service_errors: Vec::new(),
             recent_audit_events: vec![audit],
+            sensitive_fields_hidden: false,
         };
         assert_required_collection!(
             snapshot,
@@ -11508,10 +11622,56 @@ mod tests {
                 .contains("must be present for this lifecycle action")
         );
     }
+    fn soracloud_manager_permission() -> Permission {
+        Permission::new("CanManageSoracloud".into(), Json::new(()))
+    }
+    /// A world with one registered, signature-verified caller who does or does not manage
+    /// Soracloud.
+    fn world_with_soracloud_reader(
+        manages: bool,
+    ) -> (
+        iroha_core::state::World,
+        axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
+    ) {
+        use iroha_data_model::Registrable as _;
+
+        let signer = checked_test_keypair(0x32).public_key().clone();
+        let account = AccountId::new(signer.clone());
+        let mut world =
+            iroha_core::state::World::with([], [Account::new(account.clone()).build(&account)], []);
+        if manages {
+            world.account_permissions_mut_for_testing().insert(
+                account.clone(),
+                std::collections::BTreeSet::from([soracloud_manager_permission()]),
+            );
+        }
+        (
+            world,
+            axum::Extension(crate::app_auth::VerifiedCanonicalRequest {
+                account,
+                signer: signer.clone(),
+                verified_signers: vec![signer],
+                offchain_signing_key: false,
+            }),
+        )
+    }
+    /// An app on [`world_with_soracloud_reader`].
+    fn app_with_soracloud_reader(
+        manages: bool,
+    ) -> (
+        SharedAppState,
+        axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
+    ) {
+        let (world, caller) = world_with_soracloud_reader(manages);
+        (
+            crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(world),
+            caller,
+        )
+    }
     #[tokio::test]
     async fn health_compliance_report_rate_limit_keys_transport_remote_when_internal_header_missing()
      {
-        let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
+        let (mut app, caller) = app_with_soracloud_reader(true);
         Arc::get_mut(&mut app)
             .expect("unique app state")
             .rate_limiter = crate::limits::RateLimiter::new(Some(1), Some(1));
@@ -11519,6 +11679,7 @@ mod tests {
             State(app.clone()),
             HeaderMap::new(),
             axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 20], 0))),
+            caller.clone(),
             NoritoQuery(HealthComplianceReportQuery::default()),
         )
         .await;
@@ -11527,6 +11688,7 @@ mod tests {
             State(app),
             HeaderMap::new(),
             axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 21], 0))),
+            caller,
             NoritoQuery(HealthComplianceReportQuery::default()),
         )
         .await;

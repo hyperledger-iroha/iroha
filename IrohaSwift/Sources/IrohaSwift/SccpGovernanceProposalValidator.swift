@@ -12,6 +12,7 @@ struct SccpGovernanceProposalValidator {
     ]
     private static let networks = [
         "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "ton_testnet_kusd",
+        "solana_mainnet",
     ]
     // This route is verified by the light client of `ton_testnet` and has none of its own.
     private static let networksWithoutLightClient: Set<String> = ["ton_testnet_kusd"]
@@ -93,6 +94,8 @@ struct SccpGovernanceProposalValidator {
         return ["ton_mainnet", "ton_testnet", "ton_testnet_kusd"].contains(profile)
     }
 
+    private func isSolana(_ index: Int) -> Bool { Self.networks[index] == "solana_mainnet" }
+
     private func network(_ value: ToriiJSONValue?, _ label: String) throws -> Int {
         let item = try object(value, ["network", "profile"], label)
         guard case .string(let tag)? = item["network"],
@@ -121,13 +124,15 @@ struct SccpGovernanceProposalValidator {
         if shape.fields.contains("revision") {
             try uint(body["revision"], "\(label).revision", 1...UInt64(UInt32.max))
         }
+        let maximumSupply = isTon(net)
+            ? "79228162514264337593543950335"
+            : isSolana(net) ? "18446744073709551615" : SccpUInt128.maximumDecimal
         switch tag {
         case "register_route":
             let word = try deployment(body["deployment"], net, "\(label).deployment")
             try committeePin(body["initial_committee"], "\(label).initial_committee")
             try amount(
-                body["max_wrapped_supply"], "\(label).max_wrapped_supply",
-                maximum: isTon(net) ? "79228162514264337593543950335" : SccpUInt128.maximumDecimal)
+                body["max_wrapped_supply"], "\(label).max_wrapped_supply", maximum: maximumSupply)
             guard destinations.insert(word).inserted else {
                 throw invalid("\(label).deployment repeats a registered destination word")
             }
@@ -156,12 +161,15 @@ struct SccpGovernanceProposalValidator {
             try lightClient(body["params"], net, "\(label).params")
             try bootstrap(body["bootstrap"], net, "\(label).bootstrap")
         case "install_trusted_checkpoint":
-            guard !isTon(net) else { throw invalid("\(label).network cannot be TON for a trusted checkpoint") }
+            guard !isTon(net), !isSolana(net) else {
+                throw invalid("\(label).network must be an EVM network for a trusted checkpoint")
+            }
             try checkpoint(body["checkpoint"], "\(label).checkpoint")
         case "set_parameters":
             try parameters(body["next"], "\(label).next")
         case "activate_light_client_profile":
-            try uint(body["version"], "\(label).version", 2...UInt64(UInt32.max))
+            // Solana has no light-client profile from genesis, so its first one is version 1.
+            try uint(body["version"], "\(label).version", (isSolana(net) ? 1 : 2)...UInt64(UInt32.max))
             try bytes(body["profile_hash"], "\(label).profile_hash", nonzero: true)
         case "attest_deployment_progress":
             try progress(body["at"], "\(label).at")
@@ -177,7 +185,17 @@ struct SccpGovernanceProposalValidator {
 
     private func deployment(_ value: ToriiJSONValue?, _ net: Int, _ label: String) throws -> Data {
         let item = try object(value, ["family", "deployment"], label)
-        if !isTon(net), item["family"] == .string("evm") {
+        if isSolana(net), item["family"] == .string("solana") {
+            let body = try object(item["deployment"], ["program", "route", "program_hash"], label)
+            let program = try bytes(body["program"], "\(label).program", nonzero: true)
+            let route = try bytes(body["route"], "\(label).route", nonzero: true)
+            guard program != route else {
+                throw invalid("\(label).route must differ from the program")
+            }
+            try bytes(body["program_hash"], "\(label).program_hash")
+            return route
+        }
+        if !isTon(net), !isSolana(net), item["family"] == .string("evm") {
             let body = try object(item["deployment"], ["address", "runtime_code_hash"], label)
             let address = try bytes(body["address"], "\(label).address", count: 20, nonzero: true)
             try bytes(body["runtime_code_hash"], "\(label).runtime_code_hash")
@@ -216,7 +234,8 @@ struct SccpGovernanceProposalValidator {
             throw invalid("\(label).network must match the action network")
         }
         for field in times {
-            let derived = isTon(net) && ["ws_bound_ms", "checkpoint_stride"].contains(field)
+            let derived = isTon(net) && field == "ws_bound_ms"
+                || (isTon(net) || isSolana(net)) && field == "checkpoint_stride"
             try uint(params[field], "\(label).\(field)", derived ? 0...0 : 1...Self.safeMaximum)
         }
         let retention = try uint(params["set_retention_ms"], "\(label).set_retention_ms")

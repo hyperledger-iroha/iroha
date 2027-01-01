@@ -54,7 +54,7 @@ use iroha_data_model::{
         registry::{SccpRouteActivationV1, SccpRouteRevisionV1},
     },
 };
-use iroha_sccp::v1::constants::TON_AMOUNT_BOUND;
+use iroha_sccp::v1::amount::check_lane_amount;
 
 fn refuse(reason: impl core::fmt::Display) -> Error {
     Error::InvariantViolation(format!("SCCP governance: {reason}").into())
@@ -685,7 +685,7 @@ fn register_route(
         return Err(refuse("the deployment does not fit the network"));
     }
     let cap = register.max_wrapped_supply;
-    if cap == 0 || (network.is_ton() && cap >= TON_AMOUNT_BOUND) {
+    if check_lane_amount(cap, SccpNetworkV1::SoraTaira, network).is_err() {
         return Err(refuse(format_args!("supply cap {cap} is out of bounds")));
     }
     ensure_word_unused(world, &register.deployment)?;
@@ -725,6 +725,7 @@ fn register_route(
         // Eligibility can change between the attempt and this isolated effect.
         require_attempt_hold(world, gates.2)?;
     }
+    escrow::ensure_route_asset(world, network)?;
     let revision = SccpRouteRevisionV1::staged(
         register.revision,
         register.deployment,
@@ -1103,6 +1104,49 @@ mod tests {
         store::routes::insert(stx, NETWORK, route).expect("existing revision");
         store::destination_words::insert(stx, deployment.destination_word(), (NETWORK, revision))
             .expect("existing destination");
+    }
+
+    #[test]
+    fn a_solana_route_cannot_be_registered_before_its_first_profile() {
+        let state = blank_state();
+        initialize_route_escrows(&state);
+        let mut block = state.block(header(5));
+        let mut stx = block.transaction();
+        setup(&mut stx);
+        let network = SccpNetworkV1::SolanaMainnet;
+        let deployment =
+            SccpDeploymentV1::Solana(iroha_data_model::sccp::deployment::SccpSolanaDeploymentV1 {
+                program: [1; 32],
+                route: [2; 32],
+                program_hash: [3; 32],
+            });
+        let proposal = proposal(
+            stx.network_id,
+            Vec::new(),
+            vec![SccpGovernanceActionV1::RegisterRoute(
+                SccpRegisterRouteActionV1 {
+                    network,
+                    revision: 1,
+                    deployment,
+                    initial_committee: sample_pin(&sample_generation_at(1, 1)),
+                    max_wrapped_supply: 1_000_000_000_000,
+                },
+            )],
+        );
+        // Open launch gates do not help: only the network's first profile creates the route.
+        let error = with_launch_gates((true, true), || {
+            enact(&mut stx, [0x43; 32], [0x45; 32], S0, &proposal)
+        })
+        .expect_err("no route");
+        assert!(
+            error.to_string().contains("no route to solana-mainnet"),
+            "{error}"
+        );
+        assert!(!store::routes::contains(&*stx.world, &network));
+        assert!(!store::destination_words::contains(
+            &*stx.world,
+            &deployment.destination_word()
+        ));
     }
 
     #[test]

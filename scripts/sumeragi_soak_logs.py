@@ -11,7 +11,8 @@ emits two structured audit events (``crates/iroha_core/src/sumeragi/driver/audit
   ``origin_view``, ``block``, ``result``, ``proposer``, ``payload_bytes``.
 * ``sumeragi record durable`` (DEBUG): the persistence worker made a safety record durable
   (§7.4). Fields: ``instance``, ``key``, ``height``, ``epoch`` and ``signed``, the record's
-  latest signatures at ``height``: ``proposal:<view>:<block>``,
+  latest durable entries at ``height``. An unsigned ``reserved_proposal:<view>:<block>``
+  or a signed ``proposal:<view>:<block>`` occupies the proposal slot, alongside
   ``prepare:<view>:<block>:<result>``, ``lock:<view>:<block>:<result>``
   and ``timeout:<view>:<view of the carried PrepareQC or ->``, comma-separated, or ``-``.
 
@@ -26,7 +27,9 @@ lines this module computes the §13.2 oracles on real nodes:
   already made durable at that height; no new timeout carrying a PrepareQC below a lock the key
   had already made durable at that height (the timeout carries ``high_pqc``, which never falls
   below the lock, Lemma 2); and no durable record that goes backwards (a rolled-back record,
-  §7.4 record provenance). A Commit vote is durable only as the record's lock (``high_pqc``),
+  §7.4 record provenance). A reservation binds the block for that view before signing.
+  Only the matching proposal can complete it, and a signature cannot revert to a reservation
+  in the same view. A Commit vote is durable only as the record's lock (``high_pqc``),
   which a node also adopts from certificates it did not vote for, so the §13.2 rule "no Commit
   at a view at or below an earlier timeout view" cannot be told apart from an adopted lock in
   the logs; the logs judge Commit votes through ``conflicting-lock`` and ``timeout-below-lock``,
@@ -108,12 +111,13 @@ class Applied:
 
 @dataclass(frozen=True)
 class Signed:
-    """The ``signed`` field of a durable record: the key's latest signatures at the height."""
+    """Durable entries at one height. A reserved proposal has no proposal signature."""
 
     proposal: Optional[tuple[int, str]] = None
     prepare: Optional[tuple[int, str, str]] = None
     lock: Optional[tuple[int, str, str]] = None
     timeout: Optional[tuple[int, Optional[int]]] = None
+    reserved_proposal: Optional[tuple[int, str]] = None
 
 
 @dataclass(frozen=True)
@@ -409,14 +413,18 @@ def parse_signed(value: str) -> Signed:
     value = value.strip().strip('"')
     if value == "-":
         return Signed()
-    proposal = prepare = lock = timeout = None
+    proposal = reserved_proposal = prepare = lock = timeout = None
     for entry in value.split(","):
         parts = entry.split(":")
         kind = parts[0]
         try:
-            if kind == "proposal" and len(parts) == 3:
-                _require(proposal is None, entry)
-                proposal = (int(parts[1]), _hex(parts[2]))
+            if kind in ("proposal", "reserved_proposal") and len(parts) == 3:
+                _require(proposal is None and reserved_proposal is None, entry)
+                choice = (int(parts[1]), _hex(parts[2]))
+                if kind == "proposal":
+                    proposal = choice
+                else:
+                    reserved_proposal = choice
             elif kind in ("prepare", "lock") and len(parts) == 4:
                 vote = (int(parts[1]), _hex(parts[2]), _hex(parts[3]))
                 if kind == "prepare":
@@ -432,7 +440,13 @@ def parse_signed(value: str) -> Signed:
                 raise AuditParseError(f"unknown signed entry {entry!r}")
         except ValueError as error:
             raise AuditParseError(f"malformed signed entry {entry!r}: {error}") from error
-    return Signed(proposal=proposal, prepare=prepare, lock=lock, timeout=timeout)
+    return Signed(
+        proposal=proposal,
+        reserved_proposal=reserved_proposal,
+        prepare=prepare,
+        lock=lock,
+        timeout=timeout,
+    )
 
 
 def _require(condition: bool, entry: str) -> None:
@@ -714,6 +728,47 @@ class SignOnceChecker:
             )
         )
 
+    def _check_proposal(self, record: Record, slot: dict[str, Any]) -> None:
+        """Track the durable choice separately from evidence of an actual signature."""
+        signed = record.signed
+        choice = signed.proposal or signed.reserved_proposal
+        before = slot["latest_proposal"]
+        if before is not None and (choice is None or choice[0] < before[0]):
+            self._violation(
+                "record-regression",
+                record,
+                entry="proposal" if before[0] in slot["proposals"] else "reserved_proposal",
+                before=list(before),
+                now=None if choice is None else list(choice),
+            )
+        elif choice is not None and (before is None or choice[0] > before[0]):
+            slot["latest_proposal"] = choice
+        if choice is None:
+            return
+
+        view, block = choice
+        bound = slot["proposal_choices"].setdefault(view, block)
+        if signed.proposal is not None:
+            seen = slot["proposals"].setdefault(view, block)
+            if seen != block:
+                self._violation("double-proposal", record, view=view, blocks=[seen, block])
+                return
+        elif view in slot["proposals"] and view == slot["latest_proposal"][0]:
+            # A lower view was already reported above. At the current view
+            # even the identical block cannot lose its durable signature.
+            self._violation(
+                "record-regression",
+                record,
+                entry="proposal",
+                before=[view, slot["proposals"][view]],
+                now=list(choice),
+                now_entry="reserved_proposal",
+            )
+        if bound != block:
+            self._violation(
+                "conflicting-proposal-reservation", record, view=view, blocks=[bound, block]
+            )
+
     def add(self, record: Record) -> None:
         """Feed one durable record."""
         self.records += 1
@@ -730,6 +785,8 @@ class SignOnceChecker:
         slot = slots.get(record.height)
         if slot is None:
             slot = {
+                "latest_proposal": None,
+                "proposal_choices": {},
                 "proposals": {},
                 "prepares": {},
                 "locks": {},
@@ -745,7 +802,8 @@ class SignOnceChecker:
         signed = record.signed
         last: Signed = slot["last"]
         # A newer record never loses an entry nor lowers its view (§7.4 record provenance).
-        for kind in ("proposal", "prepare", "lock", "timeout"):
+        self._check_proposal(record, slot)
+        for kind in ("prepare", "lock", "timeout"):
             before = getattr(last, kind)
             now = getattr(signed, kind)
             if before is not None and (now is None or now[0] < before[0]):
@@ -756,11 +814,6 @@ class SignOnceChecker:
                     before=list(before),
                     now=None if now is None else list(now),
                 )
-        if signed.proposal is not None:
-            view, block = signed.proposal
-            seen = slot["proposals"].setdefault(view, block)
-            if seen != block:
-                self._violation("double-proposal", record, view=view, blocks=[seen, block])
         if signed.prepare is not None:
             view = signed.prepare[0]
             preimage = signed.prepare[1:]

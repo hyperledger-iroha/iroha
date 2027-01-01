@@ -238,8 +238,8 @@
               "unbonding_delay_ms": 0,
               "max_slash_bps": 10000,
               "stake_asset_id": null,
-              "stake_escrow_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-              "slash_sink_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+              "stake_escrow_account_id": "sora2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X",
+              "slash_sink_account_id": "sora2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
             }
           }
         },

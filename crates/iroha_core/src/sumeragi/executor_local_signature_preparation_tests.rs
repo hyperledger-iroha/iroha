@@ -107,7 +107,7 @@ fn original_local_payload_signature_refusal_keeps_job_and_exact_release_owner() 
             .unwrap();
         let occupied = budget.reserved_bytes();
         let error = worker
-            .finish_payload_build(Some(expected.len()))
+            .finish_payload_build(Some(expected.len().into()))
             .unwrap_err();
         let PublicationError::Deferred(ref returned) = error else {
             panic!("local signature preparation must return its exact original refusal: {error:?}");

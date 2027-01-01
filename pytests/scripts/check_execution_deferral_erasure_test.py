@@ -181,3 +181,45 @@ def test_allowlist_entries_have_reasons(tmp_path: Path) -> None:
 
 def test_repository_has_no_unreviewed_erasure() -> None:
     assert GUARD.check(GUARD.scan_repository(ROOT), GUARD.load_allowlist()) == []
+
+
+def test_every_way_of_dropping_the_decoder_error_is_reported() -> None:
+    call = "decode_canonical_norito::<Item<K, V>>(bytes, [1, 2])"
+    for body in (
+        f"{call}.ok()?;",
+        f"if {call}.is_err() {{ return reject(); }}",
+        f"let item = {call}.unwrap_or_default();",
+        f"{call}.map_or_else(|_| fallback(), |item| item);",
+        f"let Ok(item) = {call} else {{ return Err(reject()); }};",
+        f"if let Ok(item) = ivm::codec::{call} {{ use_it(item); }}",
+        f"match {call} {{ Ok(item) => item, Err(_) => return Ok(ERR_DECODE), }};",
+        f"{call}.map_err(Error::from_read)?;",
+    ):
+        source = f"fn read(bytes: &[u8]) -> [u8; 32] {{ {body} }}"
+        assert _kinds(source, "decode-erasure") == [("read", "decode-erasure")], body
+
+
+def test_kept_deferrals_are_accepted_in_a_match_and_through_a_local_mapper() -> None:
+    source = """
+fn read(bytes: &[u8]) -> Result<u64, VMError> {
+    let item = match decode_canonical_norito(bytes) {
+        Ok(item) => item,
+        Err(error) if error.execution_deferral().is_some() => return Err(error),
+        Err(_) => return Ok(ERR_DECODE),
+    };
+    decode_canonical_norito(bytes).map_err(Status::from_read)
+}
+fn from_read(error: VMError) -> Status {
+    match error { VMError::Deferred(original) => Status::Deferred(original), _ => Status::Rejected }
+}
+"""
+    assert _kinds(source, "decode-erasure") == []
+    lossy = source.replace("VMError::Deferred(original) => Status::Deferred(original), ", "")
+    assert _kinds(lossy, "decode-erasure") == [("read", "decode-erasure")]
+
+
+def test_plain_norito_decoders_count_only_in_the_spend_files() -> None:
+    source = "fn read(b: &[u8]) { norito::decode_canonical::<Proof>(b).map_err(|_| Error::Proof)?; }"
+    found = GUARD.scan_text("crates/iroha_data_model/src/nexus/axt.rs", source, ["decode-erasure"])
+    assert [finding.function for finding in found] == ["read"]
+    assert _kinds(source, "decode-erasure") == []

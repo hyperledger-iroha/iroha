@@ -16,10 +16,11 @@
 //! - `sumeragi global proposal attempt` (DEBUG) records one builder call, including
 //!   refusals. A local attempt has no certified identity or signing authority.
 //!
-//! The fields are stable; hashes and keys are lowercase hex. `signed` lists what the record
-//! says its key signed at `height` (`-` when nothing), comma-separated:
+//! Hashes and keys are lowercase hex. `signed` lists the durable signing state at
+//! `height` (`-` when empty), comma-separated:
 //!
-//! - `proposal:<view>:<block>`: the last proposal;
+//! - `reserved_proposal:<view>:<block>` for an unsigned proposal reservation, or
+//!   `proposal:<view>:<block>` once the record also holds the signature;
 //! - `prepare:<view>:<block>:<result>`: the last Prepare with persisted signature bytes;
 //!   an unsigned reservation is not a signed vote;
 //! - `lock:<view>:<block>:<result>`: the lock, which also records every Commit
@@ -41,6 +42,8 @@ use super::{
     persist::Write,
     traits::PublicationError,
 };
+#[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+use crate::private_settlement::process_cut;
 
 /// Sequential phases of one local Global offer, before RS16 authoring.
 #[derive(Clone, Copy)]
@@ -194,11 +197,22 @@ pub(super) struct WorkerTiming {
     block: Hash32,
     certified: bool,
     started: Instant,
+    /// The body whose durable append the test daemon reports to its process cuts.
+    #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+    append: Option<std::sync::Arc<super::exec::Commit>>,
 }
 
 impl WorkerTiming {
     pub(super) fn start(op: &ExecOp) -> Option<Self> {
-        if !tracing::enabled!(tracing::Level::DEBUG) {
+        let enabled = tracing::enabled!(tracing::Level::DEBUG);
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        let append = match op {
+            ExecOp::Append(commit) => Some(std::sync::Arc::clone(commit)),
+            _ => None,
+        };
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        let enabled = enabled || append.is_some();
+        if !enabled {
             return None;
         }
         let (phase, body, block, certified) = match op {
@@ -219,10 +233,19 @@ impl WorkerTiming {
             block,
             certified,
             started: Instant::now(),
+            #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+            append,
         })
     }
 
     pub(super) fn finish(self, done: &ExecDone) {
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        if let (Some(commit), ExecDone::Appended { durable: true, .. }) = (&self.append, done) {
+            process_cut::after_carrier(
+                process_cut::CarrierStage::Kura,
+                commit.block.payload().as_slice(),
+            );
+        }
         let elapsed = self.started.elapsed();
         let outcome =
             match done {
@@ -285,6 +308,8 @@ pub(super) fn block_applied(block: &AvailableBody, commit_qc: &Qc) {
         payload_bytes = block.header().payload_len,
         "sumeragi block applied"
     );
+    #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+    process_cut::after_carrier(process_cut::CarrierStage::World, block.payload().as_slice());
 }
 
 /// Lowercase hex of raw bytes.
@@ -304,10 +329,14 @@ impl fmt::Display for Signed<'_> {
         let record = self.0;
         let mut entries: Vec<String> = Vec::with_capacity(4);
         if let Some(proposal) = &record.proposal {
-            entries.push(format!(
-                "proposal:{}:{}",
-                proposal.view, proposal.block_hash
-            ));
+            let kind = if record.proposal_signature.is_some()
+                || cfg!(all(test, sumeragi_core_mutation = "HC1127"))
+            {
+                "proposal"
+            } else {
+                "reserved_proposal"
+            };
+            entries.push(format!("{kind}:{}:{}", proposal.view, proposal.block_hash));
         }
         if let Some(vote) = &record.prepare
             && record.prepare_signature.is_some()
@@ -477,13 +506,28 @@ mod tests {
             exclusion: None,
             justify: None,
         });
+        let signer = iroha_sumeragi::testing::FakeSigner::with_key(record.key.clone(), None);
+        let attachments =
+            iroha_sumeragi::preimage::att_digest(&FakeCrypto::new(), None, None, None);
+        record.proposal_signature = Some(
+            signer
+                .sign(&iroha_sumeragi::preimage::prop_preimage(
+                    &record.instance,
+                    &record.epoch,
+                    record.height,
+                    1,
+                    &Hash32([0xb1; 32]),
+                    &attachments,
+                ))
+                .unwrap(),
+        );
         record.prepare = Some(RecordedVote {
             view: 1,
             block_hash: Hash32([0xb1; 32]),
             result: Hash32([0xc1; 32]),
         });
         record.prepare_signature = Some(
-            iroha_sumeragi::testing::FakeSigner::with_key(record.key.clone(), None)
+            signer
                 .sign(&iroha_sumeragi::preimage::vote_preimage(
                     VoteKind::Prepare,
                     &record.instance,
@@ -526,6 +570,33 @@ mod tests {
     fn signed_of_a_fresh_record_is_a_dash() {
         let record = SafetyRecord::fresh(INSTANCE, TEST_EPOCH.id, key(), 3, None);
         assert_eq!(Signed(&record).to_string(), "-");
+    }
+
+    #[test]
+    fn durable_proposal_distinguishes_reservation_from_signature() {
+        let mut record = signed_record();
+        assert!(record.proposal_signature_verifies(&FakeCrypto::new()));
+        record.prepare = None;
+        record.prepare_signature = None;
+        record.lock = None;
+        record.timeout = None;
+        let signature = record.proposal_signature.take().unwrap();
+        let lines = Capture::lines(|| {
+            record_durable(&record);
+            record.proposal_signature = Some(signature);
+            record_durable(&record);
+        });
+        assert_eq!(lines.len(), 2);
+        let block = hex32(0xb1);
+        assert_eq!(
+            lines[0].field("signed"),
+            Some(format!("reserved_proposal:1:{block}").as_str()),
+            "an unsigned durable proposal must remain a reservation in the audit"
+        );
+        assert_eq!(
+            lines[1].field("signed"),
+            Some(format!("proposal:1:{block}").as_str())
+        );
     }
 
     #[test]
@@ -844,5 +915,17 @@ mod tests {
         assert_eq!(line.field("result"), Some(hex32(0xe1).as_str()));
         assert_eq!(line.field("proposer"), Some("0"));
         assert_eq!(line.field("payload_bytes"), Some("2"));
+    }
+
+    /// With no armed process cut, `block_applied` logs its line and returns.
+    #[test]
+    fn block_applied_line_names_the_certified_block() {
+        let applied = block(4, Hash32([0xa0; 32]), Hash32([0xa1; 32]), &[9]);
+        let qc = commit_qc(&applied, Hash32([0xe2; 32]));
+        let lines = Capture::lines(|| block_applied(&applied, &qc));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].message, "sumeragi block applied");
+        assert_eq!(lines[0].field("height"), Some("4"));
+        assert_eq!(lines[0].field("result"), Some(hex32(0xe2).as_str()));
     }
 }

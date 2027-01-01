@@ -20,6 +20,7 @@ the captured default handler, and a bounded traversal of the finite dependency g
 -- Rust: crates/iroha_core/src/sumeragi/amx/mod.rs::impl From<crate::runtime::native_amx_capture::Error> for AmxWriteError
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn execution_selection_with<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn broken_by(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn broken_by_with<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn implementation_for(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn binding<'a>(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn executes(
@@ -28,6 +29,7 @@ the captured default handler, and a bounded traversal of the finite dependency g
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn discover_dependency(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn walk_dependencies<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn selection_closure<
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn extend_closure<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure(
 
 namespace ParliamentUpgrade.ObligationRust

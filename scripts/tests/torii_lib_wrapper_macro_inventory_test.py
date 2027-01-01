@@ -227,10 +227,10 @@ ROUTE_MACRO_DEFINITION_SHA256 = {
     "mount_catalog_route_rows": "3e8928222d7cc7586d5d380b04183132188cc9e4b74f70816a51816d637da23e",
     "mount_local_catalog_route_rows": "74c42676d5766d5d942f9d3dc2d4e7ebbda33330ab1e25be73b355771c57b25d",
 }
-ROUTE_POLICY_DECLARATIONS_SHA256 = "45e338dd13463fe9205339f9a4dca306c027781911adc469443fa2245276c3d2"
+ROUTE_POLICY_DECLARATIONS_SHA256 = "a2218dcf585187b9204d7ae96730ad979c0534892bc549ab5d1966830fc39238"
 ROUTE_POLICY_NAMES = ('canonical_account_delete', 'canonical_account_get', 'canonical_account_proof_get', 'canonical_account_post', 'canonical_account_proof_post', 'canonical_signature_delete', 'canonical_signature_get', 'optional_canonical_signature_get', 'canonical_signature_post', 'canonical_signed_post', 'layered_canonical_account_post', 'layered_canonical_signature_get', 'layered_canonical_signature_post', 'layered_canonical_signed_post', 'layered_public_get', 'limited_canonical_account_get', 'limited_canonical_account_post', 'limited_canonical_signature_post', 'limited_optional_canonical_signature_post', 'limited_canonical_signed_post', 'limited_hardened_canonical_signature_get', 'limited_operator_get', 'limited_operator_post', 'limited_protocol_handshake_get', 'limited_protocol_handshake_post', 'limited_public_get', 'limited_unauthenticated_get', 'limited_public_post', 'limited_unauthenticated_post', 'private_root_owner_get', 'onboarding_get', 'onboarding_post', 'operator_credential_post', 'operator_delete', 'operator_get', 'operator_post', 'protocol_handshake_post', 'public_get', 'public_post', 'unauthenticated_any', 'unauthenticated_get')
-ROUTE_ROW_COUNT = 659
-ROUTE_TUPLE_SHA256 = "e5848e53bffa16d64fc7e2866171185b812c8aaff24177096f802eee2c3a2abe"
+ROUTE_ROW_COUNT = 661
+ROUTE_TUPLE_SHA256 = "fd45d136f255ac24e5b1f247e9f7e32b2becd2ec6ffce904d242a071d5e88e94"
 
 
 def _normalized_tokens(source: str) -> bytes:

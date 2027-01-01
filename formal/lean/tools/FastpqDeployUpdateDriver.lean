@@ -1,5 +1,6 @@
 import FastpqDeployUpdateChain
 import FastpqDeployUpdateBridge
+import FastpqDeploySigSave
 
 /-! Enter the verifier caller with its borrowed arguments. Load and run
 each update in the process left by the previous return. Resume at the
@@ -21,8 +22,9 @@ def scratch (a : Caller) (b : Stack) (sig : Bytes) (reg : Nat → Bank) : State 
 def execute (s : Nat) (a : Caller) (m : Process) (reg : Nat → Bank) (t : State) :
     Option Pending := do
   let code ← DeployUpdate.decode s m
-  let init ← initializeAt s a m t.mem
-  let start := changeData m (store a 96 (get init 96 208))
+  let seeded ← DeploySig.save s a m
+  let init ← initializeAt s a seeded t.mem
+  let start := changeData seeded (store a 96 (get init 96 208))
   let u ← DeployUpdate.chain s a start reg t.x code
   let call ← DeployUpdate.bridge a u.proc u.base u.regs.x30 t
   let tail ← DeployUpdate.padding a reg

@@ -126,6 +126,11 @@ fn first_drain_reuses_only_the_original_unchanged_unmetered_recorder() {
             MAP_SEAL_PASSES.set(0);
             let drain = |owner: &FastpqSourceInventoryV1| {
                 let witness = DrainedWitness::drain(owner).unwrap();
+                assert_eq!(
+                    witness.original_limit.is_some(),
+                    case == "original",
+                    "{case}"
+                );
                 assert_eq!(witness.bundles, expected, "{case}");
             };
             match case {

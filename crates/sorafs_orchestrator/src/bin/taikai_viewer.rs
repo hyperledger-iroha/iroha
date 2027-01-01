@@ -1,10 +1,17 @@
-//! Taikai local archive verifier and authenticated CMAF/HLS reference packager.
+//! Play a paid Taikai stream from its storage operators, or verify local artifacts.
 //!
-//! The publisher and stream are pinned independently for HLS output. Unpinned
-//! input is limited to offline consistency checks and synthetic telemetry.
+//! The viewer turns verified CMAF fragments into HLS. The publisher and the stream are
+//! pinned independently of the media, so no operator has to be trusted. Unpinned input is
+//! limited to offline consistency checks and synthetic telemetry.
 #![allow(unexpected_cfgs)]
+#[path = "taikai_viewer/hls.rs"]
+mod hls;
+#[path = "taikai_viewer/live.rs"]
+mod live;
 #[path = "taikai_viewer/playback.rs"]
 mod playback;
+#[path = "taikai_viewer/remote.rs"]
+mod remote;
 use iroha_data_model::da::manifest::DaManifestV1;
 use iroha_data_model::taikai::{
     CEK_ROTATION_RECEIPT_VERSION_V1, CekRotationReceiptV1, TaikaiEventId, TaikaiSegmentEnvelopeV1,
@@ -37,13 +44,24 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 const USAGE: &str = "\
-taikai_viewer --segment envelope=PATH,car=PATH[,backup=PATH|shards=DIR][,manifest=PATH,ssm=PATH] [--segment ...]
-              [--publisher-key KEY --stream-transaction-hash HASH] [--da-chunk-size BYTES]
-              [--hls-out DIRECTORY --init RENDITION=BLAKE3_HEX=PATH ...] [--live-window COUNT]
-              [--cluster LABEL] [--lane LABEL]
-              [--rebuffer-events N] [--pq-health PCT] [--cek-receipt PATH] [--cek-fetch-ms N]
-              [--alert ALERTNAME ...] [--metrics-out PATH] [--summary-out PATH]
-              shards=DIR requires signed playback and a private Taikai source directory.
+Play or save a published stream. Nothing but the two pins is trusted.
+  taikai_viewer --operator TORII_URL [--operator TORII_URL ...]
+                --publisher-key KEY --stream-transaction-hash HASH --hls-out DIRECTORY
+                [--live-window COUNT] [--exit-after-idle SECS] | --recording [--allow-gaps]
+                [--init RENDITION=BLAKE3_HEX=PATH ...] [--metrics-out PATH] [--summary-out PATH]
+  Live playback keeps the newest COUNT fragments (default 6) in DIRECTORY, which must be
+  empty or hold the same stream. It runs until it is stopped, or until no fragment arrives
+  for SECS seconds. Up to five minutes in which no operator answers do not count. --recording saves everything that the operators still retain. It fails if
+  a fragment cannot be recovered from any of them, unless --allow-gaps marks it as a gap.
+
+Verify local artifacts, repair lost ones and package a complete recording.
+  taikai_viewer --segment envelope=PATH,car=PATH[,backup=PATH|shards=DIR][,manifest=PATH,ssm=PATH] [--segment ...]
+                [--publisher-key KEY --stream-transaction-hash HASH] [--da-chunk-size BYTES]
+                [--hls-out DIRECTORY] [--init RENDITION=BLAKE3_HEX=PATH ...]
+                [--cluster LABEL] [--lane LABEL]
+                [--rebuffer-events N] [--pq-health PCT] [--cek-receipt PATH] [--cek-fetch-ms N]
+                [--alert ALERTNAME ...] [--metrics-out PATH] [--summary-out PATH]
+  shards=DIR requires signed playback and a private Taikai source directory.
 ";
 const TAIKAI_VIEWER_CEK_RECEIPT_MAX_BYTES: usize = 256 * 1024;
 
@@ -67,20 +85,23 @@ fn main() {
         std::process::exit(1);
     }
 }
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = parse_args()?;
     run_with_args(args)
 }
-fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if args.segments.is_empty() {
+fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if args.segments.is_empty() && args.remote.operators.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "at least one --segment=... entry is required",
+            "at least one --operator or --segment entry is required",
         )
         .into());
     }
     args.playback.validate(&args)?;
     preflight_output_collisions(&args)?;
+    if !args.remote.operators.is_empty() {
+        return remote::run(args);
+    }
     let started = Instant::now();
     let mut timeline = playback::Timeline::default();
     let mut repaired = 0_u64;
@@ -127,7 +148,13 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
                     first_verified_us.get_or_insert_with(|| {
                         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
                     });
-                    timeline.push(&envelope, &verified, args.playback.output.as_deref())?;
+                    // Without an output directory only the timestamps matter.
+                    let mut payload = Vec::new();
+                    if args.playback.output.is_some() {
+                        verified.payload_reader().read_to_end(&mut payload)?;
+                    }
+                    let digest = verified.payload_digest();
+                    timeline.push(&envelope, &payload, digest, &args.playback)?;
                     if retried {
                         repaired += 1;
                     }
@@ -197,7 +224,7 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
         summaries.push(Value::Object(entry));
     }
     let mut staged_outputs = Vec::new();
-    let gaps = timeline.finish(&args.playback, &mut staged_outputs)?;
+    let recording = timeline.finish(&args.playback, false, &mut staged_outputs)?;
     let mut stream_name_counts: HashMap<TaikaiStreamId, usize> = HashMap::new();
     for (_, stream_id) in stream_stats.keys() {
         *stream_name_counts.entry(stream_id.clone()).or_default() += 1;
@@ -277,7 +304,7 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     metrics_text.push_str(&format!(
-        "\ntaikai_viewer_first_verified_microseconds {first_verified_us}\ntaikai_viewer_repaired_segments_total {repaired}\ntaikai_viewer_timeline_gaps_total {gaps}\n"
+        "\ntaikai_viewer_first_verified_microseconds {first_verified_us}\ntaikai_viewer_repaired_segments_total {repaired}\n"
     ));
     let summary_text = if args.summary_out.is_some() {
         let mut root = Map::new();
@@ -291,7 +318,10 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
         root.insert("verification".into(), Value::from(mode));
         root.insert("first_verified_us".into(), Value::from(first_verified_us));
         root.insert("repaired_segments".into(), Value::from(repaired));
-        root.insert("timeline_gaps".into(), Value::from(gaps as u64));
+        root.insert(
+            "max_track_skew_us".into(),
+            Value::from(recording.max_skew_micros),
+        );
         if let Some(health) = args.pq_health {
             root.insert("pq_health_percent".into(), Value::from(health));
         }
@@ -414,6 +444,14 @@ impl StagedOutput {
     }
     fn from_reader(path: &Path, label: &str, reader: impl Read) -> io::Result<Self> {
         Self::stage(path, label, reader, None)
+    }
+    /// Stage media or a playlist. It is public and is usually served by another user.
+    fn prepare_public(path: &Path, label: &str, bytes: &[u8]) -> io::Result<Self> {
+        #[cfg(unix)]
+        let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o644));
+        #[cfg(not(unix))]
+        let permissions = None;
+        Self::stage(path, label, bytes, permissions)
     }
     fn stage(
         path: &Path,
@@ -663,9 +701,47 @@ fn rollback_outputs(
         )))
     }
 }
-#[cfg(test)]
+/// Replace one small output file.
 fn write_output_bytes(path: &Path, label: &str, bytes: &[u8]) -> io::Result<()> {
     publish_staged_outputs(vec![StagedOutput::prepare(path, label, bytes)?])
+}
+/// Whether [`create_temporary_output`] could have made this name.
+fn is_temporary_output(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix('.')?.rsplit_once(".tmp-"))
+        .is_some_and(|(target, nonce)| {
+            !target.is_empty()
+                && nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+/// Own a recording directory and remove what a killed recording has left in it. The files
+/// would otherwise be stored together with the next recording.
+///
+/// # Errors
+/// Refuses a directory that another recording is still using.
+#[cfg(unix)]
+fn claim_recording_directory(path: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(path)?;
+    let directory = fs::File::open(path)?;
+    directory.try_lock().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "another recording is already writing to `{}`",
+                path.display()
+            ),
+        )
+    })?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if is_temporary_output(&entry.file_name()) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(directory)
 }
 fn create_temporary_output(path: &Path, label: &str) -> io::Result<(PathBuf, fs::File)> {
     let parent = path
@@ -865,6 +941,8 @@ fn bounded_input_metadata_is_indirect(metadata: &fs::Metadata) -> bool {
 fn bounded_input_metadata_same_identity(left: &FileMetadata, right: &FileMetadata) -> bool {
     left.identity() == right.identity()
 }
+/// The change time is left out, because backups, indexers and macOS move it without touching
+/// the content. Whoever restores the other times still meets the digests and signatures.
 #[cfg(unix)]
 fn bounded_input_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -872,8 +950,6 @@ fn bounded_input_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -
         && left.len() == right.len()
         && left.mtime() == right.mtime()
         && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
 }
 #[cfg(windows)]
 fn bounded_input_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
@@ -887,13 +963,29 @@ fn bounded_input_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -
 fn bounded_input_metadata_unchanged(_left: &FileMetadata, _right: &FileMetadata) -> bool {
     false
 }
-fn load_envelope(path: &Path) -> Result<TaikaiSegmentEnvelopeV1, Box<dyn std::error::Error>> {
-    let bytes = read_bounded_regular_file(
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| u64::try_from(now.as_millis()).ok())
+        .unwrap_or_default()
+}
+fn load_envelope(
+    path: &Path,
+) -> Result<TaikaiSegmentEnvelopeV1, Box<dyn std::error::Error + Send + Sync>> {
+    decode_envelope(&read_bounded_regular_file(
         path,
         "Taikai segment envelope",
         TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES,
-    )?;
-    let envelope: TaikaiSegmentEnvelopeV1 = decode_from_bytes(&bytes)
+    )?)
+}
+fn decode_envelope(
+    bytes: &[u8],
+) -> Result<TaikaiSegmentEnvelopeV1, Box<dyn std::error::Error + Send + Sync>> {
+    if bytes.len() > TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES {
+        return Err("the Taikai envelope is too large".into());
+    }
+    let envelope: TaikaiSegmentEnvelopeV1 = decode_from_bytes(bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     if envelope.version != TaikaiSegmentEnvelopeV1::VERSION {
         return Err(io::Error::new(
@@ -945,7 +1037,7 @@ fn recover_car(
     path: &Path,
     envelope: &TaikaiSegmentEnvelopeV1,
     manifest: &DaManifestV1,
-) -> Result<(Vec<u8>, u64), Box<dyn std::error::Error>> {
+) -> Result<(Vec<u8>, u64), Box<dyn std::error::Error + Send + Sync>> {
     let size = usize::try_from(envelope.ingest.car.car_size_bytes)?;
     if size > MAX_TAIKAI_CAR_BYTES || envelope.ingest.car.car_size_bytes < manifest.total_size {
         return Err("invalid signed Taikai CAR size for shard repair".into());
@@ -982,7 +1074,10 @@ fn validate_car<'a>(
     path: &Path,
     da_chunk_size: u32,
     manifest: Option<&DaManifestV1>,
-) -> Result<sorafs_car::verifier::VerifiedCanonicalCarV1<'a>, Box<dyn std::error::Error>> {
+) -> Result<
+    sorafs_car::verifier::VerifiedCanonicalCarV1<'a>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let (verified, retained) =
         verify_taikai_car_retained(car_bytes, da_chunk_size).map_err(|err| {
             io::Error::new(
@@ -1080,7 +1175,9 @@ struct CekReceiptObservation {
     measured_ms: u32,
     age_seconds: u64,
 }
-fn read_cek_receipt(path: &Path) -> Result<CekReceiptObservation, Box<dyn std::error::Error>> {
+fn read_cek_receipt(
+    path: &Path,
+) -> Result<CekReceiptObservation, Box<dyn std::error::Error + Send + Sync>> {
     let start = Instant::now();
     let bytes = read_bounded_regular_file(
         path,
@@ -1268,6 +1365,7 @@ fn read_bounded_regular_file_with_post_read(
 }
 struct ParsedArgs {
     playback: playback::Options,
+    remote: remote::Remote,
     cluster: String,
     lane: String,
     rebuffer_events: u64,
@@ -1338,12 +1436,13 @@ fn require_distinct_paths(
     validate_distinct_artifact_paths(&[(left_label, left_path), (right_label, right_path)])
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))
 }
-fn parse_args() -> Result<ParsedArgs, Box<dyn std::error::Error>> {
+fn parse_args() -> Result<ParsedArgs, Box<dyn std::error::Error + Send + Sync>> {
     let mut cluster = String::from("local");
     let mut lane = String::from("lane-a");
     let mut rebuffer_events: u64 = 0;
     let mut pq_health = None;
     let mut playback = playback::Options::default();
+    let mut remote = remote::Remote::default();
     let mut cek_receipt: Option<PathBuf> = None;
     let mut cek_fetch_ms: Option<u32> = None;
     let mut metrics_out: Option<PathBuf> = None;
@@ -1356,6 +1455,21 @@ fn parse_args() -> Result<ParsedArgs, Box<dyn std::error::Error>> {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
+            }
+            "--recording" => remote.recording = true,
+            "--allow-gaps" => remote.allow_gaps = true,
+            "--operator" | "--exit-after-idle" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {arg}"))?;
+                if arg == "--operator" {
+                    remote.add_operator(&value)?;
+                } else {
+                    let idle = std::time::Duration::from_secs(value.parse()?);
+                    if remote.exit_after_idle.replace(idle).is_some() {
+                        return Err(format!("duplicate {arg}").into());
+                    }
+                }
             }
             "--publisher-key"
             | "--stream-transaction-hash"
@@ -1508,6 +1622,7 @@ fn parse_args() -> Result<ParsedArgs, Box<dyn std::error::Error>> {
     }
     Ok(ParsedArgs {
         playback,
+        remote,
         cluster,
         lane,
         rebuffer_events,
@@ -1535,7 +1650,7 @@ fn parse_pq_health(raw: &str) -> Result<f64, io::Error> {
     }
     Ok(value)
 }
-fn parse_segment(raw: &str) -> Result<SegmentInput, Box<dyn std::error::Error>> {
+fn parse_segment(raw: &str) -> Result<SegmentInput, Box<dyn std::error::Error + Send + Sync>> {
     let mut envelope = None;
     let mut car = None;
     let mut manifest = None;
@@ -1635,12 +1750,12 @@ mod tests {
     use sorafs_car::{CarWriter, ingest_single_file};
     use std::str::FromStr;
     use tempfile::{TempDir, tempdir};
-    fn canonical_tempdir() -> (TempDir, PathBuf) {
+    pub(super) fn canonical_tempdir() -> (TempDir, PathBuf) {
         let temp = tempdir().expect("tempdir");
         let path = temp.path().canonicalize().expect("canonical tempdir");
         (temp, path)
     }
-    fn sample_envelope(car_bytes: &[u8]) -> TaikaiSegmentEnvelopeV1 {
+    pub(super) fn sample_envelope(car_bytes: &[u8]) -> TaikaiSegmentEnvelopeV1 {
         let track = TaikaiTrackMetadata::video(
             TaikaiCodec::AvcHigh,
             8_000,
@@ -1691,6 +1806,7 @@ mod tests {
             rebuffer_events: 0,
             pq_health: None,
             playback: playback::Options::default(),
+            remote: remote::Remote::default(),
             cek_receipt: Some(temp_path.join("rotation.norito")),
             cek_fetch_ms: None,
             metrics_out: None,
@@ -1707,6 +1823,140 @@ mod tests {
         signed_presentation_for(dir, tracks, "soranet-demo", "primary", false)
     }
 
+    pub(super) type SignedFragment = (
+        iroha_data_model::da::ingest::DaIngestRequest,
+        DaManifestV1,
+        TaikaiSegmentEnvelopeV1,
+        iroha_data_model::taikai::TaikaiSegmentSigningManifestV1,
+    );
+
+    /// Sign one fragment the way a publisher does. `source` supplies identity and timing.
+    pub(super) fn sign_fragment(
+        key: &iroha_crypto::KeyPair,
+        stream: iroha_data_model::taikai::TaikaiStreamBindingV1,
+        source: &TaikaiSegmentEnvelopeV1,
+        payload: Vec<u8>,
+        da_sequence: u64,
+        init: Option<&[u8]>,
+    ) -> SignedFragment {
+        use iroha_crypto::{Hash, HashOf, SignatureOf};
+        use iroha_data_model::{
+            NetworkId,
+            account::AccountId,
+            da::prelude::*,
+            taikai::{TaikaiSegmentSigningBodyV1, TaikaiSegmentSigningManifestV1},
+        };
+        use iroha_model_base::topology::LaneId;
+        use sorafs_car::{
+            taikai::{IngestMetadataParams, build_ingest_metadata},
+            taikai_publication::{META_TAIKAI_INIT_SEGMENT, prepare_publication},
+        };
+
+        let fields = build_ingest_metadata(&IngestMetadataParams {
+            event_id: &source.event_id,
+            stream_id: &source.stream_id,
+            rendition_id: &source.rendition_id,
+            track: &source.track,
+            segment_sequence: source.segment_sequence,
+            segment_start_pts: source.segment_start_pts.as_micros(),
+            segment_duration: source.segment_duration.as_micros(),
+            wallclock_unix_ms: source.wallclock_unix_ms,
+            ingest_latency_ms: None,
+            live_edge_drift_ms: None,
+            ingest_node_id: None,
+        })
+        .unwrap();
+        let mut metadata = ExtraMetadata::default();
+        for (name, value) in fields {
+            metadata.items.push(MetadataEntry::new(
+                name,
+                value.as_str().unwrap().as_bytes().to_vec(),
+                MetadataVisibility::Public,
+            ));
+        }
+        for (name, value) in [
+            (
+                "taikai.stream_transaction",
+                Some(stream.transaction_hash.to_string().into_bytes()),
+            ),
+            (META_TAIKAI_INIT_SEGMENT, init.map(<[u8]>::to_vec)),
+        ] {
+            if let Some(value) = value {
+                metadata
+                    .items
+                    .push(MetadataEntry::new(name, value, MetadataVisibility::Public));
+            }
+        }
+        let digest = BlobDigest::from_hash(blake3_hash(&payload));
+        let owner = AccountId::new(key.public_key().clone());
+        let request = DaIngestRequestIntentV1 {
+            network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+                b"network",
+            ))),
+            owner: owner.clone(),
+            client_blob_id: digest,
+            lane_id: LaneId::new(0),
+            epoch: stream.epoch(),
+            sequence: da_sequence,
+            blob_class: BlobClass::TaikaiSegment,
+            codec: BlobCodec::new("taikai.cmaf"),
+            erasure_profile: ErasureProfile::default(),
+            retention_policy: RetentionPolicy::default(),
+            chunk_size: 1024,
+            total_size: payload.len() as u64,
+            payload_hash: digest,
+            compression: Compression::Identity,
+            norito_manifest: None,
+            payload,
+            metadata,
+        }
+        .try_sign(key)
+        .unwrap();
+        let (manifest, envelope) = prepare_publication(
+            &request,
+            source.wallclock_unix_ms / 1000,
+            &DaRentPolicyV1::default(),
+        )
+        .unwrap();
+        let body = TaikaiSegmentSigningBodyV1::new(
+            BlobDigest::from_hash(blake3_hash(&norito::to_bytes(&envelope).unwrap())),
+            envelope.ingest.manifest_hash,
+            envelope.ingest.car.car_digest,
+            envelope.segment_sequence,
+            owner,
+            key.public_key().clone(),
+            source.wallclock_unix_ms,
+            stream,
+        );
+        let signature = SignatureOf::try_new(key.private_key(), &body).unwrap();
+        let signed = TaikaiSegmentSigningManifestV1::new(body, signature);
+        (request, manifest, envelope, signed)
+    }
+
+    /// Every data and parity shard by manifest index.
+    pub(super) fn shards_of(
+        request: &iroha_data_model::da::ingest::DaIngestRequest,
+        manifest: &DaManifestV1,
+    ) -> std::collections::BTreeMap<u32, Vec<u8>> {
+        let mut store = sorafs_car::ChunkStore::with_profile(
+            sorafs_car::da_payload::chunk_profile_for_request(request.chunk_size),
+        );
+        store.ingest_bytes(&request.payload).unwrap();
+        let mut shards = std::collections::BTreeMap::new();
+        let chunks = sorafs_car::da_commitments::visit_chunk_commitments(
+            request,
+            &store,
+            &request.payload,
+            |chunk, bytes| {
+                shards.insert(chunk.index, bytes.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(chunks, manifest.chunks);
+        shards
+    }
+
     fn signed_presentation_for(
         dir: &Path,
         tracks: &[&str],
@@ -1714,21 +1964,8 @@ mod tests {
         channel: &str,
         include_shards: bool,
     ) -> ParsedArgs {
-        use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, SignatureOf};
-        use iroha_data_model::{
-            NetworkId,
-            account::AccountId,
-            da::prelude::*,
-            taikai::{
-                TaikaiAudioLayout, TaikaiSegmentSigningBodyV1, TaikaiSegmentSigningManifestV1,
-                TaikaiStreamBindingV1,
-            },
-        };
-        use iroha_model_base::topology::LaneId;
-        use sorafs_car::{
-            taikai::{IngestMetadataParams, build_ingest_metadata},
-            taikai_publication::prepare_publication,
-        };
+        use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+        use iroha_data_model::taikai::{TaikaiAudioLayout, TaikaiStreamBindingV1};
 
         let key = KeyPair::try_from_seed(vec![41; 32], Algorithm::Ed25519).unwrap();
         let stream =
@@ -1759,78 +1996,13 @@ mod tests {
                 ),
                 _ => source.track,
             };
-            let fields = build_ingest_metadata(&IngestMetadataParams {
-                event_id: &source.event_id,
-                stream_id: &source.stream_id,
-                rendition_id: &source.rendition_id,
-                track: &source.track,
-                segment_sequence: 1,
-                segment_start_pts: 0,
-                segment_duration: 2_000_000,
-                wallclock_unix_ms: source.wallclock_unix_ms,
-                ingest_latency_ms: None,
-                live_edge_drift_ms: None,
-                ingest_node_id: None,
-            })
-            .unwrap();
-            let mut metadata = ExtraMetadata::default();
-            for (name, value) in fields {
-                metadata.items.push(MetadataEntry::new(
-                    name,
-                    value.as_str().unwrap().as_bytes().to_vec(),
-                    MetadataVisibility::Public,
-                ));
-            }
-            metadata.items.push(MetadataEntry::new(
-                "taikai.stream_transaction",
-                stream.transaction_hash.to_string().into_bytes(),
-                MetadataVisibility::Public,
-            ));
-            let digest = BlobDigest::from_hash(blake3_hash(&payload));
-            let owner = AccountId::new(key.public_key().clone());
-            let request = DaIngestRequestIntentV1 {
-                network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
-                    Hash::new(b"network"),
-                )),
-                owner: owner.clone(),
-                client_blob_id: digest,
-                lane_id: LaneId::new(0),
-                epoch: stream.epoch(),
-                sequence: 80 + index as u64,
-                blob_class: BlobClass::TaikaiSegment,
-                codec: BlobCodec::new("taikai.cmaf"),
-                erasure_profile: ErasureProfile::default(),
-                retention_policy: RetentionPolicy::default(),
-                chunk_size: 1024,
-                total_size: payload.len() as u64,
-                payload_hash: digest,
-                compression: Compression::Identity,
-                norito_manifest: None,
-                payload,
-                metadata,
-            }
-            .try_sign(&key)
-            .unwrap();
-            let (manifest, envelope) = prepare_publication(
-                &request,
-                source.wallclock_unix_ms / 1000,
-                &DaRentPolicyV1::default(),
-            )
-            .unwrap();
+            source.segment_sequence = 1;
+            source.segment_start_pts = SegmentTimestamp::new(0);
+            source.segment_duration = SegmentDuration::new(2_000_000);
+            let (request, manifest, envelope, signed) =
+                sign_fragment(&key, stream, &source, payload, 80 + index as u64, None);
             assert_eq!(envelope.ingest.chunk_count, 3);
             let encoded = norito::to_bytes(&envelope).unwrap();
-            let body = TaikaiSegmentSigningBodyV1::new(
-                BlobDigest::from_hash(blake3_hash(&encoded)),
-                envelope.ingest.manifest_hash,
-                envelope.ingest.car.car_digest,
-                envelope.segment_sequence,
-                owner,
-                key.public_key().clone(),
-                source.wallclock_unix_ms,
-                stream,
-            );
-            let signature = SignatureOf::try_new(key.private_key(), &body).unwrap();
-            let signed = TaikaiSegmentSigningManifestV1::new(body, signature);
             let mut spec = format!(
                 "envelope={dir}/{id}.norito,car={dir}/{id}.car,manifest={dir}/{id}.manifest,ssm={dir}/{id}.ssm",
                 dir = dir.display()
@@ -1846,27 +2018,12 @@ mod tests {
                         PublishMode::CreateNew,
                     )
                     .unwrap();
-                let mut store = sorafs_car::ChunkStore::with_profile(
-                    sorafs_car::da_payload::chunk_profile_for_request(request.chunk_size),
-                );
-                store.ingest_bytes(&request.payload).unwrap();
-                let chunks = sorafs_car::da_commitments::visit_chunk_commitments(
-                    &request,
-                    &store,
-                    &request.payload,
-                    |chunk, bytes| {
-                        source
-                            .write_atomic(
-                                format!("chunk_{:05}.bin", chunk.index),
-                                bytes,
-                                PublishMode::CreateNew,
-                            )
-                            .unwrap();
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                assert_eq!(chunks, manifest.chunks);
+                for (index, bytes) in shards_of(&request, &manifest) {
+                    let name = format!("chunk_{index:05}.bin");
+                    source
+                        .write_atomic(name, &bytes, PublishMode::CreateNew)
+                        .unwrap();
+                }
                 spec.push_str(&format!(",shards={}", source.path().display()));
             }
             let input = parse_segment(&spec).unwrap();
@@ -2088,50 +2245,80 @@ mod tests {
     }
 
     #[test]
-    fn live_gap_recovers_at_a_common_discontinuity_and_archive_rejects_it() {
+    fn a_recording_rejects_gaps_and_restarts_decoding_with_a_new_initializer() {
         let (_tmp, dir) = canonical_tempdir();
-        let mut options = playback::Options {
+        let (car, envelope) = canonical_car_fixture(b"media");
+        let (_, verified) = verify_taikai_car_retained(&car, DEFAULT_DA_CHUNK_SIZE).unwrap();
+        let options = playback::Options {
             output: Some(dir.join("hls")),
             ..Default::default()
         };
-        let (car, envelope) = canonical_car_fixture(b"media");
-        let (_, verified) = verify_taikai_car_retained(&car, DEFAULT_DA_CHUNK_SIZE).unwrap();
-        let init = dir.join("init.mp4");
-        fs::write(&init, b"init").unwrap();
-        for id in ["first", "second"] {
-            options
-                .add_init(&format!("{id}={}={}", blake3_hash(b"init"), init.display()))
-                .unwrap();
-        }
-        let timeline = |skew: u64| {
+        // Each fragment carries its own signed initializer.
+        let timeline = |fragments: &[(&str, u64, u64, &str)]| {
             let mut result = playback::Timeline::default();
-            for (id, seq, pts) in [
-                ("first", 5, 8_000_000),
-                ("first", 1, 0),
-                ("second", 1, 0),
-                ("first", 4, 6_000_000),
-                ("second", 4, 6_000_000 + skew),
-            ] {
+            for (id, sequence, pts, init) in fragments {
                 let mut e = envelope.clone();
                 e.rendition_id = TaikaiRenditionId::new(id.parse().unwrap());
-                e.segment_sequence = seq;
-                e.segment_start_pts = SegmentTimestamp::new(pts);
-                result.push(&e, &verified, Some(&dir.join("hls"))).unwrap();
+                e.segment_sequence = *sequence;
+                e.segment_start_pts = SegmentTimestamp::new(*pts);
+                e.metadata
+                    .items
+                    .push(iroha_data_model::da::types::MetadataEntry::new(
+                        "taikai.init_segment",
+                        init.as_bytes().to_vec(),
+                        iroha_data_model::da::types::MetadataVisibility::Public,
+                    ));
+                result
+                    .push(&e, b"media", verified.payload_digest(), &options)
+                    .unwrap();
             }
-            result
+            result.finish(&options, false, &mut Vec::new())
         };
-        assert!(timeline(0).finish(&options, &mut vec![]).is_err());
-        options.live_window = std::num::NonZeroUsize::new(3);
-        assert!(timeline(1).finish(&options, &mut vec![]).is_err());
+        let step = u64::from(envelope.segment_duration.as_micros());
+        for broken in [
+            // A missing sequence number and a hole in the timeline.
+            [("v", 1, 0, "a"), ("v", 3, step, "a")],
+            [("v", 1, 0, "a"), ("v", 2, step + 1, "a")],
+            // Renditions with other timestamps or another range.
+            [("v", 1, 0, "a"), ("w", 1, 1, "a")],
+            [("v", 1, 0, "a"), ("w", 2, step, "a")],
+        ] {
+            timeline(&broken).unwrap_err();
+        }
+        let whole = [
+            ("v", 1, 0, "a"),
+            ("v", 2, step, "a"),
+            ("v", 3, 2 * step, "b"),
+        ];
+        assert_eq!(timeline(&whole).unwrap().slots, 3);
+
         let mut staged = Vec::new();
-        assert_eq!(timeline(0).finish(&options, &mut staged).unwrap(), 2);
+        let mut result = playback::Timeline::default();
+        let mut pinned = playback::Options {
+            output: Some(dir.join("hls")),
+            ..Default::default()
+        };
+        let init = dir.join("init.mp4");
+        fs::write(&init, b"init").unwrap();
+        let mut e = envelope.clone();
+        e.rendition_id = TaikaiRenditionId::new("v".parse().unwrap());
+        let push = |result: &mut playback::Timeline, options: &playback::Options| {
+            result.push(&e, b"media", verified.payload_digest(), options)
+        };
+        // Without a signed initializer the operator has to pin one.
+        push(&mut result, &pinned).unwrap_err();
+        pinned
+            .add_init(&format!("v={}={}", blake3_hash(b"init"), init.display()))
+            .unwrap();
+        push(&mut result, &pinned).unwrap();
+        result.finish(&pinned, false, &mut staged).unwrap();
         publish_staged_outputs(staged).unwrap();
-        let track =
-            fs::read_to_string(dir.join(format!("hls/track-{}.m3u8", blake3_hash(b"first"))))
-                .unwrap();
-        assert!(track.contains("#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-DISCONTINUITY"));
-        assert_eq!(track.matches("#EXTINF:").count(), 1);
-        assert!(!track.contains("#EXT-X-ENDLIST"));
+        let track = fs::read_to_string(dir.join("hls").join(hls::track_uri("v"))).unwrap();
+        assert!(track.contains(&format!(
+            "#EXT-X-MAP:URI=\"{}\"",
+            hls::init_uri("v", b"init")
+        )));
+        assert!(track.ends_with("#EXT-X-ENDLIST\n"));
     }
     fn sample_cek_receipt() -> CekRotationReceiptV1 {
         CekRotationReceiptV1 {
@@ -2631,6 +2818,11 @@ mod tests {
         assert!(bounded_input_metadata_same_identity(
             &before,
             &FileMetadata::symlink_metadata(&alias).unwrap(),
+        ));
+        // The new link moved the change time of the file, but not its content.
+        assert!(bounded_input_metadata_unchanged(
+            &before,
+            &FileMetadata::symlink_metadata(&first).unwrap(),
         ));
         assert_eq!(
             read_bounded_regular_file(&first, "CAR", 32).unwrap(),

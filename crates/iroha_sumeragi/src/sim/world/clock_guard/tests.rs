@@ -65,6 +65,7 @@ fn guard_rules_and_leads() {
         due_work_max_lag_ms: 1_000,
         wall_offsets: vec![5, -5],
         leads: vec![(1, vec![10, -20]), (2, Vec::new())],
+        early_builds: false,
     };
     let mut state = GuardState::new(&config, 3);
     assert_eq!(state.wall_offsets, vec![5, -5, 0]);
@@ -549,6 +550,7 @@ fn wall_clock_stamp_refusal_and_o_time() {
             due_work_max_lag_ms: 1_000,
             wall_offsets: vec![0, 50],
             leads: vec![(3, vec![FAR])],
+            early_builds: false,
         },
     );
     let expected_proposer = crate::sim::world::preview(&sc, 1).1[0];
@@ -707,6 +709,7 @@ fn liveness_scenario(n: usize, seed: u64) -> (Scenario, Vec<usize>) {
             due_work_max_lag_ms: lag,
             wall_offsets,
             leads: byz.iter().map(|m| (*m, vec![FAR])).collect(),
+            early_builds: false,
         },
     );
     for (at, offset) in [(20_000, 30_000), (40_000, drift_i64())] {
@@ -825,6 +828,7 @@ fn bound_scenario(seed: u64) -> Scenario {
             due_work_max_lag_ms: lag,
             wall_offsets: vec![drift_i64(), drift_i64(), 0, drift_i64()],
             leads: vec![(3, vec![drift_i64(), FAR])],
+            early_builds: false,
         },
     );
     sc

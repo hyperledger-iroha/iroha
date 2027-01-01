@@ -41,7 +41,6 @@ POLICY = "c" * 64
 RECEIVER_POLICY = "d" * 64
 REPLAY_NAMESPACE = "e" * 64
 REPLICA_SET = "f" * 64
-KUBO_INGRESS_BINDING = "12" * 32
 SIGNED_HEAD_INGRESS_BINDING = "34" * 32
 GENERATED_AT = 1_800_100_000
 
@@ -59,7 +58,6 @@ def checker_options() -> object:
         now_unix=GENERATED_AT,
         max_evidence_age_secs=CHECKER.DEFAULT_MAX_EVIDENCE_AGE_SECS,
         max_route_latency_ms=CHECKER.DEFAULT_MAX_ROUTE_LATENCY_MS,
-        max_pin_lag_secs=CHECKER.DEFAULT_MAX_PIN_LAG_SECS,
         max_head_age_secs=CHECKER.DEFAULT_MAX_HEAD_AGE_SECS,
         min_blocks=CHECKER.DEFAULT_MIN_BLOCKS,
         min_payload_kinds=CHECKER.DEFAULT_MIN_PAYLOAD_KINDS,
@@ -99,8 +97,6 @@ def args_for(kind: str, tmp_path: Path) -> list[str]:
     if kind in MODULE.INGRESS_BINDING_DIGEST_KINDS:
         args.extend(
             [
-                "--kubo-ingress-binding-digest-hex",
-                KUBO_INGRESS_BINDING,
                 "--signed-head-ingress-binding-digest-hex",
                 SIGNED_HEAD_INGRESS_BINDING,
             ]
@@ -114,8 +110,6 @@ def args_for(kind: str, tmp_path: Path) -> list[str]:
     elif kind == "publisher_service":
         args.extend(
             [
-                "--pin-lag-seconds",
-                "60",
                 "--head-age-seconds",
                 "120",
                 "--block-count",
@@ -167,8 +161,9 @@ def test_builds_payload_free_publisher_service_canary(tmp_path: Path) -> None:
     assert payload["schema"] == "sorafs.governance_dag.publisher_service_canary.v1"
     assert payload["public_head_cid_hex"] == PUBLIC_HEAD
     assert payload["policy_digest_hex"] == POLICY
-    assert payload["kubo_unixfs_profile"] == CHECKER.KUBO_UNIXFS_PROFILE
-    assert payload["unixfs_chunk_size_bytes"] == CHECKER.KUBO_UNIXFS_CHUNK_SIZE_BYTES
+    assert payload["signed_head_ingress_binding_digest_hex"] == (
+        SIGNED_HEAD_INGRESS_BINDING
+    )
     assert payload["ingress_enforcement"] == CHECKER.INGRESS_ENFORCEMENT
     assert payload["replay_posture"] == CHECKER.REPLAY_POSTURE
     assert payload["receiver_policy_digest_hex"] == RECEIVER_POLICY
@@ -202,18 +197,14 @@ def test_generated_canaries_encode_fixed_first_release_constants(tmp_path: Path)
     assert mirror["retention_max_bytes"] == CHECKER.MIRROR_RETENTION_MAX_BYTES
     assert mirror["fresh_checkpoint_coherent_reads_verified"] is True
     assert mirror["liveness_bound_reader_verified"] is True
+    assert mirror["block_bytes_lookup_verified"] is True
+    assert mirror["archive_chain_verified"] is True
 
     observability = json.loads(
         canary_path(tmp_path, "observability").read_text("utf-8")
     )
-    assert (
-        observability["audit_max_entries_per_poll"]
-        == CHECKER.STEADY_AUDIT_MAX_ENTRIES_PER_POLL
-    )
-    assert (
-        observability["audit_max_bytes_per_poll"]
-        == CHECKER.STEADY_AUDIT_MAX_BYTES_PER_POLL
-    )
+    assert observability["readiness_withheld_until_verified"] is True
+    assert observability["steady_state_audit_verified"] is True
 
     approval = json.loads(
         canary_path(tmp_path, "governance_approval").read_text("utf-8")
@@ -221,7 +212,6 @@ def test_generated_canaries_encode_fixed_first_release_constants(tmp_path: Path)
     assert approval["receiver_policy_digest_hex"] == RECEIVER_POLICY
     assert approval["replay_namespace_digest_hex"] == REPLAY_NAMESPACE
     assert approval["replica_set_digest_hex"] == REPLICA_SET
-    assert approval["kubo_ingress_binding_digest_hex"] == KUBO_INGRESS_BINDING
     assert (
         approval["signed_head_ingress_binding_digest_hex"]
         == SIGNED_HEAD_INGRESS_BINDING
@@ -236,8 +226,8 @@ def test_generated_canaries_encode_fixed_first_release_constants(tmp_path: Path)
     publication = json.loads(
         canary_path(tmp_path, "publication_e2e").read_text("utf-8")
     )
-    assert publication["post_loss_same_cid_repair_verified"] is True
-    assert publication["bounded_rotating_audit_verified"] is True
+    assert publication["damaged_source_withdraws_readiness"] is True
+    assert publication["steady_state_audit_verified"] is True
     assert publication["fresh_torii_reads_verified"] is True
     assert publication["stopped_service_reads_rejected"] is True
 
@@ -248,7 +238,6 @@ def test_generated_canaries_encode_fixed_first_release_constants(tmp_path: Path)
         "--receiver-policy-digest-hex",
         "--replay-namespace-digest-hex",
         "--replica-set-digest-hex",
-        "--kubo-ingress-binding-digest-hex",
         "--signed-head-ingress-binding-digest-hex",
     ),
 )
@@ -275,7 +264,6 @@ def test_ingress_qualification_digests_are_required_before_write(
         "--receiver-policy-digest-hex",
         "--replay-namespace-digest-hex",
         "--replica-set-digest-hex",
-        "--kubo-ingress-binding-digest-hex",
         "--signed-head-ingress-binding-digest-hex",
     ),
 )

@@ -16,7 +16,7 @@ use std::time::Instant;
 use iroha_sccp::light_client::SccpVerifierWorkV1;
 
 use super::{
-    Error, ForgeryIngressError, Queue, SubmissionOrigin,
+    Error, ForgeryIngressError, ProofCharge, Queue, SubmissionOrigin,
     pairing_bucket::{BURST_NS, Debts, PairingBucket, SOURCE_SHARE_NS, TOKEN_NS},
 };
 use crate::smartcontracts::isi::sccp::admission::{
@@ -121,7 +121,7 @@ fn tokens(work: &SccpVerifierWorkV1) -> u32 {
 /// The limits of one submission.
 pub(super) struct LightClientAdmission<'queue> {
     queue: &'queue Queue,
-    origin: SubmissionOrigin,
+    proof: &'queue mut ProofCharge,
     /// The bucket let this submission start. Later frames of a self-claim only add to its cost,
     /// because a claim that stops halfway wastes the work already done.
     started: bool,
@@ -131,10 +131,10 @@ pub(super) struct LightClientAdmission<'queue> {
 }
 
 impl<'queue> LightClientAdmission<'queue> {
-    pub(super) const fn new(queue: &'queue Queue, origin: SubmissionOrigin) -> Self {
+    pub(super) const fn new(queue: &'queue Queue, proof: &'queue mut ProofCharge) -> Self {
         Self {
             queue,
-            origin,
+            proof,
             started: false,
             charged: 0,
             refused: None,
@@ -161,20 +161,28 @@ impl LightClientIngress for LightClientAdmission<'_> {
     }
 
     fn verify(&mut self, work: &SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1> {
-        if self.origin == SubmissionOrigin::LocalKeeper {
+        let origin = self.proof.origin();
+        if origin == SubmissionOrigin::LocalKeeper {
             return Ok(());
         }
         // No lock spans the verification: the cost is charged before it starts.
         let mut bucket = self.queue.light_client_ingress.lock();
-        bucket.refill(Instant::now());
-        if !self.started && !bucket.may_start(self.origin) {
+        let now = Instant::now();
+        bucket.refill(now);
+        if !self.started && !bucket.may_start(origin) {
             return Err(self.refuse(Error::SccpForgeryIngress(
                 ForgeryIngressError::LightClientRateLimited,
             )));
         }
+        // Reserve the configured per-source allowance before taking shared capacity.
+        // Neither limit charges a submission that the other refuses.
+        if let Err(reject) = self.queue.charge_sccp_proof(self.proof, work, now) {
+            self.refused = Some(Error::Full);
+            return Err(reject);
+        }
         self.started = true;
         self.charged = tokens(work);
-        bucket.owe(self.origin, self.charged);
+        bucket.owe(origin, self.charged);
         Ok(())
     }
 
@@ -183,7 +191,9 @@ impl LightClientIngress for LightClientAdmission<'_> {
         self.queue
             .light_client_ingress
             .lock()
-            .refund(self.origin, charged);
+            .refund(self.proof.origin(), charged);
+        self.queue
+            .refund_unused_sccp_frame(self.proof, Instant::now());
     }
 }
 

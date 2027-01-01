@@ -24,7 +24,7 @@ from types import ModuleType
 from typing import Iterable, Optional
 
 HEAD_REQUEST_ACTION = "MinistryTransparencyHeadUpdateV1"
-DEFAULT_IPNS_KEY = "ministry-transparency.latest"
+DEFAULT_HEAD_NAME = "ministry-transparency.latest"
 DEFAULT_HEAD_UPDATER_PATH = Path(__file__).with_name("publisher_head_updater.py")
 
 
@@ -125,7 +125,7 @@ def write_head_update_request(
     generated_at: str,
     generated_at_slug: str,
     sorafs_cid_hex: str,
-    ipns_key: str,
+    head_name: str,
     manifest_path: Path,
     checksums_path: Path,
     action_path: Path,
@@ -145,7 +145,7 @@ def write_head_update_request(
         "quarter": quarter,
         "generated_at": generated_at,
         "sorafs_cid_hex": sorafs_cid_hex,
-        "ipns_key": ipns_key,
+        "head_name": head_name,
         "release_dir": f"ministry/releases/{quarter}",
         "manifest_path": str(manifest_path),
         "checksums_path": str(checksums_path),
@@ -183,7 +183,6 @@ def process_head_request(
     request_path: Path,
     governance_dir: Path,
     updater_module_path: Path,
-    ipns_template: Optional[str],
     dry_run: bool,
 ) -> Path:
     """Process a single head-update file via the publisher helper."""
@@ -200,7 +199,7 @@ def process_head_request(
     queue_dir = request_path.parent
     processed_dir = queue_dir / "processed"
     publisher_dir = governance_dir / "publisher"
-    state_dir = publisher_dir / "ipns_heads"
+    state_dir = publisher_dir / "heads"
     log_path = publisher_dir / "head_updates.log"
 
     config = head_update_config_cls(
@@ -208,7 +207,6 @@ def process_head_request(
         processed_dir=processed_dir,
         state_dir=state_dir,
         log_path=log_path,
-        ipns_template=ipns_template,
         dry_run=dry_run,
     )
     return handle_request_file(request_path, config)
@@ -343,10 +341,10 @@ def main() -> None:
         help="Skip the `cargo xtask ... anchor` invocation (useful for dry runs).",
     )
     parser.add_argument(
-        "--ipns-key",
-        default=DEFAULT_IPNS_KEY,
+        "--head-name",
+        default=DEFAULT_HEAD_NAME,
         help=(
-            "IPNS key alias recorded in publisher head-update requests "
+            "Head name recorded in publisher head-update requests "
             "(defaults to %(default)s)"
         ),
     )
@@ -362,13 +360,6 @@ def main() -> None:
         "--head-updater-path",
         default=str(DEFAULT_HEAD_UPDATER_PATH),
         help="Path to publisher_head_updater.py (used with --auto-head-update)",
-    )
-    parser.add_argument(
-        "--head-update-ipns-template",
-        help=(
-            "Optional IPNS publish command template forwarded to the head "
-            "updater when --auto-head-update is enabled."
-        ),
     )
     parser.add_argument(
         "--head-update-dry-run",
@@ -445,7 +436,7 @@ def main() -> None:
             generated_at=generated_at,
             generated_at_slug=generated_at_slug,
             sorafs_cid_hex=sorafs_cid,
-            ipns_key=args.ipns_key,
+            head_name=args.head_name,
             manifest_path=manifest_path,
             checksums_path=checksums_path,
             action_path=action_path,
@@ -462,7 +453,6 @@ def main() -> None:
                 request_path=head_request_path,
                 governance_dir=governance_dir,
                 updater_module_path=head_updater_path,
-                ipns_template=args.head_update_ipns_template,
                 dry_run=args.head_update_dry_run,
             )
             if args.head_update_dry_run:

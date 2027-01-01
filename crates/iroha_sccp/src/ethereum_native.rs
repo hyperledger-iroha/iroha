@@ -15,7 +15,7 @@
 use core::fmt;
 use iroha_crypto::{
     EthereumBlsCommitteeKeys, ethereum_bls_pop_fast_aggregate_verify,
-    ethereum_bls_pop_validate_public_key,
+    ethereum_bls_pop_validate_public_keys,
 };
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -720,7 +720,8 @@ impl DecodedCommittee {
     fn new(committee: &SyncCommittee) -> Option<Arc<Self>> {
         #[cfg(test)]
         COMMITTEE_DECODINGS.with(|count| count.set(count.get() + 1));
-        let keys = EthereumBlsCommitteeKeys::decode(committee.pubkeys.iter().map(|key| &key.0))?;
+        let keys =
+            EthereumBlsCommitteeKeys::decode(&committee.pubkeys.map(BlsPublicKey::to_bytes))?;
         Some(Arc::new(Self {
             committee: *committee,
             keys,
@@ -779,17 +780,17 @@ impl CommitteeCache {
         let decoded = DecodedCommittee::new(committee);
         let invalid = match &decoded {
             Some(entry) => entry.keys.first_invalid(),
-            None => committee
-                .pubkeys
-                .iter()
-                .position(|key| ethereum_bls_pop_validate_public_key(&key.0).is_err()),
+            None => ethereum_bls_pop_validate_public_keys(
+                &committee.pubkeys.map(BlsPublicKey::to_bytes),
+            )
+            .err(),
         };
         if let Some(position) = invalid {
             return Err(EthereumLightClientError::InvalidCommitteePublicKey(
                 position,
             ));
         }
-        ethereum_bls_pop_validate_public_key(&committee.aggregate_pubkey.0)
+        ethereum_bls_pop_validate_public_keys(&[committee.aggregate_pubkey.0])
             .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)?;
         if let Some(entry) = &decoded {
             self.insert(entry);
@@ -1027,7 +1028,8 @@ impl LightClientUpdate {
         }
         Ok(())
     }
-    /// Verify the aggregate signature against the committee of `period(signature_slot)`.
+    /// Verify the aggregate signature against the committee of `period(signature_slot)`, which
+    /// must come from verified state.
     ///
     /// # Errors
     ///
@@ -1834,10 +1836,10 @@ mod tests {
     /// `SyncCommittee::validate` without retained committees: one key after the other.
     fn validate_each_key(committee: &SyncCommittee) -> Result<(), EthereumLightClientError> {
         for (position, public_key) in committee.pubkeys.iter().enumerate() {
-            ethereum_bls_pop_validate_public_key(&public_key.0)
+            ethereum_bls_pop_validate_public_keys(&[public_key.0])
                 .map_err(|_| EthereumLightClientError::InvalidCommitteePublicKey(position))?;
         }
-        ethereum_bls_pop_validate_public_key(&committee.aggregate_pubkey.0)
+        ethereum_bls_pop_validate_public_keys(&[committee.aggregate_pubkey.0])
             .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)
     }
     #[test]

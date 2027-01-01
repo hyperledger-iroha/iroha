@@ -28,6 +28,8 @@ pub struct BindingInvocation {
     original: BindingPreparations,
     transaction: usize,
     next_read: Cell<usize>,
+    /// Whether any read of this transaction met a stored binding.
+    met_binding: Cell<bool>,
     generation: usize,
 }
 
@@ -217,11 +219,50 @@ impl BindingRun {
             original: self.original.clone(),
             transaction,
             next_read: Cell::new(0),
+            met_binding: Cell::new(false),
             generation: self.generation,
         }
     }
+
+    /// Pass over the next `count` transactions, none of which has a binding.
+    ///
+    /// Every later transaction keeps the occurrence it has when each of these
+    /// executes on its own, so a retry may divide the same source differently.
+    /// A binding that an earlier pass retained inside this range was present
+    /// then, and its absence now is a local inconsistency, as for a real read.
+    pub(crate) fn skip_unbound(
+        &mut self,
+        count: usize,
+    ) -> Result<(), crate::execution_attempt::ExecutionDeferred> {
+        let Some(last) = count.checked_sub(1) else {
+            return Ok(());
+        };
+        let last = self
+            .next_transaction
+            .checked_add(last)
+            .filter(|&last| last < usize::MAX)
+            .ok_or_else(invariant)?;
+        let mut bank = self.original.0.lock().map_err(|()| invariant())?;
+        if bank.generation != self.generation {
+            return Err(invariant());
+        }
+        bank.pass_unbound((last, usize::MAX))?;
+        self.next_transaction = last + 1;
+        Ok(())
+    }
+
+    /// Transactions of this pass that already have an occurrence.
+    #[cfg(test)]
+    pub(crate) fn transactions(&self) -> usize {
+        self.next_transaction
+    }
 }
 impl BindingInvocation {
+    /// Whether every read so far found no stored binding.
+    pub(crate) fn met_no_binding(&self) -> bool {
+        !self.met_binding.get()
+    }
+
     /// Rejoin the actual State read and complete only its original funded decoder.
     pub(crate) fn read(
         &self,
@@ -237,6 +278,9 @@ impl BindingInvocation {
             return Err(ExecutionAttemptError::Deferred(invariant()));
         }
         let identity = (self.transaction, read);
+        if binding.is_some() {
+            self.met_binding.set(true);
+        }
         let binding = binding.map(|(path, row)| (path.as_bytes(), row));
         // Completion retires decoder controls while the bank is locked. Keep
         // arbitrary original-pool callbacks outside this physical guard.
@@ -474,6 +518,34 @@ impl Bank {
             self.traversals += 1;
         }
         true
+    }
+
+    /// Move past occurrences up to `last`, none of which may be retained unseen.
+    fn pass_unbound(
+        &mut self,
+        last: (usize, usize),
+    ) -> Result<(), crate::execution_attempt::ExecutionDeferred> {
+        // An unfinished append is no node yet, but its row was present as well.
+        let unfinished = self
+            .pending_append
+            .as_ref()
+            .is_some_and(|entry| entry.identity <= last);
+        if unfinished || self.last_read.is_some_and(|previous| last <= previous) {
+            return Err(invariant());
+        }
+        self.last_read = Some(last);
+        while let Some(current) = self.current.as_ref() {
+            if last < current.identity {
+                break;
+            }
+            if !self.current_seen {
+                return Err(invariant());
+            }
+            if !self.advance() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Admit one actual metadata node before moving an existing inline payload into it.

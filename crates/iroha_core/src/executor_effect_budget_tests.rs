@@ -50,6 +50,42 @@ mod effect_budget {
         );
     }
 
+    /// A later payment may spell its amount with more bytes than the first one.
+    #[test]
+    fn a_root_admits_any_amount_only_with_byte_slack() {
+        let mut cache = IvmCache::new();
+        let state = fixture();
+        let source = signed(&state, Executable::Instructions(writes().into()));
+        let mut run = |cap: u64| {
+            let mut block = next_block(&state);
+            let mut tx =
+                block.transaction_for_fastpq_testing(Hash::from(source.hash_as_entrypoint()));
+            assert!(!tx.execution_effects_admit_any_amount(), "no root yet");
+            tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+            tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+            tx.pipeline.overlay_max_instructions = 0;
+            tx.pipeline.overlay_max_bytes = cap;
+            let admitted = Executor::Initial
+                .execute_transaction(&mut tx, &ALICE_ID, &source, &mut cache)
+                .is_ok();
+            (admitted, tx.execution_effects_admit_any_amount())
+        };
+        assert_eq!(run(0), (true, true), "zero means no byte limit");
+        let (mut refused, mut least) = (1, 1 << 16);
+        assert_eq!(run(least), (true, true));
+        while least - refused > 1 {
+            let cap = refused + (least - refused) / 2;
+            if run(cap).0 {
+                least = cap;
+            } else {
+                refused = cap;
+            }
+        }
+        assert_eq!(run(least), (true, false));
+        assert_eq!(run(least + 63), (true, false));
+        assert_eq!(run(least + 64), (true, true));
+    }
+
     #[test]
     fn plain_instruction_group_checks_exact_count_before_first_effect() {
         let mut cache = IvmCache::new();

@@ -398,6 +398,12 @@ impl World {
         } else {
             params.payload_retry_interval
         };
+        let stripe_rows = instance
+            .config(1)
+            .epoch
+            .da_layout
+            .shape(1)
+            .map_or(0, |shape| u64::try_from(shape.chunk_count()).unwrap_or(0));
         let exec = profile.exec_base + profile.exec_per_kib * 8;
         let g_norm = x + exec + 5 * delta + 4 * small_delta;
         let t_max = effective_t_max(&local, &instance.config(1));
@@ -432,9 +438,11 @@ impl World {
             t_req,
             rebroadcast: local.rebroadcast_interval,
             // One non-preemptible event at most: a certificate-laden `Status` or proposal
-            // (≤ q + 8 pairings), plus rounding.
+            // (≤ q + 8 pairings) or the signature table of a payload manifest (two pairings for
+            // the table and for each row of the one stripe that these payloads fill), plus
+            // rounding.
             eps_tick: 2
-                + cpu(u64::try_from(committee.q()).unwrap_or(1) + 8)
+                + cpu((u64::try_from(committee.q()).unwrap_or(1) + 8).max(2 * (stripe_rows + 1)))
                 + profile.cpu_us_per_event / 1_000,
         }
     }

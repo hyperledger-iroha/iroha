@@ -13,7 +13,7 @@ use crate::{
 };
 use futures::future::{BoxFuture, join_all};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, crypto::rustls::HandshakeData};
-use std::{cell::RefCell, io, time::Duration};
+use std::{io, sync::Mutex, time::Duration};
 
 impl Listener {
     async fn accept(&self, drains: &Drains) -> Stream {
@@ -41,7 +41,7 @@ fn check_handshake(connection: &Connection, name: Option<&str>) {
 type Stream = tokio::io::Join<RecvStream, SendStream>;
 
 #[derive(Default)]
-struct Drains(RefCell<Vec<BoxFuture<'static, Connection>>>);
+struct Drains(Mutex<Vec<BoxFuture<'static, Connection>>>);
 impl Drains {
     fn track(&self, connection: Connection, (send, recv): (SendStream, RecvStream)) -> Stream {
         assert_eq!(send.id(), recv.id());
@@ -51,7 +51,7 @@ impl Drains {
         );
         assert!(!recv.is_0rtt());
         let acknowledged = send.stopped();
-        self.0.borrow_mut().push(Box::pin(async move {
+        self.0.lock().unwrap().push(Box::pin(async move {
             // The last receiver may send its completion close before the
             // response FIN's transport ACK reaches this end.
             match acknowledged.await {
@@ -283,13 +283,13 @@ async fn exercise_private_fetch(fault: Fault) {
                     } else {
                         middle_result.unwrap();
                     }
-                    let closed = join_all(drains.0.into_inner()).await;
+                    let closed = join_all(drains.0.into_inner().unwrap()).await;
                     assert_eq!(closed.len(), 3 - usize::from(reset));
                 }
             };
             let (received, ()) = tokio::join!(exchange, relays);
             assert_eq!(dials, circuits);
-            assert_eq!(reset_stream.0.borrow().len(), usize::from(interrupt));
+            assert_eq!(reset_stream.0.lock().unwrap().len(), usize::from(interrupt));
             if interrupt {
                 // The entry may see an ordinary FIN when the middle drops its
                 // sender. A missing authenticated response still fails the read.

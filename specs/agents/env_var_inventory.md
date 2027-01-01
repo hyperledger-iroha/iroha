@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1477** · Unique variables: **419**
+Total references: **1482** · Unique variables: **421**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -231,7 +231,7 @@ Total references: **1477** · Unique variables: **419**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 56, test: 657, tool: 9)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 56, test: 660, tool: 9)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -363,6 +363,7 @@ Total references: **1477** · Unique variables: **419**
 - test: crates/iroha_config/tests/push_provider_credentials.rs — `let base_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base.toml");`
 - test: crates/iroha_config/tests/queue_plan_retirement.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base.toml"),`
 - test: crates/iroha_config/tests/sccp_node_config.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base.toml")`
+- test: crates/iroha_config/tests/sccp_proof_pacing.rs — `let base_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base.toml");`
 - test: crates/iroha_config/tests/soracloud_hosted_http_bounds.rs — `let base_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base.toml");`
 - test: crates/iroha_config/tests/sorafs_gateway_runtime_providers.rs — `let base_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base.toml");`
 - test: crates/iroha_config/tests/sorafs_gateway_runtime_providers.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/compliance-checkpoint.nrt");`
@@ -630,6 +631,7 @@ Total references: **1477** · Unique variables: **419**
 - test: crates/iroha_kagami/src/codec.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_kagami/src/codec.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_kagami/src/codec.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_kagami/src/genesis/generate.rs — `let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");`
 - test: crates/iroha_kagami/src/genesis/generate.rs — `let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");`
 - test: crates/iroha_kagami/src/genesis/generate.rs — `let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");`
 - test: crates/iroha_kagami/src/genesis/generate.rs — `let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");`
@@ -913,6 +915,7 @@ Total references: **1477** · Unique variables: **419**
 - test: integration_tests/tests/support/peer_transport_config.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/iroha_config/tests/fixtures");`
 - test: integration_tests/tests/support/rs16_paid_restart.rs — `let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/core/first_release_history");`
 - test: integration_tests/tests/support/rs16_row_source.rs — `let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: integration_tests/tests/taikai_da.rs — `let driver = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/taikai_da.rs — `let driver = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));`
 - test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -1551,6 +1554,14 @@ Total references: **1477** · Unique variables: **419**
 ## IROHA_STOCK_PYTHON (test: 1)
 
 - test: integration_tests/tests/native_game_sessions/stock/operator.rs — `let python = std::env::var_os("IROHA_STOCK_PYTHON")`
+
+## IROHA_TAIKAI_CRASH_SEED (test: 1)
+
+- test: integration_tests/tests/taikai_da.rs — `let seed = std::env::var("IROHA_TAIKAI_CRASH_SEED").unwrap_or_else(|_| "7".to_owned());`
+
+## IROHA_TAIKAI_LIVE_SEGMENTS (test: 1)
+
+- test: integration_tests/tests/taikai_da.rs — `std::env::var("IROHA_TAIKAI_LIVE_SEGMENTS").map_or(Ok(0), |segments| segments.parse())?;`
 
 ## IROHA_TEST_AMX_CRASH_CUT (prod: 1)
 

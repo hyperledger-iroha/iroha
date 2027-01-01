@@ -95,9 +95,9 @@ test("browser exposes credential-free capabilities without native account reads"
   }).getSccpCapabilitiesV1());
 });
 
-test("browser reads the four compiled profiles and their light-client activations", async () => {
+test("browser reads the compiled profiles and their light-client activations", async () => {
   const fixture = capabilities();
-  const names = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"];
+  const names = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_mainnet"];
   fixture.profiles = names.map(network => ({ ...fixture.profiles[0], network: { network, profile: null } }));
   fixture.light_client_profiles = names.map(network => ({
     ...fixture.light_client_profiles[0], network: { network, profile: null },
@@ -143,11 +143,11 @@ for (const Client of [ToriiClient]) {
     assert.deepEqual(result[0].network, Object.assign(Object.create(null), NETWORK));
     assert.equal(result[0].revisions["1"].activation.activation, "paused");
   });
-  test(`${name} accepts a full five-route registry and keeps the TON profiles distinct`, async () => {
+  test(`${name} accepts a full registry and keeps the TON profiles distinct`, async () => {
     const profiles = [
       ["ethereum_mainnet", "taira_eth_xor"], ["bsc_mainnet", "taira_bsc_xor"],
       ["ton_mainnet", "taira_ton_xor"], ["ton_testnet", "taira_ton_testnet_xor"],
-      ["ton_testnet_kusd", "taira_ton_testnet_kusd"],
+      ["ton_testnet_kusd", "taira_ton_testnet_kusd"], ["solana_mainnet", "taira_sol_xor"],
     ];
     const rows = profiles.map(([network, route_id]) => {
       const [row] = registry();
@@ -155,6 +155,10 @@ for (const Client of [ToriiClient]) {
         const code = { hash: HASH, depth: 1 };
         row.revisions["1"].deployment = {
           family: "ton", deployment: { master_account: HASH, minter_code: code, wallet_code: code, bucket_code: code },
+        };
+      } else if (network === "solana_mainnet") {
+        row.revisions["1"].deployment = {
+          family: "solana", deployment: { program: HASH, route: HASH, program_hash: HASH },
         };
       }
       return { ...row, network: { network, profile: null }, route_id };
@@ -165,6 +169,8 @@ for (const Client of [ToriiClient]) {
       const changed = rows.map((row, index) => (index === wrong ? { ...row, route_id: rows[other].route_id } : row));
       await assert.rejects(() => client(async () => response(changed)).getSccpRegistryV1());
     }
+    rows[5].revisions["1"].deployment = rows[0].revisions["1"].deployment;
+    await assert.rejects(() => client(async () => response(rows)).getSccpRegistryV1());
   });
   for (const direction of ["inbound", "outbound"]) {
     test(`${name} bounds and encodes ${direction} cursor pages and preserves integers`, async () => {

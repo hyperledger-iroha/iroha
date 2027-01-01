@@ -867,9 +867,16 @@ impl LiveObligations {
             world.sumeragi_amx_participant.get().canonical(),
         );
         // An invalid or incomplete capture set never weakens the old conservative graph pin.
+        // Neither does a pool that cannot hold the check: its refusal keeps the counts, which
+        // are zero exactly when no native owner is live. The executor migration asks only that
+        // of this census, so a local refusal cannot change its answer.
         if super::native_amx_capture::enabled(world.runtime_selection.canonical()).ok()
             == Some(true)
-            && super::native_amx_capture::validate_persistence(world).is_ok()
+            && super::native_amx_capture::validate_persistence(
+                world,
+                world.sccp_committee_generations.allocation_budget(),
+            )
+            .is_ok()
         {
             amx.amx_decisions = 0;
             amx.amx_settlements = 0;
@@ -900,7 +907,10 @@ impl LiveObligations {
     pub(super) fn for_retirement(
         world: &crate::state::WorldTransaction<'_, '_>,
         now_ms: u64,
-    ) -> Result<(Self, BTreeSet<DefinitionId>), crate::state::StateStorageAdmissionError> {
+    ) -> Result<
+        (Self, super::native_amx_capture::RetirementPins),
+        crate::state::StateStorageAdmissionError,
+    > {
         let (amx, pins) = match super::native_amx_capture::retirement_pins(world)? {
             Some(pins) => (Self::default(), pins),
             None => (
@@ -908,7 +918,7 @@ impl LiveObligations {
                     world.sumeragi_amx.get(),
                     world.sumeragi_amx_participant.get().canonical(),
                 ),
-                BTreeSet::new(),
+                super::native_amx_capture::RetirementPins::default(),
             ),
         };
         Ok((

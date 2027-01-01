@@ -39,7 +39,8 @@ std::thread_local! {
 
 /// A physical-thread-local diagnostic destination; never an execution policy.
 /// Nested scopes restore their exact predecessor even during unwinding. The guard
-/// cannot move across threads. Only the isolated native replay owner installs it.
+/// cannot move across threads. Only the isolated native replay owner and payment
+/// observations that never apply install it.
 pub(crate) struct ReplayObservationScope {
     previous: bool,
     _physical_thread: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -105,6 +106,21 @@ pub(crate) struct PublicLaneStakingStatusOverlay {
     _not_send_or_sync: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl PublicLaneStakingStatusOverlay {
+    /// Whether committing this overlay would publish nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        PUBLIC_LANE_STAKING_STATUS_OVERLAYS.with(|overlays| {
+            self.depth
+                .checked_sub(1)
+                .and_then(|index| {
+                    overlays
+                        .borrow()
+                        .get(index)
+                        .map(|frame| frame.updates.is_empty())
+                })
+                .unwrap_or(false)
+        })
+    }
+
     /// Merge staged updates into the parent overlay or publish them globally.
     pub(crate) fn commit(mut self) {
         self.finish(true);
@@ -623,6 +639,32 @@ fn nexus_fee_slot() -> &'static Mutex<NexusFeeSnapshot> {
 fn nexus_staking_slot() -> &'static Mutex<NexusStakingStatusState> {
     NEXUS_STAKING_STATUS.get_or_init(|| Mutex::new(NexusStakingStatusState::default()))
 }
+/// Record one successful charge that settled `count` consecutive equal fees.
+/// Every counter and last value equals that of `count` individual records.
+pub(crate) fn record_repeated_nexus_fee_charge(event: NexusFeeEvent, count: u64) {
+    let Some(earlier) = count.checked_sub(1) else {
+        return;
+    };
+    debug_assert!(matches!(event, NexusFeeEvent::Charged { .. }));
+    if earlier != 0 && !replay_observations_are_isolated() {
+        #[cfg(test)]
+        let guard = try_reentrant_test_guard(&OPERATOR_STATUS_TEST_LOCK);
+        #[cfg(test)]
+        let owned = guard.is_some();
+        #[cfg(not(test))]
+        let owned = true;
+        if owned && let NexusFeeEvent::Charged { payer_kind, .. } = &event {
+            let mut slot = lock_operator_status_slot(nexus_fee_slot(), "nexus fee status");
+            slot.charged_total = slot.charged_total.saturating_add(earlier);
+            let by_payer = match payer_kind {
+                NexusFeePayer::Payer => &mut slot.charged_via_payer_total,
+                NexusFeePayer::Sponsor => &mut slot.charged_via_sponsor_total,
+            };
+            *by_payer = by_payer.saturating_add(earlier);
+        }
+    }
+    record_nexus_fee_event(event);
+}
 /// Record a Nexus fee debit outcome for later status/telemetry surfacing.
 pub fn record_nexus_fee_event(event: NexusFeeEvent) {
     if replay_observations_are_isolated() {
@@ -847,6 +889,43 @@ pub fn reset_nexus_economics_for_tests() {
             .reset_epoch
             .checked_add(1)
             .expect("nexus staking reset epoch must not overflow");
+    }
+}
+#[cfg(test)]
+mod repeated_nexus_fee_tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_charge_equals_its_individual_records() {
+        let _guard = operator_status_test_guard();
+        let charge = |payer_kind| NexusFeeEvent::Charged {
+            payer_kind,
+            payer_id: "payer".to_owned(),
+            amount: Quantity::from(3_u32),
+            asset_id: "fee asset".to_owned(),
+        };
+        for payer in [NexusFeePayer::Payer, NexusFeePayer::Sponsor] {
+            for count in [0, 1, 2, 7] {
+                reset_nexus_economics_for_tests();
+                for _ in 0..count {
+                    record_nexus_fee_event(charge(payer));
+                }
+                let expected = format!("{:?}", nexus_fee_snapshot());
+                reset_nexus_economics_for_tests();
+                record_repeated_nexus_fee_charge(charge(payer), count);
+                assert_eq!(format!("{:?}", nexus_fee_snapshot()), expected);
+            }
+        }
+        reset_nexus_economics_for_tests();
+    }
+
+    #[test]
+    fn an_empty_staking_overlay_holds_no_update() {
+        let _guard = operator_status_test_guard();
+        let overlay = begin_public_lane_staking_status_overlay();
+        assert!(overlay.is_empty());
+        record_public_lane_slash(LaneId::new(43));
+        assert!(!overlay.is_empty());
     }
 }
 #[cfg(test)]

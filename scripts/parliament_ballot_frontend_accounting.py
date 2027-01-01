@@ -23,7 +23,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 # The preparation boundary ends before relation evaluation. The inline AES
 # schedule, batched selector and field work are charged in the backend.
-REVIEWED_SOURCE_SHA256 = "69f2a86280ce50dd25b2551a33990707f50709b5c0da05b5fe51bbf44a16481a"
+REVIEWED_SOURCE_SHA256 = "407407ad56d38be579078f81d89517698c7db7015cc0ffeab048f78a6afb9e31"
 ROWS = {"candidate": (33, 10538), "comparator": (22, 10463)}
 PROOF_BYTES = {("candidate", "registration"): 160148, ("candidate", "vote"): 233012,
                ("comparator", "registration"): 109498, ("comparator", "vote"): 158074}

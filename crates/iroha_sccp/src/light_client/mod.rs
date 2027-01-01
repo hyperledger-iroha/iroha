@@ -28,12 +28,14 @@
 
 pub mod bsc;
 pub mod ethereum;
+pub mod frame_work;
 mod initial;
 pub mod prepared;
 pub mod profile;
 pub mod proof;
 pub(crate) mod set_ref;
 mod shape;
+pub mod solana;
 mod source_error;
 pub mod state;
 pub mod ton;
@@ -54,7 +56,8 @@ use iroha_data_model::{
 };
 
 use self::{
-    bsc::BscLcError, ethereum::EthereumLcError, profile::SccpChainProfilesV1, ton::TonLcError,
+    bsc::BscLcError, ethereum::EthereumLcError, profile::SccpChainProfilesV1,
+    solana::SolanaContext, ton::TonLcError,
 };
 pub use self::{
     proof::{
@@ -63,6 +66,7 @@ pub use self::{
     },
     state::{SccpLcDeltaV1, SccpLcInitialStateV1, SccpLcPurgeV1, SccpLcStateView},
 };
+use crate::solana::proof::SolanaProofError;
 
 /// Stored data an advance, proof or bootstrap conflicts with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +112,8 @@ pub enum SccpLcError {
         found: SccpNetworkV1,
     },
     /// The network's light client reads no checkpoints, so a trusted checkpoint would recover
-    /// nothing (TON: old blocks are reached through `OldMcBlocksInfo`).
+    /// nothing (TON: old blocks are reached through `OldMcBlocksInfo`; Solana: every event is
+    /// attested by itself).
     CheckpointsUnused(SccpNetworkV1),
     /// No light client is installed for the network.
     NotInstalled(SccpNetworkV1),
@@ -198,6 +203,8 @@ pub enum SccpLcError {
     Bsc(BscLcError),
     /// TON-specific verification failure.
     Ton(TonLcError),
+    /// Solana-specific verification failure.
+    Solana(SolanaProofError),
 }
 
 impl fmt::Display for SccpLcError {
@@ -297,6 +304,7 @@ impl fmt::Display for SccpLcError {
             Self::Ethereum(error) => write!(formatter, "Ethereum light client: {error}"),
             Self::Bsc(error) => write!(formatter, "BSC light client: {error}"),
             Self::Ton(error) => write!(formatter, "TON light client: {error}"),
+            Self::Solana(error) => write!(formatter, "Solana light client: {error}"),
         }
     }
 }
@@ -306,6 +314,12 @@ impl std::error::Error for SccpLcError {}
 impl From<EthereumLcError> for SccpLcError {
     fn from(value: EthereumLcError) -> Self {
         Self::Ethereum(value)
+    }
+}
+
+impl From<SolanaProofError> for SccpLcError {
+    fn from(value: SolanaProofError) -> Self {
+        Self::Solana(value)
     }
 }
 
@@ -362,7 +376,8 @@ fn ensure_supported(network: SccpNetworkV1) -> Result<(), SccpLcError> {
         SccpNetworkV1::EthereumMainnet
         | SccpNetworkV1::BscMainnet
         | SccpNetworkV1::TonMainnet
-        | SccpNetworkV1::TonTestnet => Ok(()),
+        | SccpNetworkV1::TonTestnet
+        | SccpNetworkV1::SolanaMainnet => Ok(()),
         SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
             Err(SccpLcError::UnsupportedNetwork(network))
         }
@@ -643,6 +658,11 @@ pub fn apply_advance_with_profiles<V: SccpLcStateView + ?Sized>(
             &advance,
             taira_now_ms,
         ),
+        SccpLcAdvanceV1::Solana(advance) => Ok(SccpLcDeltaV1 {
+            head: SolanaContext::new(profiles, view, taira_now_ms)?
+                .advance(&light_client.head, &advance)?,
+            ..SccpLcDeltaV1::default()
+        }),
         SccpLcAdvanceV1::Backfill {
             segment: SccpLcSegmentV1::Ethereum(segment),
         } => ethereum::apply_backfill(view, &light_client, &segment, taira_now_ms),
@@ -724,6 +744,14 @@ pub fn verify_proof_with_profiles<V: SccpLcStateView + ?Sized>(
             &proof,
             taira_now_ms,
         ),
+        SccpSourceProofV1::Solana(proof) => {
+            let context = SolanaContext::new(profiles, view, taira_now_ms)?;
+            let (event, _) = context.proof(route, &proof)?;
+            Ok(SccpVerifiedProofV1 {
+                event: event.into_detached(),
+                checkpoints: Vec::new(),
+            })
+        }
     }
 }
 
@@ -973,6 +1001,10 @@ fn signing_deadline<'a>(
                 memory,
             )
         }
+        SccpNetworkV1::SolanaMainnet => {
+            profiles.solana()?;
+            Ok(solana::weak_subjectivity_deadline_ms(client))
+        }
         SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
             Err(SccpLcError::UnsupportedNetwork(network).into())
         }
@@ -997,7 +1029,7 @@ pub fn verify_trusted_checkpoint<V: SccpLcStateView + ?Sized>(
     taira_now_ms: u64,
 ) -> Result<SccpLcCheckpointV1, SccpLcError> {
     ensure_supported(network)?;
-    if network.is_ton() {
+    if !network.is_evm() {
         return Err(SccpLcError::CheckpointsUnused(network));
     }
     let client = usable_light_client(view, network)?;
@@ -1039,20 +1071,7 @@ pub fn advance_work(
     ensure_supported(network)?;
     let decoded = SccpLcAdvanceV1::from_frame(advance.as_bytes())?;
     decoded.expect_network(network)?;
-    Ok(match &decoded {
-        SccpLcAdvanceV1::Ethereum(advance) => ethereum::advance_work(advance),
-        SccpLcAdvanceV1::Bsc(advance) => bsc::advance_work(advance),
-        SccpLcAdvanceV1::Ton(advance) | SccpLcAdvanceV1::TonTestnet(advance) => {
-            ton::advance_work(advance)
-        }
-        SccpLcAdvanceV1::Backfill {
-            segment: SccpLcSegmentV1::Ethereum(segment),
-        } => ethereum::segment_work(segment),
-        SccpLcAdvanceV1::Backfill {
-            segment: SccpLcSegmentV1::Bsc(segment),
-        } => bsc::segment_work(segment),
-    }
-    .with_frame_bytes(advance.len()))
+    Ok(decoded.work(advance.len()))
 }
 
 /// Work estimate of a source event proof of `route`, from its frame alone.
@@ -1068,14 +1087,7 @@ pub fn proof_work(
     ensure_supported(network)?;
     let decoded = SccpSourceProofV1::from_frame(proof.as_bytes())?;
     decoded.expect_network(network)?;
-    Ok(match &decoded {
-        SccpSourceProofV1::Ethereum(proof) => ethereum::proof_work(proof),
-        SccpSourceProofV1::Bsc(proof) => bsc::proof_work(proof),
-        SccpSourceProofV1::Ton(proof) | SccpSourceProofV1::TonTestnet(proof) => {
-            ton::proof_work(proof)
-        }
-    }
-    .with_frame_bytes(proof.len()))
+    Ok(decoded.work(proof.len()))
 }
 
 /// Work estimate of equivocation evidence, from its frames alone.
@@ -1093,17 +1105,57 @@ pub fn evidence_work(
     for evidence in [a, b] {
         let decoded = SccpLcEvidenceV1::from_frame(evidence.as_bytes())?;
         decoded.expect_network(network)?;
-        let work = match &decoded {
-            SccpLcEvidenceV1::Ethereum(record) => ethereum::evidence_work(record),
-            SccpLcEvidenceV1::Bsc(record) => bsc::evidence_work(record),
-            SccpLcEvidenceV1::Ton(record) | SccpLcEvidenceV1::TonTestnet(record) => {
-                ton::evidence_work(record)
-            }
-        }
-        .with_frame_bytes(evidence.len());
+        let work = decoded.work(evidence.len());
         total = total.checked_add(&work).unwrap_or(total);
     }
     Ok(total)
+}
+
+impl SccpLcAdvanceV1 {
+    /// The work of verifying this advance, whose frame has `frame_len` bytes.
+    #[must_use]
+    pub fn work(&self, frame_len: usize) -> SccpVerifierWorkV1 {
+        match self {
+            Self::Ethereum(advance) => ethereum::advance_work(advance),
+            Self::Bsc(advance) => bsc::advance_work(advance),
+            Self::Ton(advance) | Self::TonTestnet(advance) => ton::advance_work(advance),
+            Self::Solana(_) => solana::advance_work(),
+            Self::Backfill {
+                segment: SccpLcSegmentV1::Ethereum(segment),
+            } => ethereum::segment_work(segment),
+            Self::Backfill {
+                segment: SccpLcSegmentV1::Bsc(segment),
+            } => bsc::segment_work(segment),
+        }
+        .with_frame_bytes(frame_len)
+    }
+}
+
+impl SccpSourceProofV1 {
+    /// The work of verifying this proof, whose frame has `frame_len` bytes.
+    #[must_use]
+    pub fn work(&self, frame_len: usize) -> SccpVerifierWorkV1 {
+        match self {
+            Self::Ethereum(proof) => ethereum::proof_work(proof),
+            Self::Bsc(proof) => bsc::proof_work(proof),
+            Self::Ton(proof) | Self::TonTestnet(proof) => ton::proof_work(proof),
+            Self::Solana(_) => solana::proof_work(),
+        }
+        .with_frame_bytes(frame_len)
+    }
+}
+
+impl SccpLcEvidenceV1 {
+    /// The work of verifying this record, whose frame has `frame_len` bytes.
+    #[must_use]
+    pub fn work(&self, frame_len: usize) -> SccpVerifierWorkV1 {
+        match self {
+            Self::Ethereum(record) => ethereum::evidence_work(record),
+            Self::Bsc(record) => bsc::evidence_work(record),
+            Self::Ton(record) | Self::TonTestnet(record) => ton::evidence_work(record),
+        }
+        .with_frame_bytes(frame_len)
+    }
 }
 
 impl SccpVerifierWorkV1 {

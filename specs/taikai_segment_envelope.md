@@ -33,7 +33,7 @@ tooling.
 | `wallclock_unix_ms` | `u64` | Unix timestamp (milliseconds) when the segment left the encoder, establishing cross-region ordering for analytics. |
 | `ingest` | `TaikaiIngestPointer` | Links to deterministic ingest artefacts: manifest hash (`BlobDigest`), storage ticket (`StorageTicketId`), chunk Merkle root (`BlobDigest`), chunk count, and the CAR pointer (`TaikaiCarPointer`). |
 | `instrumentation` | `TaikaiInstrumentation` | Optional telemetry hints for latency, live-edge drift and ingest node identity. |
-| `metadata` | `ExtraMetadata` | Open metadata channel with governance-aware visibility controls, shared with other DA artefacts. |
+| `metadata` | `ExtraMetadata` | Further public entries of the ingest request, copied verbatim and therefore signed. |
 
 ### CAR Pointer
 
@@ -80,8 +80,9 @@ persist the indices without reassembling tuples manually.
 
 For live publication, `/v1/da/ingest` requires the caller's canonical
 `DaManifestV1` bytes in `norito_manifest`. Entries in `ExtraMetadata` use
-UTF-8 strings except for the two binary manifests below. Add those after
-preparing the DA manifest and before signing the outer request.
+UTF-8 strings except for the initialization segment and the two manifests
+below. Add the manifests after preparing the DA manifest and before signing
+the outer request.
 
 | Key | Value | Notes |
 | --- | --- | --- |
@@ -100,6 +101,7 @@ preparing the DA manifest and before signing the outer request.
 | `taikai.segment.start_pts` | Start PTS in microseconds | Required |
 | `taikai.segment.duration` | Duration in microseconds | Required |
 | `taikai.wallclock_unix_ms` | Finalisation wall-clock (Unix ms) | Required |
+| `taikai.init_segment` | CMAF initialization segment, at most 64 KiB | Optional, needed to play the stream from an operator |
 | `taikai.instrumentation.ingest_latency_ms` | Encoder→ingest latency (ms) | Optional |
 | `taikai.instrumentation.live_edge_drift_ms` | Live-edge drift vs ingest arrival (ms; negative = ahead) | Optional |
 | `taikai.instrumentation.ingest_node_id` | Ingest worker identifier | Optional |
@@ -130,8 +132,8 @@ continues to track absolute magnitudes for latency bucketing.
   floating-point conversions to preserve determinism.
 - `TaikaiTrackMetadata::average_bitrate_kbps` records the encoder target rate;
   rate-control telemetry belongs in the instrumentation struct.
-- The `metadata` field reuses the DA `ExtraMetadata` container, so existing
-  governance-only encryption semantics apply.
+- The `metadata` field reuses the DA `ExtraMetadata` container. A live
+  fragment accepts public entries only.
 
 ## Opening and publishing a stream
 
@@ -159,6 +161,10 @@ principal and signing manifest publisher must agree.
    commitment digest. Resubmit the same content with these witnesses.
    `published` confirms the local pin. Independent custody requires separate
    replication and readback evidence.
+
+Send the first fragment to an operator within `stream_idle_secs` (one day by default)
+after opening the stream, and do not leave longer pauses than that. The operator closes
+an idle stream and answers HTTP 410 from then on. A new opening starts a new stream.
 
 The per-stream DA sequence begins at zero. The replay epoch uses the low
 56 bits of the first eight hash bytes interpreted little-endian and a high
@@ -293,8 +299,8 @@ publishers can pick whichever binary aligns with their deployment environment.
 
 ### Torii Integration
 
-When `blob_class = TaikaiSegment`, Torii now synthesises the segment envelope
-and index bundle during ingest. The artefacts are spooled under
+When `blob_class = TaikaiSegment`, Torii builds the segment envelope and index
+bundle again during ingest and compares them with the signed commitments. The artefacts are spooled under
 `config.da_ingest.manifest_store_dir/taikai/` using filenames of the form
 
 ```
@@ -478,10 +484,9 @@ Each confirmed pin also has a 32-byte digest under
 scope and the BLAKE3 digests of the SSM and any TRM, using BLAKE3
 derive-key context `iroha.taikai.published-pin.v1`. A verified retry
 can recover the result after checkpoint cleanup without recreating a
-slot. Source quota charges two additional 4 KiB blocks per Taikai
-reservation for this record and its directory entry. Source reclamation
-removes the record only after finalized chain time reaches the lease
-deadline and no reader or writer holds the source.
+slot. The storage charge of the fragment covers this record. Reclamation
+removes it only after finalized chain time reaches the lease deadline and
+no reader or writer holds the source.
 
 A closing TRM must contain 1–32 distinct renditions. Torii requires one
 slot for every sequence in every advertised `ssm_range`. The union of the
@@ -536,19 +541,15 @@ and verification of the referenced media.
 
 ### Alias rotation telemetry
 
-Every accepted TRM now produces deterministic telemetry so operators can audit
-alias rotations without scraping the spool:
+Every accepted TRM updates telemetry, so operators can follow the windows of a
+stream without reading the spool:
 
 - `taikai_trm_alias_rotations_total{cluster,event,stream,alias_namespace,alias_name}`
-  increments whenever `/v1/da/ingest` accepts a routing manifest. Use this
-  metric in Grafana/Prometheus to confirm manifests are rolling forward per
-  SN13‑C’s rollout plan.
-- The Torii `/status` payload exposes a new `taikai_alias_rotations` array
+  increments whenever `/v1/da/ingest` accepts a routing manifest.
+- The Torii `/status` payload has a `taikai_alias_rotations` array
   containing `{cluster,event,stream,alias_namespace,alias_name,
   window_start_sequence,window_end_sequence,manifest_digest_hex,rotations_total,
-  last_updated_unix}` entries keyed by (cluster,event,stream). Operators can
-  capture this snapshot for evidence bundles before pushing a new alias window
-  to SoraNS.
+  last_updated_unix}` entries keyed by (cluster,event,stream).
 
 ### Lineage hints & duplicate guarding
 
@@ -584,40 +585,16 @@ monitoring tools can use this hint to confirm that windows are rolling forward
 and to reconcile the routing manifest history without re-reading the lineage
 ledger.
 
-#### Anchor evidence bundle
+The hint and the ledger belong to the retained evidence of a fragment. Torii removes
+them with the fragment, or with the stream. A deployment that has to keep them longer
+configures an anchor, which receives both and acknowledges them.
 
-Roadmap SN13-C now requires SoraNS anchors to preserve both the persisted
-lineage ledger (`taikai-trm-state-<alias_slug>.json`) and the emitted hint for
-every routing window. Operators should:
+#### Dashboards
 
-1. Copy the lineage ledger and hint spool file from
-   `config.da_ingest.manifest_store_dir/taikai/` into an evidence directory
-   (for example `artifacts/taikai/anchor/<event>/<alias>/<timestamp>/`).
-2. Capture the POST payload that Torii delivered to the SoraNS anchor (the file
-   already contains the `lineage_hint` object) and store it alongside the spool
-   files.
-3. Hash each artefact and record it in the
-   [`taikai_anchor_lineage_packet.md`](../fixtures/documentation/taikai_anchor_lineage_packet.md)
-   template so audit records can assert which manifest window superseded
-   the previous one. The template mirrors the repo evidence workflow, so you
-   can reuse `scripts/repo_evidence_manifest.py` to produce a manifest covering
-   the lineage ledger, hint, POST capture, and GAR/TRM digests.
-
-Anchoring teams should submit the completed packet with GAR v1/RPT artefacts so
-auditors have deterministic proof that alias rotations advanced monotonically
-and that Torii forwarded the lineage hint SoraNS used.
-
-#### Dashboards & alerts
-
-Alias rotation metrics now surface in Grafana via
-`dashboards/grafana/taikai_viewer.json`. Use the new **Alias rotations (last 5m)** panel
-and the `event`/`alias` variables to watch for unexpected spikes or stale
-windows. The panel plots `increase(taikai_trm_alias_rotations_total[5m])`
-grouped by alias so operators can verify that new TRMs land at the cadence
-promised in SN13-C. Wire alerts to fire when no rotations occur within the
-expected timebox or when multiple rotations hit the same alias within a short
-interval—both conditions indicate lineage mismatches that require operator
-review.
+`dashboards/grafana/taikai_viewer.json` has an **Alias rotations (last 5m)** panel with
+`event` and `alias` variables. It plots `increase(taikai_trm_alias_rotations_total[5m])`.
+A stream with checkpoints that shows no rotation for longer than one window has a
+rendition that is behind.
 
 ### Segment Signing Manifest (SSM)
 
@@ -669,23 +646,48 @@ Torii rejects Taikai submissions whose `da.proof.tier` no longer matches the
 enforced retention class, ensuring PDP/PoTR schedulers consume authenticated
 metadata only.
 
+### Readback
+
+Torii lists and serves the published fragments that it still retains. Both routes are
+public, bounded by the ordinary application rate limits, and return Norito bytes. The
+types are in `iroha_torii_shared::da::taikai`.
+
+| Request | Response |
+| --- | --- |
+| `GET /v1/taikai/streams/{transaction}/fragments?from=N&limit=K` | `TaikaiFragmentPageV1` with the first retained DA sequence, the `head` after the last one, the sequence to ask for `next`, and up to 64 fragments. Each has its DA manifest, envelope and SSM. |
+| `GET /v1/taikai/streams/{transaction}/fragments/{sequence}/shards/{index}` | One data or parity shard. |
+
+A page is a hint and carries no authority of its own. A viewer that asks an operator for
+a stream it does not have gets an empty page.
+
 ## Verification boundaries
 
-`taikai_viewer` can check a local signed presentation against a pinned
-publisher key and stream transaction hash. It verifies each manifest,
-envelope, signature and CAR, including any supplied replacement CAR, before
-publishing HLS output. Callers separately pin the init segments.
-With `shards=DIR`, a missing or invalid CAR triggers recovery from a private
-Torii source copy. The 32-byte `manifest.blake3` marker must equal the
-authenticated manifest digest. The viewer reads only bounded shard names
-from that inventory. It verifies or reconstructs the data against the chunk
-commitments, payload hash and PoR root, then checks the rebuilt CAR against
-the signed envelope. Recovery never modifies the source or the primary CAR.
-The offline verifier cannot establish payment, finality or independent
-replication. A live presentation may resume at an aligned discontinuity.
-Archive verification requires contiguous coverage. Every pinned segment must
-identify the same event and stream, including when no HLS output is requested.
-The viewer checks staged bytes and file identity before publication. A failed
-batch restores earlier outputs only while they still match the published
-files. Use a dedicated output directory with a single writer. Checking the
-path and replacing an existing file are separate filesystem operations.
+`taikai_viewer` checks a signed presentation against a pinned publisher key and stream
+transaction hash. It takes the media from Torii operators or from local files.
+
+With `--operator`, it follows the fragment lists of all given operators. It accepts a
+fragment only with a valid SSM of the pinned publisher over the exact manifest, envelope
+and stream, and every shard only if it matches its commitment in that manifest. It asks
+the operator that has answered best first, and a second one when a shard is late or
+wrong. Any mix of data and parity shards that is large enough restores the fragment. An
+operator can withhold media, but it cannot alter or add any.
+
+With `--segment`, it verifies each manifest, envelope, signature and CAR, including any
+supplied replacement CAR, before publishing HLS output. With `shards=DIR`, a missing or
+invalid CAR triggers recovery from a private Torii source copy. The 32-byte
+`manifest.blake3` marker must equal the authenticated manifest digest. The viewer reads
+only bounded shard names from that inventory. It verifies or reconstructs the data
+against the chunk commitments, payload hash and PoR root, then checks the rebuilt CAR
+against the signed envelope. Recovery never modifies the source or the primary CAR.
+
+The initialization segment comes from the signed envelope. `--init` can pin it
+separately. A track whose initialization segment or clock changes continues after an HLS
+discontinuity. In live playback all tracks list the same fragments, and a missing one is
+an explicit gap. A recording must be complete unless `--allow-gaps` accepts missing
+fragments, which it then lists as gaps.
+
+None of this establishes that the opening was paid, that it is final, or that copies are
+independent of each other. Every fragment must belong to the one event and stream of the
+pinned opening. The viewer checks staged bytes and file identity before publication. A
+failed batch restores earlier outputs only while they still match the published files.
+Use a dedicated output directory with a single writer.

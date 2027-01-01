@@ -6,15 +6,7 @@ pub(super) fn qualify_governance_authenticator(
     state: &BrokerServerStateV1,
     request: &OperationRequestV1,
 ) -> Result<Vec<u8>, BrokerError> {
-    let slot = request.binding.slot;
-    let governance_ipfs_auth_slot =
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id();
-    let authenticator = if slot == governance_ipfs_auth_slot {
-        state.backends.governance_dag_ipfs_authenticator.as_ref()
-    } else {
-        state.backends.governance_dag_head_authenticator.as_ref()
-    }
-    .ok_or(BrokerError::BindingMismatch)?;
+    let authenticator = broker_backend!(state, governance_dag_head_authenticator);
     let qualification = authenticator
         .ingress_qualification()
         .map_err(|_| BrokerError::StaleOrRevoked)?;
@@ -65,9 +57,6 @@ pub(super) fn governance_request_authenticate(
     state: &BrokerServerStateV1,
     request: &OperationRequestV1,
 ) -> Result<Vec<u8>, BrokerError> {
-    let slot = request.binding.slot;
-    let governance_ipfs_auth_slot =
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id();
     let requalify =
         || qualify_server_binding(state, &request.binding, request.provider_metadata_digest);
     let wire = decode_canonical::<GovernanceRequestAuthRequestWireV1>(
@@ -76,21 +65,10 @@ pub(super) fn governance_request_authenticate(
     )?;
     let ingress = governance_request_ingress_binding_from_provider_binding(&request.binding)?;
     let descriptor = governance_request_auth_from_wire(&wire, ingress.max_body_bytes())?;
-    let (authenticator, expected_scope) = if slot == governance_ipfs_auth_slot {
-        (
-            state.backends.governance_dag_ipfs_authenticator.as_ref(),
-            sorafs_node::GovernanceDagAuthenticationScope::Ipfs,
-        )
-    } else {
-        (
-            state.backends.governance_dag_head_authenticator.as_ref(),
-            sorafs_node::GovernanceDagAuthenticationScope::SignedHead,
-        )
-    };
-    if descriptor.scope() != expected_scope || descriptor.scope() != ingress.scope() {
+    if descriptor.scope() != ingress.scope() {
         return Err(BrokerError::BindingMismatch);
     }
-    let authenticator = authenticator.ok_or(BrokerError::BindingMismatch)?;
+    let authenticator = broker_backend!(state, governance_dag_head_authenticator);
     let envelope = authenticator
         .authenticate(&descriptor)
         .map_err(|_| BrokerError::Unavailable)?;

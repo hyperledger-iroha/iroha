@@ -216,6 +216,10 @@ pub struct SccpLightClientKeeperEndpoints {
     /// BNB Smart Chain JSON-RPC URLs.
     #[config(default)]
     pub bsc: Vec<String>,
+    /// Solana JSON-RPC URLs. A validator attests an event of Solana only if endpoints of two
+    /// different origins answer alike, so name at least two operators.
+    #[config(default)]
+    pub solana: Vec<String>,
     /// TON liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`.
     #[config(default)]
     pub ton_liteservers: Vec<String>,
@@ -243,6 +247,12 @@ impl SccpLightClientKeeperEndpoints {
                 &self.bsc,
                 "bsc",
                 defaults::sccp::endpoints::BSC,
+                emitter,
+            ),
+            solana: parse_http_endpoint_list(
+                &self.solana,
+                "solana",
+                defaults::sccp::endpoints::SOLANA,
                 emitter,
             ),
             ton_liteservers: parse_endpoint_list(

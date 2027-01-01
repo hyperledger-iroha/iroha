@@ -46,7 +46,7 @@ type WalletBounce = InternalTransferStep | BurnNotificationForMinter
 fun returnAboveReserve(to: address, queryId: int, incomingValue: coins) {
     val toLeaveOnBalance = contract.getOriginalBalance() - incomingValue +
         contract.getStorageDuePayment();
-    reserveGramsOnBalance(max(toLeaveOnBalance, sccpWalletMinStorage()), RESERVE_MODE_AT_MOST);
+    reserveGramsOnBalance(max(toLeaveOnBalance, sccpWalletFloor(0)), RESERVE_MODE_AT_MOST);
     val excessesMsg = createMessage({
         bounce: BounceMode.NoBounce,
         dest: to,
@@ -134,6 +134,9 @@ fun dispatchWalletMessage(
             var storage = lazy WalletStorage.load();
             assert (senderAddress == storage.ownerAddress) throw SccpErrors.NotOwner;
             assert (storage.jettonBalance >= msg.jettonAmount) throw SccpErrors.BalanceError;
+            // The minter can neither spend nor burn tokens, so a transfer to it
+            // would strand them. Owners who mean to return tokens to Taira burn.
+            assert (msg.transferRecipient != storage.minterAddress) throw SccpErrors.BadRecipient;
             storage.jettonBalance -= msg.jettonAmount;
             storage.save();
 
@@ -244,14 +247,14 @@ fun dispatchWalletMessage(
             if (existing == null) {
                 assert (
                     contract.getOriginalBalance() >=
-                    sccpWalletRecoveryFloor() + sccpGasFee(SCCP_GAS_WALLET_RECEIVE)
+                    sccpWalletFloor(receipts.count + 1) + sccpGasFee(SCCP_GAS_WALLET_RECEIVE)
                 ) throw SccpErrors.NotEnoughValue;
                 receipts.record(msg.operationId, msg.stage, msg.attempt, SCCP_RECEIPT_APPLIED);
                 storage.jettonBalance += msg.amount;
                 storage.recovery = receipts.toCell();
                 storage.save();
             }
-            sccpReserveFloor(sccpWalletRecoveryFloor(), valueCoins);
+            sccpReserveFloor(sccpWalletFloor(receipts.count), valueCoins);
             sccpSendRecoveryAck(
                 storage.minterAddress,
                 msg.operationId,

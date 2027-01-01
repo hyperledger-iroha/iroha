@@ -8,11 +8,22 @@ use iroha_primitives::{cmpext::MinMaxExt, impl_as_dyn_key};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StakePrefix<'a> {
     lane: &'a LaneId,
-    validator: &'a AccountId,
+    validator: MinMaxExt<&'a AccountId>,
     staker: MinMaxExt<&'a AccountId>,
 }
 
-/// Exact stake-share range for one validator in one lane.
+impl<'a> StakePrefix<'a> {
+    /// Name one exact position without copying either account controller.
+    pub fn exact(lane: &'a LaneId, validator: &'a AccountId, staker: &'a AccountId) -> Self {
+        Self {
+            lane,
+            validator: validator.into(),
+            staker: staker.into(),
+        }
+    }
+}
+
+/// Exact stake-share range for one validator in one lane, or for the whole lane.
 pub struct StakeBounds<'a> {
     start: StakePrefix<'a>,
     end: StakePrefix<'a>,
@@ -24,12 +35,28 @@ impl<'a> StakeBounds<'a> {
         Self {
             start: StakePrefix {
                 lane,
-                validator,
+                validator: validator.into(),
                 staker: MinMaxExt::Min,
             },
             end: StakePrefix {
                 lane,
-                validator,
+                validator: validator.into(),
+                staker: MinMaxExt::Max,
+            },
+        }
+    }
+
+    /// Borrow bounds around every position retained by one lane.
+    pub fn lane(lane: &'a LaneId) -> Self {
+        Self {
+            start: StakePrefix {
+                lane,
+                validator: MinMaxExt::Min,
+                staker: MinMaxExt::Min,
+            },
+            end: StakePrefix {
+                lane,
+                validator: MinMaxExt::Max,
                 staker: MinMaxExt::Max,
             },
         }
@@ -49,7 +76,7 @@ impl AsStakePrefix for StakeKey {
     fn as_key(&self) -> StakePrefix<'_> {
         StakePrefix {
             lane: &self.0,
-            validator: &self.1,
+            validator: (&self.1).into(),
             staker: (&self.2).into(),
         }
     }
@@ -62,6 +89,16 @@ impl_as_dyn_key! { target: StakeKey, key: StakePrefix<'_>, trait: AsStakePrefix 
 pub struct ValidatorPrefix<'a> {
     lane: &'a LaneId,
     validator: MinMaxExt<&'a AccountId>,
+}
+
+impl<'a> ValidatorPrefix<'a> {
+    /// Name one exact key without copying its account controller.
+    pub fn exact(lane: &'a LaneId, validator: &'a AccountId) -> Self {
+        Self {
+            lane,
+            validator: validator.into(),
+        }
+    }
 }
 
 /// Exact validator range for one policy-owned lane.

@@ -376,7 +376,7 @@ impl Baseline {
 
 /// Keep all observed reservations through the inclusive deadline. Each committee
 /// must retain the three local legs needed for Prepare. A fourth lock is optional.
-fn require_held(
+pub(super) fn require_held(
     before: &FaultStateSnapshotV1,
     pinned: &FaultStateSnapshotV1,
     observed: &FaultStateSnapshotV1,

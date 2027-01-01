@@ -27,20 +27,29 @@ fn output_policy() -> ExecutionOutputPolicyV1 {
     policy
 }
 
-/// The lane fixture with [`output_policy`]; anchors stay fresh across every bulky frame.
+/// Genesis parameters of the byte limits under test. A `Log` this long needs more gas than a
+/// default block holds, so the block gas holds every bulky frame at once and never decides.
+fn bulky_parameters() -> [Parameter; 2] {
+    use iroha_data_model::parameter::{CustomParameter, CustomParameterId};
+
+    let gas = 2 * FRAMES * u64::try_from(BULKY_BYTES).expect("small constant");
+    [
+        Parameter::Block(BlockParameter::ExecutionOutput(output_policy())),
+        Parameter::Custom(CustomParameter::new(
+            CustomParameterId::new("ivm_gas_limit_per_block".parse().expect("parameter name")),
+            iroha_primitives::json::Json::new(gas),
+        )),
+    ]
+}
+
+/// The lane fixture with [`bulky_parameters`]; anchors stay fresh across every bulky frame.
 fn bulky_fixture() -> Fixture {
     let fixture = Fixture::start_with_policy_and_configure(
         SumeragiLanePolicy {
             anchor_freshness: 16,
             ..policy()
         },
-        |config| {
-            config
-                .genesis_parameters
-                .push(Parameter::Block(BlockParameter::ExecutionOutput(
-                    output_policy(),
-                )));
-        },
+        |config| config.genesis_parameters.extend(bulky_parameters()),
     );
     assert_eq!(fixture.record().active_from, 3);
     fixture
@@ -68,7 +77,7 @@ fn budget_at(fixture: &Fixture, height: u64) -> MergeBudget {
 /// The casting fixture authenticates both ballots. The signed lane chain supplies
 /// its own schedule, accounts and routing and never acquires a governance row.
 fn with_verified_ballots(
-    output: Option<ExecutionOutputPolicyV1>,
+    parameters: impl IntoIterator<Item = Parameter>,
     before_admission: impl FnOnce(&Fixture, u64),
 ) -> (
     Fixture,
@@ -93,11 +102,7 @@ fn with_verified_ballots(
             World::try_with_execution_budget([], accounts, [], &source.ivm_execution_budget())
                 .expect("one queue uses one original allocation pool");
         config.genesis_time_ms = genesis;
-        if let Some(output) = output {
-            config
-                .genesis_parameters
-                .push(Parameter::Block(BlockParameter::ExecutionOutput(output)));
-        }
+        config.genesis_parameters.extend(parameters);
     });
     fixture.chain.commit(Vec::new());
     fixture.chain.commit(Vec::new());
@@ -130,7 +135,7 @@ fn with_verified_ballots(
 fn live_ballot_commitment_bounds_native_frames_and_the_optional_merge_prefix() {
     use crate::sumeragi::lanes::global::QueueLaneTransactions;
 
-    let (fixture, queue, clock, genesis) = with_verified_ballots(None, |_, _| {});
+    let (fixture, queue, clock, genesis) = with_verified_ballots([], |_, _| {});
     let state = Arc::clone(fixture.chain.state());
     let budget = budget_at(&fixture, 4);
     let slots = || queue.reserved_ballot_slots(state.world_view().parameters());
@@ -193,7 +198,7 @@ fn live_ballot_commitment_bounds_native_frames_and_the_optional_merge_prefix() {
 
 #[test]
 fn a_preexisting_full_width_certified_frame_keeps_its_original_merge_cost() {
-    let (fixture, queue, clock, _) = with_verified_ballots(None, |fixture, genesis| {
+    let (fixture, queue, clock, _) = with_verified_ballots([], |fixture, genesis| {
         let full = (0..11)
             .map(|i| fixture.log(&lane_user(), &format!("earlier input {i}"), genesis - 1))
             .collect();
@@ -213,7 +218,7 @@ fn a_preexisting_full_width_certified_frame_keeps_its_original_merge_cost() {
 fn reservation_defers_a_lane_singleton_without_early_global_rescue() {
     use crate::sumeragi::lanes::global::QueueLaneTransactions;
 
-    let (fixture, queue, clock, genesis) = with_verified_ballots(Some(output_policy()), |_, _| {});
+    let (fixture, queue, clock, genesis) = with_verified_ballots(bulky_parameters(), |_, _| {});
     let state = Arc::clone(fixture.chain.state());
     let lane = QueueLaneTransactions::new(
         &fixture.record(),

@@ -7,7 +7,9 @@
 
 use super::*;
 use additions::SCCP_RISK;
-use iroha_data_model::bridge::SccpNetworkV1;
+use iroha_data_model::{
+    bridge::SccpNetworkV1, sccp::light_client::sccp_lc_genesis_profile_version_v1,
+};
 use iroha_sccp::light_client::profile::{
     SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
 };
@@ -211,16 +213,15 @@ pub(crate) fn retains_profiles_at(
 }
 
 impl ReleaseCatalog {
-    /// Version one belongs to the foundation. Publish each later verifier against every
-    /// compiled services profile without changing the baseline or selecting any version.
+    /// The version from genesis belongs to the foundation. Publish each later verifier against
+    /// every compiled services profile without changing the baseline or selecting any version.
     pub(super) fn publish_sccp_profiles(
         &mut self,
         profiles: &SccpLcProfileCatalogV1<'_>,
     ) -> Result<(), CatalogError> {
-        if SCCP_LC_PROFILE_NETWORKS_V1
-            .into_iter()
-            .all(|network| profiles.latest_version(network) <= 1)
-        {
+        if SCCP_LC_PROFILE_NETWORKS_V1.into_iter().all(|network| {
+            profiles.latest_version(network) <= sccp_lc_genesis_profile_version_v1(network)
+        }) {
             return Ok(());
         }
         let services: Vec<_> = self
@@ -231,7 +232,8 @@ impl ReleaseCatalog {
             })
             .collect();
         for network in SCCP_LC_PROFILE_NETWORKS_V1 {
-            for version in 2..=profiles.latest_version(network) {
+            let first = sccp_lc_genesis_profile_version_v1(network) + 1;
+            for version in first..=profiles.latest_version(network) {
                 let profile_hash = profiles
                     .profile_hash(network, version)
                     .expect("the compiled profile catalog is contiguous");

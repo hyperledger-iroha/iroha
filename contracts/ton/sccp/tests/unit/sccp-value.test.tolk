@@ -205,9 +205,6 @@ get fun `test the quote is the entry minimum plus the storage grace`() {
     expect(env.minter.checkpointRequiredValue()).toEqual(
         sccpCheckpointRequiredValue() + sccpMinterStorageGrace(),
     );
-    expect(env.minter.retryRequiredValue()).toEqual(
-        sccpRetryRequiredValue() + sccpMinterStorageGrace(),
-    );
     expect(env.minter.voidRequiredValue(1)).toEqual(
         sccpVoidRequiredValue(0) + sccpMinterStorageGrace(),
     );
@@ -312,7 +309,6 @@ get fun `test an underfunded call fails before any signature is verified`() {
         sendDeployBuckets(env, 2, sccpDeployBucketsRequiredValue(2) - 1),
         SccpErrors.NotEnoughValue,
     );
-    expectOutcome(sendRetry(env, 0, sccpRetryRequiredValue() - 1), SccpErrors.NotEnoughValue);
     testing.setNow(T0 + PIN_VALIDITY_S + 1);
     expectOutcome(
         sendVoidFrozen(env, 0, 1, sccpVoidFrozenRequiredValue(1) - 1),

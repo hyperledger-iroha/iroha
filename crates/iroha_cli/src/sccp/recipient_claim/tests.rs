@@ -296,6 +296,44 @@ fn a_whole_advance_is_preferred_to_one_that_a_source_cut_short() {
     assert!(error.to_string().contains("an older head"), "{error}");
 }
 
+/// A block gas limit of `gas` in otherwise default parameters.
+fn block_of(gas: u64) -> Parameters {
+    use iroha_data_model::parameter::{CustomParameter, CustomParameterId, Parameter};
+    let mut parameters = Parameters::default();
+    parameters.set_parameter(Parameter::Custom(CustomParameter::new(
+        CustomParameterId::new("ivm_gas_limit_per_block".parse().unwrap()),
+        iroha_primitives::json::Json::new(gas),
+    )));
+    parameters
+}
+
+#[test]
+fn a_bundle_that_no_block_can_hold_is_refused_before_signing() {
+    let (authority, payload, original, source, now) = fixture();
+    let evidence = build(
+        &original,
+        original.clone(),
+        &source,
+        &event(),
+        &payload,
+        1,
+        now,
+    )
+    .unwrap();
+    let bundle = instructions(&authority, false, NETWORK, 1, payload, evidence).unwrap();
+    require_block_room(&bundle, &Parameters::default()).unwrap();
+    let schedule = iroha_core::zk_validity_policy::committed_gas(&Parameters::default()).unwrap();
+    let gas = iroha_core::gas::meter_instructions(&bundle, &schedule).unwrap();
+    require_block_room(&bundle, &block_of(gas)).unwrap();
+    let refused = require_block_room(&bundle, &block_of(gas - 1))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("iroha sccp light-client advance"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn recipient_bundle_rejects_substituted_payload_and_keeps_source_retries_finite() {
     let (_, mut payload, original, source, now) = fixture();

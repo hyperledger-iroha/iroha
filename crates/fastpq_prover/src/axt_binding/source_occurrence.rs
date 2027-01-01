@@ -91,8 +91,10 @@ pub(super) fn validate_bound_occurrences(
     let encoded = encoded.ok_or_else(|| Error::MissingMetadata {
         key: AXT_FASTPQ_SOURCE_TRANSFER_OCCURRENCES_METADATA_KEY.to_owned(),
     })?;
-    let occurrences: Vec<AxtSourceTransferOccurrenceV1> = norito::decode_canonical(encoded)
-        .map_err(|_| invalid("source transfer occurrence metadata must be canonical Norito"))?;
+    let occurrences: Vec<AxtSourceTransferOccurrenceV1> = Error::decoding(
+        || norito::decode_canonical(encoded),
+        |_| invalid("source transfer occurrence metadata must be canonical Norito"),
+    )?;
     validate_occurrences(
         batch,
         binding,

@@ -27,6 +27,9 @@ thread_local! {
 /// The original bundles move directly from the recorder to the final witness.
 pub(in crate::state) struct DrainedWitness<'a> {
     inventory: Option<&'a FastpqSourceInventoryV1>,
+    /// Only an untouched recorder copy preserves private paths as well as the
+    /// checked public seal. Independent equivalent maps never receive this proof.
+    original_limit: Option<u64>,
     bundles: Vec<TransferTranscriptBundle>,
     pub(in crate::state) ordinary: ExecWitness,
     // Retain the original charged keys and values through synthetic write assembly.
@@ -37,6 +40,7 @@ impl<'a> DrainedWitness<'a> {
     pub(in crate::state) fn drain(inventory: &'a FastpqSourceInventoryV1) -> Result<Self, String> {
         // The recorder holds its lock through validation and moves each
         // (key, Vec) in BTreeMap order, preserving even the private paths.
+        let mut original_limit = None;
         let (mut ordinary, amx) =
             crate::exec_witness::drain_exec_witness_for_capture(|recorded| {
                 // Keep the complete ordered preflight under the recorder lock. Only
@@ -47,6 +51,7 @@ impl<'a> DrainedWitness<'a> {
                 {
                     inventory.preflight_final_transcript_map(recorded)?;
                     if RecorderTranscripts::unmetered_limit() == Some(*limit) {
+                        original_limit = Some(*limit);
                         return Ok(());
                     }
                 }
@@ -55,9 +60,42 @@ impl<'a> DrainedWitness<'a> {
         Ok(Self {
             inventory: Some(inventory),
             amx,
+            original_limit,
             bundles: std::mem::take(&mut ordinary.fastpq_transcripts),
             ordinary,
         })
+    }
+
+    /// Claim at most one staged sequence for the exact original recorder. A
+    /// replacement can have identical public facts but different private paths.
+    pub(in crate::state) fn finish_with_frames(
+        self,
+        block: &super::StateBlock<'_>,
+        inventory: &FastpqSourceInventoryV1,
+    ) -> Result<
+        (
+            ExecWitness,
+            crate::exec_witness::AmxWrites,
+            Option<super::staged_transcripts::WitnessFrames>,
+        ),
+        String,
+    > {
+        let frames = block.fastpq_source_quota_seal.as_ref().and_then(|seal| {
+            if !std::ptr::eq(seal.inventory.as_ref(), inventory)
+                || !std::ptr::eq(self.inventory?, inventory)
+            {
+                return None;
+            }
+            // The original drain consumes its opportunity even if a later
+            // synthetic write is invalid. Foreign owners cannot take the slot.
+            seal.transcript_frames.lock().ok()?.take()
+        });
+        let limit = self.original_limit;
+        let (wire, amx) = self.finish(inventory)?;
+        let frames = frames.filter(|frames| {
+            limit.is_some_and(|limit| frames.current(limit, wire.fastpq_transcripts.len()))
+        });
+        Ok((wire, amx, frames))
     }
 
     /// Only the original inventory may reuse the exact ordered map preflight
@@ -88,6 +126,7 @@ impl From<ExecWitness> for DrainedWitness<'_> {
         Self {
             inventory: None,
             amx: Default::default(),
+            original_limit: None,
             bundles: std::mem::take(&mut ordinary.fastpq_transcripts),
             ordinary,
         }

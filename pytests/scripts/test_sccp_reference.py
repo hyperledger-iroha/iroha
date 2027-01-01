@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from sccp_reference import bls12_381 as bls  # noqa: E402
-from sccp_reference import generate  # noqa: E402
+from sccp_reference import generate, solana, solana_hash  # noqa: E402
 from sccp_reference.bls_sig import (  # noqa: E402
     aggregate,
     aggregate_verify,
@@ -128,11 +128,14 @@ from sccp_reference.payload import (  # noqa: E402
     BSC,
     BY_DOMAIN,
     ETHEREUM,
+    EXTERNAL,
+    SOLANA,
     TAIRA,
     TON,
     TON_TESTNET,
     TON_TESTNET_KUSD,
     decode_payload,
+    encode_payload,
     identity_word,
     lane_bytes,
     message_id,
@@ -411,7 +414,7 @@ def test_identity_words():
 def test_payloads_and_message_ids_match_rust_payload_fixture():
     data = json.loads((FIXTURES / "payload_v1.json").read_text())
     network_id = unhex(data["taira_network_id"])
-    assert len(data["networks"]) == 6 and len(data["directions"]) == 10
+    assert len(data["networks"]) == 7 and len(data["directions"]) == 12
     for network in data["networks"]:
         profile = BY_DOMAIN[network["domain"]]
         assert (profile.name, profile.tag, profile.route_id, profile.account_codec) == (
@@ -446,6 +449,12 @@ def test_payloads_and_message_ids_match_rust_payload_fixture():
         crossed[6:10] = other_domain.to_bytes(4, "big")  # another TON profile's domain under this route id
         with pytest.raises(SccpError):
             decode_payload(bytes(crossed))
+    # Solana in both directions, at the largest amount that an SPL token account holds
+    for label in ("sora-taira->solana-mainnet", "solana-mainnet->sora-taira"):
+        payload = decode_payload(unhex(by_label[label]["payload"]))
+        assert payload.amount == 2**64 - 1
+        with pytest.raises(SccpError):
+            encode_payload(dataclasses.replace(payload, amount=2**64))
     # Every payload the Rust codec refuses is refused here too, the retired domain 5 and codec 5 included.
     rejected = {row["label"]: row for row in data["rejected_payloads"]}
     assert {
@@ -2564,8 +2573,8 @@ def test_ethereum_hex_and_ton_prefix_model():
 def test_governance_subject_sets_frames_and_heads():
     """Pin complete proposal and automatic-subject coverage, not only file presence."""
     doc = json.loads((FIXTURES / "governance_v1.json").read_text())
-    assert len(doc["subject_encodings"]) == 31
-    for name in ("ton-testnet", "ton-testnet-kusd"):
+    assert len(doc["subject_encodings"]) == 37
+    for name in ("ton-testnet", "ton-testnet-kusd", "solana-mainnet"):
         assert {row["subject"]["kind"] for row in doc["subject_encodings"]
                 if row["subject"].get("network") == name} == {
             "route", "route_control", "light_client", "forgery_hold", "fast_hold", "fast_pause_control"}
@@ -2606,3 +2615,30 @@ def test_core_fixture_coverage_is_explicit(name, sections):
         assert doc["record"]["expected"]["offence_height"] == doc["record"]["input"]["start_height"]
         assert doc["record"]["expected"]["self_contained"] is True
         assert all(row["matches_original_g6"] for row in doc["record"]["expected"]["offenders"])
+
+
+# -- the Solana destination (`contracts/solana/sccp`, specs/sccp.md §5.6) -----------------
+
+
+def test_solana_profile():
+    genesis = "45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0"
+    assert identity_word(SOLANA, rep(0x11)).hex() == genesis
+    assert (SOLANA.tag, SOLANA.domain, SOLANA.route_id, SOLANA.account_codec) == (0x47, 8, "taira_sol_xor", 8)
+    assert BY_DOMAIN[8] is SOLANA and EXTERNAL[-1] is SOLANA
+
+
+def test_solana_generated_files_match_the_reference():
+    for path, content in solana.rendered().items():
+        assert path.read_text(encoding="utf-8") == content, path.name
+
+
+def test_solana_hash_accepts_only_its_own_hints():
+    message = hashlib.sha256(b"iroha/sccp/solana-hints").digest()
+    hints = solana_hash.hints(message)
+    expected = solana_hash.hash_with_hints(message, hints)
+    assert len(hints) == 384 and expected == hash_to_g2(message, DST_SIG)
+    for index in range(4):
+        altered = bytearray(hints)
+        altered[96 * index + 95] ^= 1
+        with pytest.raises(SccpError):
+            solana_hash.hash_with_hints(message, bytes(altered))

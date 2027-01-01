@@ -231,6 +231,18 @@ pub trait BlockStore: BodyReader {
     /// # Errors
     /// I/O, corruption and resource refusal remain errors, never missing entries.
     fn entry(&self, height: u64) -> Result<Option<SyncEntry>, Attempt<io::Error>>;
+    /// Stored bytes that [`Self::entry`] must decode before it can answer for `height`.
+    /// Serving limits its work by this cost, which never changes an answer. A store that
+    /// answers without decoding a stored block returns zero.
+    fn entry_decode_bytes(&self, _height: u64) -> u64 {
+        0
+    }
+    /// Whether [`Self::committed_body`] finds the block at `height` decoded in memory.
+    /// Serving charges a peer for a decode that the peer then abandons. This is only a
+    /// cost and never changes an answer. A store that decodes no block returns `true`.
+    fn body_is_in_memory(&self, _height: u64) -> bool {
+        true
+    }
     /// Optional independently authenticated ascending startup header window.
     /// Portable checkpoints can retain these headers without a block body or `SyncEntry`.
     /// `None` keeps the ordinary complete-entry walk; `Some` must cover every requested height.
@@ -654,6 +666,12 @@ pub trait Executor: Send {
     /// The payload of `block_hash` executed `Invalid`: quarantine the transactions that make a
     /// block invalid on their own.
     fn reject(&mut self, height: u64, view: u64, block_hash: &Hash32);
+    /// Time left on the wall clock before the block after the applied one may be created: its
+    /// parent's signed time plus the cadence (§4.5). A scheduling hint only (§9.1): `None`
+    /// without such a floor or without a State view, and the builder checks the clock itself.
+    fn time_to_next_block(&mut self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Receives the core's reports — evidence of signed misbehaviour, local faults and a halt —

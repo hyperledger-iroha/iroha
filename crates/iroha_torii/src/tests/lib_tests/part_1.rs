@@ -372,14 +372,14 @@ fn prebuilt_governance_signer_receives_the_exact_purpose() {
 }
 #[derive(Debug)]
 struct PrebuiltGovernanceDagCheckpointStoreState {
-    records: [Option<sorafs_node::GovernanceDagSealedStateRecord>; 6],
-    generation_floors: [u64; 6],
+    records: [Option<sorafs_node::GovernanceDagSealedStateRecord>; 5],
+    generation_floors: [u64; 5],
 }
 impl Default for PrebuiltGovernanceDagCheckpointStoreState {
     fn default() -> Self {
         Self {
             records: std::array::from_fn(|_| None),
-            generation_floors: [0; 6],
+            generation_floors: [0; 5],
         }
     }
 }
@@ -417,8 +417,7 @@ impl PrebuiltGovernanceDagCheckpointStore {
             sorafs_node::GovernanceDagSealedStateSlot::PublishIntent => 1,
             sorafs_node::GovernanceDagSealedStateSlot::ProducerCheckpoint => 2,
             sorafs_node::GovernanceDagSealedStateSlot::ProducerPublishIntent => 3,
-            sorafs_node::GovernanceDagSealedStateSlot::IpfsRequestReplay => 4,
-            sorafs_node::GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 5,
+            sorafs_node::GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 4,
         }
     }
     fn refuse_qualification(&self) {

@@ -2,7 +2,7 @@ import FastpqDeployPadReturnSpace
 
 /-! Successful platform calls can change byte values while retaining
 all access decisions. Carry the installed permissions for the callee
-saves, verifier frame and tagged result across arbitrary call batches. -/
+saves, group and helper workspaces and tagged result across arbitrary call batches. -/
 namespace Fastpq.Security.DeployPadReturn
 open IteratorMapping (Process)
 open ScalarMachine (Caller)
@@ -39,7 +39,11 @@ theorem batch_allow {m out : Process} {s : Nat} {xs : List (Dispatch × Job)}
     exact (ih rest).trans (invoke_allow (lr:=lr) (pc:=pc) (j:=j) called)
 
 def Access (a : Caller) (m : Process) : Prop :=
-  ∀ (write : Bool) (p n : Nat), sp a-80 ≤ p → p+n ≤ sp a+641 → allow m write p n = true
+  ∀ (write : Bool) (p n : Nat), sp a-1696 ≤ p → p+n ≤ sp a+641 → allow m write p n = true
+
+theorem Access.group {a : Caller} {m : Process} (h : Access a m)
+    (write : Bool) (p n : Nat) (lo : sp a-1504 ≤ p) (hi : p+n ≤ sp a+641) :
+    allow m write p n = true := h write p n (by omega) hi
 
 theorem access {a : Caller} {s cache : Nat} (r : Space a s cache) (b : Stack) (prior : Process) :
     Access a (place s cache a b (extra a b prior)) := by
@@ -59,5 +63,6 @@ theorem Access.same {a : Caller} {m t : Process} (h : Access a m)
 
 #print axioms batch_allow
 #print axioms access
+#print axioms Access.group
 #print axioms Access.same
 end Fastpq.Security.DeployPadReturn

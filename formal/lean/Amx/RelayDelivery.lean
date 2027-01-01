@@ -66,7 +66,7 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn certified_undispatched_expiry<'a>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn deadline(
 -- Rust: crates/iroha_core/src/block.rs::fn validate_static_state_dependent<'policy, 'block>(
--- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot(
+-- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot<
 -- Rust: crates/iroha_core/src/tx.rs::fn pre_signature_checks_with_len<'c>(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verified_outcome(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn outcome(

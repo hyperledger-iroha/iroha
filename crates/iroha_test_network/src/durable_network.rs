@@ -390,6 +390,8 @@ mod tests {
         let root = parent.path().join("ledger");
         let network = founded(&root);
         let original = network.native_genesis_provisioning_bundle()?;
+        let founding_genesis = network.genesis().0;
+        assert!(founding_genesis.has_results());
         let founded_seats = seats(&network);
         assert_eq!(founded_seats.len(), 4);
         let transport = network
@@ -424,6 +426,11 @@ mod tests {
             let returned = network.native_genesis_provisioning_bundle()?;
             assert_eq!(returned.block_hash, original.block_hash);
             assert_eq!(returned.manifest_json, original.manifest_json);
+            assert_eq!(
+                network.genesis().0.encode_wire()?,
+                founding_genesis.encode_wire()?,
+                "a reopened validator must receive the executed genesis it was founded with"
+            );
             assert_eq!(
                 network
                     .peers

@@ -71,8 +71,9 @@ fn check_deposit_lane(
 
 /// Refuse a registration that the validator tenures of this lane already exclude.
 ///
-/// Execution first retires released exits and settled custody. Records that this can free
-/// do not count here, so execution can still refuse what this check admits.
+/// Execution first retires released exits. That frees a record only once it holds no
+/// stake, so every record with stake counts here. A drained record does not count,
+/// although a remaining obligation can still make execution refuse.
 fn check_registration_slot(
     state: &impl StateReadOnly,
     lane: LaneId,
@@ -80,15 +81,18 @@ fn check_registration_slot(
     peer_id: &PeerId,
 ) -> Result<(), Error> {
     let mut occupied = 0_u32;
-    for (key, record) in state.world().public_lane_validators().iter() {
-        if key.0 != lane
-            || !public_lane_validator_record_matches_key(key, record)
-            || !matches!(
+    for (key, record) in delegation::lane_validators(state.world(), &lane) {
+        if !public_lane_validator_record_matches_key(key, record)
+            || (matches!(
                 record.status,
-                PublicLaneValidatorStatus::PendingActivation(_)
-                    | PublicLaneValidatorStatus::Active
-                    | PublicLaneValidatorStatus::AwaitingReadiness(_)
-            )
+                PublicLaneValidatorStatus::Exiting(_)
+                    | PublicLaneValidatorStatus::Exited
+                    | PublicLaneValidatorStatus::Slashed(_)
+            ) && record.total_stake.is_zero()
+                && record.self_stake.is_zero()
+                && delegation::positions(state.world(), &lane, &key.1)
+                    .next()
+                    .is_none())
         {
             continue;
         }
@@ -249,16 +253,7 @@ pub fn prepare_public_lane_plan(
             if let Some(share) = existing {
                 ensure_public_lane_stake_share_matches_key(&key, share)?;
             } else {
-                use crate::validation_fee_rewards::{AsStakePrefix, StakeBounds};
-                use iroha_data_model::validation_fee_rewards::MAX_REWARD_RECIPIENTS;
-
-                // Restored and committed shares have canonical keys. Bound this
-                // public read to one validator, including pending-only positions.
-                let occupied = shares
-                    .range::<dyn AsStakePrefix>(StakeBounds::new(&lane, &intent.validator))
-                    .take(MAX_REWARD_RECIPIENTS)
-                    .count();
-                delegation::check_new_share_capacity(world, &key, policy, occupied)?;
+                delegation::check_new_share_capacity(world, &key, policy)?;
             }
             if intent.staker != intent.validator {
                 // The floor applies to the resulting active position. Pending

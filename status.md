@@ -63,6 +63,12 @@ Signed voluntary contributions are available. Paired deployment events
 are checked against original Taira rotation results. The EVM and TON candidates emit
 the checkpoint immediately before each rotation, including handoffs stored
 inline. The rebuilt contracts change the derived deployment addresses.
+A route revision needs its asset defined with global balances and nine decimals,
+and that definition stays while the route has a revision. Each node paces the
+proof checks of fee-exempt transactions by source, and a proposer leaves a native
+transaction that no longer fits for the next block. Proofs are still priced by
+length. Prices that follow the signature checks would charge old blocks
+differently on replay, so they need a governed selection.
 Restore checks new rotation evidence against the original parent successor,
 joins raised review floors to retained evidence and rechecks pending
 replacement deadlines. A replacement verifier can reauthenticate an
@@ -101,12 +107,23 @@ The TON testnet minter `0:46D5A94B…C9379` is bound to the retained Taira netwo
 `4978D0BD…886D91`. Public Taira is `2536F596…FAEE5B`, an unrelated genesis with no
 TON testnet light client or route. Serving it needs validators on a build with the
 second TON testnet profile, both launch predicates, a new minter and its Parliament
-registration (`specs/sccp.md` §4.18). `iroha sccp export-cut` saves the World cut
+registration (`specs/sccp.md` §4.18), or a replacement network whose genesis seats
+an SCCP operator (§4.14.8). `iroha sccp export-cut` saves the World cut
 that unattended committee maintenance needs on a network without keyed State.
 Component contract and Core results do not establish deployment readiness.
 Qualification requires fresh four-validator finality, refusal of unqualified
 governance and paired checkpoint replay on the same source.
 Monetary transfer and live deployment qualification remain gated.
+
+The Solana destination program (`contracts/solana/sccp`, `specs/sccp.md` §5.6)
+passes a complete run on a local Agave 4.4.2 validator and is neither audited nor
+deployed. Taira's side (§4.13.6) is implemented: a network takes it up by activating
+the first Solana profile, and no public network has done so.
+
+On local networks of four validators whose genesis seats an operator, XOR moves
+from Taira to Ethereum, the TON testnet and Solana. Burns on synthetic Ethereum and
+TON chains release on Taira, and the committee attests a burn that stand-in Solana
+endpoints report (`integration_tests/tests/sccp_lanes`).
 
 Native retail idle settlement now retains an original pre-output FASTPQ source
 owner and exact receipt permits. Its bounded share of the frozen native pool
@@ -239,7 +256,7 @@ ignores. Concurrent initialization retries transient metadata inspection
 on the same directory handle. The Node CLI passes 22 tests and the pin
 workflows pass 17. The SORA CARS release case still needs its distribution
 and native package. The [December checks](docs/validation/windows_native.md#december-2026-component-checks)
-also cover the complete Linux Node library and both real Kubo tests.
+also cover the complete Linux Node library.
 Linux passes the complete orchestrator library and CLI suite and selected
 CLI, Core, Torii, daemon and telemetry filesystem consumers. Core's pipeline
 fixtures now capture runtime consent from a founded State; its repaired selected

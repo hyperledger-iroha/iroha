@@ -51,10 +51,31 @@ pub(super) struct FinalizedQuantitySource {
     leaves: ChargedBuffer<FastpqOrdinarySourceStatementLeafV1>,
     manifest: FastpqOrdinarySourceStatementManifestV1,
     manifest_bytes: ChargedBuffer<u8>,
-    permission_root: [u8; 32],
+    /// Preserve the exact shared allocation layout and refusal boundary formerly
+    /// occupied by a duplicate root. Only the permission seal owns the root.
+    _reserved: [u8; 32],
     permission_seal: crate::fastpq::permission_context::PermissionContextSeal,
     /// The original finite execution pool; sharing this handle creates no capacity.
     pool: AllocationBudget,
+}
+
+impl QuantityCommitmentJournal {
+    /// Every context in this exact dense inventory was successfully encoded
+    /// by `leaf` before its manifest was sealed. This says nothing about a
+    /// tape or its chain. The census must independently rebuild both.
+    pub(in crate::state::fastpq_quantity_capture) fn encoded_all_contexts(
+        &self,
+        source: FastpqSourceStatementContextV1,
+        inputs: &[FastpqSourceExecutionEntryV1],
+    ) -> bool {
+        !self.invalid
+            && self.unsupported.is_none()
+            && self.sealed.as_ref().is_some_and(|sealed| {
+                sealed.inventory.source() == source
+                    && std::ptr::eq(sealed.inventory.entries(), inputs)
+                    && sealed.leaves.as_slice().len() == inputs.len()
+            })
+    }
 }
 
 struct FixedWriter<'a>(&'a mut ChargedBuffer<u8>);
@@ -81,6 +102,9 @@ struct StatementProjection<'a> {
     slot: u64,
     permission_root: [u8; 32],
     tx_set_hash: [u8; 32],
+    /// Model a deterministic producer mistake, including on pool workers.
+    #[cfg(test)]
+    substitute_digest: Option<(u32, [u8; 32])>,
 }
 
 impl StatementProjection<'_> {
@@ -95,6 +119,12 @@ impl StatementProjection<'_> {
         entry_index: u32,
     ) -> Result<FastpqOrdinarySourceStatementLeafV1, norito::Error> {
         let entry = original.context().entry;
+        let effects_digest = original.digest()?.into();
+        #[cfg(test)]
+        let effects_digest = self
+            .substitute_digest
+            .filter(|(index, _)| *index == statement_index)
+            .map_or(effects_digest, |(_, wrong)| wrong);
         Ok(FastpqOrdinarySourceStatementLeafV1 {
             source: self.source,
             statement_index,
@@ -104,7 +134,7 @@ impl StatementProjection<'_> {
             execution_kind: entry.execution_kind,
             route: entry.route,
             dataspace_id: entry.dataspace_id,
-            effects_digest: original.digest()?.into(),
+            effects_digest,
             slot: self.slot,
             perm_root: self.permission_root,
             tx_set_hash: self.tx_set_hash,
@@ -113,7 +143,7 @@ impl StatementProjection<'_> {
 
     /// A dense inventory has exactly one nonempty journal row at each source
     /// position. This makes the two indices equal without a parallel prefix sum.
-    fn dense_leaf(&self, index: usize) -> Option<FastpqOrdinarySourceStatementLeafV1> {
+    fn dense_original(&self, index: usize) -> Option<&FastpqExecutionEffectCommitmentV1> {
         let entry = self.entries[index];
         let original = self.journal.get(&entry.entry_hash)?;
         if original.count() == 0
@@ -125,6 +155,12 @@ impl StatementProjection<'_> {
         {
             return None;
         }
+        Some(original)
+    }
+
+    /// Produce one leaf after establishing its dense position and original context.
+    fn dense_leaf(&self, index: usize) -> Option<FastpqOrdinarySourceStatementLeafV1> {
+        let original = self.dense_original(index)?;
         let index = u32::try_from(index).ok()?;
         self.leaf(original, index, index).ok()
     }
@@ -236,6 +272,50 @@ impl StatementProjection<'_> {
         )
     }
 
+    /// Check the retained fields directly against the independently located journal
+    /// row and source inputs. Never ask the leaf producer for an expected leaf.
+    /// Digest encoding precedes even a missing-leaf error in the ordered pass.
+    fn matches_original(
+        &self,
+        original: &FastpqExecutionEffectCommitmentV1,
+        expected_statement: u32,
+        expected_entry: u32,
+        retained: Option<&FastpqOrdinarySourceStatementLeafV1>,
+    ) -> Result<bool, norito::Error> {
+        let digest = original.digest()?;
+        let Some(FastpqOrdinarySourceStatementLeafV1 {
+            source,
+            statement_index,
+            entry_index,
+            effect_count,
+            entry_hash,
+            execution_kind,
+            route,
+            dataspace_id,
+            effects_digest,
+            slot,
+            perm_root,
+            tx_set_hash,
+        }) = retained
+        else {
+            return Ok(false);
+        };
+        let context = original.context();
+        Ok(effects_digest == digest.as_ref()
+            && *source == context.source
+            && *statement_index == expected_statement
+            && *entry_index == expected_entry
+            && *effect_count == original.count()
+            && *entry_hash == context.entry.entry_hash
+            && *execution_kind == context.entry.execution_kind
+            && *route == context.entry.route
+            && *dataspace_id == context.entry.dataspace_id
+            && *slot == self.slot
+            && *perm_root == self.permission_root
+            && *tx_set_hash == self.tx_set_hash)
+    }
+
+    /// Verify dense or sparse coverage without reconstructing any retained leaf.
     fn verify_leaves(
         &self,
         leaves: &[FastpqOrdinarySourceStatementLeafV1],
@@ -249,8 +329,17 @@ impl StatementProjection<'_> {
                     .enumerate()
                     .with_min_len(64)
                     .all(|(index, leaf)| {
-                        norito::core::unmetered_encode_root()
-                            && self.dense_leaf(index).as_ref() == Some(leaf)
+                        if !norito::core::unmetered_encode_root() {
+                            return false;
+                        }
+                        let Some(original) = self.dense_original(index) else {
+                            return false;
+                        };
+                        let Ok(index) = u32::try_from(index) else {
+                            return false;
+                        };
+                        self.matches_original(original, index, index, Some(leaf))
+                            .unwrap_or(false)
                     })
             })
         {
@@ -278,14 +367,15 @@ impl StatementProjection<'_> {
             if original.count() == 0 {
                 continue;
             }
-            let expected = self
-                .leaf(
+            let matches = self
+                .matches_original(
                     original,
                     u32::try_from(statement_index).map_err(|_| "retained source index changed")?,
                     u32::try_from(entry_index).map_err(|_| "retained source index changed")?,
+                    leaves.get(statement_index),
                 )
                 .map_err(|_| "mandatory source digest encoding changed".to_owned())?;
-            if leaves.get(statement_index) != Some(&expected) {
+            if !matches {
                 return Err("mandatory finalized original effect commitment changed".into());
             }
             statement_index = statement_index
@@ -389,7 +479,6 @@ impl FinalizedQuantitySource {
                 owner("mandatory permission context failed canonical encoding")
             }
         })?;
-        let permission_root = permission_seal.root();
         if reservation.remaining_bytes() != 0 {
             return Err(owner("mandatory source left unaccounted prepaid backing"));
         }
@@ -400,9 +489,13 @@ impl FinalizedQuantitySource {
             source: inventory.source(),
             entries: inventory.entries(),
             slot: creation_time_ms.saturating_mul(1_000_000),
-            permission_root,
+            permission_root: permission_seal.root(),
             tx_set_hash: inventory.tx_set_hash(),
+            #[cfg(test)]
+            substitute_digest: None,
         };
+        #[cfg(test)]
+        let projection = tests::apply_producer_fault(projection);
         projection.prepare_leaves(&mut leaves, workers.as_deref())?;
         let mut manifest = projection
             .manifest(leaves.as_slice(), source_count, workers.as_deref())
@@ -428,7 +521,7 @@ impl FinalizedQuantitySource {
             leaves,
             manifest,
             manifest_bytes,
-            permission_root,
+            _reserved: [0; 32],
             permission_seal,
             pool: pool.clone(),
         }))
@@ -481,8 +574,10 @@ impl FinalizedQuantitySource {
             source: self.inventory.source(),
             entries: self.inventory.entries(),
             slot: self.creation_time_ms.saturating_mul(1_000_000),
-            permission_root: self.permission_root,
+            permission_root: self.permission_seal.root(),
             tx_set_hash: self.inventory.tx_set_hash(),
+            #[cfg(test)]
+            substitute_digest: None,
         }
         .verify_leaves(
             self.leaves.as_slice(),
@@ -537,6 +632,80 @@ mod tests {
         nexus::AxtAssetIncarnationV1,
     };
     use iroha_model_base::{domain::DomainId, topology::DataSpaceId};
+
+    /// A mistake in the original projection, before the manifest is encoded.
+    #[derive(Clone, Copy)]
+    enum ProducerFault {
+        /// Supply a canonical but unrelated effect digest.
+        Digest([u8; 32]),
+        /// Change the root projected into the leaves, keeping the seal intact.
+        Permission,
+    }
+
+    thread_local! {
+        /// Consumed synchronously while constructing the next projection.
+        static FAULT: std::cell::Cell<Option<ProducerFault>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Pass the substitution to the actual producer, including its workers.
+    pub(super) fn apply_producer_fault(
+        mut projection: StatementProjection<'_>,
+    ) -> StatementProjection<'_> {
+        match FAULT.take() {
+            Some(ProducerFault::Digest(bytes)) => projection.substitute_digest = Some((0, bytes)),
+            Some(ProducerFault::Permission) => projection.permission_root[0] ^= 1,
+            None => {}
+        }
+        projection
+    }
+
+    /// The real witness join must verify a sealed leaf even when its manifest,
+    /// canonical bytes and frozen archive all came through ordinary production.
+    #[test]
+    fn witness_join_rejects_a_fault_in_the_original_projection() {
+        use crate::state::fastpq_source_inventory::native_capture_fixture::{
+            seal_native_source, with_native_capture_source,
+        };
+
+        let other = Hash::new(b"unrelated effect digest").into();
+        for fault in [
+            None,
+            Some(ProducerFault::Digest(other)),
+            Some(ProducerFault::Permission),
+        ] {
+            with_native_capture_source(true, |_, mut block, _recording, mut proposal, _| {
+                FAULT.set(fault);
+                seal_native_source(&mut block, &mut proposal).unwrap();
+                assert!(FAULT.get().is_none());
+                let journal = &block.fastpq_quantity_candidate.commitments;
+                let sealed = journal.sealed.as_ref().unwrap();
+                let [leaf] = sealed.leaves.as_slice() else {
+                    panic!("one transfer leaf expected")
+                };
+                let original = journal.get(&leaf.entry_hash).unwrap();
+                let digest: [u8; 32] = original.digest().unwrap().into();
+                assert_eq!(
+                    leaf.effects_digest != digest,
+                    matches!(fault, Some(ProducerFault::Digest(_)))
+                );
+                assert_eq!(
+                    leaf.perm_root != sealed.permission_seal.root(),
+                    matches!(fault, Some(ProducerFault::Permission))
+                );
+                let wire = crate::exec_witness::drain_exec_witness();
+                let result = block.retain_quantity_source_witness(wire);
+                if fault.is_some() {
+                    assert!(matches!(
+                        result,
+                        Err(ExecutionAttemptError::Rejected(message))
+                            if message == "mandatory finalized original effect commitment changed"
+                    ));
+                } else {
+                    result.unwrap().verify_current(&block).unwrap();
+                }
+            });
+        }
+    }
 
     #[test]
     fn parallel_statement_projection_matches_serial_order_credit_and_refusals() {
@@ -599,6 +768,7 @@ mod tests {
             slot: 7,
             permission_root: [3; 32],
             tx_set_hash: [5; 32],
+            substitute_digest: None,
         };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(3)
@@ -669,6 +839,55 @@ mod tests {
             stale.verify_leaves(&expected, Some(&pool)).unwrap_err(),
             "mandatory finalized source context changed"
         );
+
+        // Produce a wrong, canonically marked digest on a worker before building
+        // the manifest. Keep the very same faulty producer for both verifiers.
+        // Reconstructing the expected leaf through it would accept the mistake.
+        let faulty = StatementProjection {
+            substitute_digest: Some((129, expected[0].effects_digest)),
+            ..projection
+        };
+        leaves.truncate(0);
+        faulty.prepare_leaves(&mut leaves, Some(&pool)).unwrap();
+        let wrong = &leaves.as_slice()[129];
+        assert_eq!(wrong.effects_digest, expected[0].effects_digest);
+        assert_ne!(wrong.effects_digest, expected[129].effects_digest);
+        assert_eq!(faulty.dense_leaf(129).as_ref(), Some(wrong));
+        let committed = faulty.manifest(leaves.as_slice(), count, None).unwrap();
+        assert_ne!(committed.statement_root, serial_manifest.statement_root);
+        for workers in [None, Some(&pool)] {
+            assert_eq!(
+                faulty
+                    .verify_leaves(leaves.as_slice(), workers)
+                    .unwrap_err(),
+                "mandatory finalized original effect commitment changed"
+            );
+            faulty.verify_leaves(&expected, workers).unwrap();
+        }
+        assert_eq!(budget.reserved_bytes(), reserved);
+
+        // Even a missing first leaf cannot preempt the original digest refusal.
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: 256,
+        };
+        let refusal = norito::core::with_bounded_encode_work(limits, || {
+            assert_eq!(
+                projection.verify_leaves(&[], Some(&pool)).unwrap_err(),
+                "mandatory source digest encoding changed"
+            );
+            Ok(())
+        });
+        assert!(matches!(
+            refusal,
+            Err(norito::core::BoundedEncodeWorkError::Refused(
+                norito::core::EncodeWorkRefusal::Operations
+            ))
+        ));
+        assert_eq!(budget.reserved_bytes(), reserved);
+
         let metered = || {
             assert!(projection.dense_pool(entries.len(), Some(&pool)).is_none());
             leaves.truncate(0);
@@ -701,6 +920,7 @@ mod tests {
             slot: 7,
             permission_root: [3; 32],
             tx_set_hash: [5; 32],
+            substitute_digest: None,
         };
         leaves.truncate(0);
         sparse.prepare_leaves(&mut leaves, Some(&pool)).unwrap();

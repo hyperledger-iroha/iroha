@@ -4,7 +4,7 @@
 #![allow(unexpected_cfgs)]
 
 use aead::{Nonce, Tag};
-use iroha_crypto::{Algorithm, KeyPair, encryption::ChaCha20Poly1305};
+use iroha_crypto::{Algorithm, KeyPair, encryption::Aes256Gcm};
 pub use iroha_data_model::{
     block::consensus::ConsensusMode, confidential::ConfidentialFeatureDigest,
 };
@@ -59,7 +59,7 @@ pub(crate) mod sampler {
     }
 }
 /// The main type to use for secure communication.
-pub type NetworkHandle<T> = network::NetworkBaseHandle<T, ChaCha20Poly1305>;
+pub type NetworkHandle<T> = network::NetworkBaseHandle<T, Aes256Gcm>;
 /// Cryptographic identities with separate, validated protocol roles.
 ///
 /// The node identity is the BLS-normal or ML-DSA-65 consensus identity advertised as the
@@ -223,7 +223,7 @@ pub enum SoranetTransportDelegationError {
 }
 #[cfg(test)]
 const P2P_ENCRYPTION_OVERHEAD_BYTES: usize =
-    core::mem::size_of::<Nonce<ChaCha20Poly1305>>() + core::mem::size_of::<Tag<ChaCha20Poly1305>>();
+    core::mem::size_of::<Nonce<Aes256Gcm>>() + core::mem::size_of::<Tag<Aes256Gcm>>();
 const P2P_FRAME_LENGTH_PREFIX_BYTES: usize = core::mem::size_of::<u32>();
 /// Largest encrypted P2P frame body representable by the on-wire length prefix.
 pub const MAX_WIRE_ENCRYPTED_FRAME_BYTES: usize = u32::MAX as usize;
@@ -234,9 +234,9 @@ pub const MAX_WIRE_ENCRYPTED_FRAME_BYTES: usize = u32::MAX as usize;
 /// allocation within `i32::MAX` bytes, so 32-bit and 64-bit validators accept
 /// the same configuration and frame geometry.
 pub const MAX_ENCRYPTED_FRAME_BYTES: usize = 2_147_483_643;
-/// Return the maximum plaintext payload that fits the default ChaCha20-Poly1305 frame.
+/// Return the maximum plaintext payload that fits the default AES-256-GCM frame.
 pub fn frame_plaintext_cap(max_frame_bytes: usize) -> usize {
-    frame_plaintext_cap_for::<ChaCha20Poly1305>(max_frame_bytes)
+    frame_plaintext_cap_for::<Aes256Gcm>(max_frame_bytes)
 }
 /// Return the maximum plaintext payload that fits an encrypted frame for `E`.
 pub fn frame_plaintext_cap_for<E: aead::AeadCore>(max_frame_bytes: usize) -> usize {
@@ -251,7 +251,7 @@ pub fn frame_plaintext_cap_for<E: aead::AeadCore>(max_frame_bytes: usize) -> usi
 /// a fixed nonce and authentication tag, and the encrypted plaintext bytes.
 /// Returns `None` when the complete stream-frame length is not representable.
 pub fn frame_queue_charge(plaintext_frame_bytes: usize) -> Option<usize> {
-    frame_queue_charge_for::<ChaCha20Poly1305>(plaintext_frame_bytes)
+    frame_queue_charge_for::<Aes256Gcm>(plaintext_frame_bytes)
 }
 /// Return the stream-queue charge for one plaintext frame encrypted by `E`.
 pub fn frame_queue_charge_for<E: aead::AeadCore>(plaintext_frame_bytes: usize) -> Option<usize> {

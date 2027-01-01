@@ -344,9 +344,19 @@ result to emit the canonical selection. It reserves the selection arrays,
 operation arrays and wire strings in the execution pool before materialization.
 The ordinary registration path still includes the originally selected host roots.
 
-TODO: account for creation, closure validation and retirement indexes, persistent
-capture storage, nested transaction bodies,
-result maps, receipts and diagnostics. Measure combined peak storage across cold
+The same pool charges every other walk of a native capture. Creating one charges the
+visited IDs, the pending stack, one mark per binding of the selection and the list of
+reached implementations, then the capture's three arrays and wire strings. Those last
+charges stay with the prepared capture until it is published or dropped. The check that
+a root still executes a capture's closure charges that closure while it runs, and
+restore validation charges each execution context it resolves. Retirement accumulates
+the closures of all live captures in one charged sorted set, which its caller keeps until
+it has read the pins. Every charge returns when its owner drops, on success and refusal.
+A refusal defers the instruction, activation, retirement or restore that needed the
+walk. It never rejects the work, lapses a change or invalidates a snapshot.
+
+TODO: account for persistent capture storage, nested transaction bodies, result maps,
+receipts and diagnostics. Measure combined peak storage across cold
 startup, independent full proof verification and recovery with overlapping State
 generations.
 

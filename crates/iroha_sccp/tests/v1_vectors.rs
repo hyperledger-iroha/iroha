@@ -119,6 +119,7 @@ fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
             bytes.extend_from_slice(&body);
             bytes
         }
+        SccpNetworkV1::SolanaMainnet => body.to_vec(),
         SccpNetworkV1::SoraTaira => taira_account(seed),
     }
 }
@@ -129,6 +130,7 @@ fn destination_word(network: SccpNetworkV1) -> [u8; 32] {
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             [0x44; 32]
         }
+        SccpNetworkV1::SolanaMainnet => [0x47; 32],
         _ => word_address(&[0x22; 20]),
     }
 }
@@ -196,6 +198,9 @@ fn direction_payload(
     let ton = source.is_ton() || target.is_ton();
     let amount = if ton {
         TON_AMOUNT_BOUND - 1
+    } else if [source, target].contains(&SccpNetworkV1::SolanaMainnet) {
+        // The largest amount that an SPL token account holds.
+        u128::from(u64::MAX)
     } else {
         1_500_000_000 + u128::from(index)
     };

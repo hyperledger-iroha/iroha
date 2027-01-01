@@ -141,16 +141,16 @@ fn shadowed_and_filtered_history_are_funded_even_when_not_emitted() {
     // Recovery-corruption fixture: the existing logical visitors exclude this
     // physical row from both cuts. Its inspection must still consume work.
     storage.budget.with_deferred_refund_notifications(|_| {
-        let mut writer = storage
-            .blocks
-            .try_write_admitted(|demand| super::super::history::admit(&storage.budget, demand))
-            .expect("original history writer admission");
-        writer
-            .try_insert_admitted(filtered, height(3), |demand| {
-                super::super::history::admit(&storage.budget, demand)
-            })
-            .expect("funded physical corruption fixture");
-        drop(writer.prepare_commit().publish().release());
+        let mut runs = storage.blocks.read().list().runs().to_vec();
+        runs.push(super::super::runs::Run::Tip(
+            super::super::admit_tip(&storage.budget, [filtered].into_iter(), height(3))
+                .expect("funded physical corruption fixture"),
+        ));
+        drop(
+            storage
+                .blocks
+                .replace_for_tests(storage.history_for_tests(runs)),
+        );
     });
     let owner = storage.block();
     assert!(matches!(

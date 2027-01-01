@@ -646,7 +646,9 @@ impl SourceChainBuilder for BscBuilder {
             SourceEventRefV1::Evm { tx_hash, event } => {
                 build_evidence(&self.profile, self, tx_hash, *event, light_client, now_ms)
             }
-            SourceEventRefV1::Ton { .. } => Err(BuildError::Inconsistent("not a BSC event".into())),
+            SourceEventRefV1::Ton { .. } | SourceEventRefV1::Solana { .. } => {
+                Err(BuildError::Inconsistent("not a BSC event".into()))
+            }
         }
     }
 }

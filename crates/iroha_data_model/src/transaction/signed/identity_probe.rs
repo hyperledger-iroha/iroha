@@ -7,14 +7,15 @@
 //! A [`Watch`] counts, for one authority, every call of a [`SignedTransaction`] identity
 //! entry point: [`SignedTransaction::hash`], [`SignedTransaction::hash_as_entrypoint`],
 //! [`SignedTransaction::try_hash_as_entrypoint`],
-//! [`SignedTransaction::prepare_entrypoint_identity`] and
+//! [`SignedTransaction::prepare_entrypoint_identity`],
+//! [`SignedTransaction::prepare_signed_intent`] and
 //! [`SignedTransaction::canonical_identities`]. A call counts whether or not the
 //! transaction's memo already holds the hash, so a test sees any identity request made before
 //! a check, even on an envelope whose memo another path filled. Each call counts once: an
 //! entry point does not count again through the entry points it is built from.
 //! [`Watch::computations`] separately counts the serializations: each call that found no
-//! memo and so encoded the intent, and every `canonical_identities` call, which always
-//! encodes the envelope.
+//! memo and so encoded the intent, and every `prepare_signed_intent` and
+//! `canonical_identities` call, which always encode the payload.
 //!
 //! Isolation under the parallel test runner: counts are kept per watched authority in one
 //! process-wide table, so work on any thread (rayon, blocking pools) counts, and a test
@@ -105,7 +106,8 @@ impl Watch {
     }
 
     /// Identity serializations of the watched authority's transactions since this watch was
-    /// created: entry point calls that found no memo, and every `canonical_identities` call.
+    /// created: entry point calls that found no memo, and every `prepare_signed_intent` and
+    /// `canonical_identities` call.
     #[must_use]
     pub fn computations(&self) -> usize {
         self.row().computations - self.computations_at_start
@@ -198,6 +200,10 @@ mod tests {
             2,
             "canonical identities always encode the envelope"
         );
+
+        let _ = transaction.prepare_signed_intent();
+        assert_eq!(watch.hashes(), 6);
+        assert_eq!(watch.computations(), 3, "the payload hash always encodes");
     }
 
     #[test]

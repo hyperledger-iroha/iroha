@@ -1,14 +1,24 @@
 import Fastpq.Security.SourceAdmission
 
 /-! Archive admission after source binding. A successful scan authenticates
-each selected tape once. Later readers use the same frozen map and source.
+each selected tape once, by its digest or, for a small payment tape, by the
+earlier comparison of its leaf and its replayed commitment with one journal
+row. Later readers use the same frozen map and source.
 The pool labels represent allocation identities. The partial digest function
 models the original tape codec, including encoding failures. -/
 
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(crate) fn admit_quantity_archive(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn verify_archive_rows(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(crate) fn entry(
--- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn checked_entry<'a>(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/original_rows.rs::pub(super) fn checked_entry(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/original_rows.rs::fn reusable(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/original_rows.rs::pub(super) fn begin(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/original_rows.rs::pub(super) fn finish(self)
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn matches_original(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn verify_leaves(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs::fn entry_seal(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs::fn measured_replay(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs::pub(super) fn retained_archive_for_work(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_archive.rs::pub(super) fn rows(
 -- Rust: crates/iroha_data_model/src/fastpq/execution_effect.rs::pub fn execution_effects_digest_v1(
 
@@ -161,6 +171,60 @@ theorem checked_iff (archive : Archive A) (i : Nat) (leaf : Leaf) (t : Tape A) :
   by_cases pool : archive.rows.map Prod.fst = some archive.pool
   · simp [checkedEntry,pool,valid,usize_eq,and_assoc,and_left_comm,and_comm]
   · simp [checkedEntry,pool]
+
+/-- The checks that run on every read. Only the digest can come from the join. -/
+def placed (archive : Archive A) (leaf : Leaf) (t : Tape A) : Bool :=
+  decide (t.source = leaf.source) &&
+    decide ((usize leaf.entryIndex).bind (fun i => archive.inventory[i]?) = some t.entry) &&
+    decide (usize leaf.count = some t.effects.length)
+
+theorem valid_split (archive : Archive A) (leaf : Leaf) (t : Tape A) :
+    valid archive leaf t =
+      (placed archive leaf t && decide (archive.digest t = some leaf.digest)) := rfl
+
+/-- The Rust read. `reuse` selects the small payment rows. -/
+def reusedEntry (archive : Archive A) (reuse : Tape A → Bool) (i : Nat) : Option (Leaf × Tape A) :=
+  if archive.rows.map Prod.fst = some archive.pool then
+    (entry archive i).filter fun p => placed archive p.1 p.2 &&
+      (reuse p.2 || decide (archive.digest p.2 = some p.1.digest))
+  else none
+
+def Paired (archive : Archive A) (reuse : Tape A → Bool) : Prop :=
+  ∀ i leaf t, entry archive i = some (leaf,t) → reuse t = true →
+    archive.digest t = some leaf.digest
+
+theorem reused_eq (archive : Archive A) (reuse : Tape A → Bool)
+    (paired : Paired archive reuse) (i : Nat) :
+    reusedEntry archive reuse i = checkedEntry archive i := by
+  unfold reusedEntry checkedEntry
+  split
+  · cases found : entry archive i with
+    | none => rfl
+    | some p =>
+      obtain ⟨leaf,t⟩ := p
+      cases skip : reuse t
+      · simp [Option.filter, valid_split, skip]
+      · simp [Option.filter, valid_split, skip, paired i leaf t found skip]
+  · rfl
+
+/-- What `CheckedSource` establishes under one State borrow: both sides were
+compared with the same journal row before either owner was frozen. -/
+structure Joined {C : Type} (archive : Archive A) (journal : Hash → Option C)
+    (replay : Tape A → Option C) (finish : C → Option Hash) : Prop where
+  digest : ∀ t, archive.digest t = (replay t).bind finish
+  leaves : ∀ leaf ∈ archive.leaves, (journal leaf.entry.hash).bind finish = some leaf.digest
+  rows : ∀ p rows, archive.rows = some (p,rows) → ∀ k t, (k,t) ∈ rows →
+    ∃ c, replay t = some c ∧ journal k = some c
+
+theorem Joined.paired {C : Type} {archive : Archive A} {journal : Hash → Option C}
+    {replay : Tape A → Option C} {finish : C → Option Hash}
+    (j : Joined archive journal replay finish) (reuse : Tape A → Bool) :
+    Paired archive reuse := by
+  intro i leaf t found _
+  obtain ⟨atLeaf,⟨p,rows⟩,held,hit⟩ := (entry_iff ..).mp found
+  obtain ⟨c,tape,row⟩ := j.rows p rows held _ _ (search_mem _ _ _ hit)
+  have expected := j.leaves leaf (List.mem_iff_getElem?.mpr ⟨i,atLeaf⟩)
+  rw [j.digest t, tape, ← expected, row]
 
 /-- Check all leaves in statement order. -/
 def scan (archive : Archive A) : Bool :=

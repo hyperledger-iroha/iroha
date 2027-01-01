@@ -371,6 +371,23 @@ fn single_validator_commits_through_failures() {
     node.running.shutdown();
 }
 
+/// §9.1: every applied block aims the next build at the clock floor its executor reports. With
+/// a cadence far beyond this test, a chain whose floors have passed goes on at once.
+#[test]
+fn an_applied_block_aims_the_next_build_at_its_clock_floor() {
+    let node = spawn_instance(234, Arc::new(SystemClock::new()), |fakes| {
+        let mut state = fakes.exec.state.lock();
+        // In force from height 3 on; the first two heights keep their 10 ms.
+        state.config.params.block_time = 60_000;
+        state.config.params.payload_retry_interval = 60_000;
+        state.next_block = Some(Duration::ZERO);
+    });
+    let _work = node.pump();
+    wait_until("six heights", Duration::from_secs(20), || {
+        node.committed() >= 6
+    });
+}
+
 /// O9: instance A's executor never returns and its ingress is flooded; instance B, in the same
 /// process, commits on time, and delivering to A never blocks (the flood is bounded, O6).
 #[test]

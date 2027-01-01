@@ -354,7 +354,7 @@ impl Worker<'_> {
         let reusable = match self.completed_payload.as_ref() {
             None => return Ok(None),
             Some(original) => {
-                if original.scope != scope
+                if (original.scope != scope && !cfg!(all(test, sumeragi_core_mutation = "HC1122")))
                     || !scope.matches_tip(current_view, self.applied)
                     || !scope.authenticates_physical_parent(physical_parent)
                     || !original
@@ -694,28 +694,28 @@ mod tests {
                         Err(PublicationError::Retryable(reason)) if reason.contains("ClockAhead")),
                     "canonical payload clock must wait after its signed input becomes due"
                 );
-                let original = worker.payload_build.as_ref().unwrap().job.source();
-                let creation_time = original.block.header().creation_time();
+                // The refusal leaves the finished output, not a source still to be encoded.
+                assert!(worker.payload_build.is_none());
+                let early = worker
+                    .completed_payload
+                    .as_ref()
+                    .expect("an early build keeps its finished output");
+                let creation_time = early.creation_time;
                 assert_eq!(creation_time, Duration::from_millis(2_001));
-                let input_pointer = original.block.external_entrypoints_slice().as_ptr();
-                assert!(original.pending_inputs.is_some());
-                // Repeated source checks wait with the same original input, with no new admission.
+                assert!(early.proposal_admission.is_none());
+                let original_pointer = early.payload.as_slice().as_ptr();
+                // Repeated checks wait with the same finished output, with no new admission.
                 assert!(worker.build(2, 0, 1 << 20, 100).is_err());
-                assert_eq!(
-                    worker
-                        .payload_build
-                        .as_ref()
-                        .unwrap()
-                        .job
-                        .source()
-                        .block
-                        .external_entrypoints_slice()
-                        .as_ptr(),
-                    input_pointer
-                );
+                let early = worker.completed_payload.as_ref().unwrap();
+                assert_eq!(early.payload.as_slice().as_ptr(), original_pointer);
+                assert!(early.proposal_admission.is_none());
                 clock.set(creation_time);
                 let output = worker.build(2, 0, 1 << 20, 100).unwrap().unwrap();
-                let original_pointer = output.payload.as_slice().as_ptr();
+                assert_eq!(
+                    output.payload.as_slice().as_ptr(),
+                    original_pointer,
+                    "the build at the proposal's own time must lend the output finished before it"
+                );
                 let block = payload::decode(output.payload.as_slice()).unwrap();
                 assert_eq!(block.header().creation_time(), creation_time);
                 assert_eq!(block.network_entrypoints().next().unwrap().hash(), hash);
@@ -743,6 +743,89 @@ mod tests {
                 assert!(queue.contains_entrypoint_hash(hash));
                 assert_eq!(queue.queued_len(), 1);
                 assert_eq!(worker.state.view().height(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn output_kept_before_its_time_is_never_lent_to_a_later_view() {
+        let (clock, time) =
+            iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(2_000));
+        super::super::publication_tests::with_worker_clock(
+            time.clone(),
+            move |chain, worker, _blocks, _events| {
+                let queue = Arc::new(Queue::test(
+                    iroha_config::parameters::actual::Queue::default(),
+                    &time,
+                ));
+                let input = queue_work(chain, 2_000, &queue, &time);
+                worker.queue = Some(Arc::clone(&queue));
+                assert!(matches!(worker.build(2, 0, 1 << 20, 100),
+                    Err(PublicationError::Retryable(reason)) if reason.contains("ClockAhead")));
+                // Holding the early backing keeps its address from being reused below.
+                let early = worker
+                    .completed_payload
+                    .as_ref()
+                    .expect("an early build keeps its finished output")
+                    .payload
+                    .clone();
+                clock.advance(Duration::from_millis(1));
+                let later = worker.build(2, 1, 1 << 20, 100);
+                assert!(
+                    matches!(&later, Ok(Some(later))
+                        if later.payload.as_slice().as_ptr() != early.as_slice().as_ptr()),
+                    "a later view must build its own output, not take one kept for an earlier view"
+                );
+                let later = later.unwrap().unwrap();
+                let original = payload::decode(early.as_slice()).unwrap();
+                let proposal = payload::decode(later.payload.as_slice()).unwrap();
+                assert_eq!(original.header().view_change_index(), 0);
+                assert_eq!(proposal.header().view_change_index(), 1);
+                assert_eq!(proposal.network_entrypoints().next().unwrap().hash(), input);
+                assert_eq!(worker.state.view().height(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn output_kept_before_its_time_retires_on_another_limit_budget_or_expired_input() {
+        let (clock, time) =
+            iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(2_000));
+        super::super::publication_tests::with_worker_clock(
+            time.clone(),
+            move |chain, worker, _blocks, _events| {
+                let queue = Arc::new(Queue::test(
+                    iroha_config::parameters::actual::Queue::default(),
+                    &time,
+                ));
+                queue_work(chain, 2_000, &queue, &time);
+                worker.queue = Some(Arc::clone(&queue));
+                // Holding each early backing keeps its address from being reused.
+                let mut kept: Vec<PayloadBytes> = Vec::new();
+                for (max_bytes, budget) in
+                    [(1 << 20, 100), ((1 << 20) - 1, 100), ((1 << 20) - 1, 101)]
+                {
+                    assert!(matches!(worker.build(2, 0, max_bytes, budget),
+                        Err(PublicationError::Retryable(reason)) if reason.contains("ClockAhead")));
+                    let early = worker
+                        .completed_payload
+                        .as_ref()
+                        .expect("an early build keeps its finished output")
+                        .payload
+                        .clone();
+                    assert!(
+                        kept.iter()
+                            .all(|other| other.as_slice().as_ptr() != early.as_slice().as_ptr()),
+                        "another limit must build its own output before its time too"
+                    );
+                    kept.push(early);
+                }
+                clock.advance(queue.tx_time_to_live + Duration::from_secs(1));
+                assert_eq!(worker.build(2, 0, (1 << 20) - 1, 101).unwrap(), None);
+                assert!(
+                    worker.completed_payload.is_none(),
+                    "an early output must not outlive its input"
+                );
             },
         );
     }
@@ -2552,7 +2635,7 @@ mod tests {
                     let mut job = PayloadBuild::new(source, budget.clone(), len);
                     let reads = std::cell::Cell::new(0);
                     let refusal = job
-                        .finish_retained_proposal(Some(len), |block| {
+                        .finish_retained_proposal(Some(len.into()), |block| {
                             reads.set(reads.get() + 1);
                             *block
                         })

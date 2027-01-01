@@ -123,6 +123,13 @@ pub fn event_commitment(
 // thresholds only. A worker never handles a mutable State or recorder.
 const PARALLEL_EVENT_COUNT: usize = 2048;
 
+#[cfg(test)]
+std::thread_local! {
+    /// Interrupt the next event root that starts on this pool worker.
+    pub(crate) static EVENT_WORKER_FAULT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Build the ordinary ordered event root on the existing execution pool.
 /// If any field requires the general serializer, or the caller or a worker
 /// has an active meter, discard the incomplete work and use the original
@@ -131,18 +138,51 @@ pub(crate) fn event_commitment_on_pool(
     events: &[EventBox],
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<Option<MerkleTreeCommitment<EventBox>>, CommitmentError> {
-    if events.len() >= PARALLEL_EVENT_COUNT
+    event_commitment_during(events, pool, || Ok(())).and_then(|((), commitment)| commitment)
+}
+
+/// The same root while the caller runs `work`, which never leaves its thread.
+/// Only the immutable events cross threads, and both sides join before return.
+/// An error of `work` is returned first. The event error stays inside the
+/// result, at the position where a caller hashing after `work` would read it.
+/// The serial traversal starts only after `work` has succeeded.
+pub(crate) fn event_commitment_during<T, E>(
+    events: &[EventBox],
+    pool: Option<&rayon::ThreadPool>,
+    work: impl FnOnce() -> Result<T, E>,
+) -> Result<
+    (
+        T,
+        Result<Option<MerkleTreeCommitment<EventBox>>, CommitmentError>,
+    ),
+    E,
+> {
+    let mut root = None;
+    let output = if events.len() >= PARALLEL_EVENT_COUNT
         && let Some(pool) = pool
         && pool.current_num_threads() > 1
         && norito::core::unmetered_encode_root()
     {
         let profile = iroha_data_model::account::address::chain_discriminant();
         let grain = (events.len() / pool.current_num_threads() / 4).max(512);
-        if let Some(root) = pool.install(|| event_subtree(events, grain, profile)) {
-            return Ok(Some(root));
-        }
-    }
-    event_commitment(events)
+        pool.in_place_scope(|scope| {
+            let destination = &mut root;
+            scope.spawn(move |_| {
+                #[cfg(test)]
+                assert!(!EVENT_WORKER_FAULT.replace(false), "test-only event fault");
+                *destination = event_subtree(events, grain, profile);
+            });
+            work()
+        })
+    } else {
+        work()
+    };
+    let output = output?;
+    let commitment = match root {
+        Some(root) => Ok(Some(root)),
+        None => event_commitment(events),
+    };
+    Ok((output, commitment))
 }
 
 fn event_subtree(
@@ -1684,6 +1724,58 @@ mod tests {
             event_commitment_on_pool(&events, Some(&pool)).unwrap(),
             event_commitment(&events).unwrap(),
         );
+    }
+
+    /// The overlap changes neither the root nor the order of the two errors. The
+    /// caller's work stays on its own thread, and a codec scope uses no worker.
+    #[test]
+    fn event_root_beside_work_keeps_the_ordinary_result_and_error_order() {
+        use iroha_data_model::events::time::{TimeEvent, TimeInterval};
+        let caller = std::thread::current().id();
+        let events: Vec<_> = (0..2049)
+            .map(|since_ms| {
+                EventBox::Time(TimeEvent {
+                    interval: TimeInterval {
+                        since_ms,
+                        length_ms: 1,
+                    },
+                })
+            })
+            .collect();
+        let expected = event_commitment(&events).unwrap();
+        let [one, three] = [1, 3].map(|threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+        });
+        for pool in [None, Some(&one), Some(&three)] {
+            for rows in [&events[..], &events[..2047], &[]] {
+                let work = || Ok::<_, &str>(std::thread::current().id());
+                let (thread, root) = event_commitment_during(rows, pool, work).unwrap();
+                assert_eq!(thread, caller);
+                assert_eq!(root.unwrap(), event_commitment(rows).unwrap());
+                let refused = event_commitment_during(rows, pool, || Err::<(), _>("work"));
+                assert_eq!(refused.unwrap_err(), "work");
+            }
+        }
+
+        three.broadcast(|_| EVENT_WORKER_FAULT.set(true));
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 24), || {
+            let ((), root) =
+                event_commitment_during(&events, Some(&three), || Ok::<_, &str>(())).unwrap();
+            assert_eq!(root.unwrap(), expected);
+        });
+        let mut worked = false;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            event_commitment_during(&events, Some(&three), || {
+                worked = true;
+                Ok::<_, &str>(())
+            })
+        }));
+        three.broadcast(|_| EVENT_WORKER_FAULT.set(false));
+        assert!(outcome.is_err(), "a worker's panic resumes on the caller");
+        assert!(worked, "both sides join before the panic resumes");
     }
 
     #[test]

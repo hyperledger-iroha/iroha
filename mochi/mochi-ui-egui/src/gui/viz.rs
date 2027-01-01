@@ -194,12 +194,7 @@ impl Desktop {
         #[allow(clippy::cast_precision_loss)]
         let slot = chart.width() / slots as f32;
         let gap = (slot * 0.22).clamp(1.0, 5.0);
-        let tallest = rows
-            .iter()
-            .map(|row| row.transactions)
-            .max()
-            .unwrap_or(0)
-            .max(1);
+        let tallest = rows.iter().map(|row| row.transactions).max().unwrap_or(0);
         let mut animating = false;
         let mut hovered = None;
         for position in 0..slots {
@@ -230,7 +225,7 @@ impl Desktop {
             let grow = ease_out(age / GROW_SECONDS);
             animating |= age < GLOW_SECONDS;
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let full = (row.transactions.max(1) as f32 / tallest as f32) * chart.height();
+            let full = (row.transactions.max(1) as f32 / tallest.max(1) as f32) * chart.height();
             #[allow(clippy::cast_possible_truncation)]
             let height = (full * grow as f32).max(3.0);
             let bar = Rect::from_min_max(
@@ -272,7 +267,11 @@ impl Desktop {
         painter.text(
             rect.left_bottom(),
             Align2::LEFT_BOTTOM,
-            format!("last {} blocks", rows.len()),
+            match rows.len() {
+                0 => "no blocks shown".to_owned(),
+                1 => "last block".to_owned(),
+                count => format!("last {count} blocks"),
+            },
             FontId::proportional(10.5),
             palette.faint,
         );
@@ -459,6 +458,31 @@ mod tests {
             (1, None, None)
         );
         assert_eq!(pulse(&VecDeque::new(), 10).blocks, 0);
+    }
+
+    #[test]
+    fn chart_caption_counts_only_displayed_blocks_after_genesis() {
+        use crate::gui::tests::{render_frame, text_position};
+
+        let mut desktop = Desktop::model("unused".into());
+        for (height, label) in [
+            (1, "no blocks shown"),
+            (2, "last block"),
+            (3, "last 2 blocks"),
+        ] {
+            desktop
+                .blocks_feed
+                .push_front(row(height, 1, 0, height * 1000));
+            let context = egui::Context::default();
+            let mut draw = |ui: &mut egui::Ui| {
+                egui::CentralPanel::default().show(ui, |ui| desktop.chain_pulse(ui, 5));
+            };
+            let _ = render_frame(&context, Vec::new(), &mut draw);
+            let output = render_frame(&context, Vec::new(), &mut draw);
+            assert!(text_position(&output, label).is_some(), "{label}");
+            let maximum = if height == 1 { "max 0 tx" } else { "max 1 tx" };
+            assert!(text_position(&output, maximum).is_some(), "{maximum}");
+        }
     }
 
     #[test]

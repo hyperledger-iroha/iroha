@@ -56,7 +56,8 @@ pub const fn sccp_route_asset_id_text(network: SccpNetworkV1) -> Option<&'static
         SccpNetworkV1::EthereumMainnet
         | SccpNetworkV1::BscMainnet
         | SccpNetworkV1::TonMainnet
-        | SccpNetworkV1::TonTestnet => Some(SCCP_XOR_ASSET_ID_TEXT),
+        | SccpNetworkV1::TonTestnet
+        | SccpNetworkV1::SolanaMainnet => Some(SCCP_XOR_ASSET_ID_TEXT),
         SccpNetworkV1::TonTestnetKusd => Some(SCCP_KUSD_ASSET_ID_TEXT),
     }
 }
@@ -70,7 +71,8 @@ pub fn sccp_route_asset_definition_id(network: SccpNetworkV1) -> Option<AssetDef
         SccpNetworkV1::EthereumMainnet
         | SccpNetworkV1::BscMainnet
         | SccpNetworkV1::TonMainnet
-        | SccpNetworkV1::TonTestnet => Some(sccp_taira_xor_asset_definition_id()),
+        | SccpNetworkV1::TonTestnet
+        | SccpNetworkV1::SolanaMainnet => Some(sccp_taira_xor_asset_definition_id()),
         SccpNetworkV1::TonTestnetKusd => Some(sccp_taira_kusd_asset_definition_id()),
     }
 }

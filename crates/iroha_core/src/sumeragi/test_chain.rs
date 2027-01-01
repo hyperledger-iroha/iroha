@@ -102,9 +102,8 @@ use iroha_primitives::time::{MockTimeHandle, TimeSource};
 use iroha_sumeragi::{
     api::ExecOutcome,
     availability::AvailableBody,
-    crypto::{Signer as _, form_qc},
+    crypto::{Crypto as _, Signer as _, form_qc},
     message::{BlockHeader, Qc, Vote, VoteKind},
-    preimage::payload_hash,
     types::{Committee, Hash32},
 };
 use mv::storage::StorageReadOnly;
@@ -326,6 +325,13 @@ impl core::fmt::Debug for PreparedTestChainConfig {
             .field("clock_account", self.clock.public_key())
             .finish_non_exhaustive()
     }
+}
+
+/// Leave every signature equation and payment digest until State needs it, for this whole
+/// process, so that a benchmark can compare both schedules in one program.
+#[cfg(feature = "iroha-core-tests")]
+pub fn disable_payment_staging() {
+    crate::fastpq::STAGING_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The fixed validator committee: peers in canonical order with their proofs of possession.
@@ -1915,10 +1921,6 @@ impl CertifiedTestChain {
     /// # Panics
     /// The proposal is not the next height, has no authorized schedule, or its
     /// original payload and availability cannot be admitted.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "The fixture consumes the signed proposal after moving its meaning into the original paid availability owner."
-    )]
     pub fn author_proposal(
         &self,
         proposal: SignedBlock,
@@ -1939,10 +1941,34 @@ impl CertifiedTestChain {
             .ready(height)
             .cloned()
             .expect("the schedule authorizes the original proposal");
-        let payload_bytes = payload::encode(&proposal).expect("non-empty payload");
+        use super::driver::payload_build::{PayloadBuild, ProposalCount};
+        assert!(proposal.has_consensus_work(), "non-empty payload");
+        let count = ProposalCount::measure(&proposal, self.state.pipeline_parallelism().pool())
+            .expect("canonical proposal length");
+        // Unsupported and metered projections keep the original writer before
+        // schedule lookup and admission, including its first codec refusal.
+        let ordinary = (!count.has_ranges()).then(|| {
+            let mut wire = Vec::with_capacity(count.length);
+            payload::write_reserved_proposal(&proposal, count.length, &mut wire)
+                .expect("canonical proposal");
+            wire
+        });
         let epoch = super::schedule::core_epoch(&scheduled.epoch)
             .expect("authenticated epoch")
             .id;
+        let payload_len =
+            u32::try_from(ordinary.as_ref().map_or(count.length, Vec::len)).expect("payload fits");
+        let config = self.scheduled_height_config(height);
+        let signer = self.authoring_signer(&config, 0);
+        let budget = self.execution_budget();
+        let payload_bytes = if let Some(wire) = ordinary {
+            self.admit_fixture_payload(wire)
+        } else {
+            let job = PayloadBuild::new(&proposal, budget.clone(), count.length);
+            job.finish_proposal(Some(count), |block| *block)
+                .unwrap_or_else(|(_, error)| panic!("original proposal admission: {error:?}"))
+                .1
+        };
         let header = BlockHeader {
             control_witness,
             instance: self.instance,
@@ -1951,14 +1977,20 @@ impl CertifiedTestChain {
             origin_view: 0,
             parent_hash: self.tip.1,
             parent_result: self.tip.2,
-            payload_hash: payload_hash(&*self.crypto, &payload_bytes),
+            payload_hash: self.crypto.hash_payload(&payload_bytes),
             availability_digest: Hash32::ZERO,
-            payload_len: u32::try_from(payload_bytes.len()).expect("payload fits"),
+            payload_len,
             proposer: 0,
             skipped_leaders: Vec::new(),
             // Match the production application rule at every height, including boundaries.
         };
-        self.author_payload(header, payload_bytes)
+        let body = iroha_sumeragi::availability::PayloadAuthoring::new(header, payload_bytes)
+            .complete(self.instance, &config, &budget, &*self.crypto, signer)
+            .unwrap_or_else(|(_, error)| panic!("original signed RS16 authoring: {error:?}"))
+            .body;
+        // Keep every source charge live through signing, as on the ordinary path.
+        drop(proposal);
+        body
     }
 
     /// Execute or retry the same original charged availability source.
@@ -2018,6 +2050,7 @@ impl CertifiedTestChain {
             result,
             certificate: None,
             appended: false,
+            acknowledged: false,
             published: None,
         })
     }
@@ -2235,6 +2268,8 @@ pub struct PendingTestExecution<'chain> {
     result: Hash32,
     certificate: Option<(Signers, Qc)>,
     appended: bool,
+    /// The executor acknowledged its State publication.
+    acknowledged: bool,
     published: Option<CommittedBlock>,
 }
 
@@ -2260,7 +2295,7 @@ impl PendingTestExecution<'_> {
     /// The original certificate, durable append or actual publication preparation refuses.
     #[cfg(test)]
     pub fn prepare_publication_for_inspection(&mut self, signers: Signers) -> Result<(), String> {
-        if self.published.is_some() {
+        if self.acknowledged || self.published.is_some() {
             return Err("published source cannot prepare another inspection".into());
         }
         self.prepare(signers)?;
@@ -2468,6 +2503,24 @@ impl PendingTestExecution<'_> {
             }
             return Ok(published.clone());
         }
+        self.publish_state(signers)?;
+        let published = self.chain.committed(self.block.header().height);
+        self.published = Some(published.clone());
+        Ok(published)
+    }
+
+    /// Persist and publish this exact original execution up to the executor's
+    /// acknowledgement, without reading the authenticated receipt back.
+    ///
+    /// # Errors
+    /// Returns preparation, durable storage or publication refusal with this owner retained.
+    pub fn publish_state(&mut self, signers: Signers) -> Result<(), String> {
+        if self.acknowledged {
+            return match &self.certificate {
+                Some((original, _)) if *original == signers => Ok(()),
+                _ => Err("original published certificate cannot be replaced".into()),
+            };
+        }
         self.prepare(signers)?;
         // Like the node's driver, retry the same original owner while a State reader or
         // writer that is still publishing holds the State; anything else is returned.
@@ -2504,16 +2557,15 @@ impl PendingTestExecution<'_> {
                 Err(error) => return Err(error.to_string()),
             }
         }
+        self.acknowledged = true;
         self.chain.tip = (self.block.header().height, self.block_hash, self.result);
-        let published = self.chain.committed(self.block.header().height);
-        self.published = Some(published.clone());
-        Ok(published)
+        Ok(())
     }
 }
 
 impl Drop for PendingTestExecution<'_> {
     fn drop(&mut self) {
-        if self.published.is_none() {
+        if !self.acknowledged {
             self.chain.executor.discard(self.block.header().height, &[]);
         }
     }

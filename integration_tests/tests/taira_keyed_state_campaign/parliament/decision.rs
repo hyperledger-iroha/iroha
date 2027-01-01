@@ -455,12 +455,12 @@ pub(super) fn certified_cut(fixture: &Fixture, height: u64) -> Result<VerifiedSu
     Ok(cut)
 }
 
-/// A transient refusal of proof capacity does not invalidate the certified decision.
+/// Torii can refuse proof capacity or be unable to serve the current cut.
 /// Reissue only the signed read, with a fresh nonce, within the capture attempt budget.
 fn row_read_backoff(error: &iroha::Error, round: u32) -> Option<Duration> {
     let iroha::Error::Http {
         operation: "ledger.state_rows.read",
-        status: 429,
+        status: 429 | 503,
         retry_after,
         ..
     } = error
@@ -471,48 +471,60 @@ fn row_read_backoff(error: &iroha::Error, round: u32) -> Option<Duration> {
     (delay <= Duration::from_secs(10)).then_some(delay)
 }
 
-/// Torii proves rows only at its current execution tip. Acquire all four original batches
-/// before walking the signed history; a tip overtaken during acquisition gets a fresh cut.
+/// Torii proves rows only at its present execution tip and a few heights before it. Acquire all
+/// four original batches before walking the signed history; a height that a validator no longer
+/// serves gets a fresh cut.
 pub(super) fn current_rows(
     fixture: &Fixture,
     selectors: &[StateKeyV1],
 ) -> Result<(u64, Vec<KeyedStateRowsV1>)> {
-    let peers = fixture.network.peers();
+    capture_rows(
+        fixture.network.peers(),
+        || {
+            let height = tip(&fixture.network.client())?;
+            bootstrap::governed::await_height_on_every_peer(&fixture.network, height)?;
+            Ok(height)
+        },
+        |peer, height| {
+            fixture
+                .runtime
+                .block_on(peer.client().account_client().state_rows(height, selectors))
+        },
+        std::thread::sleep,
+    )
+}
+
+/// A new capture always starts at the first peer. A tip change cannot turn an
+/// authorization, signing, decoding or proof binding error into a retry.
+fn capture_rows<P, T>(
+    peers: &[P],
+    mut applied_tip: impl FnMut() -> Result<u64>,
+    mut read: impl FnMut(&P, u64) -> Result<T, iroha::Error>,
+    mut pause: impl FnMut(Duration),
+) -> Result<(u64, Vec<T>)> {
     ensure!(
         peers.len() == 4,
         "expected four independently served batches"
     );
     const ROUNDS: u32 = 8;
-    'capture: for round in 0..ROUNDS {
-        let height = tip(&fixture.network.client())?;
-        bootstrap::governed::await_height_on_every_peer(&fixture.network, height)?;
-        let mut rows = Vec::with_capacity(peers.len());
-        for peer in peers {
-            let client = peer.client();
-            match fixture
-                .runtime
-                .block_on(client.account_client().state_rows(height, selectors))
-            {
-                Ok(batch) => rows.push(batch),
-                Err(error) => {
-                    if round + 1 < ROUNDS
-                        && let Some(delay) = row_read_backoff(&error, round)
-                    {
-                        // Discard partial batches in case publication moved the tip.
-                        std::thread::sleep(delay);
-                        continue 'capture;
-                    }
-                    if tip(&client)? == height {
-                        return Err(error).wrap_err_with(|| {
-                            format!("cannot serve certified rows at height {height}")
-                        });
-                    }
-                    break;
+    for round in 0..ROUNDS {
+        let height = applied_tip()?;
+        let batches = peers
+            .iter()
+            .map(|peer| read(peer, height))
+            .collect::<Result<Vec<_>, _>>();
+        match batches {
+            Ok(rows) => return Ok((height, rows)),
+            Err(error) => {
+                if round + 1 < ROUNDS
+                    && let Some(delay) = row_read_backoff(&error, round)
+                {
+                    pause(delay);
+                    continue;
                 }
+                return Err(error)
+                    .wrap_err_with(|| format!("cannot serve certified rows at height {height}"));
             }
-        }
-        if rows.len() == peers.len() {
-            return Ok((height, rows));
         }
     }
     Err(eyre!(
@@ -536,12 +548,68 @@ fn row_backoff_respects_proof_capacity_and_never_retries_an_authority_error() {
     assert_eq!(row_read_backoff(&error(op, 429, hint), 1), hint);
     for err in [
         error(op, 429, Some(Duration::from_secs(11))),
+        error(op, 503, Some(Duration::from_secs(11))),
+        error(op, 401, None),
         error(op, 403, None),
+        error("different.operation", 503, None),
         error(op, 500, None),
         error("different.operation", 429, None),
     ] {
         assert_eq!(row_read_backoff(&err, 0), None);
     }
+}
+
+#[test]
+fn unavailable_row_discards_the_partial_cut_and_bounds_all_retries() -> Result<()> {
+    let unavailable = |status| iroha::Error::Http {
+        operation: "ledger.state_rows.read",
+        status,
+        retry_after: None,
+        body: vec![],
+    };
+    let mut heights = [192, 192, 193].into_iter();
+    let mut reads = Vec::new();
+    let mut delays = Vec::new();
+    let peers = [0, 1, 2, 3];
+    let (height, rows) = capture_rows(
+        &peers,
+        || Ok(heights.next().unwrap()),
+        |&peer, height| {
+            reads.push(peer);
+            match reads.len() {
+                3 => Err(unavailable(503)),
+                5 => Err(unavailable(429)),
+                _ => Ok((peer, height)),
+            }
+        },
+        |delay| delays.push(delay.as_millis()),
+    )?;
+    assert_eq!(height, 193);
+    assert_eq!(rows, peers.map(|peer| (peer, 193)));
+    assert_eq!(reads, [0, 1, 2, 0, 1, 0, 1, 2, 3]);
+    assert_eq!(delays, [250, 500]);
+
+    for (status, expected) in [(503, 8), (403, 1)] {
+        let mut calls = 0;
+        delays.clear();
+        let error = capture_rows(
+            &peers,
+            || Ok(192),
+            |_, _| {
+                calls += 1;
+                Err::<(), _>(unavailable(status))
+            },
+            |delay| delays.push(delay.as_millis()),
+        )
+        .unwrap_err();
+        assert_eq!(calls, expected);
+        assert_eq!(delays.len(), expected - 1);
+        assert_eq!(
+            error.downcast_ref::<iroha::Error>().unwrap().http_status(),
+            Some(status)
+        );
+    }
+    Ok(())
 }
 
 /// Cross-check the witness schema built from public descriptors against Core's selected storage owners.

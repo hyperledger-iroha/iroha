@@ -1,4 +1,4 @@
-//! Signed exact-row reads of the current certified Global keyed State.
+//! Signed exact-row reads of the certified Global keyed State at a recent height.
 
 use super::{AccountClient, Client, dispatch, join_torii_url};
 use crate::{Error, Result, http::Method};
@@ -17,8 +17,10 @@ impl AccountClient {
     /// The canonical network signature covers the POST target, timestamp, nonce and
     /// complete JSON body. Torii requires a direct `CanReadStateRow` grant for each
     /// position or all-ledger read authority. Typed Kaigi rows also open to the members of
-    /// their call (`specs/kaigi_sessions.md`). Torii serves only its current certified
-    /// Global keyed State. This performs one bounded asynchronous request.
+    /// their call (`specs/kaigi_sessions.md`). Torii serves its present certified Global keyed
+    /// State and a few heights before it. It refuses every other height with
+    /// `state_rows_unavailable`, and the caller then asks for a newer block
+    /// (`specs/ledger_state_finality.md`). This performs one bounded asynchronous request.
     ///
     /// The result is transport data. Authenticate it with [`KeyedStateRowsV1::verify`]
     /// against an independently verified block and its selected schema before using any

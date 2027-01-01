@@ -23,7 +23,8 @@ fn metadata_identifies_same_directory(left: &fs::Metadata, right: &fs::Metadata)
 
 /// Flush a direct directory and verify that its pathname continued to identify the opened handle.
 ///
-/// This is the durability boundary for atomic rename and unlink operations. Unsupported targets
+/// This is the durability boundary for atomic rename and unlink operations. Inside
+/// [`iroha_fs::durable_commit`] the boundary is the end of that commit. Unsupported targets
 /// fail closed instead of claiming that a namespace mutation reached stable storage.
 pub fn sync_direct_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -64,7 +65,7 @@ fn sync_unix_directory(path: &Path) -> io::Result<()> {
             "durability directory changed while it was opened",
         ));
     }
-    directory.sync_all()?;
+    iroha_fs::sync_file(&directory)?;
     let opened_after = directory.metadata()?;
     let named_after = fs::symlink_metadata(path)?;
     if !metadata_identifies_same_directory(&opened_before, &opened_after)

@@ -23,9 +23,11 @@ source and eventual capacity for the original graph and temporary tables. -/
 -- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::pub(super) fn install_results(
 -- Rust: crates/iroha_data_model/src/block/shared.rs::pub(super) fn initialize_with_tables(
 -- Rust: crates/iroha_core/src/runtime/native_amx_capture.rs::fn capture_native(
+-- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::pub(super) fn capture(
 -- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::pub(super) fn context(
 -- Rust: crates/iroha_core/src/runtime/native_amx_capture/funding.rs::pub(super) fn operation(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn capture_native(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn capture_native_with<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn capture_roots<
 -- Rust: crates/iroha_core/src/sumeragi/certified_chain/amx_parent.rs::fn authenticate_successor(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn retain_escrow(

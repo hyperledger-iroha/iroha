@@ -14,6 +14,9 @@ use iroha_sccp_wallet::{
 use iroha_version::codec::DecodeVersioned as _;
 use norito::json::JsonSerialize;
 
+mod solana;
+pub(super) use solana::{recover_solana, solana};
+
 /// Optional explicit id for an independently intended repetition of the same transfer.
 #[derive(Debug, Default, clap::Args)]
 pub struct FlowArgs {

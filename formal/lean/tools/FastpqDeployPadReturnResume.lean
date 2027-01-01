@@ -1,4 +1,4 @@
-import FastpqDeployPadReturnSpill
+import FastpqDeploySigPad
 import FastpqDeployPadReturnStore
 import FastpqDeployPadReturnTail
 import FastpqDeployPadReturnInvoke
@@ -67,6 +67,10 @@ theorem delivered (img : DeployConsumer.Image disk b height s)
     ∃ out final, Resident a s cache b out final ∧ Access a out ∧
       bytes out (sp a+512) = 0 ∧ get (bytes out) (sp a+513) 128 = block ∧
       ScalarWords.load 8 (get (bytes out) (sp a+304) 64) = ChallengeProgram.ivWords ∧
+      (DeploySig.Key a b m → DeploySig.Key a b out ∧
+        get (bytes out) (sp a) 32 = get (bytes m) (sp a) 32 ∧
+          ∀ ptr, ptr+32 ≤ sp a-80 ∨ sp a+641 ≤ ptr →
+            get (bytes out) ptr 32 = get (bytes m) ptr 32) ∧
       ∀ {α : Type} (next : Process → Nat → Nat → Nat → Option α),
         drive s a m r next = next out (sp a) (link s) (sp a+512) := by
   obtain ⟨buf,rfl⟩ := cpu
@@ -84,7 +88,7 @@ theorem delivered (img : DeployConsumer.Image disk b height s)
   have kept : ScalarWords.load 8 (get (bytes t) (sp a+304) 64) = ChallengeProgram.ivWords := by
     rw [same _ _ (by omega),init]
   obtain ⟨out,_,stored,final,accessOut,tag,body,seed⟩ := committed room perm live len kept
-  exact ⟨out,_,final,accessOut,tag,body,seed,fun next =>
+  exact ⟨out,_,final,accessOut,tag,body,seed,fun k => DeploySig.padKeep k len saved stored,fun next =>
     path next (r:=atCopy (sp a) s buf) room.low read saved done stored⟩
 
 theorem resumed (img : DeployConsumer.Image disk b height s)
@@ -94,7 +98,7 @@ theorem resumed (img : DeployConsumer.Image disk b height s)
     (init : ScalarWords.load 8 (get (bytes m) (sp a+304) 64) = ChallengeProgram.ivWords)
     (read : PlatformMapped.readBlock a m = some block) :
     resume s a m r = DeployPost.entered s a m := by
-  obtain ⟨out,_,final,accessOut,tag,body,seed,go⟩ := delivered img ok h room acc r cpu init read
+  obtain ⟨out,_,final,accessOut,tag,body,seed,_,go⟩ := delivered img ok h room acc r cpu init read
   exact (go (invoke s)).trans
     ((invoked img ok final room.room accessOut tag body seed).trans (post_eq img ok h read).symm)
 

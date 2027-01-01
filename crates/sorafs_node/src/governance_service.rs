@@ -21,7 +21,6 @@ use crate::{
     GovernanceDagSealedStateRecord, GovernanceDagSealedStateSlot,
     governance::{
         GOVERNANCE_DAG_LOGICAL_ROOT as RUNTIME_INDEX_LOGICAL_ROOT,
-        GOVERNANCE_DAG_REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_SECS_V1,
         GOVERNANCE_DAG_SINK_FILESYSTEM as RUNTIME_INDEX_SOURCE, GOVERNANCE_MUTABLE_INDEX_MAX_BYTES,
         GOVERNANCE_RUNTIME_DAG_BLOCKS_DIR, GOVERNANCE_RUNTIME_DAG_DIR,
         GOVERNANCE_RUNTIME_DAG_ENTRY_HARD_CAP_V1,
@@ -31,20 +30,23 @@ use crate::{
         GOVERNANCE_RUNTIME_DAG_PRODUCER_CHECKPOINT_VERSION_V1, GovernanceFilesystemRootGuard,
         RuntimeDagCommittedSnapshotV1, RuntimeDagProducerCheckpointV1,
         governance_source_pair_relative_paths, load_runtime_dag_committed_snapshot_v1,
-        runtime_dag_producer_root_digest, validate_governance_car_source_lengths,
-        validate_runtime_dag_snapshot_authority_lineage,
+        rooted_atomic_temp_name, runtime_dag_block_path, runtime_dag_producer_root_digest,
+        validate_governance_car_source_lengths, validate_runtime_dag_snapshot_authority_lineage,
         verify_governance_dag_request_authentication_without_replay_v1,
     },
     governance_dag_request_ingress_endpoint_binding_v1,
     governance_rooted_fs::{
-        FileBinding, FileSnapshot, RetainedFile, TwoSlotSnapshotV1, TwoSlotStoreConfigV1,
-        TwoSlotStoreV1,
+        ExpectedFile, FileBinding, FileSnapshot, RetainedFile, TwoSlotSnapshotV1,
+        TwoSlotStoreConfigV1, TwoSlotStoreV1,
     },
 };
 #[cfg(test)]
 use crate::{
     GovernanceDagRequestAuthenticationReplayStoreV1,
-    governance::GOVERNANCE_DAG_REQUEST_AUTH_MAX_FUTURE_SKEW_SECS_V1,
+    governance::{
+        GOVERNANCE_DAG_REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_SECS_V1,
+        GOVERNANCE_DAG_REQUEST_AUTH_MAX_FUTURE_SKEW_SECS_V1,
+    },
     governance_dag_sealed_state_payload_max_bytes_v1,
 };
 #[cfg(test)]
@@ -81,8 +83,6 @@ use sorafs_manifest::{
     GovernanceDagHeadV1, GovernanceLogPayloadV1, GovernanceSignatureAlgorithm,
     MAX_REPUTATION_TRUST_EDGES, validate_governance_dag_head_against_rotatable_chain_v1,
 };
-#[cfg(test)]
-use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
@@ -119,7 +119,6 @@ const REQUEST_AUTH_REPLAY_STATE_VERSION_V1: u8 = 1;
 const BLOCK_PREFIX_ARCHIVE_VERSION_V1: u8 = 1;
 const BLOCK_PREFIX_ARCHIVE_MAX_ENTRIES_V1: usize = 1024;
 const BLOCK_PREFIX_ARCHIVE_CANONICAL_OVERHEAD_BYTES_V1: usize = 1024 * 1024;
-const BLOCK_PREFIX_ARCHIVE_MULTIPART_OVERHEAD_BYTES_V1: usize = 64 * 1024;
 const BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1: usize =
     match GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1
         .checked_add(BLOCK_PREFIX_ARCHIVE_CANONICAL_OVERHEAD_BYTES_V1)
@@ -127,14 +126,8 @@ const BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1: usize =
         Some(limit) => limit,
         None => panic!("Governance DAG block-prefix archive byte ceiling overflow"),
     };
-const BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1: usize =
-    match BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1
-        .checked_add(BLOCK_PREFIX_ARCHIVE_MULTIPART_OVERHEAD_BYTES_V1)
-    {
-        Some(limit) => limit,
-        None => panic!("Governance DAG block-prefix archive request ceiling overflow"),
-    };
-const BLOCK_PREFIX_ARCHIVE_CANONICAL_URL_MAX_BYTES_V1: usize = 4096;
+/// Service-state directory holding pruned block prefixes under their BLAKE3 digests.
+const BLOCK_PREFIX_ARCHIVE_DIR_V1: &str = "block-prefix-archives-v1";
 const BLOCK_PREFIX_ARCHIVE_PAYLOAD_KIND_MAX_BYTES_V1: usize = 128;
 const MIRROR_INDEX_SCHEMA: &str = "sorafs.governance_dag.mirror.v1";
 const MIRROR_INDEX_STORE_PAYLOAD_VERSION_V1: u8 = 1;
@@ -157,36 +150,14 @@ const SERVICE_LOCK_FILE: &str = ".service.lock";
 const MAX_DNS_ADDRESSES: usize = 8;
 const MAX_RESPONSE_HEADERS: usize = 64;
 const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
-const MAX_IPFS_CID_BYTES: usize = 160;
 const MAX_PUBLIC_TOKEN_BYTES: usize = 512;
 const SOURCE_ENTRY_HARD_CAP: usize = 131_072;
 const SOURCE_TOTAL_BYTES_HARD_CAP: u64 = 1024 * 1024 * 1024;
-const IPFS_MULTIPART_BOUNDARY_PREFIX: &str = "iroha-sorafs-gdag-v1";
-const IPFS_MULTIPART_FILENAME_MAX_BYTES: usize = 160;
-const IPFS_MULTIPART_BOUNDARY_ATTEMPTS: u8 = 16;
-const IPFS_UNIXFS_CHUNK_BYTES: usize = 1024 * 1024;
-const IPFS_UNIXFS_MAX_FILE_LINKS: usize = 1024;
-const IPFS_RAW_CODEC: u64 = 0x55;
-const IPFS_DAG_PB_CODEC: u64 = 0x70;
-const IPFS_OBJECT_MAX_BYTES: u64 = GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1 as u64;
-const IPFS_UNIXFS_V1_ADD_QUERY: &[(&str, &str)] = &[
-    ("pin", "false"),
-    ("cid-version", "1"),
-    ("hash", "sha2-256"),
-    ("chunker", "size-1048576"),
-    ("trickle", "false"),
-    ("max-file-links", "1024"),
-    ("raw-leaves", "true"),
-    ("wrap-with-directory", "false"),
-    ("quieter", "true"),
-];
 // Norito temporarily copies nested length-delimited fields while decoding.
 // The governed block/head schemas stay below this amplification, while the
 // finite multiplier still rejects archives that attempt allocation bombs.
 const CANONICAL_DECODE_ALLOCATION_MULTIPLIER: usize = 16;
 const CANONICAL_DECODE_MAX_TOTAL_ELEMENTS: usize = 4_000_000;
-const STEADY_IPFS_AUDIT_MAX_ENTRIES_PER_POLL: usize = 64;
-const STEADY_IPFS_AUDIT_MAX_BYTES_PER_POLL: u64 = 16 * 1024 * 1024;
 #[cfg(unix)]
 unsafe extern "C" {
     fn geteuid() -> std::os::raw::c_uint;
@@ -226,7 +197,6 @@ pub enum GovernanceDagServiceError {
 /// rejects it before service state is opened. Production registries attach opaque
 /// credential, authentication, and checkpoint implementations through the builder methods below.
 pub struct GovernanceDagServiceRuntimeProviders {
-    ipfs_authenticator: Option<Arc<dyn GovernanceDagRequestAuthenticator>>,
     head_authenticator: Option<Arc<dyn GovernanceDagRequestAuthenticator>>,
     checkpoint_store: Option<Arc<dyn GovernanceDagSealedCheckpointStore>>,
 }
@@ -234,22 +204,12 @@ impl fmt::Debug for GovernanceDagServiceRuntimeProviders {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("GovernanceDagServiceRuntimeProviders")
-            .field("ipfs_authenticator", &self.ipfs_authenticator.is_some())
             .field("head_authenticator", &self.head_authenticator.is_some())
             .field("checkpoint_store", &self.checkpoint_store.is_some())
             .finish()
     }
 }
 impl GovernanceDagServiceRuntimeProviders {
-    /// Attach the rotation-aware Kubo/IPFS authenticator.
-    #[must_use]
-    pub fn with_ipfs_authenticator(
-        mut self,
-        authenticator: Arc<dyn GovernanceDagRequestAuthenticator>,
-    ) -> Self {
-        self.ipfs_authenticator = Some(authenticator);
-        self
-    }
     /// Attach the rotation-aware signed-head CAS authenticator.
     #[must_use]
     pub fn with_head_authenticator(
@@ -276,50 +236,28 @@ impl GovernanceDagServiceRuntimeProviders {
 /// provisioned signing/authentication/sealed-CAS adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceDagServiceRuntimeProviderBindingsV1 {
-    ipfs_authenticator_handle: String,
-    ipfs_authenticator_qualification: GovernanceDagRuntimeProviderQualificationV1,
-    ipfs_request_ingress_binding: GovernanceDagRequestIngressBindingV1,
-    head_authenticator_handle: Option<String>,
-    head_authenticator_qualification: Option<GovernanceDagRuntimeProviderQualificationV1>,
-    head_request_ingress_binding: Option<GovernanceDagRequestIngressBindingV1>,
+    head_authenticator_handle: String,
+    head_authenticator_qualification: GovernanceDagRuntimeProviderQualificationV1,
+    head_request_ingress_binding: GovernanceDagRequestIngressBindingV1,
     checkpoint_store_handle: String,
     checkpoint_store_qualification: GovernanceDagRuntimeProviderQualificationV1,
 }
 impl GovernanceDagServiceRuntimeProviderBindingsV1 {
-    /// Stable handle for the Kubo/IPFS authenticator.
+    /// Stable handle for signed-head compare-and-swap authentication.
     #[must_use]
-    pub fn ipfs_authenticator_handle(&self) -> &str {
-        &self.ipfs_authenticator_handle
+    pub fn head_authenticator_handle(&self) -> &str {
+        &self.head_authenticator_handle
     }
-    /// Exact configured Kubo/IPFS authenticator qualification.
-    #[must_use]
-    pub const fn ipfs_authenticator_qualification(
-        &self,
-    ) -> GovernanceDagRuntimeProviderQualificationV1 {
-        self.ipfs_authenticator_qualification
-    }
-    /// Exact configured IPFS endpoint, key, request-size, and timing policy.
-    #[must_use]
-    pub const fn ipfs_request_ingress_binding(&self) -> GovernanceDagRequestIngressBindingV1 {
-        self.ipfs_request_ingress_binding
-    }
-    /// Stable handle for signed-head compare-and-swap authentication, when active.
-    #[must_use]
-    pub fn head_authenticator_handle(&self) -> Option<&str> {
-        self.head_authenticator_handle.as_deref()
-    }
-    /// Exact configured signed-head authenticator qualification, when active.
+    /// Exact configured signed-head authenticator qualification.
     #[must_use]
     pub const fn head_authenticator_qualification(
         &self,
-    ) -> Option<GovernanceDagRuntimeProviderQualificationV1> {
+    ) -> GovernanceDagRuntimeProviderQualificationV1 {
         self.head_authenticator_qualification
     }
-    /// Exact configured signed-head endpoint, key, request-size, and timing policy, when active.
+    /// Exact configured signed-head endpoint, key, request-size, and timing policy.
     #[must_use]
-    pub const fn head_request_ingress_binding(
-        &self,
-    ) -> Option<GovernanceDagRequestIngressBindingV1> {
+    pub const fn head_request_ingress_binding(&self) -> GovernanceDagRequestIngressBindingV1 {
         self.head_request_ingress_binding
     }
     /// Stable handle for the sealed monotonic checkpoint store.
@@ -723,9 +661,9 @@ impl GovernanceDagRequestAuthenticationReplayStoreV1 for SealedRequestAuthReplay
 /// created for each call only because the shared signature verifier requires one; it is never
 /// consulted across calls and cannot authorize backend dispatch.
 ///
-/// Independently administered Kubo/IPFS/IPNS and signed-head frontends can
-/// reuse this type at their last pre-dispatch boundary. Constructing it does
-/// not install, package, or supervise such a frontend.
+/// Independently administered signed-head frontends can reuse this type at
+/// their last pre-dispatch boundary. Constructing it does not install,
+/// package, or supervise such a frontend.
 #[derive(Clone)]
 pub struct GovernanceDagSealedHttpRequestReceiverV1 {
     scope: GovernanceDagAuthenticationScope,
@@ -823,9 +761,6 @@ impl GovernanceDagSealedHttpRequestReceiverV1 {
         })?;
         let mut endpoint = request_url.clone();
         endpoint.set_query(None);
-        if self.scope == GovernanceDagAuthenticationScope::Ipfs {
-            endpoint.set_path("/");
-        }
         let endpoint_binding =
             governance_dag_request_ingress_endpoint_binding_v1(self.scope, endpoint.as_str())
                 .map_err(|_| {
@@ -928,44 +863,11 @@ struct PublishedBlockV1 {
     timestamp: u64,
     encoded_blake3: [u8; 32],
     encoded_len: u64,
-    ipfs_cid: String,
-}
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
-struct BlockPrefixArchivePublicationV1 {
-    canonical_url: String,
-    issued_at_unix_secs: u64,
-    expires_at_unix_secs: u64,
-    nonce: [u8; 32],
-    request_digest: [u8; 32],
-    public_key: [u8; 32],
-    signature: [u8; 64],
-}
-impl BlockPrefixArchivePublicationV1 {
-    fn from_envelope(
-        envelope: &GovernanceDagRequestAuthenticationEnvelopeV1,
-        descriptor: &GovernanceDagCanonicalRequestV1,
-    ) -> Result<Self, GovernanceDagServiceError> {
-        if envelope.scope() != GovernanceDagAuthenticationScope::Ipfs {
-            return Err(GovernanceDagServiceError::State(
-                "block-prefix archive publication used the wrong authentication scope".to_owned(),
-            ));
-        }
-        Ok(Self {
-            canonical_url: descriptor.canonical_url().to_owned(),
-            issued_at_unix_secs: envelope.issued_at_unix_secs(),
-            expires_at_unix_secs: envelope.expires_at_unix_secs(),
-            nonce: envelope.nonce(),
-            request_digest: envelope.request_digest(),
-            public_key: envelope.public_key(),
-            signature: envelope.signature(),
-        })
-    }
 }
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
 struct BlockPrefixArchiveHeadV1 {
     generation: u64,
     digest: [u8; 32],
-    ipfs_cid: String,
     archived_block_count: u64,
     last_block_cid: Vec<u8>,
     last_node_cid: Vec<u8>,
@@ -973,14 +875,12 @@ struct BlockPrefixArchiveHeadV1 {
     predecessor_checkpoint_digest: [u8; 32],
     predecessor_block_count: u64,
     predecessor_head_block_cid: Vec<u8>,
-    publication: Option<BlockPrefixArchivePublicationV1>,
 }
 impl BlockPrefixArchiveHeadV1 {
     fn empty() -> Self {
         Self {
             generation: 0,
             digest: [0; 32],
-            ipfs_cid: String::new(),
             archived_block_count: 0,
             last_block_cid: Vec::new(),
             last_node_cid: Vec::new(),
@@ -988,7 +888,6 @@ impl BlockPrefixArchiveHeadV1 {
             predecessor_checkpoint_digest: [0; 32],
             predecessor_block_count: 0,
             predecessor_head_block_cid: Vec::new(),
-            publication: None,
         }
     }
 }
@@ -1083,6 +982,19 @@ struct ProducerCommitGuard {
     record: GovernanceDagSealedStateRecord,
     checkpoint: RuntimeDagProducerCheckpointV1,
 }
+/// Bounds of the source suffix that one mirror retains.
+#[derive(Debug, Clone, Copy)]
+struct MirrorRetention {
+    max_entries: usize,
+    max_bytes: u64,
+}
+impl MirrorRetention {
+    /// Protocol-fixed version-1 bounds, the only ones that a configured service runs with.
+    const V1: Self = Self {
+        max_entries: GOVERNANCE_DAG_MIRROR_MAX_ENTRIES_V1,
+        max_bytes: GOVERNANCE_DAG_MIRROR_MAX_BYTES_V1,
+    };
+}
 #[derive(Debug)]
 struct RuntimeConfig {
     source_dir: PathBuf,
@@ -1091,9 +1003,9 @@ struct RuntimeConfig {
     listen_addr: SocketAddr,
     poll_interval: Duration,
     max_response_bytes: u64,
-    max_request_bytes: u64,
     max_future_skew_secs: u64,
     allow_head_bootstrap: bool,
+    mirror_retention: MirrorRetention,
     expected_producer_signer_handle: String,
     expected_producer_signer_qualification: GovernanceDagRuntimeProviderQualificationV1,
     expected_checkpoint_store_handle: String,
@@ -1500,6 +1412,28 @@ impl GovernanceDagMirrorReadHandleV1 {
         let _ = decode_mirror_index_store_payload(mirror_snapshot.payload())?;
         self.assert_bindings()
     }
+    /// Read the exact signed bytes of one retained block from the producer's DAG.
+    fn read_block_bytes(
+        &self,
+        block: &PublishedBlockV1,
+    ) -> Result<Vec<u8>, GovernanceDagServiceError> {
+        let path = runtime_dag_block_path(
+            Path::new(""),
+            block.sequence,
+            &hex::encode(&block.governance_block_cid),
+        );
+        let bytes = read_rooted_file(&self.source_root_guard, &path, block.encoded_len, false)?
+            .into_bytes();
+        if u64::try_from(bytes.len()).ok() != Some(block.encoded_len)
+            || blake3_array(&bytes) != block.encoded_blake3
+        {
+            return Err(GovernanceDagServiceError::State(
+                "retained Governance DAG block differs from the authenticated checkpoint"
+                    .to_owned(),
+            ));
+        }
+        Ok(bytes)
+    }
     fn mark_unready(&self) {
         self.readiness.mark_unready();
     }
@@ -1560,16 +1494,9 @@ struct PinnedEndpoint {
     authenticator: OpaqueAuthenticator,
     authenticated_wire_body_max_bytes: u64,
 }
-#[derive(Debug)]
-enum HeadMode {
-    SignedHttp(Box<PinnedEndpoint>),
-    Ipns { name: String, key_name: String },
-}
 struct AuthenticatedResponse {
     response: reqwest::Response,
     authenticator: OpaqueAuthenticator,
-    envelope: GovernanceDagRequestAuthenticationEnvelopeV1,
-    descriptor: GovernanceDagCanonicalRequestV1,
 }
 impl Deref for AuthenticatedResponse {
     type Target = reqwest::Response;
@@ -1590,10 +1517,6 @@ struct ServiceMetrics {
     last_publish_timestamp_seconds: u64,
     backlog: u64,
     head_age_seconds: u64,
-    ipfs_pin_lag_seconds: u64,
-    ipns_update_success_total: u64,
-    ipns_update_failure_total: u64,
-    last_ipns_update_timestamp_seconds: u64,
     validation_failure_total: u64,
     mirror_drift: u64,
 }
@@ -1641,14 +1564,11 @@ struct Service {
     intent_revision: Option<[u8; 32]>,
     intent_generation_floor: u64,
     intent: Option<PublishIntentBodyV1>,
-    ipfs: PinnedEndpoint,
-    head_mode: HeadMode,
+    head: PinnedEndpoint,
     api: ApiState,
     state_lock: RetainedFile,
     mirror_reader: GovernanceDagMirrorReadHandleV1,
     _liveness_guard: GovernanceDagServiceLivenessGuard,
-    steady_audit_generation: Option<u64>,
-    steady_audit_cursor: usize,
 }
 /// Run the supervised Governance DAG publisher using injected runtime providers.
 ///
@@ -1699,8 +1619,7 @@ pub async fn run_governance_dag_service_with_runtime_registry(
 /// # Errors
 ///
 /// Returns a fail-closed configuration error when a required provider is missing, its public
-/// identity differs from configuration, its qualification is unavailable or stale, or an unexpected
-/// signed-head provider is supplied in IPNS mode.
+/// identity differs from configuration, or its qualification is unavailable or stale.
 pub fn validate_governance_dag_service_runtime_providers(
     view: &SorafsGovernanceDagServiceView,
     providers: &GovernanceDagServiceRuntimeProviders,
@@ -1717,51 +1636,18 @@ pub fn validate_governance_dag_service_runtime_providers(
         })?,
     )?;
     OpaqueAuthenticator::try_new(
-        bindings.ipfs_authenticator_handle(),
-        bindings.ipfs_authenticator_qualification(),
-        bindings.ipfs_request_ingress_binding(),
-        providers.ipfs_authenticator.clone().ok_or_else(|| {
-            GovernanceDagServiceError::Config(
-                "IPFS authentication is enabled but no runtime provider was injected".to_owned(),
-            )
-        })?,
-        GovernanceDagAuthenticationScope::Ipfs,
-        "IPFS authenticator",
-    )?;
-    match (
         bindings.head_authenticator_handle(),
         bindings.head_authenticator_qualification(),
         bindings.head_request_ingress_binding(),
-        providers.head_authenticator.clone(),
-    ) {
-        (Some(handle), Some(qualification), Some(ingress_binding), Some(provider)) => {
-            OpaqueAuthenticator::try_new(
-                handle,
-                qualification,
-                ingress_binding,
-                provider,
-                GovernanceDagAuthenticationScope::SignedHead,
-                "signed-head authenticator",
-            )?;
-        }
-        (Some(_), Some(_), Some(_), None) => {
-            return Err(GovernanceDagServiceError::Config(
+        providers.head_authenticator.clone().ok_or_else(|| {
+            GovernanceDagServiceError::Config(
                 "signed-head authentication is enabled but no runtime provider was injected"
                     .to_owned(),
-            ));
-        }
-        (None, None, None, None) => {}
-        (None, None, None, Some(_)) => {
-            return Err(GovernanceDagServiceError::Config(
-                "signed-head authenticator provider must be absent in IPNS mode".to_owned(),
-            ));
-        }
-        _ => {
-            return Err(GovernanceDagServiceError::Config(
-                "signed-head authenticator binding is incomplete".to_owned(),
-            ));
-        }
-    }
+            )
+        })?,
+        GovernanceDagAuthenticationScope::SignedHead,
+        "signed-head authenticator",
+    )?;
     Ok(())
 }
 fn resolve_runtime_registry_providers(
@@ -1782,33 +1668,36 @@ fn runtime_provider_bindings(
             "sorafs.storage.governance_dag_service.enabled must be true".to_owned(),
         ));
     }
-    let ipfs_authenticator_handle = validate_runtime_handle(
+    let head_authenticator_handle = validate_runtime_handle(
         service
-            .ipfs_authenticator_handle
+            .head_authenticator_handle
             .as_deref()
             .ok_or_else(|| {
-                GovernanceDagServiceError::Config("IPFS authenticator handle is missing".to_owned())
+                GovernanceDagServiceError::Config(
+                    "signed-head authenticator handle is missing".to_owned(),
+                )
             })?,
-        "IPFS authenticator",
+        "signed-head authenticator",
     )?;
-    let ipfs_authenticator_qualification = configured_provider_qualification(
-        service.ipfs_authenticator_revision,
-        service.ipfs_authenticator_policy_digest,
-        "IPFS authenticator",
+    let head_authenticator_qualification = configured_provider_qualification(
+        service.head_authenticator_revision,
+        service.head_authenticator_policy_digest,
+        "signed-head authenticator",
     )?;
-    let ipfs_request_auth_public_key = service.ipfs_request_auth_public_key.ok_or_else(|| {
-        GovernanceDagServiceError::Config("IPFS request-auth public key is missing".to_owned())
-    })?;
-    let ipfs_request_ingress_binding = configured_request_ingress_binding(
-        GovernanceDagAuthenticationScope::Ipfs,
-        service.ipfs_api_url.as_deref().ok_or_else(|| {
-            GovernanceDagServiceError::Config("IPFS API URL is missing".to_owned())
+    let head_request_ingress_binding = configured_request_ingress_binding(
+        GovernanceDagAuthenticationScope::SignedHead,
+        service.signed_head_url.as_deref().ok_or_else(|| {
+            GovernanceDagServiceError::Config("signed head URL is missing".to_owned())
         })?,
-        ipfs_request_auth_public_key,
-        authenticated_ipfs_wire_body_max_bytes(service.max_request_bytes.0)?,
+        service.head_request_auth_public_key.ok_or_else(|| {
+            GovernanceDagServiceError::Config(
+                "signed-head request-auth public key is missing".to_owned(),
+            )
+        })?,
+        service.max_request_bytes.0,
         service.request_auth_max_envelope_lifetime_secs,
         service.request_auth_max_future_skew_secs,
-        "IPFS authenticator",
+        "signed-head authenticator",
     )?;
     let checkpoint_store_handle = validate_runtime_handle(
         service.checkpoint_store_handle.as_deref().ok_or_else(|| {
@@ -1821,79 +1710,7 @@ fn runtime_provider_bindings(
         service.checkpoint_store_policy_digest,
         "sealed checkpoint store",
     )?;
-    let (head_authenticator_handle, head_authenticator_qualification, head_request_ingress_binding) =
-        match service.head_mode.as_str() {
-            "signed_http" => {
-                if service.ipns_name.is_some() || service.ipns_key_name.is_some() {
-                    return Err(GovernanceDagServiceError::Config(
-                        "IPNS selectors must be absent in signed_http mode".to_owned(),
-                    ));
-                }
-                let signed_head_url = service.signed_head_url.as_deref().ok_or_else(|| {
-                    GovernanceDagServiceError::Config("signed head URL is missing".to_owned())
-                })?;
-                let public_key = service.head_request_auth_public_key.ok_or_else(|| {
-                    GovernanceDagServiceError::Config(
-                        "signed-head request-auth public key is missing".to_owned(),
-                    )
-                })?;
-                (
-                    Some(validate_runtime_handle(
-                        service
-                            .head_authenticator_handle
-                            .as_deref()
-                            .ok_or_else(|| {
-                                GovernanceDagServiceError::Config(
-                                    "signed-head authenticator handle is missing".to_owned(),
-                                )
-                            })?,
-                        "signed-head authenticator",
-                    )?),
-                    Some(configured_provider_qualification(
-                        service.head_authenticator_revision,
-                        service.head_authenticator_policy_digest,
-                        "signed-head authenticator",
-                    )?),
-                    Some(configured_request_ingress_binding(
-                        GovernanceDagAuthenticationScope::SignedHead,
-                        signed_head_url,
-                        public_key,
-                        service.max_request_bytes.0,
-                        service.request_auth_max_envelope_lifetime_secs,
-                        service.request_auth_max_future_skew_secs,
-                        "signed-head authenticator",
-                    )?),
-                )
-            }
-            "ipns" => {
-                if service.signed_head_url.is_some()
-                    || service.head_authenticator_handle.is_some()
-                    || service.head_authenticator_revision.is_some()
-                    || service.head_authenticator_policy_digest.is_some()
-                    || service.head_request_auth_public_key.is_some()
-                {
-                    return Err(GovernanceDagServiceError::Config(
-                        "signed-head URL and authenticator binding must be absent in IPNS mode"
-                            .to_owned(),
-                    ));
-                }
-                if service.ipns_name.is_none() || service.ipns_key_name.is_none() {
-                    return Err(GovernanceDagServiceError::Config(
-                        "IPNS name and key name are required in IPNS mode".to_owned(),
-                    ));
-                }
-                (None, None, None)
-            }
-            _ => {
-                return Err(GovernanceDagServiceError::Config(
-                    "head_mode must be signed_http or ipns".to_owned(),
-                ));
-            }
-        };
     Ok(GovernanceDagServiceRuntimeProviderBindingsV1 {
-        ipfs_authenticator_handle,
-        ipfs_authenticator_qualification,
-        ipfs_request_ingress_binding,
         head_authenticator_handle,
         head_authenticator_qualification,
         head_request_ingress_binding,
@@ -2036,9 +1853,6 @@ impl GovernanceDagServiceRunner {
                         state.last_error = Some(err.to_string());
                         state.metrics.publish_failure_total = state.metrics.publish_failure_total.saturating_add(1);
                         state.metrics.validation_failure_total = state.metrics.validation_failure_total.saturating_add(1);
-                        if matches!(&self.service.head_mode, HeadMode::Ipns { .. }) {
-                            state.metrics.ipns_update_failure_total = state.metrics.ipns_update_failure_total.saturating_add(1);
-                        }
                         eprintln!("governance DAG reconciliation failed; readiness withdrawn: {err}");
                     }
                 }
@@ -2116,18 +1930,6 @@ impl Service {
                 "sorafs.storage.governance_dag_service.enabled must be true".to_owned(),
             ));
         }
-        let archive_request_max = u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1)
-            .map_err(|_| {
-                GovernanceDagServiceError::Config(
-                    "canonical Governance DAG block-prefix archive request ceiling exceeds host limits"
-                        .to_owned(),
-                )
-            })?;
-        if service.max_request_bytes.0 < archive_request_max {
-            return Err(GovernanceDagServiceError::Config(format!(
-                "max_request_bytes must be at least the canonical single-entry Governance DAG block-prefix archive request ceiling of {archive_request_max} bytes"
-            )));
-        }
         let listen_addr = service.listen_addr.parse::<SocketAddr>().map_err(|_| {
             GovernanceDagServiceError::Config("listen_addr is not a socket address".to_owned())
         })?;
@@ -2190,11 +1992,7 @@ impl Service {
         let source_dir_path = source_dir.ok_or_else(|| {
             GovernanceDagServiceError::Config("governance_dag_dir is missing".to_owned())
         })?;
-        let ipfs_url = service.ipfs_api_url.clone().ok_or_else(|| {
-            GovernanceDagServiceError::Config("IPFS API URL is missing".to_owned())
-        })?;
         let GovernanceDagServiceRuntimeProviders {
-            ipfs_authenticator,
             head_authenticator,
             checkpoint_store,
         } = providers;
@@ -2217,142 +2015,49 @@ impl Service {
                 )
             })?,
         )?;
-        let ipfs_authenticator_handle =
+        let head_authenticator_handle =
             service
-                .ipfs_authenticator_handle
+                .head_authenticator_handle
                 .as_deref()
                 .ok_or_else(|| {
                     GovernanceDagServiceError::Config(
-                        "IPFS authenticator handle is missing".to_owned(),
+                        "signed-head authenticator handle is missing".to_owned(),
                     )
                 })?;
-        let ipfs_authenticator_qualification = configured_provider_qualification(
-            service.ipfs_authenticator_revision,
-            service.ipfs_authenticator_policy_digest,
-            "IPFS authenticator",
+        let head_authenticator_qualification = configured_provider_qualification(
+            service.head_authenticator_revision,
+            service.head_authenticator_policy_digest,
+            "signed-head authenticator",
         )?;
-        let ipfs_request_ingress_binding = configured_request_ingress_binding(
-            GovernanceDagAuthenticationScope::Ipfs,
-            &ipfs_url,
-            service.ipfs_request_auth_public_key.ok_or_else(|| {
+        let signed_head_url = service.signed_head_url.clone().ok_or_else(|| {
+            GovernanceDagServiceError::Config("signed head URL is missing".to_owned())
+        })?;
+        let head_request_ingress_binding = configured_request_ingress_binding(
+            GovernanceDagAuthenticationScope::SignedHead,
+            &signed_head_url,
+            service.head_request_auth_public_key.ok_or_else(|| {
                 GovernanceDagServiceError::Config(
-                    "IPFS request-auth public key is missing".to_owned(),
+                    "signed-head request-auth public key is missing".to_owned(),
                 )
             })?,
-            authenticated_ipfs_wire_body_max_bytes(service.max_request_bytes.0)?,
+            service.max_request_bytes.0,
             service.request_auth_max_envelope_lifetime_secs,
             service.request_auth_max_future_skew_secs,
-            "IPFS authenticator",
+            "signed-head authenticator",
         )?;
-        let ipfs_authenticator = OpaqueAuthenticator::try_new(
-            ipfs_authenticator_handle,
-            ipfs_authenticator_qualification,
-            ipfs_request_ingress_binding,
-            ipfs_authenticator.ok_or_else(|| {
+        let head_authenticator = OpaqueAuthenticator::try_new(
+            head_authenticator_handle,
+            head_authenticator_qualification,
+            head_request_ingress_binding,
+            head_authenticator.ok_or_else(|| {
                 GovernanceDagServiceError::Config(
-                    "IPFS authentication is enabled but no runtime provider was injected"
+                    "signed-head authentication is enabled but no runtime provider was injected"
                         .to_owned(),
                 )
             })?,
-            GovernanceDagAuthenticationScope::Ipfs,
-            "IPFS authenticator",
+            GovernanceDagAuthenticationScope::SignedHead,
+            "signed-head authenticator",
         )?;
-        #[expect(clippy::large_enum_variant, reason = "by-value preflight ownership")]
-        enum QualifiedHeadMode {
-            SignedHttp {
-                url: String,
-                authenticator: OpaqueAuthenticator,
-            },
-            Ipns {
-                name: String,
-                key_name: String,
-            },
-        }
-        let qualified_head_mode = match service.head_mode.as_str() {
-            "signed_http" => {
-                if service.ipns_name.is_some() || service.ipns_key_name.is_some() {
-                    return Err(GovernanceDagServiceError::Config(
-                        "IPNS selectors must be absent in signed_http mode".to_owned(),
-                    ));
-                }
-                let handle = service
-                    .head_authenticator_handle
-                    .as_deref()
-                    .ok_or_else(|| {
-                        GovernanceDagServiceError::Config(
-                            "signed-head authenticator handle is missing".to_owned(),
-                        )
-                    })?;
-                let qualification = configured_provider_qualification(
-                    service.head_authenticator_revision,
-                    service.head_authenticator_policy_digest,
-                    "signed-head authenticator",
-                )?;
-                let url = service.signed_head_url.clone().ok_or_else(|| {
-                    GovernanceDagServiceError::Config("signed head URL is missing".to_owned())
-                })?;
-                let ingress_binding = configured_request_ingress_binding(
-                    GovernanceDagAuthenticationScope::SignedHead,
-                    &url,
-                    service.head_request_auth_public_key.ok_or_else(|| {
-                        GovernanceDagServiceError::Config(
-                            "signed-head request-auth public key is missing".to_owned(),
-                        )
-                    })?,
-                    service.max_request_bytes.0,
-                    service.request_auth_max_envelope_lifetime_secs,
-                    service.request_auth_max_future_skew_secs,
-                    "signed-head authenticator",
-                )?;
-                let authenticator = OpaqueAuthenticator::try_new(
-                    handle,
-                    qualification,
-                    ingress_binding,
-                    head_authenticator.ok_or_else(|| {
-                        GovernanceDagServiceError::Config(
-                            "signed-head authentication is enabled but no runtime provider was injected"
-                                .to_owned(),
-                        )
-                    })?,
-                    GovernanceDagAuthenticationScope::SignedHead,
-                    "signed-head authenticator",
-                )?;
-                QualifiedHeadMode::SignedHttp { url, authenticator }
-            }
-            "ipns" => {
-                if service.signed_head_url.is_some()
-                    || service.head_authenticator_handle.is_some()
-                    || service.head_authenticator_revision.is_some()
-                    || service.head_authenticator_policy_digest.is_some()
-                    || service.head_request_auth_public_key.is_some()
-                    || head_authenticator.is_some()
-                {
-                    return Err(GovernanceDagServiceError::Config(
-                        "signed-head URL, authenticator binding, and provider must be absent in IPNS mode"
-                            .to_owned(),
-                    ));
-                }
-                QualifiedHeadMode::Ipns {
-                    name: validate_public_token(
-                        service.ipns_name.as_deref().ok_or_else(|| {
-                            GovernanceDagServiceError::Config("IPNS name is missing".to_owned())
-                        })?,
-                        "IPNS name",
-                    )?,
-                    key_name: validate_public_token(
-                        service.ipns_key_name.as_deref().ok_or_else(|| {
-                            GovernanceDagServiceError::Config("IPNS key name is missing".to_owned())
-                        })?,
-                        "IPNS key name",
-                    )?,
-                }
-            }
-            _ => {
-                return Err(GovernanceDagServiceError::Config(
-                    "head_mode must be signed_http or ipns".to_owned(),
-                ));
-            }
-        };
         // Provider qualification above is deliberately complete before any
         // mutable directory, lock, sealed checkpoint, or publication endpoint
         // is opened.
@@ -2381,9 +2086,9 @@ impl Service {
             listen_addr,
             poll_interval: service.poll_interval,
             max_response_bytes: service.max_response_bytes.0,
-            max_request_bytes: service.max_request_bytes.0,
             max_future_skew_secs: service.max_future_skew_secs,
             allow_head_bootstrap: service.allow_head_bootstrap,
+            mirror_retention: MirrorRetention::V1,
             expected_producer_signer_handle,
             expected_producer_signer_qualification,
             expected_checkpoint_store_handle: checkpoint_store.handle.clone(),
@@ -2399,27 +2104,13 @@ impl Service {
             checkpoint_store.clone(),
             checkpoint.is_none() && intent.is_none(),
         )?;
-        let ipfs = build_pinned_endpoint(
-            &ipfs_url,
-            ipfs_authenticator,
-            GovernanceDagAuthenticationScope::Ipfs,
+        let head = build_pinned_endpoint(
+            &signed_head_url,
+            head_authenticator,
+            GovernanceDagAuthenticationScope::SignedHead,
             &service,
-            true,
         )
         .await?;
-        let head_mode = match qualified_head_mode {
-            QualifiedHeadMode::SignedHttp { url, authenticator } => HeadMode::SignedHttp(Box::new(
-                build_pinned_endpoint(
-                    &url,
-                    authenticator,
-                    GovernanceDagAuthenticationScope::SignedHead,
-                    &service,
-                    false,
-                )
-                .await?,
-            )),
-            QualifiedHeadMode::Ipns { name, key_name } => HeadMode::Ipns { name, key_name },
-        };
         let checkpoint_generation_floor = checkpoint
             .as_ref()
             .map_or(0, |checkpoint| checkpoint.generation);
@@ -2436,14 +2127,11 @@ impl Service {
             intent_revision,
             intent_generation_floor,
             intent,
-            ipfs,
-            head_mode,
+            head,
             api,
             state_lock,
             mirror_reader,
             _liveness_guard: liveness_guard,
-            steady_audit_generation: None,
-            steady_audit_cursor: 0,
         })
     }
 }
@@ -2741,21 +2429,6 @@ fn decode_strong_ed25519_public_key_hex(
     }
     Ok(bytes)
 }
-fn validate_public_token(value: &str, label: &str) -> Result<String, GovernanceDagServiceError> {
-    if value.is_empty()
-        || value.len() > MAX_PUBLIC_TOKEN_BYTES
-        || value.trim() != value
-        || value.chars().any(char::is_control)
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-    {
-        return Err(GovernanceDagServiceError::Config(format!(
-            "{label} is not canonical"
-        )));
-    }
-    Ok(value.to_owned())
-}
 fn validate_runtime_handle(value: &str, label: &str) -> Result<String, GovernanceDagServiceError> {
     match validate_production_runtime_handle(value) {
         Ok(()) => Ok(value.to_owned()),
@@ -2778,7 +2451,6 @@ const fn request_auth_replay_slot(
     scope: GovernanceDagAuthenticationScope,
 ) -> GovernanceDagSealedStateSlot {
     match scope {
-        GovernanceDagAuthenticationScope::Ipfs => GovernanceDagSealedStateSlot::IpfsRequestReplay,
         GovernanceDagAuthenticationScope::SignedHead => {
             GovernanceDagSealedStateSlot::SignedHeadRequestReplay
         }
@@ -2845,11 +2517,7 @@ fn consume_sealed_request_auth_nonce(
     expires_at_unix_secs: u64,
     now_unix_secs: u64,
 ) -> Result<(), GovernanceDagServiceError> {
-    if !matches!(
-        slot,
-        GovernanceDagSealedStateSlot::IpfsRequestReplay
-            | GovernanceDagSealedStateSlot::SignedHeadRequestReplay
-    ) {
+    if slot != GovernanceDagSealedStateSlot::SignedHeadRequestReplay {
         return Err(GovernanceDagServiceError::State(
             "request-auth replay state selected a non-replay sealed slot".to_owned(),
         ));
@@ -3343,8 +3011,6 @@ fn validate_checkpoint_body(body: &CheckpointBodyV1) -> Result<(), GovernanceDag
         || body.head_bytes_blake3 == [0; 32]
         || body.source_chain_blake3 == [0; 32]
         || body.mirror_blake3 == [0; 32]
-        || !is_canonical_cid_v1(&body.head_ipfs_cid)
-        || canonical_ipfs_file_cid(&body.head_bytes).as_deref() != Some(body.head_ipfs_cid.as_str())
         || body.mirror_blocks.is_empty()
         || body.mirror_blocks.len() > GOVERNANCE_DAG_MIRROR_MAX_ENTRIES_V1
     {
@@ -3397,39 +3063,9 @@ fn validate_published_block(block: &PublishedBlockV1) -> Result<(), GovernanceDa
         || block.payload_kind.is_empty()
         || block.payload_kind.len() > BLOCK_PREFIX_ARCHIVE_PAYLOAD_KIND_MAX_BYTES_V1
         || block.encoded_len == 0
-        || !is_canonical_cid_v1(&block.ipfs_cid)
     {
         return Err(GovernanceDagServiceError::State(
             "published block fields violate first-release bounds".to_owned(),
-        ));
-    }
-    Ok(())
-}
-fn validate_block_prefix_archive_publication_fields(
-    publication: &BlockPrefixArchivePublicationV1,
-) -> Result<(), GovernanceDagServiceError> {
-    let lifetime = publication
-        .expires_at_unix_secs
-        .checked_sub(publication.issued_at_unix_secs)
-        .ok_or_else(|| {
-            GovernanceDagServiceError::State(
-                "block-prefix archive publication timing is inverted".to_owned(),
-            )
-        })?;
-    if publication.issued_at_unix_secs == 0
-        || publication.canonical_url.is_empty()
-        || publication.canonical_url.len() > BLOCK_PREFIX_ARCHIVE_CANONICAL_URL_MAX_BYTES_V1
-        || Url::parse(&publication.canonical_url).is_err()
-        || lifetime == 0
-        || lifetime > GOVERNANCE_DAG_REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_SECS_V1
-        || publication.nonce.iter().all(|byte| *byte == 0)
-        || publication.request_digest.iter().all(|byte| *byte == 0)
-        || publication.public_key.iter().all(|byte| *byte == 0)
-        || publication.signature.iter().all(|byte| *byte == 0)
-        || PublicKey::from_bytes(Algorithm::Ed25519, &publication.public_key).is_err()
-    {
-        return Err(GovernanceDagServiceError::State(
-            "block-prefix archive publication attestation is malformed".to_owned(),
         ));
     }
     Ok(())
@@ -3439,7 +3075,6 @@ fn validate_block_prefix_archive_head(
 ) -> Result<(), GovernanceDagServiceError> {
     if head.generation == 0 {
         if head.digest != [0; 32]
-            || !head.ipfs_cid.is_empty()
             || head.archived_block_count != 0
             || !head.last_block_cid.is_empty()
             || !head.last_node_cid.is_empty()
@@ -3447,7 +3082,6 @@ fn validate_block_prefix_archive_head(
             || head.predecessor_checkpoint_digest != [0; 32]
             || head.predecessor_block_count != 0
             || !head.predecessor_head_block_cid.is_empty()
-            || head.publication.is_some()
         {
             return Err(GovernanceDagServiceError::State(
                 "empty block-prefix archive head is noncanonical".to_owned(),
@@ -3466,7 +3100,6 @@ fn validate_block_prefix_archive_head(
             || head.predecessor_block_count == 0
     };
     if head.digest == [0; 32]
-        || !is_canonical_cid_v1(&head.ipfs_cid)
         || head.archived_block_count == 0
         || head.generation > head.archived_block_count
         || head.last_block_cid.len() != 32
@@ -3477,13 +3110,7 @@ fn validate_block_prefix_archive_head(
             "block-prefix archive head violates first-release bounds".to_owned(),
         ));
     }
-    validate_block_prefix_archive_publication_fields(head.publication.as_ref().ok_or_else(
-        || {
-            GovernanceDagServiceError::State(
-                "block-prefix archive head has no authenticated publication".to_owned(),
-            )
-        },
-    )?)
+    Ok(())
 }
 fn block_prefix_archive_decode_limits(max_bytes: usize) -> DecodeLimits {
     DecodeLimits::new(
@@ -3496,25 +3123,21 @@ fn block_prefix_archive_decode_limits(max_bytes: usize) -> DecodeLimits {
 }
 fn decode_signed_block_prefix_archive(
     bytes: &[u8],
-    max_bytes: u64,
 ) -> Result<SignedBlockPrefixArchiveV1, GovernanceDagServiceError> {
-    let max_bytes = usize::try_from(
-        max_bytes
-            .min(u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1).unwrap_or(u64::MAX)),
-    )
-    .unwrap_or(usize::MAX);
-    if bytes.is_empty() || bytes.len() > max_bytes {
+    if bytes.is_empty() || bytes.len() > BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1 {
         return Err(GovernanceDagServiceError::State(
             "signed block-prefix archive exceeds its canonical byte bound".to_owned(),
         ));
     }
-    let archive: SignedBlockPrefixArchiveV1 =
-        norito::decode_from_bytes_with_limits(bytes, block_prefix_archive_decode_limits(max_bytes))
-            .map_err(|err| {
-                GovernanceDagServiceError::State(format!(
-                    "signed block-prefix archive decode failed: {err}"
-                ))
-            })?;
+    let archive: SignedBlockPrefixArchiveV1 = norito::decode_from_bytes_with_limits(
+        bytes,
+        block_prefix_archive_decode_limits(BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1),
+    )
+    .map_err(|err| {
+        GovernanceDagServiceError::State(format!(
+            "signed block-prefix archive decode failed: {err}"
+        ))
+    })?;
     if norito::encode_canonical(&archive)
         .map_err(|err| GovernanceDagServiceError::State(err.to_string()))?
         != bytes
@@ -3540,10 +3163,6 @@ fn validate_signed_block_prefix_archive(
             )
         })?;
     let initial_checkpoint = archive.predecessor_head_block_cid.is_empty();
-    let ipfs_qualification = GovernanceDagRuntimeProviderQualificationV1::new(
-        archive.ipfs_authenticator_revision,
-        archive.ipfs_authenticator_policy_digest,
-    );
     let store_qualification = GovernanceDagRuntimeProviderQualificationV1::new(
         archive.checkpoint_store_revision,
         archive.checkpoint_store_policy_digest,
@@ -3568,10 +3187,6 @@ fn validate_signed_block_prefix_archive(
         || archive.blocks.len() > BLOCK_PREFIX_ARCHIVE_MAX_ENTRIES_V1
         || archive.archived_block_count == 0
         || predecessor_commitment_invalid
-        || validate_production_runtime_handle(&archive.ipfs_authenticator_handle).is_err()
-        || !ipfs_qualification.is_valid()
-        || PublicKey::from_bytes(Algorithm::Ed25519, &archive.ipfs_authenticator_public_key)
-            .is_err()
         || validate_production_runtime_handle(&archive.checkpoint_store_handle).is_err()
         || !store_qualification.is_valid()
     {
@@ -3620,7 +3235,6 @@ fn validate_signed_block_prefix_archive(
             || entry.published.encoded_len
                 != u64::try_from(entry.signed_block_bytes.len()).unwrap_or(u64::MAX)
             || entry.published.encoded_blake3 != blake3_array(&entry.signed_block_bytes)
-            || entry.published.ipfs_cid != canonical_raw_sha256_cid(&entry.signed_block_bytes)
         {
             return Err(GovernanceDagServiceError::State(
                 "signed block-prefix archive entry metadata is inconsistent".to_owned(),
@@ -4003,20 +3617,7 @@ fn validate_publish_intent(body: &PublishIntentBodyV1) -> Result<(), GovernanceD
     let mut previous: Option<u64> = None;
     let mut seen = BTreeSet::new();
     for block in &body.blocks {
-        if block.governance_block_cid.len() != 32
-            || block.governance_node_cid.len() != 32
-            || block.payload_kind.is_empty()
-            || block.payload_kind.len() > BLOCK_PREFIX_ARCHIVE_PAYLOAD_KIND_MAX_BYTES_V1
-            || block.encoded_len == 0
-            || block
-                .ipfs_cid
-                .as_ref()
-                .is_some_and(|cid| !is_canonical_cid_v1(cid))
-        {
-            return Err(GovernanceDagServiceError::State(
-                "publish intent block fields are invalid".to_owned(),
-            ));
-        }
+        validate_published_block(block)?;
         if previous.is_some_and(|value| value.checked_add(1) != Some(block.sequence))
             || !seen.insert(block.governance_block_cid.clone())
         {
@@ -4026,55 +3627,19 @@ fn validate_publish_intent(body: &PublishIntentBodyV1) -> Result<(), GovernanceD
         }
         previous = Some(block.sequence);
     }
-    if body
-        .head_ipfs_cid
-        .as_ref()
-        .is_some_and(|cid| !is_canonical_cid_v1(cid))
-    {
-        return Err(GovernanceDagServiceError::State(
-            "publish intent head CID is not canonical CIDv1 base32".to_owned(),
-        ));
-    }
     Ok(())
 }
+/// Accept only archive progress within one sealed intent; its target never changes.
 fn publish_intent_is_monotonic_refinement(
     previous: &PublishIntentBodyV1,
     next: &PublishIntentBodyV1,
 ) -> bool {
-    if previous.generation != next.generation
-        || previous.version != next.version
-        || previous.target_head_block_cid != next.target_head_block_cid
-        || previous.target_block_count != next.target_block_count
-        || previous.target_head_bytes != next.target_head_bytes
-        || previous.target_head_blake3 != next.target_head_blake3
-        || previous.target_source_chain_blake3 != next.target_source_chain_blake3
-        || previous.previous_public_head_blake3 != next.previous_public_head_blake3
-        || previous.created_at_unix != next.created_at_unix
-        || previous.blocks.len() != next.blocks.len()
-        || previous
-            .head_ipfs_cid
-            .as_ref()
-            .is_some_and(|cid| next.head_ipfs_cid.as_ref() != Some(cid))
-    {
-        return false;
-    }
-    previous
-        .blocks
-        .iter()
-        .zip(&next.blocks)
-        .all(|(previous, next)| {
-            previous.sequence == next.sequence
-                && previous.governance_block_cid == next.governance_block_cid
-                && previous.governance_node_cid == next.governance_node_cid
-                && previous.payload_kind == next.payload_kind
-                && previous.timestamp == next.timestamp
-                && previous.encoded_blake3 == next.encoded_blake3
-                && previous.encoded_len == next.encoded_len
-                && previous
-                    .ipfs_cid
-                    .as_ref()
-                    .is_none_or(|cid| next.ipfs_cid.as_ref() == Some(cid))
-        })
+    (previous.archive_head == next.archive_head
+        || previous.archive_head.generation < next.archive_head.generation)
+        && PublishIntentBodyV1 {
+            archive_head: previous.archive_head.clone(),
+            ..next.clone()
+        } == *previous
 }
 fn resolve_index_relative_path(raw: &str) -> Result<PathBuf, GovernanceDagServiceError> {
     if raw.is_empty() || raw.contains('\\') {
@@ -4858,7 +4423,6 @@ async fn build_pinned_endpoint(
     authenticator: OpaqueAuthenticator,
     authentication_scope: GovernanceDagAuthenticationScope,
     config: &SorafsGovernanceDagService,
-    ipfs_base: bool,
 ) -> Result<PinnedEndpoint, GovernanceDagServiceError> {
     if raw.is_empty()
         || raw.trim() != raw
@@ -4869,7 +4433,7 @@ async fn build_pinned_endpoint(
             "endpoint URL contains non-canonical text".to_owned(),
         ));
     }
-    let mut url = Url::parse(raw).map_err(|_| {
+    let url = Url::parse(raw).map_err(|_| {
         GovernanceDagServiceError::Config("endpoint URL is not absolute".to_owned())
     })?;
     if !url.username().is_empty()
@@ -4902,20 +4466,7 @@ async fn build_pinned_endpoint(
     let port = url.port_or_known_default().ok_or_else(|| {
         GovernanceDagServiceError::Config("endpoint URL has no usable port".to_owned())
     })?;
-    if ipfs_base {
-        let path = url.path().trim_end_matches('/');
-        let normalized_path = if path.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("{path}/")
-        };
-        url.set_path(&normalized_path);
-    }
-    let authenticated_wire_body_max_bytes = if ipfs_base {
-        authenticated_ipfs_wire_body_max_bytes(config.max_request_bytes.0)?
-    } else {
-        config.max_request_bytes.0
-    };
+    let authenticated_wire_body_max_bytes = config.max_request_bytes.0;
     let endpoint_binding =
         governance_dag_request_ingress_endpoint_binding_v1(authentication_scope, url.as_str())
             .map_err(|_| {
@@ -4934,18 +4485,17 @@ async fn build_pinned_endpoint(
         ));
     }
     authenticator.assert_identity()?;
-    let allow_private_endpoint = if ipfs_base {
-        config.allow_private_ipfs_endpoint
-    } else {
-        config.allow_private_head_endpoint
-    };
     let resolution = async {
         tokio::net::lookup_host((host.as_str(), port))
             .await
             .map(|addresses| addresses.collect::<Vec<_>>())
     };
-    let addresses =
-        resolve_endpoint_addresses(resolution, config.dns_timeout, allow_private_endpoint).await?;
+    let addresses = resolve_endpoint_addresses(
+        resolution,
+        config.dns_timeout,
+        config.allow_private_head_endpoint,
+    )
+    .await?;
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
@@ -5004,26 +4554,12 @@ where
 }
 impl PinnedEndpoint {
     fn validate_qualified_request_url(&self, url: &Url) -> Result<(), GovernanceDagServiceError> {
-        let same_origin = url.scheme() == self.url.scheme()
-            && url.host_str() == self.url.host_str()
-            && url.port_or_known_default() == self.url.port_or_known_default()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none()
-            && !url.path().contains('%');
-        let qualified = match self.authentication_scope {
-            GovernanceDagAuthenticationScope::SignedHead => same_origin && url == &self.url,
-            GovernanceDagAuthenticationScope::Ipfs => {
-                let base_path = self.url.path();
-                let within_base = if base_path.ends_with('/') {
-                    url.path().starts_with(base_path)
-                } else {
-                    url.path() == base_path
-                };
-                same_origin && within_base
-            }
-        };
-        if !qualified {
+        if url != &self.url
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.path().contains('%')
+        {
             return Err(GovernanceDagServiceError::Network(
                 "Governance DAG request URL is outside the qualified ingress endpoint".to_owned(),
             ));
@@ -5071,60 +4607,7 @@ impl PinnedEndpoint {
             response: response
                 .map_err(|_| GovernanceDagServiceError::Network(failure.to_owned()))?,
             authenticator: self.authenticator.clone(),
-            envelope,
-            descriptor,
         })
-    }
-    fn ipfs_url(
-        &self,
-        operation: &str,
-        query: &[(&str, &str)],
-    ) -> Result<Url, GovernanceDagServiceError> {
-        if operation.is_empty()
-            || operation.len() > 256
-            || operation.starts_with('/')
-            || operation.contains('\\')
-            || operation.split('/').any(|component| {
-                component.is_empty()
-                    || matches!(component, "." | "..")
-                    || !component.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                    })
-            })
-        {
-            return Err(GovernanceDagServiceError::Network(
-                "IPFS operation path is not canonical".to_owned(),
-            ));
-        }
-        let mut url = self.url.join(operation).map_err(|_| {
-            GovernanceDagServiceError::Network("cannot construct configured IPFS URL".to_owned())
-        })?;
-        let mut canonical_query = query.to_vec();
-        canonical_query.sort_unstable();
-        if canonical_query
-            .windows(2)
-            .any(|pair| pair[0].0 == pair[1].0)
-            || canonical_query.iter().any(|(key, value)| {
-                key.is_empty()
-                    || key.len() > 128
-                    || value.len() > 1024
-                    || !key.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                    })
-                    || value.chars().any(char::is_control)
-            })
-        {
-            return Err(GovernanceDagServiceError::Network(
-                "IPFS query is not canonical or bounded".to_owned(),
-            ));
-        }
-        if !canonical_query.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (key, value) in canonical_query {
-                pairs.append_pair(key, value);
-            }
-        }
-        Ok(url)
     }
 }
 fn canonical_outbound_request_descriptor(
@@ -5180,7 +4663,6 @@ async fn read_bounded_response(
     let AuthenticatedResponse {
         mut response,
         authenticator,
-        ..
     } = response;
     let headers = response.headers();
     if headers.len() > MAX_RESPONSE_HEADERS {
@@ -5241,521 +4723,97 @@ async fn read_bounded_response(
     authenticator.assert_identity()?;
     Ok(body)
 }
-fn validate_ipfs_cid(value: &str) -> Result<String, GovernanceDagServiceError> {
-    if !is_canonical_cid_v1(value) {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS API returned a non-canonical CIDv1 base32 value".to_owned(),
-        ));
-    }
-    Ok(value.to_owned())
+fn block_prefix_archive_file_name(digest: [u8; 32]) -> OsString {
+    OsString::from(format!("{}.to", hex::encode(digest)))
 }
-fn validate_ipfs_cid_for_bytes(
-    value: &str,
-    bytes: &[u8],
-) -> Result<String, GovernanceDagServiceError> {
-    let cid = validate_ipfs_cid(value)?;
-    let expected = canonical_ipfs_file_cid(bytes).ok_or_else(|| {
-        GovernanceDagServiceError::Network(
-            "local IPFS object cannot be represented by the fixed UnixFS profile".to_owned(),
-        )
-    })?;
-    if cid != expected {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS API returned a CID that does not commit to the uploaded bytes".to_owned(),
-        ));
-    }
-    Ok(cid)
-}
-fn canonical_raw_sha256_cid(bytes: &[u8]) -> String {
-    encode_base32_lower_no_pad(&canonical_sha256_cid_bytes(IPFS_RAW_CODEC, bytes))
-}
-fn canonical_ipfs_file_cid(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        return None;
-    }
-    if bytes.len() <= IPFS_UNIXFS_CHUNK_BYTES {
-        return Some(canonical_raw_sha256_cid(bytes));
-    }
-    let chunk_count = bytes.len().div_ceil(IPFS_UNIXFS_CHUNK_BYTES);
-    if chunk_count > IPFS_UNIXFS_MAX_FILE_LINKS {
-        return None;
-    }
-    // `unixfs-v1-2025` encodes a file larger than one fixed 1 MiB chunk as
-    // raw CIDv1 leaves beneath one canonical DAG-PB UnixFS File node. Iroha's
-    // canonical object ceiling is far below 1,024 chunks, so this profile has
-    // exactly one parent level for every admissible object.
-    let mut root = Vec::with_capacity(chunk_count.saturating_mul(52).saturating_add(64));
-    let mut block_sizes = Vec::with_capacity(chunk_count);
-    for chunk in bytes.chunks(IPFS_UNIXFS_CHUNK_BYTES) {
-        let chunk_len = u64::try_from(chunk.len()).ok()?;
-        let leaf_cid = canonical_sha256_cid_bytes(IPFS_RAW_CODEC, chunk);
-        let mut link = Vec::with_capacity(leaf_cid.len().saturating_add(10));
-        append_protobuf_bytes(&mut link, 1, &leaf_cid);
-        // Kubo's canonical DAG-PB encoder includes the empty link name.
-        append_protobuf_bytes(&mut link, 2, &[]);
-        // Raw-leaf cumulative DAG size is exactly the raw block length.
-        append_protobuf_varint(&mut link, 3, chunk_len);
-        append_protobuf_bytes(&mut root, 2, &link);
-        block_sizes.push(chunk_len);
-    }
-    let file_size = u64::try_from(bytes.len()).ok()?;
-    let mut unixfs = Vec::with_capacity(block_sizes.len().saturating_mul(5).saturating_add(16));
-    append_protobuf_varint(&mut unixfs, 1, 2); // UnixFS DataType::File
-    append_protobuf_varint(&mut unixfs, 3, file_size);
-    for block_size in block_sizes {
-        append_protobuf_varint(&mut unixfs, 4, block_size);
-    }
-    // Canonical DAG-PB orders Links before Data.
-    append_protobuf_bytes(&mut root, 1, &unixfs);
-    Some(encode_base32_lower_no_pad(&canonical_sha256_cid_bytes(
-        IPFS_DAG_PB_CODEC,
-        &root,
-    )))
-}
-fn canonical_sha256_cid_bytes(codec: u64, bytes: &[u8]) -> Vec<u8> {
-    const CID_VERSION_V1: u64 = 1;
-    const SHA2_256_MULTIHASH: u64 = 0x12;
-    const SHA2_256_DIGEST_LENGTH: u64 = 32;
-    let digest = iroha_crypto::sha256(bytes);
-    let mut cid = Vec::with_capacity(4 + digest.len());
-    append_uvarint(&mut cid, CID_VERSION_V1);
-    append_uvarint(&mut cid, codec);
-    append_uvarint(&mut cid, SHA2_256_MULTIHASH);
-    append_uvarint(&mut cid, SHA2_256_DIGEST_LENGTH);
-    cid.extend_from_slice(&digest);
-    cid
-}
-fn append_protobuf_bytes(encoded: &mut Vec<u8>, field: u64, bytes: &[u8]) {
-    append_uvarint(encoded, (field << 3) | 2);
-    append_uvarint(encoded, bytes.len() as u64);
-    encoded.extend_from_slice(bytes);
-}
-fn append_protobuf_varint(encoded: &mut Vec<u8>, field: u64, value: u64) {
-    append_uvarint(encoded, field << 3);
-    append_uvarint(encoded, value);
-}
-fn append_uvarint(encoded: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        encoded.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    encoded.push(value as u8);
-}
-fn encode_base32_lower_no_pad(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut accumulator = 0_u32;
-    let mut bits = 0_u32;
-    let mut encoded = String::with_capacity(1 + (bytes.len() * 8).div_ceil(5));
-    encoded.push('b');
-    for byte in bytes {
-        accumulator = (accumulator << 8) | u32::from(*byte);
-        bits += 8;
-        while bits >= 5 {
-            let index = ((accumulator >> (bits - 5)) & 0x1f) as usize;
-            encoded.push(char::from(ALPHABET[index]));
-            bits -= 5;
-        }
-        accumulator = if bits == 0 {
-            0
-        } else {
-            accumulator & ((1_u32 << bits) - 1)
-        };
-    }
-    if bits > 0 {
-        let index = ((accumulator << (5 - bits)) & 0x1f) as usize;
-        encoded.push(char::from(ALPHABET[index]));
-    }
-    encoded
-}
-fn is_canonical_cid_v1(value: &str) -> bool {
-    if value.len() < 2
-        || value.len() > MAX_IPFS_CID_BYTES
-        || !value.starts_with('b')
-        || !value[1..]
-            .bytes()
-            .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
-    {
-        return false;
-    }
-    let Some(bytes) = decode_base32_lower_no_pad(&value[1..]) else {
-        return false;
+/// Read one stored archive by digest; `None` means that no such file exists.
+fn load_block_prefix_archive(
+    state_root_guard: &GovernanceFilesystemRootGuard,
+    digest: [u8; 32],
+) -> Result<Option<Vec<u8>>, GovernanceDagServiceError> {
+    let failed = |error: io::Error| {
+        GovernanceDagServiceError::Filesystem(format!(
+            "cannot read block-prefix archive {}: {error}",
+            hex::encode(digest)
+        ))
     };
-    let Some((version, version_len)) = decode_canonical_uvarint(&bytes) else {
-        return false;
+    state_root_guard.revalidate().map_err(failed)?;
+    let read = state_root_guard
+        .rooted_directory()
+        .open_directory(OsStr::new(BLOCK_PREFIX_ARCHIVE_DIR_V1))
+        .and_then(|directory| {
+            directory.read_private_file(
+                &block_prefix_archive_file_name(digest),
+                BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1,
+            )
+        });
+    state_root_guard.revalidate().map_err(failed)?;
+    let bytes = match read {
+        Ok(snapshot) => snapshot.into_bytes(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
     };
-    if version != 1 {
-        return false;
-    }
-    let Some((codec, codec_len)) = decode_canonical_uvarint(&bytes[version_len..]) else {
-        return false;
-    };
-    if codec == 0 {
-        return false;
-    }
-    let multihash_offset = version_len.saturating_add(codec_len);
-    let Some((multihash, multihash_len)) = decode_canonical_uvarint(&bytes[multihash_offset..])
-    else {
-        return false;
-    };
-    if multihash == 0 {
-        return false;
-    }
-    let digest_len_offset = multihash_offset.saturating_add(multihash_len);
-    let Some((digest_len, digest_len_bytes)) =
-        decode_canonical_uvarint(&bytes[digest_len_offset..])
-    else {
-        return false;
-    };
-    if digest_len == 0 || digest_len > 64 {
-        return false;
-    }
-    let digest_offset = digest_len_offset.saturating_add(digest_len_bytes);
-    let Ok(digest_len) = usize::try_from(digest_len) else {
-        return false;
-    };
-    let structurally_complete = digest_offset
-        .checked_add(digest_len)
-        .is_some_and(|end| end == bytes.len());
-    structurally_complete && encode_base32_lower_no_pad(&bytes) == value
-}
-fn decode_base32_lower_no_pad(value: &str) -> Option<Vec<u8>> {
-    let mut accumulator = 0_u32;
-    let mut bits = 0_u32;
-    let mut bytes = Vec::with_capacity((value.len() * 5) / 8);
-    for byte in value.bytes() {
-        let digit = match byte {
-            b'a'..=b'z' => u32::from(byte - b'a'),
-            b'2'..=b'7' => 26 + u32::from(byte - b'2'),
-            _ => return None,
-        };
-        accumulator = (accumulator << 5) | digit;
-        bits += 5;
-        while bits >= 8 {
-            bytes.push(((accumulator >> (bits - 8)) & 0xff) as u8);
-            bits -= 8;
-        }
-        accumulator = if bits == 0 {
-            0
-        } else {
-            accumulator & ((1_u32 << bits) - 1)
-        };
-    }
-    if bits > 0 {
-        let mask = (1_u32 << bits) - 1;
-        if accumulator & mask != 0 {
-            return None;
-        }
-    }
-    (!bytes.is_empty()).then_some(bytes)
-}
-fn decode_canonical_uvarint(bytes: &[u8]) -> Option<(u64, usize)> {
-    let mut value = 0_u64;
-    for (index, byte) in bytes.iter().copied().take(10).enumerate() {
-        let payload = u64::from(byte & 0x7f);
-        if index == 9 && payload > 1 {
-            return None;
-        }
-        value |= payload << (index * 7);
-        if byte & 0x80 == 0 {
-            if index > 0 && payload == 0 {
-                return None;
-            }
-            return Some((value, index + 1));
-        }
-    }
-    None
-}
-async fn ipfs_add_verified(
-    endpoint: &PinnedEndpoint,
-    name: &str,
-    bytes: &[u8],
-    max_request_bytes: u64,
-    max_response_bytes: u64,
-) -> Result<String, GovernanceDagServiceError> {
-    ipfs_add_verified_with_publication(endpoint, name, bytes, max_request_bytes, max_response_bytes)
-        .await
-        .map(|(cid, _publication)| cid)
-}
-async fn ipfs_add_verified_with_publication(
-    endpoint: &PinnedEndpoint,
-    name: &str,
-    bytes: &[u8],
-    max_request_bytes: u64,
-    max_response_bytes: u64,
-) -> Result<(String, BlockPrefixArchivePublicationV1), GovernanceDagServiceError> {
-    if bytes.is_empty() || bytes.len() as u64 > max_request_bytes {
-        return Err(GovernanceDagServiceError::Network(
-            "local IPFS object violates the configured request bound".to_owned(),
-        ));
-    }
-    let expected_cid = canonical_ipfs_file_cid(bytes).ok_or_else(|| {
-        GovernanceDagServiceError::Network(
-            "local IPFS object exceeds the fixed UnixFS file-DAG profile".to_owned(),
-        )
-    })?;
-    let url = endpoint.ipfs_url("api/v0/add", IPFS_UNIXFS_V1_ADD_QUERY)?;
-    let (boundary, body) = canonical_ipfs_multipart_body(name, bytes)?;
-    let authenticated_wire_max = authenticated_ipfs_wire_body_max_bytes(max_request_bytes)?;
-    if body.len() as u64 > authenticated_wire_max {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS multipart request exceeds the authenticated wire-body ceiling".to_owned(),
-        ));
-    }
-    let request = endpoint
-        .request(Method::POST, url)?
-        .header(
-            header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body);
-    let response = endpoint.execute(request, "IPFS add request failed").await?;
-    let publication =
-        BlockPrefixArchivePublicationV1::from_envelope(&response.envelope, &response.descriptor)?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let _ = read_bounded_response(response, max_response_bytes).await;
-        return Err(GovernanceDagServiceError::Network(format!(
-            "IPFS add returned HTTP {status}"
+    if blake3_array(&bytes) != digest {
+        return Err(GovernanceDagServiceError::State(format!(
+            "stored block-prefix archive {} does not match its digest",
+            hex::encode(digest)
         )));
     }
-    let body = read_bounded_response(response, max_response_bytes).await?;
-    let value: JsonValue = json::from_slice(&body).map_err(|_| {
-        GovernanceDagServiceError::Network("IPFS add returned malformed JSON".to_owned())
-    })?;
-    let cid = value
-        .get("Hash")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| {
-            GovernanceDagServiceError::Network("IPFS add response has no Hash".to_owned())
-        })?;
-    let cid = validate_ipfs_cid(cid)?;
-    if cid != expected_cid {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS API returned a root outside the fixed UnixFS file-DAG profile".to_owned(),
-        ));
-    }
-    ipfs_pin(endpoint, &cid, max_response_bytes).await?;
-    ipfs_verify_pin(endpoint, &cid, max_response_bytes).await?;
-    let readback = ipfs_cat(endpoint, &cid, bytes.len() as u64, max_response_bytes).await?;
-    if readback != bytes {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS readback bytes do not match the published object".to_owned(),
-        ));
-    }
-    Ok((cid, publication))
+    Ok(Some(bytes))
 }
-fn canonical_ipfs_multipart_body(
-    name: &str,
+/// Durably store one archive under its digest, create-only, and read the exact bytes back.
+///
+/// Archive bytes are a function of the sealed intent and the authenticated source, so a restart
+/// repeats an interrupted write: a complete file is accepted as it stands, and a temporary left by
+/// a crash is never read, replaced or reused.
+fn store_block_prefix_archive(
+    state_root_guard: &GovernanceFilesystemRootGuard,
     bytes: &[u8],
-) -> Result<(String, Vec<u8>), GovernanceDagServiceError> {
-    if name.is_empty()
-        || name.len() > IPFS_MULTIPART_FILENAME_MAX_BYTES
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS multipart filename is not a bounded ASCII token".to_owned(),
-        ));
+) -> Result<[u8; 32], GovernanceDagServiceError> {
+    let digest = blake3_array(bytes);
+    let failed = |error: io::Error| {
+        GovernanceDagServiceError::Filesystem(format!(
+            "cannot store block-prefix archive {}: {error}",
+            hex::encode(digest)
+        ))
+    };
+    let stored = load_block_prefix_archive(state_root_guard, digest)?.is_some();
+    let root = state_root_guard.rooted_directory();
+    let directory = root
+        .open_or_create_directory(OsStr::new(BLOCK_PREFIX_ARCHIVE_DIR_V1))
+        .map_err(failed)?;
+    if !stored {
+        let name = block_prefix_archive_file_name(digest);
+        let mut temporary = rooted_atomic_temp_name(&name).map_err(failed)?;
+        while directory
+            .file_identity(&temporary)
+            .map_err(failed)?
+            .is_some()
+        {
+            temporary = rooted_atomic_temp_name(&name).map_err(failed)?;
+        }
+        directory
+            .atomic_write(&name, &temporary, bytes, ExpectedFile::Missing)
+            .map_err(failed)?;
     }
-    let digest = hex::encode(blake3_array(bytes));
-    let digest_prefix = &digest[..32];
-    let boundary = (0_u8..=IPFS_MULTIPART_BOUNDARY_ATTEMPTS)
-        .map(|attempt| {
-            if attempt == 0 {
-                format!("{IPFS_MULTIPART_BOUNDARY_PREFIX}-{digest_prefix}")
-            } else {
-                format!("{IPFS_MULTIPART_BOUNDARY_PREFIX}-{digest_prefix}-{attempt}")
-            }
-        })
-        .find(|candidate| {
-            let marker = format!("--{candidate}");
-            !bytes
-                .windows(marker.len())
-                .any(|window| window == marker.as_bytes())
-        })
-        .ok_or_else(|| {
-            GovernanceDagServiceError::Network(
-                "IPFS object conflicts with every deterministic multipart boundary".to_owned(),
-            )
-        })?;
-    let prelude = format!(
-        "--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\
-         Content-Type: application/vnd.ipld.raw\r\n\r\n"
-    );
-    let epilogue = format!("\r\n--{boundary}--\r\n");
-    let overhead = ipfs_multipart_wire_overhead(boundary.len(), name.len()).ok_or_else(|| {
-        GovernanceDagServiceError::Network(
-            "IPFS multipart framing length exceeds host limits".to_owned(),
-        )
-    })?;
-    let capacity = bytes.len().checked_add(overhead).ok_or_else(|| {
-        GovernanceDagServiceError::Network(
-            "IPFS multipart body length exceeds host limits".to_owned(),
-        )
-    })?;
-    let mut body = Vec::with_capacity(capacity);
-    body.extend_from_slice(prelude.as_bytes());
-    body.extend_from_slice(bytes);
-    body.extend_from_slice(epilogue.as_bytes());
-    if body.len() != capacity {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS multipart framing is not canonical".to_owned(),
-        ));
-    }
-    Ok((boundary, body))
-}
-fn ipfs_multipart_wire_overhead(boundary_len: usize, name_len: usize) -> Option<usize> {
-    const DISPOSITION_PREFIX: &[u8] = b"Content-Disposition: form-data; name=\"file\"; filename=\"";
-    const DISPOSITION_SUFFIX: &[u8] = b"\"\r\n";
-    const CONTENT_TYPE: &[u8] = b"Content-Type: application/vnd.ipld.raw\r\n\r\n";
-    // Prelude: `--BOUNDARY\r\n`, disposition, and content type.
-    // Epilogue: `\r\n--BOUNDARY--\r\n`.
-    2_usize
-        .checked_add(boundary_len)?
-        .checked_add(2)?
-        .checked_add(DISPOSITION_PREFIX.len())?
-        .checked_add(name_len)?
-        .checked_add(DISPOSITION_SUFFIX.len())?
-        .checked_add(CONTENT_TYPE.len())?
-        .checked_add(4)?
-        .checked_add(boundary_len)?
-        .checked_add(4)
-}
-/// Return the exact authenticated IPFS request-body ceiling for an object bound.
-///
-/// The ingress receiver authenticates the complete deterministic multipart
-/// body, so its bound includes the maximum V1 boundary and filename framing.
-///
-/// # Errors
-///
-/// Returns a configuration error when the framing calculation or final sum
-/// overflows the host-independent `u64` bound.
-pub fn authenticated_ipfs_wire_body_max_bytes(
-    object_max_bytes: u64,
-) -> Result<u64, GovernanceDagServiceError> {
-    let max_boundary_len = IPFS_MULTIPART_BOUNDARY_PREFIX
-        .len()
-        .checked_add(1 + 32 + 3)
-        .ok_or_else(|| {
-            GovernanceDagServiceError::Config(
-                "IPFS multipart boundary ceiling exceeds host limits".to_owned(),
-            )
-        })?;
-    let overhead =
-        ipfs_multipart_wire_overhead(max_boundary_len, IPFS_MULTIPART_FILENAME_MAX_BYTES)
-            .and_then(|value| u64::try_from(value).ok())
-            .ok_or_else(|| {
-                GovernanceDagServiceError::Config(
-                    "IPFS multipart framing ceiling exceeds host limits".to_owned(),
-                )
-            })?;
-    object_max_bytes.checked_add(overhead).ok_or_else(|| {
-        GovernanceDagServiceError::Config(
-            "IPFS authenticated request-body ceiling overflows u64".to_owned(),
-        )
-    })
-}
-fn block_prefix_archive_lengths_fit(
-    canonical_bytes: usize,
-    multipart_bytes: usize,
-    configured_request_bytes: u64,
-) -> bool {
-    canonical_bytes != 0
-        && canonical_bytes <= BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1
-        && multipart_bytes <= BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1
-        && u64::try_from(multipart_bytes)
-            .is_ok_and(|multipart| multipart <= configured_request_bytes)
-}
-fn block_prefix_archive_filename(
-    archive: &SignedBlockPrefixArchiveV1,
-) -> Result<String, GovernanceDagServiceError> {
-    let first = archive
-        .blocks
-        .first()
-        .ok_or_else(|| {
-            GovernanceDagServiceError::State(
-                "signed block-prefix archive has no first entry".to_owned(),
-            )
-        })?
-        .published
-        .sequence;
-    let last = archive
-        .blocks
-        .last()
-        .ok_or_else(|| {
-            GovernanceDagServiceError::State(
-                "signed block-prefix archive has no last entry".to_owned(),
-            )
-        })?
-        .published
-        .sequence;
-    Ok(format!(
-        "governance-dag-prefix-{:020}-{first:020}-{last:020}.to",
-        archive.archive_generation
-    ))
-}
-#[cfg(test)]
-fn block_prefix_archive_add_descriptor(
-    endpoint: &PinnedEndpoint,
-    archive: &SignedBlockPrefixArchiveV1,
-    archive_bytes: &[u8],
-) -> Result<GovernanceDagCanonicalRequestV1, GovernanceDagServiceError> {
-    let url = endpoint.ipfs_url("api/v0/add", IPFS_UNIXFS_V1_ADD_QUERY)?;
-    block_prefix_archive_add_descriptor_for_url(
-        url.as_str(),
-        archive,
-        archive_bytes,
-        endpoint.authenticated_wire_body_max_bytes,
-    )
-}
-fn block_prefix_archive_add_descriptor_for_url(
-    canonical_url: &str,
-    archive: &SignedBlockPrefixArchiveV1,
-    archive_bytes: &[u8],
-    max_body_bytes: u64,
-) -> Result<GovernanceDagCanonicalRequestV1, GovernanceDagServiceError> {
-    let filename = block_prefix_archive_filename(archive)?;
-    let (boundary, body) = canonical_ipfs_multipart_body(&filename, archive_bytes)?;
-    if !block_prefix_archive_lengths_fit(archive_bytes.len(), body.len(), max_body_bytes) {
+    // An earlier process may have stopped between promoting the file and flushing its directory.
+    directory.sync_all().map_err(failed)?;
+    root.sync_all().map_err(failed)?;
+    if load_block_prefix_archive(state_root_guard, digest)?.as_deref() != Some(bytes) {
         return Err(GovernanceDagServiceError::State(
-            "signed block-prefix archive exceeds its canonical or request byte ceiling".to_owned(),
+            "stored block-prefix archive readback diverged".to_owned(),
         ));
     }
-    let content_type = format!("multipart/form-data; boundary={boundary}");
-    GovernanceDagCanonicalRequestV1::try_from_http_parts(
-        GovernanceDagAuthenticationScope::Ipfs,
-        Method::POST.as_str(),
-        canonical_url,
-        [
-            (header::ACCEPT_ENCODING.as_str(), b"identity".as_slice()),
-            (header::CONTENT_TYPE.as_str(), content_type.as_bytes()),
-        ],
-        &body,
-        max_body_bytes,
-    )
-    .map_err(|_| {
-        GovernanceDagServiceError::State(
-            "signed block-prefix archive add descriptor is noncanonical".to_owned(),
-        )
-    })
+    Ok(digest)
 }
-fn verify_block_prefix_archive_publication(
+fn verify_block_prefix_archive_binding(
     archive: &SignedBlockPrefixArchiveV1,
     archive_bytes: &[u8],
     head: &BlockPrefixArchiveHeadV1,
 ) -> Result<(), GovernanceDagServiceError> {
     validate_block_prefix_archive_head(head)?;
-    let publication = head.publication.as_ref().ok_or_else(|| {
-        GovernanceDagServiceError::State(
-            "signed block-prefix archive publication is missing".to_owned(),
-        )
-    })?;
     let last = archive.blocks.last().ok_or_else(|| {
-        GovernanceDagServiceError::State(
-            "signed block-prefix archive publication has no last block".to_owned(),
-        )
+        GovernanceDagServiceError::State("signed block-prefix archive has no last block".to_owned())
     })?;
     if head.generation != archive.archive_generation
         || head.digest != blake3_array(archive_bytes)
@@ -5766,130 +4824,12 @@ fn verify_block_prefix_archive_publication(
         || head.predecessor_checkpoint_digest != archive.predecessor_checkpoint_digest
         || head.predecessor_block_count != archive.predecessor_block_count
         || head.predecessor_head_block_cid != archive.predecessor_head_block_cid
-        || publication.public_key != archive.ipfs_authenticator_public_key
     {
         return Err(GovernanceDagServiceError::State(
-            "signed block-prefix archive provider or head binding is substituted".to_owned(),
-        ));
-    }
-    let descriptor = block_prefix_archive_add_descriptor_for_url(
-        &publication.canonical_url,
-        archive,
-        archive_bytes,
-        u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1).unwrap_or(u64::MAX),
-    )?;
-    if publication.request_digest != descriptor.request_digest()
-        || publication
-            .expires_at_unix_secs
-            .checked_sub(publication.issued_at_unix_secs)
-            .is_none_or(|lifetime| {
-                lifetime == 0
-                    || lifetime > GOVERNANCE_DAG_REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_SECS_V1
-            })
-    {
-        return Err(GovernanceDagServiceError::State(
-            "signed block-prefix archive publication descriptor diverged".to_owned(),
-        ));
-    }
-    let public_key =
-        PublicKey::from_bytes(Algorithm::Ed25519, &publication.public_key).map_err(|_| {
-            GovernanceDagServiceError::State(
-                "signed block-prefix archive publication key is malformed".to_owned(),
-            )
-        })?;
-    let signature =
-        iroha_crypto::ed25519_parse_signature(&publication.signature).map_err(|_| {
-            GovernanceDagServiceError::State(
-                "signed block-prefix archive publication signature is malformed".to_owned(),
-            )
-        })?;
-    let signing_payload = GovernanceDagRequestAuthenticationEnvelopeV1::signing_payload(
-        &descriptor,
-        publication.issued_at_unix_secs,
-        publication.expires_at_unix_secs,
-        publication.nonce,
-        publication.public_key,
-    );
-    signature
-        .verify(&public_key, &signing_payload)
-        .map_err(|_| {
-            GovernanceDagServiceError::State(
-                "signed block-prefix archive publication signature is invalid".to_owned(),
-            )
-        })
-}
-async fn ipfs_pin(
-    endpoint: &PinnedEndpoint,
-    cid: &str,
-    max_response_bytes: u64,
-) -> Result<(), GovernanceDagServiceError> {
-    let url = endpoint.ipfs_url("api/v0/pin/add", &[("arg", cid), ("recursive", "true")])?;
-    let request = endpoint.request(Method::POST, url)?;
-    let response = endpoint.execute(request, "IPFS pin request failed").await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let _ = read_bounded_response(response, max_response_bytes).await;
-        return Err(GovernanceDagServiceError::Network(format!(
-            "IPFS pin returned HTTP {status}"
-        )));
-    }
-    let _ = read_bounded_response(response, max_response_bytes).await?;
-    Ok(())
-}
-async fn ipfs_verify_pin(
-    endpoint: &PinnedEndpoint,
-    cid: &str,
-    max_response_bytes: u64,
-) -> Result<(), GovernanceDagServiceError> {
-    let url = endpoint.ipfs_url("api/v0/pin/ls", &[("arg", cid), ("type", "recursive")])?;
-    let request = endpoint.request(Method::POST, url)?;
-    let response = endpoint
-        .execute(request, "IPFS pin verification failed")
-        .await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let _ = read_bounded_response(response, max_response_bytes).await;
-        return Err(GovernanceDagServiceError::Network(format!(
-            "IPFS pin verification returned HTTP {status}"
-        )));
-    }
-    let body = read_bounded_response(response, max_response_bytes).await?;
-    let value: JsonValue = json::from_slice(&body).map_err(|_| {
-        GovernanceDagServiceError::Network("IPFS pin verification JSON is invalid".to_owned())
-    })?;
-    if value
-        .get("Keys")
-        .and_then(JsonValue::as_object)
-        .is_none_or(|keys| !keys.contains_key(cid))
-    {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS object is not recursively pinned".to_owned(),
+            "signed block-prefix archive head binding is substituted".to_owned(),
         ));
     }
     Ok(())
-}
-async fn ipfs_cat(
-    endpoint: &PinnedEndpoint,
-    cid: &str,
-    expected_bytes: u64,
-    control_response_max: u64,
-) -> Result<Vec<u8>, GovernanceDagServiceError> {
-    if expected_bytes == 0 || expected_bytes > IPFS_OBJECT_MAX_BYTES {
-        return Err(GovernanceDagServiceError::Network(
-            "IPFS cat object length violates the canonical Governance DAG ceiling".to_owned(),
-        ));
-    }
-    let url = endpoint.ipfs_url("api/v0/cat", &[("arg", cid)])?;
-    let request = endpoint.request(Method::POST, url)?;
-    let response = endpoint.execute(request, "IPFS cat request failed").await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let _ = read_bounded_response(response, control_response_max).await;
-        return Err(GovernanceDagServiceError::Network(format!(
-            "IPFS cat returned HTTP {status}"
-        )));
-    }
-    read_bounded_response(response, expected_bytes).await
 }
 fn validate_remote_head(
     bytes: &[u8],
@@ -6027,134 +4967,6 @@ async fn put_signed_http_head(
     }
     Ok(readback)
 }
-async fn resolve_ipns_head(
-    ipfs: &PinnedEndpoint,
-    name: &str,
-    max_response_bytes: u64,
-) -> Result<PublicHead, GovernanceDagServiceError> {
-    let url = ipfs.ipfs_url(
-        "api/v0/name/resolve",
-        &[("arg", name), ("recursive", "true"), ("nocache", "true")],
-    )?;
-    let request = ipfs.request(Method::POST, url)?;
-    let response = ipfs.execute(request, "IPNS resolve failed").await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = read_bounded_response(response, max_response_bytes).await?;
-        if is_authenticated_ipns_absence(status, &body) {
-            return Ok(PublicHead::Missing);
-        }
-        return Err(GovernanceDagServiceError::Network(format!(
-            "IPNS resolve returned HTTP {status}"
-        )));
-    }
-    let body = read_bounded_response(response, max_response_bytes).await?;
-    let value: JsonValue = json::from_slice(&body).map_err(|_| {
-        GovernanceDagServiceError::Network("IPNS resolve JSON is invalid".to_owned())
-    })?;
-    let path = value
-        .get("Path")
-        .and_then(JsonValue::as_str)
-        .and_then(|value| value.strip_prefix("/ipfs/"))
-        .ok_or_else(|| {
-            GovernanceDagServiceError::Network("IPNS resolve path is invalid".to_owned())
-        })?;
-    let cid = validate_ipfs_cid(path)?;
-    let bytes = ipfs_cat(ipfs, &cid, max_response_bytes, max_response_bytes).await?;
-    Ok(PublicHead::Present { bytes, token: cid })
-}
-fn is_authenticated_ipns_absence(status: StatusCode, body: &[u8]) -> bool {
-    if status == StatusCode::NOT_FOUND {
-        return true;
-    }
-    if status != StatusCode::INTERNAL_SERVER_ERROR {
-        return false;
-    }
-    let Ok(value) = json::from_slice::<JsonValue>(body) else {
-        return false;
-    };
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    object.len() == 3
-        && object
-            .get("Message")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|message| message == "could not resolve name")
-        && object.get("Code").and_then(JsonValue::as_u64) == Some(0)
-        && object
-            .get("Type")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|kind| kind == "error")
-}
-struct IpnsHeadPublishRequest<'a> {
-    name: &'a str,
-    key_name: &'a str,
-    head_cid: &'a str,
-    bytes: &'a [u8],
-    initial: &'a PublicHead,
-    allow_bootstrap: bool,
-    max_response_bytes: u64,
-}
-async fn publish_ipns_head(
-    ipfs: &PinnedEndpoint,
-    request: IpnsHeadPublishRequest<'_>,
-) -> Result<PublicHead, GovernanceDagServiceError> {
-    let IpnsHeadPublishRequest {
-        name,
-        key_name,
-        head_cid,
-        bytes,
-        initial,
-        allow_bootstrap,
-        max_response_bytes,
-    } = request;
-    let before = resolve_ipns_head(ipfs, name, max_response_bytes).await?;
-    if public_head_identity(&before) != public_head_identity(initial) {
-        return Err(GovernanceDagServiceError::Conflict(
-            "IPNS name moved before publication".to_owned(),
-        ));
-    }
-    if matches!(before, PublicHead::Missing) && !allow_bootstrap {
-        return Err(GovernanceDagServiceError::Conflict(
-            "IPNS name is unresolved and bootstrap is disabled".to_owned(),
-        ));
-    }
-    let target = format!("/ipfs/{head_cid}");
-    let url = ipfs.ipfs_url(
-        "api/v0/name/publish",
-        &[
-            ("arg", target.as_str()),
-            ("key", key_name),
-            ("allow-offline", "false"),
-            ("lifetime", "24h"),
-        ],
-    )?;
-    let request = ipfs.request(Method::POST, url)?;
-    let response = ipfs.execute(request, "IPNS publish failed").await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let _ = read_bounded_response(response, max_response_bytes).await;
-        return Err(GovernanceDagServiceError::Network(format!(
-            "IPNS publish returned HTTP {status}"
-        )));
-    }
-    let _ = read_bounded_response(response, max_response_bytes).await?;
-    let after = resolve_ipns_head(ipfs, name, max_response_bytes).await?;
-    if !matches!(&after, PublicHead::Present { bytes: observed, token } if observed == bytes && token == head_cid)
-    {
-        return Err(GovernanceDagServiceError::Conflict(
-            "IPNS readback does not match the published head".to_owned(),
-        ));
-    }
-    Ok(after)
-}
-fn public_head_identity(head: &PublicHead) -> Option<([u8; 32], String)> {
-    match head {
-        PublicHead::Missing => None,
-        PublicHead::Present { bytes, token } => Some((blake3_array(bytes), token.clone())),
-    }
-}
 fn public_head_digest(head: &PublicHead) -> Option<[u8; 32]> {
     match head {
         PublicHead::Missing => None,
@@ -6244,16 +5056,18 @@ impl Service {
     async fn validate_initial_state(&mut self) -> Result<(), GovernanceDagServiceError> {
         self.refresh_durable_state()?;
         let source = load_committed_source_snapshot(&self.config, &self.checkpoint_store)?;
-        let checkpoint_source =
-            validate_checkpoint_against_source(self.checkpoint.as_ref(), &source)?;
+        let checkpoint_source = validate_checkpoint_against_source(
+            self.checkpoint.as_ref(),
+            &source,
+            self.config.mirror_retention,
+        )?;
         if let Some(checkpoint) = &self.checkpoint {
-            self.verify_block_prefix_archive_head(
+            self.verify_block_prefix_archive_chain(
                 &checkpoint.archive_head,
                 checkpoint.generation,
                 None,
                 &source,
-            )
-            .await?;
+            )?;
         }
         if let Some(intent) = &self.intent {
             let _ = validate_intent_against_source(
@@ -6267,13 +5081,12 @@ impl Service {
                 .as_ref()
                 .is_none_or(|checkpoint| checkpoint.archive_head != intent.archive_head)
             {
-                self.verify_block_prefix_archive_head(
+                self.verify_block_prefix_archive_chain(
                     &intent.archive_head,
                     intent.generation,
                     Some(intent.generation),
                     &source,
-                )
-                .await?;
+                )?;
             }
         }
         // Initial reconciliation must not publish. It establishes that the
@@ -6351,89 +5164,52 @@ impl Service {
         if require_ready_mirror {
             // Startup proves the retained roots and exact derived/checkpoint
             // coherence above, but does not expose readiness until the first
-            // full public-head and IPFS audit completes in reconciliation.
+            // full public-head audit completes in reconciliation.
             self.mirror_reader.assert_install_ready()?;
         }
         Ok(())
     }
     async fn fetch_public_head(&self) -> Result<PublicHead, GovernanceDagServiceError> {
-        match &self.head_mode {
-            HeadMode::SignedHttp(endpoint) => {
-                fetch_signed_http_head(endpoint, self.config.max_response_bytes).await
-            }
-            HeadMode::Ipns { name, .. } => {
-                resolve_ipns_head(&self.ipfs, name, self.config.max_response_bytes).await
-            }
-        }
+        fetch_signed_http_head(&self.head, self.config.max_response_bytes).await
     }
     async fn install_public_head(
         &self,
         bytes: &[u8],
-        head_cid: &str,
         current: &PublicHead,
     ) -> Result<PublicHead, GovernanceDagServiceError> {
-        match &self.head_mode {
-            HeadMode::SignedHttp(endpoint) => {
-                put_signed_http_head(
-                    endpoint,
-                    bytes,
-                    current,
-                    self.config.allow_head_bootstrap,
-                    self.config.max_response_bytes,
-                )
-                .await
-            }
-            HeadMode::Ipns { name, key_name } => {
-                publish_ipns_head(
-                    &self.ipfs,
-                    IpnsHeadPublishRequest {
-                        name,
-                        key_name,
-                        head_cid,
-                        bytes,
-                        initial: current,
-                        allow_bootstrap: self.config.allow_head_bootstrap,
-                        max_response_bytes: self.config.max_response_bytes,
-                    },
-                )
-                .await
-            }
-        }
+        put_signed_http_head(
+            &self.head,
+            bytes,
+            current,
+            self.config.allow_head_bootstrap,
+            self.config.max_response_bytes,
+        )
+        .await
     }
-    async fn verify_block_prefix_archive_head(
+    /// Verify one sealed archive head against its stored file and the authenticated source.
+    ///
+    /// A sealed head holds only the digest of its archive, so a missing or damaged file cannot be
+    /// rebuilt here and fails closed. An operator can restore it from any copy with that digest.
+    fn verify_block_prefix_archive_head(
         &self,
         expected: &BlockPrefixArchiveHeadV1,
         maximum_target_generation: u64,
         required_target_generation: Option<u64>,
         source: &SourceSnapshot,
-    ) -> Result<(), GovernanceDagServiceError> {
+    ) -> Result<Option<SignedBlockPrefixArchiveV1>, GovernanceDagServiceError> {
         validate_block_prefix_archive_head(expected)?;
         if expected.generation == 0 {
-            return Ok(());
+            return Ok(None);
         }
-        let archive_max_bytes =
-            u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1).unwrap_or(u64::MAX);
-        self.checkpoint_store.assert_identity()?;
-        self.ipfs.authenticator.assert_identity()?;
-        // Fetch by the sealed content address before checking local pin state.
-        // A newly promoted Kubo replica can therefore recover the authenticated
-        // tail instead of failing solely because its local pinset is cold.
-        let bytes = ipfs_cat(
-            &self.ipfs,
-            &expected.ipfs_cid,
-            archive_max_bytes,
-            archive_max_bytes,
-        )
-        .await?;
-        if blake3_array(&bytes) != expected.digest
-            || validate_ipfs_cid_for_bytes(&expected.ipfs_cid, &bytes).is_err()
-        {
-            return Err(GovernanceDagServiceError::State(
-                "block-prefix archive readback digest or content address diverged".to_owned(),
-            ));
-        }
-        let archive = decode_signed_block_prefix_archive(&bytes, archive_max_bytes)?;
-        verify_block_prefix_archive_publication(&archive, &bytes, expected)?;
+        let bytes = load_block_prefix_archive(&self.config.state_root_guard, expected.digest)?
+            .ok_or_else(|| {
+                GovernanceDagServiceError::State(format!(
+                    "sealed block-prefix archive {} is missing; restore the file that has this BLAKE3 digest",
+                    hex::encode(expected.digest)
+                ))
+            })?;
+        let archive = decode_signed_block_prefix_archive(&bytes)?;
+        verify_block_prefix_archive_binding(&archive, &bytes, expected)?;
         validate_block_prefix_archive_against_source(&archive, source)?;
         if archive.target_checkpoint_generation > maximum_target_generation
             || required_target_generation
@@ -6443,68 +5219,52 @@ impl Service {
                 "block-prefix archive target generation is ahead of durable state".to_owned(),
             ));
         }
-        ipfs_pin(
-            &self.ipfs,
-            &expected.ipfs_cid,
-            self.config.max_response_bytes,
-        )
-        .await?;
-        ipfs_verify_pin(
-            &self.ipfs,
-            &expected.ipfs_cid,
-            self.config.max_response_bytes,
-        )
-        .await?;
-        let pinned = ipfs_cat(
-            &self.ipfs,
-            &expected.ipfs_cid,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            archive_max_bytes,
-        )
-        .await?;
-        if pinned != bytes {
-            return Err(GovernanceDagServiceError::State(
-                "block-prefix archive changed after recovery pinning".to_owned(),
-            ));
+        Ok(Some(archive))
+    }
+    /// Verify every stored archive from one sealed tail back to the first pruned block.
+    fn verify_block_prefix_archive_chain(
+        &self,
+        tail: &BlockPrefixArchiveHeadV1,
+        mut maximum_target_generation: u64,
+        mut required_target_generation: Option<u64>,
+        source: &SourceSnapshot,
+    ) -> Result<(), GovernanceDagServiceError> {
+        let mut head = tail.clone();
+        while let Some(archive) = self.verify_block_prefix_archive_head(
+            &head,
+            maximum_target_generation,
+            required_target_generation,
+            source,
+        )? {
+            maximum_target_generation = archive.target_checkpoint_generation;
+            required_target_generation = None;
+            head = archive.predecessor;
         }
-        self.ipfs.authenticator.assert_identity()?;
-        self.checkpoint_store.assert_identity()?;
         Ok(())
     }
-    async fn archive_would_be_pruned_prefix<S: SourceChainView + ?Sized>(
+    /// Archive every block below `retained_start` and seal each step in the active intent.
+    fn archive_would_be_pruned_prefix<S: SourceChainView + ?Sized>(
         &mut self,
         intent: &mut PublishIntentBodyV1,
         source: &S,
-        retained_blocks: &[PublishedBlockV1],
-    ) -> Result<BlockPrefixArchiveHeadV1, GovernanceDagServiceError> {
-        let retained_start = retained_blocks
-            .first()
-            .ok_or_else(|| {
-                GovernanceDagServiceError::State(
-                    "mirror retention produced an empty suffix".to_owned(),
-                )
-            })?
-            .sequence;
-        let mut predecessor = intent.archive_head.clone();
-        validate_block_prefix_archive_head(&predecessor)?;
-        if retained_start < predecessor.archived_block_count {
+        retained_start: u64,
+    ) -> Result<(), GovernanceDagServiceError> {
+        validate_block_prefix_archive_head(&intent.archive_head)?;
+        if retained_start < intent.archive_head.archived_block_count {
             return Err(GovernanceDagServiceError::State(
                 "mirror retention would replay an archived block prefix".to_owned(),
             ));
         }
-        if retained_start == predecessor.archived_block_count {
-            return Ok(predecessor);
+        if retained_start == intent.archive_head.archived_block_count {
+            return Ok(());
         }
-        let by_sequence = published_blocks_by_sequence(self.checkpoint.as_ref(), intent)?;
         let predecessor_checkpoint =
             checkpoint_commitment(self.checkpoint.as_ref(), self.checkpoint_revision)?;
-        let archive_max_bytes =
-            u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1).unwrap_or(u64::MAX);
-        let archive_max_bytes_usize = usize::try_from(archive_max_bytes).unwrap_or(usize::MAX);
         let archive_max_entries =
             u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_ENTRIES_V1).unwrap_or(u64::MAX);
-        let mut start = predecessor.archived_block_count;
-        while start < retained_start {
+        while intent.archive_head.archived_block_count < retained_start {
+            let predecessor = intent.archive_head.clone();
+            let start = predecessor.archived_block_count;
             let mut end = start;
             let mut estimated_bytes = 16 * 1024_usize;
             while end < retained_start && end.saturating_sub(start) < archive_max_entries {
@@ -6518,22 +5278,14 @@ impl Service {
                         "block-prefix archive source range is incomplete".to_owned(),
                     )
                 })?;
-                let published = by_sequence.get(&end).ok_or_else(|| {
-                    GovernanceDagServiceError::State(
-                        "would-be-pruned block has no authenticated IPFS mapping".to_owned(),
-                    )
-                })?;
                 let next = estimated_bytes
-                    .checked_add(estimated_block_prefix_archive_entry_bytes(
-                        source_block,
-                        published,
-                    )?)
+                    .checked_add(estimated_block_prefix_archive_entry_bytes(source_block)?)
                     .ok_or_else(|| {
                         GovernanceDagServiceError::State(
                             "block-prefix archive size estimate overflowed".to_owned(),
                         )
                     })?;
-                if next > archive_max_bytes_usize && end != start {
+                if next > BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1 && end != start {
                     break;
                 }
                 estimated_bytes = next;
@@ -6543,15 +5295,7 @@ impl Service {
                     )
                 })?;
             }
-            if end == start {
-                end = start.checked_add(1).ok_or_else(|| {
-                    GovernanceDagServiceError::State(
-                        "block-prefix archive sequence is exhausted".to_owned(),
-                    )
-                })?;
-            }
-            let (archive, archive_bytes, filename) = loop {
-                let blocks = block_prefix_archive_entries(source, &by_sequence, start, end)?;
+            let (archive, archive_bytes) = loop {
                 let archive = SignedBlockPrefixArchiveV1 {
                     version: BLOCK_PREFIX_ARCHIVE_VERSION_V1,
                     archive_generation: predecessor.generation.checked_add(1).ok_or_else(|| {
@@ -6568,24 +5312,6 @@ impl Service {
                     target_head_block_cid: intent.target_head_block_cid.clone(),
                     target_block_count: intent.target_block_count,
                     target_source_chain_blake3: intent.target_source_chain_blake3,
-                    ipfs_authenticator_handle: self.ipfs.authenticator.handle.clone(),
-                    ipfs_authenticator_revision: self
-                        .ipfs
-                        .authenticator
-                        .ingress_qualification
-                        .provider()
-                        .revision,
-                    ipfs_authenticator_policy_digest: self
-                        .ipfs
-                        .authenticator
-                        .ingress_qualification
-                        .provider()
-                        .policy_digest,
-                    ipfs_authenticator_public_key: self
-                        .ipfs
-                        .authenticator
-                        .verification_policy
-                        .public_key(),
                     checkpoint_store_handle: self.checkpoint_store.handle.clone(),
                     checkpoint_store_revision: self.checkpoint_store.qualification.revision,
                     checkpoint_store_policy_digest: self
@@ -6593,7 +5319,7 @@ impl Service {
                         .qualification
                         .policy_digest,
                     archived_block_count: end,
-                    blocks,
+                    blocks: block_prefix_archive_entries(source, start, end)?,
                 };
                 validate_signed_block_prefix_archive(&archive)?;
                 validate_block_prefix_archive_against_source(&archive, source)?;
@@ -6602,47 +5328,17 @@ impl Service {
                         "signed block-prefix archive encode failed: {err}"
                     ))
                 })?;
-                let filename = block_prefix_archive_filename(&archive)?;
-                let (_, multipart) = canonical_ipfs_multipart_body(&filename, &archive_bytes)?;
-                if block_prefix_archive_lengths_fit(
-                    archive_bytes.len(),
-                    multipart.len(),
-                    self.config.max_request_bytes,
-                ) {
-                    break (archive, archive_bytes, filename);
+                if archive_bytes.len() <= BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1 {
+                    break (archive, archive_bytes);
                 }
                 if end == start.saturating_add(1) {
                     return Err(GovernanceDagServiceError::State(
-                        "one signed block-prefix archive entry exceeds the configured request bound"
+                        "one signed block-prefix archive entry exceeds the canonical byte bound"
                             .to_owned(),
                     ));
                 }
                 end = end.saturating_sub(1);
             };
-            self.checkpoint_store.assert_identity()?;
-            self.ipfs.authenticator.assert_identity()?;
-            let (ipfs_cid, publication) = ipfs_add_verified_with_publication(
-                &self.ipfs,
-                &filename,
-                &archive_bytes,
-                self.config.max_request_bytes,
-                self.config.max_response_bytes,
-            )
-            .await?;
-            let readback = ipfs_cat(
-                &self.ipfs,
-                &ipfs_cid,
-                u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX),
-                archive_max_bytes,
-            )
-            .await?;
-            if readback != archive_bytes
-                || decode_signed_block_prefix_archive(&readback, archive_max_bytes)? != archive
-            {
-                return Err(GovernanceDagServiceError::State(
-                    "signed block-prefix archive exact readback diverged".to_owned(),
-                ));
-            }
             let last = archive.blocks.last().ok_or_else(|| {
                 GovernanceDagServiceError::State(
                     "validated signed block-prefix archive lost its last block".to_owned(),
@@ -6650,8 +5346,7 @@ impl Service {
             })?;
             let next = BlockPrefixArchiveHeadV1 {
                 generation: archive.archive_generation,
-                digest: blake3_array(&archive_bytes),
-                ipfs_cid,
+                digest: store_block_prefix_archive(&self.config.state_root_guard, &archive_bytes)?,
                 archived_block_count: archive.archived_block_count,
                 last_block_cid: last.published.governance_block_cid.clone(),
                 last_node_cid: last.published.governance_node_cid.clone(),
@@ -6659,27 +5354,17 @@ impl Service {
                 predecessor_checkpoint_digest: archive.predecessor_checkpoint_digest,
                 predecessor_block_count: archive.predecessor_block_count,
                 predecessor_head_block_cid: archive.predecessor_head_block_cid.clone(),
-                publication: Some(publication),
             };
-            verify_block_prefix_archive_publication(&archive, &archive_bytes, &next)?;
-            self.ipfs.authenticator.assert_identity()?;
-            self.checkpoint_store.assert_identity()?;
-            intent.archive_head = next.clone();
+            verify_block_prefix_archive_binding(&archive, &archive_bytes, &next)?;
+            intent.archive_head = next;
             self.intent_revision = Some(save_publish_intent(
                 &self.checkpoint_store,
                 self.intent_revision,
                 intent,
             )?);
             self.intent_generation_floor = intent.generation;
-            predecessor = next;
-            start = end;
         }
-        if predecessor.archived_block_count != retained_start {
-            return Err(GovernanceDagServiceError::State(
-                "signed block-prefix archives did not cover the exact pruned prefix".to_owned(),
-            ));
-        }
-        Ok(predecessor)
+        Ok(())
     }
     async fn reconcile_once(&mut self) -> Result<(), GovernanceDagServiceError> {
         let result = self.reconcile_once_inner().await;
@@ -6712,15 +5397,18 @@ impl Service {
         self.refresh_durable_state()?;
         let source = load_committed_source_snapshot(&self.config, &self.checkpoint_store)?;
         self.config.revalidate_state_root()?;
-        let _ = validate_checkpoint_against_source(self.checkpoint.as_ref(), &source)?;
+        let _ = validate_checkpoint_against_source(
+            self.checkpoint.as_ref(),
+            &source,
+            self.config.mirror_retention,
+        )?;
         if let Some(checkpoint) = &self.checkpoint {
-            self.verify_block_prefix_archive_head(
+            let _ = self.verify_block_prefix_archive_head(
                 &checkpoint.archive_head,
                 checkpoint.generation,
                 None,
                 &source,
-            )
-            .await?;
+            )?;
         }
         if let Some(intent) = &self.intent {
             let _ = validate_intent_against_source(
@@ -6734,27 +5422,19 @@ impl Service {
                 .as_ref()
                 .is_none_or(|checkpoint| checkpoint.archive_head != intent.archive_head)
             {
-                self.verify_block_prefix_archive_head(
+                let _ = self.verify_block_prefix_archive_head(
                     &intent.archive_head,
                     intent.generation,
                     Some(intent.generation),
                     &source,
-                )
-                .await?;
+                )?;
             }
         }
         if let Some(checkpoint) = self.checkpoint.clone()
             && checkpoint.head_block_cid == source.head.head_block_cid
             && self.intent.is_none()
         {
-            if self.steady_audit_generation == Some(checkpoint.generation) {
-                self.verify_rotating_steady_state(&source, &checkpoint)
-                    .await?;
-            } else {
-                self.verify_steady_state(&source, &checkpoint).await?;
-                self.steady_audit_generation = Some(checkpoint.generation);
-                self.steady_audit_cursor = 0;
-            }
+            self.verify_steady_state(&source, &checkpoint).await?;
             self.publish_api_snapshot(&source, &checkpoint, false)
                 .await?;
             return Ok(());
@@ -6792,23 +5472,8 @@ impl Service {
             };
             let blocks = source.blocks[start..]
                 .iter()
-                .map(|block| {
-                    Ok(IntentBlockV1 {
-                        sequence: block.block.sequence,
-                        governance_block_cid: block.block.block_cid.clone(),
-                        governance_node_cid: block.block.node.node_cid.clone(),
-                        payload_kind: block.payload_kind.clone(),
-                        timestamp: block.block.timestamp,
-                        encoded_blake3: block.encoded_blake3,
-                        encoded_len: u64::try_from(block.bytes.len()).map_err(|_| {
-                            GovernanceDagServiceError::State(
-                                "source block length exceeds u64 while preparing intent".to_owned(),
-                            )
-                        })?,
-                        ipfs_cid: None,
-                    })
-                })
-                .collect::<Result<Vec<_>, GovernanceDagServiceError>>()?;
+                .map(published_block_from_source)
+                .collect::<Result<Vec<_>, _>>()?;
             if blocks.is_empty() {
                 return Err(GovernanceDagServiceError::State(
                     "source head changed without adding a block".to_owned(),
@@ -6831,7 +5496,6 @@ impl Service {
                         checkpoint.archive_head.clone()
                     }),
                 blocks,
-                head_ipfs_cid: None,
             };
             self.intent_revision = Some(save_publish_intent(
                 &self.checkpoint_store,
@@ -6857,8 +5521,6 @@ impl Service {
             && checkpoint.head_block_cid == intent.target_head_block_cid
         {
             self.verify_steady_state(&source, &checkpoint).await?;
-            self.steady_audit_generation = Some(checkpoint.generation);
-            self.steady_audit_cursor = 0;
             delete_publish_intent(&self.checkpoint_store, self.intent_revision)?;
             self.intent_revision = None;
             self.intent = None;
@@ -6866,102 +5528,21 @@ impl Service {
                 .await?;
             return Ok(());
         }
-        let mut published_bytes = 0_u64;
-        let mut pin_lag = 0_u64;
-        for position in 0..intent.blocks.len() {
-            if intent.blocks[position].ipfs_cid.is_some() {
-                continue;
-            }
-            let sequence = usize::try_from(intent.blocks[position].sequence).map_err(|_| {
-                GovernanceDagServiceError::State("intent sequence exceeds host limits".to_owned())
-            })?;
-            let source_block = target_source.blocks.get(sequence).ok_or_else(|| {
+        let published_blocks =
+            retained_source_suffix(&target_source, self.config.mirror_retention)?
+                .into_iter()
+                .map(published_block_from_source)
+                .collect::<Result<Vec<_>, _>>()?;
+        let retained_start = published_blocks
+            .first()
+            .ok_or_else(|| {
                 GovernanceDagServiceError::State(
-                    "intent block no longer exists in the source".to_owned(),
+                    "mirror retention produced an empty suffix".to_owned(),
                 )
-            })?;
-            let cid = ipfs_add_verified(
-                &self.ipfs,
-                &format!(
-                    "governance-dag-block-{:020}.to",
-                    source_block.block.sequence
-                ),
-                &source_block.bytes,
-                self.config.max_request_bytes,
-                self.config.max_response_bytes,
-            )
-            .await?;
-            intent.blocks[position].ipfs_cid = Some(cid);
-            published_bytes = published_bytes.saturating_add(source_block.bytes.len() as u64);
-            pin_lag = pin_lag
-                .max(current_unix_timestamp_seconds().saturating_sub(source_block.block.timestamp));
-            self.intent_revision = Some(save_publish_intent(
-                &self.checkpoint_store,
-                self.intent_revision,
-                &intent,
-            )?);
-            self.intent_generation_floor = intent.generation;
-        }
-        if intent.head_ipfs_cid.is_none() {
-            let cid = ipfs_add_verified(
-                &self.ipfs,
-                "governance-dag-head.to",
-                &intent.target_head_bytes,
-                self.config.max_request_bytes,
-                self.config.max_response_bytes,
-            )
-            .await?;
-            published_bytes = published_bytes.saturating_add(intent.target_head_bytes.len() as u64);
-            intent.head_ipfs_cid = Some(cid);
-            self.intent_revision = Some(save_publish_intent(
-                &self.checkpoint_store,
-                self.intent_revision,
-                &intent,
-            )?);
-            self.intent_generation_floor = intent.generation;
-        }
-        let head_ipfs_cid = intent.head_ipfs_cid.clone().ok_or_else(|| {
-            GovernanceDagServiceError::State(
-                "head IPFS CID is missing after verified publication".to_owned(),
-            )
-        })?;
-        let known_sequences = self
-            .checkpoint
-            .iter()
-            .flat_map(|checkpoint| checkpoint.mirror_blocks.iter())
-            .map(|block| block.sequence)
-            .chain(intent.blocks.iter().map(|block| block.sequence))
-            .collect::<BTreeSet<_>>();
-        let mut backfilled = Vec::new();
-        for source_block in retained_source_suffix(&target_source)? {
-            if known_sequences.contains(&source_block.block.sequence) {
-                continue;
-            }
-            let cid = ipfs_add_verified(
-                &self.ipfs,
-                &format!(
-                    "governance-dag-block-{:020}.to",
-                    source_block.block.sequence
-                ),
-                &source_block.bytes,
-                self.config.max_request_bytes,
-                self.config.max_response_bytes,
-            )
-            .await?;
-            published_bytes = published_bytes.saturating_add(source_block.bytes.len() as u64);
-            pin_lag = pin_lag
-                .max(current_unix_timestamp_seconds().saturating_sub(source_block.block.timestamp));
-            backfilled.push(published_block_from_source(source_block, cid)?);
-        }
-        let published_blocks = merge_published_blocks(
-            self.checkpoint.as_ref(),
-            &intent,
-            &backfilled,
-            &target_source,
-        )?;
-        let archive_head = self
-            .archive_would_be_pruned_prefix(&mut intent, &target_source, &published_blocks)
-            .await?;
+            })?
+            .sequence;
+        self.archive_would_be_pruned_prefix(&mut intent, &target_source, retained_start)?;
+        let archive_head = intent.archive_head.clone();
         // Seal the publication time in the intent so retries and competing
         // instances derive byte-identical mirror payloads.
         let published_at = intent.created_at_unix;
@@ -6970,7 +5551,6 @@ impl Service {
             &published_blocks,
             &archive_head,
             intent.generation,
-            &head_ipfs_cid,
             published_at,
         )?;
         let mirror_bytes = json::to_json_pretty(&mirror)
@@ -6986,17 +5566,9 @@ impl Service {
             &intent,
             mirror_bytes,
         )?;
-        // The public-head CAS is the externally visible commit point. Repair
-        // and revalidate every object referenced by the final mirror before
-        // crossing it, including inherited mappings and crash-resumed intent
-        // CIDs that were not uploaded in this process.
-        self.ensure_published_objects(
-            &target_source,
-            &head_ipfs_cid,
-            &intent.target_head_bytes,
-            &published_blocks,
-        )
-        .await?;
+        // The public-head CAS is the externally visible commit point. Every
+        // retained block was read back from the authenticated source, and every
+        // pruned block from its stored archive, earlier in this reconciliation.
         self.assert_durable_state_unchanged()?;
         let current = self.fetch_public_head().await?;
         if let PublicHead::Present { bytes, .. } = &current {
@@ -7013,7 +5585,7 @@ impl Service {
         let installed = if target_already_installed {
             current
         } else {
-            self.install_public_head(&intent.target_head_bytes, &head_ipfs_cid, &current)
+            self.install_public_head(&intent.target_head_bytes, &current)
                 .await?
         };
         match &installed {
@@ -7033,7 +5605,6 @@ impl Service {
             block_count: intent.target_block_count,
             head_bytes: intent.target_head_bytes.clone(),
             head_bytes_blake3: intent.target_head_blake3,
-            head_ipfs_cid,
             source_chain_blake3: target_source.chain_blake3,
             mirror_blake3,
             published_at_unix: published_at,
@@ -7047,9 +5618,12 @@ impl Service {
         )?);
         self.checkpoint_generation_floor = checkpoint.generation;
         self.verify_steady_state(&source, &checkpoint).await?;
-        self.steady_audit_generation = Some(checkpoint.generation);
-        self.steady_audit_cursor = 0;
         delete_publish_intent(&self.checkpoint_store, self.intent_revision)?;
+        let published_bytes = intent
+            .blocks
+            .iter()
+            .map(|block| block.encoded_len)
+            .fold(checkpoint.head_bytes.len() as u64, u64::saturating_add);
         self.intent_revision = None;
         self.checkpoint = Some(checkpoint.clone());
         self.intent = None;
@@ -7062,215 +5636,33 @@ impl Service {
                 .published_bytes_total
                 .saturating_add(published_bytes);
             state.metrics.last_publish_timestamp_seconds = published_at;
-            state.metrics.ipfs_pin_lag_seconds = pin_lag;
-            if matches!(&self.head_mode, HeadMode::Ipns { .. }) {
-                state.metrics.ipns_update_success_total =
-                    state.metrics.ipns_update_success_total.saturating_add(1);
-                state.metrics.last_ipns_update_timestamp_seconds = published_at;
-            }
         }
         self.publish_api_snapshot(&source, &checkpoint, true).await
     }
-    async fn ensure_published_objects<S: SourceChainView + ?Sized>(
-        &self,
-        source: &S,
-        head_ipfs_cid: &str,
-        head_bytes: &[u8],
-        published_blocks: &[PublishedBlockV1],
-    ) -> Result<(), GovernanceDagServiceError> {
-        self.ensure_published_object(
-            "governance-dag-head.to",
-            "Governance DAG head",
-            head_ipfs_cid,
-            head_bytes,
-        )
-        .await?;
-        for published in published_blocks {
-            let position = usize::try_from(published.sequence).map_err(|_| {
-                GovernanceDagServiceError::State(
-                    "published mirror sequence exceeds host limits".to_owned(),
-                )
-            })?;
-            let source_block = source.blocks().get(position).ok_or_else(|| {
-                GovernanceDagServiceError::State(
-                    "published mirror points outside its authenticated source prefix".to_owned(),
-                )
-            })?;
-            self.ensure_published_object(
-                &format!(
-                    "governance-dag-block-{:020}.to",
-                    source_block.block.sequence
-                ),
-                "Governance DAG block",
-                &published.ipfs_cid,
-                &source_block.bytes,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-    async fn ensure_published_object(
-        &self,
-        filename: &str,
-        label: &'static str,
-        cid: &str,
-        expected_bytes: &[u8],
-    ) -> Result<(), GovernanceDagServiceError> {
-        if self.verify_ipfs_object(cid, expected_bytes).await.is_ok() {
-            return Ok(());
-        }
-        let repaired = ipfs_add_verified(
-            &self.ipfs,
-            filename,
-            expected_bytes,
-            self.config.max_request_bytes,
-            self.config.max_response_bytes,
-        )
-        .await?;
-        if repaired != cid {
-            return Err(GovernanceDagServiceError::State(format!(
-                "repaired {label} produced a different content identifier"
-            )));
-        }
-        Ok(())
-    }
-    async fn verify_ipfs_object(
-        &self,
-        cid: &str,
-        expected_bytes: &[u8],
-    ) -> Result<(), GovernanceDagServiceError> {
-        ipfs_verify_pin(&self.ipfs, cid, self.config.max_response_bytes).await?;
-        let expected_len = u64::try_from(expected_bytes.len()).map_err(|_| {
-            GovernanceDagServiceError::State(
-                "Governance DAG object length exceeds host limits".to_owned(),
-            )
-        })?;
-        let readback = ipfs_cat(
-            &self.ipfs,
-            cid,
-            expected_len,
-            self.config.max_response_bytes,
-        )
-        .await?;
-        if readback != expected_bytes {
-            return Err(GovernanceDagServiceError::State(
-                "Governance DAG IPFS object readback drifted".to_owned(),
-            ));
-        }
-        Ok(())
-    }
+    /// Audit the public head and the served mirror against the checkpoint and source.
+    ///
+    /// `source` was read from disk and verified for this reconciliation, so the checkpoint match
+    /// covers the exact bytes of every block that the mirror serves.
     async fn verify_steady_state(
         &self,
         source: &SourceSnapshot,
         checkpoint: &CheckpointBodyV1,
     ) -> Result<(), GovernanceDagServiceError> {
-        let checkpoint_source = validate_checkpoint_against_source(Some(checkpoint), source)?
-            .ok_or_else(|| {
-                GovernanceDagServiceError::State(
-                    "validated checkpoint source prefix disappeared".to_owned(),
-                )
-            })?;
+        let checkpoint_source = validate_checkpoint_against_source(
+            Some(checkpoint),
+            source,
+            self.config.mirror_retention,
+        )?
+        .ok_or_else(|| {
+            GovernanceDagServiceError::State(
+                "validated checkpoint source prefix disappeared".to_owned(),
+            )
+        })?;
         let public = self.fetch_public_head().await?;
         require_public_matches_checkpoint(&public, checkpoint)?;
         if let PublicHead::Present { bytes, .. } = &public {
             validate_remote_head(bytes, source, &self.config)?;
         }
-        if matches!(public, PublicHead::Missing) {
-            return Err(GovernanceDagServiceError::Conflict(
-                "public head disappeared while verifying the checkpoint".to_owned(),
-            ));
-        }
-        // The checkpoint is the durable authority for these exact bytes. A
-        // missing pin or object after the public CAS is recoverable derived
-        // state, so deterministically restore it before exposing readiness.
-        self.ensure_published_objects(
-            &checkpoint_source,
-            &checkpoint.head_ipfs_cid,
-            &checkpoint.head_bytes,
-            &checkpoint.mirror_blocks,
-        )
-        .await?;
-        let _ = verify_or_recover_mirror_index_store(
-            &self.config,
-            &self.mirror_store,
-            checkpoint,
-            &checkpoint_source,
-        )?;
-        self.assert_durable_state_unchanged()?;
-        let public_readback = self.fetch_public_head().await?;
-        require_public_matches_checkpoint(&public_readback, checkpoint)?;
-        Ok(())
-    }
-    async fn verify_rotating_steady_state(
-        &mut self,
-        source: &SourceSnapshot,
-        checkpoint: &CheckpointBodyV1,
-    ) -> Result<(), GovernanceDagServiceError> {
-        let checkpoint_source = validate_checkpoint_against_source(Some(checkpoint), source)?
-            .ok_or_else(|| {
-                GovernanceDagServiceError::State(
-                    "validated checkpoint source prefix disappeared".to_owned(),
-                )
-            })?;
-        let public = self.fetch_public_head().await?;
-        require_public_matches_checkpoint(&public, checkpoint)?;
-        if let PublicHead::Present { bytes, .. } = &public {
-            validate_remote_head(bytes, source, &self.config)?;
-            self.ensure_published_object(
-                "governance-dag-head.to",
-                "Governance DAG head",
-                &checkpoint.head_ipfs_cid,
-                &checkpoint.head_bytes,
-            )
-            .await?;
-        } else {
-            return Err(GovernanceDagServiceError::Conflict(
-                "public head disappeared while auditing the checkpoint".to_owned(),
-            ));
-        }
-        let retained_len = checkpoint.mirror_blocks.len();
-        let mut audited_entries = 0_usize;
-        let mut audited_bytes = 0_u64;
-        let mut cursor = self.steady_audit_cursor % retained_len;
-        while audited_entries < retained_len
-            && audited_entries < STEADY_IPFS_AUDIT_MAX_ENTRIES_PER_POLL
-        {
-            let published = &checkpoint.mirror_blocks[cursor];
-            let next_bytes = audited_bytes
-                .checked_add(published.encoded_len)
-                .ok_or_else(|| {
-                    GovernanceDagServiceError::State(
-                        "steady Governance DAG audit byte count overflowed".to_owned(),
-                    )
-                })?;
-            if audited_entries > 0 && next_bytes > STEADY_IPFS_AUDIT_MAX_BYTES_PER_POLL {
-                break;
-            }
-            let position = usize::try_from(published.sequence).map_err(|_| {
-                GovernanceDagServiceError::State(
-                    "checkpoint mirror sequence exceeds host limits".to_owned(),
-                )
-            })?;
-            let source_block = checkpoint_source.blocks.get(position).ok_or_else(|| {
-                GovernanceDagServiceError::Conflict(
-                    "checkpoint mirror points outside the authenticated source".to_owned(),
-                )
-            })?;
-            self.ensure_published_object(
-                &format!(
-                    "governance-dag-block-{:020}.to",
-                    source_block.block.sequence
-                ),
-                "Governance DAG block",
-                &published.ipfs_cid,
-                &source_block.bytes,
-            )
-            .await?;
-            audited_entries += 1;
-            audited_bytes = next_bytes;
-            cursor = (cursor + 1) % retained_len;
-        }
-        self.steady_audit_cursor = cursor;
         let _ = verify_or_recover_mirror_index_store(
             &self.config,
             &self.mirror_store,
@@ -7366,6 +5758,7 @@ fn authenticated_source_prefix<'a>(
 fn validate_checkpoint_against_source<'a>(
     checkpoint: Option<&CheckpointBodyV1>,
     source: &'a SourceSnapshot,
+    retention: MirrorRetention,
 ) -> Result<Option<SourcePrefix<'a>>, GovernanceDagServiceError> {
     let Some(checkpoint) = checkpoint else {
         return Ok(None);
@@ -7378,13 +5771,6 @@ fn validate_checkpoint_against_source<'a>(
             "source chain rolled back behind the authenticated checkpoint".to_owned(),
         ));
     }
-    if canonical_ipfs_file_cid(&checkpoint.head_bytes).as_deref()
-        != Some(checkpoint.head_ipfs_cid.as_str())
-    {
-        return Err(GovernanceDagServiceError::Conflict(
-            "authenticated checkpoint IPFS CID does not match its exact head bytes".to_owned(),
-        ));
-    }
     let prefix = authenticated_source_prefix(
         source,
         &checkpoint.head_bytes,
@@ -7394,25 +5780,14 @@ fn validate_checkpoint_against_source<'a>(
         checkpoint.source_chain_blake3,
         "authenticated checkpoint",
     )?;
-    let retained_source = retained_source_suffix(&prefix)?;
+    let retained_source = retained_source_suffix(&prefix, retention)?;
     if checkpoint.mirror_blocks.len() != retained_source.len() {
         return Err(GovernanceDagServiceError::Conflict(
             "checkpoint mirror is not the exact version-1 retained source suffix".to_owned(),
         ));
     }
     for (published, source_block) in checkpoint.mirror_blocks.iter().zip(retained_source) {
-        let source_encoded_len = u64::try_from(source_block.bytes.len()).map_err(|_| {
-            GovernanceDagServiceError::State("source block length exceeds u64".to_owned())
-        })?;
-        if source_block.block.block_cid != published.governance_block_cid
-            || source_block.block.node.node_cid != published.governance_node_cid
-            || source_block.payload_kind != published.payload_kind
-            || source_block.block.timestamp != published.timestamp
-            || source_block.encoded_blake3 != published.encoded_blake3
-            || source_encoded_len != published.encoded_len
-            || canonical_ipfs_file_cid(&source_block.bytes).as_deref()
-                != Some(published.ipfs_cid.as_str())
-        {
+        if published_block_from_source(source_block)? != *published {
             return Err(GovernanceDagServiceError::Conflict(
                 "checkpoint mirror no longer matches the verified source chain".to_owned(),
             ));
@@ -7433,13 +5808,6 @@ fn validate_intent_against_source<'a>(
     if intent.target_block_count > source_block_count {
         return Err(GovernanceDagServiceError::Conflict(
             "source rolled back behind the durable publish intent".to_owned(),
-        ));
-    }
-    if intent.head_ipfs_cid.as_deref().is_some_and(|cid| {
-        canonical_ipfs_file_cid(&intent.target_head_bytes).as_deref() != Some(cid)
-    }) {
-        return Err(GovernanceDagServiceError::Conflict(
-            "durable publish-intent IPFS CID does not match its exact head bytes".to_owned(),
         ));
     }
     let prefix = authenticated_source_prefix(
@@ -7521,9 +5889,7 @@ fn validate_intent_against_source<'a>(
             )
         })?;
         if checkpoint.head_bytes_blake3 != intent.target_head_blake3
-            || intent.head_ipfs_cid.as_deref() != Some(checkpoint.head_ipfs_cid.as_str())
             || checkpoint.source_chain_blake3 != intent.target_source_chain_blake3
-            || intent.blocks.iter().any(|block| block.ipfs_cid.is_none())
             || intent
                 .blocks
                 .last()
@@ -7577,19 +5943,7 @@ fn validate_intent_against_source<'a>(
         let source_block = prefix.blocks.get(position).ok_or_else(|| {
             GovernanceDagServiceError::Conflict("intent block is absent from the source".to_owned())
         })?;
-        let source_encoded_len = u64::try_from(source_block.bytes.len()).map_err(|_| {
-            GovernanceDagServiceError::State("source block length exceeds u64".to_owned())
-        })?;
-        if source_block.block.block_cid != block.governance_block_cid
-            || source_block.block.node.node_cid != block.governance_node_cid
-            || source_block.payload_kind != block.payload_kind
-            || source_block.block.timestamp != block.timestamp
-            || source_block.encoded_blake3 != block.encoded_blake3
-            || source_encoded_len != block.encoded_len
-            || block.ipfs_cid.as_deref().is_some_and(|cid| {
-                canonical_ipfs_file_cid(&source_block.bytes).as_deref() != Some(cid)
-            })
-        {
+        if published_block_from_source(source_block)? != *block {
             return Err(GovernanceDagServiceError::Conflict(
                 "durable intent block no longer matches source bytes".to_owned(),
             ));
@@ -7616,18 +5970,14 @@ fn require_public_matches_checkpoint(
     }
 }
 type SourceSuffix<'a> = Result<Vec<&'a SourceBlock>, GovernanceDagServiceError>;
-fn retained_source_suffix<S: SourceChainView + ?Sized>(source: &S) -> SourceSuffix<'_> {
-    retained_source_suffix_with_limits(
-        source,
-        GOVERNANCE_DAG_MIRROR_MAX_ENTRIES_V1,
-        GOVERNANCE_DAG_MIRROR_MAX_BYTES_V1,
-    )
-}
-fn retained_source_suffix_with_limits<S: SourceChainView + ?Sized>(
+fn retained_source_suffix<S: SourceChainView + ?Sized>(
     source: &S,
-    max_entries: usize,
-    max_bytes: u64,
+    retention: MirrorRetention,
 ) -> SourceSuffix<'_> {
+    let MirrorRetention {
+        max_entries,
+        max_bytes,
+    } = retention;
     if max_entries == 0 || max_bytes == 0 {
         return Err(GovernanceDagServiceError::State(
             "mirror retention bounds must be non-zero".to_owned(),
@@ -7661,7 +6011,6 @@ fn retained_source_suffix_with_limits<S: SourceChainView + ?Sized>(
 }
 fn published_block_from_source(
     source: &SourceBlock,
-    ipfs_cid: String,
 ) -> Result<PublishedBlockV1, GovernanceDagServiceError> {
     Ok(PublishedBlockV1 {
         sequence: source.block.sequence,
@@ -7673,118 +6022,7 @@ fn published_block_from_source(
         encoded_len: u64::try_from(source.bytes.len()).map_err(|_| {
             GovernanceDagServiceError::State("source block length exceeds u64".to_owned())
         })?,
-        ipfs_cid,
     })
-}
-fn insert_published_block(
-    by_sequence: &mut BTreeMap<u64, PublishedBlockV1>,
-    block: PublishedBlockV1,
-) -> Result<(), GovernanceDagServiceError> {
-    if let Some(existing) = by_sequence.get(&block.sequence) {
-        if existing != &block {
-            return Err(GovernanceDagServiceError::State(
-                "conflicting authenticated IPFS mappings exist for one source sequence".to_owned(),
-            ));
-        }
-        return Ok(());
-    }
-    by_sequence.insert(block.sequence, block);
-    Ok(())
-}
-fn merge_published_blocks<S: SourceChainView + ?Sized>(
-    checkpoint: Option<&CheckpointBodyV1>,
-    intent: &PublishIntentBodyV1,
-    backfilled: &[PublishedBlockV1],
-    source: &S,
-) -> Result<Vec<PublishedBlockV1>, GovernanceDagServiceError> {
-    let mut by_sequence = published_blocks_by_sequence(checkpoint, intent)?;
-    for block in backfilled {
-        insert_published_block(&mut by_sequence, block.clone())?;
-    }
-    select_mirror_suffix(
-        &by_sequence,
-        source,
-        GOVERNANCE_DAG_MIRROR_MAX_ENTRIES_V1,
-        GOVERNANCE_DAG_MIRROR_MAX_BYTES_V1,
-    )
-}
-fn published_blocks_by_sequence(
-    checkpoint: Option<&CheckpointBodyV1>,
-    intent: &PublishIntentBodyV1,
-) -> Result<BTreeMap<u64, PublishedBlockV1>, GovernanceDagServiceError> {
-    let mut by_sequence = BTreeMap::<u64, PublishedBlockV1>::new();
-    if let Some(checkpoint) = checkpoint {
-        for block in &checkpoint.mirror_blocks {
-            insert_published_block(&mut by_sequence, block.clone())?;
-        }
-    }
-    for block in &intent.blocks {
-        let ipfs_cid = block.ipfs_cid.clone().ok_or_else(|| {
-            GovernanceDagServiceError::State(
-                "intent block was not pinned before checkpointing".to_owned(),
-            )
-        })?;
-        insert_published_block(
-            &mut by_sequence,
-            PublishedBlockV1 {
-                sequence: block.sequence,
-                governance_block_cid: block.governance_block_cid.clone(),
-                governance_node_cid: block.governance_node_cid.clone(),
-                payload_kind: block.payload_kind.clone(),
-                timestamp: block.timestamp,
-                encoded_blake3: block.encoded_blake3,
-                encoded_len: block.encoded_len,
-                ipfs_cid,
-            },
-        )?;
-    }
-    Ok(by_sequence)
-}
-fn select_mirror_suffix<S: SourceChainView + ?Sized>(
-    by_sequence: &BTreeMap<u64, PublishedBlockV1>,
-    source: &S,
-    max_entries: usize,
-    max_bytes: u64,
-) -> Result<Vec<PublishedBlockV1>, GovernanceDagServiceError> {
-    if max_entries == 0 || max_bytes == 0 {
-        return Err(GovernanceDagServiceError::State(
-            "mirror retention bounds must be non-zero".to_owned(),
-        ));
-    }
-    let mut retained_sequences = Vec::new();
-    let mut retained_bytes = 0_u64;
-    for source_block in source.blocks().iter().rev() {
-        if retained_sequences.len() == max_entries {
-            break;
-        }
-        let encoded_len = u64::try_from(source_block.bytes.len()).map_err(|_| {
-            GovernanceDagServiceError::State("source block length exceeds u64".to_owned())
-        })?;
-        let next = retained_bytes.checked_add(encoded_len).ok_or_else(|| {
-            GovernanceDagServiceError::State("mirror byte count overflow".to_owned())
-        })?;
-        if next > max_bytes {
-            if retained_sequences.is_empty() {
-                return Err(GovernanceDagServiceError::State(
-                    "the newest block alone exceeds the version-1 mirror byte ceiling".to_owned(),
-                ));
-            }
-            break;
-        }
-        retained_sequences.push(source_block.block.sequence);
-        retained_bytes = next;
-    }
-    retained_sequences.reverse();
-    retained_sequences
-        .into_iter()
-        .map(|sequence| {
-            by_sequence.get(&sequence).cloned().ok_or_else(|| {
-                GovernanceDagServiceError::State(
-                    "retained source suffix has no authenticated IPFS mapping".to_owned(),
-                )
-            })
-        })
-        .collect()
 }
 fn validate_block_prefix_archive_against_source<S: SourceChainView + ?Sized>(
     archive: &SignedBlockPrefixArchiveV1,
@@ -7835,13 +6073,7 @@ fn validate_block_prefix_archive_against_source<S: SourceChainView + ?Sized>(
             )
         })?;
         if source_block.bytes != entry.signed_block_bytes
-            || source_block.block.block_cid != entry.published.governance_block_cid
-            || source_block.block.node.node_cid != entry.published.governance_node_cid
-            || source_block.payload_kind != entry.published.payload_kind
-            || source_block.block.timestamp != entry.published.timestamp
-            || source_block.encoded_blake3 != entry.published.encoded_blake3
-            || u64::try_from(source_block.bytes.len()).unwrap_or(u64::MAX)
-                != entry.published.encoded_len
+            || published_block_from_source(source_block)? != entry.published
         {
             return Err(GovernanceDagServiceError::Conflict(
                 "block-prefix archive no longer matches the verified source".to_owned(),
@@ -7852,7 +6084,6 @@ fn validate_block_prefix_archive_against_source<S: SourceChainView + ?Sized>(
 }
 fn block_prefix_archive_entries<S: SourceChainView + ?Sized>(
     source: &S,
-    by_sequence: &BTreeMap<u64, PublishedBlockV1>,
     start_sequence: u64,
     end_sequence: u64,
 ) -> Result<Vec<SignedBlockPrefixArchiveEntryV1>, GovernanceDagServiceError> {
@@ -7877,13 +6108,8 @@ fn block_prefix_archive_entries<S: SourceChainView + ?Sized>(
                     "block-prefix archive source range is incomplete".to_owned(),
                 )
             })?;
-            let published = by_sequence.get(&sequence).cloned().ok_or_else(|| {
-                GovernanceDagServiceError::State(
-                    "would-be-pruned block has no authenticated IPFS mapping".to_owned(),
-                )
-            })?;
             Ok(SignedBlockPrefixArchiveEntryV1 {
-                published,
+                published: published_block_from_source(source_block)?,
                 signed_block_bytes: source_block.bytes.clone(),
             })
         })
@@ -7891,13 +6117,11 @@ fn block_prefix_archive_entries<S: SourceChainView + ?Sized>(
 }
 fn estimated_block_prefix_archive_entry_bytes(
     source_block: &SourceBlock,
-    published: &PublishedBlockV1,
 ) -> Result<usize, GovernanceDagServiceError> {
     source_block
         .bytes
         .len()
-        .checked_add(published.payload_kind.len())
-        .and_then(|size| size.checked_add(published.ipfs_cid.len()))
+        .checked_add(source_block.payload_kind.len())
         .and_then(|size| size.checked_add(1024))
         .ok_or_else(|| {
             GovernanceDagServiceError::State(
@@ -7910,7 +6134,6 @@ fn mirror_index_value<S: SourceChainView + ?Sized>(
     blocks: &[PublishedBlockV1],
     archive_head: &BlockPrefixArchiveHeadV1,
     generation: u64,
-    head_ipfs_cid: &str,
     published_at: u64,
 ) -> Result<JsonValue, GovernanceDagServiceError> {
     if blocks.is_empty() {
@@ -7965,7 +6188,6 @@ fn mirror_index_value<S: SourceChainView + ?Sized>(
         value.insert("node_cid_hex".into(), JsonValue::from(node_cid_hex));
         value.insert("blake3".into(), JsonValue::from(digest_hex));
         value.insert("encoded_len".into(), JsonValue::from(block.encoded_len));
-        value.insert("ipfs_cid".into(), JsonValue::from(block.ipfs_cid.clone()));
         value.insert(
             "submission_publisher_account_digest_hex".into(),
             source_block
@@ -8005,7 +6227,6 @@ fn mirror_index_value<S: SourceChainView + ?Sized>(
         "generated_at".into(),
         JsonValue::from(source.head().generated_at),
     );
-    head.insert("ipfs_cid".into(), JsonValue::from(head_ipfs_cid));
     head.insert(
         "blake3".into(),
         JsonValue::from(hex::encode(blake3_array(source.head_bytes()))),
@@ -8024,14 +6245,6 @@ fn mirror_index_value<S: SourceChainView + ?Sized>(
         "blake3".into(),
         if archive_head.generation != 0 {
             JsonValue::from(hex::encode(archive_head.digest))
-        } else {
-            JsonValue::Null
-        },
-    );
-    archive.insert(
-        "ipfs_cid".into(),
-        if archive_head.generation != 0 {
-            JsonValue::from(archive_head.ipfs_cid.clone())
         } else {
             JsonValue::Null
         },
@@ -8176,7 +6389,6 @@ fn verify_or_recover_mirror_index_store<S: SourceChainView + ?Sized>(
         &checkpoint.mirror_blocks,
         &checkpoint.archive_head,
         checkpoint.generation,
-        &checkpoint.head_ipfs_cid,
         checkpoint.published_at_unix,
     )?;
     let bytes = json::to_json_pretty(&mirror)
@@ -8206,6 +6418,14 @@ fn service_router(state: ServiceApiState) -> Router {
         .route(
             "/v1/sorafs/governance/dag/blocks/{block_cid_hex}",
             get(block_handler),
+        )
+        .route(
+            "/v1/sorafs/governance/dag/blocks/{block_cid_hex}/bytes",
+            get(block_bytes_handler),
+        )
+        .route(
+            "/v1/sorafs/governance/dag/archives/{archive_blake3_hex}",
+            get(archive_handler),
         )
         .route(
             "/v1/sorafs/governance/dag/nodes/{node_cid_hex}",
@@ -8273,23 +6493,16 @@ async fn metrics_response(state: &ApiState) -> Response {
     let metrics = snapshot.metrics.clone();
     let mut body = format!(
         "# TYPE sorafs_governance_dag_publish_total counter\n\
-sorafs_governance_dag_publish_total{{sink=\"ipfs\",result=\"success\"}} {}\n\
-sorafs_governance_dag_publish_total{{sink=\"ipfs\",result=\"failure\"}} {}\n\
+sorafs_governance_dag_publish_total{{sink=\"mirror\",result=\"success\"}} {}\n\
+sorafs_governance_dag_publish_total{{sink=\"mirror\",result=\"failure\"}} {}\n\
 # TYPE sorafs_governance_dag_published_bytes_total counter\n\
-sorafs_governance_dag_published_bytes_total{{sink=\"ipfs\"}} {}\n\
+sorafs_governance_dag_published_bytes_total{{sink=\"mirror\"}} {}\n\
 # TYPE sorafs_governance_dag_last_publish_timestamp_seconds gauge\n\
 sorafs_governance_dag_last_publish_timestamp_seconds{{sink=\"public\"}} {}\n\
 # TYPE sorafs_governance_dag_backlog gauge\n\
-sorafs_governance_dag_backlog{{sink=\"ipfs\"}} {}\n\
+sorafs_governance_dag_backlog{{sink=\"mirror\"}} {}\n\
 # TYPE sorafs_governance_dag_head_age_seconds gauge\n\
 sorafs_governance_dag_head_age_seconds{{sink=\"public\"}} {}\n\
-# TYPE sorafs_governance_dag_ipfs_pin_lag_seconds gauge\n\
-sorafs_governance_dag_ipfs_pin_lag_seconds {}\n\
-# TYPE sorafs_governance_dag_ipns_update_total counter\n\
-sorafs_governance_dag_ipns_update_total{{result=\"success\"}} {}\n\
-sorafs_governance_dag_ipns_update_total{{result=\"failure\"}} {}\n\
-# TYPE sorafs_governance_dag_last_ipns_update_timestamp_seconds gauge\n\
-sorafs_governance_dag_last_ipns_update_timestamp_seconds {}\n\
 # TYPE sorafs_governance_dag_validation_failure_total counter\n\
 sorafs_governance_dag_validation_failure_total {}\n\
 # TYPE sorafs_governance_dag_mirror_drift gauge\n\
@@ -8300,10 +6513,6 @@ sorafs_governance_dag_mirror_drift {}\n",
         metrics.last_publish_timestamp_seconds,
         metrics.backlog,
         metrics.head_age_seconds,
-        metrics.ipfs_pin_lag_seconds,
-        metrics.ipns_update_success_total,
-        metrics.ipns_update_failure_total,
-        metrics.last_ipns_update_timestamp_seconds,
         metrics.validation_failure_total,
         metrics.mirror_drift,
     );
@@ -8422,6 +6631,81 @@ async fn block_handler(
 ) -> Response {
     lookup_handler(state, headers, cid, "block_cid_hex", "block").await
 }
+/// Serve the exact signed bytes of one retained block.
+async fn block_bytes_handler(
+    State(state): State<ServiceApiState>,
+    headers: HeaderMap,
+    AxumPath(cid): AxumPath<String>,
+) -> Response {
+    let Ok(cid) = decode_fixed_hex::<32>(&cid, "block CID") else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "lookup CID must be lowercase 32-byte hex",
+        );
+    };
+    let snapshot = match authenticated_mirror_snapshot(&state).await {
+        Ok(snapshot) => snapshot,
+        Err((status, message)) => return json_error(status, message),
+    };
+    let Some(block) = snapshot
+        .checkpoint()
+        .mirror_blocks
+        .iter()
+        .find(|block| block.governance_block_cid == cid)
+        .cloned()
+    else {
+        return json_error(StatusCode::NOT_FOUND, "governance DAG lookup was not found");
+    };
+    let reader = state.mirror_reader.clone();
+    stored_object_response(block.encoded_blake3, &headers, move || {
+        reader.read_block_bytes(&block).map(Some)
+    })
+    .await
+}
+/// Serve one stored pruned-prefix archive by its BLAKE3 digest.
+async fn archive_handler(
+    State(state): State<ServiceApiState>,
+    headers: HeaderMap,
+    AxumPath(digest): AxumPath<String>,
+) -> Response {
+    let Ok(digest) = decode_fixed_hex::<32>(&digest, "archive digest") else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "archive digest must be lowercase 32-byte hex",
+        );
+    };
+    if let Err((status, message)) = authenticated_mirror_snapshot(&state).await {
+        return json_error(status, message);
+    }
+    let reader = state.mirror_reader.clone();
+    stored_object_response(digest, &headers, move || {
+        load_block_prefix_archive(&reader.state_root_guard, digest)
+    })
+    .await
+}
+async fn stored_object_response<F>(
+    digest: [u8; 32],
+    request_headers: &HeaderMap,
+    read: F,
+) -> Response
+where
+    F: FnOnce() -> Result<Option<Vec<u8>>, GovernanceDagServiceError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(Some(bytes))) => tagged_response(
+            StatusCode::OK,
+            "application/vnd.iroha.norito",
+            digest,
+            bytes,
+            request_headers,
+        ),
+        Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "governance DAG object was not found"),
+        Ok(Err(_)) | Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored governance DAG object failed verification",
+        ),
+    }
+}
 async fn node_handler(
     State(state): State<ServiceApiState>,
     headers: HeaderMap,
@@ -8533,10 +6817,6 @@ async fn checkpoint_handler(State(state): State<ServiceApiState>, headers: Heade
         JsonValue::from(checkpoint.block_count),
     );
     value.insert(
-        "head_ipfs_cid".into(),
-        JsonValue::from(checkpoint.head_ipfs_cid.clone()),
-    );
-    value.insert(
         "head_blake3_hex".into(),
         JsonValue::from(hex::encode(checkpoint.head_bytes_blake3)),
     );
@@ -8556,14 +6836,6 @@ async fn checkpoint_handler(State(state): State<ServiceApiState>, headers: Heade
         "archive_blake3_hex".into(),
         if checkpoint.archive_head.generation != 0 {
             JsonValue::from(hex::encode(checkpoint.archive_head.digest))
-        } else {
-            JsonValue::Null
-        },
-    );
-    value.insert(
-        "archive_ipfs_cid".into(),
-        if checkpoint.archive_head.generation != 0 {
-            JsonValue::from(checkpoint.archive_head.ipfs_cid.clone())
         } else {
             JsonValue::Null
         },
@@ -8592,7 +6864,24 @@ fn json_response(status: StatusCode, value: JsonValue, request_headers: &HeaderM
             return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let etag = format!("\"{}\"", hex::encode(blake3_array(body.as_bytes())));
+    let body = body.into_bytes();
+    tagged_response(
+        status,
+        "application/json",
+        blake3_array(&body),
+        body,
+        request_headers,
+    )
+}
+/// Build a response whose entity tag is the BLAKE3 digest of its body.
+fn tagged_response(
+    status: StatusCode,
+    content_type: &'static str,
+    digest: [u8; 32],
+    body: Vec<u8>,
+    request_headers: &HeaderMap,
+) -> Response {
+    let etag = format!("\"{}\"", hex::encode(digest));
     let etag_header = match HeaderValue::from_str(&etag) {
         Ok(value) => value,
         Err(_) => return empty_response(StatusCode::INTERNAL_SERVER_ERROR),
@@ -8608,10 +6897,9 @@ fn json_response(status: StatusCode, value: JsonValue, request_headers: &HeaderM
     }
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     response.headers_mut().insert(header::ETAG, etag_header);
     response
 }
@@ -8627,5 +6915,5 @@ mod tests {
     include!("governance_service/tests/archive_and_replay.rs");
     include!("governance_service/tests/authenticated_receivers_and_startup.rs");
     include!("governance_service/tests/publication_and_mirror.rs");
-    include!("governance_service/tests/restart_and_live_kubo.rs");
+    include!("governance_service/tests/restart_and_recovery.rs");
 }

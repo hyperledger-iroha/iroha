@@ -235,3 +235,37 @@ fn native_binding_zipper_append_refusal_and_unwind_keep_both_original_chains_sou
         "unwinding retires both actual zipper chains and controls"
     );
 }
+
+/// A binding whose metadata node was refused is retained outside both chains.
+/// A later pass must not group its transaction, with or without its completion.
+#[test]
+fn a_skipped_range_never_hides_an_unfinished_append() {
+    let inputs: Vec<_> = (0..2).map(input).collect();
+    let pool = AllocationBudget::new(1 << 20);
+    let original = BindingPreparations::try_new(&pool).unwrap();
+    let mut run = original.run(&pool).unwrap();
+    read(&run.transaction(), &inputs[0], true, &pool).unwrap();
+    let (refused, actual) = crate::test_allocations::refuse_layout_occurrence_during(
+        std::alloc::Layout::array::<Entry>(1).unwrap(),
+        0,
+        || read(&run.transaction(), &inputs[1], true, &pool),
+    );
+    assert!(actual && matches!(refused, Err(ExecutionAttemptError::Deferred(_))));
+    assert!(original.0.lock().unwrap().pending_append.is_some());
+    for complete in [false, true] {
+        if complete {
+            original.prepare_captured(&pool).unwrap();
+            assert!(original.0.lock().unwrap().pending_append.is_none());
+        }
+        let mut retry = original.run(&pool).unwrap();
+        read(&retry.transaction(), &inputs[0], true, &pool).unwrap();
+        assert!(retry.skip_unbound(1).is_err());
+    }
+    let mut retry = original.run(&pool).unwrap();
+    for input in &inputs {
+        assert_eq!(
+            read(&retry.transaction(), input, true, &pool).unwrap(),
+            Some(input.value.uid)
+        );
+    }
+}

@@ -45,8 +45,8 @@ pub struct AcceptArgs {
 /// Exact replay-protected endorsement selected by the panel member.
 #[derive(clap::Args, Debug)]
 pub struct EndorseArgs {
-    /// External network: ethereum-mainnet, bsc-mainnet, ton-mainnet, ton-testnet or
-    /// ton-testnet-kusd.
+    /// External network: ethereum-mainnet, bsc-mainnet, ton-mainnet, ton-testnet,
+    /// ton-testnet-kusd or solana-mainnet.
     #[arg(long)]
     pub network: String,
     /// Primary or backup panel identity, as 32-byte hexadecimal.

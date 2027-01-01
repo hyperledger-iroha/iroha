@@ -22,6 +22,28 @@ from sumeragi_driver_refinement import sources as driver_sources, wiring_anchors
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
 
+# A worker may stop issuing rows. Only the ordered consumer can return a verdict.
+ORDERED_ROWS = (
+    "fn ordered_rows<", "trait RowOutcome {", "impl RowOutcome for Hash32 {",
+    "impl RowOutcome for Result<(), AvailabilityError> {",
+)
+
+# The author, receiver and chain interpret the same payload hash. Cover both
+# native overrides, the driver's forwarding implementation and the cold path.
+PAYLOAD_PREIMAGE = ("pub const TAG_PAY:", "pub fn payload_hash(")
+PAYLOAD_HASH = {
+    "crypto": ("fn hash_payload(",),
+    "bytes/shared": (
+        "const DIGEST_SLOTS:", "enum Owner<const SLOTS: usize> {",
+        "impl<D: SharedDomain> ByteSequence<SharedBytes<D>> {",
+        "impl crate::availability::PayloadBytes {", "impl<D> Clone for SharedBytes<D> {",
+        "impl<D: SharedDomain> ByteStorage for SharedBytes<D> {",
+    ),
+    "crates/iroha_core/src/sumeragi/crypto.rs": ("fn hash_payload(", "fn hash_chunks("),
+    "crates/iroha_core/src/sumeragi/crypto/funded.rs": ("fn hash_payload(", "fn hash_chunks("),
+    "crates/iroha_core/src/sumeragi/driver/mod.rs": ("fn hash_payload(", "fn hash_chunks("),
+}
+
 # Each group names a reviewed model and the code supplying its concrete inputs
 # and rules. The same handler can discharge obligations for several models.
 MODELS = {
@@ -72,6 +94,20 @@ MODELS = {
         "machine/timers": ("fn rebroadcast(",),
     },
     "Sumeragi.KuraAppend": {
+        "crates/iroha_core/src/block/valid/stateless_cache.rs": ("fn covering_suffix<", "fn refresh<"),
+        # StoredTranscript.Spans and the typed encoders behind the two result projections.
+        "crates/iroha_data_model/src/block/payload.rs": ("pub struct BlockResult {",),
+        "crates/iroha_data_model/src/fastpq.rs": (
+            "pub struct TransferTranscript {", "pub struct TransferDeltaTranscript {",
+            "pub struct TransferSmtWitness {", "pub struct TransferTranscriptBundle {",
+        ),
+        "crates/iroha_data_model/src/isi/mod.rs": ("pub(crate) fn read_aos_field<",),
+        "crates/iroha_data_model/src/account.rs": ("impl norito::SerializePayload for AccountId {",),
+        "crates/iroha_data_model/src/account/commitment.rs": ("pub const ACCOUNT_ID_LEN:",),
+        "crates/iroha_data_model/src/asset/id.rs": ("impl SerializePayload for AssetDefinitionId {",),
+        "crates/iroha_crypto/src/hash.rs": ("pub const LENGTH:", "impl norito::core::SerializePayload for Hash {"),
+        "crates/iroha_primitives/src/bigint.rs": ("pub fn twos_byte_len(",),
+        "crates/iroha_primitives/src/numeric.rs": ("impl SerializePayload for Quantity {",),
         "crates/iroha_core/src/block.rs": (
             "pub struct ValidBlock {", "impl Clone for ValidBlock {",
             "fn validate_with_profile<'state>(", "fn execute_and_record_canonical_outputs_in_context(",
@@ -98,6 +134,7 @@ MODELS = {
         "crypto": ("pub trait AvailabilityWorkers: Crypto + Sync {", "fn availability_workers("),
         "crates/iroha_core/src/sumeragi/crypto.rs": (
             "fn with_availability_pool(", "fn can_fan_out(", "fn visit_rows(",
+            "fn visit_rows_beside(",
             "impl AvailabilityWorkers for BlsCrypto {",
             "fn availability_workers(", "fn verify_individual(", "fn verify(&self, pk:",
         ),
@@ -109,7 +146,9 @@ MODELS = {
         "availability": ("fn validate(", "fn shape(", "fn codec_shape("),
         "availability/artifact": (
             "fn content_end(", "fn unsigned_content(", "fn content_digest(", "fn row_digest(",
-            "fn ordered_rows<", "fn statement(", "fn verify_availability<", "fn verify_manifest<",
+            *ORDERED_ROWS, "fn statement(", "fn verify_table<", "fn verify_availability<",
+            "fn verify_availability_with_payload<", "fn verify_manifest<",
+            "fn verify_manifest_with_payload<", "impl HashedPayload<'_> {",
             "impl VerifiedAvailability<'_> {", "impl VerifiedManifest<'_> {",
         ),
         "availability/artifact/acquisition": ("fn prepare(", "fn push(", "fn reconstruct(", "fn complete("),
@@ -357,11 +396,15 @@ MODELS = {
         ),
     },
     "Sumeragi.AvailabilityReturn": {
+        **PAYLOAD_HASH,
+        "preimage": PAYLOAD_PREIMAGE,
         "crates/iroha_primitives/src/erasure/rs16/compact.rs": (
             "fn chunk_range(", "fn row_bytes(", "fn stripe_range(", "fn reconstruct_with_backend(",
         ),
         "crates/iroha_sumeragi/src/availability/artifact/custody.rs": ("fn reconstruct(",),
-        "crates/iroha_sumeragi/src/availability/artifact.rs": ("fn check_payload(",),
+        "crates/iroha_sumeragi/src/availability/artifact.rs": (
+            *ORDERED_ROWS, "fn check_codeword(", "fn check_payload(", "impl HashedPayload<'_> {",
+        ),
     },
     "Sumeragi.AvailabilityFieldDecoder": {
         "crates/iroha_primitives/src/erasure/rs16.rs": ("fn interpolation_row(",),
@@ -410,16 +453,23 @@ MODELS = {
         ),
     },
     "Sumeragi.AvailabilityCustody": {
+        **PAYLOAD_HASH,
+        "preimage": PAYLOAD_PREIMAGE,
         "machine/propose": ("fn request_authoring(", "fn on_payload_authored("),
         "topology": ("fn skipped_leader_keys(", "fn skipped_leaders("),
         "availability/artifact/author": ("fn prepare(", "fn complete("),
         "availability/artifact/custody": ("fn check_header(", "fn prepare(", "fn complete("),
-        "availability/artifact": ("fn ordered_rows<", "fn verify_manifest<", "fn check_payload(", "fn check_codeword("),
+        "availability/artifact": (
+            *ORDERED_ROWS, "fn verify_manifest<", "fn verify_manifest_with_payload<",
+            "fn check_payload(", "impl HashedPayload<'_> {", "fn check_codeword(",
+        ),
         "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
         "crates/iroha_core/src/sumeragi/availability_schedule.rs": ("fn resolve_source(",),
     },
     "Sumeragi.AvailabilityLiveness": {
-        "availability/artifact": ("fn ordered_rows<",),
+        **PAYLOAD_HASH,
+        "preimage": PAYLOAD_PREIMAGE,
+        "availability/artifact": ORDERED_ROWS,
         "availability/artifact/acquisition": (
             "fn is_local_refusal(", "fn push(", "fn complete(", "fn reconstruct(",
         ),
@@ -496,6 +546,7 @@ MODELS = {
         "preimage": ("fn vote_preimage(", "fn tmo_preimage("),
     },
     "Sumeragi.Chain": {
+        **PAYLOAD_HASH,
         "message": ("fn parent_defect(", "fn header_defect("),
         "machine/proposal": (
             "fn check_parent(", "fn check_header(", "fn on_proposal(", "fn on_executed(",
@@ -503,11 +554,14 @@ MODELS = {
         ),
         "machine/sync": ("fn wanted_body_hash(", "fn on_body("),
         "machine/votes": ("fn record_vote(",),
-        "availability/artifact": ("fn ordered_rows<", "fn verify_manifest<", "fn verify_availability<", "fn check_payload("),
+        "availability/artifact": (
+            *ORDERED_ROWS, "fn verify_manifest<", "fn verify_availability<", "fn verify_table<",
+            "fn check_payload(", "impl HashedPayload<'_> {",
+        ),
         "availability/artifact/custody": ("fn reconstruct(", "fn check_header("),
         "availability/artifact/author": ("fn prepare(",),
         "machine/round": ("fn commit_height(", "fn install_commit(", "fn applied_config_updates("),
-        "preimage": ("fn block_hash_preimage(",),
+        "preimage": ("fn block_hash_preimage(", *PAYLOAD_PREIMAGE),
     },
     "Sumeragi.ChainGrowth": {
         "machine/round": (
@@ -516,6 +570,7 @@ MODELS = {
         ),
     },
     "Sumeragi.LaneSafety": {
+        "crates/iroha_core/src/tx.rs": ("fn regate(",),
         "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
             "fn merge_window_closed(",
             "fn load(", "fn expand_from_view<", "fn own_input_covered(",
@@ -584,8 +639,14 @@ MODELS = {
         "pacemaker": (
             "fn view_timeout(t_base:", "fn level_cap(t_base:", "fn uncapped_timeouts(",
             "const MAX_VIEW_TIMEOUT:", "fn effective_t_max(", "fn level(&self, view:",
-            "fn timeout_at(&self, level:",
+            "fn timeout_at(&self, level:", "const BUILD_GUARD_DEN:", "fn median(", "fn ewma(",
+            "fn pace(", "fn lead(", "fn propose_time(", "fn aim(", "fn begin_build(",
+            "fn exclude_wait(", "fn record_leader_commit(", "fn record_commit_latency(",
+            "fn on_commit(",
         ),
+        "machine/round": ("fn record_pacing(", "fn commit_height("),
+        "machine/propose": ("fn aim_proposal(", "fn exclude_build_wait(", "fn request_build(",
+                            "fn on_payload_built(", "fn propose("),
     },
     # The model takes authenticated offers, binding cells, degree-bounded
     # interpolation and eventual honest delivery as explicit hypotheses.
@@ -759,7 +820,7 @@ MODELS = {
         "types": ("pub struct Hash32(", "pub struct EpochId {", "pub struct EpochConfig {"),
     },
     "Sumeragi.CompiledOwnProposal": {
-        "machine/propose": ("fn leader_eligible(", "fn propose(", "fn request_build(",
+        "machine/propose": ("fn leader_eligible(", "fn propose(", "fn aim_proposal(", "fn request_build(",
                             "fn request_authoring(", "fn on_payload_authored(", "fn propose_block(",
                             "fn send_proposal(", "fn resend_recorded_proposal(", "fn try_repropose("),
         "machine/proposal": ("fn accept_proposal(", "fn put_body("),
@@ -812,7 +873,7 @@ MODELS = {
         "machine/mod": ("fn n(&self) -> usize {",),
     },
     "Sumeragi.CompiledBuildState": {
-        "machine/propose": ("fn request_build(", "fn build_tick(", "fn on_payload_built(",
+        "machine/propose": ("fn aim_proposal(", "fn request_build(", "fn build_tick(", "fn on_payload_built(",
                             "fn wait_for_work(", "fn on_control_witness_built(",
                             "fn on_payload_authored(",
                             "fn on_payload_ready(", "fn propose_block("),

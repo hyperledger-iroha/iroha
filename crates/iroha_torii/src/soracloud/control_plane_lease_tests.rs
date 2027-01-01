@@ -265,7 +265,7 @@ fn service_config_needs_a_manager_or_a_grant_for_that_service() {
     let account = AccountId::new(checked_test_keypair(0x31).public_key().clone());
     let service: Name = "web_portal".parse().expect("service name");
     let other: Name = "other_service".parse().expect("service name");
-    let manager = Permission::new("CanManageSoracloud".into(), Json::new(()));
+    let manager = soracloud_manager_permission();
     for (permission, with_delegation, without_delegation) in [
         (None, false, false),
         (Some(Operation::Config.token(&other)), false, false),
@@ -293,6 +293,120 @@ fn service_config_needs_a_manager_or_a_grant_for_that_service() {
             may_read_service_config(&world.view(), &account, &service),
             with_delegation,
             "{permission:?}"
+        );
+    }
+}
+
+#[test]
+fn service_secrets_need_a_manager_or_a_grant_for_that_service() {
+    use iroha_core::runtime::soracloud_service_permission::{Operation, activate_for_testing};
+    use iroha_data_model::Registrable as _;
+
+    let account = AccountId::new(checked_test_keypair(0x31).public_key().clone());
+    let service: Name = "web_portal".parse().expect("service name");
+    let other: Name = "other_service".parse().expect("service name");
+    for (permission, with_delegation, without_delegation) in [
+        (None, false, false),
+        (Some(Operation::Secret.token(&other)), false, false),
+        (Some(Operation::Config.token(&service)), false, false),
+        (Some(Operation::State.token(&service)), false, false),
+        (Some(Operation::Secret.token(&service)), true, false),
+        (Some(Operation::Release.token(&service)), true, false),
+        (Some(soracloud_manager_permission()), true, true),
+    ] {
+        let mut world =
+            iroha_core::state::World::with([], [Account::new(account.clone()).build(&account)], []);
+        if let Some(permission) = permission.clone() {
+            world.account_permissions_mut_for_testing().insert(
+                account.clone(),
+                std::collections::BTreeSet::from([permission]),
+            );
+        }
+        // Governance installs the delegated permission. Until then a token has no meaning.
+        assert_eq!(
+            may_read_service_secrets(&world.view(), &account, &service),
+            without_delegation,
+            "{permission:?}"
+        );
+        activate_for_testing(&world).expect("activate the delegated permission");
+        assert_eq!(
+            may_read_service_secrets(&world.view(), &account, &service),
+            with_delegation,
+            "{permission:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_soracloud_manager_reads_agents_health_and_secrets() {
+    let remote = axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 20], 0)));
+    // Nothing is deployed. A manager learns that a named resource is absent, and any other
+    // signed account gets the same refusal as for one that exists.
+    for (manages, expected) in [
+        (false, [StatusCode::FORBIDDEN; 5]),
+        (
+            true,
+            [
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+            ],
+        ),
+    ] {
+        let (app, caller) = app_with_soracloud_reader(manages);
+        let apartments = handle_agent_status(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(AgentStatusQuery::default()),
+        )
+        .await;
+        let mailbox = handle_agent_mailbox_status(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(AgentMailboxStatusQuery {
+                apartment_name: "ops_agent".to_owned(),
+            }),
+        )
+        .await;
+        let autonomy = handle_agent_autonomy_status(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(AgentAutonomyStatusQuery {
+                apartment_name: "ops_agent".to_owned(),
+            }),
+        )
+        .await;
+        let health = handle_health_compliance_report(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(HealthComplianceReportQuery::default()),
+        )
+        .await;
+        let secrets = handle_service_secret_status(
+            State(app),
+            HeaderMap::new(),
+            remote,
+            caller,
+            NoritoQuery(ServiceSecretStatusQuery {
+                service_name: "web_portal".to_owned(),
+                secret_name: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            [&apartments, &mailbox, &autonomy, &health, &secrets].map(|response| response.status()),
+            expected,
+            "manages Soracloud: {manages}"
         );
     }
 }
@@ -500,4 +614,113 @@ fn control_plane_snapshot_serializes_authoritative_lease_accounting() {
         norito::json::from_slice(&wire).expect("decode reserved slots");
     assert_eq!(decoded.inrou_placement, Some(placement));
     assert!(decoded.inrou_readiness.is_none());
+}
+
+#[tokio::test]
+async fn status_shows_sensitive_fields_only_to_a_soracloud_manager() {
+    use http_body_util::BodyExt as _;
+    use iroha_data_model::soracloud::{SoraServiceConfigMutationV1, SoraServiceSecretMutationV1};
+
+    let mut bundle = fixture_bundle("1.0.0");
+    bundle.container.required_secret_names = vec!["db/required-password".to_owned()];
+    bundle.service.container.manifest_hash = bundle.container_manifest_hash();
+    let service_name = bundle.service.service_name.clone();
+
+    let deploy = fixture_service_deploy_audit_event(&bundle);
+    let event = |sequence, action| {
+        let mut event = deploy.clone();
+        event.sequence = sequence;
+        event.block_height = sequence;
+        event.block_timestamp_ms = sequence;
+        event.action = action;
+        event
+    };
+    let mut config = event(2, SoraServiceLifecycleActionV1::ConfigMutation);
+    let value = norito::json!("midnight-blue");
+    config.config_mutations = vec![SoraServiceConfigMutationV1::Upsert(
+        SoraServiceConfigEntryV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_CONFIG_ENTRY_VERSION_V1,
+            config_name: "ui/theme".to_owned(),
+            value_hash: Hash::new(norito::json::to_vec(&value).expect("config value encodes")),
+            value_json: Json::from(value),
+            last_update_sequence: 2,
+        },
+    )];
+    let mut secret = event(3, SoraServiceLifecycleActionV1::SecretMutation);
+    secret.secret_mutations = vec![SoraServiceSecretMutationV1::Delete(
+        "db/retired-password".to_owned(),
+    )];
+    let policy = fixture_decryption_authority_policy();
+    let mut decryption = event(4, SoraServiceLifecycleActionV1::DecryptionRequest);
+    decryption.governance_tx_hash = Some(Hash::new(b"governed-decryption"));
+    decryption.binding_name = Some("patient_records".parse().expect("binding name"));
+    decryption.state_key = Some("/state/health/patient-2".to_owned());
+    decryption.policy_name = Some(policy.policy_name.clone());
+    decryption.policy_snapshot_hash = Some(Hash::new(Encode::encode(&policy)));
+    decryption.jurisdiction_tag = Some(policy.jurisdiction_tag);
+    decryption.break_glass = Some(true);
+    decryption.break_glass_reason = Some("ward lost its key".to_owned());
+
+    for manages in [false, true] {
+        let (mut world, caller) = world_with_soracloud_reader(manages);
+        install_fixture_service(&mut world, &bundle, &service_name);
+        for event in [&deploy, &config, &secret, &decryption] {
+            event.validate().expect("the ledger accepts the event");
+            world
+                .soracloud_service_audit_events_mut_for_testing()
+                .insert(event.sequence, event.clone());
+        }
+        let response = crate::handler_soracloud_status(
+            State(crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(world)),
+            HeaderMap::new(),
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 20], 0))),
+            caller,
+            None,
+        )
+        .await
+        .expect("any signed account reads the status");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("status body")
+            .to_bytes();
+        let text = std::str::from_utf8(&body).expect("status is text");
+        for sensitive in [
+            "midnight-blue",
+            "ui/theme",
+            "db/required-password",
+            "db/retired-password",
+            "/state/health/patient-2",
+            "ward lost its key",
+        ] {
+            assert_eq!(
+                text.contains(sensitive),
+                manages,
+                "`{sensitive}` shown to an account that manages Soracloud: {manages}"
+            );
+        }
+
+        let status: norito::json::Value = norito::json::from_slice(&body).expect("status JSON");
+        let control_plane = &status["control_plane"];
+        assert_eq!(
+            control_plane["sensitive_fields_hidden"].as_bool(),
+            Some(!manages)
+        );
+        // The rest stays open to every signed account.
+        assert_eq!(
+            control_plane["service_errors"].as_array().map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(control_plane["audit_event_count"].as_u64(), Some(4));
+        assert_eq!(
+            control_plane["services"][0]["service_name"].as_str(),
+            Some(service_name.as_ref())
+        );
+        let latest = &control_plane["recent_audit_events"][0];
+        assert_eq!(latest["sequence"].as_u64(), Some(4));
+        assert_eq!(latest["binding_name"].as_str(), Some("patient_records"));
+        assert_eq!(latest["break_glass"].as_bool(), Some(true));
+    }
 }

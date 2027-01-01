@@ -3106,6 +3106,10 @@ fn canonical_identities_equal_their_independent_derivations() {
         assert!(identities.envelope_len > payload_len);
         assert_eq!(identities.entrypoint.hash(), signed.hash_as_entrypoint());
         assert!(identities.entrypoint.is_of(&cold));
+        let (intent, message) = cold.prepare_signed_intent().expect("derive intent");
+        assert_eq!(message, HashOf::new(signed.payload()));
+        assert_eq!(intent.hash(), signed.hash_as_entrypoint());
+        assert!(intent.is_of(&cold));
         assert!(
             cold.entrypoint_hash.0.get().is_none(),
             "derivation leaves the memo cold"
@@ -3120,6 +3124,11 @@ fn canonical_identities_equal_their_independent_derivations() {
         assert_eq!(warm.entrypoint.hash(), signed.hash_as_entrypoint());
         assert_eq!(warm.envelope_hash, identities.envelope_hash);
         assert_eq!(warm.payload_hash, identities.payload_hash);
+        let (intent, message) = cold.prepare_signed_intent().expect("derive warm intent");
+        assert_eq!(
+            (intent.hash(), message),
+            (warm.entrypoint.hash(), warm.payload_hash)
+        );
         assert_eq!(
             norito::core::effective_layout(),
             norito::core::WireLayout::Dense

@@ -197,6 +197,54 @@ fn replay_cursor_store_retries_checkpoint_after_persist_failure() {
     assert_replay_cursor_sequences(&reopened, &[(fixture.lane_epoch, 42)]);
 }
 #[test]
+fn a_released_stream_window_stays_released_after_a_failed_checkpoint() {
+    let fixture = replay_cursor_fixture();
+    let signer = checked_fixture_ed25519_keypair(0x51);
+    let spool = tempdir().unwrap();
+    let open = || {
+        let store = Arc::new(ReplayCursorStore::open(fixture.root.clone()).unwrap());
+        let spool = spool.path().canonicalize().unwrap();
+        let log = DaReceiptLog::open(spool, Arc::clone(&store), signer.public_key().clone());
+        (store, log.unwrap())
+    };
+    let (store, log) = open();
+    store.record(fixture.lane_epoch, 41).unwrap();
+    assert!(log.retire_stream_window(fixture.lane_epoch, 41).is_err());
+    fs::create_dir(&fixture.temp_path).unwrap();
+    assert!(log.retire_stream_window(fixture.lane_epoch, 42).is_err());
+    fs::remove_dir(&fixture.temp_path).unwrap();
+    // Memory forgot the window at the first attempt, but the file still has it.
+    log.retire_stream_window(fixture.lane_epoch, 42).unwrap();
+    drop((store, log));
+    assert!(open().1.window_head(fixture.lane_epoch).is_none());
+}
+#[test]
+fn a_retiring_stream_does_not_take_the_last_window_at_startup() {
+    use crate::da::floors::{self, StreamFloor};
+    let fixture = replay_cursor_fixture();
+    let signer = checked_fixture_ed25519_keypair(0x51);
+    let spool = tempdir().unwrap();
+    let spool = spool.path().canonicalize().unwrap();
+    let floor = StreamFloor {
+        transaction: [7; 32],
+        lane: 3,
+        epoch: 0xfa00_0000_0000_0009,
+        sequence: 5,
+        media: 5,
+        deadline: 20,
+    };
+    floors::store(&spool, &floor).unwrap();
+    let store = ReplayCursorStore::open_with_max_lane_epochs(
+        fixture.root.clone(),
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .unwrap();
+    store.record(fixture.lane_epoch, 42).unwrap();
+    let log = DaReceiptLog::open(spool, Arc::new(store), signer.public_key().clone()).unwrap();
+    assert_eq!(log.window_head(fixture.lane_epoch), Some(42));
+    assert!(log.window_head(floor.lane_epoch()).is_none());
+}
+#[test]
 fn replay_cursor_store_rejects_existing_temp_without_truncating() {
     let fixture = replay_cursor_fixture();
     let store = ReplayCursorStore::open(fixture.root.clone()).expect("open store");

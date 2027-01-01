@@ -197,6 +197,8 @@ The staged public frames of a removed round leave `pq-finality/beacon-inbox/`
 at the same time, provided that the committed archive holds both certified
 originals. A frame that cannot be removed delays only its own round, and other files
 in that directory are left alone. The archive itself is never pruned.
+A restart that replays a finished round checks the certified originals from the
+archive and stages no second copy.
 
 The worker publishes the public freeze and opening as canonical
 `beacon-{height:020}.norito` files in `pq-finality/beacon-inbox/`.

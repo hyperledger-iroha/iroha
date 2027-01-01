@@ -55,7 +55,7 @@ iroha_crypto = { path = "../iroha_crypto", default-features = false, features = 
   "node-crypto",
 ] }
 ed25519-dalek = "3.0.0"
-reqwest = { workspace = true, features = ["multipart", "rustls", "stream"] }
+reqwest = { workspace = true, features = ["rustls"] }
 url.workspace = true
 tempfile = { workspace = true }
 

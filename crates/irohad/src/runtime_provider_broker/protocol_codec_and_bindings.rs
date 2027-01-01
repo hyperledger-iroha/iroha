@@ -1564,12 +1564,8 @@ fn validate_observation(
     {
         return Err(BrokerError::BindingMismatch);
     }
-    let governance_request_auth_slot = matches!(
-        requested.slot,
-        slot if slot == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-            || slot
-                == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id()
-    );
+    let governance_request_auth_slot =
+        requested.slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id();
     if governance_request_auth_slot != observed.governance_request_ingress_qualification.is_some() {
         return Err(BrokerError::BindingMismatch);
     }
@@ -1715,9 +1711,7 @@ fn validate_observation(
                 return Err(BrokerError::BindingMismatch);
             }
         }
-        slot if slot == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-            || slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() =>
-        {
+        slot if slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() => {
             let expected_binding =
                 governance_request_ingress_binding_from_provider_binding(requested)?;
             let qualification = governance_request_ingress_qualification_from_wire(

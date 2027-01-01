@@ -178,7 +178,7 @@ impl NativeGlobalAvailability {
         });
         if let Some((owner, identity)) = kept
             && identity.height() < start.height()
-            && !cfg!(all(test, sumeragi_core_mutation = "HC1115"))
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1123"))
             && (owner == tip || self.inherit_ladder(view, owner, tip)?)
         {
             start = identity;
@@ -204,7 +204,7 @@ impl NativeGlobalAvailability {
     ) -> Result<bool, Attempt<ChainReadError>> {
         let start = AuthenticatedExecutionIdentity::tip(tip);
         let (reached, trace) = walk(view, start, owner.height(), rung_distance(tip.height()))?;
-        let inherited = cfg!(all(test, sumeragi_core_mutation = "HC1116"))
+        let inherited = cfg!(all(test, sumeragi_core_mutation = "HC1124"))
             || (owner.root_scope() == tip.root_scope()
                 && AuthenticatedExecutionIdentity::of(&reached)
                     == AuthenticatedExecutionIdentity::tip(owner));

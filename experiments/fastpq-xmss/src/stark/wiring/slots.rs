@@ -1,5 +1,6 @@
-//! Open a random linear combination of the vote projections. After the
-//! vote point has been fixed there are only nine slot variables left.
+//! Open the vote projections against a dense Keccak trace. The low
+//! coordinates bind the offset within a column, then the high nine
+//! coordinates bind the column. These divisions only affect prover work.
 
 use fastpq_xmss_kernel::{Transcript, VerifierError, WiringClaims};
 use fiat_shamir_prover::ProverState;
@@ -11,7 +12,7 @@ use primitives::{
 use rayon::prelude::*;
 
 use super::{
-    Circuit, F, GROUP_BITS, GROUPS, LOCAL, STRIDE, State, circuit::BITS, column, decode, encode,
+    Circuit, F, LOCAL, Layout, STRIDE, State, byte_dot, circuit::BITS, decode, encode, offset,
 };
 
 const SLOT_LOG: usize = STRIDE.ilog2() as usize;
@@ -103,36 +104,109 @@ fn bind(v: &mut Vec<F>, r: F) {
     v.truncate(half);
 }
 
+/// For a row R overlapping column h, let t denote the low coordinates.
+/// The two polynomials are the rank weight (zero outside the overlap)
+/// and the row's bit coefficients dotted with X and Y at h*B + t.
+/// The latter must cover the entire column, including both neighbors.
+struct Fragment {
+    row: usize,
+    column: usize,
+    selector: Vec<F>,
+    values: Vec<F>,
+}
+
+fn fragments(
+    layout: &Layout,
+    votes: &[F],
+    weights: &[Vec<F>; 2],
+    states: [&[State]; 2],
+) -> Vec<Fragment> {
+    let ranks = eq_table_serial(votes);
+    let width = states[0].len() / STRIDE;
+    (0..LOCAL)
+        .into_par_iter()
+        .flat_map_iter(|row| {
+            let run = layout.interval(row);
+            if run.is_empty() {
+                return Vec::new();
+            }
+            let first = run.start / width;
+            let end = run.end.div_ceil(width);
+            let span = first * width..end * width;
+            let mut values = vec![F::ZERO; span.len()];
+            for (w, states) in weights.iter().zip(states) {
+                byte_dot::compress(&w[row * BITS..][..BITS], &states[span.clone()], &mut values);
+            }
+            (first..end)
+                .map(|column| {
+                    let offset = column * width;
+                    let lo = run.start.max(offset);
+                    let hi = run.end.min(offset + width);
+                    let mut selector = vec![F::ZERO; width];
+                    selector[lo - offset..hi - offset]
+                        .copy_from_slice(&ranks[lo - run.start..hi - run.start]);
+                    let start = offset - span.start;
+                    Fragment {
+                        row,
+                        column,
+                        selector,
+                        values: values[start..start + width].to_vec(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 pub(super) fn prove(
     ps: &mut ProverState,
     shape: Shape,
     circuit: &Circuit,
+    layout: &Layout,
     votes: Vec<F>,
     mix: &[F],
-    x: &[State],
-    y: &[State],
+    states: [&[State]; 2],
 ) -> OutputClaim {
-    let (blocks, high) = votes.split_at(votes.len() - GROUP_BITS);
-    let eq = eq_table_serial(blocks);
-    let groups = eq_table_serial(high);
+    let local = circuit.weights(mix, None);
+    let mut pieces = fragments(layout, &votes, &local, states);
+    let mut instance = Vec::with_capacity(shape.n_log());
+    // Low coordinates. Reduce scalar products of rank weights and
+    // compressed column values before expanding individual state bits.
+    for _ in SLOT_LOG..shape.n_log() {
+        let g = pieces
+            .par_iter()
+            .map(|p| coefficients(&p.selector, &p.values))
+            .reduce(|| [F::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        ps.add_scalars(&g);
+        let r = ps.sample();
+        instance.push(r);
+        pieces.par_iter_mut().for_each(|p| {
+            bind(&mut p.selector, r);
+            bind(&mut p.values, r);
+        });
+    }
+    instance.reverse();
+    let eq = eq_table_serial(&instance);
     let mut padding = [0; 25];
     primitives::hash::keccak_f(&mut padding);
-    let mut bits = [at_blocks(x, &eq, [0; 25]), at_blocks(y, &eq, padding)];
-    // The vote point's high coordinates weight each local copy of the
-    // circuit. No bit claim is made on the tail or the virtual fourth copy.
-    let mut weights = circuit.weights(mix, None).map(|local| {
+    let mut bits = [
+        at_blocks(states[0], &eq, [0; 25]),
+        at_blocks(states[1], &eq, padding),
+    ];
+    // At the low point, each physical column can receive contributions
+    // from multiple logical rows. They add before the high-coordinate check.
+    let mut weights = local.map(|local| {
         let mut weights = vec![F::ZERO; STRIDE * BITS];
-        for (i, &weight) in groups[..GROUPS].iter().enumerate() {
-            for (row, terms) in local.as_chunks::<BITS>().0.iter().enumerate() {
-                let chunk = &mut weights[column(i, row) * BITS..][..BITS];
-                for (dest, &term) in chunk.iter_mut().zip(terms) {
-                    *dest = weight * term;
-                }
+        for p in &pieces {
+            let chunk = &mut weights[p.column * BITS..][..BITS];
+            for (dest, &term) in chunk.iter_mut().zip(&local[p.row * BITS..][..BITS]) {
+                *dest += p.selector[0] * term;
             }
         }
         weights
     });
-    let mut instance = Vec::with_capacity(shape.n_log());
+    drop(pieces);
+    let low = instance.len();
     for _ in 0..SLOT_LOG {
         let a = coefficients(&weights[0], &bits[0]);
         let b = coefficients(&weights[1], &bits[1]);
@@ -143,8 +217,7 @@ pub(super) fn prove(
             bind(v, r);
         }
     }
-    instance.reverse();
-    let instance = [blocks, &instance].concat();
+    instance[low..].reverse();
     let [mut block_weights, weights] = weights;
     let input = dot(&block_weights, &bits[0]);
     let value = dot(&weights, &bits[1]);
@@ -161,37 +234,38 @@ pub(super) fn prove(
 pub(super) fn verify(
     tr: &mut Transcript<'_>,
     circuit: &Circuit,
+    layout: &Layout,
+    log_n: usize,
     votes: Vec<F>,
     projections: &[F],
     mix: &[F],
 ) -> Result<WiringClaims, VerifierError> {
     let mut claim = dot(projections, mix);
-    let mut instance = Vec::with_capacity(SLOT_LOG + votes.len());
-    for _ in 0..SLOT_LOG {
-        let g0 = decode(tr.next_scalar()?);
-        let g2 = decode(tr.next_scalar()?);
-        let r = decode(tr.sample());
-        // g(0) + g(1) = g1 + g2 in characteristic two.
-        claim = g0 + r * (claim + g2 + r * g2);
-        instance.push(r);
+    let mut instance = Vec::with_capacity(log_n);
+    for count in [log_n - SLOT_LOG, SLOT_LOG] {
+        let start = instance.len();
+        for _ in 0..count {
+            let g0 = decode(tr.next_scalar()?);
+            let g2 = decode(tr.next_scalar()?);
+            let r = decode(tr.sample());
+            // g(0) + g(1) = g1 + g2 in characteristic two.
+            claim = g0 + r * (claim + g2 + r * g2);
+            instance.push(r);
+        }
+        instance[start..].reverse();
     }
     let input = tr.next_scalar()?;
     let output = tr.next_scalar()?;
     if claim != decode(input) + decode(output) {
         return Err(VerifierError::KeccakOpening);
     }
-    instance.reverse();
-    let (blocks, high) = votes.split_at(votes.len() - GROUP_BITS);
-    let groups = eq_table_serial(high);
-    let slots = eq_table_serial(&instance);
-    let mut local = [F::ZERO; LOCAL];
-    for (i, &weight) in groups[..GROUPS].iter().enumerate() {
-        for (row, dest) in local.iter_mut().enumerate() {
-            *dest += weight * slots[column(i, row)];
-        }
-    }
+    // Compute the complete shifted rank selector directly at the final
+    // point. No fragments, rank tables or per-signature reads are needed.
+    let local: [F; LOCAL] = std::array::from_fn(|row| {
+        let run = layout.interval(row);
+        offset::weight(&votes, &instance, run.start, run.len())
+    });
     let [wx, wy] = circuit.weights(mix, Some(&local));
-    let instance = [blocks, &instance].concat();
     Ok((
         instance.into_iter().map(encode).collect(),
         wx.into_iter().map(encode).collect(),
@@ -204,6 +278,62 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_partial_rows_share_columns_without_sharing_rank_weights() {
+        use crate::stark::Statement;
+        let mut widths = [1; 32];
+        widths[0] = 15;
+        let layout = Layout::new(&Statement {
+            count: 15,
+            root: [0; 32],
+            widths,
+        })
+        .unwrap();
+        let n = layout.shape().n();
+        let width = n / STRIDE;
+        let votes: Vec<_> = (2..6).map(|i| F::new(i, 1, 3)).collect();
+        let ranks = eq_table_serial(&votes);
+        let mut x = vec![[0; 25]; n];
+        let mut y = x.clone();
+        for i in 0..n {
+            x[i][0] = (i & 1) as u64;
+            y[i][24] = (((i >> 1) & 1) as u64) << 63;
+        }
+        let mut weights = [vec![F::ZERO; LOCAL * BITS], vec![F::ZERO; LOCAL * BITS]];
+        for row in 0..LOCAL {
+            weights[0][row * BITS] = F::new(row as u64, 2, 3);
+            weights[1][(row + 1) * BITS - 1] = F::new(4, row as u64, 5);
+        }
+        let parts = fragments(&layout, &votes, &weights, [&x, &y]);
+        let mut hits = vec![0; n];
+        let mut occupancy = [0; STRIDE];
+        for p in parts {
+            occupancy[p.column] += 1;
+            let run = layout.interval(p.row);
+            for t in 0..width {
+                let pos = p.column * width + t;
+                let mut value = F::ZERO;
+                if pos & 1 != 0 {
+                    value += weights[0][p.row * BITS];
+                }
+                if pos & 2 != 0 {
+                    value += weights[1][(p.row + 1) * BITS - 1];
+                }
+                assert_eq!(p.values[t], value);
+                let selector = if run.contains(&pos) {
+                    hits[pos] += 1;
+                    ranks[pos - run.start]
+                } else {
+                    F::ZERO
+                };
+                assert_eq!(p.selector[t], selector);
+            }
+        }
+        assert!(occupancy.iter().any(|&k| k > 2));
+        assert!(hits[..layout.written()].iter().all(|&v| v == 1));
+        assert!(hits[layout.written()..].iter().all(|&v| v == 0));
+    }
 
     #[test]
     fn padding_groups_have_the_exact_bit_evaluations() {

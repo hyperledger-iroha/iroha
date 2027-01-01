@@ -20,6 +20,7 @@ use norito::core::{
 };
 
 pub(super) mod context;
+pub(super) mod entries;
 
 #[derive(Clone, Copy)]
 #[allow(
@@ -64,11 +65,11 @@ impl DecodeField<1, BlockPayload> for Ordinary<'_> {
         field: CanonicalField<'_, BlockPayload>,
     ) -> Result<Self::Value, DecodeIntoError<Self::Error>> {
         let Some(tail) = after_payload(self.bytes, field.bytes()) else {
-            return Ok(field.decode_owned()?);
+            return Ok(entries::decode_payload(field)?);
         };
         let (payload, result) =
             alongside_payload(tail, ResultOverlap::Compare(self.resident), || {
-                field.decode_owned()
+                entries::decode_payload(field)
             });
         let payload = payload?;
         self.result = result;
@@ -128,10 +129,11 @@ pub(in crate::block) fn decode_ordinary(
 }
 
 // One counter layout per slot, across all stores. A large result reserves
-// both slots atomically or takes the serial path. A worker never consumes
-// the original reader's pool or waits for capacity.
+// two slots atomically or takes the serial path. A published parent has two
+// decoders at once, so there are two slots for each of them. A worker never
+// consumes the original reader's pool or waits for capacity.
 static WORKERS: LazyLock<AllocationBudget> =
-    LazyLock::new(|| AllocationBudget::new(2 * DecodeBudgetContext::allocation_layout().size()));
+    LazyLock::new(|| AllocationBudget::new(4 * DecodeBudgetContext::allocation_layout().size()));
 
 pub(super) fn after_payload<'a>(input: &'a [u8], payload: &[u8]) -> Option<&'a [u8]> {
     let start = payload.as_ptr().addr().checked_sub(input.as_ptr().addr())?;
@@ -650,7 +652,7 @@ mod tests {
         assert!(expected.max_total_allocated_bytes() < limits.max_total_allocated_bytes());
         let parallel = DecodeBudgetContext::new(limits);
         parallel.with(|| {
-            // Concurrent tests can use both process-wide slots. Exercise the
+            // Concurrent tests can use every process-wide slot. Exercise the
             // identical scheduler with a dedicated exact counter reservation.
             let workers = AllocationBudget::new(DecodeBudgetContext::allocation_layout().size());
             let (payload, candidate) = schedule(

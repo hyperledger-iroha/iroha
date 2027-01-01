@@ -19,7 +19,6 @@ BUNDLED_VERIFIER = SCRIPT_DIR / "check_sorafs_governance_dag_rollout_evidence.py
 from check_sorafs_governance_dag_rollout_evidence import (  # noqa: E402
     DEFAULT_MAX_EVIDENCE_AGE_SECS,
     DEFAULT_MAX_HEAD_AGE_SECS,
-    DEFAULT_MAX_PIN_LAG_SECS,
     DEFAULT_MAX_ROUTE_LATENCY_MS,
     DEFAULT_MIN_BLOCKS,
     DEFAULT_MIN_PAYLOAD_KINDS,
@@ -71,7 +70,6 @@ PLAN_REQUIRED_THRESHOLD_FIELDS = frozenset(
     {
         "max_evidence_age_secs",
         "max_route_latency_ms",
-        "max_pin_lag_secs",
         "max_head_age_secs",
         "min_blocks",
         "min_payload_kinds",
@@ -80,7 +78,6 @@ PLAN_REQUIRED_THRESHOLD_FIELDS = frozenset(
 PLAN_POSITIVE_THRESHOLD_FIELDS = frozenset(
     {
         "max_route_latency_ms",
-        "max_pin_lag_secs",
         "max_head_age_secs",
         "min_blocks",
         "min_payload_kinds",
@@ -158,7 +155,6 @@ def validate_inputs(args: argparse.Namespace) -> list[str]:
     require_runner_positive_int(args, "now_unix", errors, allow_none=True)
     require_runner_non_negative_int(args, "max_evidence_age_secs", errors)
     require_runner_positive_int(args, "max_route_latency_ms", errors)
-    require_runner_positive_int(args, "max_pin_lag_secs", errors)
     require_runner_positive_int(args, "max_head_age_secs", errors)
     require_runner_positive_int(args, "min_blocks", errors)
     require_runner_positive_int(args, "min_payload_kinds", errors)
@@ -186,8 +182,6 @@ def build_command_plan(args: argparse.Namespace) -> list[CommandPlan]:
             str(args.max_evidence_age_secs),
             "--max-route-latency-ms",
             str(args.max_route_latency_ms),
-            "--max-pin-lag-secs",
-            str(args.max_pin_lag_secs),
             "--max-head-age-secs",
             str(args.max_head_age_secs),
             "--min-blocks",
@@ -208,7 +202,6 @@ def threshold_values(args: argparse.Namespace) -> dict[str, int]:
     thresholds: dict[str, int] = {
         "max_evidence_age_secs": args.max_evidence_age_secs,
         "max_route_latency_ms": args.max_route_latency_ms,
-        "max_pin_lag_secs": args.max_pin_lag_secs,
         "max_head_age_secs": args.max_head_age_secs,
         "min_blocks": args.min_blocks,
         "min_payload_kinds": args.min_payload_kinds,
@@ -333,7 +326,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=[],
         metavar="PATH",
-        help="Payload-free fixed-profile Kubo and signed-HTTP publisher canary JSON.",
+        help="Payload-free signed-HTTP publisher canary JSON.",
     )
     parser.add_argument(
         "--mirror-datastore-evidence",
@@ -395,12 +388,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive_int_arg,
         default=DEFAULT_MAX_ROUTE_LATENCY_MS,
         help="Maximum allowed dashboard/query route latency.",
-    )
-    parser.add_argument(
-        "--max-pin-lag-secs",
-        type=positive_int_arg,
-        default=DEFAULT_MAX_PIN_LAG_SECS,
-        help="Maximum allowed IPFS pin lag.",
     )
     parser.add_argument(
         "--max-head-age-secs",

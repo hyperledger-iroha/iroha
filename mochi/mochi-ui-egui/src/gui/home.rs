@@ -730,6 +730,19 @@ impl Desktop {
         let mut open = None;
         let peers = prepared.peers.iter().enumerate().collect::<Vec<_>>();
         let (busy, observed_peer) = (self.busy, self.peer);
+        let (badge, action, hint) = if phase == ManagedPhase::Ready {
+            (
+                "observing",
+                "Observe",
+                "Stream blocks and events from this validator",
+            )
+        } else {
+            (
+                "selected",
+                "Select",
+                "Observe this validator when the network is ready",
+            )
+        };
         widgets::card_grid(ui, &peers, columns, |ui, (index, peer)| {
             let (index, observed) = (*index, *index == observed_peer);
             widgets::accent_card(ui, observed.then_some(palette.sakura), |ui| {
@@ -742,7 +755,7 @@ impl Desktop {
                             .color(palette.text),
                     );
                     if observed {
-                        widgets::pill(ui, "observing", palette.sakura, palette.sakura_soft);
+                        widgets::pill(ui, badge, palette.sakura, palette.sakura_soft);
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -765,8 +778,8 @@ impl Desktop {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if !observed
                         && ui
-                            .add_enabled(!busy, egui::Button::new("Observe").small())
-                            .on_hover_text("Stream blocks and events from this validator")
+                            .add_enabled(!busy, egui::Button::new(action).small())
+                            .on_hover_text(hint)
                             .clicked()
                     {
                         observe = Some(index);
@@ -1004,6 +1017,51 @@ mod tests {
         let tips = &desktop.block_tips;
         assert!(tips.observed.is_empty() && tips.settled == 0);
         assert!(!tips.pending && tips.started.is_none());
+    }
+
+    #[test]
+    fn stopped_validator_cards_distinguish_selection_from_observation() {
+        use crate::gui::{
+            attachment_tests, load_network_selection,
+            tests::{render_frame, text_position},
+        };
+
+        let (_temporary, workspace, runtime) = attachment_tests::workspace();
+        let network = attachment_tests::prepare_selected(&workspace, &runtime);
+        let mut desktop = Desktop::model(workspace.project_path().to_owned());
+        desktop.selected = Some(load_network_selection(&workspace, network).unwrap());
+        for (phase, visible, hidden) in [
+            (
+                ManagedPhase::Stopped,
+                ["selected", "Select"],
+                ["observing", "Observe"],
+            ),
+            (
+                ManagedPhase::Ready,
+                ["observing", "Observe"],
+                ["selected", "Select"],
+            ),
+        ] {
+            desktop.selected.as_mut().unwrap().phase = phase;
+            let context = egui::Context::default();
+            let mut draw = |ui: &mut egui::Ui| {
+                egui::CentralPanel::default().show(ui, |ui| desktop.validators(ui));
+            };
+            let _ = render_frame(&context, Vec::new(), &mut draw);
+            let output = render_frame(&context, Vec::new(), &mut draw);
+            for text in visible {
+                assert!(
+                    text_position(&output, text).is_some(),
+                    "{phase:?} shows {text}"
+                );
+            }
+            for text in hidden {
+                assert!(
+                    text_position(&output, text).is_none(),
+                    "{phase:?} hides {text}"
+                );
+            }
+        }
     }
 
     #[test]

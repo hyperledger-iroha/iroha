@@ -206,7 +206,8 @@ fn archived_exposure_survives_hot_rollover_replay_and_signed_claims() {
         staker: validator.clone(),
         request_id: Hash::new(b"archived-reward-unbond"),
         amount: Quantity::one(),
-        release_at_ms: timestamp + 365 * DAY_MS,
+        // Stay within one fixture epoch: 3,600 blocks of one millisecond.
+        release_at_ms: timestamp + 1_000,
     };
     let mut builder = TransactionBuilder::new(
         chain.network_id(),

@@ -1046,7 +1046,7 @@ get fun `test bounced range acknowledgement preserves flags and retries exactly 
     expect(isConsumedAt(env, 6)).toBeTrue();
     expect(env.minter.getSccpState().opCount).toEqual(0);
     expect(
-        sendRetry(env, ack.operationId, env.minter.retryRequiredValue()),
+        sendQuotedRetry(env, ack.operationId),
     ).toHaveAllSuccessfulTxs();
     expect(env.minter.getSccpState().opCount).toEqual(1);
     expect(minterStorage(env).recovery.load().count).toEqual(0);

@@ -194,6 +194,21 @@ pub(crate) struct ExecWitnessOverlay {
     _not_send_or_sync: PhantomData<Rc<()>>,
 }
 impl ExecWitnessOverlay {
+    /// Whether this overlay holds at most ordinary appended transcripts.
+    /// Any state read, write or transcript replacement makes the answer `false`.
+    pub(crate) fn holds_only_transcripts(&self) -> bool {
+        EXEC_WITNESS_OVERLAYS.with(|overlays| {
+            let overlays = overlays.borrow();
+            overlays.len() == self.depth
+                && overlays.last().is_some_and(|frame| {
+                    frame.witness.reads.is_empty()
+                        && frame.witness.writes.is_empty()
+                        && frame.witness.amx.is_empty()
+                        && !frame.replaces_fastpq_transcripts
+                })
+        })
+    }
+
     /// Merge this overlay into its parent overlay or the active block witness.
     pub(crate) fn commit(mut self) {
         self.finish(true);
@@ -982,6 +997,15 @@ pub fn record_fastpq_transcript(transcript: &TransferTranscript) {
         g.pending_transcripts.push(transcript.clone());
     });
 }
+/// Record a run of transcripts in order under one recorder lock.
+pub(crate) fn record_fastpq_transcripts(transcripts: Vec<TransferTranscript>) {
+    with_active_slot(|g| {
+        g.fastpq_transcripts.invalidate();
+        for transcript in transcripts {
+            g.pending_transcripts.push(transcript);
+        }
+    });
+}
 /// Replace speculative FASTPQ transcripts with the transactionally finalized block set.
 ///
 /// Transfer execution records into this process-global witness before the surrounding
@@ -996,10 +1020,16 @@ pub(crate) fn synchronize_fastpq_transcripts(finalized: &BTreeMap<Hash, Vec<Tran
     synchronize_fastpq_transcripts_with(|| finalized.clone().into());
 }
 
+/// Whether this thread records a capture whose transcripts it could replace.
+/// An answer of `true` promises neither an active recorder nor a matching overlay.
+pub(crate) fn may_synchronize_fastpq_transcripts() -> bool {
+    owns_exec_witness() && !witness_recording_suppressed()
+}
+
 /// Build the replacement only for the current recorder or its matching overlay.
 /// The copy runs under the recorder lock and must not call the recorder again.
 pub(crate) fn synchronize_fastpq_transcripts_with(copy: impl FnOnce() -> RecorderTranscripts) {
-    if !owns_exec_witness() || witness_recording_suppressed() {
+    if !may_synchronize_fastpq_transcripts() {
         return;
     }
     let mut witness = lock_slot();

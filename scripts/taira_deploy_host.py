@@ -750,9 +750,12 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
                replacement=None):
     """Initialize verified vacant seats, or replace the one network the owner approved."""
     guest.need(decision is None, "replay incompatibility cannot authorize empty genesis")
-    guest.need(replacement is None or set(replacement) == {"network_id", "sccp_operator", "commit"}
+    # Only a genesis can seat these accounts. The FHE governor is optional.
+    seats = {} if replacement is None else {key: replacement[key] for key in ("sccp_operator", "fhe_governor")
+                                            if key in replacement}
+    guest.need(replacement is None or set(replacement) == {"network_id", "sccp_operator", "commit", *seats}
                and replacement["commit"] == commit
-               and re.fullmatch("ed0120[0-9A-F]{64}", replacement["sccp_operator"]),
+               and all(re.fullmatch("ed0120[0-9A-F]{64}", key) for key in seats.values()),
                "invalid approved Taira replacement")
     ports = api_ports(base_port)
     origins = guest.RESET_VALIDATOR_ORIGINS if base_port == OVH_BASE_PORT else None
@@ -804,8 +807,7 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
             subprocess.run([bins / "iroha", "taira", "public-reset", "source-manifest", "--source-root", source],
                            cwd=source, stdin=subprocess.DEVNULL, stdout=out, stderr=err, check=True)
         genesis = prepare_genesis(output, bins, commit, Path("/private/runtime/taira-inrou-canary"), manifest,
-                                  base_port=base_port, public_origins=origins,
-                                  **({} if replacement is None else {"sccp_operator": replacement["sccp_operator"]}))
+                                  base_port=base_port, public_origins=origins, **seats)
         # Genesis preparation can outlast the original systemd observation.
         if deployment is None:
             require_catalog8_absent()

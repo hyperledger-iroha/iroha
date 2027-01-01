@@ -6209,9 +6209,18 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.instruction_queue_encoded_bytes
     }
     fn try_reserve_output(&mut self, items: usize, bytes: usize) -> bool {
+        let Some((count, size)) = self.checked_output_totals(items, bytes) else {
+            return false;
+        };
+        self.instruction_queue_count = count;
+        self.instruction_queue_encoded_bytes = size;
+        true
+    }
+    /// Check capacity and latch the first real refusal without publishing a charge.
+    fn checked_output_totals(&mut self, items: usize, bytes: usize) -> Option<(u64, u64)> {
         let limits = self.instruction_queue_limits;
         if self.instruction_queue_violation.is_some() || self.output_measurement_failure.is_some() {
-            return false;
+            return None;
         }
         let items = u64::try_from(items).unwrap_or(u64::MAX);
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
@@ -6221,7 +6230,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 attempted: attempted_items,
                 limit: limits.max_items,
             });
-            return false;
+            return None;
         }
         let attempted_bytes = self.instruction_queue_encoded_bytes.saturating_add(bytes);
         if attempted_bytes > limits.max_bytes {
@@ -6229,11 +6238,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 attempted: attempted_bytes,
                 limit: limits.max_bytes,
             });
-            return false;
+            return None;
         }
-        self.instruction_queue_count = attempted_items;
-        self.instruction_queue_encoded_bytes = attempted_bytes;
-        true
+        Some((attempted_items, attempted_bytes))
     }
     fn try_reserve_serialized_output<T: NoritoSerialize>(
         &mut self,
@@ -7766,13 +7773,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         dsid: DataSpaceId,
         lane: LaneId,
     ) -> ivm::VMError {
-        if matches!(
-            error,
-            fastpq_prover::Error::LocalAllocationUnavailable { .. }
-        ) {
-            return ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
-                ivm::error::ExecutionDeferral::AllocationUnavailable,
-            ));
+        if let Some(deferred) = crate::execution_attempt::fastpq_deferral(error) {
+            return deferred.into_vm_error();
         }
         self.record_axt_reject(
             AxtRejectReason::Proof,
@@ -10394,10 +10396,14 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
         let spend: AxtAnchoredSpendV1 = decode_canonical_norito(tlv.payload)?;
         let dsid = spend.draft.intent.asset_dsid;
-        if !state_view.expected_dsids().contains(&dsid)
-            || spend.draft.handle.axt_binding != AxtBinding::new(state_view.binding())
-            || spend.issuer_payload_v1().is_err()
-        {
+        let consistent = state_view.expected_dsids().contains(&dsid)
+            && spend.draft.handle.axt_binding == AxtBinding::new(state_view.binding())
+            && match ivm_abi::axt::check_anchored_spend_binding(&spend) {
+                Ok(()) => true,
+                Err(error) if error.execution_deferral().is_some() => return Err(error),
+                Err(_) => false,
+            };
+        if !consistent {
             self.record_axt_reject(
                 AxtRejectReason::Proof,
                 Some(dsid),
@@ -10407,13 +10413,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         let first = state_view.spends().is_empty();
-        self.reserve_anchored_spends(first, 1, tlv.payload.len().saturating_add(128))?;
-        Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
-            .record_spend(spend)?;
-        if first {
-            self.axt_spend_authorization =
-                self.current_entrypoint_authorization.clone().map(Arc::new);
-        }
+        self.stage_anchored_spends(first, 1, tlv.payload.len().saturating_add(128), |state| {
+            state.record_spend(spend)
+        })?;
         Ok(gas)
     }
 
@@ -10466,21 +10468,18 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 output_bytes = output_bytes.saturating_add(size).saturating_add(128);
             }
         }
-        self.reserve_anchored_spends(first, spends.len(), output_bytes)?;
-        Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
-            .record_spend_pair(spends)?;
-        if first {
-            self.axt_spend_authorization =
-                self.current_entrypoint_authorization.clone().map(Arc::new);
-        }
+        self.stage_anchored_spends(first, spends.len(), output_bytes, |state| {
+            state.record_spend_pair(spends)
+        })?;
         Ok(gas)
     }
 
-    fn reserve_anchored_spends(
+    fn stage_anchored_spends(
         &mut self,
         first: bool,
         count: usize,
         mut output_bytes: usize,
+        record: impl FnOnce(&mut axt::HostAxtState) -> Result<(), ivm::VMError>,
     ) -> Result<(), ivm::VMError> {
         // A nested call may leave an open envelope in its caller. Bind all
         // spends to the first staging invocation, including its parent chain.
@@ -10505,8 +10504,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             )?;
             crate::executor::add_clone_bytes(&mut output_bytes, leaf.queued_clone_bytes()?)?;
         }
-        if !self.try_reserve_output(count, output_bytes) {
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+        // Both record operations are atomic. Publish the charge and the first
+        // caller only after the entire suffix passes descriptor checks.
+        let (items, bytes) = self
+            .checked_output_totals(count, output_bytes)
+            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
+        record(Arc::make_mut(
+            self.axt_state.as_mut().expect("active envelope checked"),
+        ))?;
+        self.instruction_queue_count = items;
+        self.instruction_queue_encoded_bytes = bytes;
+        if first {
+            self.axt_spend_authorization =
+                self.current_entrypoint_authorization.clone().map(Arc::new);
         }
         Ok(())
     }
@@ -14123,29 +14133,103 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         assert_eq!(materialized.spends, spends);
         assert!(host.completed_axt.is_empty());
     }
-    #[test]
-    fn axt_spends_keep_the_original_contract_through_nested_rollback_and_apply() {
-        let (descriptor, spends) = signed_axt_fixture();
+    fn axt_contract_authorization(
+        spend: &AxtAnchoredSpendV1,
+    ) -> ContractEntrypointAuthorizationSnapshot {
         let sender = ALICE_ID.clone();
         let address = ContractAddress::derive(
-            &spends[0].authorization.anchor.network_id,
+            &spend.authorization.anchor.network_id,
             &sender,
             14,
             DataSpaceId::UNIVERSAL,
         )
         .unwrap();
-        let root = ContractEntrypointAuthorizationSnapshot::new(
-            sender.clone(),
+        ContractEntrypointAuthorizationSnapshot::new(
+            sender,
             "pay".to_owned(),
             iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
             &crate::smartcontracts::code::BoundContractIdentity {
                 lifecycle_revision: 1,
-                contract_address: address.clone(),
+                contract_address: address,
                 contract_alias: None,
                 contract_alias_binding: None,
                 code_hash: Hash::new(b"AXT issuer contract"),
             },
-        );
+        )
+    }
+
+    #[test]
+    fn refused_anchored_pair_preserves_the_spend_prefix_and_output_budget() {
+        use iroha_data_model::nexus::AxtAnchoredSpendPairV1;
+
+        let (descriptor, spends) = signed_axt_fixture();
+        let root = axt_contract_authorization(&spends[0]);
+        let mut host = CoreHost::new(ALICE_ID.clone());
+        host.restrict_output_limits(HostOutputLimits::new(4, u64::MAX));
+        host.bind_contract_runtime_context(root.contract_address.subject_id(), root.clone());
+        let mut vm = IVM::new(1_000_000);
+        begin_axt_envelope(&mut host, &mut vm, &descriptor);
+
+        // The transport is structurally valid. Only the first spend belongs
+        // to the open descriptor. Source evidence is opaque until State admission.
+        let mut first = spends[0].clone();
+        first.source_evidence = vec![1];
+        let mut second = first.clone();
+        second.draft.source_occurrence.delta_index += 1;
+        second.draft.source_occurrence.pair_ordinal += 1;
+        second.authorization.nonce = spends[1].authorization.nonce;
+        second.draft.handle.axt_binding = AxtBinding::new([0; 32]);
+        let pair = AxtAnchoredSpendPairV1::from_spends(&[first, second]).unwrap();
+        let ptr = store_tlv(&mut vm, PointerType::Blob, &norito_blob(&pair));
+        for (index, spend) in spends.iter().enumerate() {
+            let before = (host.retained_output_items(), host.retained_output_bytes());
+            vm.set_register(10, ptr);
+            assert!(matches!(
+                host.handle_axt_stage_anchored_pair(&vm),
+                Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+            ));
+            assert_eq!(host.axt_state.as_ref().unwrap().spends(), &spends[..index]);
+            assert_eq!(
+                host.axt_spend_authorization.as_deref(),
+                (index > 0).then_some(&root)
+            );
+            assert_eq!(
+                (host.retained_output_items(), host.retained_output_bytes()),
+                before
+            );
+            assert!(host.output_budget_violation().is_none());
+
+            let good = store_tlv(
+                &mut vm,
+                PointerType::AxtAnchoredSpendV1,
+                &norito_blob(spend),
+            );
+            vm.set_register(10, good);
+            host.syscall(ivm_sys::SYSCALL_AXT_STAGE_ANCHORED_SPEND, &mut vm)
+                .unwrap();
+            assert_eq!(host.retained_output_items(), before.0 + 1);
+            assert!(host.retained_output_bytes() > before.1);
+        }
+        // An actual budget refusal takes precedence and still blocks export.
+        vm.set_register(10, ptr);
+        assert!(host.handle_axt_stage_anchored_pair(&vm).is_err());
+        assert_eq!(host.axt_state.as_ref().unwrap().spends(), spends);
+        assert!(matches!(
+            host.output_budget_violation(),
+            Some(HostOutputBudgetViolation::ItemCount {
+                attempted: 5,
+                limit: 4
+            })
+        ));
+        assert!(host.take_execution_artifacts(None).is_err());
+    }
+
+    #[test]
+    fn axt_spends_keep_the_original_contract_through_nested_rollback_and_apply() {
+        let (descriptor, spends) = signed_axt_fixture();
+        let sender = ALICE_ID.clone();
+        let root = axt_contract_authorization(&spends[0]);
+        let address = &root.contract_address;
         let mut host = CoreHost::new(sender.clone());
         let mut vm = IVM::new(1_000_000);
         host.bind_contract_runtime_context(address.subject_id(), root.clone());

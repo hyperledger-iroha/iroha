@@ -551,7 +551,8 @@ fn staking_successor_rejects_signed_and_callback_reductions_without_stalling() {
                 staker: owner.clone(),
                 request_id: Hash::new(id),
                 amount: Quantity::one(),
-                release_at_ms: 10_000,
+                // One fixture epoch is 3,600 blocks of one millisecond.
+                release_at_ms: 3_000,
             }
             .into()
         }),

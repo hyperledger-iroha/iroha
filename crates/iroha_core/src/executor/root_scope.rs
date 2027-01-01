@@ -84,23 +84,31 @@ pub fn captured_dataspace(
     Ok(dataspace)
 }
 
+/// Why a private root executes no raw or proved IVM. Queue admission and execution say the same.
+pub const ADDRESS_BOUND_EXECUTION_REQUIRED: &str =
+    "private roots require address-bound contract execution";
+
+/// Whether a root of `scope` refuses `executable` because it names no contract address.
+pub const fn requires_address_bound_execution(
+    scope: SumeragiRootScope,
+    executable: &iroha_data_model::transaction::Executable,
+) -> bool {
+    matches!(scope, SumeragiRootScope::Dataspace { .. })
+        && matches!(
+            executable,
+            iroha_data_model::transaction::Executable::Ivm(_)
+                | iroha_data_model::transaction::Executable::IvmProved(_)
+        )
+}
+
 /// Private contracts execute through exact on-chain addresses, including atomic batches.
 /// Unbound raw IVM/proved overlays cannot acquire a root-local durable-state namespace.
 pub fn ensure_executable_scope(
     state: &mut StateTransaction<'_, '_>,
     executable: &iroha_data_model::transaction::Executable,
 ) -> Result<(), ValidationFail> {
-    if matches!(
-        execution_root_scope(state)?,
-        SumeragiRootScope::Dataspace { .. }
-    ) && matches!(
-        executable,
-        iroha_data_model::transaction::Executable::Ivm(_)
-            | iroha_data_model::transaction::Executable::IvmProved(_)
-    ) {
-        return Err(denied(
-            "private roots require address-bound contract execution",
-        ));
+    if requires_address_bound_execution(execution_root_scope(state)?, executable) {
+        return Err(denied(ADDRESS_BOUND_EXECUTION_REQUIRED));
     }
     Ok(())
 }

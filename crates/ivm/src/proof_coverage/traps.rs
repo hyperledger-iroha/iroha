@@ -841,7 +841,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm_abi/src/axt.rs",
         SyscallTrap: [NoritoInvalid, PermissionDenied],
-        LocalDeferral: [ExecutionDeferred],
+        LocalDeferral: [DecodeDeferred, ExecutionDeferred],
         OutsideInvocation: [NoritoInvalid, PermissionDenied],
     ),
     producer!(
@@ -904,6 +904,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         PrepareRejection: [NoritoInvalid],
         InitializationTrap: [NoritoInvalid],
         SyscallTrap: [NoritoInvalid],
+        LocalDeferral: [DecodeDeferred],
     ),
     // The admitted executable range is borrowed again from the artifact bytes before
     // static analysis; a summary or image that no longer matches the admission seal is

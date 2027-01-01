@@ -5,7 +5,7 @@ mod tests {
         Connection, SoranetHandshakeConfig, cryptographer::Cryptographer, state::*, test_network_id,
     };
     use crate::{ConfidentialHandshakeCaps, ConsensusConfigCaps, ConsensusMode, RelayRole};
-    use iroha_crypto::{Algorithm, KeyPair, Signature, encryption::ChaCha20Poly1305};
+    use iroha_crypto::{Algorithm, KeyPair, Signature, encryption::Aes256Gcm};
     use iroha_primitives::addr::SocketAddr;
     use norito::codec::{DecodeAll, Encode};
     use std::{
@@ -409,22 +409,18 @@ mod tests {
             delegation_test_challenge(0x73),
             None,
         );
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x74; 32])
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[0x74; 32])
             .expect("valid session key");
         let hello = unsigned_handshake_hello(&node, "127.0.0.1:1337".parse().expect("address"));
-        let canonical = handshake_signature_payload::<ChaCha20Poly1305>(
-            &cryptographer,
-            &hello,
-            &frame.binding,
-            None,
-        );
+        let canonical =
+            handshake_signature_payload::<Aes256Gcm>(&cryptographer, &hello, &frame.binding, None);
         let mut mutated = frame.canonical_signed_frame.clone();
         *mutated.last_mut().expect("frame byte") ^= 1;
         let mutated_binding = super::soranet_transport_delegation_binding_v5(&mutated);
         assert_ne!(frame.binding, mutated_binding);
         assert_ne!(
             canonical,
-            handshake_signature_payload::<ChaCha20Poly1305>(
+            handshake_signature_payload::<Aes256Gcm>(
                 &cryptographer,
                 &hello,
                 &mutated_binding,
@@ -510,8 +506,8 @@ mod tests {
             relay_role: RelayRole::Disabled,
         };
         let (outbound_result, inbound_result) = tokio::join!(
-            ConnectedTo::send_client_hello::<ChaCha20Poly1305>(outbound),
-            ConnectedFrom::read_client_hello::<ChaCha20Poly1305>(inbound),
+            ConnectedTo::send_client_hello::<Aes256Gcm>(outbound),
+            ConnectedFrom::read_client_hello::<Aes256Gcm>(inbound),
         );
         outbound_result.expect("outbound SoraNet handshake");
         inbound_result.expect("inbound SoraNet handshake");
@@ -559,8 +555,8 @@ mod tests {
             relay_role: RelayRole::Disabled,
         };
         let (_outbound_result, inbound_result) = tokio::join!(
-            ConnectedTo::send_client_hello::<ChaCha20Poly1305>(outbound),
-            ConnectedFrom::read_client_hello::<ChaCha20Poly1305>(inbound),
+            ConnectedTo::send_client_hello::<Aes256Gcm>(outbound),
+            ConnectedFrom::read_client_hello::<Aes256Gcm>(inbound),
         );
         assert!(matches!(
             inbound_result,
@@ -693,8 +689,8 @@ mod tests {
     }
     async fn read_crafted_handshake_hello(
         hello: HandshakeHello,
-        cryptographer: Cryptographer<ChaCha20Poly1305>,
-    ) -> Result<Ready<ChaCha20Poly1305>, crate::Error> {
+        cryptographer: Cryptographer<Aes256Gcm>,
+    ) -> Result<Ready<Aes256Gcm>, crate::Error> {
         use tokio::io::AsyncWriteExt;
         let encoded =
             encode_handshake_message(&cryptographer, &hello).expect("encode crafted hello");
@@ -710,7 +706,7 @@ mod tests {
             .write_all(&encoded)
             .await
             .expect("write hello bytes");
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
             connection: Connection::from_split(15, receiver_read, receiver_write),
             expected_peer_id: None,
@@ -756,17 +752,17 @@ mod tests {
     }
     #[test]
     fn handshake_signature_payload_is_consistent_between_sides() {
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0xA5; 32])
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[0xA5; 32])
             .expect("valid key length");
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let hello = unsigned_handshake_hello(&random_node_key_pair(), addr);
-        let sender_payload = handshake_signature_payload::<ChaCha20Poly1305>(
+        let sender_payload = handshake_signature_payload::<Aes256Gcm>(
             &cryptographer,
             &hello,
             &TEST_SORANET_TRANSPORT_BINDING,
             None,
         );
-        let receiver_payload = handshake_signature_payload::<ChaCha20Poly1305>(
+        let receiver_payload = handshake_signature_payload::<Aes256Gcm>(
             &cryptographer,
             &hello,
             &TEST_SORANET_TRANSPORT_BINDING,
@@ -778,7 +774,7 @@ mod tests {
     fn handshake_signature_payload_rejects_same_name_different_genesis() {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let mut hello_a = unsigned_handshake_hello(&random_node_key_pair(), addr);
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x5A; 32])
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[0x5A; 32])
             .expect("valid key length");
         let display_name = iroha_model_base::chain::ChainId::from("shared-display-name");
         let network_a = test_network_id("handshake-genesis-a");
@@ -786,13 +782,13 @@ mod tests {
         hello_a.network_id = network_a;
         let mut hello_b = hello_a.clone();
         hello_b.network_id = network_b;
-        let payload_a = handshake_signature_payload::<ChaCha20Poly1305>(
+        let payload_a = handshake_signature_payload::<Aes256Gcm>(
             &cryptographer,
             &hello_a,
             &TEST_SORANET_TRANSPORT_BINDING,
             None,
         );
-        let payload_b = handshake_signature_payload::<ChaCha20Poly1305>(
+        let payload_b = handshake_signature_payload::<Aes256Gcm>(
             &cryptographer,
             &hello_b,
             &TEST_SORANET_TRANSPORT_BINDING,
@@ -805,7 +801,7 @@ mod tests {
     fn handshake_signature_payload_binds_the_full_session_hash() {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let hello = unsigned_handshake_hello(&random_node_key_pair(), addr);
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x3C; 32])
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[0x3C; 32])
             .expect("valid key length");
         let mut same_compact_prefix = cryptographer.clone();
         same_compact_prefix.session_binding[iroha_crypto::Hash::LENGTH - 1] ^= 1;
@@ -813,13 +809,13 @@ mod tests {
             cryptographer.disambiguator, same_compact_prefix.disambiguator,
             "fixture must preserve the 64-bit operational tie-breaker"
         );
-        let expected = handshake_signature_payload::<ChaCha20Poly1305>(
+        let expected = handshake_signature_payload::<Aes256Gcm>(
             &cryptographer,
             &hello,
             &TEST_SORANET_TRANSPORT_BINDING,
             None,
         );
-        let changed = handshake_signature_payload::<ChaCha20Poly1305>(
+        let changed = handshake_signature_payload::<Aes256Gcm>(
             &same_compact_prefix,
             &hello,
             &TEST_SORANET_TRANSPORT_BINDING,
@@ -832,14 +828,14 @@ mod tests {
     }
     #[test]
     fn handshake_signature_payload_binds_all_advertised_capabilities() {
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x6D; 32])
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[0x6D; 32])
             .expect("valid key length");
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let mut hello = unsigned_handshake_hello(&random_node_key_pair(), addr);
         hello.consensus.mode = Some(ConsensusMode::Permissioned);
         hello.confidential.enabled = Some(true);
         hello.crypto.sm_enabled = Some(false);
-        let expected = handshake_signature_payload::<ChaCha20Poly1305>(
+        let expected = handshake_signature_payload::<Aes256Gcm>(
             &cryptographer,
             &hello,
             &TEST_SORANET_TRANSPORT_BINDING,
@@ -849,7 +845,7 @@ mod tests {
         changed.relay = RelayRole::Hub;
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
+            handshake_signature_payload::<Aes256Gcm>(
                 &cryptographer,
                 &changed,
                 &TEST_SORANET_TRANSPORT_BINDING,
@@ -861,7 +857,7 @@ mod tests {
         changed.consensus.mode = Some(ConsensusMode::Npos);
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
+            handshake_signature_payload::<Aes256Gcm>(
                 &cryptographer,
                 &changed,
                 &TEST_SORANET_TRANSPORT_BINDING,
@@ -873,7 +869,7 @@ mod tests {
         changed.confidential.enabled = Some(false);
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
+            handshake_signature_payload::<Aes256Gcm>(
                 &cryptographer,
                 &changed,
                 &TEST_SORANET_TRANSPORT_BINDING,
@@ -885,7 +881,7 @@ mod tests {
         changed.crypto.sm_enabled = Some(true);
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
+            handshake_signature_payload::<Aes256Gcm>(
                 &cryptographer,
                 &changed,
                 &TEST_SORANET_TRANSPORT_BINDING,
@@ -897,7 +893,7 @@ mod tests {
         changed.trust.scion_supported = true;
         assert_ne!(
             expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
+            handshake_signature_payload::<Aes256Gcm>(
                 &cryptographer,
                 &changed,
                 &TEST_SORANET_TRANSPORT_BINDING,
@@ -910,10 +906,10 @@ mod tests {
     async fn handshake_rejects_capabilities_changed_after_signing() {
         let key_pair = random_node_key_pair();
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x4E; 32])
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[0x4E; 32])
             .expect("valid key length");
         let mut hello = unsigned_handshake_hello(&key_pair, addr);
-        let payload = handshake_signature_payload::<ChaCha20Poly1305>(
+        let payload = handshake_signature_payload::<Aes256Gcm>(
             &cryptographer,
             &hello,
             &TEST_SORANET_TRANSPORT_BINDING,
@@ -942,12 +938,12 @@ mod tests {
     ) -> Result<(), crate::Error> {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let key_pair = delegation_test_key(0x41, Algorithm::BlsNormal);
-        let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x7C; 32])
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[0x7C; 32])
             .expect("valid key length");
         let (stream_a, stream_b) = tokio::io::duplex(512);
         let (sender_read, sender_write) = tokio::io::split(stream_a);
         let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: addr,
             expected_peer_id: None,
             key_pair,
@@ -962,7 +958,7 @@ mod tests {
             local_scion_supported: true,
             trust_gossip: true,
         });
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(
                 delegation_test_key(0x42, Algorithm::BlsNormal)
                     .public_key()
@@ -1176,11 +1172,11 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1338".parse().unwrap();
         let key_pair = random_node_key_pair();
         let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[12u8; 32]).unwrap();
+            Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[12u8; 32]).unwrap();
         let (stream_a, stream_b) = tokio::io::duplex(1024);
         let (sender_read, sender_write) = tokio::io::split(stream_a);
         let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: addr.clone(),
             expected_peer_id: None,
             key_pair,
@@ -1195,7 +1191,7 @@ mod tests {
             local_scion_supported: true,
             trust_gossip: true,
         });
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
             connection: Connection::from_split(22, receiver_read, receiver_write),
             expected_peer_id: None,
@@ -1379,8 +1375,7 @@ mod tests {
     }
     #[test]
     fn untagged_handshake_is_rejected() {
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
         let key_pair = random_node_key_pair();
         let (_, pk_bytes) = key_pair
             .public_key()
@@ -1425,7 +1420,7 @@ mod tests {
     #[test]
     fn versioned_handshake_preserves_trust_flag() {
         let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[11u8; 32]).unwrap();
+            Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[11u8; 32]).unwrap();
         let key_pair = random_node_key_pair();
         let (_, pk_bytes) = key_pair
             .public_key()
@@ -1493,17 +1488,15 @@ mod tests {
         let key_pair = random_node_key_pair();
         let connection = Connection::from_split(7, tokio::io::empty(), tokio::io::sink());
         let cryptographer =
-            super::cryptographer::Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(
-                &[42u8; 32],
-            )
-            .expect("valid key length");
+            super::cryptographer::Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[42u8; 32])
+                .expect("valid key length");
         let caps = ConfidentialHandshakeCaps {
             enabled: true,
             assume_valid: false,
             verifier_backend: "halo2-ipa-".repeat(7000),
             features: None,
         };
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: addr,
             expected_peer_id: None,
             key_pair,
@@ -1518,7 +1511,7 @@ mod tests {
             local_scion_supported: true,
             trust_gossip: true,
         });
-        let err = match SendKey::<ChaCha20Poly1305>::send_our_public_key(send_key).await {
+        let err = match SendKey::<Aes256Gcm>::send_our_public_key(send_key).await {
             Ok(_) => panic!("expected HandshakeMessageTooLarge error"),
             Err(err) => err,
         };
@@ -1530,12 +1523,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn outbound_handshake_rejects_ed25519_node_identity() {
         let key_pair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: "127.0.0.1:1337".parse().expect("address"),
             expected_peer_id: None,
             key_pair,
             connection: Connection::from_split(7, tokio::io::empty(), tokio::io::sink()),
-            cryptographer: Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[42u8; 32])
+            cryptographer: Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[42u8; 32])
                 .expect("valid key length"),
             network_id: test_network_id("test-chain"),
             soranet_transport_binding: TEST_SORANET_TRANSPORT_BINDING,
@@ -1561,12 +1554,11 @@ mod tests {
     async fn handshake_v1_propagates_trust_and_scion_capabilities() {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
         let key_pair = random_node_key_pair();
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[7u8; 32]).unwrap();
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[7u8; 32]).unwrap();
         let (stream_a, stream_b) = tokio::io::duplex(256);
         let (sender_read, sender_write) = tokio::io::split(stream_a);
         let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: addr.clone(),
             expected_peer_id: None,
             key_pair,
@@ -1581,7 +1573,7 @@ mod tests {
             local_scion_supported: true,
             trust_gossip: true,
         });
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
             connection: Connection::from_split(2, receiver_read, receiver_write),
             expected_peer_id: None,
@@ -1630,7 +1622,7 @@ mod tests {
             .try_to_bytes()
             .expect("fixture public key must be valid");
         let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[13u8; 32]).unwrap();
+            Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[13u8; 32]).unwrap();
         let hello = HandshakeHello {
             network_id: test_network_id("test-chain"),
             public_key: public_key.to_vec(),
@@ -1664,7 +1656,7 @@ mod tests {
         let (_sender_read, mut sender_write) = tokio::io::split(stream_a);
         let (receiver_read, receiver_write) = tokio::io::split(stream_b);
         write_framed_handshake(&mut sender_write, &encoded).await;
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
             connection: Connection::from_split(15, receiver_read, receiver_write),
             expected_peer_id: None,
@@ -1693,9 +1685,9 @@ mod tests {
             let addr: SocketAddr = "127.0.0.1:1443".parse().unwrap();
             let key_pair = KeyPair::random_with_algorithm(algorithm);
             let cryptographer =
-                Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[13u8; 32]).unwrap();
+                Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[13u8; 32]).unwrap();
             let mut hello = unsigned_handshake_hello(&key_pair, addr);
-            let payload = handshake_signature_payload::<ChaCha20Poly1305>(
+            let payload = handshake_signature_payload::<Aes256Gcm>(
                 &cryptographer,
                 &hello,
                 &TEST_SORANET_TRANSPORT_BINDING,
@@ -1725,13 +1717,12 @@ mod tests {
         let key_pair = delegation_test_key(0xb1, suite);
         let local = delegation_test_key(0xb2, suite);
         let expected_peer = super::PeerId::from(key_pair.public_key().clone());
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
         let transport_binding = [0x5Au8; iroha_crypto::Hash::LENGTH];
         let (stream_a, stream_b) = tokio::io::duplex(256);
         let (sender_read, sender_write) = tokio::io::split(stream_a);
         let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: addr,
             expected_peer_id: None,
             key_pair,
@@ -1751,7 +1742,7 @@ mod tests {
             local_scion_supported: true,
             trust_gossip: true,
         });
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(local.public_key().clone()),
             connection: Connection::from_split_with_binding(
                 12,
@@ -1788,11 +1779,11 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1446".parse().unwrap();
         let key_pair = random_node_key_pair();
         let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[10u8; 32]).unwrap();
+            Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[10u8; 32]).unwrap();
         let (stream_a, stream_b) = tokio::io::duplex(256);
         let (sender_read, sender_write) = tokio::io::split(stream_a);
         let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: addr,
             expected_peer_id: None,
             key_pair,
@@ -1812,7 +1803,7 @@ mod tests {
             local_scion_supported: true,
             trust_gossip: true,
         });
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
             connection: Connection::from_split_with_binding(
                 14,
@@ -1854,12 +1845,11 @@ mod tests {
         let actual_key_pair = random_node_key_pair();
         let expected_peer_id =
             iroha_model_base::peer::PeerId::from(random_node_key_pair().public_key().clone());
-        let cryptographer =
-            Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[8u8; 32]).unwrap();
+        let cryptographer = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[8u8; 32]).unwrap();
         let (stream_a, stream_b) = tokio::io::duplex(256);
         let (sender_read, sender_write) = tokio::io::split(stream_a);
         let (receiver_read, receiver_write) = tokio::io::split(stream_b);
-        let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
+        let send_key = SendKey::<Aes256Gcm>::new(SendKeyInit {
             our_public_address: addr.clone(),
             expected_peer_id: None,
             key_pair: actual_key_pair,
@@ -1874,7 +1864,7 @@ mod tests {
             local_scion_supported: true,
             trust_gossip: true,
         });
-        let get_key = GetKey::<ChaCha20Poly1305> {
+        let get_key = GetKey::<Aes256Gcm> {
             local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
             connection: Connection::from_split(4, receiver_read, receiver_write),
             expected_peer_id: Some(expected_peer_id.clone()),
@@ -1954,11 +1944,10 @@ mod tests {
             trust_gossip: true,
             relay_role: RelayRole::Disabled,
         };
-        let err =
-            ConnectedFrom::read_client_hello::<iroha_crypto::encryption::ChaCha20Poly1305>(cf)
-                .await
-                .err()
-                .expect("expected error on bad preface");
+        let err = ConnectedFrom::read_client_hello::<iroha_crypto::encryption::Aes256Gcm>(cf)
+            .await
+            .err()
+            .expect("expected error on bad preface");
         assert!(matches!(err, crate::Error::HandshakeBadPreface));
     }
 

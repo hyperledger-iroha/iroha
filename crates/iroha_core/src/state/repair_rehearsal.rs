@@ -405,6 +405,7 @@ impl State {
                 reservation,
                 &mut cache,
                 None,
+                None,
             )
             .map_err(|error| error.to_string())?;
             let attempted_world = WorldStateAccumulator::capture(&block.world)?

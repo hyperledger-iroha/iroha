@@ -1553,7 +1553,8 @@ mod tests {
                 ETH,
                 SccpNetworkV1::BscMainnet,
                 SccpNetworkV1::TonMainnet,
-                SccpNetworkV1::TonTestnet
+                SccpNetworkV1::TonTestnet,
+                SccpNetworkV1::SolanaMainnet
             ]
         );
         assert_eq!(compiled_supported_until_ms(SccpNetworkV1::SoraTaira), None);

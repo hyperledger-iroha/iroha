@@ -533,8 +533,11 @@ Root {
             replay_cache_max_sequence_lag: 4096,
             replay_cache_store_dir: "./storage/da_replay",
             manifest_store_dir: "./storage/da_manifests",
-            source_storage_budget_bytes: 4294967296,
+            source_storage_budget_bytes: 34359738368,
+            stream_storage_budget_bytes: 6442450944,
+            stream_idle_secs: 86400,
             max_concurrent_compute_jobs: 1,
+            max_queued_compute_jobs: 16,
             spool_queue_capacity: 1024,
             spool_batch_max: 32,
             governance_metadata_key: [REDACTED; 0 configured],
@@ -552,8 +555,8 @@ Root {
                 },
                 overrides: {
                     TaikaiSegment: RetentionPolicy {
-                        hot_retention_secs: 86400,
-                        cold_retention_secs: 1209600,
+                        hot_retention_secs: 3600,
+                        cold_retention_secs: 3600,
                         required_replicas: 5,
                         storage_class: Hot,
                         governance_tag: GovernanceTag(
@@ -581,8 +584,8 @@ Root {
                 },
                 taikai_availability: {
                     Hot: RetentionPolicy {
-                        hot_retention_secs: 86400,
-                        cold_retention_secs: 1209600,
+                        hot_retention_secs: 3600,
+                        cold_retention_secs: 3600,
                         required_replicas: 5,
                         storage_class: Hot,
                         governance_tag: GovernanceTag(
@@ -591,7 +594,7 @@ Root {
                     },
                     Warm: RetentionPolicy {
                         hot_retention_secs: 21600,
-                        cold_retention_secs: 2592000,
+                        cold_retention_secs: 21600,
                         required_replicas: 4,
                         storage_class: Warm,
                         governance_tag: GovernanceTag(
@@ -600,7 +603,7 @@ Root {
                     },
                     Cold: RetentionPolicy {
                         hot_retention_secs: 3600,
-                        cold_retention_secs: 15552000,
+                        cold_retention_secs: 86400,
                         required_replicas: 3,
                         storage_class: Cold,
                         governance_tag: GovernanceTag(
@@ -732,6 +735,9 @@ Root {
         ),
         native_context_archive_max_bytes: 16777216,
         blocks_in_memory: 1024,
+        resident_block_bytes: Bytes(
+            2147483648,
+        ),
         history_checkpoint_cache_capacity: 8192,
         block_hash_history_bytes: Bytes(
             268435456,
@@ -827,6 +833,11 @@ Root {
             verifier_concurrency: 2,
             verification_rate_per_sec: 8,
             verification_burst: 16,
+        },
+        sccp_proofs: QueueSccpProofs {
+            tracked_sources: 4096,
+            verification_rate_per_sec: 8,
+            verification_burst: 32,
         },
     },
     nexus: Nexus {
@@ -2077,6 +2088,10 @@ Root {
                 bsc: [
                     "https://bsc-dataseed.bnbchain.org/",
                     "https://bsc-rpc.publicnode.com/",
+                ],
+                solana: [
+                    "https://api.mainnet-beta.solana.com/",
+                    "https://solana-rpc.publicnode.com/",
                 ],
                 ton_liteservers: [
                     "5.9.10.47:19949:n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=",

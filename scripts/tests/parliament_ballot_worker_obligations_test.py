@@ -2,6 +2,7 @@
 
 import json
 import struct
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,21 @@ from check_parliament_ballot_canonical_resources_test import case, observed
 from parliament_ballot_image_double import Image
 
 probe, counts, shapes = ledger.probe, ledger.counts, ledger.worker_shapes
+
+
+def test_transport_keeps_worker_aes_selection_explicit():
+    """Cargo unifies the transport and proof provider even in a portable example build."""
+    manifest = tomllib.loads((ledger.ROOT / "crates/iroha_crypto/Cargo.toml").read_text())
+    dependencies = manifest["dependencies"]
+    for name in ("aes", "aes-gcm"):
+        assert dependencies[name]["default-features"] is False
+        assert "zeroize" in dependencies[name]["features"]
+    assert "hardware" not in dependencies["aes"]["features"]
+    # The optional provider in aes-gcm enables aes/default, which includes hardware.
+    assert "aes" not in dependencies["aes-gcm"]["features"]
+    features = manifest["features"]
+    assert {name for name, edges in features.items() if "aes-gcm/aes" in edges} == {"p2p-accel"}
+    assert all("p2p-accel" not in edges for edges in features.values())
 
 
 def test_initial_and_replayed_builds_require_six_distinct_example_binaries():

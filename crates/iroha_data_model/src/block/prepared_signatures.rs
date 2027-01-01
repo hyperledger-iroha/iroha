@@ -45,7 +45,7 @@ use norito::{
 mod immutable;
 pub(crate) mod parent_result;
 pub(super) mod payload_comparison;
-use parent_result::{ResultOverlap, context};
+use parent_result::{ResultOverlap, context, entries};
 
 /// Original prepared scope, complete-frame, source or signature-custody failure.
 #[derive(Debug, thiserror::Error)]
@@ -917,9 +917,13 @@ impl DecodeField<1, Vec<crate::transaction::signed::TransactionEntrypoint>> for 
                 })
             });
         let tail = context::after_entries(self.context_input, bytes);
+        // Only the first attempt of an unmetered reader has private counters
+        // that can later absorb a helper's charges. Shared tables stay serial.
+        let split = self.context_input.is_some();
         let (entries, context) =
             context::alongside_entries(tail, || match self.tables.as_deref_mut() {
                 Some(tables) => tables.entries(field),
+                None if split => entries::decode(field).map_err(DecodeIntoError::Codec),
                 None => field.decode_owned().map_err(DecodeIntoError::Codec),
             });
         self.external_entrypoints = DecodedField::Decoded(entries?);

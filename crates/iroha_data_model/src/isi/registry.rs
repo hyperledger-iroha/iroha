@@ -548,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(Sha256::digest(compiled.as_bytes())),
-            "0e0f1f9c6950ee9d01048143d6324d9eb671774b47be794364548708aed6efda",
+            "9b508b529d93c983424c1e65ec4af0b1110234cf67d7e0fcdac8e7ed75b67429",
             "first-release instruction inventory changed"
         );
     }

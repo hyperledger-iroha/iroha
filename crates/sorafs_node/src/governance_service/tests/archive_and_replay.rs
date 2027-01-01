@@ -227,16 +227,10 @@ fn sealed_service_records_and_commitments_ignore_caller_layout() {
     assert!(alternate_frames > 0);
 }
 #[test]
-fn signed_block_archive_decode_and_publication_ignore_caller_layout() {
+fn signed_block_archive_decode_and_binding_ignore_caller_layout() {
     let source = signed_source(2, 0x37, 1_800_000_000);
-    let endpoint = block_prefix_archive_test_endpoint();
-    let (archive, _, head) = signed_block_prefix_archive_fixture(
-        &source,
-        0,
-        2,
-        BlockPrefixArchiveHeadV1::empty(),
-        &endpoint,
-    );
+    let (archive, _, head) =
+        signed_block_prefix_archive_fixture(&source, 0, 2, BlockPrefixArchiveHeadV1::empty());
     let baseline = norito::encode_canonical(&archive).unwrap();
     assert_eq!(
         assert_declared_governance_frame(
@@ -246,17 +240,15 @@ fn signed_block_archive_decode_and_publication_ignore_caller_layout() {
         baseline
     );
     assert_eq!(head.digest, *blake3::hash(&baseline).as_bytes());
-    assert_eq!(head.ipfs_cid, canonical_raw_sha256_cid(&baseline));
     let mut alternate_frames = 0;
     for flags in governance_service_caller_layouts() {
         let _layout = norito::core::DecodeFlagsGuard::enter(flags);
         assert_eq!(
-            decode_signed_block_prefix_archive(&baseline, baseline.len() as u64).unwrap(),
+            decode_signed_block_prefix_archive(&baseline).unwrap(),
             archive
         );
-        assert!(decode_signed_block_prefix_archive(&baseline, baseline.len() as u64 - 1).is_err());
-        verify_block_prefix_archive_publication(&archive, &baseline, &head)
-            .expect("the publication signature still binds exact canonical archive bytes");
+        verify_block_prefix_archive_binding(&archive, &baseline, &head)
+            .expect("the sealed head binds exact canonical archive bytes");
         let alternate = norito::core::to_bytes(&archive).unwrap();
         if alternate != baseline {
             alternate_frames += 1;
@@ -264,16 +256,10 @@ fn signed_block_archive_decode_and_publication_ignore_caller_layout() {
                 norito::decode_from_bytes::<SignedBlockPrefixArchiveV1>(&alternate).unwrap(),
                 archive
             );
-            let error = decode_signed_block_prefix_archive(&alternate, alternate.len() as u64)
+            let error = decode_signed_block_prefix_archive(&alternate)
                 .expect_err("a structurally valid alternate archive frame is not canonical");
             assert!(error.to_string().contains("encoding is not canonical"));
-            let mut substituted = head.clone();
-            substituted.digest = *blake3::hash(&alternate).as_bytes();
-            substituted.ipfs_cid = canonical_raw_sha256_cid(&alternate);
-            assert!(
-                verify_block_prefix_archive_publication(&archive, &alternate, &substituted)
-                    .is_err()
-            );
+            assert!(verify_block_prefix_archive_binding(&archive, &alternate, &head).is_err());
         }
         assert_eq!(norito::core::get_decode_flags(), flags);
     }
@@ -461,9 +447,9 @@ fn source_loader_accepts_checkpointed_full_history_from_real_publisher() {
         listen_addr: "127.0.0.1:0".parse().expect("test address"),
         poll_interval: Duration::from_millis(10),
         max_response_bytes: 1024 * 1024,
-        max_request_bytes: 1024 * 1024,
         max_future_skew_secs: 60,
         allow_head_bootstrap: true,
+        mirror_retention: MirrorRetention::V1,
         expected_producer_signer_handle: producer_signer_handle.to_owned(),
         expected_producer_signer_qualification: TEST_PRODUCER_SIGNER_QUALIFICATION,
         expected_checkpoint_store_handle: "kms:governance-dag:source-producer-checkpoint"
@@ -774,9 +760,9 @@ fn committed_source_loader_authenticates_distinct_signing_key_segments() {
         listen_addr: "127.0.0.1:0".parse().expect("test address"),
         poll_interval: Duration::from_millis(10),
         max_response_bytes: 1024 * 1024,
-        max_request_bytes: 1024 * 1024,
         max_future_skew_secs: 60,
         allow_head_bootstrap: true,
+        mirror_retention: MirrorRetention::V1,
         expected_producer_signer_handle: TEST_PRODUCER_SIGNER_HANDLE.to_owned(),
         expected_producer_signer_qualification: TEST_PRODUCER_SIGNER_QUALIFICATION,
         expected_checkpoint_store_handle: TEST_CHECKPOINT_STORE_HANDLE.to_owned(),
@@ -823,9 +809,9 @@ fn committed_source_loader_authenticates_distinct_signing_key_segments() {
         listen_addr: "127.0.0.1:0".parse().expect("test address"),
         poll_interval: Duration::from_millis(10),
         max_response_bytes: 1024 * 1024,
-        max_request_bytes: 1024 * 1024,
         max_future_skew_secs: 60,
         allow_head_bootstrap: true,
+        mirror_retention: MirrorRetention::V1,
         expected_producer_signer_handle: TEST_PRODUCER_SIGNER_HANDLE.to_owned(),
         expected_producer_signer_qualification: TEST_PRODUCER_SIGNER_QUALIFICATION,
         expected_checkpoint_store_handle: TEST_CHECKPOINT_STORE_HANDLE.to_owned(),
@@ -852,8 +838,12 @@ fn committed_source_loader_authenticates_distinct_signing_key_segments() {
         rotated_without_append.head.head_signature.public_key,
         outgoing_public_key.to_vec()
     );
-    validate_checkpoint_against_source(Some(&outgoing_checkpoint), &rotated_without_append)
-        .expect("service checkpoint continuity survives a provider-only rotation");
+    validate_checkpoint_against_source(
+        Some(&outgoing_checkpoint),
+        &rotated_without_append,
+        MirrorRetention::V1,
+    )
+    .expect("service checkpoint continuity survives a provider-only rotation");
     validate_intent_against_source(&outgoing_intent, None, None, &rotated_without_append)
         .expect("active service intent continuity survives a provider-only rotation");
     let incoming_settlement = settlement(1, timestamp.saturating_add(1));
@@ -877,7 +867,7 @@ fn committed_source_loader_authenticates_distinct_signing_key_segments() {
         segmented.head.head_signature.public_key,
         incoming_public_key.to_vec()
     );
-    validate_checkpoint_against_source(Some(&outgoing_checkpoint), &segmented)
+    validate_checkpoint_against_source(Some(&outgoing_checkpoint), &segmented, MirrorRetention::V1)
         .expect("an authenticated checkpoint at N remains valid after source advances to N+1");
     validate_intent_against_source(&outgoing_intent, None, None, &segmented)
         .expect("a sealed target at N remains recoverable after source advances to N+1");
@@ -913,9 +903,14 @@ fn checkpoint_rejects_rollback_and_fork() {
     let original = signed_source(3, 0x34, 1_800_000_000);
     let checkpoint = checkpoint_from_source(&original);
     let rolled_back = signed_source(2, 0x34, 1_800_000_000);
-    assert!(validate_checkpoint_against_source(Some(&checkpoint), &rolled_back).is_err());
+    assert!(
+        validate_checkpoint_against_source(Some(&checkpoint), &rolled_back, MirrorRetention::V1)
+            .is_err()
+    );
     let fork = signed_source(3, 0x34, 1_800_000_100);
-    assert!(validate_checkpoint_against_source(Some(&checkpoint), &fork).is_err());
+    assert!(
+        validate_checkpoint_against_source(Some(&checkpoint), &fork, MirrorRetention::V1).is_err()
+    );
 }
 #[test]
 fn producer_commit_guard_binds_the_exact_verified_source_index() {
@@ -953,17 +948,21 @@ fn service_checkpoint_and_intent_bind_rotation_stable_signed_head() {
     let intent = intent_from_source(&source);
     let mut provider_rotated = source.clone();
     provider_rotated.index_blake3[0] ^= 0x80;
-    validate_checkpoint_against_source(Some(&checkpoint), &provider_rotated)
+    validate_checkpoint_against_source(Some(&checkpoint), &provider_rotated, MirrorRetention::V1)
         .expect("provider-only index drift preserves checkpoint chain continuity");
     validate_intent_against_source(&intent, None, None, &provider_rotated)
         .expect("provider-only index drift preserves intent chain continuity");
     let mut substituted_head = source.clone();
     substituted_head.blocks[0].bytes[0] ^= 0x80;
     assert!(
-        validate_checkpoint_against_source(Some(&checkpoint), &substituted_head)
-            .expect_err("checkpoint continuity must bind the exact signed source chain")
-            .to_string()
-            .contains("authenticated checkpoint")
+        validate_checkpoint_against_source(
+            Some(&checkpoint),
+            &substituted_head,
+            MirrorRetention::V1
+        )
+        .expect_err("checkpoint continuity must bind the exact signed source chain")
+        .to_string()
+        .contains("authenticated checkpoint")
     );
     assert!(
         validate_intent_against_source(&intent, None, None, &substituted_head)
@@ -1150,7 +1149,7 @@ fn legacy_secret_paths_are_rejected_without_following_symlinks_or_reading_files(
     let link = dir.path().join("legacy-secret-link");
     symlink(&target, &link).expect("create legacy secret symlink");
     for (field, path) in [
-        ("ipfs_bearer_token_path", &link),
+        ("head_bearer_token_path", &link),
         ("head_bearer_token_path", &target),
         ("checkpoint_key_path", &link),
     ] {
@@ -1397,48 +1396,38 @@ fn producer_and_public_service_sealed_slots_coexist_without_cross_mutation() {
 #[test]
 fn mirror_retention_uses_protocol_constants_and_honours_both_caps() {
     let source = signed_source(3, 0x38, 1_800_000_000);
-    let intent = intent_from_source(&source);
     let latest = source.blocks[2].bytes.len() as u64;
     let previous = source.blocks[1].bytes.len() as u64;
     let exact_two = latest + previous;
-    let retained = retained_source_suffix_with_limits(&source, 2, exact_two)
-        .expect("retain exact two-block suffix");
+    let retain = |max_entries, max_bytes| {
+        retained_source_suffix(
+            &source,
+            MirrorRetention {
+                max_entries,
+                max_bytes,
+            },
+        )
+    };
+    let retained = retain(2, exact_two).expect("retain exact two-block suffix");
     assert_eq!(retained.len(), 2);
     assert_eq!(retained[0].block.sequence, 1);
     assert_eq!(retained[1].block.sequence, 2);
-    let one = retained_source_suffix_with_limits(&source, 1, exact_two)
-        .expect("entry cap retains one block");
+    let one = retain(1, exact_two).expect("entry cap retains one block");
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].block.sequence, 2);
-    let byte_limited = retained_source_suffix_with_limits(&source, 3, exact_two - 1)
-        .expect("byte cap retains the newest fitting suffix");
+    let byte_limited =
+        retain(3, exact_two - 1).expect("byte cap retains the newest fitting suffix");
     assert_eq!(byte_limited.len(), 1);
-    assert!(retained_source_suffix_with_limits(&source, 3, latest - 1).is_err());
-    let protocol_retained = merge_published_blocks(None, &intent, &[], &source)
+    assert!(retain(3, latest - 1).is_err());
+    let protocol_retained = retained_source_suffix(&source, MirrorRetention::V1)
         .expect("protocol retention keeps this small complete source");
     assert_eq!(protocol_retained.len(), source.blocks.len());
-    let prefix = signed_source(1, 0x38, 1_800_000_000);
-    assert_eq!(prefix.blocks[0].bytes, source.blocks[0].bytes);
-    let checkpoint = checkpoint_from_source(&prefix);
-    let mut append_intent = intent_from_source(&source);
-    append_intent.generation = checkpoint.generation + 1;
-    append_intent.previous_public_head_blake3 = Some(checkpoint.head_bytes_blake3);
-    append_intent.blocks.drain(..1);
-    let expanded = merge_published_blocks(Some(&checkpoint), &append_intent, &[], &source)
-        .expect("append from a one-block checkpoint backfills the complete retained suffix");
-    assert_eq!(
-        expanded
-            .iter()
-            .map(|block| block.sequence)
-            .collect::<Vec<_>>(),
-        vec![0, 1, 2]
-    );
 }
 #[test]
 fn checkpoint_requires_the_exact_protocol_retained_suffix() {
     let source = signed_source(3, 0x39, 1_800_000_000);
     let checkpoint = checkpoint_from_source(&source);
-    validate_checkpoint_against_source(Some(&checkpoint), &source)
+    validate_checkpoint_against_source(Some(&checkpoint), &source, MirrorRetention::V1)
         .expect("complete protocol-retained suffix validates");
     let mut under_retained = checkpoint;
     under_retained.mirror_blocks.remove(0);
@@ -1483,7 +1472,7 @@ fn checkpoint_body_rejects_inventory_above_protocol_retention_cap() {
 fn v1_max_retention_encoding_budget_fits_durable_stores() {
     // Canonical pretty JSON uses six spaces for nested block fields, four
     // for lookup rows, and six for payload-kind positions. This per-entry
-    // budget covers the eleven block fields, three 64-byte-key lookup rows,
+    // budget covers the ten block fields, three 64-byte-key lookup rows,
     // and one kind position at the widest V1 numeric/string widths. The
     // fixed allowance covers root/head fields, map framing, and all kind keys.
     const MAX_PAYLOAD_KIND_BYTES: usize = 48;
@@ -1506,7 +1495,6 @@ fn v1_max_retention_encoding_budget_fits_durable_stores() {
                 .to_string()
                 .len(),
         ),
-        ("ipfs_cid", quoted(59)),
         ("submission_publisher_account_digest_hex", quoted(64)),
         ("submission_origin", quoted(MAX_SUBMISSION_ORIGIN_BYTES)),
     ];
@@ -1657,37 +1645,25 @@ async fn routes_reject_noncanonical_identifiers_before_lookup() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 #[tokio::test]
-async fn private_ipfs_permission_does_not_authorize_private_head_endpoint() {
-    let config = SorafsGovernanceDagService {
-        allow_insecure_http: true,
-        allow_private_ipfs_endpoint: true,
-        allow_private_head_endpoint: false,
-        ..SorafsGovernanceDagService::default()
-    };
-    let ipfs = build_pinned_endpoint(
-        "http://127.0.0.1:5001",
-        test_authenticator(
-            TEST_IPFS_AUTH_HANDLE,
-            GovernanceDagAuthenticationScope::Ipfs,
-        ),
-        GovernanceDagAuthenticationScope::Ipfs,
-        &config,
-        true,
-    )
-    .await;
-    assert!(ipfs.is_ok());
-    let head = build_pinned_endpoint(
-        "http://127.0.0.1:9099/head",
-        test_authenticator(
-            TEST_HEAD_AUTH_HANDLE,
+async fn private_head_endpoint_requires_explicit_permission() {
+    for allowed in [false, true] {
+        let config = SorafsGovernanceDagService {
+            allow_insecure_http: true,
+            allow_private_head_endpoint: allowed,
+            ..SorafsGovernanceDagService::default()
+        };
+        let head = build_pinned_endpoint(
+            "http://127.0.0.1:9099/head",
+            test_authenticator(
+                TEST_HEAD_AUTH_HANDLE,
+                GovernanceDagAuthenticationScope::SignedHead,
+            ),
             GovernanceDagAuthenticationScope::SignedHead,
-        ),
-        GovernanceDagAuthenticationScope::SignedHead,
-        &config,
-        false,
-    )
-    .await;
-    assert!(head.is_err());
+            &config,
+        )
+        .await;
+        assert_eq!(head.is_ok(), allowed);
+    }
 }
 #[tokio::test]
 async fn dns_policy_rejects_mixed_mapped_overcap_and_timeout_answers() {
@@ -1753,145 +1729,50 @@ async fn dns_policy_rejects_mixed_mapped_overcap_and_timeout_answers() {
     assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
 }
 #[test]
-fn ipfs_urls_cids_and_secret_debug_output_are_canonical() {
+fn secret_debug_output_is_redacted_and_empty_queries_are_refused() {
     let provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         "never-log-this-token",
     ));
     let authenticator = OpaqueAuthenticator::try_new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         TEST_AUTH_QUALIFICATION,
         provider.ingress_binding(),
         provider,
-        GovernanceDagAuthenticationScope::Ipfs,
-        "IPFS authenticator",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "signed-head authenticator",
     )
     .expect("bind test authenticator");
-    let endpoint = PinnedEndpoint {
-        url: Url::parse("http://127.0.0.1:5001/").expect("test URL"),
-        client: Client::builder().no_proxy().build().expect("test client"),
-        authentication_scope: GovernanceDagAuthenticationScope::Ipfs,
-        authenticator: authenticator.clone(),
-        authenticated_wire_body_max_bytes: authenticated_ipfs_wire_body_max_bytes(
-            GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1 as u64,
-        )
-        .expect("derive test authenticated wire-body bound"),
-    };
-    for operation in ["api/v0/version", "api/v0/swarm/peers"] {
-        let url = endpoint
-            .ipfs_url(operation, &[])
-            .expect("construct canonical query-free Kubo URL");
-        assert_eq!(url.as_str(), format!("http://127.0.0.1:5001/{operation}"));
-        assert_eq!(url.query(), None, "empty queries must remain absent");
-        let request = endpoint
-            .request(Method::POST, url.clone())
-            .expect("construct query-free Kubo request")
-            .build()
-            .expect("build query-free Kubo request");
-        let descriptor = canonical_outbound_request_descriptor(
-            &request,
-            endpoint.authentication_scope,
-            endpoint.authenticated_wire_body_max_bytes,
-        )
-        .expect("admit query-free Kubo request before provider I/O");
-        endpoint
-            .authenticator
-            .authenticate(&descriptor)
-            .expect("authenticate exact query-free Kubo request");
-        let mut noncanonical = url;
-        noncanonical.set_query(Some(""));
-        assert!(noncanonical.as_str().ends_with('?'));
-        assert_eq!(
-            canonicalize_governance_dag_outbound_http_request_v1(
-                endpoint.authentication_scope,
-                "POST",
-                noncanonical.as_str(),
-                [("accept-encoding", b"identity".as_slice())],
-                &[],
-                endpoint.authenticated_wire_body_max_bytes,
-            )
-            .expect_err("explicit trailing query delimiter remains forbidden"),
-            GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest,
-        );
-    }
-    let url = endpoint
-        .ipfs_url(
-            "api/v0/cat",
-            &[("arg", TEST_CID_PAYLOAD), ("progress", "false")],
-        )
-        .expect("canonical IPFS URL");
-    let pairs = url.query_pairs().collect::<Vec<_>>();
-    assert_eq!(pairs.len(), 2, "query fields must not be duplicated");
-    assert_eq!(pairs[0], ("arg".into(), TEST_CID_PAYLOAD.into()));
-    assert_eq!(pairs[1], ("progress".into(), "false".into()));
-    let add_url = endpoint
-        .ipfs_url("api/v0/add", IPFS_UNIXFS_V1_ADD_QUERY)
-        .expect("construct fixed-profile IPFS add URL");
-    let add_pairs = add_url
-        .query_pairs()
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        add_pairs,
-        [
-            ("chunker", "size-1048576"),
-            ("cid-version", "1"),
-            ("hash", "sha2-256"),
-            ("max-file-links", "1024"),
-            ("pin", "false"),
-            ("quieter", "true"),
-            ("raw-leaves", "true"),
-            ("trickle", "false"),
-            ("wrap-with-directory", "false"),
-        ]
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-    );
-    for cid in [
-        TEST_CID_PAYLOAD,
-        TEST_CID_BLOCK,
-        TEST_CID_HEAD,
-        TEST_CID_OLD,
-        TEST_CID_NEW,
-        TEST_CID_ATTACKER,
-    ] {
-        assert!(is_canonical_cid_v1(cid), "valid CID rejected: {cid}");
-        assert_eq!(
-            validate_ipfs_cid(cid).expect("canonical CID must validate"),
-            cid
-        );
-    }
-    let uppercase = TEST_CID_PAYLOAD.to_ascii_uppercase();
-    let padded = format!("{TEST_CID_PAYLOAD}=");
-    let truncated = &TEST_CID_PAYLOAD[..TEST_CID_PAYLOAD.len() - 1];
-    for cid in [
-        "",
-        "QmYwAPJzv5CZsnAzt8auVZRnGi2j4XQJKiTyrZq4XgNLwN",
-        "bafytestcid",
-        uppercase.as_str(),
-        padded.as_str(),
-        truncated,
-    ] {
-        assert!(!is_canonical_cid_v1(cid), "invalid CID accepted: {cid}");
-        assert!(validate_ipfs_cid(cid).is_err());
-    }
     let rendered = format!("{authenticator:?}");
     assert!(rendered.contains("[REDACTED]"));
     assert!(!rendered.contains("never-log-this-token"));
-    assert!(rendered.contains(TEST_IPFS_AUTH_HANDLE));
+    assert!(rendered.contains(TEST_HEAD_AUTH_HANDLE));
+    assert_eq!(
+        canonicalize_governance_dag_outbound_http_request_v1(
+            GovernanceDagAuthenticationScope::SignedHead,
+            "GET",
+            "http://127.0.0.1:9099/head?",
+            [("accept-encoding", b"identity".as_slice())],
+            &[],
+            1024,
+        )
+        .expect_err("explicit trailing query delimiter remains forbidden"),
+        GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest,
+    );
 }
 #[test]
 fn authenticator_rotates_per_request_and_redacts_provider_failures() {
     let provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         "first-secret-token",
     ));
     let authenticator = OpaqueAuthenticator::try_new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         TEST_AUTH_QUALIFICATION,
         provider.ingress_binding(),
         provider.clone(),
-        GovernanceDagAuthenticationScope::Ipfs,
-        "IPFS authenticator",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "signed-head authenticator",
     )
     .expect("bind runtime authenticator");
     let client = Client::builder().no_proxy().build().expect("test client");
@@ -1903,7 +1784,7 @@ fn authenticator_rotates_per_request_and_redacts_provider_failures() {
         .expect("build test request");
     let descriptor = canonical_outbound_request_descriptor(
         &request,
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         1024,
     )
     .expect("canonical test request");
@@ -1928,16 +1809,16 @@ fn authenticator_rotates_per_request_and_redacts_provider_failures() {
         .qualification_revision
         .store(1, AtomicOrdering::SeqCst);
     let drifting_provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         "must-not-be-returned",
     ));
     let drifting_authenticator = OpaqueAuthenticator::try_new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         TEST_AUTH_QUALIFICATION,
         drifting_provider.ingress_binding(),
         drifting_provider.clone(),
-        GovernanceDagAuthenticationScope::Ipfs,
-        "IPFS authenticator",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "signed-head authenticator",
     )
     .expect("bind stable runtime authenticator");
     drifting_provider
@@ -1955,12 +1836,12 @@ fn authenticator_rotates_per_request_and_redacts_provider_failures() {
     assert!(error.to_string().contains("refused"));
     assert!(!error.to_string().contains("rotated-secret-token"));
     let mismatch = OpaqueAuthenticator::try_new(
-        "vault:governance/ipfs:other",
+        "vault:governance/head:other",
         TEST_AUTH_QUALIFICATION,
         provider.ingress_binding(),
         provider,
-        GovernanceDagAuthenticationScope::Ipfs,
-        "IPFS authenticator",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "signed-head authenticator",
     )
     .expect_err("mismatched authenticator handle must fail");
     assert!(mismatch.to_string().contains("does not match"));
@@ -1968,16 +1849,16 @@ fn authenticator_rotates_per_request_and_redacts_provider_failures() {
 #[test]
 fn outbound_nonce_sanity_window_never_exhausts_fresh_request_throughput() {
     let provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         "bounded-sender-window",
     ));
     let authenticator = OpaqueAuthenticator::try_new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         TEST_AUTH_QUALIFICATION,
         provider.ingress_binding(),
         provider,
-        GovernanceDagAuthenticationScope::Ipfs,
-        "IPFS authenticator",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "signed-head authenticator",
     )
     .expect("bind request authenticator");
     // Exercise the production eviction path with a small sender window. Filling
@@ -1989,9 +1870,9 @@ fn outbound_nonce_sanity_window_never_exhausts_fresh_request_throughput() {
         .expect("lock sender nonce window")
         .capacity = 2;
     let request = canonical_test_request(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "POST",
-        "https://example.invalid/api/v0/pin/add?arg=cid&recursive=true",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "GET",
+        "https://example.invalid/head?arg=cid",
         &[("accept-encoding", "identity")],
         b"",
     );
@@ -2031,35 +1912,35 @@ fn outbound_nonce_window_expires_entries_at_the_exact_deadline() {
 #[test]
 fn request_auth_envelope_rejects_tamper_replay_key_and_time_failures() {
     let provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         "never-expose-hsm-diagnostic",
     ));
     let authenticator = OpaqueAuthenticator::try_new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         TEST_AUTH_QUALIFICATION,
         provider.ingress_binding(),
         provider,
-        GovernanceDagAuthenticationScope::Ipfs,
-        "IPFS authenticator",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "signed-head authenticator",
     )
     .expect("bind request-auth verifier");
     let request = canonical_test_request(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "POST",
-        "https://example.invalid/api/v0/pin/add?arg=cid&recursive=true",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "GET",
+        "https://example.invalid/head?arg=cid",
         &[("accept-encoding", "identity")],
         b"",
     );
     let tampered = canonical_test_request(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "POST",
-        "https://example.invalid/api/v0/pin/add?arg=other&recursive=true",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "GET",
+        "https://example.invalid/head?arg=other",
         &[("accept-encoding", "identity")],
         b"",
     );
     let now = current_unix_timestamp_seconds();
     let envelope = signed_test_request_auth_envelope(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         &request,
         now,
         now + 15,
@@ -2077,7 +1958,7 @@ fn request_auth_envelope_rejects_tamper_replay_key_and_time_failures() {
         .expect_err("reject URL/request-digest tamper");
     assert!(tamper.to_string().contains("does not match"));
     let wrong_key = signed_test_request_auth_envelope(
-        TEST_HEAD_AUTH_HANDLE,
+        "vault:governance/head:other",
         &request,
         now,
         now + 15,
@@ -2095,7 +1976,7 @@ fn request_auth_envelope_rejects_tamper_replay_key_and_time_failures() {
         now,
         now + 15,
         [0x13; 32],
-        test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE),
+        test_request_auth_public_key(TEST_HEAD_AUTH_HANDLE),
         [0x55; 64],
     )
     .expect("structurally non-zero envelope");
@@ -2112,7 +1993,7 @@ fn request_auth_envelope_rejects_tamper_replay_key_and_time_failures() {
         (now, now + 31, [0x23; 32], "overlong"),
     ] {
         let envelope = signed_test_request_auth_envelope(
-            TEST_IPFS_AUTH_HANDLE,
+            TEST_HEAD_AUTH_HANDLE,
             &request,
             issued_at,
             expires_at,
@@ -2132,14 +2013,12 @@ fn request_auth_envelope_rejects_tamper_replay_key_and_time_failures() {
 #[test]
 fn signed_block_prefix_archive_structurally_covers_pruned_prefix() {
     let source = signed_source(5, 0x74, 1_800_000_000);
-    let intent = intent_from_source(&source);
     let retained_bytes = source.blocks[3..]
         .iter()
         .map(|block| u64::try_from(block.bytes.len()).expect("block length fits u64"))
         .sum();
-    let by_sequence = published_blocks_by_sequence(None, &intent).expect("index published blocks");
-    let retained = select_mirror_suffix(&by_sequence, &source, 2, retained_bytes)
-        .expect("plan bounded mirror suffix");
+    let retained =
+        retained_published_blocks(&source, 2, retained_bytes).expect("plan bounded mirror suffix");
     assert_eq!(
         retained
             .iter()
@@ -2147,13 +2026,11 @@ fn signed_block_prefix_archive_structurally_covers_pruned_prefix() {
             .collect::<Vec<_>>(),
         vec![3, 4]
     );
-    let endpoint = block_prefix_archive_test_endpoint();
     let (archive, bytes, archive_head) = signed_block_prefix_archive_fixture(
         &source,
         0,
         retained[0].sequence,
         BlockPrefixArchiveHeadV1::empty(),
-        &endpoint,
     );
     assert_eq!(
         archive
@@ -2164,8 +2041,7 @@ fn signed_block_prefix_archive_structurally_covers_pruned_prefix() {
         vec![0, 1, 2]
     );
     assert_eq!(
-        decode_signed_block_prefix_archive(&bytes, 1024 * 1024)
-            .expect("decode exact archived prefix"),
+        decode_signed_block_prefix_archive(&bytes).expect("decode exact archived prefix"),
         archive
     );
     let mut checkpoint = checkpoint_from_source(&source);
@@ -2181,102 +2057,60 @@ fn signed_block_prefix_archive_structurally_covers_pruned_prefix() {
 #[test]
 fn signed_block_prefix_archive_rejects_corruption_rollback_and_equivocation() {
     let source = signed_source(4, 0x75, 1_800_000_000);
-    let endpoint = block_prefix_archive_test_endpoint();
-    let (_first, first_bytes, first_head) = signed_block_prefix_archive_fixture(
-        &source,
-        0,
-        2,
-        BlockPrefixArchiveHeadV1::empty(),
-        &endpoint,
-    );
+    let (_first, first_bytes, first_head) =
+        signed_block_prefix_archive_fixture(&source, 0, 2, BlockPrefixArchiveHeadV1::empty());
     let (second, second_bytes, second_head) =
-        signed_block_prefix_archive_fixture(&source, 2, 3, first_head.clone(), &endpoint);
-    verify_block_prefix_archive_publication(&second, &second_bytes, &second_head)
-        .expect("successor publication extends the signed predecessor");
+        signed_block_prefix_archive_fixture(&source, 2, 3, first_head.clone());
+    verify_block_prefix_archive_binding(&second, &second_bytes, &second_head)
+        .expect("successor archive extends the sealed predecessor");
     assert!(
-        verify_block_prefix_archive_publication(&second, &second_bytes, &first_head,).is_err(),
+        verify_block_prefix_archive_binding(&second, &second_bytes, &first_head,).is_err(),
         "an older authenticated head must not satisfy successor readback"
     );
     let mut corrupt = first_bytes;
     let position = corrupt.len() / 2;
     corrupt[position] ^= 0x80;
     assert!(
-        decode_signed_block_prefix_archive(&corrupt, 1024 * 1024).is_err(),
+        decode_signed_block_prefix_archive(&corrupt).is_err(),
         "corrupt canonical archive bytes must fail closed"
     );
     let mut equivocal = second.clone();
     equivocal.target_head_block_cid[0] ^= 0x40;
     let equivocal_bytes = norito::to_bytes(&equivocal).expect("encode equivocal archive");
     assert!(
-        verify_block_prefix_archive_publication(&equivocal, &equivocal_bytes, &second_head,)
-            .is_err(),
-        "the predecessor-bound publication signature must reject equivocation"
+        verify_block_prefix_archive_binding(&equivocal, &equivocal_bytes, &second_head,).is_err(),
+        "the sealed predecessor-bound head must reject equivocation"
     );
     let mut substituted_provider = second.clone();
-    substituted_provider.ipfs_authenticator_revision += 1;
+    substituted_provider.checkpoint_store_revision += 1;
     assert!(
-        verify_block_prefix_archive_publication(
+        verify_block_prefix_archive_binding(
             &substituted_provider,
             &norito::to_bytes(&substituted_provider).expect("encode provider-substituted archive"),
             &second_head,
         )
         .is_err(),
-        "an archive cannot substitute its qualified runtime provider"
+        "an archive cannot substitute its qualified checkpoint store"
     );
     let mut substituted_mapping = second.clone();
-    substituted_mapping.blocks[0].published.ipfs_cid =
-        canonical_raw_sha256_cid(b"substituted-block-bytes");
+    substituted_mapping.blocks[0].published.encoded_blake3 =
+        blake3_array(b"substituted-block-bytes");
     assert!(
         validate_signed_block_prefix_archive(&substituted_mapping).is_err(),
-        "every archived IPFS mapping is recomputed from the exact signed block bytes"
+        "every archived block digest is recomputed from the exact signed block bytes"
     );
     let mut test_marked_provider = second;
-    test_marked_provider.ipfs_authenticator_handle = "test://governance/archive-signer".to_owned();
+    test_marked_provider.checkpoint_store_handle = "test://governance/archive-store".to_owned();
     assert!(
         validate_signed_block_prefix_archive(&test_marked_provider).is_err(),
-        "test-marked archive providers fail canonical validation"
+        "test-marked checkpoint stores fail canonical validation"
     );
-}
-#[test]
-fn archive_publication_attestation_survives_endpoint_and_provider_rotation() {
-    let source = signed_source(2, 0x78, 1_800_000_000);
-    let primary = block_prefix_archive_test_endpoint();
-    let (archive, bytes, head) = signed_block_prefix_archive_fixture(
-        &source,
-        0,
-        1,
-        BlockPrefixArchiveHeadV1::empty(),
-        &primary,
-    );
-    let mut secondary = block_prefix_archive_test_endpoint();
-    secondary.url = Url::parse("http://127.0.0.1:2/").expect("parse secondary archive endpoint");
-    secondary.authenticator = test_authenticator(
-        "provider:governance-dag:archive-failover-secondary",
-        GovernanceDagAuthenticationScope::Ipfs,
-    );
-    assert_ne!(
-        head.publication
-            .as_ref()
-            .expect("archive publication exists")
-            .canonical_url,
-        block_prefix_archive_add_descriptor(&secondary, &archive, &bytes)
-            .expect("build secondary descriptor")
-            .canonical_url(),
-    );
-    verify_block_prefix_archive_publication(&archive, &bytes, &head)
-        .expect("historical publication is self-contained after endpoint failover");
 }
 #[test]
 fn archive_progress_is_sealed_before_suffix_checkpoint() {
     let source = signed_source(4, 0x79, 1_800_000_000);
-    let endpoint = block_prefix_archive_test_endpoint();
-    let (_archive, _bytes, archive_head) = signed_block_prefix_archive_fixture(
-        &source,
-        0,
-        2,
-        BlockPrefixArchiveHeadV1::empty(),
-        &endpoint,
-    );
+    let (_archive, _bytes, archive_head) =
+        signed_block_prefix_archive_fixture(&source, 0, 2, BlockPrefixArchiveHeadV1::empty());
     let provider = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
     let store = test_checkpoint_store(provider);
     let mut intent = intent_from_source(&source);
@@ -2316,7 +2150,6 @@ fn archive_predecessor_commitment_binds_exact_checkpoint_body_and_revision() {
         checkpoint_commitment(Some(&checkpoint), Some(substituted_revision)).is_err(),
         "a predecessor revision cannot be detached from its canonical checkpoint body"
     );
-    let endpoint = block_prefix_archive_test_endpoint();
     let (archive, _archive_bytes, _archive_head) =
         signed_block_prefix_archive_fixture_with_checkpoint(
             &source,
@@ -2325,7 +2158,6 @@ fn archive_predecessor_commitment_binds_exact_checkpoint_body_and_revision() {
             BlockPrefixArchiveHeadV1::empty(),
             commitment,
             checkpoint.generation + 1,
-            &endpoint,
         );
     let mut wrong_position = archive;
     wrong_position.predecessor_block_count -= 1;
@@ -2337,25 +2169,21 @@ fn archive_predecessor_commitment_binds_exact_checkpoint_body_and_revision() {
 #[test]
 fn archive_readback_validation_precedes_checkpoint_construction() {
     let source = signed_source(4, 0x76, 1_800_000_000);
-    let intent = intent_from_source(&source);
     let retained_bytes = source.blocks[2..]
         .iter()
         .map(|block| u64::try_from(block.bytes.len()).expect("block length fits u64"))
         .sum();
-    let by_sequence = published_blocks_by_sequence(None, &intent).expect("index published blocks");
-    let retained = select_mirror_suffix(&by_sequence, &source, 2, retained_bytes)
-        .expect("plan retained suffix");
-    let endpoint = block_prefix_archive_test_endpoint();
+    let retained =
+        retained_published_blocks(&source, 2, retained_bytes).expect("plan retained suffix");
     let (archive, archive_bytes, archive_head) = signed_block_prefix_archive_fixture(
         &source,
         0,
         retained[0].sequence,
         BlockPrefixArchiveHeadV1::empty(),
-        &endpoint,
     );
     let checkpoint_before_crash = checkpoint_from_source(&source);
     let truncated_readback = &archive_bytes[..archive_bytes.len() - 1];
-    assert!(decode_signed_block_prefix_archive(truncated_readback, 1024 * 1024).is_err());
+    assert!(decode_signed_block_prefix_archive(truncated_readback).is_err());
     assert_eq!(checkpoint_before_crash.mirror_blocks.len(), 4);
     assert_eq!(
         checkpoint_before_crash.archive_head,
@@ -2363,12 +2191,12 @@ fn archive_readback_validation_precedes_checkpoint_construction() {
         "a crash before exact readback cannot expose a truncated mirror checkpoint"
     );
     assert_eq!(
-        decode_signed_block_prefix_archive(&archive_bytes, 1024 * 1024)
+        decode_signed_block_prefix_archive(&archive_bytes)
             .expect("restart authenticates the complete staged archive"),
         archive
     );
-    verify_block_prefix_archive_publication(&archive, &archive_bytes, &archive_head)
-        .expect("restart verifies the exact archive publication");
+    verify_block_prefix_archive_binding(&archive, &archive_bytes, &archive_head)
+        .expect("restart verifies the exact sealed archive head");
     let mut committed = checkpoint_before_crash;
     committed.archive_head = archive_head;
     committed.mirror_blocks = retained;
@@ -2378,21 +2206,17 @@ fn archive_readback_validation_precedes_checkpoint_construction() {
 #[test]
 fn signed_block_prefix_archive_checkpoint_cas_fences_replicas_and_replay() {
     let source = signed_source(4, 0x77, 1_800_000_000);
-    let intent = intent_from_source(&source);
     let retained_bytes = source.blocks[2..]
         .iter()
         .map(|block| u64::try_from(block.bytes.len()).expect("block length fits u64"))
         .sum();
-    let by_sequence = published_blocks_by_sequence(None, &intent).expect("index published blocks");
-    let retained = select_mirror_suffix(&by_sequence, &source, 2, retained_bytes)
-        .expect("plan retained suffix");
-    let endpoint = block_prefix_archive_test_endpoint();
+    let retained =
+        retained_published_blocks(&source, 2, retained_bytes).expect("plan retained suffix");
     let (_archive, _bytes, archive_head) = signed_block_prefix_archive_fixture(
         &source,
         0,
         retained[0].sequence,
         BlockPrefixArchiveHeadV1::empty(),
-        &endpoint,
     );
     let mut checkpoint = checkpoint_from_source(&source);
     checkpoint.archive_head = archive_head;
@@ -2426,7 +2250,7 @@ fn sealed_request_auth_replay_fences_two_replica_cas_race() {
     let now = current_unix_timestamp_seconds();
     let expires_at = now + 15;
     let nonce = [0xA7; 32];
-    let slot = request_auth_replay_slot(GovernanceDagAuthenticationScope::Ipfs);
+    let slot = request_auth_replay_slot(GovernanceDagAuthenticationScope::SignedHead);
     let first_result = std::thread::spawn(move || {
         consume_sealed_request_auth_nonce(&first, slot, nonce, expires_at, now)
     });
@@ -2484,13 +2308,13 @@ fn sealed_request_auth_replay_prunes_expiry_but_never_evicts_live_capacity() {
     assert!(
         payload.len()
             <= governance_dag_sealed_state_payload_max_bytes_v1(
-                GovernanceDagSealedStateSlot::IpfsRequestReplay,
+                GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
             )
     );
     let decoded: RequestAuthReplayStateV1 = norito::decode_from_bytes_with_limits(
         &payload,
         request_auth_replay_decode_limits(governance_dag_sealed_state_payload_max_bytes_v1(
-            GovernanceDagSealedStateSlot::IpfsRequestReplay,
+            GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
         )),
     )
     .expect("full replay state must decode within its resource budget");
@@ -2498,17 +2322,17 @@ fn sealed_request_auth_replay_prunes_expiry_but_never_evicts_live_capacity() {
     let provider = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
     {
         let mut inner = provider.inner.lock().expect("lock test sealed state");
-        inner.ipfs_request_replay = Some(GovernanceDagSealedStateRecord::new(
-            GovernanceDagSealedStateSlot::IpfsRequestReplay,
+        inner.signed_head_request_replay = Some(GovernanceDagSealedStateRecord::new(
+            GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
             1,
             payload,
         ));
-        inner.ipfs_request_replay_generation_floor = 1;
+        inner.signed_head_request_replay_generation_floor = 1;
     }
     let store = test_checkpoint_store(provider.clone());
     let full = consume_sealed_request_auth_nonce(
         &store,
-        GovernanceDagSealedStateSlot::IpfsRequestReplay,
+        GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
         [2; 32],
         now + 20,
         now,
@@ -2520,18 +2344,21 @@ fn sealed_request_auth_replay_prunes_expiry_but_never_evicts_live_capacity() {
     );
     consume_sealed_request_auth_nonce(
         &store,
-        GovernanceDagSealedStateSlot::IpfsRequestReplay,
+        GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
         [2; 32],
         now + 20,
         now + 11,
     )
     .expect("expired replay entries should be pruned before admission");
-    let observed = load_sealed_record(&store, GovernanceDagSealedStateSlot::IpfsRequestReplay)
-        .expect("load pruned replay state")
-        .expect("pruned replay state must exist");
+    let observed = load_sealed_record(
+        &store,
+        GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
+    )
+    .expect("load pruned replay state")
+    .expect("pruned replay state must exist");
     let observed_state = decode_request_auth_replay_state(
         &observed,
-        GovernanceDagSealedStateSlot::IpfsRequestReplay,
+        GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
         now + 11,
     )
     .expect("decode pruned replay state");
@@ -2567,16 +2394,16 @@ fn sealed_request_auth_replay_rejects_corrupted_state() {
         let provider = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
         {
             let mut inner = provider.inner.lock().expect("lock test sealed state");
-            inner.ipfs_request_replay = Some(GovernanceDagSealedStateRecord::new(
-                GovernanceDagSealedStateSlot::IpfsRequestReplay,
+            inner.signed_head_request_replay = Some(GovernanceDagSealedStateRecord::new(
+                GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
                 1,
                 payload,
             ));
-            inner.ipfs_request_replay_generation_floor = 1;
+            inner.signed_head_request_replay_generation_floor = 1;
         }
         let error = consume_sealed_request_auth_nonce(
             &test_checkpoint_store(provider),
-            GovernanceDagSealedStateSlot::IpfsRequestReplay,
+            GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
             [0x31; 32],
             1_700_000_010,
             1_700_000_000,

@@ -2,11 +2,13 @@
 //! Keccak commitment. The verifier constructs a single local circuit. Its
 //! only batch-dependent loops run over log(count) coordinates.
 
+mod byte_dot;
 mod circuit;
+mod offset;
 mod slots;
 mod votes;
 
-use super::{GROUP_BITS, GROUPS, LOCAL, STRIDE, column, position};
+use super::{LOCAL, Layout, STRIDE};
 use circuit::{CHALLENGES, Circuit, MIX_LOG};
 use fastpq_prover::XmssRelation;
 use fastpq_xmss_kernel::{E, Transcript, VerifierError, WiringClaims};
@@ -29,14 +31,14 @@ pub(super) fn prove(
     ps: &mut ProverState,
     air: &XmssRelation,
     shape: Shape,
-    count: usize,
+    layout: &Layout,
     x: &[State],
 ) -> OutputClaim {
-    let depth = shape.n_log() - STRIDE.ilog2() as usize + GROUP_BITS;
+    let depth = layout.depth;
     let circuit = Circuit::new(air, &ps.sample_vec(CHALLENGES), depth);
     let alpha = ps.sample_vec(depth);
     let mut y = x.to_vec();
-    // Shared path tails and unused physical rows have the same output.
+    // A single repeated zero suffix fills the remaining committed domain.
     let mut padding = [0; 25];
     keccak_f(&mut padding);
     y.par_iter_mut().for_each(|state| {
@@ -46,23 +48,23 @@ pub(super) fn prove(
             keccak_f(state);
         }
     });
-    let point = votes::prove(ps, &circuit, &alpha, count, x, &y);
+    let point = votes::prove(ps, &circuit, &alpha, layout, x, &y);
     let mix = eq_table_serial(&ps.sample_vec(MIX_LOG));
-    slots::prove(ps, shape, &circuit, point, &mix, x, &y)
+    slots::prove(ps, shape, &circuit, layout, point, &mix, [x, &y])
 }
 
 pub(super) fn verify(
     tr: &mut Transcript<'_>,
     air: &XmssRelation,
-    count: usize,
+    layout: &Layout,
     log_n: usize,
 ) -> Result<WiringClaims, VerifierError> {
-    let depth = log_n - STRIDE.ilog2() as usize + GROUP_BITS;
+    let depth = layout.depth;
     let sample =
         |tr: &mut Transcript<'_>, n| (0..n).map(|_| decode(tr.sample())).collect::<Vec<_>>();
     let circuit = Circuit::new(air, &sample(tr, CHALLENGES), depth);
     let alpha = sample(tr, depth);
-    let (point, projections) = votes::verify(tr, &circuit, &alpha, count)?;
+    let (point, projections) = votes::verify(tr, &circuit, &alpha, layout.offsets[1])?;
     let mix = eq_table_serial(&sample(tr, MIX_LOG));
-    slots::verify(tr, &circuit, point, &projections, &mix)
+    slots::verify(tr, &circuit, layout, log_n, point, &projections, &mix)
 }

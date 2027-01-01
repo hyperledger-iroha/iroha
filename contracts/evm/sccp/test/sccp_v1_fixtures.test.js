@@ -108,7 +108,7 @@ const ROW_COUNTS = Object.freeze({
   "transitions.certificates": 77,
   "transitions.committees": 17,
   "transitions.init_bounds": 5,
-  "transitions.selectors": 24,
+  "transitions.selectors": 25,
   "transitions.event_topics": 8,
   "control.scenarios": 10,
   "control.steps": 42,
@@ -118,10 +118,10 @@ const ROW_COUNTS = Object.freeze({
   "control.controls of an EVM target": 24,
   "control.rejected": 9,
   "control.rejected with a destination outcome": 8,
-  "calldata.selectors": 24,
+  "calldata.selectors": 25,
   "calldata.events": 8,
   "calldata.calls": 13,
-  "calldata.views": 15,
+  "calldata.views": 16,
   "calldata.logs": 4,
   "calldata_conformance.transferToTaira": 13,
   "calldata_conformance.voidFrozen": 12,
@@ -1985,7 +1985,9 @@ for (const hardfork of HARDFORKS) {
               const values = { consensusInstance: scenario.consensus_instance, equivocated: false,
                 maxValidityMs: m.MAX_VALIDITY_MS, isConsumed: false, transferNonces: 0n,
                 tairaNetworkId: scenario.taira_network_id, routeRevision: deployment.routeRevision,
-                maxWrappedSupply: deployment.maxWrappedSupply, mintingPaused: false, controlNonce: 0n, opCount: 0n };
+                maxWrappedSupply: deployment.maxWrappedSupply, mintingPaused: false, controlNonce: 0n, opCount: 0n,
+                contractURI: 'data:application/json;utf8,{"name":"Taira XOR","symbol":"tXOR","decimals":9,'
+                  + `"description":"Taira test XOR; redeemable only on Taira network ${scenario.taira_network_id.slice(2).toUpperCase()}"}` };
               assert(Object.hasOwn(values, row.function), `unhandled golden view ${row.function}`);
               expected = m.iface.encodeFunctionResult(row.function, [values[row.function]]);
             }

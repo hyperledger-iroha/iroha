@@ -15,7 +15,7 @@ use iroha_data_model::{
         dsl::{CommittedTxPredicate, CompoundPredicate},
         error::QueryExecutionFail,
     },
-    transaction::signed::TransactionEntrypoint,
+    transaction::{SignedTransaction, signed::TransactionEntrypoint},
 };
 use norito::{Decode, Encode};
 use std::{collections::BTreeSet, num::NonZeroUsize, ops::ControlFlow};
@@ -348,6 +348,32 @@ impl CommittedNetworkOutcome {
     ) -> &[Result<(), iroha_data_model::block::execution_output::ProfiledTransactionRejection>]
     {
         &self.results
+    }
+}
+
+/// One external transaction with its complete authenticated execution output.
+///
+/// Produced by [`crate::state::State::read_committed_external_execution`]. The header is the
+/// carrier's journal-authenticated Iroha header.
+/// This immutable read result carries no authority to mutate or publish State.
+#[derive(Debug, Clone)]
+pub struct CommittedExternalExecution {
+    pub(crate) header: BlockHeader,
+    pub(crate) transaction: SignedTransaction,
+    pub(crate) output: iroha_data_model::block::execution_output::ExecutionOutputV1,
+}
+impl CommittedExternalExecution {
+    /// The carrier's journal-authenticated Iroha header (height and ledger time).
+    pub fn header(&self) -> &BlockHeader {
+        &self.header
+    }
+    /// The committed transaction.
+    pub fn transaction(&self) -> &SignedTransaction {
+        &self.transaction
+    }
+    /// Its full result, including the fee receipt.
+    pub fn result(&self) -> iroha_data_model::block::execution_output::TransactionResultRef<'_> {
+        self.output.result()
     }
 }
 

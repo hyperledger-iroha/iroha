@@ -178,9 +178,8 @@ the hardened policy-document reader and its 1 MiB document limit.
    receipt documents are each capped at 1 MiB before decoding; GAR and
    distribution bundle contents remain streaming inputs, with stable file and
    directory metadata required across each hash operation.
-4. Torii stores the latest valid RPT digest under `/v1/config/taikai.rpt.digest`
-   so relays and gateways can assert that the operational surface matches the
-   attested policy.
+4. No node route or setting serves an RPT digest. Whoever relies on an attestation
+   verifies the file itself with step 3.
 
 The RPT producer and verifier decode CEK receipts only from canonical framed
 Norito, require the v1 receipt invariants, and require the receipt event/stream
@@ -188,12 +187,6 @@ scope to match the RPT. RPT outputs must be distinct from their JSON companion
 and from every attested input; in particular, an RPT cannot be written inside
 the distribution bundle whose digest it embeds. Verifier report files likewise
 must not alias, overwrite, or be nested within any input they verify.
-
-### CLI integration
-
-- `iroha app taikai status` gains `--show-rpt` to fetch and display the live digest
-  plus attestation window.
-- `sorafs_orchestrator` exposes `taikai.rpt_digest()` for health checks.
 
 ## Acceptance Criteria & Timeline
 

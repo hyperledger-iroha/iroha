@@ -13,13 +13,14 @@ use iroha_sumeragi::{
 
 use super::{
     super::{
+        Completion,
         exec::{ExecDone, ExecOp, ExecSched},
         persist::Backoff,
-        run_exec,
+        proposal_floor, run_exec,
         traits::{BlockStore, Executor, PublicationError},
     },
     block, commit_qc,
-    fakes::{FakeBlocks, FakeExecutor},
+    fakes::{FakeBlocks, FakeClock, FakeExecutor},
     hash,
 };
 
@@ -1316,6 +1317,77 @@ fn control_build_refusal_keeps_exact_request_and_does_not_block_transaction_work
         iroha_sumeragi::types::ControlWitness::try_from_slice(b"canonical pulse").unwrap();
     sched.done(10, ExecDone::ControlWitnessBuilt(Ok(witness)));
     assert!(sched.take_events().iter().any(|event| matches!(event, Event::ControlWitnessBuilt { req: 17, context: exact, witness: bytes } if *exact == context && *bytes == witness)));
+}
+
+/// §9.1: a build that is ready before its clock floor is retried no later than that floor,
+/// whatever its doubled backoff says, and only the wait until the floor is reported.
+#[test]
+fn a_build_waiting_for_its_clock_floor_is_retried_at_that_floor() {
+    let ahead = || ExecDone::Built(Err(PublicationError::Retryable("ClockAhead".into())));
+    let mut sched = ExecSched::new(0, Backoff::default(), super::test_registrations());
+    sched.retain_control_context(Some((partial_context(1), 0)));
+    sched.aim_build(1, 45);
+    sched.build(7, 1, 0, 1024, 100);
+    for (start, waited, refused, retry) in [
+        (0, None, 5, 15),
+        (15, Some(10), 16, 36),
+        // Twice 20 ms more would end at 77.
+        (36, Some(20), 37, 45),
+        // At the floor the backoff starts again and nothing more counts as waiting.
+        (46, Some(8), 46, 56),
+        (56, None, 57, 77),
+    ] {
+        assert!(matches!(sched.next(start), Some(ExecOp::Build { .. })));
+        assert_eq!(
+            sched.end_build_pause(start, 1),
+            waited,
+            "started at {start}"
+        );
+        sched.done(refused, ahead());
+        assert_eq!(sched.wakeup(), retry);
+        assert!(sched.next(retry - 1).is_none());
+    }
+}
+
+/// A floor or a pause of one height never touches the build of another.
+#[test]
+fn a_clock_floor_belongs_to_one_height() {
+    let ahead = || ExecDone::Built(Err(PublicationError::Retryable("ClockAhead".into())));
+    let mut sched = ExecSched::new(0, Backoff::default(), super::test_registrations());
+    sched.retain_control_context(Some((partial_context(1), 0)));
+    sched.aim_build(2, 12);
+    sched.build(7, 1, 0, 1024, 100);
+    assert!(matches!(sched.next(0), Some(ExecOp::Build { .. })));
+    sched.done(5, ahead());
+    assert_eq!(sched.wakeup(), 15);
+    assert_eq!(sched.end_build_pause(15, 1), None);
+    sched.aim_build(1, 100);
+    assert!(matches!(sched.next(15), Some(ExecOp::Build { .. })));
+    sched.done(20, ahead());
+    assert_eq!(sched.end_build_pause(40, 2), None, "paused at height 1");
+}
+
+/// §9.1: rounded to the local clock, the floor of the next block is never named too early.
+#[test]
+fn the_clock_floor_of_the_next_block_is_rounded_up() {
+    use std::time::Duration;
+
+    let clock = FakeClock::default();
+    clock.advance(5_000);
+    let mut exec = FakeExecutor::new(G, RG, config());
+    assert!(proposal_floor(&mut exec, &clock, 3).is_none());
+    for (left, expected) in [
+        (Duration::ZERO, 5_000),
+        (Duration::from_millis(1), 5_003),
+        (Duration::from_micros(700_900), 5_702),
+    ] {
+        exec.state.lock().next_block = Some(left);
+        let Some(Completion::ProposalFloor { height, at }) = proposal_floor(&mut exec, &clock, 3)
+        else {
+            panic!("a known wait names a floor");
+        };
+        assert_eq!((height, at), (4, expected));
+    }
 }
 
 #[test]

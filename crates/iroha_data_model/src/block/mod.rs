@@ -64,6 +64,7 @@ pub mod lane_admission;
 mod lifecycle_custody;
 mod native_results;
 pub use lifecycle_custody::LifecycleOutputCustody;
+pub use native_results::ProposalCommitments;
 /// Explicit applying output policy and bounded reservation arithmetic.
 pub mod output_budget;
 #[cfg(any(test, feature = "transparent_api"))]
@@ -85,6 +86,7 @@ mod proposal_prefix;
 mod shared;
 /// Canonical ordered block signatures and original-pool preparation.
 pub mod signatures;
+mod stored_result;
 #[cfg(any(test, feature = "transparent_api"))]
 use crate::fastpq::TransferTranscript;
 use crate::transaction::signed::{SignedTransaction, TransactionEntrypoint};
@@ -98,6 +100,7 @@ pub use execution_context::{
 pub use header::{BlockHeader as Header, BlockHeader, BlockSignature};
 pub use payload::{BlockPayload as Payload, BlockPayload, BlockResult};
 pub use prepared_signatures::{PreparedSignatureBlockError, PreparedSignedBlockSignaturesDecode};
+pub use proposal::ranges::{ProposalWirePlan, ProposalWorkers};
 pub use proposal_prefix::{MAX_PROPOSAL_PREFIX_BYTES, ParsedProposalPrefix, parse_proposal_prefix};
 pub use shared::{ReservedSharedSignedBlock, SharedBlockAdmissionError, SharedSignedBlock};
 pub use signatures::{BlockSignatureCustodyError, BlockSignatures, PreparedBlockSignatures};
@@ -955,12 +958,16 @@ impl SignedBlock {
     ///
     /// The canonical encoder writes directly into a byte-comparison sink; this does not copy
     /// the payload, decode a second block, or omit signatures or proposal context fields.
+    /// Idle helpers may compare parts of a long transfer sequence with the same encoder.
     ///
     /// # Errors
     /// Returns canonical encoding or archive-limit errors. A differing frame returns false.
     pub fn matches_resultless_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
         if !self.is_resultless_proposal() || wire.first() != Some(&Self::WIRE_VERSION) {
             return Ok(false);
+        }
+        if let Some(result) = self.split_resultless_match(wire) {
+            return result;
         }
         let proposal = SignedBlockOutputCandidate {
             signatures: OutputFieldRef(&self.signatures),
@@ -1514,8 +1521,9 @@ impl SignedBlock {
     }
 
     /// Encode the complete canonical stored wire. A proposal already compared
-    /// with this exact graph can lend its bare payload. All other fields and
-    /// the outer framing are written by the ordinary canonical encoders.
+    /// with this exact graph can lend its bare payload. Repeated transfer
+    /// records may share framing within this write. The certificate and the
+    /// enclosing frame always use the ordinary canonical encoders.
     ///
     /// # Errors
     /// Same codec and archive-limit errors as [`Self::canonical_wire`].
@@ -1525,10 +1533,11 @@ impl SignedBlock {
     ) -> Result<SignedBlockWire, NoritoFrameError> {
         let frame = if let Some(bytes) = proposal.and_then(|p| p.payload_for(self)) {
             let payload = ComparedBlockPayload(bytes);
-            let stored = SignedBlockOutputCandidate {
+            let result = self.result.as_ref().map(stored_result::StoredResult::new);
+            let stored = SignedBlockOutputProjection {
                 signatures: OutputFieldRef(&self.signatures),
                 payload: OutputFieldRef(&payload),
-                result: self.result.as_ref().map(OutputFieldRef),
+                result: result.as_ref().map(OutputFieldRef),
                 commit_certificate: self.commit_certificate.as_ref().map(OutputFieldRef),
             };
             // A single bulk payload write otherwise sets the doubling stride

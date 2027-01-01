@@ -9,8 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DASHBOARDS = (ROOT / "dashboards" / "grafana" / "taikai_viewer.json",)
+ALERTS = ROOT / "dashboards" / "alerts" / "taikai_viewer_rules.yml"
 CATALOG = ROOT / "crates" / "iroha_telemetry" / "src" / "metrics" / "catalog_v2.tsv"
-TAIKAI_METRIC = re.compile(r"\b(?:taikai_|sorafs_|torii_sorafs_)[a-zA-Z0-9_:]+")
+TAIKAI_METRIC = re.compile(r"\b(?:taikai_|sorafs_|torii_sorafs_|torii_da_)[a-zA-Z0-9_:]+")
 
 
 def _registered_metrics() -> set[str]:
@@ -31,9 +32,12 @@ def _base_metric(metric: str) -> str:
 def test_taikai_dashboards_only_query_registered_metrics() -> None:
     registered = _registered_metrics()
     missing: set[str] = set()
-    for path in DASHBOARDS:
-        dashboard = json.loads(path.read_text(encoding="utf-8"))
-        for metric in TAIKAI_METRIC.findall(json.dumps(dashboard)):
+    queries = [json.dumps(json.loads(path.read_text(encoding="utf-8"))) for path in DASHBOARDS]
+    # The alerts name a service and point to counters in their text, so read all of it.
+    queries.append(ALERTS.read_text(encoding="utf-8"))
+    assert "torii_da_custody_used" in queries[-1]
+    for query in queries:
+        for metric in TAIKAI_METRIC.findall(query):
             base = _base_metric(metric)
             if base not in registered:
                 missing.add(base)

@@ -247,6 +247,17 @@ fn local_fastpq_allocation_refusal_defers_without_axt_reject_reason() {
         BlockValidationError::ExecutionDeferred(reason)
             if reason.reason() == ivm::error::ExecutionDeferral::AllocationUnavailable
     ));
+    let deferred = map_axt_fastpq_error(
+        &crate::execution_attempt::tests::refused_fastpq_decode(),
+        "FASTPQ verification failed",
+        1,
+        DataSpaceId::new(7),
+        LaneId::new(0),
+    );
+    assert!(matches!(
+        deferred,
+        BlockValidationError::ExecutionDeferred(reason) if reason.decode_refusal().is_some()
+    ));
     let invalid = map_axt_fastpq_error(
         &(fastpq_prover::Error::CommitmentMismatch),
         "FASTPQ verification failed",

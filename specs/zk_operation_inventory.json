@@ -6229,7 +6229,7 @@
     "evidence": [
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_SPEND: u32 = 0xB5;"},
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_PAIR: u32 = 0xB6;"},
-     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": ".record_spend_pair(spends)?;"},
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": ".record_spend_pair(spends)"},
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
       "symbol": "fn handle_axt_stage_anchored_spend( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
@@ -9854,6 +9854,27 @@
     }
    },
    {
+    "id": "governance.application_poll.read",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/polls/{session}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Read one anonymous application poll at a committed height: its window, credential commitments, counts and accepted records. It offers no lookup by voter or nullifier and carries no finality certificate.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
     "id": "governance.anonymous_ballot.attempt.read",
     "method": "GET",
     "path": "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
@@ -10041,7 +10062,7 @@
     "effect": "read",
     "sdk": "true",
     "product": "wg",
-    "does": "Read a bounded ordered set of exact original State rows with inclusion or absence under the current certified keyed Global execution. Requires signed all-ledger or exact direct read authority for all positions. Python StateProofSchemaV1 and verify_state_rows_v1 verify the selected schema, certified height and exact rows independently.",
+    "does": "Read a bounded ordered set of exact original State rows with inclusion or absence under the present certified keyed Global execution or one of the recent ones that the node keeps. Requires signed all-ledger or exact direct read authority for all positions. Python StateProofSchemaV1 and verify_state_rows_v1 verify the selected schema, certified height and exact rows independently.",
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/ledger_state_rows.rs", "symbol": "pub async fn handler("},
     "sdk_literal": "/v1/ledger/state-proof/",
@@ -11921,7 +11942,7 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "budget_ledger.get(&record.budget_key).ok_or_else(|| { json::Error::InvalidField { field: \"world.axt_replay_ledger\"",
-     "what": "Each replay record refers to a retained permanent budget family.",
+     "what": "Each replay record refers to a budget family that is still retained.",
      "state_field": "world.axt_replay_ledger"
     },
     {
@@ -11933,7 +11954,7 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "record .validate_for_key(key) .map_err(|error| json::Error::InvalidField { field: \"world.axt_handle_budget_ledger\"",
-     "what": "Validate every permanent budget record against its key.",
+     "what": "Validate every retained budget record against its key.",
      "state_field": "world.axt_handle_budget_ledger"
     },
     {
@@ -13369,7 +13390,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 10},
+    "census": {"blake2b": 9, "iroha_hash": 9, "sha2_256": 2},
     "native": [
      {
       "role": "governance hash scheme",
@@ -13382,6 +13403,12 @@
       "algorithm": "First 32 bytes of Blake2b-512 over the domain, draw seed and bare Norito account encoding",
       "path": "crates/iroha_core/src/governance/draw/checked.rs",
       "symbol": "let mut writer = Writer(prefix.clone()); encode_score_input(account, &mut writer)?;"
+     },
+     {
+      "role": "application poll session, poll ID, enrolled account and accepted record",
+      "algorithm": "SHA-256 over the concatenated parts",
+      "path": "crates/iroha_core/src/governance/application_poll.rs",
+      "symbol": "fn digest(parts: &[&[u8]]) -> Id {"
      }
     ],
     "in_circuit": {"none": "No ballot or tally circuit is qualified; the standalone relations are refused."}
@@ -14768,8 +14795,20 @@
    {
     "family": "rust",
     "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
+    "product": "soracloud_fhe",
+    "symbols": ["fhe_governance_permission"]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
     "product": "voting",
     "symbols": ["grants_parliament_manager", "parliament_parameters"]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/taira_validator_config_retirement.rs",
+    "product": "ram_lfe",
+    "symbols": ["retained_ram_lfe", "select_ram_lfe"]
    },
    {
     "family": "rust",

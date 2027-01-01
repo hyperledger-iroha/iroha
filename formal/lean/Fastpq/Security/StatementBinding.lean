@@ -33,6 +33,9 @@ The natural-number label names its exact bytes before sponge absorption. -/
 -- Rust: crates/fastpq_isi/src/params.rs::const FASTPQ_CATALOG_V1:
 -- Rust: crates/fastpq_isi/src/compact_challenge.rs::const QUERY_CANDIDATES:
 -- Rust: crates/norito/src/core.rs::fn write_byte_slice(
+-- Rust: crates/norito/src/core.rs::fn write_sequence_slice<
+-- Rust: crates/norito/src/core/scalar_sequence.rs::fn encode<
+-- Rust: crates/norito/src/core/scalar_sequence.rs::fn write_blocks<
 -- Rust: crates/norito_derive/src/lib.rs::fn u8_array_len(
 -- Rust: crates/norito_derive/src/lib.rs::fn framed_field_len_add(
 -- Rust: crates/norito_derive/src/lib.rs::fn serialize_framed_field(

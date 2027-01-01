@@ -18,6 +18,12 @@ namespace Iroha.Isi.Governance.Sccp
 /-- `10^(28-9)`: ledger units per Taira unit. -/
 def unit : Nat := 10 ^ 19
 
+/-- `SccpNetworkV1::is_attested`: Taira's own validators attest the events of Solana (domain 8). -/
+def attested (network : Nat) : Bool := network == 8
+
+/-- `solana_limits::RELEASE_DELAY_MS`: one liability day. -/
+def attestedDelay : Nat := 86400000
+
 inductive Activation where | staged | bidirectional | paused | inboundOnly | retired
   deriving DecidableEq
 
@@ -178,7 +184,8 @@ structure State (P : Type) where
   resource refusal defers execution outside this committed-state projection. -/
   exposure : Nat × Nat → Bool
   latestDeadline : Nat × Nat → Nat
-  /-- Liability clock, grace, enrollment and total released over this day and the last. -/
+  /-- Liability clock, grace, enrollment and total released over this day and the last.
+  Refunds of an attested network are enrolled under their outbound message. -/
   clock : Nat
   grace : Nat
   unlock : Nat → Option Nat

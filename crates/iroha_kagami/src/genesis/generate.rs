@@ -371,7 +371,11 @@ pub fn resolve_staking_policy(
         Some(asset) => asset.clone(),
         None => iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?,
     };
-    let custody = iroha_config::parameters::defaults::governance::bond_escrow_account_id();
+    // Nobody can sign for this account. Slashed principal leaves the reserved floor, so
+    // a sink with a known key would hand it to whoever holds that key.
+    let custody = iroha_config::profile::protocol_custody_account(
+        iroha_config::profile::ProfileId::SoraNexusV1,
+    );
     let mut policy = default_staking_policy(asset, custody.clone(), custody);
     if sccp {
         policy.unbonding_delay_ms = iroha_deploy::genesis::sccp::UNBONDING_DELAY_MS;
@@ -1275,6 +1279,34 @@ mod consensus_manifest_tests {
             );
             let manifest = load_genesis_source_template_for_test(&repository_root, relative_path);
             assert_first_release_hijiri_bootstrap(&manifest, relative_path);
+        }
+    }
+    #[test]
+    fn shipped_source_templates_keep_stake_and_slashes_in_keyless_custody() {
+        let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let custody = iroha_config::profile::protocol_custody_account(
+            iroha_config::profile::ProfileId::SoraNexusV1,
+        );
+        for relative_path in [
+            "defaults/genesis.template.json",
+            "defaults/kagami/iroha3-dev/genesis.template.json",
+            "defaults/kagami/iroha3-nexus/genesis.template.json",
+            "defaults/nexus/genesis.template.json",
+            "configs/soranexus/nexus/genesis.template.json",
+            "configs/soranexus/taira/genesis.template.json",
+            "crates/iroha_kagami/tests/fixtures/taira_nevo_v2/unsigned-genesis.template.json",
+        ] {
+            let manifest = load_genesis_source_template_for_test(&repository_root, relative_path);
+            // Account literals carry the prefix of the template's own network.
+            let _chain = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
+            let policy = PublicLaneStakingPolicy::from_parameters(
+                &manifest
+                    .effective_parameters()
+                    .expect("template parameters"),
+            )
+            .expect("template staking policy");
+            assert_eq!(policy.stake_escrow_account_id, custody, "{relative_path}");
+            assert_eq!(policy.slash_sink_account_id, custody, "{relative_path}");
         }
     }
     #[test]
