@@ -6,9 +6,10 @@ use plonky2::iop::{
     challenger::RecursiveChallenger, ext_target::ExtensionTarget, target::BoolTarget,
 };
 type X = ExtensionTarget<2>;
-pub(in crate::recursive::whole) const START: usize = 136 + orbit::WIDTH;
+pub(in crate::recursive::whole) const START: usize =
+    136 + orbit::WIDTH + orbit::scalar::functional::WORDS;
 pub(in crate::recursive::whole) const REGISTERS: usize = START + orbit::image::WIDTH;
-const TAG: &[u8] = b"KP/ROUTE/TILED-IMAGE/1";
+const TAG: &[u8] = b"KP/ROUTE/BOUND-STACK/1";
 const _: () = assert!(MIDDLE == LEN + 3 && LEN == 1 << BITS && BITS == 20);
 
 // A row specifies the powers of t, two nonconstant stream multipliers,
@@ -81,6 +82,7 @@ pub(in crate::recursive::whole) struct Query {
     pub(super) seed: [F; 28],
     rows: [Row; 2],
     pub(super) extra: orbit::Query,
+    pub(super) binding: [F; 8],
 }
 impl Query {
     // Equality fingerprint for the two processes. The public right sides
@@ -91,10 +93,21 @@ impl Query {
         s: &Statement,
         image: &orbit::image::Cubics,
         occupied: usize,
+        shifts: &shift::Public,
     ) -> Result<String> {
         let mut h = Sha384::new();
-        h.update(b"KP/ROUTE/PUBLIC-SCALAR/1");
-        orbit::scalar::observe(&mut h, occupied, self, s, image)?;
+        h.update(b"KP/ROUTE/PUBLIC-STACK/1");
+        ensure!(
+            shifts.digest() == s.source && shift::Public::derive(public, shifts.inner) == *shifts
+        );
+        for x in shifts.inner.iter().chain(&shifts.pads).chain(&shifts.coins) {
+            h.update(x.to_canonical_u64().to_le_bytes());
+        }
+        let eval = orbit::scalar::functional::derive(self, s, image, &shifts.coins);
+        for v in eval.words() {
+            h.update(v.to_canonical_u64().to_le_bytes());
+        }
+        orbit::scalar::observe(&mut h, occupied, self, s, image, &shifts.coins)?;
         orbit::tiled::Tables::new(self.endpoints(), &self.extra, &s.point)?.observe(&mut h);
         for x in public
             .iter()
@@ -154,6 +167,7 @@ impl Query {
             seed,
             rows: [Row::new(&s.point, s.y, u)?, Row::new(&s.point, s.y, v)?],
             extra: orbit::Query::derive(&mut fs, [u, v], &s.point, s.y)?,
+            binding: from_fn(|_| fs.get_challenge()),
         })
     }
     pub(super) fn make_image(
@@ -225,27 +239,39 @@ fn commit(u: &[E], v: &[E], salt: &[u8; 32]) -> Result<[F; 8]> {
     Ok(limbs(h))
 }
 
-pub(in crate::recursive::whole) struct Private {
-    pub(in crate::recursive::whole) coins: [F; 29],
+// Public packet state only. Drop the sender's private opening before
+// proving the child. Parents are always reconstructed from Norito bytes.
+pub(in crate::recursive::whole) struct Frame {
     pub(super) image: orbit::image::Cubics,
+    pub(super) functional: orbit::scalar::functional::Evaluation,
     pub(in crate::recursive::whole) query: Query,
-    pub(in crate::recursive::whole) inner: [F; 8],
-    pub(in crate::recursive::whole) pads: [F; 8],
+    pub(in crate::recursive::whole) shifts: shift::Public,
+    pub(in crate::recursive::whole) translated: orbit::Residues,
 }
-impl Drop for Private {
-    fn drop(&mut self) {
-        for x in self
-            .inner
-            .iter_mut()
-            .chain(&mut self.pads)
-            .chain(&mut self.coins)
-        {
-            x.0.zeroize();
-        }
+impl Frame {
+    pub(super) fn restore(
+        s: &Statement,
+        query: Query,
+        image: orbit::image::Cubics,
+        shifts: shift::Public,
+    ) -> Result<Self> {
+        ensure!(s.source == shifts.digest());
+        query.verify_image(s, &image)?;
+        let translated = orbit::Residues(query.make_image(
+            s,
+            &orbit::Residues(image),
+            &shifts.pads.map(|x| -x),
+            &shifts.coins.map(|x| -x),
+        )?);
+        ensure!(query.make_image(s, &translated, &shifts.pads, &shifts.coins)? == image);
+        Ok(Self {
+            functional: orbit::scalar::functional::derive(&query, s, &image, &shifts.coins),
+            query,
+            image,
+            shifts,
+            translated,
+        })
     }
-}
-
-impl Private {
     pub(in crate::recursive::whole) fn registers(&self) -> Vec<F> {
         let mut out = self.query.seal.to_vec();
         for r in &self.query.rows {
@@ -254,12 +280,13 @@ impl Private {
                 .into_iter()
                 .chain([r.x, r.v])
                 .chain(r.pads)
-                .chain([r.rhs, r.adjusted(&self.pads)])
+                .chain([r.rhs, r.adjusted(&self.shifts.pads)])
             {
                 out.extend(x.0);
             }
         }
         out.extend(self.query.extra.words());
+        out.extend(self.functional.words());
         out.extend(self.image.iter().flatten().flat_map(|x| x.0));
         assert_eq!(out.len(), REGISTERS);
         out
@@ -275,14 +302,9 @@ impl Private {
         let raw = point::support::Support::capture(occupied, &secret.words, &secret.encoded)?;
         let x = raw.expand(&claim.point, claim.value)?;
         ensure!(x.0 == secret.encoded.0, "coefficient layout");
-        let inner = secret.inner();
-        secret
-            .source_blind
-            .check(hiding::Role::Source, x.digest(&secret.salt), inner)?;
-        ensure!(
-            tape.digest == source(inner, &secret.pads, &secret.coins),
-            "early commitment"
-        );
+        let shifts = shift::Public::bind(public, secret);
+        shifts.check(&x, secret)?;
+        ensure!(tape.digest == shifts.digest(), "early commitment");
         let s = Statement {
             public: public[..P].try_into()?,
             source: tape.digest,
@@ -361,22 +383,41 @@ impl Private {
             2 * LEN,
             original_us
         );
-        let image = query.make_image(&s, &residues, &secret.pads, &secret.coins)?;
+        let total = shift::Sum::new(secret, &shifts);
+        let image = query.make_image(&s, &residues, &secret.pads, &total.0)?;
         query.verify_image(&s, &image)?;
-        answers.check(&image, &secret.coins, &query.seed, &secret.pads)?;
-        orbit::scalar::check(&raw, occupied, &query, &s, &image, &secret.coins)?;
+        answers.check(&image, &total.0, &query.seed, &secret.pads)?;
+        orbit::scalar::check(
+            &raw,
+            occupied,
+            &query,
+            &s,
+            &image,
+            &secret.coins,
+            &shifts.coins,
+        )?;
+        let func = orbit::scalar::functional::check(
+            &query,
+            &s,
+            &image,
+            &shifts.coins,
+            secret,
+            &raw,
+            occupied,
+            [u, v],
+        )?;
         drop(raw);
         for i in 0..24 {
             let mut bad = image;
             bad[i / 8][(i / 2) % 4].0[i % 2] += F::ONE;
             ensure!(
                 answers
-                    .check(&bad, &secret.coins, &query.seed, &secret.pads)
+                    .check(&bad, &total.0, &query.seed, &secret.pads)
                     .is_err()
             );
         }
         for i in 0..29 {
-            let mut bad = secret.coins;
+            let mut bad = total.0;
             bad[i] += F::ONE;
             let rejected = answers
                 .check(&image, &bad, &query.seed, &secret.pads)
@@ -387,13 +428,17 @@ impl Private {
             ensure!(rejected);
         }
         eprintln!("tiled_check changed_words=24 changed_offsets=29 public_opening=false");
-        Ok(Self {
-            query,
-            coins: secret.coins,
-            image,
-            inner,
-            pads: secret.pads,
-        })
+        // Independent composition in the other order, using only the
+        // original private offsets first. No raw polynomial travels.
+        let mut expected = query.make_image(&s, &residues, &secret.pads, &secret.coins)?;
+        for (j, (&l, &r)) in shifts.pads[..4].iter().zip(&shifts.pads[4..]).enumerate() {
+            expected[1][j] += E::from(l);
+            expected[2][j] += E::from(r);
+        }
+        let frame = Self::restore(&s, query, image, shifts)?;
+        ensure!(frame.functional == func, "functional restoration");
+        ensure!(frame.translated.0 == expected, "public shift composition");
+        Ok(frame)
     }
 }
 

@@ -1,4 +1,4 @@
-//! SHA-384 bit operations and 24-bit addition for the recursive source check.
+//! SHA-384 bit operations and 32-bit addition for the recursive source check.
 //! Sigma sums two eight-bit results without dropping the ninth bit.
 //! Limb inputs come from constrained sigma, word and carry outputs or constants.
 
@@ -26,16 +26,24 @@ use std::ops::Index;
 
 type X = ExtensionTarget<2>;
 type E = <F as Extendable<2>>::Extension;
-const RADIX: u64 = 1 << 24;
+const RADIX: u64 = 1 << LimbGate::BITS;
 
 /// Wires 6i..6i+6 are two triples at position i. Wire 48 is the sum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SigmaGate;
 
-/// Wires 0..3 are sigma chunks, 3 is zero, 4..7 are words and 7 is carry-in.
-/// Outputs are 24 low bits, packed low 24, carry, three carry bits and low 16.
+/// Wires 0..4 carry byte sums, 4..7 carry 32-bit words and 7 is carry-in.
+/// Outputs are bits 8..40, packed word 40, carry 41 and carry bits 42..45.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct LimbGate;
+
+impl LimbGate {
+    pub(super) const BITS: usize = 32;
+    pub(super) const WORD: usize = 8 + Self::BITS;
+    pub(super) const CARRY: usize = Self::WORD + 1;
+    const CARRY_BITS: usize = Self::CARRY + 1;
+    const WIRES: usize = Self::CARRY_BITS + 3;
+}
 
 // Keep the evaluation order identical in the base, extension and circuit.
 trait Ops<T: Copy> {
@@ -134,7 +142,10 @@ fn limb_sum<T: Copy>(
     w: &(impl Index<usize, Output = T> + ?Sized),
     [addend, subtract]: [T; 2],
 ) -> T {
-    let sigma = (0..2).rev().fold(w[2], |v, i| ops.shift_add(8, v, w[i]));
+    // Each byte sum is at most 510. All four together represent at most
+    // 2*(RADIX-1). Even adding three limbs, a constant and carry-in 7
+    // gives at most 6*RADIX+1. Subtraction uses (RADIX-1) - w[6].
+    let sigma = (0..3).rev().fold(w[3], |v, i| ops.shift_add(8, v, w[i]));
     let total = (4..8).fold(sigma, |v, i| ops.add(v, w[i]));
     let total = ops.add(total, addend);
     ops.mac(-F::TWO, subtract, w[6], total)
@@ -157,13 +168,14 @@ impl Kind {
     fn wires(self) -> usize {
         match self {
             Self::Sigma => 49,
-            Self::Limb => 38,
+            Self::Limb => LimbGate::WIRES,
         }
     }
     fn constraints(self) -> usize {
         match self {
             Self::Sigma => 52,
-            Self::Limb => 33,
+            // Word and carry bits, subtraction flag and three equalities.
+            Self::Limb => LimbGate::BITS + 3 + 1 + 3,
         }
     }
     fn degree(self) -> usize {
@@ -192,22 +204,20 @@ impl Kind {
                 emit(ops.sub(value, w[48]));
             }
             Self::Limb => {
-                emit(w[3]);
-                for j in (8..32).chain(34..37) {
+                for j in (8..LimbGate::WORD).chain(LimbGate::CARRY_BITS..LimbGate::WIRES) {
                     emit(ops.boolean(w[j]));
                 }
                 emit(ops.boolean(b));
-                // The lower 16 are also exposed for the high chunk of a u64.
-                let low = (8..23).rev().fold(w[23], |v, i| ops.shift_add(1, v, w[i]));
-                emit(ops.sub(low, w[37]));
-                let high = (24..31).rev().fold(w[31], |v, i| ops.shift_add(1, v, w[i]));
-                let word = ops.shift_add(16, high, low);
-                emit(ops.sub(word, w[32]));
-                let carry = ops.shift_add(1, w[36], w[35]);
-                let carry = ops.shift_add(1, carry, w[34]);
-                emit(ops.sub(carry, w[33]));
+                let word = (8..LimbGate::WORD - 1)
+                    .rev()
+                    .fold(w[LimbGate::WORD - 1], |v, i| ops.shift_add(1, v, w[i]));
+                emit(ops.sub(word, w[LimbGate::WORD]));
+                let k = LimbGate::CARRY_BITS;
+                let carry = ops.shift_add(1, w[k + 2], w[k + 1]);
+                let carry = ops.shift_add(1, carry, w[k]);
+                emit(ops.sub(carry, w[LimbGate::CARRY]));
                 let expected = limb_sum(ops, w, constants);
-                let packed = ops.shift_add(24, w[33], w[32]);
+                let packed = ops.shift_add(LimbGate::BITS, w[LimbGate::CARRY], w[LimbGate::WORD]);
                 emit(ops.sub(expected, packed));
             }
         }
@@ -220,15 +230,15 @@ impl Kind {
             Self::Limb => {
                 let value = limb_sum(&mut Native, w, constants).to_canonical_u64();
                 anyhow::ensure!(value < 8 * RADIX, "SHA limb carry out of range");
-                for i in 0..24 {
+                for i in 0..LimbGate::BITS {
                     w[8 + i] = F::from_bool((value >> i) & 1 == 1);
                 }
-                w[32] = F::from_canonical_u64(value % RADIX);
-                w[33] = F::from_canonical_u64(value >> 24);
+                w[LimbGate::WORD] = F::from_canonical_u64(value % RADIX);
+                w[LimbGate::CARRY] = F::from_canonical_u64(value >> LimbGate::BITS);
                 for i in 0..3 {
-                    w[34 + i] = F::from_bool((value >> (24 + i)) & 1 == 1);
+                    w[LimbGate::CARRY_BITS + i] =
+                        F::from_bool((value >> (LimbGate::BITS + i)) & 1 == 1);
                 }
-                w[37] = F::from_canonical_u64(value & 0xffff);
             }
         }
         Ok(())
@@ -421,7 +431,10 @@ mod tests {
         let max = RADIX - 1;
         for (chunks, words, addend, sub) in [
             ([0; 4], [0; 4], 0, false),
-            ([510, 510, 510, 0], [max, max, max, 7], max, false),
+            ([510; 4], [max, max, max, 7], max, false),
+            ([0, 0, 0, 255], [0x00ff_ffff, 0, 0, 0], 0, false),
+            ([0, 0, 0, 256], [0; 4], 0, false),
+            ([0, 0, 0, 510], [max, max, max, 7], max, true),
             ([0; 4], [0, 0, max, 0], max, true),
             ([0; 4], [0, 0, 0, 1], max, true),
             (
@@ -447,10 +460,15 @@ mod tests {
             let expected = if sub { sum - words[2] } else { sum + words[2] };
             Kind::Limb.fill(&mut row, c)?;
             assert!(valid(Kind::Limb, &row, c));
-            assert_eq!(row[32].to_canonical_u64(), expected & max);
-            assert_eq!(row[33].to_canonical_u64(), expected >> 24);
-            assert_eq!(row[37].to_canonical_u64(), expected & 0xffff);
-            for i in (8..38).chain([3]) {
+            assert_eq!(row[40].to_canonical_u64(), expected & max);
+            assert_eq!(row[41].to_canonical_u64(), expected >> 32);
+            for i in 0..32 {
+                assert_eq!(row[8 + i], F::from_bool((expected >> i) & 1 == 1));
+            }
+            for i in 0..3 {
+                assert_eq!(row[42 + i], F::from_bool((expected >> (32 + i)) & 1 == 1));
+            }
+            for i in 8..45 {
                 let mut wrong = row;
                 wrong[i] += F::ONE;
                 assert!(!valid(Kind::Limb, &wrong, c), "output wire {i}");
@@ -462,13 +480,37 @@ mod tests {
     #[test]
     fn limb_rejects_non_boolean_decompositions_with_equal_sums() {
         // (2, -1) preserves the packed zero while violating Booleanity.
-        for i in [8, 24, 34] {
+        for i in (8..39).chain(42..44) {
             let mut w = [F::ZERO; 49];
             w[i] = F::TWO;
             w[i + 1] = F::NEG_ONE;
             assert!(!valid(Kind::Limb, &w, [F::ZERO; 2]));
         }
         assert!(!valid(Kind::Limb, &[F::ZERO; 49], [F::ZERO, F::TWO]));
+    }
+
+    #[test]
+    fn limb_carry_limits_and_subtraction_domain() -> anyhow::Result<()> {
+        // Exercise the full packing bound separately from the tighter bound
+        // on sums of upstream SHA words. Wire 4 supplies a synthetic total.
+        let c = [F::ZERO; 2];
+        for carry in 0..8 {
+            let mut row = [F::ZERO; 49];
+            row[4] = F::from_canonical_u64((carry + 1) * RADIX - 1);
+            Kind::Limb.fill(&mut row, c)?;
+            assert!(valid(Kind::Limb, &row, c));
+            assert_eq!(row[40], F::from_canonical_u32(u32::MAX));
+            assert_eq!(row[41], F::from_canonical_u64(carry));
+        }
+        let mut overflow = [F::ZERO; 49];
+        overflow[4] = F::from_canonical_u64(8 * RADIX);
+        assert!(Kind::Limb.fill(&mut overflow, c).is_err());
+        overflow[41] = F::from_canonical_u64(8);
+        assert!(!valid(Kind::Limb, &overflow, c));
+        let mut negative = [F::ZERO; 49];
+        negative[6] = F::ONE;
+        assert!(Kind::Limb.fill(&mut negative, [F::ZERO, F::ONE]).is_err());
+        Ok(())
     }
 
     #[test]

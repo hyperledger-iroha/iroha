@@ -25,7 +25,7 @@ fn route_builder() -> B {
     cfg.fri_config.reduction_strategy = plonky2::fri::FriReductionStrategy::ConstantArityBits(3, 3);
     let mut b = B::new(cfg);
     b.set_domain_separator(
-        b"KP/ROUTE/INVERSE/1/ZK-22-6-1-CAP0-R49-W53-FRI3333"
+        b"KP/ROUTE/STACK/1/ZK-22-6-1-CAP0-R49-W53-FRI3333"
             .iter()
             .copied()
             .map(F::from_canonical_u8)
@@ -33,14 +33,20 @@ fn route_builder() -> B {
     );
     b
 }
-type Routed = Capture<gap::narrow::Private>;
+type Routed = Capture<gap::narrow::Frame>;
 
 const SIZES: [usize; 6] = [128, 128, 128, 256, 64, 64];
 const SOURCE: usize = 983_704;
 const PRIVATE: usize = SOURCE - 2 * MASKS;
 const SIZE: usize = 1 << 20;
 const BASE: usize = SIZE - 512;
-const TAG: &[u8] = b"KP/PUBLIC-TILED/1";
+const TAG: &[u8] = b"KP/ROUTE/PAIR-STACK/1";
+// End the common prefix on a full sponge rate. Both independent
+// suffixes start at the same compacted state.
+const _: () = assert!(
+    (TAG.len() + P + 2 * (P + 28 + 1 + 8 + 2 * (MASKS + 39) + gap::narrow::REGISTERS + 108))
+        .is_multiple_of(8)
+);
 const MSG: usize = 1_524;
 const _: () = assert!(W < 63 && P + 29 < 192 && 192 + K + 2 <= 256);
 type Carry = [E; 7];
@@ -321,12 +327,13 @@ fn start_batch(
             .map(F::from_canonical_u8)
             .collect::<Vec<_>>(),
     );
-    fs.observe_element(F::from_canonical_usize(index));
     fs.observe_elements(child);
-    fs.observe_elements(salt);
     for s in slots {
         fs.observe_elements(&s.transcript());
     }
+    fs.compact();
+    fs.observe_element(F::from_canonical_usize(index));
+    fs.observe_elements(salt);
     let mut mix = [sample(&mut fs)?, sample(&mut fs)?];
     let mut y = E::ZERO;
     for (s, m) in slots.iter().zip(&mut mix) {
@@ -542,7 +549,9 @@ fn convolution_and_middle_omission() -> Result<()> {
 #[derive(Default)]
 struct History {
     circuit: Option<layout::Circuit>,
-    seen: Vec<(Vec<u8>, Routed)>,
+    // Only bytes remain after each step. The FRI proof is the key
+    // used to select the corresponding public diagnostic in this test.
+    seen: Vec<(Vec<u8>, Vec<u8>)>,
 }
 thread_local! {static ROUTED:RefCell<History>=RefCell::new(History::default());}
 
@@ -558,25 +567,19 @@ pub(super) fn advance(
         if state.circuit.is_none() {
             state.circuit = Some(layout::Circuit::build()?);
         }
-        let find = |parent: &crate::recursive::Proof| -> Result<&Routed> {
+        let circuit = state.circuit.as_ref().unwrap();
+        let find = |parent: &crate::recursive::Proof| -> Result<Routed> {
             let bytes = parent.to_bytes();
-            let mut it = state
-                .seen
-                .iter()
-                .filter(|(p, c)| *p == bytes && c.public[..P] == parent.public_inputs);
-            let (_, c) = it
+            let mut it = state.seen.iter().filter(|(p, _)| *p == bytes);
+            let (_, wire) = it
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("missing routed parent"))?;
             ensure!(it.next().is_none(), "ambiguous routed parent");
-            Ok(c)
+            circuit.restore(&parent.public_inputs, wire)
         };
         let a = parents[0].map(find).transpose()?;
         let b = parents[1].map(find).transpose()?;
-        let c = state
-            .circuit
-            .as_ref()
-            .unwrap()
-            .run(&child.public_inputs, [a, b], assign)?;
+        let c = circuit.run(&child.public_inputs, [a.as_ref(), b.as_ref()], assign)?;
         ensure!(state.seen.len() < 128);
         state.seen.push((child.to_bytes(), c));
         Ok(())
