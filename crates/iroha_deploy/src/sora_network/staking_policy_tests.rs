@@ -61,6 +61,7 @@ fn nondefault_recipe_terms_reach_original_genesis_without_reconstruction() {
             localnet_staking_policy_from_recipe(recipe.clone(), key.public_key(), sccp).unwrap();
         assert_eq!(authored, expected);
         let raw = generate_raw_genesis(
+            None,
             key.public_key(),
             SumeragiConsensusMode::Npos,
             DEFAULT_CHAIN_ID,
@@ -113,6 +114,7 @@ fn policy_and_manifest(
             .clone(),
     );
     let raw = generate_raw_genesis(
+        None,
         key.public_key(),
         mode,
         DEFAULT_CHAIN_ID,

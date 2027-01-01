@@ -523,9 +523,11 @@ target/debug/kagami genesis generate \
 ```
 
 `crypto_admission_policy` is required in each raw manifest. Its `allowed_algorithms`
-list is nonempty and follows canonical tag order without duplicates. The repeated
-`--allowed-signing` values select that exact list; the producer does not fill in
-algorithms from its local backend or genesis root key. Normalization signs one
+list is nonempty and follows canonical tag order without duplicates. Fresh public
+Taira and Nexus manifests select the complete signing registry automatically,
+including when the caller specifies the chain ID directly. Omit `--allowed-signing`
+on these networks. Custom and development networks require an explicit list
+using repeated `--allowed-signing` flags. Normalization signs one
 `crypto_admission_policy_v1` parameter and rejects any second assignment in source
 instructions. Curve membership is derived from the selected algorithms.
 

@@ -4,6 +4,12 @@
 make deploy-taira
 ```
 
+Every deployment **writes to the testnet**, including verification of an already
+installed revision. The installed CLI creates new accounts, spends test XOR and
+leaves the test transactions, namespace, asset, SCCP receipt and contract on
+the ledger. For a local preview use `python3 -B scripts/deploy_taira.py --plan-only`.
+For read-only diagnostics use `iroha taira doctor`.
+
 Run `make deploy-taira TAIRA_PRESERVE_LEDGER=1` to require an existing
 ledger even when all four seats are empty.
 
@@ -63,6 +69,46 @@ reset guards.
   the release owner's approved `native-edge-capability.json` and `taira.conf`.
   The command cannot grant itself edge authority or create the owner's keys.
 
+### Public Nexus verification
+
+Fresh Taira uses the public Nexus profile. The generator takes the complete
+ordinary signing registry from [`Algorithm::ALL`](../../crates/iroha_crypto/src/algorithm.rs).
+The [network generator](../../crates/iroha_deploy/src/sora_network.rs) and
+[Parliament seating](../../crates/iroha_cli/src/taira_parliament_seating.rs)
+use the same [public founding recipe](../../crates/iroha_core/src/runtime/catalog/global_foundation.rs)
+including SCCP accounting, TON and Solana verification, citizen referenda and
+permissionless token registration. A bridge operator controls test route governance.
+Ordinary token creation, registration and calls require no such role.
+
+For a compatible update, fresh installation, authorized replacement or repeat,
+the controller checks the programs and four live validators. It compares the
+four account policies and runs the verified release's [native exercise](../../crates/iroha_cli/src/taira_verify_public.rs)
+through the public origin pinned to the installed network. Each run uses fresh
+keys and a temporary private wallet, with no client config or operator account.
+
+1. Verify the network identity, public signing registry and enabled SCCP service.
+2. Fund the wallet through the faucet and acquire a new domain in `universal`.
+3. Register a global token and mint one unit. Each signer transfers it and
+   the remaining XOR fee allowance to the next. Check that the token returns
+   to its issuer.
+4. Have a holder other than the issuer register the token with SCCP for 10 XOR
+   plus fees. Read back the signer, definition and registration height.
+5. Compile and deploy a fresh Kotodama contract, commit a state change and
+   check the value through its public view.
+
+The native client waits for Applied transactions. The controller records the
+hashes and readbacks in the private attempt's `verify.json` and only then writes
+`completed.json`. A failure after rollout leaves the installed release in place.
+Check `verify.stderr` and the network anchor. Never resubmit an ambiguous write.
+Repeating the command checks the installed release with fresh accounts.
+
+A binary update preserves committed policy. If the runtime lacks
+`iroha.sccp.tokens.v1`, the installed release needs the
+[governed addition](../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations).
+Compare `iroha ops runtime release` and `iroha ops runtime upgrade list` with
+approved operator credentials. Preserve the existing ledger and its original
+selection history. The command cannot grant itself governance or issuer keys.
+
 ### Replace the one approved network
 
 The owner approved [one exception](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
@@ -77,7 +123,7 @@ The command refuses any other network, vacant seats and the release that is
 already running. The owner creates the operator key and keeps the private half.
 Genesis registers that account without funds, so claim its fees from the faucet.
 The operator can approve, pause and change every SCCP route of the new network.
-Genesis also signs the [SCCP founding selection](../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations).
+Genesis also signs the [public Taira founding selection](../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations).
 Without it the operator could register routes but not activate them.
 Create the key with `kagami keys --algorithm ed25519`, because other algorithms are refused.
 
@@ -917,6 +963,14 @@ the live store need capacity for retained source and producer records. On
 2026-12-26 each validator already held over 3,600 records and 900 MB, with
 individual records above 15 MB.
 
+The background FASTPQ producer budgets one proof segment and two tree updates
+per balance change, up to 16 changes in a single bootstrap entry. Taira defaults
+to 8 MiB for `zk.fastpq.proof_sidecar_max_bytes`. An explicit value, including
+one inherited from another file, takes precedence. The smaller of this limit
+and Kura's record limit bounds each output. The producer authenticates historical
+inputs against the applied block even when a later block is already on disk.
+Each child proof and each AXT verification retains its existing limits.
+
 Setting any of `max_artifact_bytes`, `max_artifacts` or `max_total_bytes` under
 `[kura.fastpq_artifacts]` in the node file or an inherited file keeps the entire
 parsed policy, including the generic defaults for omitted fields. An empty
@@ -1026,7 +1080,8 @@ than 1 MB and must report its own name for `--version`. A failure ends the updat
 before any validator stops.
 
 The updater preserves validator signing custody, committed configuration and
-ledger state. It submits no transactions. Scheduling epochs retain the incumbent
+ledger state. This lower-level updater submits no transactions. The deployment
+controller performs [public verification](#public-nexus-verification) after it returns. Scheduling epochs retain the incumbent
 authenticated authority. Helpers that run as separate services still need their
 own configuration, permissions and credentials. See the
 [Taira deployment notes](../../configs/soranexus/taira/README.md#update-an-existing-testnet).

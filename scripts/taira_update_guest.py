@@ -749,7 +749,7 @@ class StartupProbeUnavailable(RuntimeError):
 
 
 def public_probe(index, route, *, name=None):
-    need(route in ('/status', '/v1/accounts/faucet/puzzle', '/readyz'),
+    need(route in ('/status', '/v1/accounts/faucet/puzzle', '/v1/accounts/capabilities', '/readyz'),
          'unexpected public probe route')
     label = f'role={ROLES[index]} endpoint={route}'
     accept = 'text/plain' if route == '/readyz' else 'application/json'

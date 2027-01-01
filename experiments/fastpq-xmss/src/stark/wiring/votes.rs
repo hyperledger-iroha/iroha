@@ -2,13 +2,18 @@
 //! weight. Shared-path equations must cancel across votes, so they carry
 //! only the real-vote selector. Both selectors exclude the padded suffix.
 
-use super::{Circuit, F, LOCAL, Layout, State, decode};
+use super::{Circuit, F, decode};
+#[cfg(feature = "prover")]
+use super::{LOCAL, Layout, State};
 use fastpq_xmss_kernel::{Transcript, VerifierError};
+#[cfg(feature = "prover")]
 use fiat_shamir_prover::ProverState;
+#[cfg(feature = "prover")]
 use primitives::{
     field::F64,
     multilinear::{eq_table_serial, interp},
 };
+#[cfg(feature = "prover")]
 use rayon::prelude::*;
 
 /// Evaluate sum_{v<count} eq(alpha,v) eq(point,v) with two accumulators.
@@ -49,6 +54,7 @@ fn active_prefix(point: &[F], count: usize) -> F {
     below
 }
 
+#[cfg(feature = "prover")]
 fn rows(circuit: &Circuit, alpha: &[F], layout: &Layout, x: &[State], y: &[State]) -> Vec<Vec<F>> {
     let count = layout.offsets[1];
     eq_table_serial(alpha)
@@ -78,6 +84,7 @@ fn rows(circuit: &Circuit, alpha: &[F], layout: &Layout, x: &[State], y: &[State
         .collect()
 }
 
+#[cfg(feature = "prover")]
 fn summand(circuit: &Circuit, row: &[F]) -> F {
     let (weight, data) = row.split_last().unwrap();
     let (active, data) = data.split_last().unwrap();
@@ -114,6 +121,7 @@ fn lagrange(values: [F; DEGREE + 1], r: F) -> F {
         .sum()
 }
 
+#[cfg(feature = "prover")]
 pub(super) fn prove(
     ps: &mut ProverState,
     circuit: &Circuit,

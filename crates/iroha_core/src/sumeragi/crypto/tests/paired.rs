@@ -2,29 +2,6 @@
 
 use super::*;
 
-/// Verification half for the isolated hybrid candidate. No node signing key or
-/// suite selection is inferred from the certificate or this adapter.
-impl iroha_sumeragi::pq::PqCrypto for BlsCrypto {
-    fn verify_pq(
-        &self,
-        key: &iroha_sumeragi::pq::PqPublicKey,
-        msg: &[u8],
-        sig: &iroha_sumeragi::pq::PqSignature,
-    ) -> bool {
-        key.as_bytes().len() == iroha_crypto::mldsa_consensus::PUBLIC_KEY_LEN
-            && IrohaPublicKey::from_bytes(Algorithm::MlDsa, key.as_bytes())
-                .is_ok_and(|public| iroha_crypto::mldsa_consensus::verify(&public, msg, &sig.0))
-    }
-}
-
-impl iroha_sumeragi::pq::HybridCrypto for BlsCrypto {
-    fn admitted_keys(&self, bls: &PublicKey, pq: &iroha_sumeragi::pq::PqPublicKey) -> bool {
-        self.is_admitted(bls)
-            && pq.as_bytes().len() == iroha_crypto::mldsa_consensus::PUBLIC_KEY_LEN
-            && IrohaPublicKey::from_bytes(Algorithm::MlDsa, pq.as_bytes()).is_ok()
-    }
-}
-
 /// Deterministic ML-DSA-65 half for the isolated paired consensus candidate.
 /// Borrows the original key owner. No key path, live role or suite is selected.
 struct MlDsaSigner<'a> {
@@ -323,6 +300,20 @@ fn paired_commit_qc_agrees_after_wire_and_parent_record_roundtrips() {
             .unwrap();
         let paired = HybridVerifier::new(&reader, &I, 7, &config, suite, keys).unwrap();
         assert_eq!(paired.verify_qc(parent, &list), Ok(digest));
+        let verified = paired.verify_commit(parent, &list).unwrap();
+        assert_eq!(verified.native_digest(), digest);
+        assert_eq!(verified.sccp_qc(), &received);
+        let (vote, mask) = verified.attestation_input();
+        assert_eq!(vote, received.preimage());
+        assert_eq!(mask.count_ones() as usize, committee.q());
+        let mut changed = received.clone();
+        changed.result.0[0] ^= 1;
+        assert!(paired.verify_commit(&changed, &list).is_err());
+        assert!(
+            paired
+                .verify_commit(parent, &PqSignatures::default())
+                .is_err()
+        );
     }
 }
 

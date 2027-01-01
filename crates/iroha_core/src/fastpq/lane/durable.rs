@@ -183,6 +183,80 @@ mod tests {
     }
 
     #[test]
+    fn taira_entry_sizes_prepare_identically_for_production_and_recovery() {
+        use crate::fastpq::finalized_source::test_fixture::original_source_with_batch_size;
+        use iroha_config::parameters::defaults::taira::FASTPQ_PROOF_SIDECAR_MAX_BYTES;
+
+        if crate::unit_test_support::run_in_isolated_harness(
+            "fastpq::lane::durable::tests::taira_entry_sizes_prepare_identically_for_production_and_recovery",
+        ) {
+            return;
+        }
+        let (proving, verification) =
+            producer_limits(FASTPQ_PROOF_SIDECAR_MAX_BYTES.get() as usize).unwrap();
+        // Service funding, validator bootstrap and a full batch of citizens.
+        // A single signed entry must retain all its effects under one source leaf.
+        for count in [6, 14, 16] {
+            let (chain, finalized) =
+                original_source_with_batch_size(Quantity::from(100_u32), &[1; 16][..count], count);
+            chain
+                .state()
+                .ivm_execution_budget()
+                .set_limit_bytes(2 * 1024 * 1024 * 1024);
+            let job = match FastpqWitnessJob::from_finalized(finalized) {
+                Ok(job) => job,
+                Err((_, error)) => panic!("genuine source refused: {error}"),
+            };
+            let owner = &job.source;
+            assert_eq!(owner.leaves().len(), 1);
+            assert_eq!(owner.leaves()[0].effect_count as usize, count);
+            let mut prepared = source::prepare(owner, 0, proving, &verification).unwrap();
+            let produced = prepared.expectations;
+            let plan = offline_compact::quantity_artifact_resources(count, 0).unwrap();
+            // Allow the complete carrier but deliberately leave no room for its
+            // wrapper. Exercise the real preflight through its final byte check.
+            let (limited, short) = producer_limits(plan.maximum_bundle_frame_bytes).unwrap();
+            let result = offline_compact::prove_quantity_ordinary_artifact(
+                &prepared.materialized.statement(),
+                ExpectedExecutionEffects {
+                    source: prepared.original.leaf(),
+                    statement: produced,
+                },
+                limited,
+                &short,
+                prepared.original.pool(),
+                &mut prepared.reservation,
+            );
+            match result {
+                Err(ProvingError::Prove(fastpq_prover::Error::VerifierLimitExceeded {
+                    limit: "max_compact_producer_artifact_bytes",
+                    actual,
+                    max,
+                })) => {
+                    assert_eq!(max, plan.maximum_bundle_frame_bytes);
+                    assert!(actual <= verification.transport.max_wire_bytes);
+                }
+                Err(error) => panic!("unexpected producer refusal: {error}"),
+                Ok(_) => panic!("producer ignored the configured artifact cap"),
+            }
+            drop(prepared);
+            let recovered = source::prepare_for_verification(owner, 0, proving, &verification)
+                .unwrap()
+                .expectations;
+            assert_eq!(produced, recovered);
+            assert!(plan.total_trace_cells <= proving.max_total_trace_cells);
+            assert!(plan.total_queries <= verification.bundle.max_total_queries);
+            assert!(plan.maximum_bundle_frame_bytes <= verification.bundle.max_wire_bytes);
+            assert!(
+                plan.maximum_bundle_frame_bytes
+                    + verification.bundle.segment.max_batch_bytes
+                    + 4096
+                    <= verification.transport.max_wire_bytes
+            );
+        }
+    }
+
+    #[test]
     fn raw_advertisement_never_advances_authenticated_statement_cursor() {
         let (_chain, mut job) = source();
         let original = std::ptr::from_ref(job.source.entry(0).unwrap().effects());

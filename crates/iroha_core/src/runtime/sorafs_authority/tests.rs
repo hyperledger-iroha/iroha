@@ -216,6 +216,61 @@ fn authority_composition_rejects_foreign_storage_interface_and_service_identity(
 }
 
 #[test]
+fn public_taira_can_adopt_authority_services_without_changing_sccp_capabilities() {
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let marker = crate::runtime::catalog::taira_genesis_parameter_v1().unwrap();
+    let founded = catalog.global_foundation(marker.id()).unwrap();
+    let before = &founded.selection;
+    let change = draft(
+        catalog,
+        before,
+        &founded.definitions,
+        network(),
+        50,
+        [4; 32],
+    )
+    .unwrap();
+    let applied = change.apply(before, &founded.definitions).unwrap();
+    let after = &applied.selection;
+    assert!(crate::runtime::sorafs_authority_enabled(after).unwrap());
+    assert!(crate::runtime::citizen_referenda_enabled(after).unwrap());
+    assert!(crate::smartcontracts::isi::sccp::risk::selected(after));
+    assert_eq!(catalog.unsupported(after), None);
+    let verifiers = |selection: &RootSelectionV1| {
+        catalog
+            .selected_sccp_verifiers(selection)
+            .map(|id| {
+                let DefinitionDescriptorV1::Implementation(descriptor) = &catalog.definitions[&id]
+                else {
+                    panic!("compiled verifier");
+                };
+                assert!(
+                    descriptor.reads.is_empty()
+                        && descriptor.writes.is_empty()
+                        && descriptor.scans.is_empty()
+                );
+                assert_eq!(descriptor.services_profile, selection.services_profile);
+                catalog.native_module(&id).unwrap().to_owned()
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(verifiers(before).len(), 2);
+    assert_eq!(verifiers(before), verifiers(after));
+    for rule in [SCCP_RISK, SCCP_TOKEN_REGISTRATION] {
+        for &wire in rule.instructions.iter().chain(rule.rebinds) {
+            let binding = after.bindings.iter().find(|b| b.wire_id == wire).unwrap();
+            assert_eq!(
+                catalog.native_module(&binding.implementation),
+                Some(rule.module)
+            );
+        }
+    }
+    let mut published = founded.definitions.clone();
+    published.extend(applied.published);
+    after.check_closure(&published).unwrap();
+}
+
+#[test]
 fn authority_draft_preserves_the_certified_repair_kernel_and_existing_additions() {
     let catalog = crate::runtime::release_catalog().unwrap();
     let mut published = published_baseline(catalog);

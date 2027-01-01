@@ -5,20 +5,31 @@
 mod domains;
 mod public;
 mod wiring;
+#[cfg(feature = "prover")]
 mod witness;
 
 use fastpq_prover::XmssRelation;
-use fastpq_xmss_kernel::{StackLayout, verify_xmss_kernel};
+#[cfg(feature = "prover")]
+use fastpq_xmss_kernel::StackLayout;
+use fastpq_xmss_kernel::verify_xmss_kernel;
+#[cfg(feature = "prover")]
 use fiat_shamir_prover::ProverState;
+#[cfg(feature = "prover")]
 use keccak_gkr::{Shape, Witness};
+#[cfg(feature = "prover")]
 use lean_xmss::LeanXmssSignature as Signature;
+#[cfg(feature = "prover")]
 use primitives::field::F64;
+#[cfg(feature = "prover")]
 use verifier::Digest;
 
-use crate::fixture::Batch;
+#[cfg(feature = "prover")]
+use crate::schedule::Batch;
 pub(crate) use public::{Statement, counts, prepare};
 
+#[cfg(feature = "prover")]
 const RATE_LOG: usize = 2;
+#[cfg(feature = "prover")]
 const DEPTH: usize = 12;
 // Each logical row is a consecutive run of active vote ranks. The last
 // physical Keccak block is the only written block that can need padding.
@@ -30,7 +41,7 @@ const LOCAL: usize = 160;
 const ADDERS: [(usize, usize); 7] = [(80, 2), (40, 3), (20, 4), (10, 5), (5, 6), (3, 7), (2, 8)];
 const CARRIES: usize = 232;
 
-const MAX_PROOF_BYTES: usize = 1 << 20;
+pub(crate) const MAX_PROOF_BYTES: usize = 1 << 20;
 const DOMAIN: &[u8] = b"iroha:fastpq:xmss-160:batch80-gkr12-whir4:v1";
 
 /// Bind the entire independently prepared routing description before the
@@ -62,7 +73,7 @@ impl Layout {
     fn new(statement: &Statement) -> Option<Self> {
         let n = statement.count;
         let widths = &statement.widths;
-        if !(1..=21 * crate::fixture::MAX_QCS).contains(&n)
+        if !(1..=21 * crate::schedule::MAX_QCS).contains(&n)
             || usize::from(widths[0]) != n
             || widths[31] == 0
             || widths.windows(2).any(|w| w[0] < w[1])
@@ -106,6 +117,7 @@ impl Layout {
         self.domains.iter().map(|n| n.ilog2() as usize).collect()
     }
 
+    #[cfg(feature = "prover")]
     fn pack(&self, inputs: &[[u64; 25]]) -> Vec<[u64; 25]> {
         let mut packed = vec![[0; 25]; self.domains.iter().sum()];
         for row in 0..LOCAL {
@@ -131,7 +143,7 @@ impl Statement {
 
 #[derive(Clone)]
 pub(crate) struct Proof {
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl Proof {
@@ -169,8 +181,9 @@ impl Proof {
     }
 }
 
+#[cfg(feature = "prover")]
 pub(crate) fn prove(batch: &Batch, signatures: &[Signature]) -> Option<Proof> {
-    if signatures.len() > 21 * crate::fixture::MAX_QCS {
+    if signatures.len() > 21 * crate::schedule::MAX_QCS {
         return None;
     }
     let (statement, inputs) = witness::inputs(batch, signatures)?;
@@ -178,6 +191,7 @@ pub(crate) fn prove(batch: &Batch, signatures: &[Signature]) -> Option<Proof> {
     Some(Proof { bytes })
 }
 
+#[cfg(feature = "prover")]
 fn prove_states(statement: &Statement, inputs: &[[u64; 25]]) -> Option<Vec<u8>> {
     let air = XmssRelation::new(statement.count, statement.root)?;
     if inputs.len() != statement.count * LOCAL {

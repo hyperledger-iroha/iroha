@@ -852,8 +852,8 @@ pub enum FaucetSigner {
 #[allow(clippy::too_many_lines)]
 /// Generate a Sora network with an explicit client and faucet signing policy.
 ///
-/// `runtime_foundation` is the genesis parameter of one compiled runtime addition. Without it
-/// the network starts on the baseline alone.
+/// Taira selects its complete public runtime automatically. Other networks may supply
+/// a compiled `runtime_foundation` or start on the baseline alone.
 /// `taira_max_validators` reserves room for future global elections on a fresh Taira network.
 /// The founding committee and all genesis service identities remain the four generated peers.
 ///
@@ -885,6 +885,15 @@ pub fn generate_network_with_faucet<T: Write>(
         resolve_localnet_chain_discriminant(&chain_id, configured_discriminant)?;
     let taira = chain_id == PUBLIC_TAIRA_CHAIN_ID;
     let hosts = validate_localnet_options(opts)?;
+    let runtime_foundation = if taira {
+        ensure!(
+            runtime_foundation.is_none(),
+            "Taira already selects the public Nexus runtime. Omit --runtime-foundation"
+        );
+        Some(iroha_core::runtime::catalog::taira_genesis_parameter_v1()?)
+    } else {
+        runtime_foundation
+    };
     if runtime_foundation.as_ref().is_some_and(|parameter| {
         parameter.id().name().as_ref()
             == iroha_core::runtime::catalog::LOCAL_TIME_IRONWOOD_PARAMETER
@@ -974,6 +983,7 @@ pub fn generate_network_with_faucet<T: Write>(
     let genesis_account_id = AccountId::new(genesis_public_key.clone());
     let gas_account_id = localnet_gas_account_id(&genesis_public_key);
     let mut genesis = generate_raw_genesis(
+        Some(sora_profile),
         &genesis_public_key,
         SumeragiConsensusMode::Npos,
         &chain_id,
@@ -2894,7 +2904,17 @@ fn render_peer_config(
     root.insert("torii".into(), Value::Table(torii));
     Zeroizing::new(toml::to_string(&*root).expect("serializing peer config to TOML"))
 }
+/// Public Nexus admits every canonical ordinary account algorithm. Consensus keys
+/// have their own policy. Missing implementations are a release failure and must
+/// never narrow the policy according to the machine generating the network.
+pub fn public_nexus_crypto_policy()
+-> iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1 {
+    iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(Algorithm::ALL.to_vec())
+        .expect("the canonical algorithm registry is nonempty and ordered")
+}
+
 pub(crate) fn generate_raw_genesis(
+    profile: Option<SoraProfile>,
     genesis_public_key: &iroha_crypto::PublicKey,
     consensus_mode: SumeragiConsensusMode,
     chain_id: &str,
@@ -2908,13 +2928,17 @@ pub(crate) fn generate_raw_genesis(
     let builder = GenesisBuilder::new_without_executor(
         chain_id,
         PathBuf::from("."),
-        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
-            iroha_crypto::Algorithm::Ed25519,
-            iroha_crypto::Algorithm::Secp256k1,
-            iroha_crypto::Algorithm::BlsNormal,
-            iroha_crypto::Algorithm::MlDsa,
-        ])
-        .expect("explicit canonical genesis producer policy"),
+        if profile == Some(SoraProfile::Nexus) {
+            public_nexus_crypto_policy()
+        } else {
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                iroha_crypto::Algorithm::Ed25519,
+                iroha_crypto::Algorithm::Secp256k1,
+                iroha_crypto::Algorithm::BlsNormal,
+                iroha_crypto::Algorithm::MlDsa,
+            ])
+            .expect("explicit canonical genesis producer policy")
+        },
     )
     .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended());
     generate_default(
