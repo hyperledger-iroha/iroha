@@ -583,6 +583,7 @@ impl_direct_instruction_box!(
     crate::isi::sccp::RecordSccpMessage,
     crate::isi::sccp::FundSccpReconciliationV1,
     crate::isi::sccp::ProveSccpRotationV1,
+    crate::isi::sccp::RegisterSccpTokenV1,
     crate::isi::sccp::SubmitSccpInboundMessageV1,
     crate::isi::sccp::SettleSccpV1,
     crate::isi::sccp::SubmitSccpOutboundVoidV1,

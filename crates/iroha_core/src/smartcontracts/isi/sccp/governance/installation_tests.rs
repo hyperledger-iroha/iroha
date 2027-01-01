@@ -605,6 +605,14 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
             Some(catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()),
             true,
         ),
+        (
+            Some(catalog::sccp_solana_genesis_parameter_v1().unwrap()),
+            true,
+        ),
+        (
+            Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap()),
+            true,
+        ),
     ] {
         let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
             config.genesis_parameters.push(Parameter::Custom(
@@ -621,7 +629,7 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
             super::super::risk::require_selected(&*stx.world).is_ok(),
             founded
         );
-        // Every signed chain has an operator. Only the two recipes that include SCCP
+        // Every signed chain has an operator. Only the recipes that include SCCP
         // authorize a fifth registration and its corresponding empty route.
         let kusd = SccpNetworkV1::TonTestnetKusd;
         let escrow = super::super::escrow::escrow_account(stx.network_id(), kusd).unwrap();
@@ -841,4 +849,93 @@ fn operator_account_accepts_a_gost_controller_and_keeps_a_malformed_parameter_in
     );
     assert!(operator_account(&stx, &malformed).is_err());
     assert!(stx.borrow_execution_deferral().is_none());
+}
+
+/// The KUSD route needs no launch gate from its operator, but it needs its asset: the signed SCCP
+/// foundation creates the route on every network that selects it, and only some define KUSD.
+#[test]
+fn the_operator_registers_the_kusd_route_only_where_its_asset_is_defined() {
+    use iroha_data_model::{
+        asset::{AssetBalancePolicy, AssetDefinition},
+        isi::Register,
+        sccp::deployment::SccpTonDeploymentV1,
+    };
+    use iroha_sccp::v1::ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id};
+
+    let kusd = SccpNetworkV1::TonTestnetKusd;
+    let operator = authority(9);
+    for defined in [false, true] {
+        let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
+            config.genesis_parameters.push(Parameter::Custom(
+                sccp_operator::custom_parameter(&operator).unwrap(),
+            ));
+            config.genesis_parameters.push(Parameter::Custom(
+                crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
+            ));
+            if defined {
+                config.genesis_instructions.push(
+                    Register::asset_definition(AssetDefinition::numeric(
+                        escrow::route_asset(kusd).unwrap(),
+                        "KUSD".to_owned(),
+                        AssetBalancePolicy::Global,
+                        None,
+                    ))
+                    .into(),
+                );
+            }
+        });
+        let (chain, header) = with_successor_header(chain);
+        let mut block = chain.state().block(header);
+        let mut stx = block.transaction_for_callback_testing();
+        let generation = store::committee_generations::get(&*stx.world, &1)
+            .expect("registered original committee");
+        let [minter_code, wallet_code, bucket_code] = locked_code_refs();
+        let init = TonMinterInitV1 {
+            network: kusd,
+            taira_network_id: *stx.network_id().as_bytes(),
+            consensus_instance: chain.instance().0,
+            route_revision: 1,
+            max_supply: 1_000_000_000_000,
+            pin: sample_pin(generation),
+            keys: generation.keys.clone(),
+            wallet_code,
+            bucket_code,
+        };
+        let register = SccpRegisterRouteActionV1 {
+            network: kusd,
+            revision: init.route_revision,
+            deployment: SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
+                master_account: minter_account_id(&init, minter_code).unwrap(),
+                minter_code,
+                wallet_code,
+                bucket_code,
+            }),
+            initial_committee: init.pin,
+            max_wrapped_supply: init.max_supply,
+        };
+        registration::validate_available(&stx, &register).expect("all native P1-P5 checks pass");
+        let subject = SccpGovernanceSubjectV1::Route(kusd);
+        let proposal = SccpGovernanceProposalV1 {
+            network_id: *stx.network_id(),
+            base_revisions: vec![(subject, 0).into()],
+            actions: vec![SccpGovernanceActionV1::RegisterRoute(register)],
+        };
+        let before = store::routes::get(&*stx.world, &kusd).unwrap().clone();
+        let result = propose(&proposal, &operator, &mut stx);
+        let route = store::routes::get(&*stx.world, &kusd).unwrap();
+        if defined {
+            result.expect("the network defines the asset of the route");
+            assert_eq!(
+                route.revisions.get(&1).map(|revision| revision.activation),
+                Some(SccpRouteActivationV1::Staged)
+            );
+        } else {
+            result.expect_err("nothing backs the route");
+            assert_eq!(*route, before);
+            assert!(!store::destination_words::contains(
+                &*stx.world,
+                &register.deployment.destination_word()
+            ));
+        }
+    }
 }

@@ -1,5 +1,6 @@
 //! Emit the ordinary source commitments for byte-by-byte Lean comparison.
 //! Include both routes, both execution kinds, skipped entries and ragged trees.
+//! Trees of 0 to 65 leaves reach two full groups of 32 and a rest.
 
 use std::fmt::Write;
 
@@ -22,7 +23,7 @@ fn main() {
     };
     let mut entries = Vec::new();
     let mut leaves = Vec::new();
-    for n in 0..=17u32 {
+    for n in 0..=65u32 {
         let count = u32::try_from(entries.len()).unwrap();
         let manifest = build_fastpq_ordinary_source_statement_manifest_v1(
             source, &entries, &leaves, count, count,

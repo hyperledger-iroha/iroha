@@ -1,4 +1,5 @@
 //! Actual original membership generations, finite credits and snapshot refusals.
+use super::super::runs::List;
 use super::*;
 use std::{
     future::Future,
@@ -20,12 +21,27 @@ fn commit(owner: &TransactionsStorage, at: usize, keys: &[Key], replacement: boo
 fn owner() -> TransactionsStorage {
     TransactionsStorage::try_new(AllocationBudget::new(4 * 1024 * 1024)).unwrap()
 }
+/// Bytes of one generation naming `runs` runs, without the runs themselves.
+fn generation_bytes(runs: usize) -> usize {
+    list_layouts(runs)
+        .unwrap()
+        .iter()
+        .map(|layout| layout.size())
+        .sum()
+}
+/// Every byte one successor naming `runs` runs adds to the original pool.
+fn successor_bytes(runs: usize) -> usize {
+    generation_bytes(runs) + Identity::layout().size()
+}
 
 #[test]
 fn initial_native_tree_and_identity_have_one_exact_finite_admission() {
     let calibration = owner();
     let minimum = calibration.budget.reserved_bytes();
-    assert!(minimum > Identity::layout().size());
+    assert_eq!(
+        minimum,
+        successor_bytes(0) + release_control_layout().size() * 3
+    );
     let short = AllocationBudget::new(minimum - 1);
     assert!(
         matches!(TransactionsStorage::try_new(short.clone()), Err(MembershipAdmissionError::Capacity(
@@ -47,7 +63,7 @@ fn initial_native_tree_and_identity_have_one_exact_finite_admission() {
             assert_eq!(requested_bytes, minimum);
             release
         }
-        _ => panic!("both notification controls and initial tree require one original admission"),
+        _ => panic!("all release controls and the empty history require one original admission"),
     };
     assert_eq!(
         exact.reserved_bytes(),
@@ -223,14 +239,20 @@ fn physical_admission_notifies_after_logical_unlock_on_success_refusal_and_unwin
                 drop(occupied);
             }
             _ => {
-                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut physical_releases = storage.history_released.deferred_batch();
-                    let _logical = storage.released.guard(storage.write_lock.lock());
-                    let _pending = storage.pending.lock();
-                    let _ = storage.try_history_writer(&mut physical_releases, |_, _| -> Result<Policy, MembershipAdmissionError> {
-                        panic!("actual admission callback while physical and logical writers are held")
-                    });
-                })).is_err());
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut physical_releases = storage.history_released.deferred_batch();
+                        let _logical = storage.released.guard(storage.write_lock.lock());
+                        let _pending = storage.pending.lock();
+                        let _ = storage.try_history_writer(
+                            &mut physical_releases,
+                            |_| -> Result<(), MembershipAdmissionError> {
+                                panic!("preparation while physical and logical writers are held")
+                            },
+                        );
+                    }))
+                    .is_err()
+                );
                 assert!(storage.blocks.is_poisoned());
                 assert!(source.is_poisoned());
             }
@@ -246,31 +268,19 @@ fn physical_admission_notifies_after_logical_unlock_on_success_refusal_and_unwin
 }
 
 #[test]
-fn empty_successor_retains_exact_cursor_and_identity_layouts() {
+fn empty_successor_retains_exact_list_and_identity_layouts() {
     let storage = owner();
     let before = storage.budget.reserved_bytes();
-    let mut cursor_bytes = None;
-    assert!(matches!(
-        storage
-            .blocks
-            .try_write_admitted_with_footprint(|_, additional| {
-                cursor_bytes = Some(additional.bytes());
-                Err::<Policy, _>(())
-            }),
-        Err(MapAdmissionError::Refused(()))
-    ));
-    let demand = std::alloc::Layout::array::<Key>(0).unwrap().size()
-        + Identity::layout().size()
-        + cursor_bytes.unwrap();
     let prepared = storage.prepare_next_block(false).unwrap();
-    assert!(prepared.batch.as_ref().unwrap().as_slice().is_empty());
-    assert_eq!(storage.budget.reserved_bytes(), before + demand);
+    assert!(prepared.promoted().is_none());
+    assert!(prepared.work.as_ref().unwrap().next().runs().is_empty());
+    assert_eq!(storage.budget.reserved_bytes(), before + successor_bytes(0));
     drop(prepared);
     assert_eq!(storage.budget.reserved_bytes(), before);
 }
 
 #[test]
-fn initial_successor_reserves_batch_identity_and_cursor_before_work() {
+fn initial_successor_reserves_list_and_identity_before_work() {
     let storage = owner();
     let mut release_registration_0 =
         crate::unit_test_support::release_registration(&storage.budget);
@@ -279,20 +289,8 @@ fn initial_successor_reserves_batch_identity_and_cursor_before_work() {
     let initial = storage.budget.reserved_bytes();
     let original_tip = storage.latest_block.load_full().unwrap();
     let original_identity = storage.write_lock.lock().clone();
-    let mut cursor_bytes = None;
-    assert!(matches!(
-        storage
-            .blocks
-            .try_write_admitted_with_footprint(|_, additional| {
-                cursor_bytes = Some(additional.bytes());
-                Err::<Policy, _>(())
-            }),
-        Err(MapAdmissionError::Refused(()))
-    ));
-    let demand = std::alloc::Layout::array::<Key>(keys.len()).unwrap().size()
-        + Identity::layout().size()
-        + cursor_bytes.unwrap();
-    assert!(demand > 0);
+    // The promoted tip is shared: 64 keys add one handle and no key bytes.
+    let demand = successor_bytes(1);
     assert!(demand <= storage.budget.limit_bytes() - initial);
     let blocker = storage
         .budget
@@ -308,7 +306,7 @@ fn initial_successor_reserves_batch_identity_and_cursor_before_work() {
             assert_eq!(requested_bytes, demand);
             release
         }
-        _ => panic!("original batch, identity and cursor require one admission"),
+        _ => panic!("original list and identity require one admission"),
     };
     assert_eq!(storage.budget.reserved_bytes(), reserved_bytes);
     {
@@ -316,10 +314,9 @@ fn initial_successor_reserves_batch_identity_and_cursor_before_work() {
         let pending = pending.as_ref().expect("original refusal stays pending");
         assert!(Identity::ptr_eq(&pending.predecessor, &original_identity));
         assert!(Tip::ptr_eq(pending.latest.as_ref().unwrap(), &original_tip));
-        assert!(pending.batch.is_none());
         assert!(pending.next_identity.is_none());
         assert!(pending.work.is_none());
-        assert_eq!(pending.next, 0);
+        assert!(pending.baseline.is_none());
     }
     let mut future = std::pin::pin!(release.wait_for_release(&mut release_registration_0));
     let mut context = Context::from_waker(Waker::noop());
@@ -329,8 +326,10 @@ fn initial_successor_reserves_batch_identity_and_cursor_before_work() {
     let ready = storage.prepare_next_block(false).unwrap();
     assert!(Identity::ptr_eq(&ready.predecessor, &original_identity));
     assert!(Tip::ptr_eq(ready.latest.as_ref().unwrap(), &original_tip));
-    assert!(ready.batch.is_some() && ready.next_identity.is_some() && ready.work.is_some());
-    assert_eq!(ready.next, keys.len());
+    assert!(ready.next_identity.is_some());
+    let next = ready.work.as_ref().unwrap().next();
+    assert!(matches!(next.runs(), [Run::Tip(tip)] if Tip::ptr_eq(tip, &original_tip)));
+    assert_eq!(storage.budget.reserved_bytes(), initial + demand);
     assert!(
         storage.blocks.read().is_empty(),
         "private promotion remains hidden"
@@ -340,45 +339,28 @@ fn initial_successor_reserves_batch_identity_and_cursor_before_work() {
 }
 
 #[test]
-fn capacity_retry_keeps_original_batch_identity_and_private_predecessor() {
+fn capacity_retry_keeps_original_tip_and_private_predecessor() {
     let storage = owner();
     let mut release_registration_0 =
         crate::unit_test_support::release_registration(&storage.budget);
     let keys: Vec<_> = (0..64).map(key).collect();
     commit(&storage, 1, &keys, false);
-    let mut cursor_demand = None;
-    assert!(matches!(
-        storage.blocks.try_write_admitted(|d| {
-            cursor_demand = Some(d.bytes());
-            Err::<Policy, _>(())
-        }),
-        Err(MapAdmissionError::Refused(()))
-    ));
-    let allowance = std::alloc::Layout::array::<Key>(keys.len()).unwrap().size()
-        + Identity::layout().size()
-        + cursor_demand.unwrap();
+    let tip = storage.latest_block.load_full().unwrap();
+    let base = storage.blocks.read().into_list();
     let blocker = storage
         .budget
         .try_reserve_bytes(
-            storage.budget.limit_bytes() - storage.budget.reserved_bytes() - allowance,
+            storage.budget.limit_bytes()
+                - storage.budget.reserved_bytes()
+                - (successor_bytes(1) - 1),
         )
         .unwrap();
+    let reserved = storage.budget.reserved_bytes();
     let wait = match storage.prepare_next_block(false) {
         Err(MembershipAdmissionError::Capacity(AllocationRefusal::Capacity {
             release, ..
         })) => release,
-        _ => panic!("first tree edit exceeds remaining original credits"),
-    };
-    let (batch, identity, base, reserved) = {
-        let pending = storage.pending.lock();
-        let p = pending.as_ref().unwrap();
-        assert_eq!(p.next, 0);
-        (
-            p.batch.as_ref().unwrap().as_slice().as_ptr(),
-            p.next_identity.as_ref().unwrap().clone(),
-            p.work.as_ref().unwrap().predecessor().retain(),
-            storage.budget.reserved_bytes(),
-        )
+        _ => panic!("one successor exceeds the remaining original credits"),
     };
     assert!(matches!(
         storage.prepare_next_block(false),
@@ -392,13 +374,11 @@ fn capacity_retry_keeps_original_batch_identity_and_private_predecessor() {
     drop(blocker);
     assert!(future.as_mut().poll(&mut context).is_ready());
     let ready = storage.prepare_next_block(false).unwrap();
-    assert_eq!(ready.batch.as_ref().unwrap().as_slice().as_ptr(), batch);
-    assert!(Identity::ptr_eq(
-        ready.next_identity.as_ref().unwrap(),
-        &identity
-    ));
-    assert!(base.matches(&ready.work.as_ref().unwrap().predecessor()));
-    assert_eq!(ready.next, keys.len());
+    assert!(Tip::ptr_eq(ready.latest.as_ref().unwrap(), &tip));
+    let work = ready.work.as_ref().unwrap();
+    assert!(work.predecessor().matches(ready.baseline.as_ref().unwrap()));
+    let read = storage.blocks.read_predecessor(work.predecessor()).unwrap();
+    assert!(List::ptr_eq(&read.into_list(), &base));
     assert!(
         storage.blocks.read().is_empty(),
         "private promotion never publishes during retry"
@@ -548,6 +528,7 @@ fn restore_capacity_is_typed_and_refunds_before_retrying_same_bytes() {
     );
     let restored = TransactionsStorage::from_json_with_budget(&bytes, pool.clone()).unwrap();
     assert_eq!(json::to_json(&restored).unwrap(), bytes);
+    assert_eq!(restored.blocks.read().list().runs().len(), 1);
     drop(restored);
     assert_eq!(
         pool.reserved_bytes(),
@@ -559,24 +540,9 @@ fn restore_capacity_is_typed_and_refunds_before_retrying_same_bytes() {
 }
 
 #[test]
-fn unfundable_successor_is_permanent_before_batch_or_identity_allocation() {
-    let calibration = owner();
-    let mut required = None;
-    assert!(matches!(
-        calibration
-            .blocks
-            .try_write_admitted_with_footprint(|existing, additional| {
-                required = Some(
-                    existing.bytes()
-                        + additional.bytes()
-                        + Identity::layout().size() * 2
-                        + release_control_layout().size() * 2,
-                );
-                Err::<Policy, _>(())
-            }),
-        Err(MapAdmissionError::Refused(()))
-    ));
-    let limit = required.unwrap();
+fn unfundable_successor_is_permanent_before_list_or_identity_allocation() {
+    // Both generations, both identities and the release controls at once.
+    let limit = successor_bytes(0) * 2 + release_control_layout().size() * 3;
     let storage = TransactionsStorage::try_new(AllocationBudget::new(limit - 1)).unwrap();
     let before = storage.budget.reserved_bytes();
     assert!(
@@ -585,12 +551,35 @@ fn unfundable_successor_is_permanent_before_batch_or_identity_allocation() {
     )) if requested_bytes == limit && limit_bytes == limit - 1)
     );
     assert_eq!(storage.budget.reserved_bytes(), before);
-    let pending = storage.pending.lock();
-    let pending = pending.as_ref().unwrap();
-    assert!(pending.batch.is_none() && pending.next_identity.is_none() && pending.work.is_none());
+    {
+        let pending = storage.pending.lock();
+        let pending = pending.as_ref().unwrap();
+        assert!(pending.next_identity.is_none() && pending.work.is_none());
+    }
     let exact = TransactionsStorage::try_new(AllocationBudget::new(limit)).unwrap();
     let next = exact.prepare_next_block(false).unwrap();
     assert!(next.work.is_some());
+}
+
+#[test]
+fn permanent_refusal_counts_the_shared_tip_once() {
+    let calibration = owner();
+    commit(&calibration, 1, &[key(1), key(2)], false);
+    let tip = tip_bytes(&calibration.latest_block.load_full().unwrap());
+    let fixed = release_control_layout().size() * 3 + Identity::layout().size() * 2;
+    let limit = fixed + generation_bytes(0) + tip + generation_bytes(1);
+    let storage = TransactionsStorage::try_new(AllocationBudget::new(limit)).unwrap();
+    commit(&storage, 1, &[key(1), key(2)], false);
+    storage.budget.set_limit_bytes(limit - 1);
+    assert!(
+        matches!(storage.prepare_next_block(false), Err(MembershipAdmissionError::Capacity(
+        AllocationRefusal::ExceedsLimit { requested_bytes, limit_bytes }
+    )) if requested_bytes == limit && limit_bytes == limit - 1)
+    );
+    storage.budget.set_limit_bytes(limit);
+    let next = storage.prepare_next_block(false).unwrap();
+    assert_eq!(storage.budget.reserved_bytes(), limit);
+    drop(next);
 }
 
 #[test]
@@ -628,13 +617,13 @@ fn checked_out_preparation_is_exclusive_and_abort_wakes_after_clearing_loan() {
 }
 
 #[test]
-fn physical_busy_return_resumes_exact_original_cursor_batch_and_identity() {
+fn physical_busy_return_resumes_exact_original_successor_and_identity() {
     let storage = owner();
     let mut release_registration_0 =
         crate::unit_test_support::release_registration(&storage.budget);
     commit(&storage, 1, &[key(1), key(2)], false);
     let ready = storage.prepare_next_block(false).unwrap();
-    let batch = ready.batch.as_ref().unwrap().as_slice().as_ptr();
+    let successor = ready.work.as_ref().unwrap().next().clone();
     let identity = ready.next_identity.as_ref().unwrap().clone();
     let predecessor = ready.baseline.as_ref().unwrap().clone();
     let mut ready = Some(ready);
@@ -652,12 +641,13 @@ fn physical_busy_return_resumes_exact_original_cursor_batch_and_identity() {
         _ => panic!("actual native writer is held"),
     };
     let original = field.recover_preparation();
-    assert_eq!(original.batch.as_ref().unwrap().as_slice().as_ptr(), batch);
+    let work = original.work.as_ref().unwrap();
+    assert!(List::ptr_eq(work.next(), &successor));
+    assert!(predecessor.matches(work.predecessor()));
     assert!(Identity::ptr_eq(
         original.next_identity.as_ref().unwrap(),
         &identity
     ));
-    assert!(predecessor.matches(&original.work.as_ref().unwrap().predecessor()));
     field.release_writers();
     drop(field);
     drop(held);
@@ -674,14 +664,15 @@ fn physical_busy_return_resumes_exact_original_cursor_batch_and_identity() {
     assert_eq!(
         storage.budget.reserved_bytes(),
         before,
-        "no second native cursor or charged batch"
+        "no second successor is admitted"
     );
-    assert_eq!(resumed.batch.as_ref().unwrap().as_slice().as_ptr(), batch);
+    let work = resumed.work.as_ref().unwrap();
+    assert!(List::ptr_eq(work.next(), &successor));
+    assert!(predecessor.matches(work.predecessor()));
     assert!(Identity::ptr_eq(
         resumed.next_identity.as_ref().unwrap(),
         &identity
     ));
-    assert!(predecessor.matches(&resumed.work.as_ref().unwrap().predecessor()));
     let mut resumed = Some(resumed);
     let mut block = storage.attach_prepared(&mut resumed).unwrap();
     block.insert_block(BTreeSet::from([key(3)]), height(2));
@@ -942,4 +933,47 @@ fn attached_publication_busy_retry_retains_original_cursor_charge_and_release_so
     assert_eq!(storage.latest_height(), 2);
     assert_eq!(storage.view().get(&key(1)), Some(height(1)));
     assert_eq!(storage.view().get(&key(3)), Some(height(2)));
+}
+
+#[test]
+fn empty_tips_and_replacements_add_no_run() {
+    let storage = owner();
+    commit(&storage, 1, &[key(1)], false);
+    commit(&storage, 2, &[], false);
+    assert_eq!(storage.blocks.read().list().runs().len(), 1);
+    // The empty tip at height 2 is finalized here and leaves no run behind.
+    commit(&storage, 3, &[key(3)], false);
+    assert_eq!(storage.blocks.read().list().runs().len(), 1);
+    commit(&storage, 3, &[key(4)], true);
+    assert_eq!(storage.blocks.read().list().runs().len(), 1);
+    commit(&storage, 4, &[key(5)], false);
+    assert_eq!(storage.blocks.read().list().runs().len(), 2);
+    assert_eq!(storage.view().get(&key(3)), None);
+    assert_eq!(storage.view().get(&key(4)), Some(height(3)));
+}
+
+#[test]
+fn restored_rows_keep_the_last_of_equal_keys_in_any_order() {
+    let mut storage = owner();
+    let (first, second) = (key(1), key(2));
+    storage
+        .restore_history(vec![
+            (second, height(2)),
+            (first, height(1)),
+            (second, height(5)),
+        ])
+        .unwrap();
+    let rows: Vec<_> = storage
+        .blocks
+        .read()
+        .iter()
+        .map(|(key, height)| (*key, height))
+        .collect();
+    let expected: Vec<_> = BTreeMap::from([(first, height(1)), (second, height(5))])
+        .into_iter()
+        .collect();
+    assert_eq!(rows, expected);
+    let mut empty = owner();
+    empty.restore_history(Vec::new()).unwrap();
+    assert!(empty.blocks.read().is_empty());
 }

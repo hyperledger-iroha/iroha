@@ -2,7 +2,9 @@
 
 use super::{BscLcError, EthereumLcError, SccpLcError, TonLcError};
 use crate::{
-    ethereum_native::EthereumLightClientError, ethereum_source::EthereumExecutionError,
+    ethereum_native::EthereumLightClientError,
+    ethereum_source::EthereumExecutionError,
+    solana::{attestation::SolanaAttestationError, proof::SolanaProofError},
     ton_native::TonNativeSourceError,
 };
 
@@ -76,6 +78,21 @@ impl SccpLcError {
                     | TonNativeSourceError::ShardNotFinalized
                     | TonNativeSourceError::InvalidTransaction => true,
                 },
+            },
+            Self::Solana(error) => match error {
+                SolanaProofError::NoEvent
+                | SolanaProofError::UnsupportedTime { .. }
+                | SolanaProofError::InFuture { .. }
+                | SolanaProofError::Attestation(SolanaAttestationError::BadCommittee) => false,
+                SolanaProofError::Record(_)
+                | SolanaProofError::BadClock
+                | SolanaProofError::OtherCluster
+                | SolanaProofError::Attestation(
+                    SolanaAttestationError::OtherGeneration { .. }
+                    | SolanaAttestationError::BadSigners
+                    | SolanaAttestationError::NotMember
+                    | SolanaAttestationError::BadSignature,
+                ) => true,
             },
         }
     }
@@ -159,6 +176,10 @@ mod tests {
             SccpLcError::Bsc(BscLcError::InvalidAggregateSignature),
             SccpLcError::Bsc(BscLcError::Receipt(EthereumLcError::AncestryAnchorMismatch)),
             SccpLcError::Ton(TonLcError::Native(TonNativeSourceError::InvalidSignatures)),
+            SccpLcError::Solana(SolanaProofError::Attestation(
+                SolanaAttestationError::BadSignature,
+            )),
+            SccpLcError::Solana(SolanaProofError::BadClock),
         ];
         for error in positive {
             assert!(error.is_invalid_source_data(), "{error:?}");
@@ -194,6 +215,10 @@ mod tests {
             SccpLcError::Ton(TonLcError::Native(TonNativeSourceError::ResourceLimit)),
             SccpLcError::Ton(TonLcError::Native(
                 TonNativeSourceError::UnsuccessfulTransaction,
+            )),
+            SccpLcError::Solana(SolanaProofError::NoEvent),
+            SccpLcError::Solana(SolanaProofError::Attestation(
+                SolanaAttestationError::BadCommittee,
             )),
         ];
         for error in negative {

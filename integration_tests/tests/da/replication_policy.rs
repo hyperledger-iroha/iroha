@@ -469,8 +469,8 @@ fn policy_override_matches_expected_defaults() {
         mismatch,
         "callers supplying stale policies must trigger overrides"
     );
-    assert_eq!(enforced.hot_retention_secs, 86_400);
-    assert_eq!(enforced.cold_retention_secs, 1_209_600);
+    assert_eq!(enforced.hot_retention_secs, 3_600);
+    assert_eq!(enforced.cold_retention_secs, 3_600);
     assert_eq!(enforced.required_replicas, 5);
     assert_eq!(enforced.storage_class, StorageClass::Hot);
     assert_eq!(enforced.governance_tag.0, "da.taikai.live");

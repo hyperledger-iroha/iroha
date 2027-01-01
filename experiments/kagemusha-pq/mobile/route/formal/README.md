@@ -239,19 +239,101 @@ under its stated correspondence and guard hypotheses. The counting
 lemmas do not prove a simulation of the whole payment, binding in
 the quantum setting, recursive composition or opening soundness.
 
+## The compact scalar query
+
+[LowRank](LowRank.lean) proves the evaluation of the strict high
+quotient as a weighted sum using reversed prefixes. It proves the
+rank-four decomposition across every binary split for one K-linear
+combination on the physical matrix and gives the recurrence at a
+block boundary. It permits zero coordinates and needs no division.
+
+[PackedImage](PackedImage.lean) uses the pivot and three pairs of
+evaluations. For one fixed source, offsets, points and claimed packet,
+either the degree-six scalar identities agree everywhere or there
+are at most six distinct agreeing scalars. Under agreement at seven
+distinct scalars the two free masked cubics have the claimed values.
+The public equations uniquely determine the remaining cubic. The
+proof identifies it with the actual masked low split. Distinct
+packets compared this way may use different sets of seven scalars.
+
+[OffsetQuery](OffsetQuery.lean) proves equivalence to one public
+functional per scalar on the physical input and 29 base words.
+It checks the order of both limbs, transposes the Toeplitz map,
+bounds the accessed indices and proves linearity for a fixed seed.
+[Support](Support.lean) supplies the separate conditional transpose
+from physical to compact coordinates. Neither proof verifies the
+Rust implementation. Seven prover-side evaluations and a public
+description of their weights do not prove the existence of an
+opening, a commitment to that vector or an authenticated degree bound.
+
+[Recover](Recover.lean) checks restoration from the line through the
+two endpoints and the quotient at the tower point. It proves the
+three denominators are nonzero when the endpoints differ and the
+tower point has nonzero high limb. This concerns the algebra of the
+slot, assuming the private wrapper data.
+
+## Masked packet
+
+[Image](Image.lean) checks multiplication by the challenge weights
+in the quotient algebra, preservation of the residual at the three
+points, and unique recovery of the third cubic from the free pair
+under the public equation. For fixed offsets and pads it proves
+cancellation of the translation. This last fact assumes the same
+offsets for both openings. It does not bind them to a vector digest.
+
+[Triangular](Triangular.lean) and [MaskedView](MaskedView.lean)
+handle 16 free coordinates. For independent uniform A in F¹⁶, B in
+F¹³ and s in F²⁸, let Y be an arbitrary 384-bit function of A and B
+with other inputs fixed. Write T(s)[i,j] = s[i+j]. The distance of
+(Y,s,A+T(s)B+h(Y,s)) from (Y,s,uniform) is at most
+½ √(2³⁸⁴ / p¹³), below 2⁻²²⁴. The reference preserves the actual
+distribution of Y. A fixed shift after observing Y and s is a
+permutation. Deterministic completion of a valid packet preserves
+the bound. [MaskedParents](MaskedParents.lean) allows the second
+fresh experiment to depend on the first public view, giving a
+distance below 2⁻²²³.
+
+[PrefixSeed](PrefixSeed.lean) replaces an independent seed draw by
+a change of variables. Fix the complementary tapes, including the
+two folded eighth pads. In the intermediate experiment the wrapper
+may depend on A and B but is independent of the 14 quadratic masks
+of the first two shortened rows. Translate the first seven masks
+using the wrapper, then the next seven using that wrapper and the
+visible first row. The inverse subtracts the same shifts in order.
+Consequently the average can be indexed by the visible prefix,
+reconstructing both original mask rows inside the continuation.
+For the count above this requires that the shift be a function of
+the wrapper and reconstructed prefix with the other tapes fixed.
+It supplies no independent challenge after the product seal.
+Guard failures need a common extension and censoring rule.
+
+[PacketHybrid](PacketHybrid.lean) first replaces the four compressed
+seals. Only then does it replace both free pairs using the prefix
+argument. The two steps must have the same
+intermediate distribution. Under the stated conditional draws and
+exact publication identities, including recomputation of the outer
+wrapper, the resulting distance is below 2⁻²²¹. For a common public
+accept event with reference probability at least one half, real
+acceptance is positive and the conditional distance is below 2⁻²²⁰.
+The proof assumes the distribution identities and the probability
+bound. It does not verify them for the wallet or cover arbitrary
+private dependence across descendants, retries, quantum extraction,
+Fiat–Shamir security or opening soundness.
+
 ## Sampling and source arithmetic
 
-The [staged sampler](../sizing.patch) uses seven calls for 346 round and
-wire words, 110 encoding words, eight cubic words, two groups of 41
-commitment words and two eight-word routing salts. Each call requests 12 extra 64-bit words. It takes the
-first requested number below p and fails on exhaustion.
+The [staged sampler](../sizing.patch) uses eight calls per routed step
+for 346 round and wire words, 110 encoding words, eight cubic words,
+two groups of 41 commitment words, 29 offset words and
+two eight-word routing salts. Each call requests 12 extra 64-bit words.
+It takes the first requested number below p and fails on exhaustion.
 [Sampling](Sampling.lean) proves that every canonical output vector
 has the same positive number of input tapes. The bijection preserves
 the entire acceptance pattern. Uniformity conditional on success requires
 equiprobable tapes. Independence across calls requires independent tapes. With ideal
 uniform source bytes, failure of any call requires 13 rejected positions
-among at most 358. PairCount checks the union bound
-7 · 358¹³ · ((2⁶⁴−p)/2⁶⁴)¹³ < 2⁻³⁰⁰.
+among at most 358. PairCount checks the conservative union bound
+9 · 358¹³ · ((2⁶⁴−p)/2⁶⁴)¹³ < 2⁻³⁰⁰.
 The actual randomness source remains an implementation assumption.
 
 [Source](Source.lean) checks canonical splitting, local Boolean and
@@ -259,9 +341,14 @@ carry identities, the complement update and compression counts. It
 does not formalize the full Rust SHA implementation. The inner X input
 needs 65,537 SHA-384 blocks and the late input needs 262,145.
 Each compressed commitment adds two blocks for its tag and three for
-the final hash. At 3,160 gates per block, directly repeating all these
-hashes for two parents would add 2,071,013,440 gates before input packing.
+the final hash. At 2,488 gates per block, directly repeating all these
+hashes for two parents would add 1,630,595,392 gates before input packing.
 This count rules out that specific replay in 32,768 rows.
+The source wrapper itself takes three blocks. The model also counts
+the backend blinding rows at degree 2¹⁵. Four octary folds require
+4,828 rows and leave 27,940 for the circuit including finalization.
+Three arity-16 folds would require 7,072. Aligned plan rows measure
+the separate reduction. The final degree comes from the Rust builder.
 
 ## Claim and one round
 

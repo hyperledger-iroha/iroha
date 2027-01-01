@@ -2620,8 +2620,13 @@ fn mk_app_state_for_tests_with_native_scope(
         iroha_core::da::ReplayCacheConfig::new(),
     ));
     let da_ingest = iroha_config::parameters::actual::DaIngest::default();
-    #[cfg(feature = "app_api")]
-    let da_compute_lane = da::ComputeLane::new(da_ingest.max_concurrent_compute_jobs);
+    // A finished upload holds its place while its ingest waits for another one.
+    let [da_ingest_compute_inflight, da_upload_finishes] = [(); 2].map(|()| {
+        crate::da::DaWorkLimit::new(
+            da_ingest.max_concurrent_compute_jobs.get(),
+            da_ingest.max_queued_compute_jobs.get(),
+        )
+    });
     let da_receipt_signer = checked_torii_test_keypair_from_seed_byte(
         0xb4,
         Algorithm::Secp256k1,
@@ -2790,6 +2795,8 @@ fn mk_app_state_for_tests_with_native_scope(
             query_memory.routed_read_body_pool_bytes,
         )
         .expect("default query memory geometry admits retained routed-read bodies"),
+        #[cfg(feature = "app_api")]
+        recent_state_rows: Arc::default(),
         sccp_history: std::sync::Mutex::new(
             iroha_core::smartcontracts::isi::sccp::read::SccpHistoryNodeCache::new(),
         ),
@@ -2971,8 +2978,10 @@ fn mk_app_state_for_tests_with_native_scope(
             Some(defaults::torii::recipient_lookup::REQUESTS_PER_MINUTE),
         ),
         da_ingest,
+        da_ingest_compute_inflight,
+        da_upload_finishes,
         #[cfg(feature = "app_api")]
-        da_compute_lane,
+        taikai_openings: crate::da::Openings::new(1),
         da_spooler: None,
         #[cfg(feature = "app_api")]
         sorafs_cache,
@@ -3069,6 +3078,7 @@ fn mk_app_state_for_tests_with_native_scope(
         vpn_receipts: Arc::new(DashMap::new()),
         vpn_state_lock: Arc::new(std::sync::Mutex::new(vpn::VpnRuntimeState::default())),
         soracloud_runtime: None,
+        solana_attestor: None,
         #[cfg(feature = "connect")]
         torii_proxy_pending: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         #[cfg(feature = "connect")]

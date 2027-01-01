@@ -142,6 +142,19 @@ pub trait Signer: Send + Sync {
 pub trait AvailabilityWorkers: Crypto + Sync {
     /// Visit each index in `0..count` using the caller's bounded workers.
     fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync));
+
+    /// Visit the same indices while `beside` runs once in the calling thread, which
+    /// would otherwise only wait. Both have finished when this returns. An owner
+    /// without that overlap runs them one after the other.
+    fn for_each_row_beside(
+        &self,
+        count: usize,
+        visit: &(dyn Fn(usize) + Sync),
+        beside: &mut dyn FnMut(),
+    ) {
+        self.for_each_row(count, visit);
+        beside();
+    }
 }
 
 /// Pure cryptographic primitives (§12.1): BLS in production, a fake scheme in the simulator.
@@ -158,6 +171,13 @@ pub trait Crypto {
     }
     /// Hash concatenated chunks with constant auxiliary memory, without copying them.
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32;
+
+    /// Return exactly `preimage::payload_hash(self, payload.as_slice())` (§3.2)
+    /// under this scheme for every ownership and memoization state. Only the
+    /// native scheme may reuse the immutable owner's native digest.
+    fn hash_payload(&self, payload: &crate::availability::PayloadBytes) -> Hash32 {
+        self.hash_chunks(&[preimage::TAG_PAY, payload.as_slice()])
+    }
     /// Verify an individual signature.
     fn verify(&self, pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool;
     /// Aggregate signatures (possibly over different messages).

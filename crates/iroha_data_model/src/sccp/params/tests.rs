@@ -56,8 +56,14 @@ fn constants_match_the_spec_constant_summary() {
 
 #[test]
 fn fixed_exempt_quotas_are_one_keepalive_one_evidence_and_one_advance_per_source_chain() {
-    let chains = u32::try_from(SCCP_SOURCE_CHAINS_V1.len()).expect("chain count");
-    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 1 + 1 + chains);
+    let chains = SCCP_SOURCE_CHAINS_V1
+        .into_iter()
+        .filter(|network| !network.is_attested())
+        .count();
+    assert_eq!(
+        SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1,
+        2 + u32::try_from(chains).expect("chain count")
+    );
     assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 6);
     // Every admitted cap leaves at least one self-claim slot beside the fixed quotas.
     const {

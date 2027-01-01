@@ -317,15 +317,28 @@ pub(crate) fn inrou_watermarks_enabled(selection: &RootSelectionV1) -> Result<bo
 /// # Errors
 /// The selected metadata instruction has an unknown or inconsistent owner.
 pub fn application_polls_enabled(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
-    if !selected(selection, APPLICATION_POLLS)? {
+    let catalog = release_catalog()?;
+    let binding = catalog.checked_binding(selection, APPLICATION_POLLS)?;
+    if catalog.native_module(&binding.implementation)
+        != Some(additions::MLDSA_APPLICATION_POLLS.module)
+        && !selected(selection, APPLICATION_POLLS)?
+    {
         return Ok(false);
     }
-    let binding = release_catalog()?.checked_binding(selection, APPLICATION_POLLS)?;
     Ok(!selection.restrictions.iter().any(|restriction| {
         (restriction.definition == binding.implementation
             || restriction.definition == binding.interface)
             && !matches!(restriction.restriction, RestrictionV1::Deprecated(_))
     }))
+}
+
+/// Resolve only the exact selected metadata owner, never an unbound publication.
+/// Callers separately require the unrestricted ballot service.
+pub(crate) fn mldsa_poll_owner(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
+    let catalog = release_catalog()?;
+    let binding = catalog.checked_binding(selection, additions::MLDSA_APPLICATION_POLLS)?;
+    Ok(catalog.native_module(&binding.implementation)
+        == Some(additions::MLDSA_APPLICATION_POLLS.module))
 }
 
 /// Whether the authenticated selection uses nomination-weighted sequential Phragmén.
@@ -581,6 +594,38 @@ mod tests {
         after.bindings[at] = before.bindings[at].clone();
         assert_eq!(after.bindings, before.bindings);
         assert!(!application_polls_enabled(&after).unwrap());
+    }
+
+    #[test]
+    fn mldsa_poll_policy_requires_its_own_governed_owner() {
+        let catalog = release_catalog().unwrap();
+        let strict = additions::MLDSA_APPLICATION_POLLS;
+        let (ordinary, _) = catalog
+            .build_foundation(&[APPLICATION_POLLS.module])
+            .unwrap();
+        let (mut selected, definitions) = catalog.build_foundation(&[strict.module]).unwrap();
+        selected.check_closure(&definitions).unwrap();
+        assert_ne!(ordinary.id().unwrap(), selected.id().unwrap());
+        assert!(!mldsa_poll_owner(&catalog.baseline).unwrap());
+        assert!(!mldsa_poll_owner(&ordinary).unwrap());
+        assert!(mldsa_poll_owner(&selected).unwrap());
+        assert!(application_polls_enabled(&selected).unwrap());
+        assert!(catalog.single_rebind_for(&ordinary, strict).is_err());
+        assert!(
+            catalog
+                .single_rebind_for(&selected, APPLICATION_POLLS)
+                .is_err()
+        );
+        let owner = selected
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == strict.rebinds[0])
+            .unwrap();
+        selected.restrictions.push(RestrictionEntryV1 {
+            definition: owner.implementation,
+            restriction: RestrictionV1::AdmissionClosed(2),
+        });
+        assert!(!application_polls_enabled(&selected).unwrap());
     }
 
     #[test]

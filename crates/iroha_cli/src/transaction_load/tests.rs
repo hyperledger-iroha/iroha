@@ -394,9 +394,10 @@ fn schedule_preserves_warmup_boundary_lag_limits_and_hard_bounds() {
     assert_eq!(rows[4].plan.scheduled_offset_ns, 0);
     assert!(!schedule.within_deadline(Cohort::Warmup, 0));
     assert!(schedule.within_deadline(Cohort::Measurement, 3 * NS));
-    assert!(schedule.offer(&rows[4].plan, 125_000_000).is_ok());
-    assert!(schedule.offer(&rows[4].plan, 125_000_001).is_err());
-    assert!(schedule.offer(&rows[4].plan, -1).is_err());
+    let offer = |now| schedule.offer(&rows[4].plan, now, OfferStage::Admission);
+    assert!(offer(125_000_000).is_ok());
+    assert!(offer(125_000_001).is_err());
+    assert!(offer(-1).is_err());
     args.max_submission_lag_ms = "125.000001".to_owned();
     assert!(Schedule::from_args(&args).is_err());
     args.max_submission_lag_ms = "0".to_owned();
@@ -407,6 +408,45 @@ fn schedule_preserves_warmup_boundary_lag_limits_and_hard_bounds() {
     assert!(Schedule::from_args(&args).is_err());
     args.max_submissions = 0;
     assert!(Bounds::from_args(&args).is_err());
+}
+
+#[test]
+fn missed_offer_diagnostic_uses_exact_fractional_slot_and_phase_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = arguments(dir.path());
+    args.warmup_seconds = "10".to_owned();
+    args.measurement_seconds = "40".to_owned();
+    args.drain_seconds = "40".to_owned();
+    args.offered_load_tps = "11.2".to_owned();
+    args.max_submission_lag_ms = "22.321428".to_owned();
+    let schedule = Schedule::from_args(&args).unwrap();
+    let rows = schedule.plan(&args.seed, 8).unwrap();
+    let plan = &rows[467].plan;
+    let check = |now| schedule.offer(plan, now, OfferStage::BeforeJournal);
+    assert!(check(31_718_749_999).is_ok());
+    assert_eq!(
+        check(31_718_750_000).unwrap_err().to_string(),
+        "missed fixed offer schedule or submission-lag bound stage=BeforeJournal reason=lag \
+         cohort=measurement sequence=356 due_ns=31696428571 observed_ns=31718750000 \
+         lag_ns=22321429 lag_budget_ns=22321428 phase_end_ns=40000000000"
+    );
+    let warmup = &rows[0].plan;
+    let early = schedule
+        .offer(warmup, -50 * NS - 1, OfferStage::Admission)
+        .unwrap_err();
+    assert!(
+        early
+            .to_string()
+            .contains("reason=early cohort=warmup sequence=1 due_ns=-50000000000")
+    );
+    // The phase can end before the lag budget expires for the last offer.
+    args.measurement_seconds = "0.01".to_owned();
+    let short = Schedule::from_args(&args).unwrap();
+    let end = short
+        .offer(&rows[112].plan, 10_000_000, OfferStage::Admission)
+        .unwrap_err();
+    assert!(end.to_string().contains("reason=phase_end"));
+    assert!(end.to_string().contains("phase_end_ns=10000000"));
 }
 
 #[test]
@@ -1067,12 +1107,58 @@ fn late_or_refused_offer_journal_never_starts_transport() {
             ))
             .unwrap_err();
         assert!(error.to_string().contains(reason));
+        if !refuse {
+            let expected = "missed fixed offer schedule or submission-lag bound stage=BeforeTransport \
+                            reason=lag cohort=measurement sequence=1 due_ns=0 observed_ns=1 lag_ns=1 \
+                            lag_budget_ns=0 phase_end_ns=2000000000";
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(rows[0].failure.as_deref(), Some(expected));
+        }
         assert!(backend.offers.lock().unwrap().is_empty());
         assert!(rows[0].hash.is_some());
         assert!(rows[0].failure.is_some());
         assert!(rows.iter().all(|row| row.offer_ns.is_none()));
         assert!(backend.observation_dispatches.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn missed_offer_after_status_dispatch_retains_failure_without_sending_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = arguments(dir.path());
+    args.measurement_seconds = "1".to_owned();
+    let schedule = Schedule::from_args(&args).unwrap();
+    let bounds = Bounds::from_args(&args).unwrap();
+    let clock = TestClock::new(-NS);
+    let mut backend = FakeBackend::new(clock.clone());
+    // A first read runs across the prepared second slot and one ns past its limit.
+    backend.observation_start_advances_to = Some(NS / 2 + schedule.lag_ns + 1);
+    let backend = Arc::new(backend);
+    let mut rows = schedule.plan(&args.seed, 1).unwrap();
+    let error = runtime()
+        .block_on(collect_phase(
+            backend.clone(),
+            clock,
+            Arc::new(MemoryRecorder::default()),
+            PhaseRun {
+                schedule: &schedule,
+                bounds: &bounds,
+                range: 0..rows.len(),
+                records: &mut rows,
+                cohort: Cohort::Measurement,
+            },
+            &mut BTreeSet::new(),
+        ))
+        .unwrap_err();
+    let expected = "missed fixed offer schedule or submission-lag bound stage=Admission \
+                    reason=lag cohort=measurement sequence=2 due_ns=500000000 observed_ns=625000001 \
+                    lag_ns=125000001 lag_budget_ns=125000000 phase_end_ns=1000000000";
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(rows[1].failure.as_deref(), Some(expected));
+    assert!(rows[1].hash.is_some());
+    assert!(rows[1].offer_ns.is_none());
+    assert_eq!(backend.offers.lock().unwrap().len(), 1);
+    assert!(rows[0].settled());
 }
 
 #[test]

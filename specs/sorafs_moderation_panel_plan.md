@@ -256,7 +256,7 @@ case activation are submitted as typed ISIs; no direct-open ISI exists.
 - Connect panel outcomes to gateway compliance caches, transparency
   publication, settlement reconciliation, and reputation scoring.
 - Connect committed native moderation events to the durable Governance DAG and
-  public IPFS/IPNS decision trail.
+  its public signed-HTTP decision trail.
 - Add reviewed four-peer deployed end-to-end tests for appeal submission,
   private juror enrollment, evidence access, commit/reveal voting, decision
   publication, restart reconciliation, and settlement. Native unit/integration

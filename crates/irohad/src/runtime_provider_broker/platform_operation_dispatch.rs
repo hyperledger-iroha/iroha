@@ -60,8 +60,6 @@ fn dispatch_server_operation_with_session(
     let fenced_privacy_head_reader_slot =
         IrohaRuntimeProviderSlotV1::FencedPrivacyHeadReader.wire_id();
     let governance_signer_slot = IrohaRuntimeProviderSlotV1::GovernanceDagSigner.wire_id();
-    let governance_ipfs_auth_slot =
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id();
     let governance_head_auth_slot =
         IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id();
     let governance_checkpoint_slot =
@@ -197,9 +195,7 @@ fn dispatch_server_operation_with_session(
         (slot, OPERATION_QUALIFY_V1) if slot == soracloud_runtime_signer_slot => {
             transaction_signing_operations::qualify_soracloud_signer(state, request)
         }
-        (slot, OPERATION_QUALIFY_V1)
-            if slot == governance_ipfs_auth_slot || slot == governance_head_auth_slot =>
-        {
+        (slot, OPERATION_QUALIFY_V1) if slot == governance_head_auth_slot => {
             governance_operations::qualify_governance_authenticator(state, request)
         }
         (slot, OPERATION_QUALIFY_V1) if slot == stream_token_slot => {
@@ -558,7 +554,7 @@ fn dispatch_server_operation_with_session(
             governance_operations::sign(state, request)
         }
         (slot, OPERATION_GOVERNANCE_REQUEST_AUTHENTICATE_V1)
-            if slot == governance_ipfs_auth_slot || slot == governance_head_auth_slot =>
+            if slot == governance_head_auth_slot =>
         {
             governance_operations::governance_request_authenticate(state, request)
         }

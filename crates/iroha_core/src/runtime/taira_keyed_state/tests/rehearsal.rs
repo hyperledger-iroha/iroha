@@ -61,6 +61,7 @@ fn the_rehearsal_takes_both_steps_in_a_discarded_overlay_and_changes_nothing() {
     let before = state.verify_world_state_accumulator().unwrap();
 
     let report = state.rehearse_taira_keyed_state().expect("rehearsal");
+    assert_eq!(report.route, "certificate");
     assert_eq!(report.predecessor, CANDIDATE_TIME_IRONWOOD);
     assert_eq!(report.parent_height, tip.height());
     let [adoption, cutover] = report.steps.as_slice() else {
@@ -71,6 +72,7 @@ fn the_rehearsal_takes_both_steps_in_a_discarded_overlay_and_changes_nothing() {
     for step in [adoption, cutover] {
         assert!(step.activated, "{}", step.status);
         assert_eq!(step.lapse_reason, None);
+        assert!(step.plan_bytes.is_some_and(|bytes| bytes > 0));
         assert_eq!(step.lane_policy_schedule, "admitted");
         assert!(
             step.lane_policy_attestation_unscheduled
@@ -227,6 +229,102 @@ fn the_rehearsal_takes_the_cutover_alone_after_the_adoption_and_refuses_other_st
     assert!(fixture.chain.state().rehearse_taira_keyed_state().is_err());
     let baseline = Fixture::new();
     assert!(baseline.chain.state().rehearse_taira_keyed_state().is_err());
+}
+
+/// Public Taira approves its steps through SORA Parliament, which no certificate covers. This
+/// chain commits the notice and support window that network committed.
+#[test]
+fn a_parliament_network_rehearses_the_proposals_its_parliament_would_enact() {
+    use crate::{
+        runtime::catalog::{
+            additions::PARLIAMENT_ANONYMOUS,
+            parliament_runtime_enactment::require_production_support,
+        },
+        state::World,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::parameter::{Parameter, runtime_upgrade_policy::RuntimeUpgradePolicyV1};
+
+    let notice = RuntimeNoticeV1 {
+        blocks: 1,
+        ms: 1_800_000,
+        approval_cushion_ms: 0,
+    };
+    let policy = RuntimeUpgradePolicyV1 {
+        activation: notice,
+        disable: notice,
+        support_window_blocks: 3_600.try_into().unwrap(),
+    };
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config
+        .genesis_parameters
+        .push(Parameter::Custom(policy.to_custom_parameter().unwrap()));
+    let mut chain = CertifiedTestChain::start(config)
+        .map_err(|failure| failure.error)
+        .expect("the certified chain starts");
+    chain.commit_at(1_001, Vec::new());
+    let state = std::sync::Arc::clone(chain.state());
+
+    // No one can approve a proposal before the network has its Parliament.
+    let refusal = state.rehearse_taira_keyed_state().unwrap_err();
+    assert!(refusal.contains("Time and Ironwood"), "{refusal}");
+    assert!(refusal.contains("Parliament"), "{refusal}");
+
+    chain.schedule_catalog_service_for_test(PARLIAMENT_ANONYMOUS.module, 1_002);
+    chain.commit_at(1_003, Vec::new());
+    chain.commit_at(1_004, Vec::new());
+    let selection = state.view().world().runtime_selection().clone();
+    require_production_support(&selection).expect("the Parliament is active");
+    let before = state.verify_world_state_accumulator().unwrap();
+
+    let report = state.rehearse_taira_keyed_state().expect("rehearsal");
+    assert_eq!(report.route, "parliament");
+    assert_eq!(report.predecessor, selection.id().unwrap().to_string());
+    let [adoption, cutover] = report.steps.as_slice() else {
+        panic!("two steps: {:?}", report.steps);
+    };
+    assert_eq!(adoption.step, "kernel_adoption");
+    assert_eq!(cutover.step, "profile_cutover");
+    for step in [adoption, cutover] {
+        assert!(step.activated, "{:?}", step.lapse_reason);
+        assert_eq!(step.plan_bytes, None);
+        for verdict in [
+            &step.lane_policy_schedule,
+            &step.lane_policy_attestation_unscheduled,
+            &step.lane_policy_attestation_scheduled,
+        ] {
+            assert_eq!(verdict, "not rehearsed");
+        }
+    }
+    // The first step is the change set an operator would draft for the same height.
+    let drafted = {
+        let view = state.view();
+        keyed_state::next_change_set(
+            chain.network_id(),
+            view.world().runtime_selection(),
+            &PublishedDefinitions(view.world().runtime_definitions()),
+            adoption.effective_height,
+            [0x52; 32],
+        )
+        .unwrap()
+    };
+    assert_eq!(adoption.change_set, drafted.id().unwrap().to_string());
+    assert!(report.keyed_selected);
+    assert_eq!(report.capture_error, None);
+    assert!(report.capture.is_some_and(|c| c.second_capture_matches));
+
+    // Nothing was committed: the network still has to approve both steps.
+    assert_eq!(state.verify_world_state_accumulator().unwrap(), before);
+    let view = state.view();
+    assert_eq!(view.world().runtime_selection(), &selection);
+    let change_sets: Vec<_> = view
+        .world()
+        .runtime_change_sets()
+        .iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
+    assert!(!change_sets.contains(&adoption.change_set));
+    assert!(!change_sets.contains(&cutover.change_set));
 }
 
 /// A seat whose execution pool cannot hold the captures defers the cutover block. It neither

@@ -227,6 +227,86 @@ mod tests {
         assert!(receipts::selected(&current, &published).unwrap());
     }
 
+    /// The first three steps are the change sets that public Taira activated, at their original
+    /// heights, and must reproduce the selection its operator route reported on 31 December 2026.
+    /// Each later step has to draft from the previous one and leave the Parliament that approves
+    /// it able to approve the next.
+    #[test]
+    fn public_taira_enables_every_axt_service_through_its_own_parliament() {
+        use super::super::parliament_runtime_enactment::require_production_support;
+        use iroha_data_model::runtime::keyed_state::PROFILE_NAME;
+
+        let catalog = release_catalog().unwrap();
+        let mut current = catalog.baseline.clone();
+        // The predecessor in specs/runtime/owner-authorization-parliament-bootstrap-2536-20261228.json.
+        assert_eq!(
+            current.id().unwrap().to_string(),
+            "65da3500a8b7d850c0f6b302c592c29ae86e731cd244356bbacf5261539af291"
+        );
+        let mut published: BTreeMap<_, _> = catalog
+            .baseline_definitions
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone()))
+            .collect();
+        let steps = [
+            (2_291_u64, additions::PARLIAMENT_ANONYMOUS.module),
+            (3_720, additions::ACCOUNT_SIGNING_KEYS.module),
+            (19_000, additions::CITIZEN_REFERENDA_KEYLESS.module),
+            (30_000, PROFILE_NAME),
+            (31_000, PROFILE_NAME),
+            (32_000, additions::RUNTIME_LIFECYCLE.module),
+            (33_000, additions::NATIVE_AMX_CAPTURE.module),
+            (34_000, receipts::MODULE),
+            (35_000, crate::runtime::AXT_PAIR_MODULE),
+        ];
+        for (height, module) in steps {
+            let qualification = iroha_crypto::Hash::new(height.to_le_bytes()).into();
+            let change = if module == PROFILE_NAME {
+                crate::runtime::keyed_state::next_change_set(
+                    network(),
+                    &current,
+                    &published,
+                    height,
+                    qualification,
+                )
+                .unwrap_or_else(|error| panic!("{module} at {height}: {error}"))
+            } else {
+                catalog
+                    .activation(
+                        module,
+                        &current,
+                        &published,
+                        network(),
+                        height,
+                        qualification,
+                    )
+                    .unwrap_or_else(|error| panic!("{module} at {height}: {error}"))
+            };
+            assert_eq!(change.root, RootScopeV1::Universal);
+            let applied = change.apply(&current, &published).unwrap();
+            published.extend(applied.published);
+            current = applied.selection;
+            current.check_closure(&published).unwrap();
+            assert_eq!(catalog.unsupported(&current), None, "{module}");
+            require_production_support(&current)
+                .unwrap_or_else(|error| panic!("no Parliament after {module}: {error}"));
+            if height == 19_000 {
+                assert_eq!(
+                    current.id().unwrap().to_string(),
+                    "e29912b914a80f6ae1f9bd12824e1ddf63398198c6956621b3ca9ca1a12f45bf"
+                );
+                assert!(!receipts::selected(&current, &published).unwrap());
+            }
+        }
+        assert!(crate::runtime::keyed_state::selected(&current));
+        assert!(crate::runtime::native_amx_capture::enabled(&current).unwrap());
+        assert!(receipts::selected(&current, &published).unwrap());
+        let pair = crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_id(
+            ivm::IvmProfileId::C10_AXT_PAIR,
+        );
+        assert!(current.active.contains(&pair.definition_id()));
+    }
+
     #[test]
     fn native_amx_after_axt_source_receipts_selects_the_same_published_owners() {
         let catalog = release_catalog().unwrap();

@@ -2777,3 +2777,35 @@ fn fee_sponsor_operation_defers_a_nested_tolerant_refusal_at_every_ceiling() {
         "the sweep never reached the parse (first complete at {ceiling})"
     );
 }
+#[test]
+fn trigger_registration_defers_when_this_node_cannot_parse_the_artifact() {
+    use crate::execution_attempt::ExecutionAttemptError;
+    let (program, _) = contract_program_with_entrypoint("run", None);
+    let mut selected = Metadata::default();
+    selected.insert(
+        Name::from_str("contract_entrypoint").expect("static name"),
+        Json::new("run".to_owned()),
+    );
+    let validate = |metadata: &Metadata, bytes: &[u8]| {
+        validate_trigger_call_execution_context_for_profile(
+            metadata,
+            bytes,
+            crate::smartcontracts::ivm::profile::interface_profile_id(),
+        )
+    };
+    let exhausted =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    for metadata in [&selected, &Metadata::default()] {
+        assert!(matches!(
+            norito::core::with_decode_limits_scope(exhausted, || validate(metadata, &program)),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+    }
+    validate(&selected, &program).expect("the same artifact registers");
+    assert!(matches!(
+        validate(&selected, &program[..8]),
+        Err(ExecutionAttemptError::Rejected(
+            ValidationFail::NotPermitted(_)
+        ))
+    ));
+}

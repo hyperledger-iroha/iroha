@@ -926,12 +926,19 @@ genesis, selected initial roster, certified tip and at most two predecessor
 decisions required by the shared verifier. It is an explicitly selected trust
 root, never material selected from the response being verified. Input is capped
 at `MAX_FINALITY_CHECKPOINT_BYTES` (68 MiB) before bounded canonical decoding.
+`kagami advanced kura checkpoint` produces this file (`checkpoint.nrt`) from a copied block
+store of the Global ledger. It verifies every height from genesis to the selected one. No `iroha` or
+`sorafs_cli` command obtains a checkpoint from the network, so an account without a copy of a
+block store depends on an operator it trusts for the file.
 The checkpoint must precede each assertion's executing block, with at most 256
 epoch-boundary certificates between them. The proof route authenticates the
 requesting account and returns only its own assertion's inclusion; it requires
 no ledger-wide read permission. Discovery supplies candidate provider Torii origins;
 repeatable `--provider-url=HTTPS_ORIGIN` arguments add explicit candidates.
-Publication has a ten-minute monotonic deadline and a 32 MiB proof-response bound.
+Publication has a monotonic deadline, ten minutes by default and up to one day with
+`--client-deadline-secs=N`, and a 32 MiB proof-response bound. The deadline includes the upload
+of the complete payload to each staged provider in turn. `--stage-providers=N` uploads to `N`
+providers only, and the other assigned providers copy the content from them.
 Assignment and completion proof files are retained in the deploy output directory.
 Both assertions bind the same independently selected checkpoint; publication
 evidence does not replace it. Verified publication evidence retains explicit
@@ -941,7 +948,9 @@ constructed and validated signed genesis and roster, then verifies each compact
 publication proof under that checkpoint.
 Success requires both native finalized completion
 and digest/length verification of every packaged gateway asset. The default
-retention deadline is UTC packaging time plus one day.
+policy is one replica and a retention deadline two ingest windows (48 hours) after UTC
+packaging time. For `--payload`, `--replicas=N` asks for more providers and
+`--retention-secs=N` for a later deadline.
 
 ### Native software provider ingest
 

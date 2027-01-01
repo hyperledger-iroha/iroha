@@ -118,6 +118,8 @@ _RULES = {
     "executorCommitWith": (EXECUTOR, EXECUTOR_WORKER, "fn commit_with("),
     "executorCommitInner": (EXECUTOR, EXECUTOR_WORKER, "fn commit_inner("),
     "executorFinish": (EXECUTOR, EXECUTOR_WORKER, "fn finish_commit("),
+    "commitWorkerHint": (DRIVER, None, "fn proposal_floor<E: Executor>("),
+    "commitWorkerAim": (EXEC, "ExecSched", "pub fn aim_build("),
     "applyEnqueue": (EXEC, "ExecSched", "pub fn commit(&mut self, block:"),
     "applyStep": (EXEC, "ExecSched", "fn commit_step("),
     "applyRetryReady": (EXEC, "ExecSched", "fn commit_retry_ready("),
@@ -443,7 +445,7 @@ _ARMS = {
     "replayRound": ("messageIntake", "round => {"),
     "replayRefusal": ("poll", "if self.custody.refused() != self.replay_refusals {"),
     "replayWrite": ("poll", "if let Some((seq, mut write)) = self.persist.next(now) {"),
-    "crashReplayResult": ("restartReplayWorker", "match self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay)? {"),
+    "crashReplayResult": ("restartReplayWorker", "match prepared? {"),
     "routeRestoreCandidate": ("installRestart", "if let Some(record) = recommit_candidate(&records, t) && (self.config(record.height).is_some() || !Self::record_has_round_certificates(record)) {"),
     "feedbackLoop": ("runLoop", "if let Some(event) = kernel.next_input(now) {"),
     "feedbackHalted": ("handleCore", "if self.halted.is_some() {"),
@@ -463,6 +465,7 @@ _ARMS = {
     "commitWorkerAppend": ("runExec", "ExecOp::Append(commit) => {"),
     "commitWorkerPublish": ("runExec", "ExecOp::Commit(commit) => {"),
     "commitWorkerLoop": ("spawnWorkers", "for op in exec_rx {"),
+    "commitWorkerFloor": ("complete", "Completion::ProposalFloor { height, at } => {"),
     "applyPrepare": ("applyDoneMethod", "(Running::Prepare, ExecDone::Prepared(result)) => {"),
     "applyAppend": ("applyDoneMethod", "(Running::Append, ExecDone::Appended { durable, deferred }) => {"),
     "applyPublish": ("applyDoneMethod", "(Running::Commit, ExecDone::Committed(result)) => match result {"),
@@ -652,6 +655,7 @@ def sources(root: Path = ROOT):
     rules["idleWait"] = loop[wait[0].start():wait[0].end()]
     for name, method, pattern in (
         ("crashReplayRange", "restartReplayRange", "let stored = blocks.height(); for height in restored.max(GENESIS_HEIGHT).saturating_add(1)..=stored"),
+        ("crashReplayPrepare", "restartReplayWorker", "let prepared = self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay); self.retire_append_result();"),
         ("delayedDispatch", "handleCore", "Event::BodyAvailable { block } => self.on_body(block),"),
         ("feedbackDiverged", "handleCore", "Event::ApplyDiverged { height, .. } => self.halt(HaltReason::ApplyDiverged { height }),"),
         ("commitWorkerSend", "dispatch", "Op::Exec(op) => self.exec.send(op).map_err(|_| Worker::Exec)?,"),

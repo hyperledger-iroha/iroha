@@ -128,7 +128,7 @@ fn reserved_proposal_keeps_canonical_bytes_and_exact_backing_across_retry() {
     let reads = std::cell::Cell::new(0);
     let job = PayloadBuild::new(block, budget.clone(), length);
     let (job, error) = job
-        .finish_proposal(Some(length), |source| {
+        .finish_proposal(Some(length.into()), |source| {
             reads.set(reads.get() + 1);
             source
         })
@@ -169,12 +169,12 @@ fn fresh_proposal_count_cannot_bypass_limits_or_publish_the_wrong_length() {
     let budget = AllocationBudget::new(len + 4096);
     let build = |cap| PayloadBuild::new(&block, budget.clone(), cap);
     assert!(matches!(
-        build(len - 1).finish_proposal(Some(len), |_| panic!("over cap")),
+        build(len - 1).finish_proposal(Some(len.into()), |_| panic!("over cap")),
         Err((_, PayloadBuildError::TooLarge))
     ));
     for wrong in [len - 1, len + 1] {
         let (job, error) = build(len + 1)
-            .finish_proposal(Some(wrong), |block| *block)
+            .finish_proposal(Some(wrong.into()), |block| *block)
             .expect_err("a miscount must never publish");
         assert!(matches!(error, PayloadBuildError::Encoding(_)));
         assert!(matches!(
@@ -198,7 +198,7 @@ fn fresh_proposal_count_cannot_bypass_limits_or_publish_the_wrong_length() {
     };
     check(None);
     norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
-        check(Some(len))
+        check(Some(len.into()))
     });
     assert_eq!(budget.reserved_bytes(), 0);
 }
@@ -453,4 +453,246 @@ fn empty_work_and_cadence_overflow_refuse_before_any_parent_build() {
     assert!(matches!(overflow, Err(PayloadError::TimeOverflow)));
     assert_eq!(calls, 0);
     assert_eq!(chain.height(), 2);
+}
+
+/// The proposal job runs on a worker while the caller does its own work. A caller that is a
+/// worker itself, a missing or single-thread pool and an open codec scope keep both here.
+#[test]
+fn proposal_job_uses_one_free_worker_and_otherwise_stays_on_the_caller() {
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    let (single, pair) = (pool(1), pool(2));
+    let thread = || std::thread::current().id();
+    let caller = thread();
+    let (started, start) = std::sync::mpsc::channel();
+    let ((worker, input), here) = join_worker(
+        Some(&pair),
+        move || {
+            started.send(()).unwrap();
+            (thread(), 7)
+        },
+        || {
+            // Only a worker can start the job while the caller is still in here.
+            start.recv_timeout(Duration::from_secs(60)).unwrap();
+            thread()
+        },
+    );
+    assert_ne!(worker, caller);
+    assert_eq!((input, here), (7, caller));
+
+    let order = std::sync::Mutex::new(Vec::new());
+    let on_caller = |pool: Option<&rayon::ThreadPool>| {
+        let caller = thread();
+        let step = |name| {
+            order.lock().unwrap().push(name);
+            thread()
+        };
+        let threads = join_worker(pool, || step("proposal"), || step("parent"));
+        assert_eq!(threads, (caller, caller));
+        let order = std::mem::take(&mut *order.lock().unwrap());
+        assert_eq!(order, ["proposal", "parent"]);
+    };
+    on_caller(None);
+    on_caller(Some(&single));
+    pair.install(|| on_caller(Some(&pair)));
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        on_caller(Some(&pair));
+    });
+}
+
+/// A selection large enough for the overlap yields the exact serial wire and errors. The
+/// reference runs on a worker of another pool, where the assembler never submits its job.
+#[test]
+fn overlapped_parent_check_keeps_the_serial_proposal_and_errors() {
+    let chain = original_parent_chain();
+    let state: &State = chain.state();
+    assert!(
+        state
+            .pipeline_parallelism()
+            .pool()
+            .is_some_and(|pool| pool.current_num_threads() > 1)
+    );
+    let parent = state.view().latest_block().unwrap().unwrap();
+    let count = u64::try_from(MIN_OVERLAPPED_INPUTS).unwrap();
+    let inputs: Vec<_> = (0..count)
+        .map(|index| accepted_tick(&chain, 2_100 + index))
+        .collect();
+    let elsewhere = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    // Same height, but not the block that this State executed.
+    let foreign = WireBlockBuilder::new(BlockHeader::new(
+        parent.header().height(),
+        parent.header().prev_block_hash(),
+        None,
+        2_000,
+        99,
+    ))
+    .build(iroha_data_model::block::BlockSignatures::default());
+    let run = |parent: &SignedBlock, inputs: &[AcceptedTransaction<'static>]| {
+        let assembly = Assembly {
+            parent,
+            view: 3,
+            cadence: Duration::from_millis(1),
+            proposed_time: Duration::from_secs(3),
+        };
+        assemble(state, assembly, inputs)
+            .map(|block| {
+                let effects = block.npos_consensus_effects().unwrap();
+                assert!(effects.parent_service_commit_qc.is_some());
+                block.encode_wire().unwrap()
+            })
+            .map_err(|error| error.to_string())
+    };
+    for inputs in [&inputs[..], &inputs[1..]] {
+        let overlapped = run(&parent, inputs);
+        assert!(overlapped.is_ok());
+        assert_eq!(overlapped, elsewhere.install(|| run(&parent, inputs)));
+        let refused = run(&foreign, inputs);
+        assert!(refused.is_err());
+        assert_eq!(refused, elsewhere.install(|| run(&foreign, inputs)));
+        // With both faults the proposal's own error comes first, as in the serial order.
+        let late = |parent: &SignedBlock| {
+            let assembly = Assembly {
+                parent,
+                view: 3,
+                cadence: Duration::from_millis(u64::MAX),
+                proposed_time: Duration::from_secs(3),
+            };
+            assemble(state, assembly, inputs)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let expected = Err(PayloadError::TimeOverflow.to_string());
+        assert_ne!(refused.map(|_| ()), expected);
+        assert_eq!(late(&foreign), expected);
+        assert_eq!(elsewhere.install(|| late(&foreign)), expected);
+    }
+}
+
+/// Exercise the production pool and compare all charged boundaries to the
+/// ordinary proposal builder, including shared-control refusal and retry.
+#[test]
+fn measured_transfer_ranges_keep_exact_admission_and_retry_backing() {
+    // Other tests replace the process-wide instruction registry, which rightly
+    // ends range reuse. Only a process of its own can require the fast path.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::payload::work_tests::measured_transfer_ranges_keep_exact_admission_and_retry_backing",
+    ) {
+        return;
+    }
+    use crate::sumeragi::driver::payload_build::{PayloadBuild, PayloadBuildError, ProposalCount};
+    use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedShared};
+    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+    use iroha_data_model::{
+        AccountId, AssetDefinitionId, AssetId, NetworkId,
+        block::BlockSignatures,
+        isi::Transfer,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder},
+    };
+    use iroha_sumeragi::message::ByteAdmissionError;
+    use std::sync::Arc;
+
+    let key = KeyPair::from_seed(vec![21; 32], Algorithm::Ed25519);
+    let payer = AccountId::new(key.public_key().clone());
+    let asset: AssetDefinitionId = "66owaQmAQMuHxPzxUN3bqZ6FJfDa".parse().unwrap();
+    let mut tx = TransactionBuilder::new(
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"range test"))),
+        payer.clone(),
+        FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                asset.clone(),
+                1_u64.into(),
+            )],
+            None,
+        ),
+    )
+    .with_instructions([Transfer::asset_quantity(
+        AssetId::of(asset, payer.clone()),
+        1_u64,
+        payer,
+    )]);
+    tx.set_creation_time(Duration::from_millis(1));
+    let tx = tx.sign(key.private_key());
+    let mut builder = WireBlockBuilder::new(BlockHeader::new(
+        NonZeroU64::new(2).unwrap(),
+        None,
+        None,
+        2,
+        0,
+    ));
+    for _ in 0..259 {
+        builder.push_transaction(tx.clone());
+    }
+    let block = builder.build(BlockSignatures::default());
+    let expected = encode(&block).unwrap();
+    let len = expected.len();
+    let control = ChargedShared::<ChargedBuffer<u8>>::allocation_layout().size();
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap(),
+    );
+    pool.install(|| {
+        let count = ProposalCount::measure(&block, Some(pool.clone())).unwrap();
+        assert_eq!(count.length, len);
+        assert!(!count.has_ranges());
+    });
+    for pooled in [false, true] {
+        let measure = || {
+            let count = ProposalCount::measure(&block, pooled.then(|| pool.clone())).unwrap();
+            assert_eq!(count.length, len);
+            assert_eq!(count.has_ranges(), pooled);
+            count
+        };
+        let mut scratch = vec![0xa5; len];
+        assert_eq!(measure().try_write(&block, &mut scratch), pooled);
+        if pooled {
+            assert_eq!(scratch, expected);
+        }
+        let budget = AllocationBudget::new(len - 1);
+        let build = |cap| PayloadBuild::new(&block, budget.clone(), cap);
+        assert!(matches!(
+            build(len - 1).finish_proposal(Some(measure()), |_| panic!("over cap")),
+            Err((_, PayloadBuildError::TooLarge))
+        ));
+        assert!(matches!(
+            build(len).finish_proposal(Some(measure()), |_| panic!("no backing")),
+            Err((
+                _,
+                PayloadBuildError::Admission(ByteAdmissionError::Buffer(_))
+            ))
+        ));
+        assert_eq!(budget.reserved_bytes(), 0);
+        budget.set_limit_bytes(len + control - 1);
+        let (job, error) = build(len)
+            .finish_proposal(Some(measure()), |source| *source)
+            .expect_err("control refuses by one byte");
+        assert!(matches!(
+            error,
+            PayloadBuildError::Admission(ByteAdmissionError::ControlAdmission(_))
+        ));
+        let wire = job.encoded_backing_for_test().unwrap();
+        assert_eq!(wire, expected);
+        let pointer = wire.as_ptr();
+        assert_eq!(budget.reserved_bytes(), len);
+        budget.set_limit_bytes(len + control);
+        let (_, payload) = job
+            .finish_proposal(None, |_| panic!("no re-encoding"))
+            .ok()
+            .unwrap();
+        assert_eq!(payload.as_slice().as_ptr(), pointer);
+        assert_eq!(payload.as_slice(), expected);
+        assert!(payload.admitted_to(&budget));
+        assert_eq!(budget.reserved_bytes(), len + control);
+        drop(payload);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
 }

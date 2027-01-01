@@ -131,6 +131,13 @@ that seat's configuration; seats whose reports differ in the root would not agre
 block, and the cell digests name the cell. The rehearsal skips transaction admission and the real
 signatures and roster.
 
+The same command serves a State the certificate does not cover, such as public Taira's
+(`2536F596…`). Its report says `"route": "parliament"`: it drafts the ordinary governed change set
+of each step and records it through the enactment of an approved SORA Parliament proposal, under
+the notice and support window the network committed. The votes, the endorsements and the admission
+of attestations are not rehearsed, so there is no plan size and the lane policy verdicts read
+`not rehearsed`. A network whose Parliament cannot enact proposals is refused.
+
 After the cutover the root's State commitments are keyed roots, and World-profile readers need the
 keyed path.
 

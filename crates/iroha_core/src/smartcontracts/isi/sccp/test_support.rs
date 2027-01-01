@@ -175,6 +175,13 @@ impl SampleInstructions {
         }
     }
 
+    /// Registration of the canonical KUSD definition.
+    pub(crate) fn register_token() -> iroha_data_model::isi::sccp::RegisterSccpTokenV1 {
+        iroha_data_model::isi::sccp::RegisterSccpTokenV1 {
+            asset_definition: iroha_data_model::sccp::escrow::sccp_taira_kusd_asset_definition_id(),
+        }
+    }
+
     /// Return an explicit voluntary contribution to a specific reconciliation window.
     pub(crate) fn fund() -> iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
         iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
@@ -287,22 +294,30 @@ impl SampleInstructions {
             .into(),
             Self::fund().into(),
             Self::rotation().into(),
+            Self::register_token().into(),
         ]
     }
 }
 
 /// Return an ordinary signed transaction that claims no SCCP exemption.
 pub fn sample_signed_transaction() -> SignedTransaction {
+    sample_transaction(vec![
+        iroha_data_model::isi::Log::new(iroha_data_model::Level::INFO, "ordinary".to_owned())
+            .into(),
+    ])
+}
+
+/// Return a transaction that signs `instructions`.
+pub fn sample_transaction(
+    instructions: Vec<iroha_data_model::isi::InstructionBox>,
+) -> SignedTransaction {
     let key_pair = ed25519(0x41);
     TransactionBuilder::new(
         network_id(9),
         AccountId::new(key_pair.public_key().clone()),
         FeePaymentIntent::authority(Vec::new(), None),
     )
-    .with_instructions([iroha_data_model::isi::Log::new(
-        iroha_data_model::Level::INFO,
-        "ordinary".to_owned(),
-    )])
+    .with_instructions(instructions)
     .sign(key_pair.private_key())
 }
 

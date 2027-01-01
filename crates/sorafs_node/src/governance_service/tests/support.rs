@@ -15,7 +15,7 @@ use axum::{
     extract::State,
     http::{self, HeaderName, Request},
     response::Redirect,
-    routing::{any, post},
+    routing::any,
 };
 use iroha_crypto::{Algorithm, KeyPair, PrivateKey, Signature as IrohaSignature};
 use norito::codec::Encode as _;
@@ -33,7 +33,6 @@ use sorafs_manifest::{
 };
 use std::{
     fmt,
-    process::{Child, Command, Stdio},
     sync::{
         Arc, Barrier, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
@@ -46,60 +45,24 @@ fn governance_service_caller_layouts() -> [u8; 2] {
     [0, norito::core::header_flags::COMPACT_LEN]
 }
 #[test]
-fn service_default_request_bound_covers_single_entry_archive_ceiling() {
-    let service = SorafsGovernanceDagService::default();
-    let max_request_bytes =
-        usize::try_from(service.max_request_bytes.0).expect("default request ceiling fits usize");
-    assert_eq!(max_request_bytes, BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1);
-    assert!(
-        max_request_bytes > GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1,
-        "archive publication has an explicit wrapper allowance"
+fn service_request_and_archive_bounds_cover_canonical_objects() {
+    assert_eq!(
+        SorafsGovernanceDagService::default().max_request_bytes.0,
+        crate::governance::GOVERNANCE_RUNTIME_DAG_HEAD_MAX_BYTES_V1 as u64,
+        "the default request bound is the canonical signed-head ceiling"
+    );
+    assert_eq!(
+        BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1 - GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1,
+        BLOCK_PREFIX_ARCHIVE_CANONICAL_OVERHEAD_BYTES_V1,
+        "one maximum admitted block fits one archive"
     );
     let archive_decode_limits =
         block_prefix_archive_decode_limits(BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1);
     assert!(archive_decode_limits.max_total_elements() > MAX_REPUTATION_TRUST_EDGES);
 }
-#[test]
-fn maximum_admitted_block_has_exact_archive_and_request_boundary() {
-    let request_ceiling = u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1)
-        .expect("archive request ceiling fits u64");
-    assert_eq!(
-        BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1 - GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1,
-        BLOCK_PREFIX_ARCHIVE_CANONICAL_OVERHEAD_BYTES_V1,
-    );
-    assert_eq!(
-        BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1 - BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1,
-        BLOCK_PREFIX_ARCHIVE_MULTIPART_OVERHEAD_BYTES_V1,
-    );
-    assert!(block_prefix_archive_lengths_fit(
-        BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1,
-        BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1,
-        request_ceiling,
-    ));
-    assert!(!block_prefix_archive_lengths_fit(
-        BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1 + 1,
-        BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1,
-        request_ceiling,
-    ));
-    assert!(!block_prefix_archive_lengths_fit(
-        BLOCK_PREFIX_ARCHIVE_MAX_CANONICAL_BYTES_V1,
-        BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1 + 1,
-        request_ceiling,
-    ));
-}
-const TEST_CID_PAYLOAD: &str = "bafkreibdt5m62vphg7dxcr6pkwwqygydbnwx5z2iu5bgsuxzxbjnlkjv4u";
-const TEST_CID_BLOCK: &str = "bafkreicjnlfibzgy6kp3r2gnqfwdv62i2pyqhfylhixocyambdfgomtn5y";
-const TEST_CID_HEAD: &str = "bafkreie7fzwthi3rp3ucmnj2ibf2iymndlxlnb4226jwxtuo2x2gqfesju";
 fn xor(value: &str) -> XorQuantity {
     value.parse().expect("canonical XOR quantity")
 }
-const TEST_CID_OLD: &str = "bafkreiglubvvonx26z7fjmd3kypk5fbzlz3uyul2pwiquvbwtyjghth32q";
-const TEST_CID_NEW: &str = "bafkreiarkb5a4l26nhk57jakmkq3263o4v7gxtmfyz6jxbbrwnx76ioeg4";
-const TEST_CID_ATTACKER: &str = "bafkreihgjoryus4vrrzlydkccfilursggzbcjbpnol5locdmo2i44qaizq";
-const KUBO_INTEGRATION_ENV: &str = "SORAFS_RUN_KUBO_INTEGRATION";
-const KUBO_BIN_ENV: &str = "SORAFS_KUBO_BIN";
-const KUBO_CONFORMANCE_VERSION_V1: &str = "0.42.0";
-const TEST_IPFS_AUTH_HANDLE: &str = "vault:governance/ipfs:primary";
 const TEST_HEAD_AUTH_HANDLE: &str = "vault:governance/head:primary";
 const TEST_CHECKPOINT_STORE_HANDLE: &str = "kms:governance/checkpoint:primary";
 const TEST_PRODUCER_SIGNER_HANDLE: &str = "provider:governance/source-signer:primary";
@@ -231,25 +194,11 @@ fn test_request_auth_public_key(handle: &str) -> [u8; 32] {
 }
 fn default_test_request_ingress_binding(handle: &str) -> GovernanceDagRequestIngressBindingV1 {
     let config = SorafsGovernanceDagService::default();
-    let (scope, endpoint, max_body_bytes) = if handle == TEST_HEAD_AUTH_HANDLE {
-        (
-            GovernanceDagAuthenticationScope::SignedHead,
-            "http://127.0.0.1:9099/head",
-            config.max_request_bytes.0,
-        )
-    } else {
-        (
-            GovernanceDagAuthenticationScope::Ipfs,
-            "http://127.0.0.1:5001",
-            authenticated_ipfs_wire_body_max_bytes(config.max_request_bytes.0)
-                .expect("derive test IPFS ingress body bound"),
-        )
-    };
     configured_request_ingress_binding(
-        scope,
-        endpoint,
+        GovernanceDagAuthenticationScope::SignedHead,
+        "http://127.0.0.1:9099/head",
         test_request_auth_public_key(handle),
-        max_body_bytes,
+        config.max_request_bytes.0,
         config.request_auth_max_envelope_lifetime_secs,
         config.request_auth_max_future_skew_secs,
         "test authenticator",
@@ -320,9 +269,6 @@ fn verify_request_before_test_backend(
         .map_err(|_| GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest)?;
     let mut endpoint = request_url.clone();
     endpoint.set_query(None);
-    if expected_scope == GovernanceDagAuthenticationScope::Ipfs {
-        endpoint.set_path("/");
-    }
     let endpoint_binding =
         governance_dag_request_ingress_endpoint_binding_v1(expected_scope, endpoint.as_str())
             .map_err(|_| GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest)?;
@@ -551,13 +497,11 @@ struct TestSealedStoreInner {
     publish_intent: Option<GovernanceDagSealedStateRecord>,
     producer_checkpoint: Option<GovernanceDagSealedStateRecord>,
     producer_publish_intent: Option<GovernanceDagSealedStateRecord>,
-    ipfs_request_replay: Option<GovernanceDagSealedStateRecord>,
     signed_head_request_replay: Option<GovernanceDagSealedStateRecord>,
     checkpoint_generation_floor: u64,
     intent_generation_floor: u64,
     producer_checkpoint_generation_floor: u64,
     producer_intent_generation_floor: u64,
-    ipfs_request_replay_generation_floor: u64,
     signed_head_request_replay_generation_floor: u64,
 }
 struct TestSealedStore {
@@ -644,7 +588,6 @@ impl TestSealedStore {
             GovernanceDagSealedStateSlot::PublishIntent => &inner.publish_intent,
             GovernanceDagSealedStateSlot::ProducerCheckpoint => &inner.producer_checkpoint,
             GovernanceDagSealedStateSlot::ProducerPublishIntent => &inner.producer_publish_intent,
-            GovernanceDagSealedStateSlot::IpfsRequestReplay => &inner.ipfs_request_replay,
             GovernanceDagSealedStateSlot::SignedHeadRequestReplay => {
                 &inner.signed_head_request_replay
             }
@@ -661,7 +604,6 @@ impl TestSealedStore {
             GovernanceDagSealedStateSlot::ProducerPublishIntent => {
                 &mut inner.producer_publish_intent
             }
-            GovernanceDagSealedStateSlot::IpfsRequestReplay => &mut inner.ipfs_request_replay,
             GovernanceDagSealedStateSlot::SignedHeadRequestReplay => {
                 &mut inner.signed_head_request_replay
             }
@@ -717,11 +659,9 @@ impl GovernanceDagSealedCheckpointStore for TestSealedStore {
         let inner = self.inner.lock().map_err(|_| "poisoned".to_owned())?;
         let mut record = Self::slot(&inner, slot).clone();
         drop(inner);
-        if matches!(
-            slot,
-            GovernanceDagSealedStateSlot::IpfsRequestReplay
-                | GovernanceDagSealedStateSlot::SignedHeadRequestReplay
-        ) && self.replay_cas_completed.load(AtomicOrdering::SeqCst)
+        let is_replay_slot = slot == GovernanceDagSealedStateSlot::SignedHeadRequestReplay;
+        if is_replay_slot
+            && self.replay_cas_completed.load(AtomicOrdering::SeqCst)
             && self
                 .diverge_replay_readback
                 .swap(false, AtomicOrdering::SeqCst)
@@ -737,18 +677,15 @@ impl GovernanceDagSealedCheckpointStore for TestSealedStore {
                 .expect("encode divergent replay readback"),
             ));
         }
-        if matches!(
-            slot,
-            GovernanceDagSealedStateSlot::IpfsRequestReplay
-                | GovernanceDagSealedStateSlot::SignedHeadRequestReplay
-        ) && self
-            .replay_initial_loads_remaining
-            .try_update(
-                AtomicOrdering::SeqCst,
-                AtomicOrdering::SeqCst,
-                |remaining| remaining.checked_sub(1),
-            )
-            .is_ok()
+        if is_replay_slot
+            && self
+                .replay_initial_loads_remaining
+                .try_update(
+                    AtomicOrdering::SeqCst,
+                    AtomicOrdering::SeqCst,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok()
             && let Some(barrier) = &self.replay_load_barrier
         {
             barrier.wait();
@@ -761,11 +698,7 @@ impl GovernanceDagSealedCheckpointStore for TestSealedStore {
         expected_revision: Option<[u8; 32]>,
         next: GovernanceDagSealedStateRecord,
     ) -> Result<(), String> {
-        let is_replay_slot = matches!(
-            slot,
-            GovernanceDagSealedStateSlot::IpfsRequestReplay
-                | GovernanceDagSealedStateSlot::SignedHeadRequestReplay
-        );
+        let is_replay_slot = slot == GovernanceDagSealedStateSlot::SignedHeadRequestReplay;
         if is_replay_slot {
             self.replay_cas_calls.fetch_add(1, AtomicOrdering::SeqCst);
             if self
@@ -799,9 +732,6 @@ impl GovernanceDagSealedCheckpointStore for TestSealedStore {
             GovernanceDagSealedStateSlot::ProducerPublishIntent => {
                 inner.producer_intent_generation_floor
             }
-            GovernanceDagSealedStateSlot::IpfsRequestReplay => {
-                inner.ipfs_request_replay_generation_floor
-            }
             GovernanceDagSealedStateSlot::SignedHeadRequestReplay => {
                 inner.signed_head_request_replay_generation_floor
             }
@@ -814,7 +744,6 @@ impl GovernanceDagSealedCheckpointStore for TestSealedStore {
             GovernanceDagSealedStateSlot::PublishIntent => next.generation > floor,
             GovernanceDagSealedStateSlot::ProducerCheckpoint
             | GovernanceDagSealedStateSlot::ProducerPublishIntent
-            | GovernanceDagSealedStateSlot::IpfsRequestReplay
             | GovernanceDagSealedStateSlot::SignedHeadRequestReplay => next.generation > floor,
         };
         if !generation_valid {
@@ -832,9 +761,6 @@ impl GovernanceDagSealedCheckpointStore for TestSealedStore {
             }
             GovernanceDagSealedStateSlot::ProducerPublishIntent => {
                 inner.producer_intent_generation_floor = next.generation;
-            }
-            GovernanceDagSealedStateSlot::IpfsRequestReplay => {
-                inner.ipfs_request_replay_generation_floor = next.generation;
             }
             GovernanceDagSealedStateSlot::SignedHeadRequestReplay => {
                 inner.signed_head_request_replay_generation_floor = next.generation;
@@ -928,19 +854,11 @@ fn test_runtime_providers(
     checkpoint_store: Arc<TestSealedStore>,
 ) -> GovernanceDagServiceRuntimeProviders {
     let bindings = runtime_provider_bindings(view).expect("derive test runtime bindings");
-    let head_authenticator = bindings.head_request_ingress_binding().map(|binding| {
-        let provider: Arc<dyn GovernanceDagRequestAuthenticator> = Arc::new(
-            TestAuthenticator::new(TEST_HEAD_AUTH_HANDLE, "test-only-head-bearer")
-                .with_ingress_binding(binding),
-        );
-        provider
-    });
     GovernanceDagServiceRuntimeProviders {
-        ipfs_authenticator: Some(Arc::new(
-            TestAuthenticator::new(TEST_IPFS_AUTH_HANDLE, "test-only-ipfs-bearer")
-                .with_ingress_binding(bindings.ipfs_request_ingress_binding()),
+        head_authenticator: Some(Arc::new(
+            TestAuthenticator::new(TEST_HEAD_AUTH_HANDLE, "test-only-head-bearer")
+                .with_ingress_binding(bindings.head_request_ingress_binding()),
         )),
-        head_authenticator,
         checkpoint_store: Some(checkpoint_store),
     }
 }
@@ -995,14 +913,10 @@ fn test_sealed_http_receiver(
     scope: GovernanceDagAuthenticationScope,
     provider: Arc<TestSealedStore>,
 ) -> GovernanceDagSealedHttpRequestReceiverV1 {
-    let authenticator_handle = match scope {
-        GovernanceDagAuthenticationScope::Ipfs => TEST_IPFS_AUTH_HANDLE,
-        GovernanceDagAuthenticationScope::SignedHead => TEST_HEAD_AUTH_HANDLE,
-    };
     GovernanceDagSealedHttpRequestReceiverV1::try_new(
         scope,
         1024 * 1024,
-        test_request_auth_policy(test_request_auth_public_key(authenticator_handle)),
+        test_request_auth_policy(test_request_auth_public_key(TEST_HEAD_AUTH_HANDLE)),
         TEST_CHECKPOINT_STORE_HANDLE,
         TEST_STORE_QUALIFICATION,
         Some(provider),
@@ -1019,12 +933,8 @@ fn sealed_receiver_request_parts(
     nonce: [u8; 32],
 ) -> (GovernanceDagCanonicalRequestV1, Vec<(String, Vec<u8>)>) {
     let request = canonical_test_request(scope, method, url, selected_headers, body);
-    let authenticator_handle = match scope {
-        GovernanceDagAuthenticationScope::Ipfs => TEST_IPFS_AUTH_HANDLE,
-        GovernanceDagAuthenticationScope::SignedHead => TEST_HEAD_AUTH_HANDLE,
-    };
     let envelope =
-        signed_test_request_auth_envelope(authenticator_handle, &request, now, now + 15, nonce);
+        signed_test_request_auth_envelope(TEST_HEAD_AUTH_HANDLE, &request, now, now + 15, nonce);
     let mut headers = request_auth_header_fields(&envelope);
     headers.extend(
         selected_headers
@@ -1056,12 +966,7 @@ fn runtime_boundary_view(root: &Path) -> SorafsGovernanceDagServiceView {
         service: SorafsGovernanceDagService {
             enabled: true,
             state_dir: Some(state_dir),
-            ipfs_api_url: Some("http://127.0.0.1:5001".to_owned()),
             signed_head_url: Some("http://127.0.0.1:9099/head".to_owned()),
-            ipfs_authenticator_handle: Some(TEST_IPFS_AUTH_HANDLE.to_owned()),
-            ipfs_authenticator_revision: Some(TEST_AUTH_QUALIFICATION.revision),
-            ipfs_authenticator_policy_digest: Some(TEST_AUTH_QUALIFICATION.policy_digest),
-            ipfs_request_auth_public_key: Some(test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE)),
             head_authenticator_handle: Some(TEST_HEAD_AUTH_HANDLE.to_owned()),
             head_authenticator_revision: Some(TEST_AUTH_QUALIFICATION.revision),
             head_authenticator_policy_digest: Some(TEST_AUTH_QUALIFICATION.policy_digest),
@@ -1071,12 +976,7 @@ fn runtime_boundary_view(root: &Path) -> SorafsGovernanceDagServiceView {
             checkpoint_store_policy_digest: Some(TEST_STORE_QUALIFICATION.policy_digest),
             publisher_public_key_hex: Some(publisher_public_key_hex),
             allow_insecure_http: true,
-            allow_private_ipfs_endpoint: true,
             allow_private_head_endpoint: true,
-            max_request_bytes: iroha_config::base::util::Bytes(
-                u64::try_from(BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1)
-                    .expect("archive request ceiling fits u64"),
-            ),
             listen_addr: "127.0.0.1:0".to_owned(),
             ..SorafsGovernanceDagService::default()
         },
@@ -1112,323 +1012,6 @@ fn configured_publisher_key_requires_one_canonical_strong_ed25519_point() {
         decode_strong_ed25519_public_key_hex(&"11".repeat(32), "publisher key").is_err(),
         "mixed-torsion Ed25519 encodings must fail the production subgroup check"
     );
-}
-struct KuboHarness {
-    _root: TempDir,
-    repo: PathBuf,
-    binary: PathBuf,
-    api_url: String,
-    daemon_log: PathBuf,
-    child: Option<Child>,
-}
-impl KuboHarness {
-    async fn start() -> Self {
-        assert_eq!(
-            std::env::var(KUBO_INTEGRATION_ENV).as_deref(),
-            Ok("1"),
-            "set {KUBO_INTEGRATION_ENV}=1 to run the isolated Kubo integration lane"
-        );
-        let binary = std::env::var_os(KUBO_BIN_ENV)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("ipfs"));
-        let root = secure_temp_dir();
-        let repo = root.path().join("ipfs-repo");
-        fs::create_dir(&repo).expect("create isolated Kubo repository");
-        #[cfg(unix)]
-        fs::set_permissions(&repo, fs::Permissions::from_mode(0o700))
-            .expect("secure isolated Kubo repository");
-        let version_bytes = Self::run_command(&binary, &repo, &["version", "--number"]);
-        let version = std::str::from_utf8(&version_bytes)
-            .expect("Kubo version must be UTF-8")
-            .trim();
-        assert_eq!(
-            version, KUBO_CONFORMANCE_VERSION_V1,
-            "the fixed UnixFS profile must be checked against the release-pinned Kubo version"
-        );
-        Self::run_command(
-            &binary,
-            &repo,
-            &[
-                "init",
-                "--empty-repo",
-                "--profile=test,autoconf-off,announce-off",
-            ],
-        );
-        Self::run_command(
-            &binary,
-            &repo,
-            &["config", "Addresses.API", "/ip4/127.0.0.1/tcp/0"],
-        );
-        Self::run_command(
-            &binary,
-            &repo,
-            &["config", "Addresses.Gateway", "/ip4/127.0.0.1/tcp/0"],
-        );
-        Self::run_command(
-            &binary,
-            &repo,
-            &[
-                "config",
-                "--json",
-                "Addresses.Swarm",
-                r#"["/ip4/127.0.0.1/tcp/0"]"#,
-            ],
-        );
-        Self::run_command(
-            &binary,
-            &repo,
-            &["config", "--bool", "Discovery.MDNS.Enabled", "false"],
-        );
-        Self::assert_network_isolation(&binary, &repo);
-        let daemon_log = root.path().join("kubo-daemon.log");
-        let stdout = File::create(&daemon_log).expect("create Kubo daemon log");
-        let stderr = stdout.try_clone().expect("clone Kubo daemon log handle");
-        let child = Command::new(&binary)
-            .arg("daemon")
-            .env("IPFS_PATH", &repo)
-            .env("IPFS_TELEMETRY", "off")
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap_or_else(|err| panic!("start isolated Kubo daemon: {err}"));
-        let mut harness = Self {
-            _root: root,
-            repo,
-            binary,
-            api_url: String::new(),
-            daemon_log,
-            child: Some(child),
-        };
-        harness.api_url = harness.wait_for_api().await;
-        harness.wait_until_ready().await;
-        harness
-    }
-    fn run_command(binary: &Path, repo: &Path, args: &[&str]) -> Vec<u8> {
-        let output = Command::new(binary)
-            .args(args)
-            .env("IPFS_PATH", repo)
-            .env("IPFS_TELEMETRY", "off")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap_or_else(|err| panic!("run isolated Kubo command `{args:?}`: {err}"));
-        assert!(
-            output.status.success(),
-            "isolated Kubo command `{args:?}` failed with {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        output.stdout
-    }
-    fn assert_network_isolation(binary: &Path, repo: &Path) {
-        let bytes = Self::run_command(binary, repo, &["config", "show"]);
-        let config: JsonValue =
-            json::from_slice(&bytes).expect("isolated Kubo config must be JSON");
-        let null_or_empty = |value: Option<&JsonValue>| {
-            value.is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
-        };
-        assert_eq!(
-            config
-                .get("AutoConf")
-                .and_then(|value| value.get("Enabled"))
-                .and_then(JsonValue::as_bool),
-            Some(false),
-            "isolated Kubo must disable remote AutoConf"
-        );
-        assert!(
-            null_or_empty(config.get("Bootstrap")),
-            "isolated Kubo must have no bootstrap peers"
-        );
-        assert!(null_or_empty(
-            config.get("DNS").and_then(|value| value.get("Resolvers"))
-        ));
-        assert!(null_or_empty(
-            config
-                .get("Ipns")
-                .and_then(|value| value.get("DelegatedPublishers"))
-        ));
-        assert!(null_or_empty(
-            config
-                .get("Routing")
-                .and_then(|value| value.get("DelegatedRouters"))
-        ));
-        assert_eq!(
-            config
-                .get("Provide")
-                .and_then(|value| value.get("Enabled"))
-                .and_then(JsonValue::as_bool),
-            Some(false),
-            "isolated Kubo must disable content announcements"
-        );
-        let addresses = config
-            .get("Addresses")
-            .expect("isolated Kubo config has Addresses");
-        for field in ["API", "Gateway"] {
-            assert_eq!(
-                addresses.get(field).and_then(JsonValue::as_str),
-                Some("/ip4/127.0.0.1/tcp/0"),
-                "isolated Kubo {field} listener must be loopback-only"
-            );
-        }
-        assert_eq!(
-            addresses
-                .get("Swarm")
-                .and_then(JsonValue::as_array)
-                .and_then(|values| values.first())
-                .and_then(JsonValue::as_str),
-            Some("/ip4/127.0.0.1/tcp/0"),
-            "isolated Kubo swarm listener must be loopback-only"
-        );
-        assert_eq!(
-            addresses
-                .get("Swarm")
-                .and_then(JsonValue::as_array)
-                .map(Vec::len),
-            Some(1),
-            "isolated Kubo must expose only one loopback swarm listener"
-        );
-    }
-    async fn wait_for_api(&mut self) -> String {
-        let api_path = self.repo.join("api");
-        let deadline = time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(raw) = fs::read_to_string(&api_path) {
-                let raw = raw.trim();
-                let components = raw.split('/').collect::<Vec<_>>();
-                if components.len() == 5
-                    && components[1] == "ip4"
-                    && components[2] == "127.0.0.1"
-                    && components[3] == "tcp"
-                    && components[4].parse::<u16>().is_ok_and(|port| port != 0)
-                {
-                    return format!("http://127.0.0.1:{}/", components[4]);
-                }
-                panic!("Kubo published a non-loopback or malformed API address: {raw}");
-            }
-            if let Some(status) = self
-                .child
-                .as_mut()
-                .expect("Kubo child exists while starting")
-                .try_wait()
-                .expect("inspect Kubo daemon status")
-            {
-                panic!(
-                    "isolated Kubo daemon exited early with {status}\n{}",
-                    self.log_text()
-                );
-            }
-            assert!(
-                time::Instant::now() < deadline,
-                "timed out waiting for isolated Kubo API\n{}",
-                self.log_text()
-            );
-            time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-    async fn wait_until_ready(&self) {
-        let endpoint = self.endpoint();
-        let url = endpoint
-            .ipfs_url("api/v0/version", &[])
-            .expect("construct Kubo version URL");
-        let deadline = time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let request = endpoint
-                .request(Method::POST, url.clone())
-                .expect("construct Kubo readiness request");
-            if let Ok(response) = endpoint
-                .execute(request, "Kubo readiness request failed")
-                .await
-                && response.status().is_success()
-            {
-                let body = read_bounded_response(response, 64 * 1024)
-                    .await
-                    .expect("read Kubo version response");
-                let value: JsonValue =
-                    json::from_slice(&body).expect("Kubo version response must be JSON");
-                let version = value
-                    .get("Version")
-                    .and_then(JsonValue::as_str)
-                    .expect("Kubo version response has Version");
-                eprintln!("isolated Kubo {version} ready at {}", self.api_url);
-                return;
-            }
-            assert!(
-                time::Instant::now() < deadline,
-                "timed out waiting for isolated Kubo readiness\n{}",
-                self.log_text()
-            );
-            time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-    fn endpoint(&self) -> PinnedEndpoint {
-        let authenticated_wire_body_max_bytes = authenticated_ipfs_wire_body_max_bytes(
-            GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1 as u64,
-        )
-        .expect("derive Kubo authenticated wire-body bound");
-        let provider = Arc::new(TestAuthenticator::new(
-            TEST_IPFS_AUTH_HANDLE,
-            "isolated-kubo-authenticator",
-        ));
-        PinnedEndpoint {
-            url: Url::parse(&self.api_url).expect("parse isolated Kubo API URL"),
-            client: Client::builder()
-                .no_proxy()
-                .redirect(Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(20))
-                .build()
-                .expect("construct isolated Kubo HTTP client"),
-            authentication_scope: GovernanceDagAuthenticationScope::Ipfs,
-            authenticator: bind_test_authenticator_to_endpoint(
-                provider,
-                GovernanceDagAuthenticationScope::Ipfs,
-                &self.api_url,
-                authenticated_wire_body_max_bytes,
-            ),
-            authenticated_wire_body_max_bytes,
-        }
-    }
-    fn log_text(&self) -> String {
-        fs::read_to_string(&self.daemon_log)
-            .unwrap_or_else(|err| format!("cannot read Kubo daemon log: {err}"))
-    }
-    fn stop_child(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        let _ = Command::new(&self.binary)
-            .arg("shutdown")
-            .env("IPFS_PATH", &self.repo)
-            .env("IPFS_TELEMETRY", "off")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Ok(None) | Err(_) => {
-                    // This fallback can only target the exact child spawned above.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-            }
-        }
-    }
-    fn shutdown(mut self) {
-        self.stop_child();
-    }
-}
-impl Drop for KuboHarness {
-    fn drop(&mut self) {
-        self.stop_child();
-    }
 }
 struct TestSigner {
     private_key: PrivateKey,
@@ -1774,9 +1357,9 @@ fn test_runtime_config(source: &SourceSnapshot, root: &Path) -> RuntimeConfig {
         listen_addr: "127.0.0.1:0".parse().expect("test address"),
         poll_interval: Duration::from_millis(10),
         max_response_bytes: 1024 * 1024,
-        max_request_bytes: 1024 * 1024,
         max_future_skew_secs: 60,
         allow_head_bootstrap: true,
+        mirror_retention: MirrorRetention::V1,
         expected_producer_signer_handle: TEST_PRODUCER_SIGNER_HANDLE.to_owned(),
         expected_producer_signer_qualification: TEST_PRODUCER_SIGNER_QUALIFICATION,
         expected_checkpoint_store_handle: TEST_CHECKPOINT_STORE_HANDLE.to_owned(),
@@ -1789,17 +1372,7 @@ fn checkpoint_from_source(source: &SourceSnapshot) -> CheckpointBodyV1 {
     let mirror_blocks = source
         .blocks
         .iter()
-        .map(|block| PublishedBlockV1 {
-            sequence: block.block.sequence,
-            governance_block_cid: block.block.block_cid.clone(),
-            governance_node_cid: block.block.node.node_cid.clone(),
-            payload_kind: block.payload_kind.clone(),
-            timestamp: block.block.timestamp,
-            encoded_blake3: block.encoded_blake3,
-            encoded_len: block.bytes.len() as u64,
-            ipfs_cid: canonical_ipfs_file_cid(&block.bytes)
-                .expect("test block fits fixed UnixFS profile"),
-        })
+        .map(|block| published_block_from_source(block).expect("describe test source block"))
         .collect();
     CheckpointBodyV1 {
         version: CHECKPOINT_VERSION_V1,
@@ -1808,14 +1381,26 @@ fn checkpoint_from_source(source: &SourceSnapshot) -> CheckpointBodyV1 {
         block_count: source.head.block_count,
         head_bytes: source.head_bytes.clone(),
         head_bytes_blake3: blake3_array(&source.head_bytes),
-        head_ipfs_cid: canonical_ipfs_file_cid(&source.head_bytes)
-            .expect("test head fits fixed UnixFS profile"),
         source_chain_blake3: source.chain_blake3,
         mirror_blake3: [0x55; 32],
         published_at_unix: source.head.generated_at,
         archive_head: BlockPrefixArchiveHeadV1::empty(),
         mirror_blocks,
     }
+}
+fn retained_published_blocks(
+    source: &SourceSnapshot,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<Vec<PublishedBlockV1>, GovernanceDagServiceError> {
+    let retention = MirrorRetention {
+        max_entries,
+        max_bytes,
+    };
+    retained_source_suffix(source, retention)?
+        .into_iter()
+        .map(published_block_from_source)
+        .collect()
 }
 fn checkpoint_with_canonical_mirror(source: &SourceSnapshot) -> CheckpointBodyV1 {
     let mut checkpoint = checkpoint_from_source(source);
@@ -1824,7 +1409,6 @@ fn checkpoint_with_canonical_mirror(source: &SourceSnapshot) -> CheckpointBodyV1
         &checkpoint.mirror_blocks,
         &checkpoint.archive_head,
         checkpoint.generation,
-        &checkpoint.head_ipfs_cid,
         checkpoint.published_at_unix,
     )
     .expect("build canonical checkpoint mirror");
@@ -1850,40 +1434,8 @@ fn intent_from_source(source: &SourceSnapshot) -> PublishIntentBodyV1 {
         blocks: source
             .blocks
             .iter()
-            .map(|block| IntentBlockV1 {
-                sequence: block.block.sequence,
-                governance_block_cid: block.block.block_cid.clone(),
-                governance_node_cid: block.block.node.node_cid.clone(),
-                payload_kind: block.payload_kind.clone(),
-                timestamp: block.block.timestamp,
-                encoded_blake3: block.encoded_blake3,
-                encoded_len: block.bytes.len() as u64,
-                ipfs_cid: Some(
-                    canonical_ipfs_file_cid(&block.bytes)
-                        .expect("test block fits fixed UnixFS profile"),
-                ),
-            })
+            .map(|block| published_block_from_source(block).expect("describe test source block"))
             .collect(),
-        head_ipfs_cid: Some(
-            canonical_ipfs_file_cid(&source.head_bytes)
-                .expect("test head fits fixed UnixFS profile"),
-        ),
-    }
-}
-fn block_prefix_archive_test_endpoint() -> PinnedEndpoint {
-    PinnedEndpoint {
-        url: Url::parse("http://127.0.0.1:1/").expect("parse test archive endpoint"),
-        client: Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .build()
-            .expect("build test archive client"),
-        authentication_scope: GovernanceDagAuthenticationScope::Ipfs,
-        authenticator: test_authenticator(
-            TEST_IPFS_AUTH_HANDLE,
-            GovernanceDagAuthenticationScope::Ipfs,
-        ),
-        authenticated_wire_body_max_bytes: 1024 * 1024,
     }
 }
 fn signed_block_prefix_archive_fixture(
@@ -1891,7 +1443,6 @@ fn signed_block_prefix_archive_fixture(
     start: u64,
     end: u64,
     predecessor: BlockPrefixArchiveHeadV1,
-    endpoint: &PinnedEndpoint,
 ) -> (
     SignedBlockPrefixArchiveV1,
     Vec<u8>,
@@ -1904,7 +1455,6 @@ fn signed_block_prefix_archive_fixture(
         predecessor,
         CheckpointCommitmentV1::empty(),
         1,
-        endpoint,
     )
 }
 fn signed_block_prefix_archive_fixture_with_checkpoint(
@@ -1914,7 +1464,6 @@ fn signed_block_prefix_archive_fixture_with_checkpoint(
     predecessor: BlockPrefixArchiveHeadV1,
     checkpoint: CheckpointCommitmentV1,
     target_generation: u64,
-    endpoint: &PinnedEndpoint,
 ) -> (
     SignedBlockPrefixArchiveV1,
     Vec<u8>,
@@ -1922,11 +1471,6 @@ fn signed_block_prefix_archive_fixture_with_checkpoint(
 ) {
     let mut intent = intent_from_source(source);
     intent.generation = target_generation;
-    for (intent_block, source_block) in intent.blocks.iter_mut().zip(&source.blocks) {
-        intent_block.ipfs_cid = Some(canonical_raw_sha256_cid(&source_block.bytes));
-    }
-    let by_sequence =
-        published_blocks_by_sequence(None, &intent).expect("construct published-block fixture map");
     let archive = SignedBlockPrefixArchiveV1 {
         version: BLOCK_PREFIX_ARCHIVE_VERSION_V1,
         archive_generation: predecessor.generation + 1,
@@ -1939,39 +1483,20 @@ fn signed_block_prefix_archive_fixture_with_checkpoint(
         target_head_block_cid: intent.target_head_block_cid,
         target_block_count: intent.target_block_count,
         target_source_chain_blake3: intent.target_source_chain_blake3,
-        ipfs_authenticator_handle: endpoint.authenticator.handle.clone(),
-        ipfs_authenticator_revision: endpoint
-            .authenticator
-            .ingress_qualification
-            .provider()
-            .revision,
-        ipfs_authenticator_policy_digest: endpoint
-            .authenticator
-            .ingress_qualification
-            .provider()
-            .policy_digest,
-        ipfs_authenticator_public_key: endpoint.authenticator.verification_policy.public_key(),
         checkpoint_store_handle: TEST_CHECKPOINT_STORE_HANDLE.to_owned(),
         checkpoint_store_revision: TEST_STORE_QUALIFICATION.revision,
         checkpoint_store_policy_digest: TEST_STORE_QUALIFICATION.policy_digest,
         archived_block_count: end,
-        blocks: block_prefix_archive_entries(source, &by_sequence, start, end)
+        blocks: block_prefix_archive_entries(source, start, end)
             .expect("construct exact archive entries"),
     };
     validate_signed_block_prefix_archive(&archive).expect("validate archive fixture");
     validate_block_prefix_archive_against_source(&archive, source)
         .expect("bind archive fixture to source");
     let bytes = norito::to_bytes(&archive).expect("encode archive fixture");
-    let descriptor = block_prefix_archive_add_descriptor(endpoint, &archive, &bytes)
-        .expect("build archive add descriptor");
-    let envelope = endpoint
-        .authenticator
-        .authenticate(&descriptor)
-        .expect("authenticate archive add descriptor");
     let head = BlockPrefixArchiveHeadV1 {
         generation: archive.archive_generation,
         digest: blake3_array(&bytes),
-        ipfs_cid: canonical_raw_sha256_cid(&bytes),
         archived_block_count: archive.archived_block_count,
         last_block_cid: archive
             .blocks
@@ -1991,13 +1516,9 @@ fn signed_block_prefix_archive_fixture_with_checkpoint(
         predecessor_checkpoint_digest: archive.predecessor_checkpoint_digest,
         predecessor_block_count: archive.predecessor_block_count,
         predecessor_head_block_cid: archive.predecessor_head_block_cid.clone(),
-        publication: Some(
-            BlockPrefixArchivePublicationV1::from_envelope(&envelope, &descriptor)
-                .expect("convert archive publication"),
-        ),
     };
-    verify_block_prefix_archive_publication(&archive, &bytes, &head)
-        .expect("verify archive publication fixture");
+    verify_block_prefix_archive_binding(&archive, &bytes, &head)
+        .expect("verify archive binding fixture");
     (archive, bytes, head)
 }
 fn secure_temp_dir() -> TempDir {
@@ -2321,45 +1842,6 @@ fn seed_producer_checkpoint(
         .expect("seed test producer checkpoint");
     record
 }
-async fn kubo_unpin(endpoint: &PinnedEndpoint, cid: &str) {
-    let url = endpoint
-        .ipfs_url("api/v0/pin/rm", &[("arg", cid), ("recursive", "true")])
-        .expect("construct Kubo unpin URL");
-    let request = endpoint
-        .request(Method::POST, url)
-        .expect("construct Kubo unpin request");
-    let response = endpoint
-        .execute(request, "Kubo unpin request failed")
-        .await
-        .expect("send Kubo unpin request");
-    assert!(response.status().is_success(), "Kubo unpin failed");
-    let _ = read_bounded_response(response, 64 * 1024)
-        .await
-        .expect("read Kubo unpin response");
-}
-async fn assert_kubo_has_no_swarm_peers(endpoint: &PinnedEndpoint) {
-    let url = endpoint
-        .ipfs_url("api/v0/swarm/peers", &[])
-        .expect("construct Kubo swarm peers URL");
-    let request = endpoint
-        .request(Method::POST, url)
-        .expect("construct Kubo swarm peers request");
-    let response = endpoint
-        .execute(request, "Kubo swarm-peers request failed")
-        .await
-        .expect("send Kubo swarm peers request");
-    assert!(response.status().is_success());
-    let body = read_bounded_response(response, 64 * 1024)
-        .await
-        .expect("read Kubo swarm peers response");
-    let value: JsonValue = json::from_slice(&body).expect("Kubo swarm response must be JSON");
-    assert!(
-        value
-            .get("Peers")
-            .is_none_or(|peers| peers.is_null() || peers.as_array().is_some_and(Vec::is_empty)),
-        "isolated Kubo must have no swarm peers: {value:?}"
-    );
-}
 /// Quote a UTF-8 fixture path using the escapes shared by JSON and TOML.
 fn fixture_toml_path(path: &Path) -> String {
     // TOML additionally forbids a literal DEL, which is valid in a Unix filename.
@@ -2367,11 +1849,10 @@ fn fixture_toml_path(path: &Path) -> String {
         .expect("quote fixture path")
         .replace('\u{7f}', "\\u007f")
 }
-fn real_kubo_service_view(
+fn standalone_service_view(
     source: &SourceSnapshot,
     source_dir: &Path,
     state_dir: &Path,
-    api_url: &str,
     signed_head_url: &str,
 ) -> SorafsGovernanceDagServiceView {
     let config = format!(
@@ -2386,12 +1867,7 @@ governance_dag_publisher_public_key_hex = "{}"
 [sorafs.storage.governance_dag_service]
 enabled = true
 state_dir = {}
-ipfs_api_url = "{}"
 signed_head_url = "{}"
-ipfs_authenticator_handle = "{TEST_IPFS_AUTH_HANDLE}"
-ipfs_authenticator_revision = 1
-ipfs_authenticator_policy_digest_hex = "{}"
-ipfs_request_auth_public_key_hex = "{}"
 head_authenticator_handle = "{TEST_HEAD_AUTH_HANDLE}"
 head_authenticator_revision = 1
 head_authenticator_policy_digest_hex = "{}"
@@ -2405,9 +1881,7 @@ connect_timeout_ms = 5000
 request_timeout_ms = 20000
 dns_timeout_ms = 5000
 max_future_skew_secs = 60
-max_request_bytes = {}
 allow_insecure_http = true
-allow_private_ipfs_endpoint = true
 allow_private_head_endpoint = true
 allow_head_bootstrap = true
 listen_addr = "127.0.0.1:0"
@@ -2416,15 +1890,11 @@ listen_addr = "127.0.0.1:0"
         "83".repeat(32),
         hex::encode(&source.head.head_signature.public_key),
         fixture_toml_path(state_dir),
-        api_url,
         signed_head_url,
-        "81".repeat(32),
-        hex::encode(test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE)),
         "81".repeat(32),
         hex::encode(test_request_auth_public_key(TEST_HEAD_AUTH_HANDLE)),
         "82".repeat(32),
         hex::encode(&source.head.head_signature.public_key),
-        BLOCK_PREFIX_ARCHIVE_MAX_REQUEST_BYTES_V1,
     );
     let config_path = state_dir
         .parent()
@@ -2447,26 +1917,14 @@ fn standalone_service_fixture_configs_preserve_native_paths() {
     for suffix in suffixes {
         let source_dir = root.path().join(format!("source-{suffix}"));
         let state_dir = root.path().join(format!("state-{suffix}"));
-        let views = [
-            real_kubo_service_view(
-                &source,
-                &source_dir,
-                &state_dir,
-                "http://127.0.0.1:5001",
-                "http://127.0.0.1:5002/head",
-            ),
-            real_kubo_ipns_service_view(
-                &source,
-                &source_dir,
-                &state_dir,
-                "http://127.0.0.1:5001",
-                "k51qzi5uqu5dl-governance",
-            ),
-        ];
-        for view in views {
-            assert_eq!(view.source_dir.as_deref(), Some(source_dir.as_path()));
-            assert_eq!(view.service.state_dir.as_deref(), Some(state_dir.as_path()));
-        }
+        let view = standalone_service_view(
+            &source,
+            &source_dir,
+            &state_dir,
+            "http://127.0.0.1:5002/head",
+        );
+        assert_eq!(view.source_dir.as_deref(), Some(source_dir.as_path()));
+        assert_eq!(view.service.state_dir.as_deref(), Some(state_dir.as_path()));
     }
 }
 async fn spawn_router_with_authenticator<T>(
@@ -2491,14 +1949,8 @@ where
         .redirect(Policy::none())
         .build()
         .expect("mock HTTP client");
-    let config = SorafsGovernanceDagService::default();
-    let authenticated_wire_body_max_bytes = match authentication_scope {
-        GovernanceDagAuthenticationScope::Ipfs => {
-            authenticated_ipfs_wire_body_max_bytes(config.max_request_bytes.0)
-                .expect("derive mock authenticated wire-body bound")
-        }
-        GovernanceDagAuthenticationScope::SignedHead => config.max_request_bytes.0,
-    };
+    let authenticated_wire_body_max_bytes =
+        SorafsGovernanceDagService::default().max_request_bytes.0;
     let authenticator = bind_test_authenticator_to_endpoint(
         provider,
         authentication_scope,
@@ -2520,9 +1972,9 @@ async fn spawn_router(router: Router, path: &str) -> (PinnedEndpoint, JoinHandle
     spawn_router_with_authenticator(
         router,
         path,
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         Arc::new(TestAuthenticator::new(
-            TEST_IPFS_AUTH_HANDLE,
+            TEST_HEAD_AUTH_HANDLE,
             "mock-router-authenticator",
         )),
     )
@@ -2532,47 +1984,6 @@ fn test_response(status: StatusCode, body: impl Into<Body>) -> Response {
     let mut response = Response::new(body.into());
     *response.status_mut() = status;
     response
-}
-#[derive(Clone)]
-struct MockIpfsState {
-    add_body: Arc<Vec<u8>>,
-    cat_body: Arc<Vec<u8>>,
-    pin_present: bool,
-}
-async fn mock_ipfs_add(State(state): State<MockIpfsState>, _body: Bytes) -> Response {
-    test_response(StatusCode::OK, state.add_body.as_ref().clone())
-}
-async fn mock_ipfs_pin_add() -> Response {
-    test_response(StatusCode::OK, "{}")
-}
-async fn mock_ipfs_pin_ls(State(state): State<MockIpfsState>) -> Response {
-    let body = if state.pin_present {
-        let cid = json::from_slice::<JsonValue>(&state.add_body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("Hash")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| TEST_CID_PAYLOAD.to_owned());
-        format!(r#"{{"Keys":{{"{cid}":{{}}}}}}"#)
-    } else {
-        r#"{"Keys":{}}"#.to_owned()
-    };
-    test_response(StatusCode::OK, body)
-}
-async fn mock_ipfs_cat(State(state): State<MockIpfsState>) -> Response {
-    test_response(StatusCode::OK, state.cat_body.as_ref().clone())
-}
-fn mock_ipfs_router(state: MockIpfsState) -> Router {
-    Router::new()
-        .route("/api/v0/add", post(mock_ipfs_add))
-        .route("/api/v0/pin/add", post(mock_ipfs_pin_add))
-        .route("/api/v0/pin/ls", post(mock_ipfs_pin_ls))
-        .route("/api/v0/cat", post(mock_ipfs_cat))
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(state)
 }
 async fn count_unexpected_publication_io(State(request_count): State<Arc<AtomicU64>>) -> Response {
     request_count.fetch_add(1, AtomicOrdering::SeqCst);

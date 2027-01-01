@@ -47,7 +47,6 @@ struct Slot {
     point: [X; 20],
     value: X,
     source: source::Source,
-    residues: gap::orbit::Rows,
     boundary: Vec<Target>,
 }
 impl Slot {
@@ -86,16 +85,19 @@ impl Slot {
         let mut public = vars.public.to_vec();
         public.extend(incoming.into_iter().flatten().flat_map(|x| x.0));
         let source = source::Source::build(b, active, vars.digest);
-        let residues: gap::orbit::Rows = from_fn(|_| from_fn(|_| b.add_virtual_extension_target()));
-        let boundary = gap::narrow::layout(
+        let (boundary, residues) = gap::narrow::layout(
             b,
             &public,
             &vars.digest,
             &point,
             value,
             &source.pads,
+            &source.coins,
+            from_fn(|i| {
+                let (j, k, l) = gap::narrow::seed_position(i);
+                vars.rounds[j][k].0[l]
+            }),
             active,
-            residues,
         );
         route_domain(b, &incoming, active);
         // Unused ports contain the neutral assignment. There is no
@@ -135,7 +137,6 @@ impl Slot {
             point,
             value,
             source,
-            residues,
             boundary,
         }
     }
@@ -178,18 +179,23 @@ impl Slot {
     }
     fn assign(&self, pw: &mut PartialWitness<F>, s: &Read<'_>) -> Result<()> {
         pw.set_bool_target(self.active, s.capture.is_some())?;
-        for (i, row) in self.residues.iter().enumerate() {
-            for (j, &wire) in row.iter().enumerate() {
-                let value = s.capture.map_or(E::ZERO, |c| c.gap.residues.0[i][j]);
-                pw.set_extension_target(wire, value)?;
-            }
-        }
         if let Some(c) = s.capture {
-            self.source.assign(pw, &c.gap.inner, &c.gap.pads)?;
+            self.source
+                .assign(pw, &c.gap.inner, &c.gap.pads, &c.gap.coins)?;
             self.vars.assign(pw, c, &s.point)?;
-            pw.set_target_arr(&self.boundary[..8], &c.gap.registers()[..8])?;
+            let regs = c.gap.registers();
+            pw.set_target_arr(&self.boundary[..8], &regs[..8])?;
+            pw.set_target_arr(
+                &self.boundary[gap::narrow::START..],
+                &regs[gap::narrow::START..],
+            )?;
         } else {
-            self.source.assign(pw, &[F::ZERO; 8], &[F::ZERO; 8])?;
+            self.source
+                .assign(pw, &[F::ZERO; 8], &[F::ZERO; 8], &[F::ZERO; 29])?;
+            pw.set_target_arr(
+                &self.boundary[gap::narrow::START..],
+                &[F::ZERO; gap::narrow::REGISTERS - gap::narrow::START],
+            )?;
             pw.set_target_arr(&self.vars.public, &s.prefix)?;
             pw.set_target_arr(&self.vars.digest, &[F::ZERO; 8])?;
             pw.set_target_arr(&self.boundary[..8], &[F::ZERO; 8])?;
@@ -271,7 +277,7 @@ struct Shape {
 }
 impl Shape {
     fn new(kinds: &[GateRef<F, 2>]) -> Result<Self> {
-        let mut b = crate::recursive::builder(2);
+        let mut b = route_builder();
         let parents: [[Target; P]; 2] = from_fn(|_| b.add_virtual_target_arr());
         let inputs = Inputs::new(&mut b);
         let (own, peer) = inputs.constrain(&mut b, &parents[0], &parents[1]);
@@ -623,9 +629,15 @@ impl Circuit {
         q.check_private(&tape, &secret)?;
         let (messages, claim) = point::audit(child, &tape, &q, &secret)?;
         let gap = gap::narrow::Private::audit(&p, &tape, &secret, &claim, self.occupied)?;
-        gap::public_reader::replay_route(&self.plan, &p, &tape, &messages, &gap.query, |x| {
-            self.table.read(x)
-        })?;
+        gap::public_reader::replay_route(
+            &self.plan,
+            &p,
+            &tape,
+            &messages,
+            &gap,
+            self.occupied,
+            |x| self.table.read(x),
+        )?;
         drop(secret);
         let proof = data.prove(pw)?;
         ensure!(proof.public_inputs == p);
@@ -633,7 +645,8 @@ impl Circuit {
         data.verify(proof)?;
         let active = slots.iter().filter(|s| s.capture.is_some()).count();
         eprintln!(
-            "quartic_circuit parents={active} equations={} private_remainder_words={} public_opening=false",
+            "quartic_circuit parents={active} private_equations={} image_equations={} recovered_coefficients={} supplied_coefficients=0 source_opening=false",
+            3 * active,
             3 * active,
             12 * active
         );
@@ -649,7 +662,24 @@ impl Circuit {
 #[test]
 fn complete_shape_fits_domain() -> Result<()> {
     let c = Circuit::build()?;
-    ensure!(c.data.common.degree() == N);
+    let common = &c.data.common;
+    let cfg = &common.config;
+    ensure!(common.degree() == N && cfg.num_wires == 53 && cfg.num_routed_wires == 49);
+    ensure!(
+        cfg.zero_knowledge
+            && cfg.security_bits == 128
+            && cfg.fri_config.num_query_rounds == 22
+            && cfg.fri_config.rate_bits == 6
+            && cfg.fri_config.proof_of_work_bits == 1
+            && cfg.fri_config.cap_height == 0
+    );
+    ensure!(common.fri_params.reduction_arity_bits == [3; 4]);
+    let queries = cfg.fri_config.num_query_rounds;
+    let opened = queries * (1 + 2 * (4 * 7 + 8));
+    let blind = (2 + opened) + 2 * (4 + opened);
+    ensure!(blind == 4828 && blind + c.plan.rows.len() <= N);
+    eprintln!("route_profile queries={queries} blind={blind} folds=4 arity=8 final_coefficients=8");
+
     Ok(())
 }
 
@@ -666,9 +696,9 @@ fn public_query_reader() -> Result<()> {
     };
     let mut input = std::io::stdin().lock();
     let trace = gap::public_reader::public_trace(&id, &mut input, |expected, bytes| {
-        let (_, plan, _) = stable()?;
+        let (_, plan, occupied) = stable()?;
         let routing = Routing::compile(&plan)?;
-        gap::public_reader::replay_public(&plan, expected, bytes, |x| routing.read(x))
+        gap::public_reader::replay_public(&plan, occupied, expected, bytes, |x| routing.read(x))
     })?;
     eprintln!("quartic_trace={trace}");
     Ok(())

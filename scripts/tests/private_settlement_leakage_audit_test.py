@@ -975,6 +975,33 @@ def _sample_world() -> dict[str, object]:
     }
 
 
+# Written by the node's own storage encoder and pinned there by
+# `snapshot_rows_match_the_leakage_comparison_fixture` in
+# `crates/iroha_core/src/state/private_settlement_padding.rs`.
+_PADDING_FIXTURE = (
+    Path(__file__).resolve().parents[2]
+    / "fixtures/privacy/private_settlement_padding_snapshot_v1.json"
+)
+
+
+def _padding_keys(rows: dict[str, object]) -> list[str]:
+    """The fixture's row keys in revision order."""
+
+    return sorted(rows, key=lambda key: rows[key]["governance"]["lifecycle"]["governance_revision"])  # type: ignore[index]
+
+
+def _padded_world() -> dict[str, object]:
+    """The sample World with the padding successor installed and its pool rotated once."""
+
+    fixture = json.loads(_PADDING_FIXTURE.read_text(encoding="utf-8"))
+    world = _sample_world()
+    [pool_key] = fixture["private_settlement_pool_keys"]["blocks"]
+    [pool] = world["private_settlement_pools"]["blocks"].values()  # type: ignore[index]
+    world["private_settlement_pools"] = {"blocks": {pool_key: pool}, "revert": {}}
+    world["private_settlement_padding"] = fixture["private_settlement_padding"]
+    return world
+
+
 class SettlementStateStructureTests(unittest.TestCase):
     """Decision 2(iii): decoded, role-aligned settlement-state structure."""
 
@@ -983,10 +1010,13 @@ class SettlementStateStructureTests(unittest.TestCase):
         document = {"block_hashes": ["h"] * 9, "world": world}
         return {"peer-000.json": [json.dumps(document).encode()]}
 
-    def compare(self, left: dict[str, object], right: dict[str, object]) -> dict[str, object]:
-        return MODULE.compare_settlement_state_structure(
-            self.snapshot(left), self.snapshot(right)
-        )
+    def compare(
+        self, left: dict[str, object], right: dict[str, object], schema: str | None = None
+    ) -> dict[str, object]:
+        sides = (self.snapshot(left), self.snapshot(right))
+        if schema is None:
+            return MODULE.compare_settlement_state_structure(*sides)
+        return MODULE.compare_settlement_state_structure(*sides, schema)
 
     def test_equal_structure_with_different_values_passes(self) -> None:
         left = _sample_world()
@@ -1168,6 +1198,137 @@ class SettlementStateStructureTests(unittest.TestCase):
             with self.subTest(case=name):
                 with self.assertRaisesRegex(MODULE.AuditInputError, "settlement tables"):
                     self.compare(world, world)
+
+    def test_padding_schema_needs_its_ninth_table(self) -> None:
+        # Neither predeclared schema accepts the other's snapshot, on one side or on both.
+        baseline, padded = _sample_world(), _padded_world()
+        for left, right, schema in (
+            (baseline, baseline, MODULE.SETTLEMENT_STATE_PADDING),
+            (padded, padded, MODULE.SETTLEMENT_STATE_BASELINE),
+            (padded, baseline, MODULE.SETTLEMENT_STATE_PADDING),
+            (padded, baseline, MODULE.SETTLEMENT_STATE_BASELINE),
+        ):
+            with self.subTest(schema=schema), self.assertRaisesRegex(
+                MODULE.AuditInputError, "settlement tables of"
+            ):
+                self.compare(left, right, schema)
+        with self.assertRaisesRegex(MODULE.AuditInputError, "unknown settlement state schema"):
+            self.compare(padded, padded, "padding-v2")
+        self.assertEqual(
+            MODULE.SETTLEMENT_STATE_SCHEMAS[MODULE.SETTLEMENT_STATE_PADDING]
+            - MODULE.SETTLEMENT_STATE_SCHEMAS[MODULE.SETTLEMENT_STATE_BASELINE],
+            {"private_settlement_padding"},
+        )
+
+    def test_padding_rows_compare_public_class_and_structure(self) -> None:
+        left, right = _padded_world(), _padded_world()
+        baseline = self.compare(_sample_world(), _sample_world())
+        # Secret-dependent digests differ between paired runs; the public class does not.
+        for row in right["private_settlement_padding"]["blocks"].values():  # type: ignore[index]
+            row["governance"]["audit_policy_digest"] = "hash:" + "12" * 32 + "#3456"
+        report = self.compare(left, right, MODULE.SETTLEMENT_STATE_PADDING)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["schema"], "padding-v1")
+        self.assertEqual(baseline["schema"], "baseline-v1")
+        # Two current revisions and one absent undo row join the baseline's eight.
+        self.assertEqual(report["rows_compared"], baseline["rows_compared"] + 3)
+        for position, padding in ((0, "ki_b64"), (1, "ki_b4")):
+            with self.subTest(position=position, padding=padding):
+                changed = _padded_world()
+                rows = changed["private_settlement_padding"]["blocks"]  # type: ignore[index]
+                rows[_padding_keys(rows)[position]]["capsule_padding"]["padding"] = padding
+                report = self.compare(left, changed, MODULE.SETTLEMENT_STATE_PADDING)
+                self.assertFalse(report["passed"])
+                self.assertEqual(
+                    {item[0] for item in report["mismatches"][0]["classes"]},
+                    {"private_settlement_padding"},
+                )
+
+    def test_padding_undo_difference_fails(self) -> None:
+        # Same current rows. Only the undo cut says when the last revision was written.
+        right = _padded_world()
+        right["private_settlement_padding"]["revert"] = {}  # type: ignore[index]
+        report = self.compare(_padded_world(), right, MODULE.SETTLEMENT_STATE_PADDING)
+        self.assertFalse(report["passed"])
+        self.assertIn("revert", {item[1] for item in report["mismatches"][0]["classes"]})
+
+    def test_malformed_padding_fails_even_on_both_sides(self) -> None:
+        def rows(world: dict[str, object]) -> dict[str, object]:
+            return world["private_settlement_padding"]["blocks"]  # type: ignore[index,return-value]
+
+        def undo(world: dict[str, object]) -> dict[str, object]:
+            return world["private_settlement_padding"]["revert"]  # type: ignore[index,return-value]
+
+        def first(world: dict[str, object]) -> str:
+            return _padding_keys(rows(world))[0]
+
+        def last(world: dict[str, object]) -> str:
+            return _padding_keys(rows(world))[1]
+
+        def value(world: dict[str, object], key: str) -> dict[str, object]:
+            return rows(world)[key]  # type: ignore[return-value]
+
+        def rekey(world: dict[str, object], change) -> None:
+            key = last(world)
+            entry = rows(world).pop(key)
+            undo(world).clear()
+            rows(world)[change(key)] = entry
+
+        def rewrite(world: dict[str, object]) -> None:
+            prior = json.loads(json.dumps(value(world, first(world))))
+            prior["capsule_padding"]["padding"] = "ki_b256"
+            undo(world)[first(world)] = {"value": prior}
+
+        def remove_pool_from_undo(world: dict[str, object]) -> None:
+            pools = world["private_settlement_pools"]
+            pools["revert"] = {key: None for key in pools["blocks"]}  # type: ignore[index]
+
+        cases = {
+            "missing section": lambda world: world["private_settlement_padding"].pop("revert"),
+            "unknown field": lambda world: value(world, first(world)).update(extra=1),
+            "unknown class": lambda world: value(world, first(world))["capsule_padding"].update(  # type: ignore[attr-defined]
+                padding="ki_b8"
+            ),
+            "class content": lambda world: value(world, first(world))["capsule_padding"].update(  # type: ignore[attr-defined]
+                value=4096
+            ),
+            "digest form": lambda world: value(world, first(world))["governance"].update(  # type: ignore[attr-defined]
+                governance_digest="s" * 74
+            ),
+            "revision mismatch": lambda world: value(world, last(world))["governance"][  # type: ignore[index]
+                "lifecycle"
+            ].update(governance_revision=1),
+            "no current revision": lambda world: (rows(world).clear(), undo(world).clear()),
+            "missing first revision": lambda world: rows(world).pop(first(world)),
+            "other pool": lambda world: rekey(world, lambda key: key.replace("42" * 32, "43" * 32)),
+            "truncated key": lambda world: rekey(world, lambda key: key[:-2]),
+            "other layout flags": lambda world: rekey(world, lambda key: key[:78] + "00" + key[80:]),
+            "undo of an unknown row": lambda world: undo(world).update({"AB" * 60: None}),
+            "rewritten revision": rewrite,
+            "bare undo value": lambda world: undo(world).update(
+                {first(world): value(world, first(world))}
+            ),
+            "undo row without its pool": remove_pool_from_undo,
+            "undo cut without a revision": lambda world: undo(world).update({first(world): None}),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                left, right = _padded_world(), _padded_world()
+                change(left)
+                change(right)
+                with self.assertRaises(MODULE.AuditInputError):
+                    self.compare(left, right, MODULE.SETTLEMENT_STATE_PADDING)
+
+    def test_padding_undo_accepts_an_identical_retained_row(self) -> None:
+        worlds = []
+        for _ in range(2):
+            world = _padded_world()
+            table = world["private_settlement_padding"]
+            key = _padding_keys(table["blocks"])[0]  # type: ignore[index]
+            table["revert"][key] = {"value": table["blocks"][key]}  # type: ignore[index]
+            worlds.append(world)
+        report = self.compare(*worlds, MODULE.SETTLEMENT_STATE_PADDING)
+        self.assertTrue(report["passed"], report)
 
     def test_extra_row_fails(self) -> None:
         right = _sample_world()

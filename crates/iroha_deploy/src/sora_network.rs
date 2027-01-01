@@ -3430,9 +3430,10 @@ pub(crate) fn append_localnet_service_fee_bootstrap(
 }
 /// Define Taira's native KUSD test asset and mint its whole supply to `holder`.
 ///
-/// The SCCP KUSD route locks exactly this definition (`specs/sccp.md` §4.15), and only genesis can
-/// create it under this address. It continues the fee bootstrap's transaction: the single mint
-/// keeps that transaction within the FASTPQ bootstrap limits.
+/// The SCCP KUSD route locks exactly this definition (`specs/sccp.md` §4.15). Defining it here
+/// keeps a later domain owner from taking the public id first (§2.3). It continues the fee
+/// bootstrap's transaction: the single mint keeps that transaction within the FASTPQ bootstrap
+/// limits.
 fn append_taira_kusd_bootstrap(
     genesis: RawGenesisTransaction,
     holder: &AccountId,

@@ -23,7 +23,10 @@
 //!   monotonic with payload sizes and relative complexity.
 use crate::zk::VerificationRefusal;
 use crate::zk::verification_attempt::{codec_attempt, completed_result};
-use iroha_config::parameters::actual::ConfidentialGas as ActualConfidentialGas;
+use iroha_config::parameters::{
+    actual::ConfidentialGas as ActualConfidentialGas,
+    defaults::nexus::staking::MAX_VALIDATORS as DEFAULT_LANE_VALIDATORS,
+};
 use iroha_data_model::{
     account::AccountController, isi as dm_isi, isi::InstructionBox, proof::ProofAttachment,
     zk::OpenVerifyEnvelope,
@@ -92,6 +95,16 @@ const KAIGI_VOUCHER_SIGNATURE: u64 = 2_000;
 const BASE_KAIGI_JOIN_ZK: u64 = 1_520;
 const BASE_KAIGI_LEAVE_ZK: u64 = 1_520;
 const BASE_KAIGI_USAGE_ZK: u64 = 1_180;
+/// Reading one retained validator registration or stake position.
+const PER_STAKING_ROW: u64 = 8;
+/// Every staking operation settles due activations, released exits and closed registrations
+/// first: three passes over a lane's registrations at the default validator capacity.
+const STAKING_LIFECYCLE_ESCROW: u64 = 3 * PER_STAKING_ROW * DEFAULT_LANE_VALIDATORS.get() as u64;
+/// One pass over a validator's positions at the default share capacity of an authored genesis.
+const STAKING_POSITIONS_ESCROW: u64 = 256 * PER_STAKING_ROW;
+/// Checking one BLS12-381 peer signature or proof of possession: two pairings and a hash to
+/// the curve, sixteen times the Ed25519 check priced by `KAIGI_VOUCHER_SIGNATURE`.
+const STAKING_PEER_SIGNATURE: u64 = 16 * KAIGI_VOUCHER_SIGNATURE;
 const BASE_SEALED_COMMITMENT: u64 = 96;
 /// Base cost for hashing, dispatching, and recording a Parliament instruction.
 const BASE_PARLIAMENT: u64 = 1_000;
@@ -535,6 +548,46 @@ fn sccp_byte_gas(bytes: usize, per_unit: u64, bytes_per_unit: u64) -> u64 {
 fn sccp_proof_gas(proof_bytes: usize) -> u64 {
     SCCP_LIGHT_CLIENT_VERIFY.saturating_add(sccp_byte_gas(proof_bytes, 1, SCCP_PROOF_BYTES_PER_GAS))
 }
+/// Gas of the public-lane staking instructions (`specs/nexus_public_lanes.md` §2.8), or `None`
+/// for any other instruction. State cannot be read here, so each charge covers the operation's
+/// passes over bounded tables at their default capacity.
+fn staking_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
+    use dm_isi::staking;
+    let settled = BASE_CUSTOM.saturating_add(STAKING_LIFECYCLE_ESCROW);
+    if any.is::<staking::ActivatePublicLaneValidator>()
+        || any.is::<staking::ExitPublicLaneValidator>()
+        || any.is::<staking::SchedulePublicLaneUnbond>()
+    {
+        return Some(settled);
+    }
+    if any.is::<staking::RegisterPublicLaneValidator>()
+        || any.is::<staking::FinalizePublicLaneUnbond>()
+    {
+        return Some(settled.saturating_add(BASE_TRANSFER));
+    }
+    if any.is::<staking::BondPublicLaneStake>() || any.is::<staking::SlashPublicLaneValidator>() {
+        return Some(
+            settled
+                .saturating_add(BASE_TRANSFER)
+                .saturating_add(STAKING_POSITIONS_ESCROW),
+        );
+    }
+    if any.is::<staking::RebindPublicLaneValidatorPeer>() {
+        return Some(settled.saturating_add(STAKING_PEER_SIGNATURE));
+    }
+    if any.is::<staking::RegisterPublicLaneCandidate>() {
+        // The new peer proves possession of its key and signs the registration.
+        return Some(
+            settled
+                .saturating_add(BASE_TRANSFER)
+                .saturating_add(STAKING_PEER_SIGNATURE.saturating_mul(2)),
+        );
+    }
+    if any.is::<staking::ClaimPublicLaneRewards>() {
+        return Some(BASE_CUSTOM.saturating_add(BASE_TRANSFER));
+    }
+    None
+}
 /// Gas of the SCCP v1 instructions (`specs/sccp.md` §4), proportional to their proof work and
 /// payload bytes, or `None` for any other instruction.
 fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
@@ -542,7 +595,7 @@ fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
     if any.is::<sccp::AcceptSccpPausePanelSeatV1>() || any.is::<sccp::EndorseSccpFastPauseV1>() {
         return Some(BASE_SCCP);
     }
-    if any.is::<sccp::FundSccpReconciliationV1>() {
+    if any.is::<sccp::FundSccpReconciliationV1>() || any.is::<sccp::RegisterSccpTokenV1>() {
         return Some(BASE_SCCP.saturating_add(BASE_TRANSFER));
     }
     if let Some(rotation) = any.downcast_ref::<sccp::ProveSccpRotationV1>() {
@@ -968,6 +1021,9 @@ fn meter_instruction_without_proof_attachment(
         return parliament_encoded_input_gas(create.encode().len());
     }
     if let Some(gas) = sccp_instruction_gas(any) {
+        return gas;
+    }
+    if let Some(gas) = staking_instruction_gas(any) {
         return gas;
     }
     if let Some(allocation) =
@@ -1731,6 +1787,193 @@ mod tests {
                 .expect("gas attempt must complete in this fixture"),
             BASE_CUSTOM
         );
+    }
+    #[test]
+    fn staking_instructions_pay_for_their_passes_transfers_and_signatures() {
+        use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, SignatureOf};
+        use iroha_data_model::{
+            NetworkId,
+            isi::staking::{
+                ActivatePublicLaneValidator, BondPublicLaneStake, ClaimPublicLaneRewards,
+                ExitPublicLaneValidator, FinalizePublicLaneUnbond,
+                PublicLaneCandidateAuthorization, PublicLanePeerBindingAuthorization,
+                RebindPublicLaneValidatorPeer, RegisterPublicLaneCandidate,
+                RegisterPublicLaneValidator, SchedulePublicLaneUnbond, SlashPublicLaneValidator,
+            },
+            nexus::{
+                PublicLaneFeeRewardClaimV1, PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1,
+                PublicLaneMonetaryPreconditionV1, PublicLaneMonetaryRegistrationV1,
+                PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1,
+            },
+        };
+        use iroha_model_base::{metadata::Metadata, peer::PeerId, topology::LaneId};
+        use iroha_primitives::numeric::Quantity;
+
+        let lane = LaneId::SINGLE;
+        let key = KeyPair::from_seed(vec![0x51; 32], Algorithm::Ed25519);
+        let account = iroha_data_model::account::AccountId::new(key.public_key().clone());
+        let bls = KeyPair::from_seed(vec![0x52; 32], Algorithm::BlsNormal);
+        let peer = PeerId::from(bls.public_key().clone());
+        let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+            b"staking gas network",
+        )));
+        let asset = iroha_data_model::asset::AssetId::new(
+            iroha_config::parameters::defaults::nexus::fees::fee_asset_id()
+                .parse()
+                .expect("network XOR"),
+            account.clone(),
+        );
+        let plan = |precondition| PublicLaneMonetaryPlanV1 {
+            network_scope: PublicLaneMonetaryScopeV1::Network(network),
+            valid_until_height: 9,
+            source_asset: asset.clone(),
+            destination_asset: asset.clone(),
+            amount: Quantity::one(),
+            precondition,
+        };
+        let registration = RegisterPublicLaneValidator::new(
+            lane,
+            account.clone(),
+            peer.clone(),
+            account.clone(),
+            Quantity::one(),
+            Metadata::default(),
+            plan(PublicLaneMonetaryPreconditionV1::Registration(
+                PublicLaneMonetaryRegistrationV1 {
+                    activation_height: 5,
+                },
+            )),
+        );
+        let bonding = plan(PublicLaneMonetaryPreconditionV1::Bond(
+            PublicLaneMonetaryBondV1 {
+                activation_height: 5,
+                peer_id: peer.clone(),
+            },
+        ));
+        let settled = BASE_CUSTOM + STAKING_LIFECYCLE_ESCROW;
+        let cases: Vec<(InstructionBox, u64)> = vec![
+            (
+                ActivatePublicLaneValidator {
+                    lane_id: lane,
+                    validator: account.clone(),
+                }
+                .into(),
+                settled,
+            ),
+            (
+                ExitPublicLaneValidator {
+                    lane_id: lane,
+                    validator: account.clone(),
+                    release_at_ms: 1,
+                }
+                .into(),
+                settled,
+            ),
+            (
+                SchedulePublicLaneUnbond {
+                    lane_id: lane,
+                    validator: account.clone(),
+                    staker: account.clone(),
+                    request_id: Hash::new(b"request"),
+                    amount: Quantity::one(),
+                    release_at_ms: 1,
+                }
+                .into(),
+                settled,
+            ),
+            (registration.clone().into(), settled + BASE_TRANSFER),
+            (
+                FinalizePublicLaneUnbond {
+                    lane_id: lane,
+                    validator: account.clone(),
+                    staker: account.clone(),
+                    request_id: Hash::new(b"request"),
+                    monetary_plan: bonding.clone(),
+                }
+                .into(),
+                settled + BASE_TRANSFER,
+            ),
+            (
+                BondPublicLaneStake {
+                    lane_id: lane,
+                    validator: account.clone(),
+                    staker: account.clone(),
+                    amount: Quantity::one(),
+                    metadata: Metadata::default(),
+                    monetary_plan: bonding.clone(),
+                }
+                .into(),
+                settled + BASE_TRANSFER + STAKING_POSITIONS_ESCROW,
+            ),
+            (
+                SlashPublicLaneValidator {
+                    lane_id: lane,
+                    validator: account.clone(),
+                    offence_height: 1,
+                    slash_id: Hash::new(b"slash"),
+                    amount: Quantity::one(),
+                    reason_code: "test".to_owned(),
+                    metadata: Metadata::default(),
+                    monetary_plan: bonding,
+                }
+                .into(),
+                settled + BASE_TRANSFER + STAKING_POSITIONS_ESCROW,
+            ),
+            (
+                RebindPublicLaneValidatorPeer::new(
+                    lane,
+                    account.clone(),
+                    peer.clone(),
+                    SignatureOf::<PublicLanePeerBindingAuthorization>::from_signature(
+                        iroha_crypto::Signature::from_bytes(&[1; 48]),
+                    ),
+                )
+                .into(),
+                settled + STAKING_PEER_SIGNATURE,
+            ),
+            (
+                RegisterPublicLaneCandidate {
+                    registration,
+                    activation_height: 5,
+                    proof_of_possession: vec![1; 48],
+                    peer_signature: SignatureOf::<PublicLaneCandidateAuthorization>::from_signature(
+                        iroha_crypto::Signature::from_bytes(&[1; 48]),
+                    ),
+                }
+                .into(),
+                settled + BASE_TRANSFER + 2 * STAKING_PEER_SIGNATURE,
+            ),
+            (
+                ClaimPublicLaneRewards {
+                    lane_id: lane,
+                    account: account.clone(),
+                    claim_plan: PublicLaneRewardClaimPlanV1 {
+                        network_scope: PublicLaneMonetaryScopeV1::Network(network),
+                        valid_until_height: 9,
+                        fee_claim: PublicLaneFeeRewardClaimV1 {
+                            lifecycle_seal: [1; 32],
+                            beneficiary_id: account.clone(),
+                            beneficiary_revision: 0,
+                            source_asset: asset.clone(),
+                            destination_asset: asset.clone(),
+                            amount: Quantity::one(),
+                            expected_claim_sequence: 0,
+                        },
+                    },
+                }
+                .into(),
+                BASE_CUSTOM + BASE_TRANSFER,
+            ),
+        ];
+        for (instruction, expected) in cases {
+            assert_eq!(
+                meter_instruction(&instruction, &DEFAULT_ZK_GAS)
+                    .expect("gas attempt must complete in this fixture"),
+                expected,
+                "{instruction:?}"
+            );
+            assert!(expected > BASE_CUSTOM);
+        }
     }
     fn parliament_corpus_instruction(
         record_count: usize,

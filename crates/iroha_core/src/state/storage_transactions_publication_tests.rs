@@ -360,7 +360,11 @@ fn membership_publication_retains_original_cleanup_until_outer_unlock() {
                     .poll(&mut Context::from_waker(&waker))
                     .is_ready()
             );
-            assert!(tip.upgrade().is_none());
+            assert!(
+                tip.upgrade().is_some(),
+                "the promoted tip is a run of the published history, not a copy"
+            );
+            assert_eq!(storage.view().get(&key(1)), NonZeroUsize::new(1));
             assert!(identity.upgrade().is_none());
         }
     }

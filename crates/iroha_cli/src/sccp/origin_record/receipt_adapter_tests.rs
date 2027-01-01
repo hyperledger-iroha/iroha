@@ -432,16 +432,16 @@ impl Fixture {
         let active = SccpLcProfileCatalogV1::compiled().genesis();
         let profiles = SCCP_LC_PROFILE_NETWORKS_V1
             .into_iter()
-            .map(|network| {
-                let p = active.get(network).unwrap();
-                SccpLcProfileStatusV1 {
+            .filter_map(|network| {
+                let p = active.get(network)?;
+                Some(SccpLcProfileStatusV1 {
                     network,
                     version: p.version,
                     profile_hash: p.profile_hash,
                     activation_height: None,
                     proposal_id: None,
                     supported_until_ms: None,
-                }
+                })
             })
             .collect();
         let caps = SccpCapabilitiesV1 {

@@ -76,6 +76,38 @@ pub(super) fn default_deploy_retention_epoch(created_epoch: u64) -> Result<u64, 
         .ok_or_else(|| "retention deadline overflow".to_owned())
 }
 
+/// The pin policy of an ordinary payload.
+///
+/// Providers may complete their ingest up to one window after registration, so a
+/// retention that ends within the default period could expire before it began.
+pub(super) fn payload_pin_policy(
+    replicas: Option<u16>,
+    retention_secs: Option<u64>,
+) -> Result<PinPolicy, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock precedes Unix epoch".to_owned())?
+        .as_secs();
+    let earliest = default_deploy_retention_epoch(now)?;
+    let retention_epoch = match retention_secs {
+        None => earliest,
+        Some(secs) => now
+            .checked_add(secs)
+            .filter(|epoch| *epoch >= earliest)
+            .ok_or_else(|| {
+                format!(
+                    "--retention-secs must be at least {}, so that providers can store the payload before it expires",
+                    earliest - now
+                )
+            })?,
+    };
+    Ok(PinPolicy {
+        min_replicas: replicas.unwrap_or(1),
+        storage_class: StorageClass::Hot,
+        retention_epoch,
+    })
+}
+
 pub(super) fn load_checkpoint(
     path: &Path,
     network: &NetworkId,

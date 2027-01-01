@@ -145,6 +145,8 @@ mod producer;
 mod source;
 pub use attempt::ExecutionOutputAttemptError;
 pub(crate) use producer::VerifiedExecutionOutput;
+#[cfg(test)]
+pub(crate) use producer::payments_in_runs;
 pub use producer::{ExecutionOutputSealError, ExecutionOutputSealMetadata};
 pub use producer::{
     SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,

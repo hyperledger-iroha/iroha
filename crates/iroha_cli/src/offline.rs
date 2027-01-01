@@ -1,4 +1,5 @@
-//! Offline commands: finalized registration packaging and Petal Stream optical handoff.
+//! Offline commands: AXT issuing, finalized registration packaging and Petal Stream optical
+//! handoff.
 //!
 //! Petal Stream is the animated sakura-petal transport (a storm of petals over a
 //! faint `天`, inside dotted rings, with rows of katakana tiles above and below)
@@ -39,12 +40,16 @@ const MAX_FPS: u16 = 30;
 const MAX_RENDERED_FRAMES: u16 = 4_096;
 const MAX_SIMULATION_TRIALS: u32 = 1_000;
 
+mod axt;
 mod registration;
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Verify and package finalized universal-token registration originals for wallet import.
     RegistrationPackage(registration::RegistrationPackageArgs),
+    /// Prove and sign AXT spends of one exported source call without network access.
+    #[command(subcommand)]
+    Axt(axt::AxtCommand),
     /// Petal Stream optical handoff tooling.
     #[command(subcommand)]
     Petal(PetalCommand),
@@ -53,14 +58,14 @@ pub enum Command {
 impl Command {
     pub(crate) fn allows_fallback_config(&self) -> bool {
         match self {
-            Self::Petal(_) | Self::RegistrationPackage(_) => true,
+            Self::Axt(_) | Self::Petal(_) | Self::RegistrationPackage(_) => true,
         }
     }
 
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn preflight_before_operator_key_load(&self) -> Result<()> {
         match self {
-            Self::Petal(_) => Ok(()),
+            Self::Axt(_) | Self::Petal(_) => Ok(()),
             Self::RegistrationPackage(args) => args.preflight(),
         }
     }
@@ -69,6 +74,7 @@ impl Command {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Self::Axt(command) => command.run(context),
             Self::Petal(command) => Run::run(command, context),
             Self::RegistrationPackage(args) => args.run(context),
         }

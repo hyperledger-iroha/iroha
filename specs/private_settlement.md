@@ -1092,10 +1092,24 @@ or reserving the input.
 
 The selected schema must be pinned independently. The addition does not expand
 the default set of qualified SDK schemas. The registered leakage comparison
-still requires its eight baseline settlement tables. It rejects a snapshot
-containing `private_settlement_padding` even if both captures agree. Qualifying
-the addition needs a predeclared comparison for the extra table, including
-its current and undo rows, before running that campaign.
+defaults to `baseline-v1`, which requires the eight baseline settlement tables
+and rejects a snapshot containing `private_settlement_padding` even if both
+captures agree. A successor campaign declares `--settlement-schema padding-v1`
+before its runs. That schema requires all nine tables in every generation, so
+neither schema accepts the other's evidence. It keeps every baseline check and
+decodes the class table's current and undo rows:
+
+- The class and revision of each data space's pool must be literally equal on
+  both sides, because the class is public and sets the size of every retained
+  capsule. Digests, epochs and heights compare by structure.
+- Each key must be one framed pool and revision, name a pool held in the same
+  snapshot and agree with the revision in its row.
+- Each cut must hold revisions 1 through n of every pool in that cut and no
+  others. An undo value must equal the current row.
+
+The row encoding is pinned from the node's own storage writer in
+`fixtures/privacy/private_settlement_padding_snapshot_v1.json`. No successor
+capture pair exists yet, so this schema establishes no leakage result.
 The standalone mixed-class and rotation cases in
 `integration_tests/tests/nexus/atomic_private_settlement_padding_class_cases.rs`
 exercise the digest-bound baseline instructions. They cannot qualify the
@@ -2970,8 +2984,8 @@ finalization carriers. Continuously assert that no strict subset becomes
 visible or spendable and that every node converges after healing. Keep signed
 RS16 DA/RBC enabled. This revision does not yet meet this paragraph: no
 authenticated consensus message controller exists (the fault trials control
-authenticated Torii private-settlement routes instead), and no trial crashes a
-process at any of the listed persistence boundaries.
+authenticated Torii private-settlement routes instead), and the N=2
+persistence-cut trial is separate from this matrix and has no recorded pass.
 [Real-process fault evidence at this revision](#real-process-fault-evidence-at-this-revision)
 lists what runs.
 
@@ -2985,11 +2999,11 @@ Kura cut must follow the block and V2 finality append; the WSV cut must follow
 atomic state publication; and the receipt cut must follow durable committee
 reconciliation. Shipping binaries must not compile these abort hooks. Presence
 of a hook is not evidence: the release harness must retain its exact
-command/acknowledgement and demonstrate restart convergence. No such hook exists
-at this revision: the validator's private-settlement test feature,
-`test-network-private-settlement-route-control`, adds only the Torii route
-controller and a read-only state-commitment route, and the harness's
-crash-boundary list is empty.
+command/acknowledgement and demonstrate restart convergence.
+`crates/iroha_core/src/private_settlement/process_cut.rs` implements these cuts
+for validators. Only unit tests and the validator's private-settlement test
+feature, `test-network-private-settlement-route-control`, compile it. The
+fault matrix does not arm them: its crash-boundary list is still empty.
 For every trial whose nonfinalized checkpoint is after Prepare registration
 (all route-loss/phase-cut trials, Commit-QC cuts, both registration cuts, and
 all finalization cuts), the retained snapshot must show the complete `1 + 8N`
@@ -3002,8 +3016,8 @@ before global registration and therefore retain the empty replicated plane.
 Every terminal snapshot must restore both lock planes to their exact empty
 commitments. At this revision only the route-loss and phase-cut trials exist:
 the harness requires both complete planes in each trial's nonfinalized snapshot
-and both empty planes, with zero lock rows, in each terminal snapshot. There is
-no persistence-cut trial or snapshot.
+and both empty planes, with zero lock rows, in each terminal snapshot. The
+matrix retains no persistence-cut trial or snapshot.
 
 Release execution first requires a completed
 `scripts/private_settlement_smoke_campaign.py` campaign: ten consecutive fresh
@@ -3318,7 +3332,9 @@ instead of comparing equal.
    these four, and `private_settlement_governance`, `private_settlement_roots`,
    `private_settlement_nullifiers` and `private_settlement_aborts`, whose
    contents are covered only by the raw rule. A ninth settlement table fails,
-   so a future table gains no coverage by implication.
+   so a future table gains no coverage by implication. Only the separately
+   declared [`padding-v1` schema](#public-capsule-padding-class) requires and
+   decodes `private_settlement_padding`. The report names the schema it applied.
 
 Contents outside the four decoded tables have no additional state-structure
 check; the inventory-structure check still covers their paths and file
@@ -3339,8 +3355,28 @@ note. The fresh authorization stays in memory until reservation checks its
 round and bundle and stages it through the file wallet. Recovery cannot call
 the supplier. The happy-day test injects no fault.
 
-Crash, abort and expiry behaviour is otherwise tested only below the real
-network:
+Five kinds of ignored real-network tests start twelve validators and settle
+funded two-pool payments
+(`integration_tests/tests/nexus/atomic_private_settlement_registered_restart.rs`
+and its modules):
+
+- `registered_restart` restarts a Prepare signer after Register, then holds out
+  the one validator that did not sign, so Commit needs the restarted signer.
+- `registered_expiry` carries a registered payment past its expiry height,
+  including an owner restart and a failed publication cursor.
+- `process_cuts` aborts nine different validators, one after each durable
+  boundary listed above, and restarts each before the next phase.
+- `registered_abort` aborts a payment whose second committee could not reach
+  Prepare, checks that a competing spend of the same note can then prepare, and
+  aborts that payment after Register and Commit.
+- `storage_loss` removes the `Prepared` record of one validator and changes a
+  byte in the record of another. Both must refuse to start and leave the
+  evidence unchanged while the other validators settle. Each starts again only
+  with its original record.
+
+The last three have no recorded passing run. None of the five belongs to the
+fault matrix or to a registered campaign. Other crash, abort and expiry
+behaviour is tested only below the real network:
 
 - sidecar-store in-process I/O cuts that fail the k-th durable call and reopen
   the store (`crates/iroha_core/src/private_settlement/sidecar_store/crash_tests.rs`,
@@ -3366,18 +3402,17 @@ network:
 - the TLA+ models in `formal/private_settlement/`, whose crashes, sponsor abort
   and expiry are abstract transitions.
 
-No test covers, on a real network: a validator or sponsor crash at any listed
-persistence boundary; storage loss or corruption; expiry by block height; an
-abort after partial Prepare; loss or delay of the restricted-DA, Prepare or
-Commit fan-out itself, or of Sumeragi P2P traffic; or a Byzantine validator: no
-trial scripts Byzantine validator behavior. Every peer must run the same
+No test covers, on a real network: a sponsor crash at a persistence boundary;
+damage to block or State storage; loss or delay of the restricted-DA, Prepare
+or Commit fan-out itself, or of Sumeragi P2P traffic; or a Byzantine validator:
+no trial scripts Byzantine validator behavior. Every peer must run the same
 validator executable, which does not by itself establish how each instance
 behaves.
 
-TODO: add the real-process persistence-cut, abort and expiry trials required
-above (process-cut hooks for validators and the sponsor, an abort after partial
-Prepare, and a registered bundle that reaches its expiry height). Until they
-exist and pass, the matrix above is not met.
+TODO: record passing runs of the persistence-cut, abort and storage-loss trials,
+add process-cut hooks for the sponsor, and bring these cuts into the fault
+matrix for each required participant count. Until then the matrix above is not
+met.
 
 At the measured revision `447cb721aa` neither real-process harness could
 produce a passing run. They had the defects below. Each was repaired in

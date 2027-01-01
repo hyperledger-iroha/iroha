@@ -22,9 +22,6 @@ pub(super) fn dependency_is_present(
         Slot::FencedPrivacyPublisher => deps.sorafs_fenced_transparency_publisher.is_some(),
         Slot::FencedPrivacyHeadReader => deps.sorafs_fenced_transparency_head_reader.is_some(),
         Slot::GovernanceDagSigner => deps.sorafs_governance_dag_signer.is_some(),
-        Slot::GovernanceDagIpfsAuthenticator => {
-            deps.sorafs_governance_dag_ipfs_authenticator.is_some()
-        }
         Slot::GovernanceDagHeadAuthenticator => {
             deps.sorafs_governance_dag_head_authenticator.is_some()
         }
@@ -204,12 +201,6 @@ fn has_unrequested_storage_security_dependency(
         bindings,
         Slot::GovernanceDagSigner,
         dependencies.sorafs_governance_dag_signer.is_some(),
-    ) || dependency_is_unrequested(
-        bindings,
-        Slot::GovernanceDagIpfsAuthenticator,
-        dependencies
-            .sorafs_governance_dag_ipfs_authenticator
-            .is_some(),
     ) || dependency_is_unrequested(
         bindings,
         Slot::GovernanceDagHeadAuthenticator,

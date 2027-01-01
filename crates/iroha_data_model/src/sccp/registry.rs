@@ -15,6 +15,19 @@ use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 use std::collections::BTreeMap;
 
+/// Immutable SCCP registration receipt, keyed by the canonical asset definition.
+/// The payer is recorded for auditing only and receives no rights over the asset.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema, DeriveJsonSerialize,
+    DeriveJsonDeserialize, norito::NoritoSchema)]
+#[norito(no_fast_from_json, deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::sccp::registry::SccpTokenRegistrationV1")]
+pub struct SccpTokenRegistrationV1 {
+    /// Account funding the registration.
+    pub registered_by: AccountId,
+    /// First successful registration block.
+    pub registered_at_height: u64,
+}
+
 /// Route id of Taira XOR on Ethereum.
 pub const SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1: &str = "taira_eth_xor";
 /// Route id of Taira XOR on BSC.
@@ -28,6 +41,9 @@ pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1: &str = "taira_ton_testnet_xor"
 /// Route id of Taira KUSD on TON testnet.
 pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1: &str = "taira_ton_testnet_kusd";
 
+/// Route id of Taira XOR on Solana.
+pub const SCCP_ROUTE_ID_TAIRA_SOL_XOR_V1: &str = "taira_sol_xor";
+
 /// Return the route id of `network`, or `None` for `sora-taira`.
 #[must_use]
 pub const fn route_id_for(network: SccpNetworkV1) -> Option<&'static str> {
@@ -38,24 +54,27 @@ pub const fn route_id_for(network: SccpNetworkV1) -> Option<&'static str> {
         SccpNetworkV1::TonMainnet => Some(SCCP_ROUTE_ID_TAIRA_TON_XOR_V1),
         SccpNetworkV1::TonTestnet => Some(SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1),
         SccpNetworkV1::TonTestnetKusd => Some(SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1),
+        SccpNetworkV1::SolanaMainnet => Some(SCCP_ROUTE_ID_TAIRA_SOL_XOR_V1),
     }
 }
 
 /// The external profiles, each with one route, in registry order (§2.3, §4.14.1).
-pub const SCCP_ROUTE_NETWORKS_V1: [SccpNetworkV1; 5] = [
+pub const SCCP_ROUTE_NETWORKS_V1: [SccpNetworkV1; 6] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
     SccpNetworkV1::TonTestnet,
     SccpNetworkV1::TonTestnetKusd,
+    SccpNetworkV1::SolanaMainnet,
 ];
 
 /// The external chains, each with one light client, in registry order (§4.13).
-pub const SCCP_SOURCE_CHAINS_V1: [SccpNetworkV1; 4] = [
+pub const SCCP_SOURCE_CHAINS_V1: [SccpNetworkV1; 5] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
     SccpNetworkV1::TonTestnet,
+    SccpNetworkV1::SolanaMainnet,
 ];
 
 /// Activation state of one route revision (§4.14.2).
@@ -135,7 +154,7 @@ impl SccpRouteActivationV1 {
 /// One route revision (§4.14.1).
 ///
 /// Decoding these fields does not authorize registration: Core must enforce the complete
-/// native pin, destination deployment and launch-gate checks (§4.14.3 P0–P5).
+/// native pin, destination deployment and launch-gate checks (§4.14.3 P0–P6).
 #[derive(
     Debug,
     Clone,
@@ -404,6 +423,7 @@ mod tests {
                 SccpNetworkV1::TonMainnet,
                 SccpNetworkV1::TonTestnet,
                 SccpNetworkV1::TonTestnetKusd,
+                SccpNetworkV1::SolanaMainnet,
             ]
         );
         assert_eq!(
@@ -428,7 +448,8 @@ mod tests {
                 "taira_bsc_xor",
                 "taira_ton_xor",
                 "taira_ton_testnet_xor",
-                "taira_ton_testnet_kusd"
+                "taira_ton_testnet_kusd",
+                "taira_sol_xor",
             ]
         );
     }

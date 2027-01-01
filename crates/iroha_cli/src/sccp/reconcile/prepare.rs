@@ -198,6 +198,8 @@ fn read_rotation_proof(
             );
             (None, None)
         }
+        // The signed record is the checkpoint itself: no log or stored row precedes it.
+        SccpSourceProofV1::Solana(_) => (None, None),
     };
     if let Some(selector) = event {
         ensure!(
@@ -377,7 +379,7 @@ impl Run for ProveRotationArgs {
             proof,
             backfills: Vec::new(),
         };
-        let verified = view.replay().verify_evidence(
+        let verified = view.replay()?.verify_evidence(
             &evidence,
             original.source_verification_time_ms(wall_clock_ms()),
         )?;

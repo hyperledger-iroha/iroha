@@ -16,6 +16,7 @@ use iroha_data_model::{
 };
 use iroha_sccp::{
     light_client::{
+        SccpVerifierWorkV1,
         ethereum::{
             EthereumAncestryV1, EthereumEventSelectorV1, EthereumLogRefV1, EthereumProofAnchorV1,
             EthereumSourceProofV1,
@@ -32,8 +33,8 @@ use iroha_sccp::{
 pub(crate) const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const PERIOD: u64 = 1_868;
 
-/// A chain with an installed Ethereum light client, one genuine advance of it and a claim whose
-/// proof needs that advance.
+/// A chain whose Ethereum light client is one period behind, and a self-claim that proves a
+/// transfer to `key` after the advance that catches the client up.
 pub(crate) struct Fixture {
     pub(crate) chain: CertifiedTestChain,
     pub(crate) key: KeyPair,
@@ -142,6 +143,35 @@ pub(crate) fn fixture() -> Fixture {
     }
 }
 
+/// Record each frame and refuse work beyond a fixed allowance.
+#[derive(Default)]
+struct RecordingIngress {
+    allowed: usize,
+    seen: Vec<SccpVerifierWorkV1>,
+    limits: Option<SccpAdmissionKeysV1>,
+}
+impl LightClientIngress for RecordingIngress {
+    fn claim(&mut self, keys: &SccpAdmissionKeysV1) -> Result<(), SccpAdmissionRejectV1> {
+        assert!(
+            self.seen.is_empty(),
+            "pending limits come before any proof work"
+        );
+        assert!(self.limits.replace(keys.clone()).is_none());
+        Ok(())
+    }
+    fn verify(&mut self, work: &SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1> {
+        assert!(self.limits.is_some());
+        if self.seen.len() == self.allowed {
+            return Err(reject("no allowance"));
+        }
+        self.seen.push(*work);
+        Ok(())
+    }
+    fn unused(&mut self) {
+        unreachable!("the fixture has enough memory")
+    }
+}
+
 #[test]
 fn signed_bundle_uses_original_overlay_and_checks_each_advance_cas() {
     let fixture = fixture();
@@ -165,6 +195,45 @@ fn signed_bundle_uses_original_overlay_and_checks_each_advance_cas() {
         .class,
         SccpExemptClassV1::SelfClaim
     );
+    // The gate sees the advance and the proof in turn, each before its signatures are checked.
+    let bundle = fixture.chain.sign(
+        &fixture.key,
+        [
+            fixture.advance.clone().into(),
+            fixture.submit.clone().into(),
+        ],
+        fixture.now,
+    );
+    let gated = |allowed: usize| {
+        let mut ingress = RecordingIngress {
+            allowed,
+            ..RecordingIngress::default()
+        };
+        let result =
+            super::super::admission::classify_from(view.world(), &view, 2, &bundle, &mut ingress);
+        if let Ok(admitted) = &result {
+            assert_eq!(
+                *admitted, ingress.limits,
+                "the same limits that the gate saw"
+            );
+        }
+        (ingress.seen, result)
+    };
+    let (seen, result) = gated(2);
+    assert!(result.is_ok());
+    assert_eq!(
+        seen.iter().map(|work| work.proofs).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(
+        seen.iter()
+            .all(|work| work.ethereum_light_client_updates > 0)
+    );
+    for allowed in [0, 1] {
+        let (seen, result) = gated(allowed);
+        assert_eq!(seen.len(), allowed);
+        assert_eq!(result.unwrap_err().reason, "no allowance");
+    }
     let mut stale = fixture.advance.clone();
     stale.expected_state_hash = Some([0xff; 32]);
     let stale_result = classify(vec![stale.into(), fixture.submit.clone().into()]);

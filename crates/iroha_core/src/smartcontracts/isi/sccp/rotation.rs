@@ -326,6 +326,9 @@ mod tests {
                 );
             }
             SccpDeploymentV1::Evm(evm) => evm.address,
+            SccpDeploymentV1::Solana(_) => {
+                unreachable!("attested rotations are tested with their committee")
+            }
         };
         let logs = rotation_logs(emitter, &pin, id);
         let (receipts_root, receipt_proof) = receipt_root_and_proof(&[successful_receipt(logs)], 0);

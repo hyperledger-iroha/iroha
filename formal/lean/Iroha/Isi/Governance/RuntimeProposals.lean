@@ -285,7 +285,8 @@ variable {R : Type}
 def permission : Perm := ⟨"CanProposeSccpRouteGovernance", []⟩
 
 /-- Only a route registration reserves a destination word. Only releasing stranded funds may
-register a recipient or move escrow and its settlement charges. Client changes project every
+register a recipient or move escrow and its settlement charges. The first profile of an attested
+network registers the escrow account of its route. Client changes project every
 action with a LightClient subject, and attestations project their deployment's source network.
 The remaining table actions include quarantine. Payloads bind the other action fields. -/
 inductive Action where
@@ -332,6 +333,8 @@ structure Env where
   operatorCertificate : AccountId → Nat → Nat → Nat
   timestampMs : Nat
   tableAction : Binding → Action → Nat → Ledger → Option Nat
+  /-- The escrow that a client change opens over these tables: `escrow::open_attested_route`. -/
+  opensRoute : (network payload tables : Nat) → Option AccountId
   release : Binding → Nat → Nat → Ledger → Option (Nat × List ValueEffect)
   capture : Nat → Ledger → Option Nat
   balanced : Nat → Nat → Ledger → Bool
@@ -375,6 +378,8 @@ def runActions (e : Env) (b : Binding) :
   | action :: rest, t, l => do
     let (next, ops) ← match action with
       | .releaseStranded payload => e.release b payload t l
+      | .changeClient n payload => (e.tableAction b action t l).map fun m =>
+          (m, (e.opensRoute n payload t).toList.map .register)
       | _ => (e.tableAction b action t l).map fun n => (n, [])
     let nextLedger ← (replay (ops.map ValueEffect.event) l).toOption
     let (last, finalLedger, later) ← runActions e b rest next nextLedger
@@ -492,7 +497,8 @@ theorem within (e : Env) (a : AccountId) (i : Input) :
     | ok pair => exact commit_within _ pair.2
   · trivial
 
-/-- A release can register a recipient and transfer escrow, preserving every asset's supply. -/
+/-- A release can register a recipient and transfer escrow, and a client change can open an
+escrow. Both preserve every asset's supply. -/
 theorem supply_kept {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok ((), w')) :
     w'.ledger.supply = w.ledger.supply := by
   obtain ⟨_, _, ops, _, _, hr, rfl⟩ := (ok_iff ..).1 h
@@ -528,6 +534,10 @@ isi "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn reviewed_reconciliation(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn require_attempt_hold(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance/registration.rs::pub(super) fn validate_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn ensure_route_asset(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn open_attested_route(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn release_stranded(",
     "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn shared_rejection_in("]

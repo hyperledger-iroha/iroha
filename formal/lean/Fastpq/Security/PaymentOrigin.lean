@@ -12,7 +12,7 @@ committed carrier or signed execution identity. -/
 
 -- Rust: crates/iroha_core/src/block.rs::fn validate_static_state_dependent<'policy, 'block>(
 -- Rust: crates/iroha_core/src/block.rs::fn committed_transaction_heights<'b>(
--- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot(
+-- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot<
 -- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn membership_at_cut<Q>(
 -- Rust: crates/iroha_core/src/state/storage_transactions.rs::impl TransactionsReadOnly for TransactionsView<'_> {
 -- Rust: crates/iroha_core/src/tx.rs::fn from_entrypoint_hash(

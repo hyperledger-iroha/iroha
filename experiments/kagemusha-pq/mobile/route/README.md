@@ -84,24 +84,27 @@ conjugacy classes, with G(t) nonzero.
 t G(t) X(t) − U(t) − t^(n+1) V(t) = t^n y − L(t) − t^(n+1) R(t)
 ```
 
-The source commitment is a SHA-384 digest of the 15-byte domain
-`KP/GAP/SOURCE/1`, eight little-endian u64 words carrying the inner
-digest in 48-bit limbs and eight canonical little-endian u64 pad words.
-[The two-block circuit](source.rs) uses [two custom gates](sha_gates.rs)
-and the same pad targets in all three equations. In the stable build
-the two slots cost 6,526 and 6,528 gates for this check, including
-input and output constraints. The inner input to the wrapper is now a hiding commitment
-to the SHA-384 digest of the salted strided encoding. The late commitment
+The outer SHA-384 input begins with the seven bytes `KP/RM/1`. It
+continues with eight 48-bit limbs of the hiding source seal, eight
+pad words and 29 fresh words for the masked remainders. Encode every
+word as a canonical little-endian u64. With the 17 padding and length
+bytes this fills exactly three blocks. The [circuit](source.rs) uses
+[two custom gates](sha_gates.rs) and the same pads in all three
+equations. Each slot costs 7,829 gates for this check, including input
+and output constraints. The inner seal covers the SHA-384 digest of
+the salted strided encoding. The late commitment
 hides another SHA-384 digest. That digest covers
 `KP/ROUTE/MASKED-UV/1`, a fresh 32-byte salt, n as a little-endian u64,
 then U followed by V in canonical extension coordinates.
 
-The challenge transcript under `KP/ROUTE/MASKED-PAIR/1` absorbs all 183
-public words, the early digest, r, y and the late digest in that order.
+The challenge transcript under `KP/ROUTE/TILED-IMAGE/1` absorbs all 183
+public words, the early digest, r, y, the late digest and the 28-word
+public seed in that order.
 For each point the circuit derives 20 repeated squares starting with t,
 two multipliers, eight pad weights, the public target and the adjusted
 target. The route study uses bounded sampling of canonical field words
-from fresh OS randomness for all five groups of masks and salts.
+from fresh OS randomness for masks and routing salts. The public seed
+reuses two visible masked rows. It contributes no new challenge entropy.
 
 ## Hiding the two digests
 
@@ -158,16 +161,17 @@ Each remainder is a cubic over E. In each active slot the circuit
 checks the displayed equation at u, v and τ with the same three
 remainders and the same pads. The quartic equation uses two quadratic
 coordinates. An inactive slot forces all twelve remainder coefficients
-to zero. The 192 bytes per slot are private witness values. They never
-enter a request or serve as an opening. The test keeps them with the
-parent capture and clears their owning arrays on drop. This does not
-guarantee erasure of temporary copies.
+to zero. [The slot](inverse.rs) reconstructs the private coefficients
+from the masked packet, the pads and the offset coins. It takes no
+additional private remainder words. The host uses the raw cubics only
+for correspondence checks during construction. It clears their owning
+arrays on drop. This does not guarantee erasure of temporary copies.
 
-The projection mixes under `KP/PUBLIC-QUARTIC/1` include a block of 232
+The projection mixes under `KP/PUBLIC-TILED/1` include a block of 256
 base words per active slot. The eight late digest limbs and the original
 128 words are followed by λ, twenty powers, τ^(n+1), τG(τ) and τ^n y,
-in four base coordinates each. Inactive outputs are zero. Neither the
-pads nor the adjusted targets are sent.
+in four base coordinates each. The 24 public packet words come last.
+Inactive outputs are zero. The pads and adjusted targets stay private.
 
 [An independent contraction](verify.rs) checks the same equation on
 the conceptual table [L − U, R − V, X, 0] with 22 monomial axes.
@@ -181,17 +185,70 @@ the corresponding remainder.
 diagonal, evaluate both equations by Horner's rule, sum the two triangles
 of the product independently and recover all eight cubic coefficients.
 It compares each remainder with its full vector at both endpoints.
-Together the host checks all nine individual evaluations. The circuit
-checks the outer digest, constructs the queries and enforces three
-combined equations. It still needs a hiding opening that binds each
-remainder to its vector under the inner and late digests, including
-the support and encoding rules. A recipient has no private capture.
+Together the host checks all nine individual evaluations.
+
+## Masked packet for twelve coefficients
+
+[The packet](image.rs) uses arithmetic in E[T]/M for a fixed query.
+Use the same letters X, U, V for the three private remainders. Put
+a = T G(T) and c = T^(n+1) in this algebra. Split the 29 fresh base
+words committed in the source wrapper into A[16] and B[13].
+Reconstruct s from the first two rounds of the public tape. For
+0 ≤ i < 28 use round ⌊i/14⌋, coefficient ⌊i/2⌋ mod 7, limb i mod 2.
+This skips the two forced zeros. Both slots connect directly to those
+transcript targets. Reabsorb s after the product seal and before u, v
+and λ. The [count](formal/README.md#masked-packet) requires a separate
+argument about the joint distribution of the two seals and this prefix.
+
+```text
+d[i] = A[i] + Σ_{j=0}^{12} B[j] s[i+j]   (0 ≤ i < 16)
+Zx = X + dx
+Zv = V − R + dv
+Zu = U − L + a dx − c dv
+```
+
+Pack d into dx then dv, each four extension coefficients, low limb
+first. Send Zx, Zu and Zv in that order. The 192 coefficient bytes
+contain only translated remainders. The third translation
+does not use y. Substitution gives the exact identity
+
+```text
+a Zx − Zu − c Zv − Tⁿ y = a X − (U − L) − c (V − R) − Tⁿ y.
+```
+
+The independent reader checks the left side at u, v and τ using
+the original exponents. Each active parent also checks the private
+right side and the two free translations using 208 multiply-adds.
+A cubic over E is determined by these points since the conjugate of
+τ supplies the fourth root. Hence the third translation follows.
+The inactive slot sets every packet word and private coin to zero.
+
+For recovery, form the free translations by columns and evaluate
+a dx − c dv at the three sites using the existing query multipliers.
+Let ℓ be the line through the two endpoint values and put
+g(T) = (T − u)(T − v). Subtract ℓ(τ) from the tower value and divide
+by g(τ) using its conjugate. Write the result as k₀ + k₁τ by dividing
+its high limb by b and correcting the constant. The translation is
+ℓ + g(k₀ + k₁T). This uses checked inverses for v − u, the norm of
+g(τ) and b. Remove the translations and restore L and R. Separate
+forward checks still compute the offsets by rows and evaluate all six
+equations. In addition to the parent transcript, an active slot still
+requires eight private 48-bit limbs, eight pad words and 29 offset
+words. A recipient cannot obtain these from the packet.
+
+This verifies a relation between cubics. The public equations alone
+do not certify the translations or correspondence to X, U and V under
+the two seals. Even the parent circuit has no proof of the inner
+hashes, source encoding, product supports or reduction of the long
+vectors. The private capture is available only to the host test.
+The [conditional hiding bounds](formal/README.md#masked-packet) apply
+to a specified public view. No packet can authorize a transfer.
 
 ## Computing all three remainders from the early source
 
 The [source view](support.rs) takes the number of private classes from
-the fixed layout. It checks the omitted suffix for zero. Its 434,019
-base words comprise 433,563 private classes, 346 outer masks, 92 labels
+the fixed layout. It checks the omitted suffix for zero. Its 485,439
+base words comprise 484,983 private classes, 346 outer masks, 92 labels
 and 18 free words. Occupancy never depends on the values in a witness.
 The two ordinary anchor words land at physical positions 983,778 and
 983,779. Each label with anchor k contributes its own weight minus the
@@ -217,15 +274,70 @@ H = q Gₘ B + q Hₐ + r Hᵦ
 The cross term w(q T A Gₘ + r T B Gₘ) supplies the middle coefficient.
 The other terms have degrees strictly below 2m or strictly above 2m.
 No coordinate is inverted. Add L to D and R to H at the root. The
-circuit uses the resulting 12 private extension words. The test compares
-every one to independent long division of X, U and V. Only the direct
-calculation skips the materialized late vectors. The full prover still
-constructs and hashes both vectors before deriving the evaluation points.
+host compares every coefficient with independent long division of X,
+U and V. The direct and tiled calculations avoid materializing the
+late vectors. The full prover still constructs and hashes both vectors
+before deriving the evaluation points.
 
 The public multiplication tables hold 15,680 bytes. Each live input
 chunk holds 1,024 base words. Only chunks that consist entirely of
 fixed padding are skipped. These are local array sizes, excluding
 recursion, worker stacks, the dense reference checks and the wallet.
+
+## A query on the source and offsets together
+
+[The tiled calculation](tiled.rs) uses the physical 1,024 × 1,024
+matrix of X. Index weights wₖ in ordinary multilinear order, so
+G has the reversed weights. Work in E[T]/M. Define h₀ = 0 and
+hₖ₊₁ = T hₖ + wₖ. Then hₙ = G. The strict high quotient H of
+T X G has remainder Σₖ Xₖ hₖ. For d = 1,024 and w[id+j] = p[i] q[j],
+
+```text
+h[id+j]     = T^j h[id] + p[i] h_low[j]
+h[(i+1)d]   = T^d h[id] + p[i] h_low[d]
+V           = R + H
+U           = L + T G X − T^n y − T^(n+1) H
+```
+
+Here h_low uses the q weights. The two tables store powers, prefix
+weights and a middle weight in 294,912 bytes of array payload. Each
+worker contracts a 1,024-word chunk. The layout alone decides which
+chunks can be skipped. The final sum uses exact field addition.
+
+[The scalar calculation](scalar.rs) independently builds four pairs of
+vectors over K for one combination of the seven terms in order
+
+```text
+y, Zx(u), Zv(u), Zx(v), Zv(v), Zx(τ), Zv(τ).
+```
+
+Weight them by successive powers of ρ starting at one. For each site
+z let α and β denote its two powers. The three right vectors are zʲ,
+with left vectors α z^(id) + β h[id](z). The fourth left vector is pᵢ.
+Its right vector is qⱼ + Σ_z β h_low[j](z). This rank bound applies
+to one combination over K on the physical matrix. The source map
+transposes these weights onto 485,439 compact coordinates, including
+each subtraction at an anchor.
+
+For coefficient k of dx and dv the low-limb weights are Σ_z α zᵏ
+and Σ_z β zᵏ respectively. Multiply each by ω for its high limb.
+In order these give the 16 weights cᵢ on A. Append the 13 weights
+Σᵢ cᵢ s[i+j] on B. This gives one public linear functional over
+485,468 base words for each ρ. The graph checks the source
+width by itself. The scalar test checks the combined width against
+2¹⁹ after adding the offset coordinates. The two four-column tables
+and 29 offset weights take 263,072 bytes per scalar, excluding scratch.
+The private check runs for ρ = Z + i with i from 0 to 6. Each
+polynomial has degree at most six, so agreement for the same source
+at all seven scalars determines every term. The public equations then
+fix Zu. No security is assigned to the deterministic scalars.
+
+The child reader rebuilds the maps, tables, offset weights and targets
+from its own fixed layout and the frame. It compares their fingerprint
+through the test harness. Only the prover computes the seven dot
+products. A public opening would still have to prove their values for
+one committed source and its committed offsets and enforce the product
+and degree constraints. The fingerprint carries no evidence of these.
 
 ## One linear equation per parent
 
@@ -251,9 +363,9 @@ the two sealed inputs. Recomputing these SHA-384 digests in each parent
 with [the current compression circuit](source.rs) would need 65,537
 source blocks and 262,145 product blocks per parent. Each block has
 64 expansion sums, 160 round sums and eight feed-forward sums. A regular
-sum takes 11 sigma gates and three limb gates. A feed-forward sum takes
-three limb gates. At 3,160 gates per block, compression alone would
-require 2,070,950,240 gates across the two slots. This count applies to
+sum takes eight sigma gates and three limb gates. A feed-forward sum takes
+three limb gates. At 2,488 gates per block, compression alone would
+require 1,630,545,632 gates across the two slots. This count applies to
 direct expansion with these gates only.
 
 ## Joint masking at fixed points
@@ -276,7 +388,7 @@ For fixed accepted points and fixed unmasked data, the eight independent
 uniform pad words make the three **combined** masked sides jointly
 uniform in E² × K. The same conclusion applies separately to the
 adjusted targets. It excludes their simultaneous release, individual
-vectors, seals and adaptive query selection. No response is released.
+vectors, seals and adaptive query selection. Neither raw side is published.
 
 ## Masking the individual evaluations
 
@@ -369,15 +481,16 @@ key or individual reads.
 | Terminal point reduction | 624 |
 | Masked U and V seal | 48 |
 | Two sets of six coordinates | 192 |
-| **Total before the private opening** | **3,552** |
+| Subtotal before the masked packet | 3,552 |
+| Three masked cubics | 192 |
+| **Total inlined** | **3,744** |
 
-The diagnostic request additionally carries the 1,240-byte statement
-and its own framing. The 29-head length model leaves exactly 498 bytes
-inside the 5,120-byte monetary limit when these fields are inlined.
-The modeled standalone proof uses 4,622 bytes before the opening.
-Adding 499 would exceed the limit. No opening bytes are emitted.
-The 4,844-byte request is a separate diagnostic, including 52 bytes
-of framing. It cannot authorize a payment.
+The diagnostic adds the 1,240-byte statement and 52 bytes of framing.
+It occupies 5,036 bytes. Its layout is `TiledImageRequestV1` with
+the compact Norito flags and an exact 4,984-byte body. The 29-head
+standalone model uses 4,622 bytes before the packet and 4,814 after,
+leaving 306 of the original 498 bytes for authentication. This model
+counts no missing proof and is not an emitted monetary record.
 
 [The formal results](formal/README.md) cover the conditional interactive
 routing calculation, selector alignment, the direct product identity,
@@ -391,24 +504,36 @@ with both private opening verifiers present.
 
 ## Reproduction checks
 
-The three-leg test uses 23,870 pre-finalization gates and 25,344 aligned
+Only the test relation routes 49 of the 53 wires. Each sigma gate
+checks 48 inputs, two flags, exclusivity and the sum of two bytes.
+The next gate combines three nine-bit results at shifts 0, 8 and 16.
+The auxiliary builder uses a separate domain and four arity-eight
+folds. Its 22 queries expose 1,606 terms for the blinding calculation,
+which reserves 4,828 rows. It retains the same expansion rate,
+grinding and zero-knowledge policy. The wallet suite stays unchanged.
+
+
+The three-leg test uses 26,025 pre-finalization gates and 27,392 aligned
 rows in the reduction. Alignment repeats constraints only in the public
 plan. The builder adds no-op rows, blinding and padding separately and
 checks an exact final degree of 32,768. The stable plan has ten gate
-families, 433,563 private classes before zero padding and 1,062,093
+families, 484,983 private classes before zero padding and 1,315,205
 nonzero routing entries. The 183 public words include both complete
-carries. The auxiliary FRI proof takes 131,586 bytes and stays local.
+carries. The auxiliary FRI proof takes 139,064 bytes and stays local.
 Neither the unused rows nor the auxiliary proof count as an opening.
 
-The test checks the 4,844-byte canonical request on all 11 steps,
+The test checks the 5,036-byte canonical request on all 11 steps,
 including three Receives. It checks 21 changes per batch per Receive.
 The routing timer includes these negative checks. Each Receive
 uses two distinct active parents. The log field `private_tensor_reads`
 counts the four original reads. The `quartic_circuit` line counts all
-six equations and 24 private extension words for the two slots.
-The `middle_fold` line checks the 12 private coefficients against
-the dense reference for the current step. The `joint_form` line reports
-the eight base coordinates for the full linear check. Both are private
+six private and six public equations and 24 recovered coefficients
+across both slots. At each step the reader tests changes to 24 packet
+words and 28 prefix words, including a noncanonical encoding of each.
+The prover changes each of 29 offset words independently.
+The `middle_fold`, `tiled_input` and `compact_scalar` lines check
+the private input by three methods. The `joint_form` line reports
+the eight base coordinates for the full linear check. These are private
 prover checks. The separate role of the ordinary verifier is unchanged.
 
 The [conditional count](formal/README.md#joint-distribution-of-the-masked-words)

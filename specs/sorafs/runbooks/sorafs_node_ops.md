@@ -249,7 +249,7 @@ descriptor/envelope request authentication, with the exact Ed25519 verifier,
 provider qualification, body bound, lifetime, skew, and replay identity
 revalidated around use; credential headers and compatibility representations
 are rejected. The deployment-owned broker executable and genuine external software signer,
-signer/store, Kubo/head, and writer/reader backends are not packaged in-tree.
+signer/store, head, and writer/reader backends are not packaged in-tree.
 The local producer retains a canonical outgoing/incoming dual-signed
 key-transition journal and bounded signed qualification archives; archive
 readback and sealed-CAS readback precede prefix pruning, while implicit rotation

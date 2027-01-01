@@ -549,6 +549,43 @@ fn borrowed_normal_wire_signature_preserves_facade_verdicts_without_owners_or_ca
 }
 
 #[test]
+fn many_ed25519_signatures_need_every_one_to_be_valid() {
+    let message = b"TON original source proof";
+    let signed: Vec<([u8; 32], [u8; 64])> = (1..=33)
+        .map(|seed| {
+            let pair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+            (
+                pair.public_key().to_bytes().1.try_into().unwrap(),
+                Signature::new(pair.private_key(), message)
+                    .payload()
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let verify = |signed: &[([u8; 32], [u8; 64])], count, message: &[u8]| {
+        verify_ed25519_signatures_borrowed(message, count, |index| {
+            signed.get(index).map(|(key, signature)| (key, signature))
+        })
+    };
+    assert!(verify(&signed, 0, message), "nothing to refuse");
+    for count in [1, 7, 8, 9, 33] {
+        assert!(verify(&signed, count, message));
+        assert!(!verify(&signed, count, b"another message"));
+    }
+    assert!(
+        !verify(&signed, 34, message),
+        "an index without a signature"
+    );
+    for index in 0..signed.len() {
+        let mut changed = signed.clone();
+        changed[index].1[40] ^= 1;
+        assert!(!verify(&changed, signed.len(), message), "{index}");
+        assert!(verify(&changed, index, message), "the ones before it");
+    }
+}
+
+#[test]
 fn raw_ed25519_admission_matches_strict_relation_without_allocations() {
     use curve25519_dalek::{constants::EIGHT_TORSION, scalar::Scalar};
     let message = b"TON original source proof";

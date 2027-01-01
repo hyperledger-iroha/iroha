@@ -3061,6 +3061,10 @@ fields {
     pub torii_da_spool_artifacts_total: int_counter_vec(&["kind", "outcome"]);
     /// Current DA spool worker queue depth.
     pub torii_da_spool_queue_depth: gauge();
+    /// Storage and paid streams that retained DA media occupies on this node, by resource.
+    pub torii_da_custody_used: gauge_vec(&["resource"]);
+    /// Configured limits of `torii_da_custody_used`, by resource.
+    pub torii_da_custody_limit: gauge_vec(&["resource"]);
     /// DA spool worker batch disk-write duration (milliseconds).
     pub torii_da_spool_batch_write_ms: histogram_with_buckets(
         vec![
@@ -3930,6 +3934,7 @@ construct {
         torii_da_pdp_bonus_micro_total torii_da_potr_bonus_micro_total torii_da_receipts_total
         torii_da_receipt_epoch torii_da_receipt_highest_sequence torii_da_chunking_seconds
         torii_da_spool_batches_total torii_da_spool_artifacts_total torii_da_spool_queue_depth
+        torii_da_custody_used torii_da_custody_limit
         torii_da_spool_batch_write_ms da_shard_cursor_events_total da_shard_cursor_height
         da_shard_cursor_lag_blocks taikai_ingest_segment_latency_ms
         taikai_ingest_live_edge_drift_ms taikai_ingest_live_edge_drift_signed_ms
@@ -4234,6 +4239,7 @@ initialize (metrics) {
         torii_da_pdp_bonus_micro_total torii_da_potr_bonus_micro_total torii_da_receipts_total
         torii_da_receipt_epoch torii_da_receipt_highest_sequence torii_da_chunking_seconds
         torii_da_spool_batches_total torii_da_spool_artifacts_total torii_da_spool_queue_depth
+        torii_da_custody_used torii_da_custody_limit
         torii_da_spool_batch_write_ms da_shard_cursor_events_total da_shard_cursor_height
         da_shard_cursor_lag_blocks taikai_ingest_segment_latency_ms
         taikai_ingest_live_edge_drift_ms taikai_ingest_live_edge_drift_signed_ms
@@ -4272,12 +4278,12 @@ epilogue {
 }
 const METRIC_CATALOG_V2: &str = include_str!("metrics/catalog_v2.tsv");
 const METRIC_CATALOG_V2_HEADER: &str = "# iroha-telemetry-metric-catalog-v2";
-const METRIC_CATALOG_V2_ROWS: usize = 664;
-const METRIC_CATALOG_V2_REGISTERED: usize = 631;
-const METRIC_CATALOG_V2_BYTES: usize = 90_848;
+const METRIC_CATALOG_V2_ROWS: usize = 666;
+const METRIC_CATALOG_V2_REGISTERED: usize = 633;
+const METRIC_CATALOG_V2_BYTES: usize = 91_101;
 #[cfg(test)]
 const METRIC_CATALOG_V2_BLAKE3: &str =
-    "3af15ed3ee9526cceaae8a4a654d43c44fbcf952a2f64c5eadb24ff5068524a6";
+    "f91723068552640495dc9926945dd7b8e5b7efeec7a25559e1f722ad6ffcbeea";
 
 #[derive(Clone, Copy)]
 struct MetricSpec {
@@ -4946,6 +4952,15 @@ impl Metrics {
     /// Set the current Torii DA spool queue depth.
     pub fn set_torii_da_spool_queue_depth(&self, depth: u64) {
         self.torii_da_spool_queue_depth.set(depth);
+    }
+    /// Set how much of one custody resource is in use, and its limit.
+    pub fn set_torii_da_custody(&self, resource: &'static str, used: u64, limit: u64) {
+        for (gauge, value) in [
+            (&self.torii_da_custody_used, used),
+            (&self.torii_da_custody_limit, limit),
+        ] {
+            gauge.with_label_values(&[resource]).set(value);
+        }
     }
     /// Update the latest DA receipt cursor retained for a lane.
     pub fn set_da_receipt_cursor(&self, lane_id: u32, epoch: u64, sequence: u64) {

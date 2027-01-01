@@ -252,14 +252,7 @@ fn minamoto_inherits_complete_da_retention_policy() {
     );
     assert_eq!(policy.overrides.len(), 3);
     for (entry, (class, hot, cold, replicas, storage, tag)) in policy.overrides.iter().zip([
-        (
-            "taikai_segment",
-            86400,
-            1_209_600,
-            5,
-            "hot",
-            "da.taikai.live",
-        ),
+        ("taikai_segment", 3600, 3600, 5, "hot", "da.taikai.live"),
         (
             "nexus_lane_sidecar",
             21600,
@@ -286,9 +279,9 @@ fn minamoto_inherits_complete_da_retention_policy() {
     assert_eq!(policy.taikai_availability.len(), 3);
     for (entry, (class, hot, cold, replicas, storage, tag)) in
         policy.taikai_availability.iter().zip([
-            ("hot", 86400, 1_209_600, 5, "hot", "da.taikai.live"),
-            ("warm", 21600, 2_592_000, 4, "warm", "da.taikai.warm"),
-            ("cold", 3600, 15_552_000, 3, "cold", "da.taikai.archive"),
+            ("hot", 3600, 3600, 5, "hot", "da.taikai.live"),
+            ("warm", 21600, 21600, 4, "warm", "da.taikai.warm"),
+            ("cold", 3600, 86400, 3, "cold", "da.taikai.archive"),
         ])
     {
         assert_eq!(entry.availability_class, class);

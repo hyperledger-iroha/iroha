@@ -120,8 +120,7 @@ impl PayloadAuthoring {
             return Err(invalid(AvailabilityError::ForeignBudget));
         }
         if self.payload.as_slice().len() != self.header.payload_len as usize
-            || crate::preimage::payload_hash(crypto, self.payload.as_slice())
-                != self.header.payload_hash
+            || self.payload.authoring_hash(crypto) != self.header.payload_hash
         {
             return Err(invalid(AvailabilityError::Digest));
         }
@@ -166,6 +165,7 @@ impl PayloadAuthoring {
                     bytes.append(hash.as_bytes()).expect("exact table backing");
                     Ok::<(), AuthoringError>(())
                 },
+                None,
             )?;
             self.header.availability_digest = content_digest(crypto, bytes.as_slice());
             self.pending = Some(bytes);

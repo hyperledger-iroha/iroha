@@ -595,6 +595,27 @@ pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<Execut
         .map(|original| ExecutionDeferral::CryptoImplementationUnavailable(original).into())
 }
 
+/// Keep a FASTPQ verifier's own resource refusal apart from its verdict on the proof.
+///
+/// Every consumer of an AXT proof uses this one rule. `None` means that the verifier completed
+/// and refused the proof, its binding or its statement, which all nodes decide alike.
+pub(crate) fn fastpq_deferral(error: &fastpq_prover::Error) -> Option<ExecutionDeferred> {
+    use fastpq_prover::Error as Proof;
+    use iroha_allocation::{ChargedBufferError, PrepaidBufferError};
+    match error {
+        Proof::LocalDecode(original) => Some(original.clone().into()),
+        Proof::AllocationAdmission(original)
+        | Proof::AllocationBacking(PrepaidBufferError::Allocation(
+            ChargedBufferError::Admission(original),
+        )) => Some(original.clone().into()),
+        Proof::LocalAllocationUnavailable { .. }
+        | Proof::AllocationBacking(_)
+        | Proof::AllocationReservation(_)
+        | Proof::AllocationForeignPool => Some(ExecutionDeferral::AllocationUnavailable.into()),
+        _ => None,
+    }
+}
+
 /// Classify an account-address parser refusal with the one Norito rule.
 ///
 /// A missing key parser, allocator refusal or limit of a live enclosing scope defers.
@@ -1226,10 +1247,58 @@ impl crate::state::StateTransaction<'_, '_> {
 pub(crate) mod forged_instruction;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ivm::error::VMError;
     use ivm_abi::error::{VmDeferral, VmTrap};
     include!("execution_attempt/json_scoped_tests.rs");
+
+    /// One real refusal of a proof decode by a budget around the verifier.
+    pub(crate) fn refused_fastpq_decode() -> fastpq_prover::Error {
+        let bytes = norito::encode_canonical(&vec!["value".to_owned()]).unwrap();
+        let exhausted =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::core::with_decode_limits_scope(exhausted, || {
+            norito::core::classify_decode_attempt(|| {
+                norito::decode_canonical::<Vec<String>>(&bytes)
+            })
+        });
+        fastpq_prover::Error::LocalDecode(refused.unwrap_err().into_local_refusal().unwrap())
+    }
+
+    #[test]
+    fn fastpq_deferral_keeps_every_local_refusal_and_no_verdict() {
+        use fastpq_prover::Error as Proof;
+        use iroha_allocation::{AllocationBudget, ChargedBufferError, PrepaidBufferError};
+        let admission = || AllocationBudget::new(0).try_reserve_bytes(1).unwrap_err();
+        let decode = super::fastpq_deferral(&refused_fastpq_decode()).unwrap();
+        assert!(decode.decode_refusal().is_some());
+        for error in [
+            Proof::AllocationAdmission(admission()),
+            Proof::AllocationBacking(PrepaidBufferError::Allocation(
+                ChargedBufferError::Admission(admission()),
+            )),
+        ] {
+            let original = super::fastpq_deferral(&error).unwrap();
+            assert_eq!(original.allocation_refusal(), Some(&admission()));
+        }
+        for error in [
+            Proof::LocalAllocationUnavailable { context: "test" },
+            Proof::AllocationForeignPool,
+        ] {
+            let original = super::fastpq_deferral(&error).unwrap();
+            assert_eq!(
+                original.reason(),
+                super::ExecutionDeferral::AllocationUnavailable
+            );
+        }
+        for verdict in [
+            Proof::CommitmentMismatch,
+            Proof::ProducerBusy,
+            Proof::Encode(norito::Error::LengthMismatch),
+        ] {
+            assert!(super::fastpq_deferral(&verdict).is_none());
+        }
+    }
 
     #[test]
     fn a_genesis_key_this_build_cannot_check_defers_and_a_refused_one_stays_invalid() {

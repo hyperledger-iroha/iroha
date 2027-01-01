@@ -15,7 +15,7 @@ path. It does not retain a retired implementation or an A/B baseline.
   header of an already sealed Data record. The body stays sealed. Both control
   measurements report operations per second.
 - `receive_credit_record/seal/B` measures canonical header encoding, allocation of the
-  single wire buffer, one plaintext copy and ChaCha20-Poly1305 sealing. Plaintext
+  single wire buffer, one plaintext copy and AES-256-GCM sealing. Plaintext
   sizes are 256 B, 4 KiB, 64 KiB, 256 KiB and 1 MiB. Keys and plaintext are prepared once.
 - `receive_credit_record/open/B` authenticates and decrypts a complete record in place.
   Each iteration seals a fresh record outside the timed interval.
@@ -78,7 +78,7 @@ To compare record ciphers at one revision, build this test once with the default
 `p2p-accel` feature and once with `--no-default-features`. Keep `--features bench`
 on both commands. Build `-p iroha_p2p` alone for the portable run so another
 workspace dependency cannot enable `iroha_crypto/p2p-accel`. Both builds use TLS
-and the same ChaCha20-Poly1305 records. Report the median paired change alongside
+and the same AES-256-GCM records. Report the median paired change alongside
 the raw rates, and keep component timings separate from subscriber goodput.
 
 The `four_peer_tls_streaming_goodput` test uses the same mesh and deliveries

@@ -72,6 +72,7 @@ tokio = { workspace = true, features = [
   "net",
   "io-util",
   "fs",
+  "signal",
 ] }
 tonic = { version = "0.14.6", default-features = false, features = [
   "server",

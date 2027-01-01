@@ -20,6 +20,7 @@ import "@wrappers/SccpConsumedBucket.gen"
 import "@wrappers/SccpTairaXorMinter.gen"
 import "@wrappers/SccpTairaXorWallet.gen"
 import "sccp-test-helpers"
+import "sccp-test-vectors.gen"
 
 fun transfer(
     env: Env,
@@ -218,7 +219,22 @@ get fun `test provide_wallet_address`() {
     expect(reply2.ownerAddress == null).toBeTrue();
 }
 
-get fun `test jetton content is on-chain name, symbol and decimals`() {
+get fun `test a transfer to the minter is refused and keeps the tokens`() {
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 1000, alice);
+    val res = transfer(env, alice, env.minter.address, 300, 0);
+    expect(res).toHaveFailedTx<AskToTransfer>({
+        to: walletOf(env, alice).address,
+        exitCode: SccpErrors.BadRecipient as int,
+    });
+    expect(res).toHaveTx({ to: alice, bounced: true });
+    expect(res).toNotHaveTx<InternalTransferStep>({});
+    expect(jettonBalanceOf(env, alice)).toEqual(1000);
+    expect(testing.isDeployed(env.minter.getWalletAddress(env.minter.address))).toBeFalse();
+}
+
+get fun `test jetton content names the token and the network that redeems it`() {
     val env = setupEnv();
     val data = env.minter.getJettonData();
     val content = data.jettonContent.load();
@@ -230,6 +246,16 @@ get fun `test jetton content is on-chain name, symbol and decimals`() {
     ).toBeTrue();
     expect(content.contentDict.mustGet("decimals".sha256()).equalTo("9".prefixWith00())).toBeTrue();
     expect(content.contentDict.exists("uri".sha256())).toBeFalse();
+    // §4.18: the `NetworkId` in the digits of its literal on Taira
+    expect(env.networkId).toEqual(VEC_NETWORK_ID);
+    expect(
+        content
+            .contentDict
+            .mustGet("description".sha256())
+            .equalTo(
+                expectedDescription("Taira test XOR", env.networkId).prefixWith00(),
+            ),
+    ).toBeTrue();
     val alice = testing.treasury("alice").address;
     expect(env.minter.getWalletAddress(alice)).toEqual(
         sccpWalletAddress(alice, env.minter.address, build("SccpTairaXorWallet")),

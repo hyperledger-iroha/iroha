@@ -1,6 +1,7 @@
 //! Signed, paid AXT contract deployment and redemption on a certified child root.
 
 use crate::{
+    fastpq::axt_redemption_argument_v1,
     manifest_signing_test_support::ManifestSigningFixture,
     state::{StateReadOnly, WorldReadOnly},
     sumeragi::test_chain::CertifiedTestChain,
@@ -241,8 +242,7 @@ impl Deployment {
     ) -> Result<(), ValidationFail> {
         let arguments = match self.program.syscall_policy() {
             ivm::SyscallPolicy::AbiV1AxtPair => {
-                let pair = AxtAnchoredSpendPairV1::from_spends(spends.try_into().unwrap()).unwrap();
-                let arguments = self.arguments(&encode_canonical_norito(&pair).unwrap());
+                let arguments = self.arguments(&axt_redemption_argument_v1(spends).unwrap());
                 // The two original complete TLVs alone exceed the public record cap.
                 let separate = spends
                     .iter()
@@ -253,7 +253,7 @@ impl Deployment {
             }
             ivm::SyscallPolicy::AbiV1 => {
                 assert_eq!(spends.len(), 1);
-                self.arguments(&Self::spend_tlv(&spends[0]))
+                self.arguments(&axt_redemption_argument_v1(spends).unwrap())
             }
             other => panic!("unexpected host policy {other:?}"),
         };

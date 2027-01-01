@@ -49,8 +49,9 @@ def gate():
     ("discover_dependency", "seen.as_mut_slice()[start..].sort_unstable();", "", False),
     ("walk_dependencies", ".chain(self.default_implementation)", "", False),
     ("walk_dependencies", "descriptor.typed_dependencies()", "descriptor.untyped_dependencies()", False),
-    ("selection_closure", "seen.as_mut_slice().sort_unstable();", "", False),
-    ("selection_closure", "push_dependency(pending, id, budget).map_err(refused)?;", "", False),
+    ("selection_closure", "self.extend_closure(lookup, &mut seen, (budget, refused))?;", "", False),
+    ("extend_closure", "ids.as_mut_slice().sort_unstable();", "", False),
+    ("extend_closure", "push_dependency(pending, id, budget).map_err(refused)?;", "", False),
     ("closure", "if closure.insert(id)", "if !closure.insert(id)", False),
 ])
 def test_observed_rule_mutation(gate, name, old, new, supported):

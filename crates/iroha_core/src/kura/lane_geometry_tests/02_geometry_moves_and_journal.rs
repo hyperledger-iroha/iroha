@@ -944,6 +944,133 @@ fn fixture_lane_marker_provisions_complete_storage_and_preserves_existing_bindin
     );
 }
 
+/// What an interrupted creation of a store can leave: three empty journals and an empty, a
+/// partial or a complete temporary commit marker.
+fn interrupted_marker_creations() -> [(&'static str, Vec<u8>); 3] {
+    let complete = first_marker_bytes();
+    [
+        ("empty", Vec::new()),
+        ("partial", complete[..complete.len() / 2].to_vec()),
+        ("complete", complete),
+    ]
+}
+/// Marker file of a store without blocks.
+fn first_marker_bytes() -> Vec<u8> {
+    norito::encode_canonical(&BlockStoreCommitMarker::new(0, None)).unwrap()
+}
+/// Path of the temporary commit marker in the block store `blocks`.
+fn marker_temporary(blocks: &Path) -> PathBuf {
+    blocks.join(format!("{COUNT_FILE_NAME}.tmp"))
+}
+/// Create the block store `blocks` up to the temporary commit marker `bytes`.
+fn interrupt_marker_creation(blocks: &Path, bytes: &[u8]) {
+    fs::create_dir_all(blocks).unwrap();
+    for name in [DATA_FILE_NAME, INDEX_FILE_NAME, HASHES_FILE_NAME] {
+        fs::write(blocks.join(name), []).unwrap();
+    }
+    fs::write(marker_temporary(blocks), bytes).unwrap();
+}
+/// Require that `blocks` holds the first marker and no temporary one.
+#[track_caller]
+fn assert_marker_creation_completed(blocks: &Path, state: &str) {
+    assert!(!marker_temporary(blocks).exists(), "{state}");
+    let marker = fs::read(blocks.join(COUNT_FILE_NAME)).unwrap();
+    assert_eq!(marker, first_marker_bytes(), "{state}");
+}
+
+#[test]
+fn interrupted_marker_creation_never_blocks_the_next_canonical_start() {
+    let initial = RuntimeLaneConfig::from_catalog(&configured_primary_catalog("marker-temporary"));
+    for (state, bytes) in interrupted_marker_creations() {
+        let temp = TempDir::new().expect("temporary directory");
+        let root = temp.path().join("kura");
+        // The first start publishes its catalog baseline before it creates the block store.
+        drop(open_kura(&root, &initial));
+        let blocks = Kura::canonical_storage_path(&root);
+        fs::remove_file(blocks.join(COUNT_FILE_NAME)).unwrap();
+        interrupt_marker_creation(&blocks, &bytes);
+
+        Kura::preflight_canonical_storage(&root).expect(state);
+        assert_eq!(
+            fs::read(marker_temporary(&blocks)).unwrap(),
+            bytes,
+            "the preflight changes nothing"
+        );
+        let kura = open_kura(&root, &initial);
+        assert_eq!(kura.exact_durable_blocks_count().expect(state), 0);
+        assert_marker_creation_completed(&blocks, state);
+        drop(kura);
+        let kura = open_kura(&root, &initial);
+        assert_eq!(kura.exact_durable_blocks_count().expect(state), 0);
+    }
+}
+
+#[test]
+fn unsafe_marker_temporary_is_refused_before_a_store_is_opened() {
+    let initial = RuntimeLaneConfig::from_catalog(&configured_primary_catalog("marker-temporary"));
+    for linked in [false, true] {
+        let temp = TempDir::new().expect("temporary directory");
+        let root = temp.path().join("kura");
+        drop(open_kura(&root, &initial));
+        let blocks = Kura::canonical_storage_path(&root);
+        fs::remove_file(blocks.join(COUNT_FILE_NAME)).unwrap();
+        let bytes = vec![0; crate::kura::MAX_BLOCK_COMMIT_MARKER_BYTES + usize::from(!linked)];
+        interrupt_marker_creation(&blocks, &bytes);
+        let temporary = marker_temporary(&blocks);
+        if linked {
+            fs::hard_link(&temporary, temp.path().join("other-owner")).unwrap();
+        }
+        assert!(Kura::preflight_canonical_storage(&root).is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), bytes);
+        assert!(!blocks.join(COUNT_FILE_NAME).exists());
+    }
+}
+
+#[test]
+fn interrupted_marker_creation_never_blocks_lane_creation() {
+    let (initial, extended) = initial_and_extended_configs();
+    let (initial_incarnations, initial_activations) = initial_geometry();
+    let (extended_incarnations, extended_activations) = extended_geometry();
+    for (state, bytes) in interrupted_marker_creations() {
+        // Direct provisioning of one instance.
+        let temp = TempDir::new().expect("temporary directory");
+        let kura = open_kura(&temp.path().join("kura"), &initial);
+        let binding = LaneGeometryBinding::from_identity(LaneStorageIdentity {
+            network_id: geometry_fixture_network_id(),
+            lane_id: LaneId::new(7),
+            dataspace_id: ModelLaneConfig::default().dataspace_id,
+            incarnation: Hash::new(b"interrupted-marker-creation"),
+            activation_height: 1,
+        });
+        let blocks = kura.binding_blocks_path(&binding);
+        interrupt_marker_creation(&blocks, &bytes);
+        kura.provision_geometry_binding(&binding).expect(state);
+        assert_marker_creation_completed(&blocks, state);
+        kura.require_exact_empty_journal_owned_storage_at(&binding, &blocks)
+            .expect(state);
+
+        // Recovery of a journal intent whose creation of the store was interrupted.
+        let temp = TempDir::new().expect("temporary directory");
+        let kura = open_kura(&temp.path().join("kura"), &initial);
+        let operation = persist_create_intent(
+            &kura,
+            &initial,
+            &extended,
+            &initial_incarnations,
+            &extended_incarnations,
+            &initial_activations,
+            &extended_activations,
+        );
+        let blocks = kura.binding_blocks_path(&operation.created);
+        interrupt_marker_creation(&blocks, &bytes);
+        kura.recover_lane_geometry_journal(&initial, &initial_incarnations, &initial_activations)
+            .expect(state);
+        assert_marker_creation_completed(&blocks, state);
+        kura.require_complete_geometry_binding_at(&operation.created, &blocks)
+            .expect(state);
+    }
+}
+
 #[test]
 fn missing_canonical_store_cannot_reinitialize_an_anchored_chain() {
     let temp = TempDir::new().expect("temporary directory");

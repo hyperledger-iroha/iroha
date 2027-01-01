@@ -414,9 +414,11 @@ pub async fn run() -> Result<()> {
         };
         let step = session.advance(&root).await?;
         session.survives_restart(step).await?;
-        let height = ledger.height().await?;
-        shutdown_all_cleanly(&network).await?;
         if step == Step::Complete {
+            let height = ledger.height().await?;
+            // The archive reads stopped stores. Every other step leaves its validators to the
+            // single closing shutdown below, which refuses peers that have already stopped.
+            shutdown_all_cleanly(&network).await?;
             let name = format!("evidence-{height}");
             let archive = root.join(&name);
             if !archive.exists() {

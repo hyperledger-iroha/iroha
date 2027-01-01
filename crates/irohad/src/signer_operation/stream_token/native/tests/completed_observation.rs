@@ -110,8 +110,12 @@ fn completed_case() -> (
 fn apply_one_check(
     mut fixture: Fixture,
     queue: Arc<Queue>,
-) -> std::thread::JoinHandle<(Fixture, TransactionEntrypoint)> {
-    std::thread::spawn(move || {
+) -> (
+    std::thread::JoinHandle<(Fixture, TransactionEntrypoint)>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let (finished, committed) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let transaction = {
@@ -132,6 +136,8 @@ fn apply_one_check(
                     .unwrap();
                 assert!(matches!(instruction.request.action, Action::Check(_)));
                 assert!(fixture.commit_signed(signed.clone(), now_ms()));
+                // Only a pressure probe waits for this; its receiver may be gone.
+                let _ = finished.send(());
                 return (fixture, TransactionEntrypoint::External(signed));
             }
             assert!(
@@ -140,7 +146,8 @@ fn apply_one_check(
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-    })
+    });
+    (worker, committed)
 }
 
 #[test]
@@ -160,9 +167,11 @@ fn original_completed_check_and_exact_reply_survive_native_floor_capacity_refusa
             let request_before = request.encode_canonical().unwrap();
             let budget = fixture.state.ivm_execution_budget();
             let original_limit = budget.limit_bytes();
-            let worker = apply_one_check(fixture, Arc::clone(&queue));
+            let (worker, committed) = apply_one_check(fixture, Arc::clone(&queue));
             let (reply, audit) =
-                test_hooks::measure(budget.clone(), Some(point), || observer.observe(&request));
+                test_hooks::measure(budget.clone(), Some((point, committed)), || {
+                    observer.observe(&request)
+                });
             let (fixture, applied) = worker.join().unwrap();
             let reply =
                 reply.expect("same native attempt resumes after original pressure owner drops");
@@ -207,7 +216,7 @@ fn wrong_observer_floor_is_terminal_after_one_native_check_without_observation_s
     let (_directory, fixture, queue, observer, mut request) = completed_case();
     request.minimum_anchor.block_hash[0] ^= 1;
     let original = request.encode_canonical().unwrap();
-    let worker = apply_one_check(fixture, Arc::clone(&queue));
+    let (worker, _committed) = apply_one_check(fixture, Arc::clone(&queue));
     let (result, audit) =
         test_hooks::measure(observer.source.state.ivm_execution_budget(), None, || {
             observer.observe(&request)

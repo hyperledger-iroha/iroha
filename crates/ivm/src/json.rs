@@ -579,7 +579,10 @@ fn convert_state_schema(
                         }
                         let payload =
                             pointer_leaf(vm, words[0], PointerType::NoritoBytes, resolver, stats)?;
-                        let cursor = iroha_data_model::smart_contract::state_cursor::StateCursorV1::decode_frame(payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                        let cursor = ivm_abi::state_cursor::decode_cursor_frame(
+                            payload,
+                            VmTrap::DecodeError,
+                        )?;
                         if Some(cursor.key_schema_hash) != iroha_data_model::smart_contract::entrypoint::state_key_schema_hash_v1(key) {
                             return Err(VMError::Trap(VmTrap::DecodeError));
                         }

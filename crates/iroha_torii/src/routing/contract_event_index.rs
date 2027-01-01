@@ -22,6 +22,7 @@ struct Build {
     owner: Weak<CoreState>,
     target: ContractEventIndexCacheKey,
     base: Arc<ContractEventIndex>,
+    retained_bytes: usize,
     first: usize,
     next: usize,
     // Newest block first, newest emission in each block first.
@@ -37,7 +38,143 @@ fn retryable(error: &Error) -> bool {
     )
 }
 
+/// Typed payload atoms are decoded before JSON projection and can exhaust
+/// the same page allowance. Preserve the local refusal for a new attempt.
+pub(super) fn payload_error(error: ivm::value_record::EntrypointReturnDecodeError) -> Error {
+    use iroha_core::execution_attempt::ExecutionAttemptError;
+    match contract_return_attempt::classify(error) {
+        ExecutionAttemptError::Deferred(reason) => {
+            crate::canonical_history::query_attempt_error(ExecutionAttemptError::Deferred(reason))
+        }
+        ExecutionAttemptError::Rejected(error) => {
+            conversion_error(format!("committed contract emission is malformed: {error}"))
+        }
+    }
+}
+
+/// JSON projection runs inside the same cumulative decoder as the page.
+/// A page that exhausts it between two events can resume at the last whole
+/// block. Structural and per-value failures remain terminal conversion errors.
+pub(super) fn projection_error(error: norito::json::Error) -> Error {
+    use norito::core::DecodeResourceError;
+    let message = error.to_string();
+    match error.into_core_error().decode_resource_error() {
+        Some(
+            DecodeResourceError::TotalAllocationExceeded { .. }
+            | DecodeResourceError::TotalElementsExceeded { .. },
+        ) => {
+            if let Ok(Some(owner)) = HistoryProducerOwner::current_if_admitted() {
+                owner.note_owner_limit_refused();
+            }
+            history_query_error(QueryExecutionFail::CapacityLimit)
+        }
+        _ => conversion_error(message),
+    }
+}
+
 const EVENT_ROWS: &str = "retained contract events";
+
+// A process-wide index spans many independently admitted pages. Page limits
+// still bound source work and responses. Neither limit is a chain lifetime.
+const MAX_INDEX_ROWS: u64 = 65_536;
+const INDEX_BYTES: usize = 256 * 1024 * 1024;
+const EVENT_BYTES: &str = "retained contract event bytes";
+
+/// Conservative retention charges, independent of allocator layout. Charge
+/// both JSON trees, the numeric projection, index keys and postings. Arcs
+/// shared with an authenticated binding do not duplicate the record.
+struct Retention(usize);
+
+impl Retention {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_add(bytes)
+            .filter(|n| *n <= INDEX_BYTES)
+            .ok_or(Error::HistoryReadExceedsBudget {
+                resource: EVENT_BYTES,
+                required: INDEX_BYTES as u64 + 1,
+                limit: INDEX_BYTES as u64,
+            })?;
+        Ok(())
+    }
+
+    fn map_keys(&mut self, map: &Map) -> Result<()> {
+        // A singleton object still allocates a root node with spare slots.
+        if !map.is_empty() {
+            self.charge(1024)?;
+        }
+        for key in map.keys() {
+            self.charge(192usize.saturating_add(key.capacity()))?;
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, root: &Value) -> Result<()> {
+        // Walk nested values iteratively, including objects inside arrays.
+        let mut pending = vec![root];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(text) => self.charge(text.capacity())?,
+                Value::Array(values) => {
+                    self.charge(values.capacity().saturating_mul(size_of::<Value>()))?;
+                    pending.extend(values);
+                }
+                Value::Object(fields) => {
+                    self.map_keys(fields)?;
+                    pending.extend(fields.values());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, row: &ContractEventProjection) -> Result<()> {
+        // Record, binding, shared ownership, item slots and fixed postings.
+        self.charge(2048)?;
+        let binding = row.bound_scope()?;
+        for text in [
+            &row.event_id,
+            &row.block_hash_hex,
+            &row.execution_hash_hex,
+            &binding.execution_hash_hex,
+        ] {
+            self.charge(text.capacity())?;
+        }
+        for text in [&row.contract_address, &row.event_kind, &row.provenance]
+            .into_iter()
+            .chain(row.authority.iter())
+            .chain(row.participants.iter())
+            .chain(row.asset_ids.iter())
+        {
+            self.charge(160usize.saturating_add(text.capacity().saturating_mul(2)))?;
+        }
+        self.charge(
+            row.participants
+                .capacity()
+                .saturating_add(row.asset_ids.capacity())
+                .saturating_mul(size_of::<String>()),
+        )?;
+        if let ContractEmissionSource::Route(Some(route)) = &binding.scope.source {
+            self.charge(route.len().saturating_mul(64))?;
+        }
+        if let Some(payment) = &row.fee_payment {
+            let bytes =
+                norito::to_bytes(payment).map_err(|err| conversion_error(err.to_string()))?;
+            self.charge(bytes.len().saturating_mul(4))?;
+        }
+        self.value(&row.emission)?;
+        if let Some(payload) = &row.payload {
+            self.value(payload)?;
+        }
+        self.map_keys(&row.numeric_fields)?;
+        for value in row.numeric_fields.values() {
+            self.value(value)?;
+        }
+        Ok(())
+    }
+}
 
 // Page exhaustion can be resumed. A complete index cannot fit when it has
 // already reached the configured retention cap. Report only a lower bound.
@@ -76,6 +213,7 @@ impl Build {
             owner: Arc::downgrade(state),
             next: target.committed_height,
             first,
+            retained_bytes: base.retained_bytes,
             base,
             target,
             reversed: Vec::new(),
@@ -89,7 +227,7 @@ impl Build {
     }
 
     fn walk(&mut self, state: &CoreState, budget: &mut HistoryReadBudget) -> Result<()> {
-        let maximum = app_query_limits().max_fetch_size;
+        let maximum = MAX_INDEX_ROWS;
         while self.next >= self.first {
             let height = NonZeroUsize::new(self.next).ok_or_else(history_capacity_error)?;
             let block = budget.read(state, height)?;
@@ -100,6 +238,7 @@ impl Build {
                 n.saturating_add(output.result().contract_events().len())
             });
             check_index_rows(retained, additional, maximum)?;
+            let mut retention = Retention(self.retained_bytes);
             project_contract_block(
                 &block,
                 self.next,
@@ -107,9 +246,11 @@ impl Build {
                 &mut rows,
                 |block, _, _, mut row| {
                     bind_contract_event_scope(&mut row, block)?;
+                    retention.event(&row)?;
                     Ok(row)
                 },
             )?;
+            self.retained_bytes = retention.0;
             self.reversed.extend(rows.into_iter().rev());
             self.next -= 1;
         }
@@ -123,6 +264,7 @@ impl Build {
         for row in self.reversed.into_iter().rev() {
             append_contract_event_projection(&mut index, row);
         }
+        index.retained_bytes = self.retained_bytes;
         index.cache_key = self.target;
         index
     }
@@ -150,7 +292,7 @@ impl EventCache {
         if !canonical(state, key) {
             return Ok(None);
         }
-        check_index_rows(index.items.len(), 0, app_query_limits().max_fetch_size)?;
+        check_index_rows(index.items.len(), 0, MAX_INDEX_ROWS)?;
         Ok(Some(index))
     }
 
@@ -207,16 +349,16 @@ impl EventCache {
         }
         if let Err(error) = result {
             // Keep the last complete block private on a retention refusal too.
-            // An operator may raise the cap. No worker retries that refusal.
+            // No worker retries that refusal while the same prefix is retained.
             if retryable(&error)
-                || matches!(&error, Error::HistoryReadExceedsBudget { resource, .. } if *resource == EVENT_ROWS)
+                || matches!(&error, Error::HistoryReadExceedsBudget { resource, .. } if matches!(*resource, EVENT_ROWS | EVENT_BYTES))
             {
                 *pending = Some(build);
             }
             return Err(error);
         }
         let index = Arc::new(build.finish());
-        check_index_rows(index.items.len(), 0, app_query_limits().max_fetch_size)?;
+        check_index_rows(index.items.len(), 0, MAX_INDEX_ROWS)?;
         if !canonical(state, &index.cache_key) {
             return Err(conversion_error(
                 "canonical event history changed before publication".into(),
@@ -325,6 +467,119 @@ mod tests {
             }
         ));
         assert!(check_index_rows(usize::MAX, 1, 2).is_err());
+    }
+
+    #[tokio::test]
+    async fn contract_event_index_survives_more_than_one_fetch_page() {
+        let (store, _) = AdoptedTairaStore::with_history();
+        let state = store.state();
+        let key = contract_event_index_cache_key(state);
+        let cache = EventCache::default();
+        let first = HistoryProducerOwner::for_test()
+            .scope(|| cache.snapshot(state, key.clone()))
+            .unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert!(first.retained_bytes > size_of::<ContractEventRecord>());
+        let mut next = Build::new(state, key.clone(), Arc::default());
+        let mut retention = Retention(next.retained_bytes);
+        // Seed a full page of authenticated projections. The carrier walk
+        // must still admit the real emission at height five as row 501.
+        for _ in 0..500 {
+            let row = first.items[0].clone();
+            retention.event(&row).unwrap();
+            next.reversed.push(row);
+        }
+        next.retained_bytes = retention.0;
+        let mut pending = Some(next);
+        let mut budget = HistoryReadBudget::new();
+        let before = budget.work_left;
+        let full = HistoryProducerOwner::for_test()
+            .scope(|| cache.advance(state, key.clone(), &mut pending, &mut budget))
+            .unwrap();
+        assert!(budget.work_left < before);
+        assert_eq!(full.items.len(), 501);
+        assert_eq!(full.retained_bytes, retention.0 + first.retained_bytes);
+        assert_eq!(full.by_event_kind[&first.items[0].event_kind].len(), 501);
+        assert!(Arc::ptr_eq(
+            &cache.cached(state, &key).unwrap().unwrap(),
+            &full
+        ));
+        assert_eq!(first.items.len(), 1);
+    }
+
+    #[test]
+    fn contract_event_index_charges_nested_payloads_and_rejects_overflow() {
+        let mut cost = Retention(0);
+        let mut object = Map::new();
+        object.insert("data".to_owned(), Value::String("x".repeat(4096)));
+        cost.value(&Value::Array(vec![Value::Object(object)]))
+            .unwrap();
+        assert!(cost.0 >= 4096 + 1024);
+        cost.charge(INDEX_BYTES - cost.0).unwrap();
+        let error = cost.charge(usize::MAX).unwrap_err();
+        assert!(!retryable(&error));
+        assert!(matches!(
+            error,
+            Error::HistoryReadExceedsBudget {
+                resource: EVENT_BYTES,
+                ..
+            }
+        ));
+        assert_eq!(cost.0, INDEX_BYTES);
+        assert!(check_index_rows(MAX_INDEX_ROWS as usize, 1, MAX_INDEX_ROWS).is_err());
+    }
+
+    #[test]
+    fn contract_event_index_retries_deferred_payloads_but_rejects_malformed_records() {
+        use ivm::value_record::EntrypointReturnDecodeError;
+        use ivm_abi::error::VmDeferral;
+
+        let refusal = norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+            || {
+                norito::core::classify_decode_attempt(|| {
+                    norito::core::reserve_decode_allocation(11)
+                })
+            },
+        )
+        .unwrap_err()
+        .into_local_refusal()
+        .unwrap();
+        let reason = ivm::VMError::Deferred(VmDeferral::DecodeDeferred(refusal));
+        let deferred = EntrypointReturnDecodeError::ExecutionDeferred {
+            word_index: 0,
+            reason: ivm::VMError::metered(17, reason),
+        };
+        let owner = HistoryProducerOwner::for_test();
+        let error = owner.scope(|| payload_error(deferred));
+        assert!(retryable(&error));
+        assert!(matches!(
+            payload_error(EntrypointReturnDecodeError::SchemaBinding),
+            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                QueryExecutionFail::Conversion(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn contract_event_index_retries_cumulative_projection_limits_only() {
+        let owner = HistoryProducerOwner::for_test();
+        for cause in [
+            norito::core::Error::TotalAllocationExceeded {
+                attempted: 5,
+                limit: 4,
+            },
+            norito::core::Error::TotalElementsExceeded {
+                attempted: 5,
+                limit: 4,
+            },
+        ] {
+            let error =
+                owner.scope(|| projection_error(norito::json::Error::from_decode_resource(cause)));
+            assert!(retryable(&error));
+        }
+        let malformed = norito::json::parse_value("{").unwrap_err();
+        assert!(!retryable(&projection_error(malformed)));
     }
 
     fn work_for(state: &CoreState, height: usize) -> u64 {

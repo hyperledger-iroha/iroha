@@ -56,6 +56,8 @@ def Distinct (release : List Recipe) : Prop :=
 
 /-- `RECIPES`. The symbols are 1 for the private swap, 2 for SCCP risk accounting, 3 for SoraFS
 reliability and 4 for citizen referenda. The combined recipe reuses symbols 2 and 4.
+Symbol 10 represents Solana's verifier, a hook that no instruction binds. The two recipes with it
+contain the owners of the recipe without it.
 Symbol 5 represents the candidate registration binding for nomination-weighted elections.
 Symbol 6 represents the validator registration binding for commission-only terms.
 Symbols 7 and 8 are the lifecycle and native AMX implementations after projection onto
@@ -66,9 +68,11 @@ The trigger lifecycle selection publishes neither projected AXT owner. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
+   ⟨"runtime_sccp_solana_foundation_v1", 10, [2, 10]⟩,
    ⟨"runtime_sorafs_reliability_foundation_v1", 3, [3]⟩,
    ⟨"runtime_citizen_referenda_foundation_v1", 4, [4]⟩,
    ⟨"runtime_sccp_citizen_referenda_foundation_v1", 5, [2, 4]⟩,
+   ⟨"runtime_sccp_solana_citizen_referenda_foundation_v1", 11, [2, 10, 4]⟩,
    ⟨"runtime_npos_election_foundation_v1", 6, [5]⟩,
    ⟨"runtime_commission_only_foundation_v1", 7, [6]⟩,
    ⟨"runtime_axt_source_receipts_foundation_v1", 8, [7, 8]⟩,
@@ -225,8 +229,8 @@ even after acquiring both AXT receipt owners. Publishing Ironwood later or on a
 child root grants no ownership. -/
 theorem local_time_ironwood_ownership :
     let signed : Root := ⟨false, fun i => [9].contains i, []⟩
-    let withReceipts := adopt signed ⟨10, 11, [7, 8]⟩
-    let later := adopt ⟨false, fun _ => false, []⟩ ⟨10, 11, [9]⟩
+    let withReceipts := adopt signed ⟨12, 13, [7, 8]⟩
+    let later := adopt ⟨false, fun _ => false, []⟩ ⟨12, 13, [9]⟩
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
         ["runtime_local_time_ironwood_foundation_v1"] ∧
       (recipes.filter (owns recipes 0 withReceipts)).map Recipe.name =
@@ -250,6 +254,19 @@ theorem adopted_root :
     let s : Root := adopt ⟨false, fun i => [2].contains i, []⟩ ⟨2, 5, [4]⟩
     (recipes.filter (owns recipes 0 s)).map Recipe.name = ["runtime_sccp_foundation_v1"] := by
   decide
+
+/-- A root founded with Solana's verifier owns only its own recipe, also after it adopts citizen
+referenda. A root that adopts the verifier later keeps the recipe that its genesis signed. -/
+theorem solana_root :
+    let signed : Root := ⟨false, fun i => [2, 10].contains i, []⟩
+    let adopted := adopt signed ⟨10, 11, [4]⟩
+    let later := adopt ⟨false, fun i => [2].contains i, []⟩ ⟨2, 10, [10]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_sccp_solana_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 adopted)).map Recipe.name =
+        ["runtime_sccp_solana_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 later)).map Recipe.name =
+        ["runtime_sccp_foundation_v1"] := by decide
 
 /-- Why `Founded.lineage` is needed. After a change set that returns the root to its founding
 selection, the rule finds no signed recipe any more, although no parameter changed. `apply` does not

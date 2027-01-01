@@ -1232,6 +1232,201 @@ mod tests {
         ));
     }
 
+    /// An altered copy of a snapshot, the member it changes and how.
+    struct Alteration {
+        member: String,
+        change: &'static str,
+        text: String,
+    }
+
+    /// For each member of the canonical snapshot `text`, of its World, runtime and membership: one
+    /// copy per kind of scalar with one scalar changed, and one copy without the first row.
+    /// Undo images are skipped: no root binds them, and a restored node never reads them. Its
+    /// tip has a certified successor, so no block replaces it, and an election refuses a
+    /// predecessor that this process did not execute.
+    fn alterations(text: &str) -> Vec<Alteration> {
+        type Edits =
+            std::collections::BTreeMap<(String, &'static str), (std::ops::Range<usize>, String)>;
+
+        fn string_end(bytes: &[u8], start: usize) -> usize {
+            let mut at = start + 1;
+            while bytes[at] != b'"' {
+                at += if bytes[at] == b'\\' { 2 } else { 1 };
+            }
+            at + 1
+        }
+
+        /// Visit the value at `start` and return its end. Without `edits` it is only skipped.
+        fn visit<'a>(
+            text: &'a str,
+            start: usize,
+            path: &mut Vec<&'a str>,
+            mut edits: Option<&mut Edits>,
+        ) -> usize {
+            let bytes = text.as_bytes();
+            let depth = match path.first() {
+                Some(&("world" | "nexus_runtime" | "transactions" | "sccp")) => 2,
+                _ => 1,
+            };
+            let member = path
+                .iter()
+                .take(depth)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(".");
+            if matches!(bytes[start], b'{' | b'[') {
+                let object = bytes[start] == b'{';
+                let mut at = start + 1;
+                let mut first = None;
+                while !matches!(bytes[at], b'}' | b']') {
+                    if bytes[at] == b',' {
+                        at += 1;
+                    }
+                    let row = at;
+                    let mut key = "";
+                    if object {
+                        let end = string_end(bytes, at);
+                        key = &text[row + 1..end - 1];
+                        at = end + 1;
+                    }
+                    // A table or cell keeps its value in `blocks`. The transaction membership
+                    // is one level higher: its older rows are in `blocks`, its newest in
+                    // `latest_block`.
+                    let wrapper = (key == "blocks" && path.len() == depth)
+                        || (key == "latest_block" && path.as_slice() == ["transactions"]);
+                    if object && key == "revert" {
+                        at = visit(text, at, path, None);
+                    } else if object && !wrapper {
+                        path.push(key);
+                        at = visit(text, at, path, edits.as_deref_mut());
+                        path.pop();
+                    } else {
+                        at = visit(text, at, path, edits.as_deref_mut());
+                    }
+                    first.get_or_insert_with(|| row..at + usize::from(bytes[at] == b','));
+                }
+                // Children come first, so a table loses a row and not its undo image.
+                if let (Some(edits), Some(row)) = (edits, first)
+                    && path.len() == depth
+                {
+                    edits
+                        .entry((member, "first row"))
+                        .or_insert((row, String::new()));
+                }
+                return at + 1;
+            }
+            let end = if bytes[start] == b'"' {
+                string_end(bytes, start)
+            } else {
+                start
+                    + bytes[start..]
+                        .iter()
+                        .position(|byte| matches!(byte, b',' | b'}' | b']'))
+                        .expect("a scalar inside the snapshot object")
+            };
+            let raw = &text[start..end];
+            let altered = match raw {
+                "null" => None,
+                "true" => Some(("flag", "false".to_owned())),
+                "false" => Some(("flag", "true".to_owned())),
+                _ if bytes[start] == b'"' => raw
+                    .rfind(|symbol: char| symbol.is_ascii_alphanumeric())
+                    .map(|index| {
+                        let symbol = if raw.as_bytes()[index] == b'0' {
+                            "1"
+                        } else {
+                            "0"
+                        };
+                        let mut altered = raw.to_owned();
+                        altered.replace_range(index..=index, symbol);
+                        ("text", altered)
+                    }),
+                _ => raw
+                    .parse::<u128>()
+                    .ok()
+                    .map(|number| ("number", number.checked_sub(1).unwrap_or(1).to_string())),
+            };
+            if let (Some(edits), Some((kind, altered))) = (edits, altered) {
+                edits.entry((member, kind)).or_insert((start..end, altered));
+            }
+            end
+        }
+
+        let mut edits = Edits::new();
+        assert_eq!(
+            visit(text, 0, &mut Vec::new(), Some(&mut edits)),
+            text.len()
+        );
+        edits
+            .into_iter()
+            .map(|((member, change), (range, altered))| {
+                let mut text = text.to_owned();
+                text.replace_range(range, &altered);
+                Alteration {
+                    member,
+                    change,
+                    text,
+                }
+            })
+            .collect()
+    }
+
+    /// Every member of a snapshot: an altered copy is refused, by the decoder or by the
+    /// certified root, or restores exactly the original State.
+    #[test]
+    fn keyed_restore_refuses_an_altered_value_of_every_snapshot_member() {
+        // No root binds these two and nothing executes from them: the accumulator of the
+        // predecessor profile (G1-D5) and the delivery buffer, which publication leaves empty.
+        const UNBOUND: [&str; 2] = ["world.external_event_buf", "world.state_accumulator"];
+        let (chain, snapshot) = keyed_chain_with_snapshot();
+        let mut refused_by_root = std::collections::BTreeSet::new();
+        for altered in alterations(snapshot.as_json()) {
+            let Alteration {
+                member,
+                change,
+                text,
+            } = altered;
+            assert!(text != snapshot.as_json(), "{member}: {change}");
+            if UNBOUND.contains(&member.as_str()) {
+                continue;
+            }
+            let Ok(restored) = decode(&chain, &text) else {
+                continue;
+            };
+            match restored.authenticate_restored_keyed_state() {
+                Ok(authenticated) => {
+                    assert!(authenticated, "lost claim after {member}: {change}");
+                    assert!(
+                        CapturedStateSnapshot::capture(&restored).unwrap().as_json()
+                            == snapshot.as_json(),
+                        "authenticated another State after {member}: {change}"
+                    );
+                }
+                Err(WorldStateVerificationError::RestoredKeyedMismatch { height: 2, .. }) => {
+                    refused_by_root.insert(member);
+                }
+                Err(WorldStateVerificationError::Capture(_)) => {}
+                Err(other) => panic!("local failure after {member}: {change}: {other}"),
+            }
+        }
+        // Well-formed differences that only the certified root can refuse.
+        for member in [
+            "commit_topology",
+            "transactions.blocks",
+            "transactions.transactions",
+        ] {
+            assert!(
+                refused_by_root.contains(member),
+                "{member}: {refused_by_root:?}"
+            );
+        }
+        assert!(
+            refused_by_root
+                .iter()
+                .any(|member| member.starts_with("world."))
+        );
+    }
+
     #[test]
     fn keyed_restore_rechecks_retained_prefix_and_successor_after_decode() {
         use std::num::NonZeroUsize;

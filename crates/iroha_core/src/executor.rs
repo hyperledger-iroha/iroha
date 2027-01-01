@@ -4337,11 +4337,16 @@ fn resolve_raw_contract_entrypoint_for_profile(
     selector: &str,
     interface_required_message: &'static str,
     profile: ivm::IvmProfileId,
-) -> Result<ResolvedContractEntrypoint, ValidationFail> {
-    let parsed = ivm::ProgramMetadata::parse_for_profile(bytecode, profile).map_err(|err| {
-        ValidationFail::NotPermitted(format!(
-            "invalid contract artifact for contract call dispatch: {err}"
-        ))
+) -> Result<
+    ResolvedContractEntrypoint,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
+    let parsed = ivm::ProgramMetadata::parse_for_profile(bytecode, profile).map_err(|error| {
+        crate::execution_attempt::vm_attempt_error(error, |error| {
+            ValidationFail::NotPermitted(format!(
+                "invalid contract artifact for contract call dispatch: {error}"
+            ))
+        })
     })?;
     let prefix_len = parsed.prefix_len() as u64;
     let contract_interface = parsed
@@ -4512,7 +4517,10 @@ impl ContractDispatchSource<'_> {
         &self,
         selector: &str,
         interface_required_message: &'static str,
-    ) -> Result<ResolvedContractEntrypoint, ValidationFail> {
+    ) -> Result<
+        ResolvedContractEntrypoint,
+        crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+    > {
         match self {
             Self::Bytecode(bytecode, profile) => resolve_raw_contract_entrypoint_for_profile(
                 bytecode,
@@ -4520,20 +4528,27 @@ impl ContractDispatchSource<'_> {
                 interface_required_message,
                 *profile,
             ),
-            Self::Prepared(contract) => {
-                resolve_prepared_raw_contract_entrypoint(contract, selector)
-            }
+            Self::Prepared(contract) => Ok(resolve_prepared_raw_contract_entrypoint(
+                contract, selector,
+            )?),
         }
     }
-    fn is_self_describing(&self) -> bool {
+    /// Whether the artifact carries a contract interface. Bytes that do not parse carry none.
+    ///
+    /// # Errors
+    /// Returns only this node's own refusal to parse the artifact.
+    fn is_self_describing(&self) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
         match self {
             Self::Bytecode(bytecode, profile) => {
-                ivm::ProgramMetadata::parse_for_profile(bytecode, *profile)
-                    .ok()
-                    .and_then(|parsed| parsed.contract_interface)
-                    .is_some()
+                match ivm::ProgramMetadata::parse_for_profile(bytecode, *profile) {
+                    Ok(parsed) => Ok(parsed.contract_interface.is_some()),
+                    Err(error) => {
+                        crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error)
+                            .map_or(Ok(false), Err)
+                    }
+                }
             }
-            Self::Prepared(_) => true,
+            Self::Prepared(_) => Ok(true),
         }
     }
 }
@@ -5013,7 +5028,10 @@ fn parse_contract_call_execution_context_from_source(
                 entrypoint_authorization,
                 argument_schema,
             )
-        } else if source.is_self_describing() {
+        } else if source
+            .is_self_describing()
+            .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+        {
             return Err(ValidationFail::NotPermitted(
                 "self-describing contract calls require explicit contract_entrypoint metadata"
                     .to_owned(),
@@ -7815,6 +7833,13 @@ impl Executor {
                 )?;
             let lifecycle_origin =
                 state_transaction.direct_trigger_lifecycle_origin(transaction, isi, index, true);
+            state_transaction.direct_mldsa_poll_enrollment =
+                crate::governance::application_poll::mldsa::direct_enrollment(
+                    transaction,
+                    authority,
+                    isi,
+                    &state_transaction.network_id,
+                );
             let result = state_transaction.with_trigger_lifecycle_origin(
                 lifecycle_origin,
                 |state_transaction| {
@@ -7846,6 +7871,7 @@ impl Executor {
             state_transaction.current_direct_final_promotion_operation_origin = None;
             state_transaction.current_direct_musubi_pin_outbox_origin = None;
             state_transaction.direct_orderbook_ack = None;
+            state_transaction.direct_mldsa_poll_enrollment = false;
             result?;
         }
         // 4) Charge gas fees when configured and the transaction specified a gas asset.
@@ -8868,7 +8894,11 @@ impl Executor {
             }
             let summary = ivm_cache
                 .summarize_program(proved.bytecode.as_ref())
-                .map_err(|e| ValidationFail::InternalError(e.to_string()))?;
+                .map_err(|error| {
+                    state_transaction.vm_error_to_validation_fail(error, |error| {
+                        ValidationFail::InternalError(error.to_string())
+                    })
+                })?;
             let meta = summary.metadata.clone();
             validate_governed_ivm_proved_execution_policy(state_transaction, &meta)?;
             crate::pipeline::overlay::validate_contract_binding(

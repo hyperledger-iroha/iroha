@@ -154,7 +154,8 @@ def check_signature_clones(mir: str) -> None:
     Both wrappers must forward only their own field. A PQ clone shares the same
     original bytes, never the pending allocation of an untrusted frame. As for
     the other collection operations, Arc and ChargedShared cloning are trusted
-    to preserve their referents on normal return.
+    to preserve their referents on normal return. The admitted owner's digest
+    slot is cloned separately from the bytes and never supplies their value.
     """
     def check(path: str, typ: str, expected: tuple[str, ...]) -> None:
         item = method(mir, f"crates/iroha_sumeragi/src/{path}.rs", "clone", f"(_1: &{typ}) -> {typ}")
@@ -188,17 +189,19 @@ def check_signature_clones(mir: str) -> None:
         "_0 = ByteSequence::<S> { storage: move _2 }; return;",
     ))
     check("bytes/shared", "SharedBytes<D>", (
-        "_3 = &((*_1).0: bytes::shared::Owner); _4 = discriminant((*_3)); "
+        "_3 = &((*_1).0: bytes::shared::Owner<1>); _4 = discriminant((*_3)); "
         "switchInt(move _4) -> [0: bb3, 1: bb2, otherwise: bb1];",
         "unreachable;",
         "_8 = &(((*_3) as Admitted).0: iroha_allocation::ChargedShared<iroha_allocation::ChargedBuffer<u8>>); "
-        "_9 = <ChargedShared<ChargedBuffer<u8>> as Clone>::clone(copy _8) -> [return: bb5, unwind continue];",
+        "_9 = &(((*_3) as Admitted).1: [std::sync::OnceLock<types::Hash32>; 1]); "
+        "_10 = <ChargedShared<ChargedBuffer<u8>> as Clone>::clone(copy _8) -> [return: bb5, unwind continue];",
         "_5 = &(((*_3) as Untrusted).0: std::sync::Arc<std::vec::Vec<u8>>); "
         "_6 = <Arc<std::vec::Vec<u8>> as Clone>::clone(copy _5) -> [return: bb4, unwind continue];",
         "_7 = std::option::Option::<ChargedBuffer<u8>>::None; "
-        "_2 = Owner::Untrusted { source: move _6, pending: move _7 }; goto -> bb6;",
-        "_2 = Owner::Admitted(move _9); goto -> bb6;",
-        "_10 = move _2; _0 = SharedBytes::<D> { owner: move _10, domain: const ZeroSized: PhantomData<D> }; return;",
+        "_2 = Owner::<1>::Untrusted { source: move _6, pending: move _7 }; goto -> bb7;",
+        "_11 = <[OnceLock<Hash32>; 1] as Clone>::clone(copy _9) -> [return: bb6, unwind: bb8];",
+        "_2 = Owner::<1>::Admitted(move _10, move _11); goto -> bb7;",
+        "_12 = move _2; _0 = SharedBytes::<D> { owner: move _12, domain: const ZeroSized: PhantomData<D> }; return;",
     ))
 
 

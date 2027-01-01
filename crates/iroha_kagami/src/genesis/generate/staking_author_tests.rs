@@ -43,7 +43,14 @@ fn policy_resolution_uses_selected_asset_typed_custody_and_liability_profile() {
     let asset = AssetDefinitionId::parse_address_literal("61CtjvNd9T3THAR65GsMVHr82Bjc").unwrap();
     let ordinary = resolve_staking_policy(Some(&asset), false).unwrap();
     let liability = resolve_staking_policy(Some(&asset), true).unwrap();
-    let custody = iroha_config::parameters::defaults::governance::bond_escrow_account_id();
+    let custody = iroha_config::profile::protocol_custody_account(
+        iroha_config::profile::ProfileId::SoraNexusV1,
+    );
+    assert_ne!(
+        custody,
+        iroha_config::parameters::defaults::governance::bond_escrow_account_id(),
+        "stake custody must not use the published sample key"
+    );
     assert_eq!(ordinary.stake_asset_id, asset);
     assert_eq!(ordinary.stake_escrow_account_id, custody);
     assert_eq!(ordinary.slash_sink_account_id, custody);

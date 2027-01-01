@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4191,
+  "proved": 4196,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -14671,7 +14671,7 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn original_unbond_liability(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn sccp_liability_release(",
     "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn retains_nomination(",
-    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn closed_refund(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn unbond_liability_release_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(crate) fn ensure_canonical_pending_unbond(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
@@ -14686,7 +14686,7 @@
      "id": "Iroha.Isi.Finance.Staking.finalize_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.FinalizeRequest)\n  (w w' : Iroha.World Iroha.Isi.Finance.Staking.State),\n  (Iroha.Isi.Finance.Staking.finalizeUnbond a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Finance.Staking.owner w.fam x.key.fst = true ∧\n      ∃ s,\n        Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n          (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.operatorRefund s a x.key = true) ∧\n            ∃ u m out,\n              Iroha.Isi.Finance.Staking.withdrawal s w.ledger x = Except.ok u ∧\n                (Iroha.Isi.Finance.Staking.transfer Iroha.Isi.Finance.Staking.Leg.withdrawal a\n                          (Iroha.Isi.Finance.Staking.validatorKey x.key) u.src u.dst u.request.amount\n                          [x.key.snd.snd.id, x.id]).run\n                      { ledger := w.ledger, authz := w.authz, fam := s } =\n                    Except.ok ((), m) ∧\n                  Iroha.Isi.Finance.Staking.prune (Iroha.Isi.Finance.Staking.storeShare m.fam x.key u.share) =\n                      Except.ok out ∧\n                    w' = { ledger := m.ledger, authz := m.authz, fam := out }",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.FinalizeRequest)\n  (w w' : Iroha.World Iroha.Isi.Finance.Staking.State),\n  (Iroha.Isi.Finance.Staking.finalizeUnbond a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Finance.Staking.owner w.fam x.key.fst = true ∧\n      ∃ s,\n        Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n          (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.closedRefund s a x.key = true) ∧\n            ∃ u m out,\n              Iroha.Isi.Finance.Staking.withdrawal s w.ledger x = Except.ok u ∧\n                (Iroha.Isi.Finance.Staking.transfer Iroha.Isi.Finance.Staking.Leg.withdrawal a\n                          (Iroha.Isi.Finance.Staking.validatorKey x.key) u.src u.dst u.request.amount\n                          [x.key.snd.snd.id, x.id]).run\n                      { ledger := w.ledger, authz := w.authz, fam := s } =\n                    Except.ok ((), m) ∧\n                  Iroha.Isi.Finance.Staking.prune (Iroha.Isi.Finance.Staking.storeShare m.fam x.key u.share) =\n                      Except.ok out ∧\n                    w' = { ledger := m.ledger, authz := m.authz, fam := out }",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -14714,7 +14714,7 @@
      "id": "Iroha.Isi.Finance.Staking.finalize_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.FinalizeRequest)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.finalizeUnbond a x).run w = Except.ok ((), w') →\n    ∃ s,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.operatorRefund s a x.key = true)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.FinalizeRequest)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.finalizeUnbond a x).run w = Except.ok ((), w') →\n    ∃ s,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.closedRefund s a x.key = true)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -14879,7 +14879,10 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_staker_authority(",
-    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn closed_refund(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_bounded_release(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn meets_registration_minimum(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_self_floor(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_floor(",
     "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn take_bonded_lots(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn finalize_validator_lifecycle(",
@@ -14898,7 +14901,7 @@
      "id": "Iroha.Isi.Finance.Staking.schedule_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.UnbondRequest)\n  (w w' : Iroha.World Iroha.Isi.Finance.Staking.State),\n  (Iroha.Isi.Finance.Staking.scheduleUnbond a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Finance.Staking.eligibleLane w.fam x.key.fst ∧\n      ∃ s,\n        Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n          (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.operatorRefund s a x.key = true) ∧\n            ∃ c,\n              Iroha.Isi.Finance.Staking.prepareUnbond s w.ledger a x = Except.ok c ∧\n                w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Finance.Staking.scheduleAfter s x c }",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.UnbondRequest)\n  (w w' : Iroha.World Iroha.Isi.Finance.Staking.State),\n  (Iroha.Isi.Finance.Staking.scheduleUnbond a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Finance.Staking.eligibleLane w.fam x.key.fst ∧\n      ∃ s,\n        Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n          (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.closedRefund s a x.key = true) ∧\n            ∃ c,\n              Iroha.Isi.Finance.Staking.prepareUnbond s w.ledger a x = Except.ok c ∧\n                w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Finance.Staking.scheduleAfter s x c }",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -14926,7 +14929,7 @@
      "id": "Iroha.Isi.Finance.Staking.schedule_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.UnbondRequest)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.scheduleUnbond a x).run w = Except.ok ((), w') →\n    ∃ s,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.operatorRefund s a x.key = true)",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.UnbondRequest)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.scheduleUnbond a x).run w = Except.ok ((), w') →\n    ∃ s,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        (a = x.key.snd.snd ∨ Iroha.Isi.Finance.Staking.closedRefund s a x.key = true)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -16379,6 +16382,7 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_bounded_release(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_public_lane_validator_record_matches_key(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_deactivation_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn validator_eligibility_height(",
@@ -16394,7 +16398,7 @@
      "id": "Iroha.Isi.Finance.Staking.exit_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (key : Iroha.Isi.Finance.Staking.VKey) (release : Nat)\n  (w w' : Iroha.World Iroha.Isi.Finance.Staking.State),\n  (Iroha.Isi.Finance.Staking.exitValidator a key release).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Finance.Staking.eligibleLane w.fam key.fst ∧\n      a = key.snd ∧\n        w.fam.nowMs ≤ release ∧\n          ∃ v boundary out,\n            Iroha.Isi.Finance.Staking.valAt w.fam key = Except.ok v ∧\n              Iroha.Isi.Finance.Staking.eligibleHeight w.fam key.fst w.fam.height = Except.ok boundary ∧\n                Iroha.Isi.Finance.Staking.exitAfter w.fam key release v boundary = Except.ok out ∧\n                  w' = { ledger := w.ledger, authz := w.authz, fam := out }",
+     "title": "∀ (a : Iroha.AccountId) (key : Iroha.Isi.Finance.Staking.VKey) (release : Nat)\n  (w w' : Iroha.World Iroha.Isi.Finance.Staking.State),\n  (Iroha.Isi.Finance.Staking.exitValidator a key release).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Finance.Staking.eligibleLane w.fam key.fst ∧\n      a = key.snd ∧\n        w.fam.nowMs ≤ release ∧\n          ∃ money,\n            w.fam.monetary.read = Except.ok money ∧\n              release ≤ Iroha.Isi.Finance.Staking.latestRelease w.fam money ∧\n                ∃ v boundary out,\n                  Iroha.Isi.Finance.Staking.valAt w.fam key = Except.ok v ∧\n                    Iroha.Isi.Finance.Staking.eligibleHeight w.fam key.fst w.fam.height = Except.ok boundary ∧\n                      Iroha.Isi.Finance.Staking.exitAfter w.fam key release v boundary = Except.ok out ∧\n                        w' = { ledger := w.ledger, authz := w.authz, fam := out }",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -16423,6 +16427,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ (a : Iroha.AccountId) (key : Iroha.Isi.Finance.Staking.VKey) (release : Nat)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.exitValidator a key release).run w = Except.ok ((), w') → a = key.snd",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Finance.Staking.exit_release_bounded",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (key : Iroha.Isi.Finance.Staking.VKey) (release : Nat)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.exitValidator a key release).run w = Except.ok ((), w') →\n    ∃ money,\n      w.fam.monetary.read = Except.ok money ∧\n        w.fam.nowMs ≤ release ∧ release ≤ Iroha.Isi.Finance.Staking.latestRelease w.fam money",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -16536,7 +16554,7 @@
      "id": "Iroha.Isi.Witness.Staking.rebind_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, terms := __src.terms, commissionOnly := __src.commissionOnly,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
+     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, epochBlocks := __src.epochBlocks, terms := __src.terms,\n        commissionOnly := __src.commissionOnly,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -26618,6 +26636,10 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn reviewed_reconciliation(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn require_attempt_hold(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance/registration.rs::pub(super) fn validate_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn ensure_route_asset(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn open_attested_route(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn ensure_custody_account(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn release_stranded(",
     "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn shared_rejection_in("
@@ -28036,7 +28058,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Initialize.exact_profiles",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce s t : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    w.fam.escrows.sccp = some s →\n      w.fam.escrows.combined = some t →\n        have nets :=\n          Iroha.Isi.Governance.Sccp.Initialize.registrations w.fam.escrows\n            (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t));\n        w'.ledger = Iroha.Isi.Governance.Sccp.withAccounts w.ledger (List.map (fun x ↦ x.snd) nets) ∧\n          w'.fam.base.routes = Iroha.Isi.Governance.Sccp.Initialize.routes nets w.fam.base.routes",
+     "title": "∀ {P : Type} {p : Iroha.Isi.Governance.Sccp.Params} {nonce : Nat} {ids : List Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.GState P)},\n  (Iroha.Isi.Governance.Sccp.Initialize.exec p nonce).run w = Except.ok ((), w') →\n    w.fam.escrows.foundations = List.map some ids →\n      have nets :=\n        Iroha.Isi.Governance.Sccp.Initialize.registrations w.fam.escrows (decide (w.fam.escrows.selection ∈ ids));\n      w'.ledger = Iroha.Isi.Governance.Sccp.withAccounts w.ledger (List.map (fun x ↦ x.snd) nets) ∧\n        w'.fam.base.routes = Iroha.Isi.Governance.Sccp.Initialize.routes nets w.fam.base.routes",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -28152,6 +28174,7 @@
     "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn source_chain(self)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) fn returnable(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn supported_client(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn usable_in_transaction(",
     "crates/iroha_sccp/src/light_client/mod.rs::pub fn weak_subjectivity_deadline_ms_admitted<",
@@ -28232,6 +28255,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {a : Iroha.AccountId} {n r q recipient : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Record.exec e a n r q recipient).run w = Except.ok ((), w') →\n    Iroha.Isi.Governance.Sccp.enabled w.fam = true ∧\n      w.fam.degraded = 0 ∧\n        w.fam.fastTaira n = false ∧\n          w.fam.fastDestination (n, r) = false ∧\n            ∃ x,\n              Iroha.Isi.Governance.Sccp.rev w.fam n r = some x ∧\n                x.activation = Iroha.Isi.Governance.Sccp.Activation.bidirectional ∧\n                  x.destinationPaused = false ∧ x.forged = false ∧ x.quarantine = false ∧ x.liability + q ≤ x.cap",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Record.returnable",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {a : Iroha.AccountId} {n r q recipient : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  Iroha.Isi.Governance.Sccp.attested n = true →\n    (Iroha.Isi.Governance.Sccp.Record.exec e a n r q recipient).run w = Except.ok ((), w') →\n      ∃ x, Iroha.Isi.Governance.Sccp.rev w.fam n r = some x ∧ q ≤ x.cap / 10",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -28352,7 +28388,13 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn charge_self_claim_fee(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn release_allowed(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn permits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn permits_on(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn permits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) fn permits(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::fn daily_limit(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) fn unlock(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/solana_limits.rs::pub(super) const RELEASE_DELAY_MS",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn is_attested(self)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn record_release(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn discharged(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn rotate(",
@@ -28431,6 +28473,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {v : Iroha.Isi.Governance.Sccp.Wire} {a : Iroha.AccountId} {i : Nat}\n  {w : Iroha.World (Iroha.Isi.Governance.Sccp.State P)} {m : Iroha.Isi.Governance.Sccp.InRec},\n  w.fam.inbound i = some m →\n    m.status.isPending = false →\n      ∀ (w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)),\n        (Iroha.Isi.Governance.Sccp.Settle.exec e v a (Iroha.Isi.Governance.Sccp.Settle.Target.inbound i)).run w ≠\n          Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Settle.attested_limit",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {v : Iroha.Isi.Governance.Sccp.Wire} {a : Iroha.AccountId}\n  {t : Iroha.Isi.Governance.Sccp.Settle.Target} {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Settle.exec e v a t).run w = Except.ok ((), w') →\n    ∀ {n r : Nat},\n      Iroha.Isi.Governance.Sccp.attested n = true →\n        w'.fam.released (n, r) ≠ w.fam.released (n, r) →\n          ∃ x i unlock,\n            Iroha.Isi.Governance.Sccp.rev w.fam n r = some x ∧\n              w'.fam.released (n, r) ≤ x.cap / 10 ∧ w.fam.unlock i = some unlock ∧ unlock ≤ w.fam.clock",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47949,6 +48004,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn remove_asset(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn retire_definition(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn remove_asset_with_quantity_candidate(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_routes(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_unregister_asset_definition_initial("
    ],
    "obligations": [
@@ -48051,6 +48107,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.LifecycleUnregisterDefinition.sccp_route_assets_kept",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {d : Iroha.AssetDefId} {w v : Iroha.World Iroha.Isi.Registry.LifecycleRetirement.State},\n  (Iroha.Isi.Registry.LifecycleUnregisterDefinition.completed a d).run w = Except.ok ((), v) →\n    ∀ {asset : Iroha.AssetDefId}, asset ∈ w.fam.first.sccpRoutes → d ≠ asset",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Registry.LifecycleUnregisterDefinition.no_replay",
      "kind": "invariant",
      "status": "proved",
@@ -48116,6 +48186,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_retail_daily_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn remove_asset(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn retire_definition(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_routes(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_unregister_domain_initial("
    ],
    "obligations": [
@@ -48194,6 +48265,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {a : Iroha.AccountId} {d : Iroha.Isi.Registry.LifecycleDomainLabels.Domain}\n  {w v : Iroha.World Iroha.Isi.Registry.LifecycleUnregisterDomain.State},\n  (Iroha.Isi.Registry.LifecycleUnregisterDomain.completed a d).run w = Except.ok ((), v) →\n    v.ledger.account = w.ledger.account",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.LifecycleUnregisterDomain.sccp_route_assets_kept",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {d : Iroha.Isi.Registry.LifecycleDomainLabels.Domain}\n  {w v : Iroha.World Iroha.Isi.Registry.LifecycleUnregisterDomain.State},\n  (Iroha.Isi.Registry.LifecycleUnregisterDomain.completed a d).run w = Except.ok ((), v) →\n    ∀ {asset : Iroha.AssetDefId},\n      asset ∈ w.fam.world.quantity.first.sccpRoutes →\n        ¬asset ∈ (Iroha.Isi.Registry.LifecycleDomainMutation.plan w.fam.world d).fst",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -53255,9 +53340,11 @@
     "crates/iroha_core/src/state.rs::pub(crate) fn is_consensus_owned_custom_parameter(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const PRIVATE_SWAP: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_SOLANA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SORAFS_RELIABILITY: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_SOLANA_CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const AXT_SOURCE_RECEIPTS: Recipe",

@@ -1,4 +1,13 @@
 //! FASTPQ-specific transcript helpers shared across the host.
+mod axt_issuance;
+#[cfg(test)]
+pub(crate) use axt_issuance::tests::check_issuance_rules;
+pub use axt_issuance::{
+    AxtIssuanceAuthorityV1, AxtIssuanceBundleV1, AxtIssuanceErrorV1, AxtIssuanceTermsV1,
+    AxtTransferEvidenceV1, AxtUnsignedIssuanceV1, MAX_AXT_ISSUANCE_FRAME_BYTES_V1,
+    PreparedAxtIssuanceV1, VerifiedAxtIssuanceV1, axt_redemption_argument_v1,
+    encode_axt_issuance_v1, prepare_axt_issuance_v1,
+};
 pub(crate) mod finalized_source;
 pub mod lane;
 pub(crate) mod permission_context;
@@ -30,6 +39,8 @@ pub use source_context::{
     FastpqCapturedSourceRoute, FastpqCapturedTranscriptSource, FastpqSourceCaptureError,
 };
 pub(crate) use transfer_digest_plan::PreparedTransferDigests;
+#[cfg(feature = "iroha-core-tests")]
+pub(crate) use transfer_digest_plan::STAGING_DISABLED;
 #[cfg(test)]
 mod digest_backend_tests;
 #[cfg(test)]

@@ -63,6 +63,65 @@ fn empty_binding_root_still_advances_and_rechecks_the_original_read_ordinal() {
     assert!(tx.is_execution_deferred());
 }
 
+/// A pass may complete a group of transactions without a child for each.
+/// Later occurrences keep their positions, and a group can never hide a binding.
+#[test]
+fn skipped_transactions_keep_later_occurrences_and_never_hide_a_binding() {
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let bound = value(1);
+    let absent = value(2);
+    block.world.smart_contract_state.insert(
+        binding_key(&bound.asset_definition_id, &bound.account_id),
+        encode(&bound).unwrap(),
+    );
+    let pool = block
+        .world
+        .sccp_committee_generations
+        .allocation_budget()
+        .clone();
+    let original = BindingPreparations::try_new(&pool).unwrap();
+    let transactions = |block: &crate::state::StateBlock<'_>| {
+        block.world.uid_binding_run.as_ref().unwrap().transactions()
+    };
+    // The first pass opens one child for each of four transactions.
+    block.world.uid_binding_run = Some(original.run(&pool).unwrap());
+    for index in 0..4 {
+        let tx = block.transaction();
+        assert_eq!(read(&tx, &absent).unwrap(), None);
+        let reads = tx.world.uid_binding_execution.as_ref().unwrap();
+        assert!(reads.met_no_binding());
+        if index == 2 {
+            assert_eq!(read(&tx, &bound).unwrap(), Some(bound.uid));
+            assert!(!reads.met_no_binding());
+        }
+    }
+    assert_eq!(transactions(&block), 4);
+
+    // The retry groups the first two and then rejoins the retained occurrence.
+    block.world.uid_binding_run = Some(original.run(&pool).unwrap());
+    let run = block.world.uid_binding_run.as_mut().unwrap();
+    run.skip_unbound(0).unwrap();
+    assert_eq!(run.transactions(), 0);
+    run.skip_unbound(2).unwrap();
+    {
+        let tx = block.transaction();
+        assert_eq!(read(&tx, &absent).unwrap(), None);
+        assert_eq!(read(&tx, &bound).unwrap(), Some(bound.uid));
+    }
+    let run = block.world.uid_binding_run.as_mut().unwrap();
+    run.skip_unbound(1).unwrap();
+    assert_eq!(run.transactions(), 4);
+
+    // A group that covers the retained occurrence contradicts the first pass.
+    let mut run = original.run(&pool).unwrap();
+    assert!(run.skip_unbound(3).is_err());
+    // A sequence of an earlier pass has no authority over the present one.
+    let mut stale = original.run(&pool).unwrap();
+    let _current = original.run(&pool).unwrap();
+    assert!(stale.skip_unbound(1).is_err());
+}
+
 #[test]
 fn native_binding_transaction_retains_source_and_refusal_until_external_release() {
     let _retirement = crossbeam_epoch::pin();

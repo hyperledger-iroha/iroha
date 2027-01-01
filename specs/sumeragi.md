@@ -129,6 +129,7 @@ and wire definitions below describe that candidate, not a claim of release or li
    | Sumeragi kinds `0x01`–`0x05`; RS16 statements | `DST_SIG` | `SHA-256(P)`, allowlist only |
    | Consensus-key proof of possession | w3f transcript | `H("iroha:bls:pop:v1" ‖ pk)` |
    | Parliament candidate testing consent ([§12.3](parliament_private_ballot_design.md#123-shipping-under-the-live-upgrade-foundation)) | w3f transcript | `PARLIAMENT_CANDIDATE_ACTIVATION_SIGNATURE_DOMAIN_V1` followed by the canonical Norito plan. Verify four individual signatures in roster order. |
+   | SCCP attestation of a Solana record or clock value (`specs/sccp.md` §4.13.6) | w3f transcript | the statement itself, which starts with `SCCP/SOLANA/RECORD/V1` or `SCCP/SOLANA/CLOCK/V1` and names the network, the instance and the Solana cluster. An aggregate counts only with exactly `q` signers of the current committee. |
    | P2P handshake and relay digests; Torii finality attestation; block-header signatures; `SignatureOf`; genesis signature; consensus-key lifecycle certificates; private settlement; jurisdiction; BLS account controllers; SoraFS | w3f transcript (unchanged) | unchanged bytes |
 
    Only the consensus API hashes under `DST_SIG`, so no signature obtained in another context (a
@@ -1733,7 +1734,10 @@ two heights (§10.2).
 4. **Serving** (service messages at any height; driver per-peer quotas apply). A
    `SyncRequest` emits bounded `ServeBlocks`. The reply carries consecutive
    `SyncEntry { manifest, commit_qc }`, total ≤ `max_bytes` unless one entry, or an empty
-   response when absent. A `PayloadRequest { height, block_hash }` emits `ServePayload`.
+   response when absent. The driver may end it before `max_bytes`: after an entry of any
+   size, it decodes at most 1 MiB of stored blocks for further entries of one response.
+   Entries that need no decode are not limited.
+   A `PayloadRequest { height, block_hash }` emits `ServePayload`.
    The driver independently resolves the historical source, restores exact original custody,
    and serves its original manifest and derived rows. It never substitutes raw full bodies.
 5. **Wants** own fetch retries for the current proposal, recorded proposal, highest PrepareQC,
@@ -1768,7 +1772,10 @@ key, `timeout_view < v`, and no proposal recorded at `(h, v)`.
    `AvailableBody` and waits for the matching request completion; the driver owns transient
    retries. Each first-signature attempt checks the recovered source-bound owner unless a
    genuine matching PrepareQC exempts it. Never build a second proposal in that view.
-1. **Build.** At view 0 request work at `t_propose = t_enter + pace`. At every later view, if the
+1. **Build.** At view 0 request work at `t_propose` (§9.1). It only schedules the start of
+   construction: ahead of the clock floor of the block when the driver knows it, else a pace
+   after `t_enter`. The native builder still requires its applied parent, and a fresh proposal
+   still waits for its original canonical clock floor (§4.5). At every later view, if the
    TC has no PrepareQC, request fresh work immediately. Each request has a new `req` and a
    `build_timeout`; only the matching outstanding answer can be used. A nonempty
    `BuiltPayload` carries the original paid `PayloadBytes` and `ProposalAdmission` through
@@ -1778,7 +1785,9 @@ key, `timeout_view < v`, and no proposal recorded at `(h, v)`.
    announces new work, then request a new build. Remember readiness that arrives before its
    matching empty answer. At every view an eligible leader can wake immediately for work;
    consensus view timers remain independent of local queue contents. An idle chain retains
-   its committed height while timeout certificates may advance views.
+   its committed height while timeout certificates may advance views. An accepted empty or
+   oversized answer clears `t_build` (§9.1); a missed deadline keeps it, because a late
+   completion can wake a new request for the same work. This gives a late answer no authority.
 3. **Prefer certified work.** If the preceding TC carries `Q`, try the original block
    first. Fetch missing rows from its signers. On a fetch retry at least `fetch_retry`
    after entry, an eligible leader with a §7.3 witness may request fresh work while
@@ -1812,6 +1821,10 @@ key, `timeout_view < v`, and no proposal recorded at `(h, v)`.
    refusal retains the same body and owner. Persist the successful signature before broadcasting
    or accepting the proposal locally, under the existing durability barrier. A certified
    re-proposal keeps `Q`'s header unchanged and is exempt from the fresh proposal clock check.
+   The durable audit labels the unsigned reservation `reserved_proposal` and the
+   record containing the signature `proposal`. Both bind the same view and block.
+   A later reservation may advance the view. At the same view a successful signature
+   cannot become an unsigned reservation again.
 
 The leader does not wait for its own execution or parent apply to request work. A builder that
 must wait for apply supplies `PayloadReady` when work becomes includable. Retired heartbeat and
@@ -2705,8 +2718,13 @@ simulator's post-heal delays respect this, and §9.4 validates the nominal case.
 - **L6 Committed bodies are obtainable.** A node that commits without the body fetches it with
   `PayloadRequest`, which any holder answers with the original manifest and actual rows at
   any height (§6.9); ≥ `f + 1` honest members hold it
-  durably (§7.4). So `pending_apply` drains, `applied` advances, and the next configuration becomes
-  known.
+  durably (§7.4). Only the author may leave a request unanswered, and only the first of each
+  peer it streams the body to (§12.3 O6). By `F` a want has asked every signer. Among the signers
+  of a PrepareQC at least `f` honest holders are not the author. The signers of a CommitQC may
+  lack the body, so there the author can be the only honest holder asked. It answers the second
+  request, which follows at most one `fetch_retry` after `F` when only signers are asked, so with
+  such a driver `F` in the bound below is `F + fetch_retry`. So `pending_apply` drains, `applied`
+  advances, and the next configuration becomes known.
 
 **Bound (used by O-LIVE).** Assume §8.1 and that the first `f + 1` views with sufficiently
 long timers include an honest leader with a fresh or retrievable body as required by L4.
@@ -2749,10 +2767,11 @@ measured `t_retx`, because a Byzantine proxy tail can inflate the measured value
   failed view followed by a re-proposal does not record its leader (§5.2); scenarios that check
   P4 do not lock blocks without committing them.
 
-Throughput consequences (revision 3, no absence demotion). Under load the pace (§9.1) makes the
-cycle time `max(block_time, commit latency)`, so a gap above `block_time` costs throughput one for
-one. A vote-withholding member costs at most one `t_retx` per `n` heights (P2) plus `2f` vote
-messages at every hinted height; with `f` withholding members at `n = 22` the hint is on almost
+Throughput consequences (revision 3, no absence demotion). Under load the start of the build
+(§9.1) makes the cycle time `max(block_time, time from a block's creation to its application at
+the next leader)`, or `max(block_time, total)` without a clock floor, so a gap above `block_time`
+costs throughput one for one. A vote-withholding member costs at most one `t_retx` per `n`
+heights (P2) plus `2f` vote messages at every hinted height; with `f` withholding members at `n = 22` the hint is on almost
 always, set B votes at every height (105 instead of 91 messages, up to 21 instead of 14 vote
 verifications per phase at `P`), and gaps meet P1. A crashed or withholding proxy tail costs
 `2·t_retx + Δ` per turn (P3); at `n = 22` with the default `t_retx ≈ 750 ms` and one faulty member
@@ -2768,6 +2787,11 @@ turns in exchange for no absence records in headers.
   an honest node's current view at `t_g` and `k*` is as in L3 (views may fail until
   `T(L) ≥ T_req`; every leader is honest, so the first such view commits).
 - **P6** Under the F29 flood, every `Tick` is handled within `ε_tick` of `next_wakeup()`.
+  Before starting an indivisible manifest verification, the simulator checks the cost of
+  the table and all its signed rows against the next timer. If finishing would exceed
+  the tick budget, the queued message keeps its place until the timer fires or new
+  input changes the selection. After a tick, the next verification may proceed without
+  yielding again. The simulator charges the full verification cost when it runs.
 
 ### 8.3 Scenario checklist
 
@@ -2839,10 +2863,42 @@ t_view(h,v)  = anchor(h,v) + T(level(h,v))                       // view timeout
 t_retx       = clamp(3 · qc_lat_ewma, 50 ms, φ · T(level(h,v)) / 2)
 t_s1         = min(t_ready + t_retx  [no PrepareQC],  t_pqc + t_retx  [no CommitQC])  // stage 1 (§5.2)
 t_s2         = min(t_lastvote + 2 · t_retx,  anchor + φ · T(level(h,v)))   // stage 2, φ = 0.5
-t_propose    = t_enter(h,0) + pace,  pace = max(0, block_time − latency_ewma)
+t_propose    = clamp(floor(h) − lead, t_enter(h,0), t_enter(h,0) + block_time)  [floor(h) known]
+             = t_enter(h,0) + pace                                              [otherwise]
+lead         = min(block_time, longest(build_1, build_2, build_3) + block_time / 32)
+               // block_time before the first own build
+pace         = max(0, block_time − median(total_1, total_2, total_3))
 exec_budget  = min(e_max, φ · T_base / 2)                         // hint to the payload builder
 ```
-`latency_ewma` = EWMA (weight 1/8) of `t_commit(h) − t_proposal_received(h)` measured locally.
+`floor(h)` = the parent's signed creation time plus `block_time`, on this node's monotonic
+clock. The driver supplies it when it has applied the parent (`aim_proposal`, §12.1). Unless a
+later input or lane floor applies, a payload selected before `floor(h)` is signed with exactly
+that time (§4.5). A leader that starts `lead` early therefore keeps the cadence exact, and its
+block leaves at the floor. The builder encodes and hashes that payload before the floor and keeps
+it; it is lent to the core only at its time, after the same scope, parent, input and clock checks
+as every later lend (HC260, HC1122).
+
+`build_i` and `total_i` = this node's last three view-0 turns as the leader whose own proposal
+committed in view 0, newest first: from `t_build` to the signed proposal, and from `t_build` to
+the CommitQC, each capped at `block_time`. `t_build` is the first request since height entry or
+since the last reset in §6.10. Two waits are not work and move it later: a request made before
+the parent was applied counts from that apply, and a finished build that waits for `floor(h)` is
+charged no part of that wait (`exclude_build_wait`). Otherwise each early start would lengthen
+the next `lead`. The longest build plus the guard `block_time / 32` keeps ordinary variation
+ahead of the floor; one outlier leaves after three own turns. The guard and an overestimate cost
+freshness only: a transaction that arrives after the selection waits for the next block.
+
+`pace` serves an instance without such a floor, such as a routing lane (§4.5). `latency_ewma` =
+EWMA (weight 1/8, first sample initializes) of `min(block_time, t_commit − t_prop)`, sampled when
+the held proposal's block commits in its view. It stands in for each missing `total_i`, and zero
+before any sample. Nothing holds back an early block there, so `pace` has no guard.
+
+A restart clears these observations. They come from local clocks and the applied parent, never
+from a new message or setting, and grant no authority: `0 ≤ t_propose − t_enter ≤ block_time ≤
+payload_retry_interval` for every history and floor, so `P(0)`, the anchor, stage and view
+deadlines and the §8.2 progress argument are unchanged. Later views have no such delay, and an
+idle leader still builds at once on `PayloadReady`.
+
 `qc_lat_ewma` = EWMA (weight 1/8, initial 250 ms) of the time from sending an own vote to
 receiving that phase's QC, sampled for every own vote whose phase QC arrives, each sample capped
 at `2 × qc_lat_ewma` (so a persistent change, such as execution skew in set A, is learned within a
@@ -2955,9 +3011,9 @@ Pending valid payloads can progress at any view once the timeout covers their ex
 | `sync_max_bytes` (≥ `max_block_bytes` + `FRAME_OVERHEAD`) | local | 16 MiB + `FRAME_OVERHEAD` | 16 MiB + `FRAME_OVERHEAD` |
 | `max_observers` | local | 64 | 64 |
 
-View-0 timelines at n = 4, start level 0. **Under load:** the leader proposes about
-`block_time − latency_ewma` after the parent commit; stage 1/2 fire a few `t_retx` after a member
-became ready; the view times out at `t_prop + 2.0 s`. **Idle:** no block is proposed;
+View-0 timelines at n = 4, start level 0. **Under load:** the leader has its block ready about
+`block_time / 32` before its clock floor and proposes at the floor (§9.1); stage 1/2 fire a few
+`t_retx` after a member became ready; the view times out at `t_prop + 2.0 s`. **Idle:** no block is proposed;
 new work wakes the current eligible leader and timed-out views continue via timeout certificates. A crashed leader is detected at `t_enter + 5.2 s + 2.0 s`, idle or under load
 (§15.2). `T(L)` for n = 4: 2.0, 3.0, 4.5,
 6.75, 10.1, 15.2, 22.8, 30 s. Chain parameters MUST be identical on all validators (they come from
@@ -3484,6 +3540,8 @@ impl Core {
                -> Result<(Core, Vec<Action>), ConfigError>;  // applies R1–R6 (§7.4)
     pub fn handle(&mut self, now: Millis, event: Event) -> Vec<Action>;
     pub fn next_wakeup(&self) -> Millis;                   // earliest deadline; driver sends Tick
+    pub fn aim_proposal(&mut self, now: Millis, height: u64, floor: Millis);  // clock floor of the next block (§9.1)
+    pub fn exclude_build_wait(&mut self, height: u64, waited: Millis);        // a finished build only waited for it
     pub fn status(&self) -> CoreStatus;                    // read-only diagnostics (height, view, level, stage, t_retx,
                                                            //   leader and proxy tail of (h, view), high PrepareQC view, footprint)
 }
@@ -3701,6 +3759,8 @@ hash (chained on certified parents), payload builder (queue; `BuildPayload` only
 a successor request waits until Core has accepted the original parent's `BlockApplied` and its
 exact applied-parent height/view source is live; that first activation preserves the queued
 request, while later source or view withdrawal cancels its original custody;
+after each apply, and before its `BlockApplied`, the driver tells Core the clock floor of the next
+block, and a build refused before that floor is retried at the floor at the latest (§9.1);
 transactions leave the queue when a block containing them is applied; `PayloadReady{req}` at most
 once after an `EMPTY` answer to `req`; on `PayloadRejected` it quarantines only transactions that
 make a block `Invalid` on their own, §4.2), serving `ServeBlocks`/`ServePayload`/`FetchPayload`
@@ -3722,6 +3782,17 @@ Local authority or allocation refusal retains the original read source and pool,
 including across callers requesting another height or switching between metadata
 and body reads. A metadata caller joining an already-started body projection
 finishes that retained projection rather than discarding its owners.
+
+Kura keeps decoded bodies only within `kura.blocks_in_memory` and
+`kura.resident_block_bytes`. When the body of a recent append has left memory, its
+certificate answers these metadata reads, and no block is decoded. Kura keeps that
+certificate only for the exact allocation whose certificate, executed result and
+proposal the append validator checked before the durable write, for at most
+`kura.blocks_in_memory` heights and within a further sixteenth of
+`kura.resident_block_bytes`. The read still
+authenticates the quorum certificate against independent historical authority and
+verifies the signed availability manifest. If Kura holds no such certificate, or its
+slot is not in the state that an ordinary read accepts, the ordinary read answers.
 
 Native Queue admission wakes the original global driver and the owned live-lane runner.
 A certified lane body is separately ready for global merge only after its original
@@ -3819,7 +3890,18 @@ it. The unchanged original source can finish the same backing without reencoding
   only after archive capture succeeds. The executor accepts one Queue identity for its
   lifetime. A different attachment is refused even while signing, validation or result
   encoding waits for resources. A retry retains the original notification buffers.
-  Restaging the same immutable block preserves its successful append receipt. State verifies
+  Restaging the same immutable block preserves its successful append receipt.
+  A sealed execution fixes every byte of its stored frame except the frame header and the
+  last field, the commit certificate. A node may therefore write a large body to its final
+  place, above the committed journals, before the certificate exists. These bytes are not
+  part of the store: the commit marker does not count them, no reader is served from them, and
+  a clean stop or the next start cuts them off like the bytes of an interrupted append. The append writes the header
+  and the certificate field around them only when the height, the offset and the
+  certificate-free length and hash measured at the seal are those of the certified execution
+  (HC1125). Otherwise it writes the whole frame. The hash, the index entry, the marker and
+  their syncs follow the certificate in both cases, so `BlockApplied` has the same durable
+  basis. A failed sync of an early body refuses every later append until the store is opened
+  again, like a failed sync of a journal (HC1126). State verifies
   the canonical executed wire of any independently restored Kura block against the witness,
   even when its header and certificate match. A `Retryable` refusal retains that owner.
   Certificate authority-read, input-journal and certificate-part/control
@@ -3850,20 +3932,32 @@ it. The unchanged original source can finish the same backing without reencoding
   serving worker retains one encoded frame and original retry owner per recipient stream,
   and gives independent streams bounded turns over one shared funded codeword. A refused
   recipient cannot prevent the others from receiving later rows. Admission of a manifest
-  precedes its rows for each recipient. Only admitted frames count toward
-  serving charges. Closed or permanently rejected streams stop the worker. Retry handles
+  precedes its rows for each recipient. Admitted frames count toward
+  serving charges. So does a decode of a committed body from storage that the peer made
+  useless: a request that replaces an unfinished response costs the length of its body less
+  the bytes already admitted, and a request that names another hash than the committed one
+  costs the length of the committed body. Closed or permanently rejected streams stop the worker. Retry handles
   obey the original node-wide gate, including closure after the first attempt. Protocol
   messages with Core retransmission timers may explicitly cancel an unadmitted occurrence.
   Proactive dissemination and requested historical responses have independent bounded job
   quotas, as do local fetches and historical reads; all use the same charged byte budget.
   Metadata replies retain at most one response per requesting peer. A newer response request
   supersedes only that peer's previous occurrence. Completed responses may be requested again.
-  The payloads of all requested responses use at most one eighth of that budget; making room
+  The payloads of all requested responses use at most one eighth of that budget. Making room
   cancels a finished response first and then the one whose peer has admitted nothing for the
   longest time. A response whose peer admits no frame for 30 seconds is cancelled, because the
   transport reports a disconnected peer as pressure and the requester asks again on its own
-  timer. A request below the first height the node retains gets an empty answer and never
-  reaches the durable store.
+  timer. Requests below the first retained height never reach the durable store. The node
+  returns no entries for a metadata request at such a height and ignores a body request.
+  A validator requests a body as soon as it accepts the proposal (§6.9 rule 5), while the
+  author's rows are still on their way. The author therefore leaves the first request of each
+  recipient of its own proactive stream for that block unanswered, during and after the
+  stream, and charges nothing for it. A second stream of the same block does not renew this.
+  It serves every later request. A row that the stream did not deliver therefore returns from
+  another holder or with the peer's next request to the author. If no request is lost or
+  replaced, that request follows one `fetch_retry` later for a want with at most four sources,
+  and at most `⌈log2 s⌉ − 1` retries later for `s > 4` sources (§6.9 rule 5). A node that did not
+  author the block, or no longer holds the stream, serves the first request.
   The Core's `DiscardExecution { height, keep }` lifetime also releases obsolete proactive
   codewords and tickets through a non-droppable `Retain` worker command before new authoring;
   application completion retires obsolete proactive streams. Retained bodies remain available
@@ -3873,7 +3967,12 @@ it. The unchanged original source can finish the same backing without reencoding
   metadata recipient, fetch source or outgoing row stream.
   Network messages may be dropped under load (lowest class first). Events other than
   `Message` MUST NOT be dropped. Ingress is bounded per `(peer, class)`, keeping the latest
-  `Status` per peer and dropping the oldest message otherwise. Within a class the driver SHOULD
+  `Status` per peer and dropping the oldest message otherwise. In the bulk class a peer has
+  slots: a `SyncResponse` takes one, and up to 16 `PayloadChunk` rows share one. The default 8
+  slots hold 128 rows, so the rows of a full payload (96 in the recommended layout) wait for a
+  busy event loop instead of displacing each other. A row holds at most 256 KiB, so a slot of
+  rows holds at most 4 MiB. Every frame limit that O10 accepts is larger, so rows never occupy
+  more bytes than whole frames in the same slots could. Within a class the driver SHOULD
   serve peers round-robin, so one flooding peer cannot starve the others' control traffic.
 - **O7** The driver never delivers the node's own messages back to it.
 - **O8 Traffic classes.** *Control*: `Vote`, `Qc`, `Timeout`, `Tc`, `Status`, `SyncRequest`,
@@ -4231,10 +4330,13 @@ with caller-owned scratch; those borrowed checks cannot manufacture native custo
 **Native row scheduling.** The node's availability worker can share the State pipeline
 pool for independent row digests and individual BLS signature checks. It verifies the
 manifest signature before scheduling row signatures. For tables of at least six rows,
-the worker joins up to 32 indices at a time in fixed stack storage. Authoring and
-restoration use the same schedule for hashes when the codeword spans at least 256 KiB.
-Missing results are computed locally. The caller consumes results and reports the
-first error in signed index order. Signing and its retry prefix stay sequential.
+up to 32 visitors claim consecutive indices from a window of at most 96 rows in fixed
+stack storage. Authoring, reconstruction and restoration use the same schedule for hashes
+when the codeword spans at least 256 KiB. A failed check stops new claims. The caller joins
+all visitors, computes missing results locally, consumes results and reports the first error
+in signed index order. While the visitors of the first window run, the calling thread can
+hash the payload. It compares that digest only after all row results, so the order of errors
+is that of the serial check. Signing and its retry prefix stay sequential.
 The Core event loop, owners without a pool, nested worker calls and ML-DSA signature
 checks run serially. Native and caller-funded verifiers can borrow a parsed BLS point
 from their own proof-of-possession credentials only for a byte-identical public key.
@@ -4386,6 +4488,9 @@ correspondence remain assumptions.
   payload is checked again after build latency and retained unchanged if its stamp is ahead.
   Fresh authored bodies are checked again when their queued event reaches Core, immediately
   before synchronous proposal signing; this does not gate certified re-proposals.
+  With early builds (F41) an honest builder instead works ahead of the floor, holds the finished
+  payload until it, reuses it for every request of the same source, and the core learns each
+  floor when the parent is applied, as in the native driver (§9.1).
   Creation metadata is bound into immutable transaction bytes; Byzantine builders may
   post-date or back-date with `wall + lead`. Execution rejects stamps below the exact
   parent or original creation floors without consulting a local clock, including on
@@ -4561,7 +4666,10 @@ proxy tail, and every transaction applies due work, so re-proposals are older th
 execute only as certified. Every run requires five new commits after 30 s (variants 0/1) or
 45 s healing (variant 2), plus post-recovery progress at each honest replica. These explicit
 windows detect a stall before the general O-LIVE deadline. → O-TIME, O-LIVE, O-AGR, O-FAULT
-(the guard permits only `ExecutorFailed`, never `ExecutionMismatch`).
+(the guard permits only `ExecutorFailed`, never `ExecutionMismatch`) · F41 builds ahead of the
+clock floor (§9.1): n=4 honest rotating leaders with continuous work, `block_time` 1 s and seeded
+build times of 100 to 130 ms, less apart than the guard → every signed time and, after three
+rotations, every first commit is exactly 1000 ms after the one before, without a view change.
 
 F40 comprises fixed driver and daemon tests outside the randomized sweeps. In
 `f40_signed_prefix_recovers_with_quorum_under_pressure` (seed 0, four honest
@@ -4856,6 +4964,10 @@ and MS30.
 | ML42 | Reserve a proposal after authoring outlives its original publication | `machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view` | An unreserved stale completion returns to bounded build waiting and allows current work in the same view. |
 | ML44 | Suppress fresh work with a contrary quorum | `det_l44_unavailable_high_yields_to_fresh_work` | A missing high with valid exclusion prompts fresh work on retry. |
 | ML43 | Wait the full empty-payload interval after a deferred nonempty build | `machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view` | With no further arrival, the same view retries exactly at the shorter interval in either timeout order. |
+| ML45 | `Pacemaker::pace` — charges only the time after proposal acceptance, not the build | `sim::tests::det_l45_rotating_leaders_charge_build_time_once`: n=4 without a clock floor, 120 ms builds; after three rotations first commits are 980 to 1020 ms apart | none; F41 leaders know their floors | direct assertion (commit intervals) |
+| ML46 | `Pacemaker::lead` — starts the longest recent build time before the clock floor, without the guard | `pacemaker::tests::det_l46_the_build_starts_ahead_of_the_floor`: after builds of 90, 160 and 110 ms the start is 191 ms before the floor, inside `[t_enter, t_enter + block_time]`, and the long build leaves after three newer turns | F41 | direct assertion (start time), exact cadence |
+| ML47 | `Pacemaker::exclude_wait` — counts the wait for the clock floor as build time | `pacemaker::tests::det_l47_waiting_for_the_floor_is_not_build_time`: 20 turns of 120 ms work that wait for their floor keep `lead` at 151 ms | none; a longer lead only costs freshness | direct assertion (`lead`) |
+| ML48 | Fake driver starts a manifest verification that overruns a pending tick | `det_l12_tick_ahead_of_flood` keeps tick lateness within 90 ms with four seats and 8 ms per pairing | F29 deterministic flood | O-PERF P6 |
 | ML26 | `on_proposal` step 2 — no early timeout on proven leader equivocation (evidence only) | `det_l25_equivocating_leader_early_timeout`: n=4, X in set A; twin B of the held A (both signed by `L(h, 0)`), with and without X's Prepare of A first → `ProposalEquivocation` evidence and exactly one timeout at view 0 (`hq = None`); no further vote at view 0, even with PQC(A); the twin again → nothing; `q − 1` other timeouts → view 1 at once; not equivocation (no evidence, no timeout): a same signed proposal with a damaged availability carrier of A, B signed by another member, B carrying A's signature, twins of view 0 after X entered view 1 | F5 | direct assertion, O-LIVE |
 
 Some controls cover several mutations. For example, `det_s2_s27_prepare_once_across_restart`
@@ -5016,7 +5128,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC70 | Queue expansion ignores the native multisig execution depth bound | `persisted_multisig_chain_is_checked_in_linear_expansions` | A bottom-up graph of exact approved instruction hashes traverses 64 nodes in 64 expansions. One additional authenticated proposal rejects at the native 64-proposal bound; the guard unwinds and valid repeated siblings remain independent. |
 | HC71 | Original World Cell acquisition loses physical contention through infallible initialization | `cold_prepare_validation_refusals_retain_original_storage_owners` | Cold Prepare acquires original Cell writers nonblockingly and retains their exact current or undo release observation through State validation and scheduler retry. Real held World, hash and membership writers cannot manufacture allocation demand or abandon the original queued decision. The test releases and joins its foreign lock holder on a finite deadline, so a blocking regression fails without hanging the test process. Partial acquisition retains prepaid generations and earlier guards until aggregate release; permanent poison remains terminal. |
 | HC72 | Prepared-certificate acquisition stringifies an actual State reader refusal | `prepared_certificate_busy_retries_same_execution_after_original_reader_release` | The single nonblocking State view engine preserves each physical reader's original release source. A real held header writer defers the unchanged certified execution; release before polling remains observable, and retry preserves the original overlay, result, witness and availability custody. Exhaustive World/configuration release holders defer callbacks beyond enclosing fences on success and unwind. New State release controls use the original finite execution pool; this does not claim existing World initializer controls, EBR graphs or waiter registrations are fully funded. |
-| HC73 | Physical history contention observes logical membership cleanup instead of its actual writer | `physical_history_busy_ignores_logical_cleanup_and_retries_actual_release`; `state_publication_lock_refusals_reach_scheduler_with_original_execution_and_release` | The logical membership writer and physical historical-tree writer have distinct notification controls, admitted together from the original membership pool. Logical cleanup and unrelated refunds cannot wake physical contention. No-edit admission retains the actual physical guard through refusal, success and unwind; deferred notification occurs after enclosing logical locks are released. Original preparation and publication retry retain the same execution and predecessor. This split prevents that self-wake source; HC74 covers prepaid registration and release-driven dispatch for the committed head. |
+| HC73 | Physical history contention observes logical membership cleanup instead of its actual writer | `physical_history_busy_ignores_logical_cleanup_and_retries_actual_release`; `state_publication_lock_refusals_reach_scheduler_with_original_execution_and_release` | The logical membership writer and physical history writer have distinct notification controls, admitted together from the original membership pool. Logical cleanup and unrelated refunds cannot wake physical contention. No-edit admission retains the actual physical guard through refusal, success and unwind; deferred notification occurs after enclosing logical locks are released. Original preparation and publication retry retain the same execution and predecessor. This split prevents that self-wake source; HC74 covers prepaid registration and release-driven dispatch for the committed head. |
 | HC74 | Committed-head prepare, append or commit retries use a timer instead of their original refusing source | `committed_head_waits_for_original_release_across_prepare_append_and_commit` | Each stage retains the exact queued decision and original source. A prepaid reusable registration and charged driver wake preserve the final drain-to-park edge without allocating a wake message. Foreign releases, elapsed retry ticks and stale prior-source callbacks do not authorize retry. Source replacement and recovery cancel the original slot. HC76 separately covers execution producers and controls; Shared ingress retries and complete execution funding remain separate gates. |
 | HC75 | Cold DA reconstruction refunds its original allocation while physical writers remain held | `original_cold_da_refunds_follow_all_rebuild_and_rewind_writers` | Genuine signed genesis is decoded from the retained durable Kura frame. Its original execution-pool refund wakes only after every rebuild fence, index guard and retained replacement writer retires on success, decoder refusal and unwind. Failed reconstruction preserves indexes and the journal, retains the exact original decoder refusal, and retries the same committed prefix. The capacity observer admits no artificial pressure hold and callback probes require actual physical writers rather than decoding under the caller's refused allowance. |
 | HC76 | Payload, witness, local-control or peer-partial retry uses a timer instead of its original physical refusal | `every_execution_producer_retains_original_source_until_actual_release` | Every bounded execution producer has a reusable registration admitted before Core starts. Exact fixed peer-slot backing and all `4 + MAX_COMMITTEE_SIZE` controls retain original pool custody. Elapsed time, repeated identical requests and accepted shares do not release a physical refusal. Different peers progress independently; complete context changes cancel obsolete work, and the original inbound input returns through the worker before any retry. Source-less failures keep bounded backoff. Shared ingress admission and complete execution-graph funding remain separate gates. |
@@ -5410,7 +5522,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC468 | Native shell physical refusal drops original charge | `sumeragi::certified_chain::native_acquisition::tests::native_shell_actual_physical_refusal_keeps_original_charge_source_and_retry`, `sumeragi::certified_chain::execution_read::continuation_tests::execution_shell_physical_refusal_keeps_original_charge_and_single_wire_delivery` | A real exact-layout allocator refusal retains the charge and raw source, including repeated refusal. The shell then succeeds without replacement capacity; later counter admission waits on the same pool and canonical retry refunds the final owners. |
 | HC469 | Raw-frame physical refusal drops original backing charge | `kura::native_frame_continuation_tests::original_raw_frame_physical_refusal_retains_charge_and_retries_without_credit` | Actual exact-layout allocator refusal on inline and sidecar reads retains the original charge through both borrowed and owned handles. Repeated refusal and retry require no additional physical pool capacity; typed allocator size/alignment and final refund stay exact. Current logical scopes replay their own admission on every read. |
 | HC470 | Raw-frame retry accepts a replacement sidecar image | `kura::native_frame_continuation_tests::original_raw_frame_retry_refuses_replaced_sidecar_before_backing_allocation` | An identical-wire replacement inode is refused against the first captured sidecar image before any body allocation. The original physical charge survives; source substitution is a permanent storage rejection, not allocation deferral. |
-| HC464 | Producer parent-QC refusal drops original destination construction | `sumeragi::certified_chain::state_certificate::parent_service_copy::tests::producer_copy_physical_byte_and_root_refusals_keep_original_charges_and_retry` | Real byte and root allocator refusals retain both exact charges and any completed byte backing. Retry uses the same pool even with no free credit; complete clones share the original destination. Worker preparation precedes queue leases and every lend reauthenticates the actual retained native source and authority. Native-body nested decode funding remains separate. |
+| HC464 | Producer parent-QC refusal drops original destination construction | `sumeragi::certified_chain::state_certificate::parent_service_copy::tests::producer_copy_physical_byte_and_root_refusals_keep_original_charges_and_retry` | Real byte and root allocator refusals retain both exact charges and any completed byte backing. Retry uses the same pool even with no free credit; complete clones share the original destination. Worker preparation precedes queue leases. Every lend rechecks the State cut, the retained native source and the assembly parent; the certificate relation of that parent is proved once for each authority owner (HC1121). Native-body nested decode funding remains separate. |
+| HC1121 | A producer parent verdict answers for another frame, authority, instance or scope | `sumeragi::certified_chain::state_certificate::parent_service_attempt::relation_tests::a_parent_verdict_answers_for_no_other_frame_authority_instance_or_scope` | The verdict lives in the authority owner that ran the whole native check. It names the two shared receipts, the instance and the root scope, and retires with that owner. A frame of the same block with one changed row signature, another authority owner, another instance and another scope all take the whole check again. `one_attempt_proves_its_parent_once_and_rechecks_every_lend` counts the checks of one attempt. |
 | HC465 | Parent-service signer refusal discards original charges and the completed key prefix | `sumeragi::certified_chain::state_certificate::parent_service_signers::tests::original_signer_late_capacity_retains_prefix_waiter_and_same_pool_retry` | A real later-key Capacity refusal retains the original outer array, shared root and copied compact keys without waking its own waiter. The unchanged finite pool retries after external release; every immutable lend shares that graph until the final reader refunds it. Actual outer/root/first-key/later-key physical refusal controls additionally preserve the exact charge and allocator cause. |
 | HC466 | Parent-service signer output accepts a replacement source, cut, proposal or selection | `sumeragi::certified_chain::state_certificate::parent_service_signers::tests::original_signer_lend_refuses_same_wire_source_pool_cut_and_selection_substitution` | Equal wire bytes do not substitute another admitted QC owner or finite pool. Preparation and lending retain the original native cut, predecessor/current subjects and ordered offered selection. The sole native signature, exact-quorum, authority and boundary relation is rechecked before each lend; paid output custody grants no trust. |
 | HC461 | Parent-QC decode drops original typed refusal provenance | `execution_attempt::prepared_parent_service_attempt_preserves_original_capacity_and_allocator_fields` | Actual pool Capacity retains every original field through execution deferral. Typed prepaid byte/control allocator failures preserve exact layouts through VM transport, without invented pool credit or wake. |
@@ -5425,6 +5538,11 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC432 | Erase the original lane-startup decode refusal | `sumeragi::lanes::executor::native_decode_tests::startup_refusal_observation_borrows_the_original_native_recovery_carrier` | A real native lane read reaches decode and refuses its original allocation. Startup retains and borrows the exact typed carrier, retries the original available body, and releases every owner before the causal verdict. |
 | HC449 | Native socket qualification passes every selected row during its armed deprivation window | `sumeragi::node::tests::dataspace_roots::selective_rs16_tests::native_socket_selective_signed_rows_preserve_partial_delivery_and_original_paid_recovery` | Harness causality control: four real BLS validators finalize paid work while a nonvoting native socket node receives metadata and only d−1 data rows per stripe from all sources. Disabling actual row withholding must fail the exact no-Apply assertion; ordinary repair restores the same paid input and signed table after release. This in-process control does not qualify daemon-process closure. |
 | HC987 | Dispatch a queued acquisition after the worker completes custody for its source | `completed_custody_retires_only_already_queued_acquires_for_its_full_source` | The original completion reaches Core once. A queued retry for its full source retires, another height configuration for the same hash survives, and a subsequent want can acquire again. |
+| HC1119 | Charge every queued payload row a whole bulk slot of its peer | `sumeragi::driver::tests::kernel::rows_of_a_full_payload_wait_for_a_busy_loop` | O6: the 96 rows of a full payload wait while the event loop is busy. None displaces another, and the core receives them in order. |
+| HC1115 | Let any number of payload rows share one bulk slot | `sumeragi::driver::ingress::tests::a_row_flood_stays_within_the_slots_of_its_peer` | O6: eight slots keep a peer's newest 128 rows, at most 32 MiB. A flood drops its own oldest rows only. |
+| HC1116 | Answer a validator's first request beside the author's own stream | `sumeragi::driver::payload_worker_tests::the_author_sends_each_row_once_to_a_validator_that_asks_early_or_late` | O6: three validators ask during and after the stream. Each receives one manifest and six rows, and the author does not read its block again. |
+| HC1117 | Leave every request of a stream's recipient unanswered | `sumeragi::driver::payload_worker_tests::a_second_request_repairs_lost_rows_during_and_after_the_stream` | O6: three rows of a stripe are lost. The second request brings every row again, whether or not the stream has ended, and the validator rebuilds the body. |
+| HC1118 | Let a second stream of the same block renew the first request | `sumeragi::driver::payload_worker_tests::a_repeated_proposal_does_not_renew_the_first_request` | O6: the author opens a second stream to a validator whose first request it left unanswered. The next request is served, so the validator receives both streams and one answer. |
 | HC988 | Dispatch another acquisition while Core awaits acceptable local custody | `pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool` | Pending custody suppresses duplicate work only for the exact wanted source and allocation pool. A different full configuration or pool keeps the acquisition live. |
 | HC989 | FI assertion installs its replicated decode ceiling as a caller scope outside the observer | `smartcontracts::isi::asset_fi_context::bounds_tests::fi_assertion_ceiling_refusal_is_a_verdict_and_a_caller_scope_still_defers` | The FI ceiling is replicated State: a frame one byte above it is the same completed rejection on every node, never a deferral that every node repeats. The same decoder completes within the ceiling, and a live node-local scope below the FI scope still defers until it is gone. |
 | HC427 | Destroy a secondary worker panic payload before all physical joins | `sumeragi::driver::retirement::tests::original_worker_panics_keep_secondary_payloads_until_every_physical_join_finishes` | Every original Persist/Exec/Serve/Loop handle joins before any secondary panic payload is destroyed. The unchanged first panic remains authoritative; finite destructor-panic replacements release their funded resources without escaping existing-unwind cleanup, and failed workers never authorize publication or retirement completion. |
@@ -5498,7 +5616,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC1043 | Give consecutive full forwards priority over waiting messages | `gossiper::worker::tests::full_forward_batches_and_queued_messages_both_advance` | After outbound work, one waiting message gets a turn when the inbound slot is free. A retained refusal keeps that slot until its retry completes. |
 | HC1044 | Give consecutive waiting messages priority over a ready forward | `gossiper::worker::tests::full_forward_batches_and_queued_messages_both_advance` | After an inbound attempt, a due tick or ready forward precedes the next message. Shutdown retains priority throughout. |
 | HC259 | Global and routing-lane selection includes future signed inputs | `proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time`; `lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance` | A valid queued input one millisecond ahead of the injected proposer clock remains resident and unselected; advancing to its exact time selects its unchanged identity, and rewinding withholds it again. |
-| HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges wait through canonical assembly and completed output reuse. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
+| HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges are encoded before their time and wait as completed output; nothing is lent, admitted or signed before it. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
+| HC1122 | Take an output kept before its time for a later view | `output_kept_before_its_time_is_never_lent_to_a_later_view` | An output finished before its time is kept for exactly its height, view, limits, State generation and parent tip. A request of the next view drops it and builds its own proposal. |
 | HC264 | Routing lane builder collapses a clock wait into an empty answer | `sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic` | Future-only work yields a local retry and no empty callback. Advancing the injected clock lets the unchanged queue source produce the same signed transaction without another admission event. |
 | HC268 | Omit routing-lane CT1 before caching original admission | `sumeragi::lanes::executor::native_decode_tests::signed_lane_clock_retains_original_admission_until_exact_boundary_and_certified_replay` | A signed four-validator lane body retains one original decoded admission at the anchor/input clock boundary, resumes at equality, and produces the same result during certified execution and authenticated stored recovery. A separate foreign-anchor control refuses changed identity. |
 | HC269 | Publish a routing-lane payload ahead of its effective clock | `sumeragi::lanes::executor::tests::lane_builder_effective_clock_retains_original_payload_across_clock_rewind` | Both the anchor and latest signed input can set the clock floor. Local waiting retains the same original batch and completed funded bytes; rewinding withholds the same output until its exact boundary recovers. |
@@ -5819,13 +5938,15 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1110 | Admit any candidate key suite outside the committed list | `smartcontracts::isi::staking::tests::a_key_outside_the_committed_list_follows_staking_admission` |
 | HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
 | HC1114 | Kura releases the block store before the appender owns the resident chain | `kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain` | The appender takes the resident chain while it still holds the block store. A reader that finds a block in the durable store therefore finds it in the resident chain. |
+| HC1125 | Kura finishes the early body of another execution | `kura::tests::early_body_of_another_execution_is_never_finished` | Two executions of one height can be sealed before one of them is certified. The append compares the measured identity of the body in the journal with that of the certified execution, and otherwise writes the whole frame. |
+| HC1126 | Kura forgets a failed sync of an early body | `kura::tests::a_failed_early_body_sync_refuses_every_later_append` | After a failed sync the operating system may drop the written pages and report the next sync of the same file as successful. The store refuses every later append until it is opened again. |
 | HC889 | Redraw unavailable seats immediately after a cancelled preparation | `sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats` | With credentials, a missing seat proof requires fresh consent bound to the certified cancellation. Without credentials, defer nonincumbent targets for one draw. The incumbent quorum and all-seat activation checks are unchanged. |
 | HC842 | Publish a challenge without a subsequent response block | `state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block` | The same certified DKG and target owner can publish at B−2. At B−1 a first publication is rejected and leaves progress untouched. |
 | HC845 | Restore an obsolete readiness suspension after a later draw | `state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat` | A later frozen seat proves the earlier suspension no longer applies. Restoring the old cancellation would reuse its renewal challenge. |
 | HC890 | Shared ingress always polls control first | `sumeragi::net::tests::saturated_instance_cannot_starve_disjoint_manifests_and_rows` | A refusing instance's continuous controls leave bounded service for a disjoint instance's waiting manifests and rows. Each FIFO preserves original bytes, order and destination through drain. |
 | HC1113 | Skip the per-instance proposal turn under continuous control traffic | `sumeragi::driver::ingress::tests::control_flood_preserves_proposal_and_bulk_turns` | An instance with a continuous control backlog must serve waiting proposals while preserving the guaranteed bulk turn. |
-| HC1116 | Resume a Global parent read from a kept identity without reaching its tip from the present one | `sumeragi::runtime_availability::parent_ladder::tests::a_later_tip_uses_a_ladder_only_if_its_ancestry_reaches_the_owner` | The identities that long walks leave behind belong to the tip that authenticated them. A later tip uses them only after a walk from that tip read back to the same identity; otherwise it drops them and walks the whole way. Every frame from the resumed identity down is read and checked again. |
-| HC1115 | Restart every ascending Global parent read at the captured native tip | `sumeragi::runtime_availability::tests::ascending_global_authority_does_not_restart_at_the_tip` | A peer that catches up asks for old blocks in ascending order. Serving them reads a number of original frames linear in the blocks served, before and after the tip advances. |
+| HC1124 | Resume a Global parent read from a kept identity without reaching its tip from the present one | `sumeragi::runtime_availability::parent_ladder::tests::a_later_tip_uses_a_ladder_only_if_its_ancestry_reaches_the_owner` | The identities that long walks leave behind belong to the tip that authenticated them. A later tip uses them only after a walk from that tip read back to the same identity; otherwise it drops them and walks the whole way. Every frame from the resumed identity down is read and checked again. |
+| HC1123 | Restart every ascending Global parent read at the captured native tip | `sumeragi::runtime_availability::tests::ascending_global_authority_does_not_restart_at_the_tip` | A peer that catches up asks for old blocks in ascending order. Serving them reads a number of original frames linear in the blocks served, before and after the tip advances. |
 | HC841 | Lend a completed Global proposal after its Queue admission retires | `cached_proposal_admission_rechecks_original_queue_input_before_publication`, `mixed_proposal_admission_rechecks_original_queue_input_after_encoding` | Removal and same-hash readmission between encoding and handoff revoke the original output. A fresh admission owns its own encoding. Certified lane work remains available. |
 | HC869 | Fresh proposal signing accepts equal bytes from a retired Queue admission | `sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload` | The new receipt refuses the previous allocation even in the same pool. Recovery verifies the authenticated body independently of the address it held before restart. |
 | HC876 | Sign the original global proposal after its selected input has been withdrawn | `sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload` | The old receipt refuses even its own original request after same-hash readmission. Certified re-proposal and authenticated recovery remain independent of live Queue membership. |
@@ -5859,8 +5980,9 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1037 | Reuse a cached lane result without rechecking the original applied anchor | `sumeragi::lanes::executor::native_decode_tests::cached_lane_verdict_requires_its_original_anchor_before_execution_or_preparation` | A cache hit requires the same applied hash and live incarnation. A refusal retains the original charged admission. |
 | HC1038 | Create lanes beyond the authenticated restore limit during retirement | `sumeragi::lanes::step::tests::pending_retirement_consumes_a_record_until_the_last_hold_releases` | Closing and held incarnations occupy record slots until removal. Fixed and elastic creation share the remaining slots. |
 | HC1039 | Let fresh certified work occupy the direct FIFO's entire share | `sumeragi::lanes::merge::tests::lane_sweep::saturated_lane_prefix_keeps_ready_global_inputs_in_the_same_block` | Ready direct work can share a full block with a continuously backlogged lane. |
-| HC1040 | Reuse the demand from a completed empty offer | `sumeragi::executor::payload_owner::tests::empty_offer_resamples_direct_demand_in_the_same_view` | A fresh offer in the same view samples newly admitted work and retains its original storage interest. |
+| HC1040 | Reuse the demand from a completed empty offer | `sumeragi::executor::payload_owner::tests::empty_offer_resamples_direct_demand_in_the_same_view` | A fresh offer in the same view samples newly admitted work and retains its original storage interest. The gate requires the demand assertion on the lane fixture worker and the failed join in the named test. |
 | HC1045 | Reserve a proposal while a Queue mutation prevents checking the original lease | `sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection` | A busy Queue defers reservation and the cleared fence permits reuse of the original paid selection. |
+| HC1127 | Report an unsigned proposal reservation as a durable signature | `sumeragi::driver::audit::tests::durable_proposal_distinguishes_reservation_from_signature` | The audit distinguishes the first reservation from the successful retry at the identical view and block. |
 | HC1065 | Certify fresh work beyond the original incarnation's merge window | `sumeragi::lanes::merge::tests::lane_sweep::recovered_lane_waits_for_its_own_merge_before_certifying_more_work` | The recovered builder waits across views and selects the original queued input when Global advances its frontier. |
 | HC1066 | Suppress readiness when the live lane's proposal window grows | `sumeragi::driver::tests::threaded::retirement_tests::shorter_merge_rotation_wakes_the_original_waiting_lane` | A sibling leaving rotation reopens capacity for queued work with no new arrival or timer tick. |
 | HC1067 | Use a Queue view from a different height than the lane's sampled merge frontier | `sumeragi::lanes::executor::queue_lease_tests::global_advance_between_frontier_and_queue_retries_the_original_admission` | A Global advance before selection forces a new frontier check. The original admission remains queued and charged until the matching selection. |
@@ -6552,7 +6674,7 @@ references and `// SPEC:` markers resolve against (checked by `crates/iroha_sume
 | E21 | `T_max_eff` bound | `T_max_eff` is clamped to 2^40 ms, up to which `T(L)` and `level_cap` are exact in integer arithmetic. | `pacemaker::MAX_VIEW_TIMEOUT` |
 | E22 | Config validation | Also rejected: zero `t_base`, `rebroadcast_interval`, `status_keepalive`, `fetch_retry`, `sync_retry` (they would busy-loop the timer), zero `build_timeout` (the build deadline would answer every build with `EMPTY` before the builder, O5, so the leader would never propose a transaction) and `sync_batch` above the decode bound. | `pacemaker::validate_local` |
 | E23 | `t_retx` clamp | When `φ·T/2 < 50 ms` the clamp bounds cross; the lower bound wins. | `pacemaker::Pacemaker::t_retx` |
-| E24 | Initial `latency_ewma` | None: the first sample initialises it, and `pace = block_time` until then. | `pacemaker::Pacemaker::pace` |
+| E24 | View-zero pacing without observations | No turn, `latency_ewma`, floor or `t_build` after a start: `pace = block_time`, and with a known floor `lead = block_time`, so the first own build starts at once. | `pacemaker::Pacemaker::{pace, lead, propose_time}`, `machine::round::Core::record_pacing` |
 | E25 | Start-level "otherwise" | "Otherwise unchanged" keeps both `start` and `fast_streak`; the per-height `last_exec_ms` resets at every commit. | `pacemaker::Pacemaker::on_commit` |
 | E26 | Sync buffer size | An entry counts its exact canonical encoding, 1024 + 2048 bytes for its inline fields with the full witness capacity, 64 bytes per skipped leader's key record and an 896-byte reservation for its responder and one alternate donor, fixed at admission and refunded unchanged. These are charged bytes: unused map leaf slots and allocator rounding are not charged and grow only with the entry count (≤ `2·sync_batch`). Entries are buffered before their certificates and skipped leaders are checked; the former allowance (payload plus 256 + 2048 bytes per header and 64 per skipped leader) charged a forged generic entry of 277,269 canonical bytes only 199,908, so, where `2·sync_batch` entries did not bind first, the buffer could hold up to about 1.38 × `2·sync_max_bytes` canonical bytes (mutation ML35). | `machine::sync::entry_bytes` |
 | E27 | Want sources | The peer that relayed a proposal without its body is also a fetch source (bodies are self-verifying). | `machine::proposal::accept_proposal` |

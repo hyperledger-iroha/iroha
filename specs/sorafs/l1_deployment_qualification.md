@@ -27,7 +27,7 @@ python3 scripts/check_sorafs_l1_deployment_qualification.py \
 The example manifest is
 `scripts/examples/sorafs_l1_deployment_qualification_manifest.json.example`.
 Its four validators, two independently operated storage providers, two
-regional gateways, two independently administered Governance DAG/Kubo
+regional gateways, two independently administered Governance DAG
 instances, runtime handles, model digests, and ordered 17 lane slots exercise
 the complete closed schema. Its identifiers and digests are shape-only public
 values, not a claim of a live deployment or genuine qualification evidence.
@@ -43,8 +43,8 @@ schema-closed, payload-free plan containing:
 - between 2 and 64 unique SoraFS storage providers operated by at least two
   distinct operator identities;
 - exactly two gateways with distinct region and administrator identities;
-- exactly two Governance DAG instances with distinct Kubo runtime handles and
-  administrator identities;
+- exactly two Governance DAG instances with distinct instance and administrator
+  identities;
 - distinct production runtime handles for monitoring, an authenticated external
   signer, a key-custody provider, and WebAuthn;
 - between one and 64 signed model artifacts, each bound by a production
@@ -61,8 +61,8 @@ The schema is closed at every level. `deployment` contains `deployment_id`,
 three fields must equal the canonical public Taira constants. Validator rows contain `validator_id`,
 `voting` and `da_enabled`. Storage-provider rows contain
 `provider_id` and `operator_id`. Gateway rows contain `gateway_id`, `region`,
-and `administrator_id`. Governance DAG rows contain `instance_id`,
-`kubo_handle`, and `administrator_id`. `runtime_handles` has exactly the
+and `administrator_id`. Governance DAG rows contain `instance_id`
+and `administrator_id`. `runtime_handles` has exactly the
 `monitoring`, `external_signer`, `key_custody`, and `webauthn` keys.
 `runtime_material_policy`
 sets `configuration_contains_credentials=false`,
@@ -171,7 +171,7 @@ reverified by the aggregate and replay runner. It remains outside both the
 Configuration qualification does not provision or test infrastructure.
 Operators still must deploy the reviewed four-validator topology, exercise
 DA/RBC and recovery, bring up independently administered gateways and
-Governance DAG/Kubo instances, inject isolated authenticated signing,
+Governance DAG instances, inject isolated authenticated signing,
 key-custody, and WebAuthn providers from runtime-only secret stores, operate
 multiple storage providers, observe the 1,000-stream workload for an
 operator-selected diagnostic duration, and collect one valid fresh summary for every lane. L2 remains

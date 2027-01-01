@@ -229,24 +229,24 @@ fn disabled_governance_service_rejects_network_auth_but_accepts_producer_store()
         Some(&public_key),
     );
     parse_overlay(&complete).expect("disabled service accepts the producer checkpoint store");
-    let with_dormant_ipfs_auth = complete.replacen(
+    let with_dormant_head_auth = complete.replacen(
         "[sorafs.storage.governance_dag_service]\nenabled = false\n",
         &format!(
             r#"[sorafs.storage.governance_dag_service]
 enabled = false
-ipfs_authenticator_handle = "vault://governance/ipfs-primary"
-ipfs_authenticator_revision = 37
-ipfs_authenticator_policy_digest_hex = "{}"
+head_authenticator_handle = "vault://governance/head-primary"
+head_authenticator_revision = 37
+head_authenticator_policy_digest_hex = "{}"
 "#,
             "82".repeat(32)
         ),
         1,
     );
-    let error = parse_overlay(&with_dormant_ipfs_auth)
+    let error = parse_overlay(&with_dormant_head_auth)
         .expect_err("disabled service must reject dormant network authentication");
     assert!(
         error.contains(
-            "governance_dag_service IPFS and head runtime provider bindings must be absent when disabled"
+            "governance_dag_service head runtime provider binding must be absent when disabled"
         ),
         "unexpected disabled-service diagnostic: {error}"
     );

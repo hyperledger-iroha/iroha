@@ -59,6 +59,8 @@ fn report(batch: &Batch, signatures: &[Signature]) -> String {
         timed(|| stark::prove(batch, signatures).expect("generate proof"));
     let prepare = || stark::prepare(black_box(batch)).expect("prepare Commit statement");
     let statement = prepare();
+    let (states, blocks, domain) = statement.trace_counts();
+    eprintln!("trace_states={states} written_blocks={blocks} domain={domain}");
     let prepared = || assert!(black_box(&proof).verify(black_box(&statement)));
     // Time the complete receiver path independently of the prepared-statement check.
     let verify = || assert!(black_box(&proof).verify(&prepare()));

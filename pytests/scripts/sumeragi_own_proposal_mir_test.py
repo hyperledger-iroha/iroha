@@ -105,6 +105,10 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # request_authoring stores the TC whatever its view.
     (AUTHORING, "switchInt(move _18) -> [0: bb7, otherwise: bb11];",
      "switchInt(move _18) -> [0: bb11, otherwise: bb11];"),
+    # Authoring must hash the actual payload with the reducer's configured crypto.
+    (AUTHORING, "::hash_payload(", "::other_hash("),
+    (AUTHORING, "_34 = &_3;", "_34 = &_4;"),
+    (AUTHORING, "payload_hash: move _32", "payload_hash: move _30"),
     # on_payload_authored proposes a template authored at another view.
     (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb63];",
      "switchInt(move _48) -> [0: bb26, otherwise: bb26];"),

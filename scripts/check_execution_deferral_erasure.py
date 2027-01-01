@@ -7,13 +7,19 @@ trap, status code, instruction rejection, block rejection or charged gas
 such a refusal and are reported here:
 
 ``decode-erasure``
-    A statement calls a canonical Norito decoder and maps its error with a
-    closure without a recognized deferral check. This includes named
-    parameters used only to format rejection details. The decoder
+    A statement calls a canonical Norito decoder and discards its error or
+    maps it without a recognized deferral check. This covers a ``map_err``
+    closure (including a named parameter used only to format rejection
+    details), a ``map_err`` path to a local mapper that never names the
+    deferral, ``ok``/``is_err``/``unwrap_or``/``map_or`` style calls, a
+    ``let Ok(..) = .. else`` binding and a ``match`` whose arms never name the
+    deferral. The decoder
     reports an allocator or enclosing-scope refusal as
     ``VmDeferral::DecodeDeferred``; ignoring it turns that into a
     deterministic fault. Use ``trap_unless_deferred`` or
-    ``preserve_execution_deferral`` instead.
+    ``preserve_execution_deferral`` instead. In the AXT spend and FASTPQ
+    artifact files (``AXT_SCOPE``) the plain ``norito`` decoders count as well;
+    classify those with ``norito::core::classify_decode_attempt``.
 
 ``reserve-erasure``
     A statement calls ``try_reserve``/``try_reserve_exact`` and maps the
@@ -55,7 +61,25 @@ DECODE_SCOPE: tuple[str, ...] = (
     "crates/iroha_core/src/block.rs",
     "crates/iroha_core/src/query",
     "crates/iroha_core/src/state",
+    "crates/iroha_core/src/state.rs",
+    "crates/iroha_core/src/executor.rs",
+    "crates/iroha_core/src/runtime",
+    "crates/iroha_core/src/sumeragi",
+    "crates/iroha_core/src/block",
     "crates/iroha_core/src/execution_attempt.rs",
+)
+
+#: AXT files outside or inside that scope which decode with ``norito`` itself.
+AXT_SCOPE: tuple[str, ...] = (
+    "crates/iroha_data_model/src/nexus/axt.rs",
+    "crates/iroha_data_model/src/nexus/axt",
+    "crates/iroha_core/src/state/axt_source_transfer.rs",
+    "crates/iroha_core/src/state/axt_source_transfer",
+    "crates/iroha_core/src/state/axt_spend_issuer.rs",
+    "crates/iroha_core/src/block/valid/axt_spend.rs",
+    "crates/ivm_abi/src/axt.rs",
+    "crates/fastpq_prover/src/axt_binding.rs",
+    "crates/fastpq_prover/src/axt_binding",
 )
 
 #: Paths whose fallible reservations run inside instruction execution.
@@ -69,8 +93,17 @@ DECODERS: tuple[str, ...] = (
     "decode_tlv_typed",
 )
 
-DECODE_CALL = re.compile(r"\b(?:" + "|".join(DECODERS) + r")\b\s*(?:::\s*<[^;{}]*?>\s*)?\(")
+_CALL_TAIL = r"\s*(?:::\s*<[^;{}]*?>\s*)?\("
+DECODE_CALL = re.compile(r"\b(?:" + "|".join(DECODERS) + r")\b" + _CALL_TAIL)
+#: The same decoders without the VM error wrapper, checked in ``AXT_SCOPE``.
+NORITO_CALL = re.compile(
+    r"\bnorito\s*::\s*(?:core\s*::\s*)?(?:decode_canonical(?:_with_limits)?|decode_from_bytes)\b" + _CALL_TAIL
+)
 DECODE_MAP = re.compile(r"\.\s*map_err\s*\(\s*(?:move\s+)?\|\s*(\w+)\s*(?::[^|]*)?\|")
+DECODE_MAP_PATH = re.compile(r"\.\s*map_err\s*\(\s*((?:\w+\s*::\s*)*\w+)\s*,?\s*\)")
+DISCARD_CALL = re.compile(r"\s*\.\s*(?:ok|is_ok|is_err|is_ok_and|is_err_and|unwrap_or\w*|map_or\w*|ok_or\w*)\s*\(")
+LET_OK = re.compile(r"\blet\s+Ok\s*\([^;={}]*\)\s*=\s*(?:\w+\s*::\s*)*$")
+MATCH_ON = re.compile(r"\bmatch\s+(?:\w+\s*::\s*)*$")
 DEFERRAL_CHECK = re.compile(r"\b(?:execution_deferral\s*\(|VMError\s*::\s*Deferred\b)")
 RESERVE_CALL = re.compile(r"\.try_reserve(?:_exact)?\s*\(")
 RESERVE_ERASURE = re.compile(r"\.map_err\(|\.is_err\(\)|\.ok\(\)|\.unwrap_or")
@@ -208,6 +241,9 @@ def function_spans(text: str) -> list[tuple[int, int, str]]:
         depth = 0
         while j < len(text):
             ch = text[j]
+            if text.startswith("->", j):
+                j += 2  # not a closing angle bracket
+                continue
             if ch in "(<[":
                 depth += 1
             elif ch in ")>]":
@@ -281,6 +317,51 @@ def forwards_vm_deferral(
     ))
 
 
+def _closing(text: str, open_index: int) -> int:
+    """Index after the bracket that closes the one at ``open_index``."""
+    depth = 0
+    for j in range(open_index, len(text)):
+        if text[j] in "([{":
+            depth += 1
+        elif text[j] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return len(text)
+
+
+def mapper_keeps_deferral(path: str, text: str, spans: list[tuple[int, int, str]]) -> bool:
+    """A `map_err(path)` mapper is accepted only when its one local body names the deferral."""
+    name = re.split(r"\s*::\s*", path)[-1]
+    bodies = [text[start:end] for start, end, span in spans if span == name]
+    return len(bodies) == 1 and bool(DEFERRAL_CHECK.search(bodies[0]))
+
+
+def erases_decode(text: str, call: re.Match[str], spans: list[tuple[int, int, str]]) -> bool:
+    """Whether the statement around one decoder call loses its local refusal."""
+    window = statement_window(text, call.end() - 1)
+    before = text[max(0, call.start() - 200) : call.start()]
+    if MATCH_ON.search(before):
+        # The matched expression ends at the brace that opens the arms.
+        arms = call.end() - 1 + _closing(window, 0)
+        rest = text[arms:]
+        if rest.lstrip().startswith("{"):
+            opening = arms + len(rest) - len(rest.lstrip())
+            return not DEFERRAL_CHECK.search(text[opening : _closing(text, opening)])
+    if LET_OK.search(before):
+        return True
+    mapping = DECODE_MAP.search(window)
+    if mapping is not None:
+        body = statement_window(window, mapping.end())
+        return mapping[1].startswith("_") or not (
+            DEFERRAL_CHECK.search(body) or forwards_vm_deferral(body, mapping[1], text, spans)
+        )
+    mapper = DECODE_MAP_PATH.search(window)
+    if mapper is not None:
+        return not mapper_keeps_deferral(mapper[1], text, spans)
+    return bool(DISCARD_CALL.match(window[_closing(window, 0) :]))
+
+
 def scan_text(relative: str, source: str, kinds: Iterable[str]) -> list[Finding]:
     """Return the erasure findings of one file."""
     text = strip_comments_and_literals(source)
@@ -298,21 +379,17 @@ def scan_text(relative: str, source: str, kinds: Iterable[str]) -> list[Finding]
 
     kinds = set(kinds)
     if "decode-erasure" in kinds:
-        for match in DECODE_CALL.finditer(text):
+        calls = list(DECODE_CALL.finditer(text))
+        if _in_scope(relative, AXT_SCOPE):
+            calls += NORITO_CALL.finditer(text)
+        for match in calls:
             if text[max(0, match.start() - 3) : match.start()].rstrip().endswith("fn"):
                 continue  # the decoder's own definition
             if in_test(match.start()):
                 continue
             # Start at the argument list so commas in a generic type do not
-            # terminate the expression. Inspect only this mapping's closure.
-            window = statement_window(text, match.end() - 1)
-            mapping = DECODE_MAP.search(window)
-            if mapping is None:
-                continue
-            body = statement_window(window, mapping.end())
-            if mapping[1].startswith("_") or not (
-                DEFERRAL_CHECK.search(body) or forwards_vm_deferral(body, mapping[1], text, spans)
-            ):
+            # terminate the expression.
+            if erases_decode(text, match, spans):
                 findings.add(
                     Finding(relative, enclosing_function(spans, match.start()), "decode-erasure", line_of(match.start()))
                 )
@@ -326,6 +403,10 @@ def scan_text(relative: str, source: str, kinds: Iterable[str]) -> list[Finding]
                     Finding(relative, enclosing_function(spans, match.start()), "reserve-erasure", line_of(match.start()))
                 )
     return sorted(findings)
+
+
+def _in_scope(relative: str, scope: Iterable[str]) -> bool:
+    return any(relative == entry or relative.startswith(entry + "/") for entry in scope)
 
 
 def _rust_files(root: Path, scope: Iterable[str]) -> Iterator[tuple[str, Path]]:
@@ -343,10 +424,16 @@ def _rust_files(root: Path, scope: Iterable[str]) -> Iterator[tuple[str, Path]]:
 def scan_repository(root: Path = ROOT) -> list[Finding]:
     """Findings across both scopes, one per (path, function, kind)."""
     by_key: dict[tuple[str, str, str], Finding] = {}
-    for scope, kind in ((DECODE_SCOPE, "decode-erasure"), (RESERVE_SCOPE, "reserve-erasure")):
+    for scope, kind in (
+        (dict.fromkeys(DECODE_SCOPE + AXT_SCOPE), "decode-erasure"),
+        (RESERVE_SCOPE, "reserve-erasure"),
+    ):
         for relative, path in _rust_files(root, scope):
             source = path.read_text(encoding="utf-8")
-            if kind == "decode-erasure" and not any(name in source for name in DECODERS):
+            if kind == "decode-erasure" and not (
+                any(name in source for name in DECODERS)
+                or ("norito::" in source and _in_scope(relative, AXT_SCOPE))
+            ):
                 continue
             if kind == "reserve-erasure" and "try_reserve" not in source:
                 continue

@@ -190,6 +190,8 @@ pub enum SccpSourceSenderV1 {
     Evm([u8; 20]),
     /// Canonical TON workchain and account bytes.
     Ton([u8; 36]),
+    /// Solana address.
+    Solana([u8; 32]),
 }
 
 impl SccpSourceSenderV1 {
@@ -199,6 +201,7 @@ impl SccpSourceSenderV1 {
         match self {
             Self::Evm(_) => crate::v1::constants::CODEC_EVM_ADDRESS20,
             Self::Ton(_) => crate::v1::constants::CODEC_TON_ACCOUNT36,
+            Self::Solana(_) => crate::v1::constants::CODEC_SOLANA_ADDRESS32,
         }
     }
 
@@ -208,6 +211,7 @@ impl SccpSourceSenderV1 {
         match self {
             Self::Evm(bytes) => bytes,
             Self::Ton(bytes) => bytes,
+            Self::Solana(bytes) => bytes,
         }
     }
 }

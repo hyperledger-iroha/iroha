@@ -229,7 +229,7 @@ theorem positive_preimages {b p : Nat} (extra : Nat) {u : Words}
 def modulus : Nat := 2^64 - 2^32 + 1
 
 /-- Each legal vector has the same positive number of preimages at the
-wallet's 12-word slack, including k = 346, 110, 41 and 8. -/
+wallet's 12-word slack, including k = 346, 110, 41, 29, 28 and 8. -/
 theorem canonical_words {k : Nat} {u v : Words} (lu : u.length = k) (lv : v.length = k)
     (hu : Below modulus u) (hv : Below modulus v) :
     0 < (fiber (2^64) modulus (k+12) u).length ∧

@@ -264,6 +264,15 @@ fn state_with_initial_soracloud_permission_on_chain(
     kura: &Arc<Kura>,
     chain_id: iroha_model_base::chain::ChainId,
 ) -> Result<Arc<State>, eyre::Report> {
+    state_with_initial_soracloud_genesis(kura, chain_id, Vec::new())
+}
+
+// The same root whose signed genesis also carries `additional` instructions.
+fn state_with_initial_soracloud_genesis(
+    kura: &Arc<Kura>,
+    chain_id: iroha_model_base::chain::ChainId,
+    additional: Vec<InstructionBox>,
+) -> Result<Arc<State>, eyre::Report> {
     use crate::sumeragi::{
         startup,
         test_chain::{CertifiedTestChain, TestChainConfig},
@@ -278,6 +287,7 @@ fn state_with_initial_soracloud_permission_on_chain(
         )
         .into(),
     );
+    config.genesis_instructions.extend(additional);
     let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
     let mode = config.consensus_mode;
     let prepared = CertifiedTestChain::prepare(config).map_err(|failure| failure.error)?;

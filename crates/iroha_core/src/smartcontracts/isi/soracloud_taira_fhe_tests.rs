@@ -163,6 +163,93 @@ fn taira_fhe_policy_registration_and_rotation_enforce_governance() -> Result<(),
     Ok(())
 }
 
+/// The grant that `iroha taira seat-parliament --fhe-governor-public-key` writes, on a signed
+/// genesis: its holder governs that policy, and no one else can obtain the permission.
+#[test]
+fn taira_fhe_governor_named_in_genesis_registers_only_its_policy() -> Result<(), eyre::Report> {
+    let service_name: Name = "portal".parse()?;
+    let material = governed_material(&service_name, 1);
+    let scope = |policy_name: &Name| {
+        Permission::new(
+            CAN_GOVERN_SORACLOUD_FHE_PERMISSION.into(),
+            Json::new(SoracloudFheGovernancePermissionScopeV1 {
+                schema_version: SORACLOUD_FHE_GOVERNANCE_PERMISSION_SCOPE_VERSION_V1,
+                service_name: service_name.clone(),
+                policy_name: policy_name.clone(),
+            }),
+        )
+    };
+    let kura = Kura::blank_kura_for_testing();
+    let state = state_with_initial_soracloud_genesis(
+        &kura,
+        iroha_model_base::chain::ChainId::from(TAIRA_CHAIN_ID),
+        vec![
+            Register::account(Account::new(BOB_ID.clone())).into(),
+            Grant::account_permission(scope(&material.policy_name), BOB_ID.clone()).into(),
+        ],
+    )?;
+    initial_soracloud_transaction!(state, block_header, state_block, stx);
+    record_signer(&mut stx, &BOB_KEYPAIR);
+    let (deployed, _) = deploy_taira_fhe_service(&mut stx)?;
+    assert_eq!(deployed, service_name);
+
+    // The service manager cannot take the permission, and has no other way to govern the policy.
+    let mut execute = |instruction: InstructionBox, authority: &AccountId| {
+        crate::executor::Executor::Initial.execute_instruction(&mut stx, authority, &instruction)
+    };
+    let grant: InstructionBox =
+        Grant::account_permission(scope(&material.policy_name), ALICE_ID.clone()).into();
+    assert!(matches!(
+        execute(grant, &ALICE_ID),
+        Err(iroha_data_model::ValidationFail::NotPermitted(_))
+    ));
+    let register = |material: &SoracloudFheGovernedMaterialV1, signer: &KeyPair| {
+        let payload =
+            encode_fhe_policy_register_provenance_payload(service_name.as_ref(), material).unwrap();
+        InstructionBox::from(isi::RegisterSoracloudFhePolicy {
+            service_name: service_name.clone(),
+            material: material.clone(),
+            provenance: ManifestProvenance {
+                signer: signer.public_key().clone(),
+                signature: checked_signature(signer.private_key(), &payload),
+            },
+        })
+    };
+    let refused = |result: Result<(), iroha_data_model::ValidationFail>| {
+        let error = format!("{:?}", result.unwrap_err());
+        assert!(
+            error.contains("not permitted: CanGovernSoracloudFhe"),
+            "{error}"
+        );
+    };
+    refused(execute(register(&material, &ALICE_KEYPAIR), &ALICE_ID));
+
+    // The governor's scope is one policy name.
+    let mut policy = material.governance_bundle.execution_policy.clone();
+    policy.policy_name = "another".parse()?;
+    let other = sample_governed_fhe_material(
+        &service_name,
+        NonZeroU32::MIN,
+        policy,
+        material.governance_bundle.param_set.clone(),
+        material.evaluation_keys.clone(),
+        material.evaluation_key_refresh_transcript.clone(),
+        None,
+    );
+    refused(execute(register(&other, &BOB_KEYPAIR), &BOB_ID));
+
+    execute(register(&material, &BOB_KEYPAIR), &BOB_ID)?;
+    let deployment = stx
+        .world
+        .soracloud_service_deployments
+        .get(&service_name)
+        .expect("deployed service");
+    let record = &deployment.fhe_policy_records[&material.policy_name];
+    assert_eq!(record.active_version, Some(material.version));
+    assert_eq!(deployment.fhe_policy_records.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn taira_fhe_upserts_validate_ciphertexts_and_jobs_require_admission_proofs()
 -> Result<(), eyre::Report> {

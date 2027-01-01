@@ -181,7 +181,7 @@ impl<'state> Ed25519EvidenceContext<'state> {
     /// it shares the intent hash but not the envelope, and its own admission refuses it at step
     /// W4, or at step L first.
     ///
-    /// Only block preparation looks a record up, and only for a block input its gate covers:
+    /// Only block preparation reads a record, and only for a block input its gate covers:
     /// one that passed its checks before step S (`inputs_checked`,
     /// `specs/account_id_commitment.md` section 9.4, D1 and D2). The candidate's own length,
     /// which step L measured, is compared before its identities are derived: a record of
@@ -214,6 +214,15 @@ impl<'state> Ed25519EvidenceContext<'state> {
         identities.entrypoint.install();
         let (metadata, equation) = (*record).clone();
         Some((PreparedSigned::with_metadata(signed, metadata), equation))
+    }
+
+    /// Whether a record holds the signature of `signed`, a block input its gate covers, so
+    /// that verifying it ahead would probably repeat finished work. This proves nothing: only
+    /// [`Self::get_single`] compares the envelope and returns its evidence.
+    pub(crate) fn holds_signature(&self, signed: &SignedTransaction) -> bool {
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        super::admission_work::note(signed, |work| work.evidence_lookups += 1);
+        single_signature(signed).is_some_and(|signature| self.find(&signature).is_some())
     }
 
     /// Look `tx` up as block preparation does: its owner framed, under a block proof that
@@ -581,6 +590,11 @@ mod tests {
         assert!(signed.record_verified_ed25519(&local, &policy).is_some());
         assert!(changed.record_verified_ed25519(&local, &policy).is_none());
         assert!(lookup(&ctx, changed.signed()).is_none());
+        // Work ahead of validation asks for the signature alone, under the same key.
+        assert!(ctx.holds_signature(signed.signed()));
+        assert!(!ctx.holds_signature(changed.signed()));
+        assert!(!Ed25519EvidenceContext::new(&local, &other).holds_signature(signed.signed()));
+        assert!(!Ed25519EvidenceContext::new(&remote, &policy).holds_signature(signed.signed()));
         let (single, proof) = lookup(&ctx, signed.signed()).unwrap();
         assert_eq!(transient, proof);
         assert_eq!(

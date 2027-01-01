@@ -57,8 +57,29 @@ fn da_source_storage_budget_projects_default_and_override_and_refuses_zero() {
     let default = parse_actual_config("").unwrap();
     assert_eq!(
         default.torii.da_ingest.source_storage_budget_bytes.get(),
-        4 << 30
+        32 << 30
     );
+    // The default policy must fit the default budget: one hour of a 6 Mbit/s ladder for
+    // four streams. Two parity shards protect at most four data shards of a fragment. Paid
+    // streams share three quarters.
+    let policy = default.torii.da_ingest.replication_policy.enforce(
+        iroha_data_model::da::types::BlobClass::TaikaiSegment,
+        Some(iroha_data_model::taikai::TaikaiAvailabilityClass::Hot),
+        &iroha_data_model::da::types::RetentionPolicy::default(),
+    );
+    let retained = policy
+        .0
+        .hot_retention_secs
+        .max(policy.0.cold_retention_secs)
+        * (6_000_000 / 8)
+        * 5
+        / 3;
+    let stream = default.torii.da_ingest.stream_storage_budget_bytes.get();
+    assert!(retained < stream, "{retained} bytes exceed {stream}");
+    let total = default.torii.da_ingest.source_storage_budget_bytes.get();
+    assert!(4 * stream <= total - total / 4);
+    assert_eq!(default.torii.da_ingest.stream_idle_secs.get(), 86_400);
+    assert_eq!(default.torii.da_ingest.max_queued_compute_jobs.get(), 16);
     let custom =
         parse_actual_config("[torii.da_ingest]\nsource_storage_budget_bytes = 123456").unwrap();
     assert_eq!(
@@ -68,4 +89,13 @@ fn da_source_storage_budget_projects_default_and_override_and_refuses_zero() {
     let error =
         parse_actual_config("[torii.da_ingest]\nsource_storage_budget_bytes = 0").unwrap_err();
     assert!(error.contains("source_storage_budget_bytes"));
+    for field in [
+        "stream_storage_budget_bytes",
+        "stream_idle_secs",
+        "max_queued_compute_jobs",
+    ] {
+        let parse = |value| parse_actual_config(&format!("[torii.da_ingest]\n{field} = {value}"));
+        assert!(parse(7).is_ok());
+        assert!(parse(0).unwrap_err().contains(field));
+    }
 }

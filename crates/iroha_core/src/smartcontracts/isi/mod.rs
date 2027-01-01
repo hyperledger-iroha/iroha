@@ -990,6 +990,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpOutboundVoidV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
     dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpForgedMintV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::sccp::FundSccpReconciliationV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::RegisterSccpTokenV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
     dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpRotationV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // Evidence records a pending offence. The penalty pipeline owns any later slash.
     dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
@@ -1204,6 +1205,10 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         ),
         (
             crate::runtime::catalog::additions::APPLICATION_POLLS.module,
+            std::collections::BTreeMap::from([(SetKeyValueBox::WIRE_ID, application_poll)]),
+        ),
+        (
+            crate::runtime::catalog::additions::MLDSA_APPLICATION_POLLS.module,
             std::collections::BTreeMap::from([(SetKeyValueBox::WIRE_ID, application_poll)]),
         ),
         (
@@ -1789,8 +1794,9 @@ mod registry_dispatch_tests {
         assert_reviewed_initial_family(family, &BTreeSet::new());
         assert_reviewed_asset_effect_family(
             family,
-            13,
+            14,
             &BTreeSet::from([
+                core::any::type_name::<iroha_data_model::isi::sccp::RegisterSccpTokenV1>(),
                 core::any::type_name::<RecordSccpMessage>(),
                 core::any::type_name::<FundSccpReconciliationV1>(),
                 core::any::type_name::<SettleSccpV1>(),

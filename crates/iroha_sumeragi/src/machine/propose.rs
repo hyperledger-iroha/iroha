@@ -7,7 +7,7 @@ use crate::{
     message::{BlockHeader, Proposal, ProposalMessage, TimeoutCert, WireMessage},
     preimage,
     safety::RecordedProposal,
-    types::{ControlWitness, Hash32},
+    types::{ControlWitness, Hash32, Millis},
 };
 
 impl Core {
@@ -68,6 +68,31 @@ impl Core {
         }
     }
 
+    /// The driver applied the parent of the block at `height`, which may be created from the
+    /// local time `floor` on (§4.5): aim the view-zero build at it (§9.1). A scheduling hint
+    /// from this node's own observations. It moves only a build that is still scheduled, so no
+    /// view timer, request, reservation or later view depends on it.
+    pub fn aim_proposal(&mut self, now: Millis, height: u64, floor: Millis) {
+        if self.halted.is_some() || self.tip.height.checked_add(1) != Some(height) {
+            return;
+        }
+        self.pm.aim(self.now.max(now), floor);
+        if !self.awaiting && matches!(self.build, Build::Scheduled(_)) {
+            let at = self
+                .pm
+                .propose_time(self.t_enter, self.cfg.params.block_time);
+            self.build = Build::Scheduled(at);
+        }
+    }
+
+    /// The driver held a finished build of the current height for `waited` until its clock
+    /// floor. Only the pacing estimate reads this (§9.1).
+    pub fn exclude_build_wait(&mut self, height: u64, waited: Millis) {
+        if !self.awaiting && height == self.height {
+            self.pm.exclude_wait(waited);
+        }
+    }
+
     /// Prefer the certified body. After an unanswered fetch, a second verified
     /// quorum can permit fresh work while the fetch continues. A timer alone
     /// cannot authorize a replacement. The first successful reservation wins.
@@ -95,7 +120,7 @@ impl Core {
             self.build = Build::Idle;
             return;
         }
-        let budget = self.pm.exec_budget(self.cfg.params.e_max);
+        let budget = self.pm.begin_build(self.now, self.cfg.params.e_max);
         let req = self.next_req;
         self.next_req = self.next_req.saturating_add(1);
         self.fresh_build = Some(FreshBuild {
@@ -175,6 +200,7 @@ impl Core {
             return;
         }
         let Some(crate::proposal_admission::BuiltPayload { payload, admission }) = payload else {
+            self.pm.build_started = None;
             self.wait_for_work(req, ready, false);
             return;
         };
@@ -184,6 +210,7 @@ impl Core {
             return;
         }
         if too_large {
+            self.pm.build_started = None;
             self.wait_for_work(req, ready, too_large);
             return;
         }
@@ -312,7 +339,7 @@ impl Core {
             origin_view: self.view,
             parent_hash: self.tip.block_hash,
             parent_result: self.tip.result,
-            payload_hash: preimage::payload_hash(&*self.crypto, payload.as_slice()),
+            payload_hash: self.crypto.hash_payload(&payload),
             availability_digest: crate::types::Hash32::ZERO,
             payload_len: u32::try_from(payload.as_slice().len()).unwrap_or(u32::MAX),
             proposer: me.index,

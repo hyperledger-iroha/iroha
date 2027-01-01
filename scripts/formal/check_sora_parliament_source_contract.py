@@ -1626,9 +1626,11 @@ def require_block_start_construction(state: str) -> None:
          "original armed State owner writer retirement", "2e13183a5b1d2bf71b0e24ebe42df5cecc2f97025d4930b9a9c8f0be410b53e1"),
         (state_path, "impl Drop for StateBlock<'_>", None, (),
          "original armed State owner refund and notice order", "777282508d62d77ce46bdcf1b6bd52824be655d44dab69a9b92940e3e89866ba"),
+        # The replacement shares the ordinary carrier's pre-acquisition reservation.
+        # It still authenticates against the acquired predecessor before DA rewind.
         (state_path, "fn block_and_revert_with_pristine_carrier_stage_inner<E: std::fmt::Debug>(",
          "impl State", (replacement_lint, gate),
-         "conditional replacement acquisition and handoff", "5a0236b8bf7dee43546ec3fe4d7295bfd3944c94feb44c6c02d221e564f9b4d9"),
+         "conditional replacement acquisition and handoff", "f063f687b16720f400975d913a091dc2b48dbf1c0d4025de182566778997d186"),
     )
     for location, declaration, owner, attributes, obligation, expected in owners:
         item = construction_rust_item(sources[location], declaration, location, owner, attributes)
@@ -1994,11 +1996,31 @@ def require_retired_parliament_release_exposure() -> None:
                 raise RuntimeError(f"{path}: current Parliament handler body changed: {name}")
     startup = rust_item(daemon, "async fn activate_with_runtime_deps(", daemon_path)
     builder = rust_item(startup, "let runtime_deps = (|| {", daemon_path)
+    # The only additional attachment is the SCCP Solana attestor. Its setter
+    # preserves the other dependencies and absence keeps the original builder.
+    setter = construction_rust_item(located_torii, "pub fn with_solana_attestor(", torii_path,
+                                    "impl ToriiRuntimeDeps", ("#[must_use]",))
+    if rust_token_digest(setter) != rust_token_digest("""
+        pub fn with_solana_attestor(mut self, attestor: Arc<sccp::solana::SolanaAttestor>) -> Self {
+            self.solana_attestor = Some(attestor);
+            self
+        }
+    """):
+        raise RuntimeError(f"{torii_path}: unexpected work in the Solana attestor setter")
+    continuation = compact_rust("""
+        )();
+        let runtime_deps = if let Some(attestor) = solana_attestor {
+            runtime_deps.with_solana_attestor(attestor)
+        } else {
+            runtime_deps
+        };
+        let queue_backpressure = queue.backpressure_handle();
+    """)
     # BLS-normal and ML-DSA-65 nodes use their own key for both private
     # settlement signers. The builder installs no Parliament share provider.
     if (compact_rust(mask_rust(startup)).count("letruntime_deps=(||{") != 1
             or rust_token_digest(builder) != "4b2d9d93cab975f812570a11edf7485432adb219992a4f91b49f64d8f83cebd9"
-            or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(")();letqueue_backpressure=")):
+            or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(continuation)):
         raise RuntimeError(f"{daemon_path}: current Torii dependency construction changed")
 
 
@@ -2123,9 +2145,10 @@ def require_block_start_phase_call_order(state: str) -> None:
         raise RuntimeError(f"{state_path}: start phases changed their reviewed complete entry bodies")
 
 
-# The ordinary carrier uses the original pre-block World. Its admission failure
-# remains a local deferral, as in the replacement path before DA rewind.
-BLOCK_START_CONSTRUCTOR_DIGEST = "77686d9024bb5c4fd837c0dba49dad91894167867bb910db92f693139b1dcb8f"
+# Only a full history pool can reclaim a pending merge and retry the same
+# reservation once. Membership refusal stays local and precedes acquisition.
+# The original pre-block World still fills the admitted carrier before either callback.
+BLOCK_START_CONSTRUCTOR_DIGEST = "e5f147a0347e2615034f321710fd0c38760005d2c038f8a33ad9dc8c22641461"
 
 
 def require_block_start_world_transition_refusals(located: str, constructor: str) -> None:
@@ -2627,6 +2650,12 @@ KEYED_RETIREMENT = (
     'letretired=publication.retired_keyed.take();'
     'ifpublication.published&&letSome((previous,Some(tip)))=retired{previous.notify_session_export(tip);}'
 )
+# Only a newly published block schedules local transaction history work.
+# Every writer and notice must already have retired. Return the original verdict.
+HISTORY_MERGE = (
+    'ifmatches!(result,StatePublicationOutcome::Published){'
+    'self.state_ref.transactions.schedule_history_merge();}'
+)
 
 
 def require_publication_kura_cleanup(publication: str) -> None:
@@ -2688,9 +2717,10 @@ def require_publication_kura_cleanup(publication: str) -> None:
                 'ifself.publication.as_ref().is_some_and(|publication|publication.published)'
                 '&&letSome(checkpoint)=self.publication.as_mut().expect("publication").runtime_checkpoint.take()'
                 '{checkpoint.publish();}'
-                + KEYED_RETIREMENT + '}' + notices + 'result}')
+                + KEYED_RETIREMENT + '}' + notices + HISTORY_MERGE + 'result}')
     if (engine.count(".retire_notices()") != 2 or engine.count(notices) != 2 or engine.count(unwind) != 1
             or source.count("notify_session_export(") != 1
+            or source.count("schedule_history_merge(") != 1
             or not engine.endswith(terminal) or attempt.count('.retire_notices()') != 0):
         raise RuntimeError(f"{path}: original Kura notices must follow complete State cleanup")
 
@@ -3299,7 +3329,7 @@ def require_parliament_commit_publication(state: str) -> None:
     require_all(replay_path, replay, (
         "require_body_admission(block,&budget)?;",
         "returncompleted.acknowledge(block,qc,&budget,&mutencode);",
-        "matchself.prepare_with_origin(block,qc,CommitTelemetryOrigin::HistoricalReplay)?{Some(result)ifresult==qc.result=>{}",
+        "letprepared=self.prepare_with_origin(block,qc,CommitTelemetryOrigin::HistoricalReplay);self.retire_append_result();matchprepared?{Some(result)ifresult==qc.result=>{}",
         "self.commit(block,qc)?;",
         "ifletErr(error)=self.retire_completed_replay(block,qc){"
         "ifletPublicationError::RecoveryRequired(reason)=&error{"
@@ -3387,7 +3417,8 @@ def require_parliament_commit_publication(state: str) -> None:
         "&&letSome(checkpoint)=self.publication.as_mut().expect(\"publication\").runtime_checkpoint.take()"
         "{checkpoint.publish();}"
         + KEYED_RETIREMENT + "}"
-        "self.publication.as_mut().expect(\"retainedoriginalpublication\").geometry_cleanup.retire_notices();result",
+        "self.publication.as_mut().expect(\"retainedoriginalpublication\").geometry_cleanup.retire_notices();"
+        + HISTORY_MERGE + "result",
         '#[cfg(feature="telemetry")]lettelemetry_origin=this.committed_telemetry_origin().map_err(|_|TransactionsBlockError::WorldCommitPreparation)?;',
     ))
     require_publication_kura_cleanup(publication)
@@ -3679,7 +3710,9 @@ impl<'state> StateBlock<'state> {
 # The original block also retains its authenticated genesis runtime foundation.
 # The keyed cut retains its exact tip for a post-publication export notice.
 # Slash telemetry borrows the charged amounts after lifecycle release.
-ORIGINAL_PUBLICATION_OWNER_DIGEST = "b73038155e54b7068a58aa7e7a237eaf5c2bc1af08153cb6768425864656ce40"
+# Without prepared effects or an output plan the first attempt prunes expired
+# AXT guards and their unreferenced budget families before freezing the World.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "99d7a9167b7ca905282bd774de4e223942de62f2acf9210b151abdac6deebd9e"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"
@@ -6201,6 +6234,23 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
                     ));
                 }
             };
+        let block_gas_limit = state_access.block_gas_limit();
+        let bounded_by_its_signer = checked
+            .as_accepted()
+            .external()
+            .is_some_and(|signed| signed.instructions().requires_transaction_gas_limit());
+        if proposal_gas_cost > block_gas_limit && !bounded_by_its_signer {
+            return Err(Self::refused(
+                Error::NexusFeeAdmissionRejected {
+                    code: FeeRejectionCode::InvalidGasLimit,
+                    reason: format!(
+                        "the transaction needs {proposal_gas_cost} gas and a block holds \\
+                         {block_gas_limit}"
+                    ),
+                },
+                checked,
+            ));
+        }
         let enqueued_at_ms = self.validation_timestamp_ms(checked.as_accepted());
         let expires_at = self
             .expiry_deadline_with_enqueue_timestamp(checked.as_accepted(), Some(enqueued_at_ms));

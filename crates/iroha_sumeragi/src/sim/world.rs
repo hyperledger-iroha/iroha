@@ -146,6 +146,29 @@ pub struct Machine {
     pub retired: BTreeSet<PublicKey>,
 }
 
+impl Machine {
+    /// Compare projected finish in local clock time to the current O5 deadline.
+    fn manifest_overruns(
+        &self,
+        start: Millis,
+        local_wake: Millis,
+        rows: u64,
+        carry_us: u64,
+        q: u64,
+    ) -> bool {
+        let profile = self.profile;
+        let service = (2 * (rows + 1))
+            .saturating_mul(profile.cpu_us_per_pairing)
+            .saturating_add(profile.cpu_us_per_event)
+            .saturating_add(carry_us)
+            / 1_000;
+        let budget = 2
+            + (q + 8).saturating_mul(profile.cpu_us_per_pairing) / 1_000
+            + profile.cpu_us_per_event / 1_000;
+        self.clock.local(start.saturating_add(service)) > local_wake.saturating_add(budget)
+    }
+}
+
 /// A durable safety record.
 #[derive(Clone, Debug)]
 pub struct Durable {
@@ -200,6 +223,8 @@ pub struct Replica {
     last_persisted: BTreeMap<PublicKey, SafetyRecord>,
     /// Largest `Tick` lateness observed (local ms).
     pub max_tick_late: Millis,
+    // A pending verification can yield to one imminent timer, never an unbounded series.
+    manifest_yielded: bool,
     /// `(next_wakeup, local time it was first reported)`.
     wake_mark: (Millis, Millis),
     /// The builder's latest `BuildPayload` answered `EMPTY` whose `PayloadReady{req}` is still
@@ -213,6 +238,8 @@ pub struct Replica {
     build_source: Option<crate::api::ControlWitnessContext>,
     /// Completed original payload retained while a regressed wall clock catches up.
     completed_build: Option<(u64, crate::availability::PayloadBytes)>,
+    /// Payload finished ahead of its clock floor, reused by every request of the same source.
+    held_build: Option<clock_guard::HeldBuild>,
     /// Original fresh authored body withheld immediately before proposal signing.
     authored_clock: Option<(u64, AvailableBody)>,
 }
@@ -239,6 +266,13 @@ enum Ev {
         r: usize,
         epoch: u64,
         req: u64,
+        floor: u64,
+    },
+    /// The application learned the wall time from which `height` may be created.
+    ProposalFloor {
+        r: usize,
+        epoch: u64,
+        height: u64,
         floor: u64,
     },
     Arrive {
@@ -585,12 +619,14 @@ impl World {
                     halted: None,
                     last_persisted: BTreeMap::new(),
                     max_tick_late: 0,
+                    manifest_yielded: false,
                     wake_mark: (0, 0),
                     pending_ready: None,
                     clock_ready: None,
                     build_request: None,
                     build_source: None,
                     completed_build: None,
+                    held_build: None,
                     authored_clock: None,
                 };
                 machine.replicas[i] = Some(replicas.len());
@@ -837,6 +873,16 @@ impl World {
                     self.clock_payload_ready(r, req, floor);
                 }
             }
+            Ev::ProposalFloor {
+                r,
+                epoch,
+                height,
+                floor,
+            } => {
+                if self.alive(r, epoch) {
+                    self.proposal_floor_known(r, height, floor);
+                }
+            }
             Ev::Arrive { r, from, msg } => self.arrive(r, from, &msg),
             Ev::Local { r, epoch, event } => {
                 if self.alive(r, epoch) {
@@ -920,6 +966,34 @@ impl World {
         self.machines[self.replicas[r].machine].epoch
     }
 
+    /// A signed manifest verifies its table and each row in a single Core call. If that
+    /// call would occupy the virtual CPU past the ordinary O5 tick budget, leave the
+    /// message in place and dispatch the imminent timer first. A new input can change
+    /// the head of the queue. Only actual work in `process` is charged.
+    fn manifest_spans_tick(&self, r: usize, start: Millis, wake: Millis) -> bool {
+        let rep = &self.replicas[r];
+        if rep.manifest_yielded || wake <= start || wake == Millis::MAX {
+            return false;
+        }
+        let Some((height, bytes)) = rep.host.next_manifest() else {
+            return false;
+        };
+        let instance = &self.instances[rep.inst];
+        let Ok(shape) = instance.epoch(height).da_layout.shape(u64::from(bytes)) else {
+            return false;
+        };
+        let rows = u64::try_from(shape.chunk_count()).expect("protocol-bounded manifest");
+        // The P6 budget uses the initial committee even when the layout rotates.
+        let q = u64::try_from(instance.committee(1).q()).expect("bounded committee");
+        self.machines[rep.machine].manifest_overruns(
+            start,
+            rep.host.next_wakeup(),
+            rows,
+            rep.cpu_carry_us,
+            q,
+        )
+    }
+
     /// Recompute the time at which replica `r` next has work.
     pub fn refresh(&mut self, r: usize) {
         let rep = &self.replicas[r];
@@ -927,8 +1001,12 @@ impl World {
         let t = match &rep.host {
             host if machine.up && host.running() => {
                 let wake = machine.clock.global_at(host.next_wakeup());
-                let t = if host.has_input() {
-                    wake.min(self.now)
+                let start = self.now.max(rep.busy_until);
+                let t = if host.has_input()
+                    && (cfg!(sumeragi_mutation = "ML48")
+                        || !self.manifest_spans_tick(r, start, wake))
+                {
+                    wake.min(start)
                 } else {
                     wake
                 };
@@ -978,6 +1056,8 @@ impl World {
             let _ = write!(what, " [m{sender}]");
         }
         let is_tick = matches!(event, Event::Tick);
+        // An idle tick must not exempt a manifest arriving later from the deadline.
+        rep.manifest_yielded = is_tick && rep.host.next_manifest().is_some();
         let clock_refusal = self.clock_guard_failure(r, &event);
         let rep = &mut self.replicas[r];
         // F37 must get past transport and ingress while an honest Core is still at
@@ -1826,6 +1906,7 @@ impl World {
             rep.txs.remove(&id);
         }
         let config = self.instances[inst].applied_config(height);
+        self.schedule_proposal_floor(r, block, at);
         self.schedule(
             at,
             Ev::Local {
@@ -2022,12 +2103,18 @@ impl World {
         self.replicas[r].completed_build = None;
         self.replicas[r].authored_clock = None;
         self.replicas[r].clock_ready = None;
+        if self.reuse_held_build(r, req, at) {
+            return;
+        }
+        let early = self.builds_early(r);
         let floor = self.builder_clock_floor(r, height, &payload);
         let wait = !payload.is_empty()
             && self.clock_guard.is_some()
             && !self.machines[m].byz
             && !cfg!(sumeragi_mutation = "MS68")
-            && floor.is_none_or(|floor| self.wall_ms(m) < i64::try_from(floor).unwrap_or(i64::MAX));
+            && floor.is_none_or(|floor| {
+                !early && self.wall_ms(m) < i64::try_from(floor).unwrap_or(i64::MAX)
+            });
         if wait {
             let floor = floor.unwrap_or_else(|| {
                 u64::try_from(self.wall_ms(m))
@@ -2496,6 +2583,7 @@ impl World {
             rep.build_request = None;
             rep.build_source = None;
             rep.completed_build = None;
+            rep.held_build = None;
             rep.authored_clock = None;
             self.ready[r] = Millis::MAX;
         }
@@ -2608,6 +2696,7 @@ impl World {
                     let rep = &mut self.replicas[r];
                     let core_wake = core_wakeup(&*rep.host);
                     rep.wake_mark = (core_wake, local_now);
+                    rep.manifest_yielded = false;
                     if let Some(core) = rep.host.core() {
                         rep.height = core.status().height;
                     }
@@ -2617,6 +2706,7 @@ impl World {
                     rep.build_request = None;
                     rep.build_source = None;
                     rep.completed_build = None;
+                    rep.held_build = None;
                     rep.authored_clock = None;
                     rep.applied = rep.store.last().map_or_else(
                         || {
@@ -3169,6 +3259,22 @@ pub(super) fn seed_iter(default: u64) -> impl Iterator<Item = u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_tick_budget_includes_fractional_work_and_accepts_equality() {
+        let mut world = World::new(Scenario::base("manifest_tick_budget", 12, 4));
+        let machine = &mut world.machines[0];
+        machine.clock = Clock::default();
+        machine.profile.cpu_us_per_pairing = 8_000;
+        machine.profile.cpu_us_per_event = 0;
+        // 112 ms of work with a 90 ms allowance needs exactly a 22 ms head start.
+        let wake = machine.clock.local(122);
+        assert!(!machine.manifest_overruns(100, wake, 6, 0, 3));
+        assert!(machine.manifest_overruns(100, wake - 1, 6, 0, 3));
+        machine.profile.cpu_us_per_event = 500;
+        assert!(!machine.manifest_overruns(100, wake, 6, 499, 3));
+        assert!(machine.manifest_overruns(100, wake, 6, 500, 3));
+    }
 
     // Captured original owned constructor: the epoch-only projection must preserve every field.
     fn original_config(instance: &Inst, height: u64) -> HeightConfig {

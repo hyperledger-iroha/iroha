@@ -1,13 +1,14 @@
 //! Source/charge shape checks for receipt-bearing canonical execution outputs.
 //! These checks do not authenticate execution, a fee policy, or finality.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::{NexusFeeReceipt, NexusFeeScheduleInputs, NexusFeeSettlementV1};
 use crate::{
     block::execution_output::ExecutionOutputV1,
+    isi::{InstructionRegistry, installed_instruction_registry},
     nexus::FeeDebitSource,
-    transaction::{FeeChargeKind, TransactionEntrypoint, fee_metered_bytes},
+    transaction::{FeeChargeKind, SignedTransaction, TransactionEntrypoint, fee_metered_bytes},
 };
 use iroha_crypto::Hash;
 use iroha_primitives::numeric::{Numeric, Quantity};
@@ -119,6 +120,17 @@ impl NexusFeeReceipt {
         input: &TransactionEntrypoint,
         height: u64,
     ) -> Result<(), String> {
+        self.validate_with_meter(input, height, fee_metered_bytes)
+    }
+
+    /// Only the local constructor may share its own measurement. Every
+    /// received receipt goes through the independent signed-input meter.
+    fn validate_with_meter(
+        &self,
+        input: &TransactionEntrypoint,
+        height: u64,
+        meter: impl FnOnce(&SignedTransaction) -> Result<usize, norito::Error>,
+    ) -> Result<(), String> {
         let transaction = match input {
             TransactionEntrypoint::External(transaction) => transaction,
             TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
@@ -162,7 +174,7 @@ impl NexusFeeReceipt {
                     && limit.max_amount >= self.fee_amount
             })
             || self.schedule.tx_bytes_len
-                != u64::try_from(fee_metered_bytes(transaction).map_err(|error| error.to_string())?)
+                != u64::try_from(meter(transaction).map_err(|error| error.to_string())?)
                     .map_err(|_| "Nexus metered length exceeds u64")?
         {
             return Err("Nexus receipt differs from its original signed fee intent".into());
@@ -196,7 +208,121 @@ impl NexusFeeReceipt {
     }
 }
 
+/// The original registry owner, including a still-cold default registry.
+/// Only a canonical, unmetered root admits a single visit to the framed
+/// payload and the bare witness.
+struct TransferFeeProfile(Option<Arc<InstructionRegistry>>);
+
+impl TransferFeeProfile {
+    /// Keep the registry alive across one local measurement and its use.
+    fn capture() -> Option<Self> {
+        (norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            && !norito::core::prepaid_validation_active()
+            && norito::core::default_encode_flags() == norito::core::header_flags::COMPACT_LEN)
+            .then(|| Self(installed_instruction_registry()))
+    }
+
+    /// Every install changes the owner even when restoring the same wire ID.
+    fn unchanged(&self) -> bool {
+        match (&self.0, Self::capture()) {
+            (Some(before), Some(Self(Some(after)))) => Arc::ptr_eq(before, &after),
+            (None, Some(Self(None))) => true,
+            _ => false,
+        }
+    }
+}
+
 impl ExecutionOutputV1 {
+    /// Produce a receipt for an empty successful Network transfer. The source
+    /// and byte count in the template are overwritten. No supplied receipt or
+    /// measurement is accepted as evidence of execution or funding.
+    ///
+    /// The caller must use ordinary execution if construction returns `None`.
+    /// A received row must always go through [`Self::validate_structure`].
+    #[must_use]
+    pub fn with_measured_transfer_fee(
+        mut self,
+        inputs: &crate::block::SignedBlock,
+        signed: &SignedTransaction,
+        mut template: NexusFeeReceipt,
+    ) -> Option<Self> {
+        use crate::{
+            asset::instructions::TransferAsset, isi::transfer::TransferBox, transaction::Executable,
+        };
+
+        let network = self.network()?;
+        let input = inputs.network_entrypoint_at(usize::try_from(network.input_index).ok()?)?;
+        let TransactionEntrypoint::External(actual) = input else {
+            return None;
+        };
+        if !std::ptr::eq(actual, signed)
+            || actual.attachments().is_some()
+            || !actual.metadata().is_empty()
+            || actual.fee_payment_intent().sponsor_program().is_some()
+            || network.result.nexus_fee_receipt().is_some()
+            || !matches!(&*network.result, Ok(steps) if steps.is_empty())
+            || !network.result.batch_transfer_outcomes().is_empty()
+            || !network.result.contract_events().is_empty()
+            || !network.completions.is_empty()
+            || self
+                .trigger_lifecycle()
+                .is_some_and(|trace| !trace.effects().is_empty())
+        {
+            return None;
+        }
+        let Executable::Instructions(list) = actual.instructions() else {
+            return None;
+        };
+        let [instruction] = list.as_ref() else {
+            return None;
+        };
+        let any = instruction.as_any();
+        if !any.is::<TransferAsset>()
+            && !matches!(
+                any.downcast_ref::<TransferBox>(),
+                Some(TransferBox::Asset(_))
+            )
+        {
+            return None;
+        }
+
+        let height = inputs.header().height().get();
+        template.source_id = *Hash::from(actual.try_hash_as_entrypoint().ok()?).as_ref();
+        let profile = TransferFeeProfile::capture();
+        let bytes = fee_metered_bytes(actual).ok()?;
+        template.schedule.tx_bytes_len = u64::try_from(bytes).ok()?;
+        if let Some(profile) = &profile {
+            // For an External Network success the only structure check that
+            // depends on the receipt is validate_for_network_input. Check the
+            // entire remaining row (including any lifecycle trace) as usual.
+            self.validate_structure(height, inputs).ok()?;
+            template
+                .validate_with_meter(input, height, |transaction| {
+                    // This borrow covers the complete concrete instruction,
+                    // signed terms and witness. Nothing escapes this call.
+                    if std::ptr::eq(actual, transaction) && profile.unchanged() {
+                        Ok(bytes)
+                    } else {
+                        fee_metered_bytes(transaction)
+                    }
+                })
+                .ok()?;
+        }
+        let result = match &mut self {
+            Self::Network(row) => &mut row.result,
+            Self::NetworkWithLifecycle(row) => &mut row.execution.result,
+            _ => return None,
+        };
+        result.set_nexus_fee_receipt(Some(template));
+        if profile.is_none() {
+            // In a bounded or noncanonical scope preserve the complete
+            // receipt-bearing traversal, including its second meter visit.
+            self.validate_structure(height, inputs).ok()?;
+        }
+        Some(self)
+    }
+
     /// Count the complete canonical frame of an output for budget accounting.
     /// Only a plain Network terminal or empty direct flat-fee success has a
     /// reusable count. The input index is a fixed-width u32 in both cases.
@@ -403,6 +529,33 @@ mod tests {
         direct.schedule.base_fee = Quantity::from(1_u32);
         assert!(direct.flat_fee_lengths().is_none());
         assert!(direct.validate_for_network_input(&input, 42).is_err());
+    }
+
+    /// Reuse must stop even for an identical registry reinstall or a scope
+    /// which would have enough remaining work for another full traversal.
+    #[test]
+    fn transfer_fee_profile_refuses_changed_limits_layout_and_registry() {
+        use norito::core::{DecodeLimits, WireLayout, WireLayoutGuard, with_decode_limits_scope};
+
+        // Keep the model's thread-local test registry on a disposable thread.
+        std::thread::spawn(|| {
+            crate::isi::set_instruction_registry(InstructionRegistry::new());
+            let profile = TransferFeeProfile::capture().unwrap();
+            assert!(profile.unchanged());
+            with_decode_limits_scope(
+                DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256),
+                || assert!(!profile.unchanged()),
+            );
+            for layout in [WireLayout::Fixed, WireLayout::Dense] {
+                let _guard = WireLayoutGuard::enter(layout);
+                assert!(!profile.unchanged());
+            }
+            assert!(profile.unchanged());
+            crate::isi::set_instruction_registry(InstructionRegistry::new());
+            assert!(!profile.unchanged());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

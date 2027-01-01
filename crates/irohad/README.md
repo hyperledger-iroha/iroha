@@ -383,29 +383,28 @@ qualification:
   every worker probe, each fetch, and each signer resolution recheck the exact
   role-specific qualification before and after provider work.
 
-Governance DAG Kubo request authentication, signed-HTTP head CAS
-authentication, and sealed monotonic checkpoint/publish-intent storage are
-separate required registry slots. When the service is enabled, irohad qualifies
-their exact stable handles, revisions, and public-policy digests before Sumeragi
-startup, then prepares and supervises the service from the already resolved
-config view. The Kubo and head adapters must each return a live
-`GovernanceDagRequestIngressQualificationV1` matching the exact configured
+Governance DAG signed-HTTP head CAS authentication and sealed monotonic
+checkpoint/publish-intent storage are separate required registry slots. When the
+service is enabled, irohad qualifies their exact stable handles, revisions, and
+public-policy digests before Sumeragi startup, then prepares and supervises the
+service from the already resolved config view. The head adapter must return a
+live `GovernanceDagRequestIngressQualificationV1` matching the exact configured
 `GovernanceDagRequestIngressBindingV1`, exposed by
-`ipfs_request_ingress_binding()` and `head_request_ingress_binding()`. The only
+`head_request_ingress_binding()`. The only
 accepted ingress contract is an exclusive authenticated receiver backed by one
 shared sealed atomic replay namespace for the complete replica set through
 envelope expiry. The service rechecks identity around every authenticated
 request and sealed CAS operation.
 
-The publisher uses one fixed Kubo UnixFS profile, locally derives every expected
-CID, and publishes the public head only through signed-HTTP strong-ETag CAS.
-Its mirror retains the protocol-fixed suffix of at most 65,536 blocks and 512
-MiB of canonical source bytes. A sealed intent owns the derived mirror candidate;
-checkpoint/source recovery must reproduce its exact digest. All referenced Kubo
-objects are verified or repaired before the public-head CAS, each checkpoint
-generation receives a full first audit, and later polls rotate through the
-retained objects. A missing post-CAS pin or object is restored from authenticated
-bytes only when it reproduces the same deterministic CID.
+The publisher needs no external object store and publishes the public head only
+through signed-HTTP strong-ETag CAS. Its mirror retains the protocol-fixed suffix
+of at most 65,536 blocks and 512 MiB of canonical source bytes. A sealed intent
+owns the derived mirror candidate; checkpoint/source recovery must reproduce its
+exact digest. Blocks that leave the suffix are first written to digest-linked
+archive files in the service state directory and read back. The mirror's
+loopback listener serves retained blocks by block CID and archives by BLAKE3
+digest. A missing or damaged archive fails closed until the operator restores the
+exact file.
 
 Preparation also yields the service-owned authenticated mirror-read capability.
 The launcher installs it into the embedded `NodeHandle` exactly once, before
@@ -729,6 +728,15 @@ Run these with a new binary before it replaces an old one:
   The new private directory contains the unchanged signed checkpoint, a sparse Kura store with
   certified prefix proofs and actual H+1, and a final `checkpoint-transfer.json` inventory.
   Direct read-only restore uses the exporter's public snapshot key and Merkle chunk size.
+- `--check-replay --axt-issuance-request <request.json> --axt-issuance-output <new-file>`
+  exports one finalized source call and the current issuing authority after a matched replay,
+  for [issuing AXT spends](../../specs/amx.md#issuing-spends). The closed JSON request has
+  `schema` (`iroha.axt-issuance-export-request.v1`), `network_id`, `source_height`,
+  `source_tx_index`, `source_call` and `target` (`dataspace_id` and `code_hash` of the deployed
+  contract that will redeem). The call must contain one or two equal transfers of one asset. The
+  output needs an existing owner-private parent outside every node and configuration store. The
+  command prints the transfers, issuer, next handle counter and SHA-256, uses no issuer key and
+  signs nothing. The file contains all quantity effects of the call, including fees.
 - `--receive-runtime-checkpoint-from <Torii-origin> --runtime-checkpoint-output <new-directory>`
   downloads a served package and checks the complete State at H and actual H+1 on a Strict copy.
   With `snapshot.mode = "read_write"`, the recipient signs an immutable copy of H with its own

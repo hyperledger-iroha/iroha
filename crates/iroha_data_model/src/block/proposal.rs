@@ -7,6 +7,8 @@ use crate::{
     sumeragi_lanes::{SumeragiLaneMerge, SumeragiLaneMergeSection},
 };
 
+pub(super) mod ranges;
+
 impl SignedBlock {
     /// Try to write the original proposal into an exact, already admitted destination.
     ///
@@ -162,7 +164,7 @@ struct Context<'a> {
 #[derive(Encode, PartialEq, Eq)]
 struct Payload<'a> {
     header: BlockHeader,
-    external_entrypoints: Elements<'a, TransactionEntrypoint>,
+    external_entrypoints: ranges::Entrypoints<'a>,
     da_commitments: OutputFieldRef<'a, Option<DaCommitmentBundle>>,
     da_proof_policies: OutputFieldRef<'a, Option<DaProofPolicyBundle>>,
     da_pin_intents: OutputFieldRef<'a, Option<DaPinIntentBundle>>,
@@ -231,7 +233,7 @@ impl<'a> Payload<'a> {
         }
         Ok(Self {
             header,
-            external_entrypoints: Elements(external),
+            external_entrypoints: ranges::Entrypoints(external, None),
             da_commitments: OutputFieldRef(&source.da_commitments),
             da_proof_policies: OutputFieldRef(&source.da_proof_policies),
             da_pin_intents: OutputFieldRef(&source.da_pin_intents),

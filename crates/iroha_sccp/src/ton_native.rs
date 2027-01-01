@@ -732,22 +732,29 @@ fn verify_block_signatures_with(
             .ok_or(invalid)?;
     }
     by_node.sort_unstable_by_key(|row| row.0);
+    let by_node: &[_] = &by_node;
+    let signer = |signature: &TonValidatorSignatureV1| {
+        by_node
+            .binary_search_by_key(&signature.node_id_short, |row| row.0)
+            .ok()
+            .map(|index| &validators[by_node[index].1])
+    };
+    // Who signs, and with what weight, is known before any signature is checked.
     let mut signed_weight = 0_u64;
     for signature in entries {
-        let index = by_node
-            .binary_search_by_key(&signature.node_id_short, |row| row.0)
-            .map_err(|_| invalid)?;
-        let validator = &validators[by_node[index].1];
+        let validator = signer(signature).ok_or(invalid)?;
         signed_weight = signed_weight.checked_add(validator.weight).ok_or(invalid)?;
-        let bytes = <&[u8; 64]>::try_from(signature.signature.as_slice()).map_err(|_| invalid)?;
-        iroha_crypto::verify_ed25519_signature_borrowed(
-            &validator.public_key,
-            bytes,
-            &transcript[..used],
-        )
-        .map_err(|_| invalid)?;
     }
     if u128::from(signed_weight) * 3 <= u128::from(total_weight) * 2 {
+        return Err(invalid);
+    }
+    let signature = |index: usize| {
+        let entry = &entries[index];
+        let bytes = <&[u8; 64]>::try_from(entry.signature.as_slice()).ok()?;
+        Some((&signer(entry)?.public_key, bytes))
+    };
+    let transcript = &transcript[..used];
+    if !iroha_crypto::verify_ed25519_signatures_borrowed(transcript, entries.len(), signature) {
         return Err(invalid);
     }
     Ok(())

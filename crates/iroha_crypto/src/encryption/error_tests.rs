@@ -4,7 +4,7 @@ use std::{error::Error as _, fmt, fmt::Write as _};
 
 use super::{Error, SysError};
 
-fn error_cases() -> [(Error, &'static str); 6] {
+fn error_cases() -> [(Error, &'static str); 7] {
     [
         (
             Error::NonceGeneration(SysError::UNSUPPORTED),
@@ -20,6 +20,10 @@ fn error_cases() -> [(Error, &'static str); 6] {
         (
             Error::InvalidKeyLength,
             "Provided key material has an invalid length",
+        ),
+        (
+            Error::SealLimit,
+            "Transport key reached its limit of sealed records",
         ),
     ]
 }

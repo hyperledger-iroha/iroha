@@ -105,7 +105,7 @@ def _network_id(network: Path) -> str:
 
 
 def _generate(output: Path, bin_dir: Path, base_port: int, p2p_port: int,
-              sccp_operator: str | None = None) -> str:
+              sccp_operator: str | None = None, fhe_governor: str | None = None) -> str:
     """Found a new NPoS root and atomically publish the seated genesis identity last."""
     network = output / "network"
     kagami = bin_dir / "kagami"
@@ -117,7 +117,8 @@ def _generate(output: Path, bin_dir: Path, base_port: int, p2p_port: int,
     before = _network_id(network)
     _run(output, "parliament", bin_dir / "iroha", "--config", network / "client.toml",
          "taira", "seat-parliament", "--localnet-dir", network,
-         *(() if sccp_operator is None else ("--sccp-operator-public-key", sccp_operator)))
+         *(() if sccp_operator is None else ("--sccp-operator-public-key", sccp_operator)),
+         *(() if fhe_governor is None else ("--fhe-governor-public-key", fhe_governor)))
     _run(output, "sign-genesis", kagami, "genesis", "sign", network / "genesis.json",
          "--private-key-file", network / "genesis.private_key",
          "--config", network / "peer0.toml", "--out-file", network / "genesis.signed.nrt",
@@ -247,7 +248,7 @@ def _stage_inrou(output: Path, iroha: Path, workspace: Path,
 def prepare_genesis(output: Path, bin_dir: Path, commit: str, inrou_dir: Path,
                     source_manifest: Path, *, base_port: int = 8080,
                     public_origins: tuple[str, ...] | list[str] | None = None,
-                    sccp_operator: str | None = None) -> dict:
+                    sccp_operator: str | None = None, fhe_governor: str | None = None) -> dict:
     """Create fresh host-local keys, genesis, clients, Inrou stage and initial units.
 
     The host worker has already authenticated the imported release and published
@@ -289,7 +290,7 @@ def prepare_genesis(output: Path, bin_dir: Path, commit: str, inrou_dir: Path,
     layout = () if base_port == 8080 else (
         "--staging-root", output, "--staging-api-base-port", base_port, "--staging-p2p-base-port", p2p_port,
     )
-    network_id = _generate(output, bin_dir, base_port, p2p_port, sccp_operator)
+    network_id = _generate(output, bin_dir, base_port, p2p_port, sccp_operator, fhe_governor)
     network = output / "network"
     canary = output / "canary-key"
     public = output / "public-inputs"

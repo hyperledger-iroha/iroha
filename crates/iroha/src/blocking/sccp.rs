@@ -7,13 +7,17 @@ use crate::{
     Result,
     client::sccp::{SccpDirection, SccpProofHeightV1},
 };
-use iroha_data_model::{bridge::SccpNetworkV1, sccp::registry::SccpRouteV1};
+use iroha_data_model::{
+    asset::AssetDefinitionId, bridge::SccpNetworkV1, sccp::registry::SccpRouteV1,
+};
 use iroha_sccp::api::{
     SccpCapabilitiesV1, SccpCertificateV1, SccpControlPageV1, SccpControlProofBundleV1,
     SccpGenerationV1, SccpGovernanceProposalDetailV1, SccpHistoryPathViewV1,
     SccpLcCheckpointCoverV1, SccpLightClientDetailV1, SccpMessageProofBundleV1,
     SccpMessageStatusV1, SccpOutboundPageV1, SccpRecentMessagesV1, SccpRotationV1,
+    SccpTokenRegistrationV1,
 };
+use iroha_sccp::solana::request::{SolanaAttestationRequestV1, SolanaAttestedV1};
 
 /// Blocking SCCP reads backed by the asynchronous SCCP capability.
 ///
@@ -145,6 +149,14 @@ impl Sccp<'_> {
     /// Returns the asynchronous operation error or a typed runtime rejection.
     pub fn registry(&self) -> Result<Vec<SccpRouteV1>> {
         self.runtime.block_on(self.inner.registry())?
+    }
+
+    /// Read the SCCP registration of a single token.
+    ///
+    /// # Errors
+    /// Returns the asynchronous operation error, including HTTP 404, or a typed runtime rejection.
+    pub fn token(&self, asset_definition: &AssetDefinitionId) -> Result<SccpTokenRegistrationV1> {
+        self.runtime.block_on(self.inner.token(asset_definition))?
     }
 
     /// Read effective revision holds and scalar reconciliation accounting.
@@ -301,6 +313,18 @@ impl Sccp<'_> {
     ) -> Result<SccpMessageProofBundleV1> {
         self.runtime
             .block_on(self.inner.message_proof(message_id, at))?
+    }
+
+    /// Ask the peer to collect the committee's signatures over a finalized Solana record or clock.
+    ///
+    /// # Errors
+    /// Returns the asynchronous operation error or a typed runtime rejection.
+    pub fn solana_attestation(
+        &self,
+        request: &SolanaAttestationRequestV1,
+    ) -> Result<SolanaAttestedV1> {
+        self.runtime
+            .block_on(self.inner.solana_attestation(request))?
     }
 
     /// Read the proof bundle of one destination control.

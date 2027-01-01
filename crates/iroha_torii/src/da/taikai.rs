@@ -2,6 +2,8 @@
 
 #![allow(clippy::redundant_pub_crate)]
 use super::{ingest::ManifestArtifacts, persistence::DaReceiptLog, storage_class_label};
+pub(super) mod published;
+pub(super) mod readback;
 pub(crate) mod stream;
 pub(crate) mod window;
 use crate::routing::MaybeTelemetry;
@@ -143,6 +145,16 @@ pub(crate) mod taikai_ingest {
         previous: Option<TrmLineageRecord>,
     }
     impl TrmLineageGuard {
+        /// Whether a later routing checkpoint can still cover this media sequence.
+        ///
+        /// Windows follow each other and have a maximum length. `newest` is the media
+        /// sequence of the last published fragment, if it is known.
+        pub(in crate::da) fn may_still_close(&self, sequence: u64, newest: Option<u64>) -> bool {
+            let span = iroha_data_model::taikai::TAIKAI_SEGMENT_WINDOW_MAX_SEQUENCES_V1;
+            Self::require_open_sequence(self.previous.as_ref(), sequence).is_ok()
+                && newest.is_none_or(|newest| newest < sequence.saturating_add(span))
+        }
+
         /// A committed routing window is a permanent replay boundary, including for
         /// renditions introduced after that window was anchored.
         fn require_open_sequence(
@@ -530,18 +542,21 @@ pub(crate) mod taikai_ingest {
                     path.display()
                 )));
             }
-            file.sync_all().map_err(|err| {
-                internal_error(format!(
-                    "failed to sync Taikai routing manifest lock `{}`: {err}",
-                    path.display()
-                ))
-            })?;
-            sync_parent_dir(&path).map_err(|err| {
-                internal_error(format!(
-                    "failed to sync Taikai routing manifest lock directory `{}`: {err}",
-                    base_dir.display()
-                ))
-            })?;
+            // Only a new name needs to reach the directory. The file stays empty.
+            if before.is_none() {
+                file.sync_all().map_err(|err| {
+                    internal_error(format!(
+                        "failed to sync Taikai routing manifest lock `{}`: {err}",
+                        path.display()
+                    ))
+                })?;
+                sync_parent_dir(&path).map_err(|err| {
+                    internal_error(format!(
+                        "failed to sync Taikai routing manifest lock directory `{}`: {err}",
+                        base_dir.display()
+                    ))
+                })?;
+            }
             Ok(Self { _file: file })
         }
     }
@@ -877,7 +892,7 @@ pub(crate) mod taikai_ingest {
                 if let Err(err) = file.write_all(rendered.as_bytes()) {
                     return Err(temp_artifact_write_error(&tmp_path, err));
                 }
-                if let Err(err) = file.sync_all() {
+                if let Err(err) = iroha_fs::sync_file(&file) {
                     return Err(temp_artifact_write_error(&tmp_path, err));
                 }
             }
@@ -1031,8 +1046,7 @@ pub(crate) mod taikai_ingest {
         }
         #[cfg(not(windows))]
         {
-            let file = fs::File::open(path)?;
-            file.sync_all()
+            iroha_fs::sync_file(&fs::File::open(path)?)
         }
     }
     fn build_lineage_hint_bytes(
@@ -1242,9 +1256,17 @@ pub(crate) mod taikai_ingest {
     /// An exact completed retry is resolved by its original signed scope instead.
     pub(crate) fn require_open_segment(
         root: &Path,
+        lane_epoch: LaneEpoch,
         alias: &TaikaiAliasBinding,
         sequence: u64,
     ) -> Result<(), (StatusCode, String)> {
+        require_retained_position(root, lane_epoch, sequence).map_err(|err| {
+            let status = match err.kind() {
+                ErrorKind::AlreadyExists => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, err.to_string())
+        })?;
         // This is only a preflight. Read the atomically installed floor without
         // creating a spool or racing the checkpoint writer for an exclusive lock.
         // Publication repeats the check under that lock after pending recovery.
@@ -1265,9 +1287,126 @@ pub(crate) mod taikai_ingest {
             .map_err(|err| (StatusCode::CONFLICT, err.to_string()))
     }
 
+    /// Refuse a media position whose earlier evidence may already be reclaimed.
+    /// Without it, nobody could tell a late rendition from a second version.
+    fn require_retained_position(
+        root: &Path,
+        lane_epoch: LaneEpoch,
+        sequence: u64,
+    ) -> io::Result<()> {
+        match crate::da::floors::load(root, lane_epoch)? {
+            Some(floor) if sequence < floor.media => Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "Taikai media sequence {sequence} is closed: retention of this stream has expired through {}",
+                    floor.media - 1
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a published fragment, or the checkpoint that covers it, still waits
+    /// for its anchor acknowledgement. The caller holds the stream lock.
+    pub(in crate::da) fn awaits_anchor(
+        root: &Path,
+        stream: &TrmLineageGuard,
+        alias: &TaikaiAliasBinding,
+        lane_epoch: LaneEpoch,
+        (sequence, ticket): (u64, &StorageTicketId),
+        envelope: Option<&TaikaiSegmentEnvelopeV1>,
+    ) -> io::Result<bool> {
+        // The request of a checkpoint is sealed from the slots that it covers.
+        if let (Some(envelope), Some(closed)) = (envelope, stream.previous.as_ref())
+            && envelope.segment_sequence <= closed.window_end_sequence
+            && window::holds_slot(root, alias, envelope)?
+        {
+            return Ok(true);
+        }
+        let base_id = taikai_artifact_base_id(
+            lane_epoch.lane_id,
+            lane_epoch.epoch,
+            sequence,
+            ticket,
+            &ReplayFingerprint::from(*ticket.as_bytes()),
+        );
+        let spool = root.join(TAIKAI_SPOOL_SUBDIR);
+        for name in [
+            format!("{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"),
+            format!("taikai-envelope-{base_id}.norito"),
+        ] {
+            match fs::symlink_metadata(spool.join(name)) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Remove the media evidence of one reclaimed fragment under the stream lock.
+    ///
+    /// The caller has already moved the durable stream floor past it. The readback
+    /// record goes last, because it names the routing slot. Without `transaction` the
+    /// sequence belongs to another ticket, and only files named after this one go.
+    pub(in crate::da) fn remove_fragment(
+        root: &Path,
+        transaction: Option<&[u8; 32]>,
+        alias: &TaikaiAliasBinding,
+        lane_epoch: LaneEpoch,
+        sequence: u64,
+        ticket: &StorageTicketId,
+    ) -> io::Result<()> {
+        if let Some(transaction) = transaction
+            && let Some(evidence) = published::load(root, transaction, sequence)?
+        {
+            let envelope: TaikaiSegmentEnvelopeV1 = decode_from_bytes(&evidence.envelope)
+                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))?;
+            window::release_slot(root, alias, &envelope)?;
+        }
+        let spool = root.join(TAIKAI_SPOOL_SUBDIR);
+        validate_taikai_spool_dir_no_follow(&spool)?;
+        let base_id = taikai_artifact_base_id(
+            lane_epoch.lane_id,
+            lane_epoch.epoch,
+            sequence,
+            ticket,
+            &ReplayFingerprint::from(*ticket.as_bytes()),
+        );
+        let mut removed = false;
+        for (name, label) in anchored_source_artifacts(&base_id) {
+            removed |= remove_regular_taikai_file_if_present(&spool.join(name), label)?;
+        }
+        if removed {
+            sync_dir(&spool)?;
+        }
+        transaction.map_or(Ok(()), |transaction| {
+            published::remove(root, transaction, sequence)
+        })
+    }
+
+    /// Remove the routing lineage of a stream whose replay window is gone.
+    pub(in crate::da) fn remove_stream(root: &Path, alias: &TaikaiAliasBinding) -> io::Result<()> {
+        let guard = TrmLineageGuard::new(root, alias)
+            .map_err(|(_, message)| io::Error::other(message))?
+            .ok_or_else(|| io::Error::other("missing Taikai spool"))?;
+        let spool = root.join(TAIKAI_SPOOL_SUBDIR);
+        let slug = alias_slug(&alias.namespace, &alias.name);
+        remove_regular_taikai_file_if_present(&guard.record_path, "Taikai lineage record")?;
+        // Every holder checks the linked file again after it takes the lock.
+        remove_regular_taikai_file_if_present(
+            &spool.join(format!(
+                "{TAIKAI_TRM_LOCK_PREFIX}{slug}{TAIKAI_TRM_LOCK_SUFFIX}"
+            )),
+            "Taikai stream lock",
+        )?;
+        sync_dir(&spool)
+    }
+
     mod pin;
     pub(in crate::da) use pin::publish_segment;
     pub(crate) use pin::recover_pin;
+    pub(in crate::da) use pin::stream_guard;
 
     pub(crate) fn persist_anchor_ready(
         spool_dir: &Path,
@@ -1356,7 +1495,7 @@ pub(crate) mod taikai_ingest {
     fn write_temp_artifact(tmp_path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut file = open_new_private_artifact(tmp_path)?;
         file.write_all(bytes)?;
-        file.sync_all()
+        iroha_fs::sync_file(&file)
     }
     fn temp_artifact_write_error(tmp_path: &Path, err: io::Error) -> io::Error {
         if err.kind() == ErrorKind::AlreadyExists {
@@ -1405,7 +1544,8 @@ pub(crate) mod taikai_ingest {
             name: "recorded".into(),
             proof: vec![1],
         };
-        require_open_segment(dir.path(), &alias, 0).unwrap();
+        let window = LaneEpoch::new(LaneId::SINGLE, 0xfa00_0000_0000_0001);
+        require_open_segment(dir.path(), window, &alias, 0).unwrap();
         assert!(!dir.path().join(TAIKAI_SPOOL_SUBDIR).exists());
         {
             let mut guard = TrmLineageGuard::new(dir.path(), &alias).unwrap().unwrap();
@@ -1415,16 +1555,44 @@ pub(crate) mod taikai_ingest {
         }
         for sequence in [0, 1, 19] {
             assert_eq!(
-                require_open_segment(dir.path(), &alias, sequence)
+                require_open_segment(dir.path(), window, &alias, sequence)
                     .unwrap_err()
                     .0,
                 StatusCode::CONFLICT
             );
         }
-        require_open_segment(dir.path(), &alias, 20).unwrap();
-        let mut other = alias;
+        require_open_segment(dir.path(), window, &alias, 20).unwrap();
+        {
+            let guard = TrmLineageGuard::new(dir.path(), &alias).unwrap().unwrap();
+            // The evidence of the open window is kept while a checkpoint can still name it.
+            for (sequence, newest, open) in [
+                (19, Some(19), false),
+                (20, Some(20), true),
+                (20, Some(139), true),
+                (20, Some(140), false),
+                (20, None, true),
+            ] {
+                assert_eq!(guard.may_still_close(sequence, newest), open);
+            }
+        }
+        let mut other = alias.clone();
         other.name.push('2');
-        require_open_segment(dir.path(), &other, 0).unwrap();
+        require_open_segment(dir.path(), window, &other, 0).unwrap();
+
+        // Reclaimed positions stay closed too, without any lineage record.
+        let floor = crate::da::floors::StreamFloor {
+            transaction: [1; 32],
+            lane: window.lane_id.as_u32(),
+            epoch: window.epoch,
+            sequence: 30,
+            media: 25,
+            deadline: 9,
+        };
+        crate::da::floors::store(&dir.path().canonicalize().unwrap(), &floor).unwrap();
+        let (status, message) = require_open_segment(dir.path(), window, &alias, 24).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(message.contains("expired through 24"), "{message}");
+        require_open_segment(dir.path(), window, &alias, 25).unwrap();
     }
 
     #[cfg(test)]
@@ -2858,7 +3026,22 @@ pub(crate) mod taikai_ingest {
         if let Some(trm_bytes) = trm_bytes {
             let trm_b64 = BASE64.encode(&trm_bytes);
             let seal = super::window::seal_for_anchor(spool_dir, &trm_bytes, &envelope_bytes)
-                .map_err(|err| format!("failed to seal Taikai window for `{base_id}`: {err}"))?;
+                .map_err(|err| {
+                    if err.kind() != ErrorKind::NotFound {
+                        return format!("failed to seal Taikai window for `{base_id}`: {err}");
+                    }
+                    match drop_unsealable_window(spool_dir, &base_id, &trm_bytes) {
+                        Ok(true) => format!(
+                            "Taikai checkpoint `{base_id}` stays without an anchor: its first fragments expired before this node used one"
+                        ),
+                        Ok(false) => {
+                            format!("failed to seal Taikai window for `{base_id}`: {err}")
+                        }
+                        Err(fault) => format!(
+                            "failed to seal Taikai window for `{base_id}`: {err}; cannot drop it: {fault}"
+                        ),
+                    }
+                })?;
             payload.insert("window_seal".to_string(), seal);
             payload.insert("trm_base64".to_string(), Value::String(trm_b64));
         }
@@ -2894,6 +3077,47 @@ pub(crate) mod taikai_ingest {
             sentinel_path,
             checkpoint,
         })
+    }
+    /// Give up a checkpoint whose fragments expired while no anchor was configured.
+    ///
+    /// Reclamation passes a media position only when no anchor waits for it. If the stream
+    /// floor lies inside this window, the missing records cannot come back, and waiting for
+    /// them would hold all later media of the stream.
+    fn drop_unsealable_window(
+        spool_dir: &Path,
+        base_id: &str,
+        trm_bytes: &[u8],
+    ) -> io::Result<bool> {
+        let invalid = |message: String| io::Error::new(ErrorKind::InvalidData, message);
+        let malformed = || invalid(format!("malformed Taikai spool artifact id `{base_id}`"));
+        let mut fields = base_id.split('-');
+        let mut field = || {
+            fields
+                .next()
+                .and_then(|field| u64::from_str_radix(field, 16).ok())
+                .ok_or_else(malformed)
+        };
+        let lane = u32::try_from(field()?).map_err(|_| malformed())?;
+        let window = LaneEpoch::new(LaneId::new(lane), field()?);
+        let trm: TaikaiRoutingManifestV1 =
+            decode_from_bytes(trm_bytes).map_err(|err| invalid(err.to_string()))?;
+        let root = spool_dir
+            .parent()
+            .ok_or_else(|| invalid("missing DA spool parent".into()))?;
+        if crate::da::floors::load(root, window)?
+            .is_none_or(|floor| floor.media <= trm.segment_window.start_sequence)
+        {
+            return Ok(false);
+        }
+        window::abandon_window(spool_dir, &trm)?;
+        remove_regular_taikai_file_if_present(
+            &spool_dir.join(format!(
+                "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
+            )),
+            "Taikai anchor readiness marker",
+        )?;
+        sync_dir(spool_dir)?;
+        Ok(true)
     }
     fn validate_anchor_receipt(
         encoded: &[u8],

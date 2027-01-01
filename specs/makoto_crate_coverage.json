@@ -125,7 +125,7 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "package": "chacha20poly1305",
     "status": "partial",
-    "evidence": "makoto/libraries/chacha20poly1305/Kamotsu.toml — IETF and extended nonce encryption and authenticated decryption. The IETF construction carries the native receive-credit records. Compared with RustCrypto over the record corpus through 524,288 bytes."
+    "evidence": "makoto/libraries/chacha20poly1305/Kamotsu.toml — IETF and extended nonce encryption and authenticated decryption. Compared with RustCrypto over the record corpus through 524,288 bytes."
   },
   {
     "crate": "crc32fast",

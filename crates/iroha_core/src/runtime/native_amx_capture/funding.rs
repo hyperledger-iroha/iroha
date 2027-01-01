@@ -1,4 +1,5 @@
-//! Prepay the exact arrays and wire strings installed in a native execution scope.
+//! Prepay the exact arrays and wire strings of a native execution scope or a new capture,
+//! and the scratch every walk of a capture's closure needs.
 //! The selection and operation leave the scope before their allocation owners do.
 //! These owners are local to execution and never enter the canonical State table.
 
@@ -8,7 +9,7 @@ use iroha_allocation::{
     AllocationBudget, AllocationCharge, AllocationRefusal, ChargedBuffer, ChargedBufferError,
 };
 use iroha_data_model::runtime::{
-    definition::{BindingV1, DefinitionLookup, RootSelectionV1},
+    definition::{BindingV1, DefinitionId, DefinitionLookup, RootSelectionV1},
     obligation::{CompletionCaptureV1, ExecutionScratch, ExecutionSelectionStorage},
 };
 
@@ -17,6 +18,11 @@ use crate::sumeragi::amx::NativeAmxAdmissionError;
 
 fn overflow() -> Error {
     NativeAmxAdmissionError::from(AllocationRefusal::DemandOverflow).into()
+}
+
+/// Keep a scratch refusal apart from every rejection the walk itself can return.
+fn refuse(error: ChargedBufferError) -> Error {
+    NativeAmxAdmissionError::from(error).into()
 }
 
 /// Holds the exact nested charges, including the backing array of the charges themselves.
@@ -126,6 +132,87 @@ pub(super) fn context(
         selection,
         _charges: storage.finish(),
     })
+}
+
+/// A new capture is materialized in three arrays where a selection has four.
+struct CaptureStorage<'a>(Storage<'a>);
+
+impl ExecutionSelectionStorage for CaptureStorage<'_> {
+    type Error = Error;
+
+    fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Error>> {
+        self.0.dependency_scratch()
+    }
+
+    fn begin(&mut self, bindings: usize) -> Result<(), Error> {
+        // Host profiles, terminal bindings and nested bindings.
+        self.0.start(3, bindings)
+    }
+
+    fn array<T>(&mut self, len: usize) -> Result<Vec<T>, Error> {
+        self.0.array(len)
+    }
+}
+
+/// A new capture followed in drop order by the exact charges of its layouts.
+#[derive(Debug)]
+pub(super) struct Captured {
+    /// The capture, which nothing has published yet.
+    pub(super) capture: CompletionCaptureV1,
+    /// Kept beside the capture until a row takes it or the attempt ends.
+    pub(super) charges: Charges,
+}
+
+/// Capture new native work with its walk, its indexes and the capture itself in one pool.
+pub(super) fn capture(
+    canonical: &RootSelectionV1,
+    definitions: &impl DefinitionLookup,
+    terminal: &[&str],
+    height: u64,
+    budget: &AllocationBudget,
+) -> Result<Captured, Error> {
+    let mut storage = CaptureStorage(Storage {
+        budget,
+        charges: None,
+    });
+    let capture = CompletionCaptureV1::capture_native_with(
+        canonical,
+        definitions,
+        terminal,
+        height,
+        &mut storage,
+    )?;
+    Ok(Captured {
+        capture,
+        charges: storage.0.finish(),
+    })
+}
+
+/// Why `successor` does not preserve the capture, with the closure it walks in the pool.
+pub(super) fn broken_by(
+    capture: &CompletionCaptureV1,
+    predecessor: &RootSelectionV1,
+    successor: &RootSelectionV1,
+    definitions: &impl DefinitionLookup,
+    budget: &AllocationBudget,
+) -> Result<Option<String>, Error> {
+    let storage = Storage {
+        budget,
+        charges: None,
+    };
+    capture.broken_by_with(predecessor, successor, definitions, &storage)
+}
+
+/// Add the capture's closure to the sorted pins of the captures before it. After a refusal
+/// the pins are incomplete and must be dropped.
+pub(super) fn pin(
+    pins: &mut ChargedBuffer<DefinitionId>,
+    capture: &CompletionCaptureV1,
+    definitions: &impl DefinitionLookup,
+    budget: &AllocationBudget,
+) -> Result<(), Error> {
+    let scratch: ExecutionScratch<'_, Error> = (budget, refuse);
+    capture.extend_closure(definitions, pins, scratch)
 }
 
 /// Copy only the capture chosen after all authoritative owners agree. Its three arrays

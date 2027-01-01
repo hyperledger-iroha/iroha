@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "transfer_throughput/accounting.rs"]
 mod accounting;
+#[path = "transfer_throughput/cadence.rs"]
+mod cadence;
 #[path = "transfer_throughput/connectivity.rs"]
 mod connectivity;
 #[path = "transfer_throughput/dispatch.rs"]
@@ -26,6 +28,8 @@ mod dispatch;
 mod ordered;
 #[path = "transfer_throughput/retries.rs"]
 mod retries;
+#[path = "transfer_throughput/sampling.rs"]
+mod sampling;
 use accounting::{Outcome, Schedule};
 
 type TxHash = HashOf<SignedTransaction>;
@@ -68,6 +72,30 @@ const ONE_SECOND_LOAD: Schedule = Schedule {
     offer_tps: QUALIFICATION.target_tps,
     ..QUALIFICATION
 };
+
+/// The independent block test funds every slot, including warmup at full capacity.
+/// Continue reporting fixed windows and p95 against the unchanged diagnostic thresholds.
+const CONSECUTIVE_LOAD: Schedule = Schedule {
+    warmup_secs: cadence::WARMUP,
+    windows: cadence::HEIGHTS / ONE_SECOND_LOAD.window_secs,
+    ..ONE_SECOND_LOAD
+};
+
+/// Mailbox refusals and data space drop metrics include `plane`. Exclude the debug
+/// record per successfully gossiped transaction while retaining the driver audit.
+const PHASE_FILTER: &str =
+    "info,iroha_core::sumeragi::driver::audit=debug,iroha_core::gossiper[{plane}]=debug";
+
+/// Existing window tests retain their exact verdict. Only the new tests select block cadence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Measurement {
+    /// Five-second completion windows and scheduled-to-authenticated p95.
+    Windows,
+    /// The same checks with detailed validator audit logging.
+    Diagnostic,
+    /// Fixed consecutive heights, with the window verdict reported independently.
+    Consecutive,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Recipients {
@@ -182,8 +210,8 @@ fn committed_admission(
     }
 }
 
-// Keep all signed inputs and the output threshold fixed before the clock starts. Funding enough
-// for every scheduled debit avoids measuring insufficient funds on the shared-recipient workload.
+/// Keep all signed inputs and the output threshold fixed before the clock starts. Funding enough
+/// for every scheduled debit avoids measuring insufficient funds on the shared-recipient workload.
 fn funded_network(
     pairs: usize,
     total: usize,
@@ -220,18 +248,33 @@ fn funded_network(
         iroha_config::parameters::defaults::network::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS,
     )?;
     let storage_budget = transfer_storage_budget(total)?;
-    let queue_capacity =
+    let per_user =
         i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY);
-    let queue_bytes =
-        i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES);
+    let full_blocks = inputs == ONE_SECOND.inputs;
+    let (queue_capacity, queue_bytes) = if full_blocks {
+        (cadence::QUEUE_CAPACITY, cadence::QUEUE_BYTES)
+    } else {
+        (
+            per_user,
+            i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES),
+        )
+    };
     let mut network = builder(&accounts[0].payer, &accounts[0].payee)
         .with_block_cadence(Duration::from_millis(cadence_ms))
         .with_config_layer(|layer| {
             layer
                 .write(["nexus", "storage", "local_budget_bytes"], storage_budget)
                 .write(["queue", "capacity"], queue_capacity)
-                .write(["queue", "capacity_per_user"], queue_capacity)
+                .write(["queue", "capacity_per_user"], per_user)
                 .write(["queue", "max_retained_bytes"], queue_bytes)
+                .write(
+                    ["kura", "transaction_history_bytes"],
+                    i64::from(iroha_config::parameters::defaults::kura::TRANSFER_BENCHMARK_HISTORY_BYTES),
+                )
+                .write(
+                    ["kura", "blocks_in_memory"],
+                    i64::from(iroha_config::parameters::defaults::kura::TRANSFER_BENCHMARK_BLOCKS_IN_MEMORY),
+                )
                 .write(
                     ["network", "transaction_gossip_period_ms"],
                     gossip_period_ms,
@@ -252,6 +295,12 @@ fn funded_network(
                     reshuffle_ms,
                 );
         });
+    if full_blocks {
+        let response_limit = i64::try_from(cadence::RESPONSE_LIMIT)?;
+        network = network.with_config_layer(|layer| {
+            layer.write(["torii", "max_content_len"], response_limit);
+        });
+    }
     let block = BlockParameters::throughput_benchmark(inputs).map_err(|err| eyre!(err))?;
     for parameter in block.parameters() {
         network = network.with_genesis_instruction(SetParameter::new(Parameter::Block(parameter)));
@@ -407,6 +456,7 @@ fn prepare_height(
     })
 }
 
+/// Admit proofs in order, time exact paid matches and retain only their decision summaries.
 fn observe(
     clients: &[iroha::blocking::Client],
     verifier: &mut SumeragiFinalityVerifier,
@@ -414,6 +464,7 @@ fn observe(
     payments: &[PreparedTransactionPayload],
     start: Instant,
     deadline: Instant,
+    decisions: &mut Vec<cadence::Decision>,
 ) -> Result<Vec<Outcome>> {
     let charged_asset = fee_asset();
     let mut completions = vec![Outcome::Missing; expected.len()];
@@ -505,6 +556,8 @@ fn observe(
                 let match_start = Instant::now();
                 let before = remaining;
                 let block = verified.block();
+                let mut paid = 0;
+                let mut scan_complete = true;
                 for (input_index, entry) in block.network_entrypoints().enumerate() {
                     let TransactionEntrypoint::External(signed) = entry else {
                         continue;
@@ -548,25 +601,33 @@ fn observe(
                     // Matching a large authenticated block can itself cross the drain deadline.
                     let matched = Instant::now();
                     if matched >= deadline {
+                        scan_complete = false;
                         break;
                     }
                     completions[offer] = Outcome::Applied(matched.duration_since(start));
                     remaining -= 1;
+                    paid += 1;
                 }
+                let matching = match_start.elapsed();
+                let count_start = Instant::now();
+                let decision = cadence::Decision::capture(&proof, &verified, paid, scan_complete)?;
+                let response_bytes = decision.response_bytes;
+                decisions.push(decision);
                 eprintln!(
-                    "authenticated_height={height} observed_applied_height={known_height} signed_creation_ms={} observed_since_start_us={} block_inputs={} offered_matches={} executed_wire_bytes={} proof_fetch_us={} proof_verify_us={} match_signed_outcomes_us={} proof_prepare_us={} proof_wait_us={} proof_admit_us={} core_hash={}",
+                    "authenticated_height={height} observed_applied_height={known_height} signed_creation_ms={} observed_since_start_us={} block_inputs={} offered_matches={} successful_paid={paid} scan_complete={scan_complete} executed_wire_bytes={} proof_response_bytes={response_bytes} proof_fetch_us={} proof_verify_us={} match_signed_outcomes_us={} proof_prepare_us={} proof_wait_us={} proof_admit_us={} core_hash={} proof_accounting_us={}",
                     block.header().creation_time().as_millis(),
-                    start.elapsed().as_micros(),
+                    count_start.duration_since(start).as_micros(),
                     block.network_entrypoint_count(),
                     before - remaining,
                     proof.block_wire.len(),
                     fetch.as_micros(),
                     (preparation + (match_start - admit_start)).as_micros(),
-                    match_start.elapsed().as_micros(),
+                    matching.as_micros(),
                     preparation.as_micros(),
                     (admit_start - ready).as_micros(),
                     (match_start - admit_start).as_micros(),
                     verified.core_hash(),
+                    count_start.elapsed().as_micros(),
                 );
                 height = height
                     .checked_add(1)
@@ -589,21 +650,21 @@ fn observe(
     Ok(completions)
 }
 
+/// Run one fixed schedule and evaluate its declared gate after authenticating the workload.
 fn run(
     schedule: Schedule,
     pairs: usize,
     recipients: Recipients,
     profile: TransferProfile,
-    phase_audit: bool,
+    measurement: Measurement,
 ) -> Result<()> {
     let (mut network_builder, accounts) = funded_network(pairs, schedule.offers(), profile)?;
+    let phase_audit = measurement != Measurement::Windows;
     if phase_audit {
         network_builder = network_builder.with_config_layer(|layer| {
-            layer.write(["logger", "format"], "json").write(
-                ["logger", "filter"],
-                // The gossiper reports a frame its full mailbox drops only at debug level.
-                "info,iroha_core::sumeragi::driver::audit=debug,iroha_core::gossiper=debug",
-            );
+            layer
+                .write(["logger", "format"], "json")
+                .write(["logger", "filter"], PHASE_FILTER);
         });
     }
     let (network, runtime) = sandbox::start_network_blocking_or_skip(
@@ -615,6 +676,7 @@ fn run(
         .timeout(Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let mut decisions = Vec::new();
     let measured = (|| -> Result<()> {
         runtime.block_on(wait_for_applied_height(&network, 1))?;
         runtime.block_on(connectivity::wait(&network, &http))?;
@@ -679,6 +741,7 @@ fn run(
                         }),
                 "the closing setup block must contain the applied signed admission-policy restoration"
             );
+            decisions.push(cadence::Decision::capture(&proof, &verified, 0, true)?);
         }
         for client in &clients {
             ensure!(
@@ -727,7 +790,7 @@ fn run(
             .iter()
             .map(|client| client.with_request_deadline(deadline))
             .collect::<Result<Vec<_>>>()?;
-        let (completions, (dispatched, acknowledged, partial_acks)) =
+        let mut workload = || {
             thread::scope(|scope| -> Result<_> {
                 let sender = scope.spawn(|| {
                     dispatch::Dispatch {
@@ -750,12 +813,20 @@ fn run(
                     &payments,
                     start,
                     deadline,
+                    &mut decisions,
                 );
                 let acknowledged = sender
                     .join()
                     .map_err(|_| eyre!("submit workers panicked"))?;
                 Ok((completions?, acknowledged))
-            })?;
+            })
+        };
+        let (outcome, clock_steady) = if phase_audit {
+            sampling::during(&network, &runtime, &clients, start, workload)
+        } else {
+            (workload(), true)
+        };
+        let (completions, (dispatched, acknowledged, partial_acks)) = outcome?;
         let report = schedule.report(&completions).map_err(|e| eyre!(e))?;
         // The schedules here count well under u32::MAX, so both conversions to f64 are exact;
         // a larger count is an error, not a rounded rate.
@@ -771,6 +842,14 @@ fn run(
         eprintln!(
             "partial_batch_ingress_acknowledged={} partial_batch_acknowledged_per_window={:?}",
             partial_acks.total, partial_acks.per_window
+        );
+        eprintln!(
+            "scheduled_to_authenticated_p50={:?} scheduled_to_authenticated_p90={:?} scheduled_to_authenticated_p99={:?} scheduled_to_authenticated_max={:?} missing_latency=infinite window_and_latency_gate_passed={}",
+            report.p50,
+            report.p90,
+            report.p99,
+            report.maximum,
+            dispatched.total == expected.len() && report.passes(schedule)
         );
         eprintln!(
             "dispatched={} full_batch_ingress_acknowledged={} dispatched_per_window={:?} full_batch_acknowledged_per_window={:?} authenticated_success={} authenticated_rejected={} missing={} steady_committed_tps={steady_tps:.2} committed_per_window={:?} scheduled_to_authenticated_p95={:?} steady_arrivals_applied={} missing_per_arrival_window={:?}",
@@ -818,15 +897,52 @@ fn run(
                 );
             }
         }
-        ensure!(
-            dispatched.total == expected.len() && report.passes(schedule),
-            "paid transfer throughput gate failed: target={} TPS in each {}s window and p95 <= {:?}",
-            schedule.target_tps,
-            schedule.window_secs,
-            schedule.latency_limit
-        );
+        if measurement == Measurement::Consecutive {
+            ensure!(
+                clock_steady,
+                "the host's wall clock was set back during the run, so its lags prove nothing"
+            );
+            ensure!(
+                dispatched.total == expected.len() && report.missing == 0 && report.rejected == 0,
+                "incomplete paid workload: dispatched={} expected={} missing={} rejected={}",
+                dispatched.total,
+                expected.len(),
+                report.missing,
+                report.rejected
+            );
+        } else {
+            ensure!(
+                dispatched.total == expected.len() && report.passes(schedule),
+                "paid transfer throughput gate failed: target={} TPS in each {}s window and p95 <= {:?}",
+                schedule.target_tps,
+                schedule.window_secs,
+                schedule.latency_limit
+            );
+        }
         Ok(())
     })();
+    // Run even on a throughput or reconciliation failure, before the test network removes logs.
+    let measured = if phase_audit {
+        let qualify = measurement == Measurement::Consecutive;
+        let audit = cadence::report(
+            &network,
+            &decisions,
+            profile.inputs == ONE_SECOND.inputs,
+            qualify,
+        );
+        if qualify {
+            eprintln!(
+                "consecutive_paid_height_gate_passed={} warmup_heights={} required_heights={} paid_per_height={}",
+                measured.is_ok() && audit.is_ok(),
+                cadence::WARMUP,
+                cadence::HEIGHTS,
+                ONE_SECOND.inputs
+            );
+        }
+        measured.and(audit)
+    } else {
+        measured
+    };
     eprintln!(
         "terminal_validator_transport={:?}",
         runtime.block_on(connectivity::snapshot(&network, &http))
@@ -835,17 +951,7 @@ fn run(
         // Preserve the original gate result. Collect the peers' own round, lock,
         // signer and halt observations before their temporary processes disappear.
         for peer in network.validators() {
-            let queue = (|| -> Result<_> {
-                let client = peer
-                    .client()
-                    .with_request_deadline(Instant::now() + Duration::from_secs(2))?;
-                let key = client
-                    .client()
-                    .operator_key_pair()
-                    .cloned()
-                    .ok_or_else(|| eyre!("test peer has no diagnostics operator"))?;
-                Ok(client.operator_client(key)?.consensus().diagnostics()?)
-            })();
+            let queue = sampling::queue(&peer.client(), Instant::now() + Duration::from_secs(2));
             match queue {
                 Ok(q) => eprintln!(
                     "validator={} terminal_queue_depth={} capacity={} retained_bytes={} max_retained_bytes={} saturated_by_count={} saturated_by_bytes={} saturated_by_age={}",
@@ -882,10 +988,24 @@ fn run(
     measured
 }
 
+/// The daemon renders parsed directives and parses the resulting filter again.
+#[test]
+fn phase_filter_survives_logger_configuration() {
+    use iroha_config::logger::Directives;
+
+    let filter = PHASE_FILTER.parse::<Directives>().unwrap();
+    assert_eq!(filter.to_string().parse::<Directives>().unwrap(), filter);
+}
+
 #[test]
 fn transfer_storage_budget_covers_the_schedule_and_retains_the_smoke_floor() -> Result<()> {
     assert_eq!(transfer_storage_budget(52)?, NATIVE_PAYMENT_STORAGE_BYTES);
     assert_eq!(transfer_storage_budget(714_000)?, 11_698_176_000);
+    assert_eq!(CONSECUTIVE_LOAD.offers(), 2_640_000);
+    assert_eq!(
+        transfer_storage_budget(CONSECUTIVE_LOAD.offers())?,
+        43_253_760_000
+    );
     if let Ok(too_many) = usize::try_from(i64::MAX) {
         assert!(transfer_storage_budget(too_many).is_err());
     }
@@ -895,9 +1015,11 @@ fn transfer_storage_budget_covers_the_schedule_and_retains_the_smoke_floor() -> 
 #[test]
 fn qualified_funding_genesis_applies_every_payer_and_payee_mint() -> Result<()> {
     check_funding_genesis(SHORT, QUALIFICATION, 10, 10)?;
-    check_funding_genesis(ONE_SECOND, ONE_SECOND_LOAD, 12, 9)
+    check_funding_genesis(ONE_SECOND, ONE_SECOND_LOAD, 12, 9)?;
+    check_funding_genesis(ONE_SECOND, CONSECUTIVE_LOAD, 12, 9)
 }
 
+/// Check every peer's local bounds and the signed funding for the complete offer schedule.
 fn check_funding_genesis(
     profile: TransferProfile,
     schedule: Schedule,
@@ -941,16 +1063,37 @@ fn check_funding_genesis(
                 .last();
             assert_eq!(configured, Some(expected), "network.{key}");
         }
+        let (capacity, bytes, torii): (i64, i64, Option<i64>) =
+            if profile.inputs == ONE_SECOND.inputs {
+                (493_000, 4_038_656_000, Some(43_253_760))
+            } else {
+                (32_768, 256 * 1024 * 1024, None)
+            };
+        let limit = network
+            .config_layers_for_peer(peer)
+            .filter_map(|layer| layer.get("torii")?.get("max_content_len")?.as_integer())
+            .last();
+        assert_eq!(limit, torii, "Torii override only for full-size proofs");
         for (key, expected) in [
-            ("capacity", 32_768),
+            ("capacity", capacity),
             ("capacity_per_user", 32_768),
-            ("max_retained_bytes", 256 * 1024 * 1024),
+            ("max_retained_bytes", bytes),
         ] {
             let configured = network
                 .config_layers_for_peer(peer)
                 .filter_map(|layer| layer.get("queue")?.get(key)?.as_integer())
                 .last();
             assert_eq!(configured, Some(expected), "queue.{key}");
+        }
+        for (key, expected) in [
+            ("transaction_history_bytes", 2 * 1024 * 1024 * 1024),
+            ("blocks_in_memory", 64),
+        ] {
+            let configured = network
+                .config_layers_for_peer(peer)
+                .filter_map(|layer| layer.get("kura")?.get(key)?.as_integer())
+                .last();
+            assert_eq!(configured, Some(expected), "kura.{key}");
         }
     }
     let genesis = network.genesis().0;
@@ -1004,38 +1147,68 @@ fn four_validator_transfer_throughput_smoke() -> Result<()> {
         4,
         Recipients::DisjointPairs,
         SHORT,
-        false,
+        Measurement::Windows,
     )
 }
 
 #[test]
 #[ignore = "four validators at one percent of qualification load"]
 fn disjoint_pairs_diagnostic() -> Result<()> {
-    run(DIAGNOSTIC, 128, Recipients::DisjointPairs, SHORT, true)
+    run(
+        DIAGNOSTIC,
+        128,
+        Recipients::DisjointPairs,
+        SHORT,
+        Measurement::Diagnostic,
+    )
 }
 
 #[test]
 #[ignore = "four validators at one percent of qualification load with a shared recipient"]
 fn shared_recipient_diagnostic() -> Result<()> {
-    run(DIAGNOSTIC, 128, Recipients::Shared, SHORT, true)
+    run(
+        DIAGNOSTIC,
+        128,
+        Recipients::Shared,
+        SHORT,
+        Measurement::Diagnostic,
+    )
 }
 
 #[test]
 #[ignore = "sustained release qualification: 20,000 independently signed paid transfers per second"]
 fn disjoint_pairs_20000_committed_tps() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::DisjointPairs, SHORT, false)
+    run(
+        QUALIFICATION,
+        128,
+        Recipients::DisjointPairs,
+        SHORT,
+        Measurement::Windows,
+    )
 }
 
 #[test]
 #[ignore = "sustained release qualification with a shared destination balance"]
 fn shared_recipient_20000_committed_tps() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::Shared, SHORT, false)
+    run(
+        QUALIFICATION,
+        128,
+        Recipients::Shared,
+        SHORT,
+        Measurement::Windows,
+    )
 }
 
 #[test]
 #[ignore = "full-load shared-recipient phase diagnostic on four release validators"]
 fn shared_recipient_full_load_phase_diagnostic() -> Result<()> {
-    run(QUALIFICATION, 128, Recipients::Shared, SHORT, true)
+    run(
+        QUALIFICATION,
+        128,
+        Recipients::Shared,
+        SHORT,
+        Measurement::Diagnostic,
+    )
 }
 
 #[test]
@@ -1046,14 +1219,46 @@ fn disjoint_pairs_one_second_full_load_diagnostic() -> Result<()> {
         128,
         Recipients::DisjointPairs,
         ONE_SECOND,
-        true,
+        Measurement::Diagnostic,
     )
 }
 
 #[test]
 #[ignore = "four-validator shared-recipient diagnostic at 20,000 transfers/s with one-second blocks"]
 fn shared_recipient_one_second_full_load_diagnostic() -> Result<()> {
-    run(ONE_SECOND_LOAD, 128, Recipients::Shared, ONE_SECOND, true)
+    run(
+        ONE_SECOND_LOAD,
+        128,
+        Recipients::Shared,
+        ONE_SECOND,
+        Measurement::Diagnostic,
+    )
+}
+
+/// Independent height gate with 128 separately funded payer/recipient pairs.
+#[test]
+#[ignore = "four release validators, 100 consecutive full paid blocks"]
+fn disjoint_pairs_one_second_consecutive_heights() -> Result<()> {
+    run(
+        CONSECUTIVE_LOAD,
+        128,
+        Recipients::DisjointPairs,
+        ONE_SECOND,
+        Measurement::Consecutive,
+    )
+}
+
+/// Repeat the identical gate with all credits touching one recipient.
+#[test]
+#[ignore = "four release validators, 100 consecutive full paid blocks to a shared recipient"]
+fn shared_recipient_one_second_consecutive_heights() -> Result<()> {
+    run(
+        CONSECUTIVE_LOAD,
+        128,
+        Recipients::Shared,
+        ONE_SECOND,
+        Measurement::Consecutive,
+    )
 }
 
 #[test]

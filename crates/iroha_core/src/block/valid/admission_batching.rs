@@ -458,6 +458,7 @@ fn presigned_block_with_creation_after_txs(
     );
     SignedBlock::presigned(sig, header, txs)
 }
+/// A speculative root cannot preempt a bad signature, even for a ragged last job.
 #[test]
 fn ragged_entrypoint_root_preserves_order_in_serial_and_pooled_validation() {
     let (state, authority, network, signer) = setup_world_with_account(Algorithm::Ed25519);
@@ -490,13 +491,24 @@ fn ragged_entrypoint_root_preserves_order_in_serial_and_pooled_validation() {
         0,
         checked_signature_from_hash(signer.private_key(), header.hash()),
     );
-    let reordered = SignedBlock::presigned(signature, header, changed);
+    let reordered = SignedBlock::presigned(signature, header, changed.clone());
+    let other = checked_random_keypair();
+    let wrong = checked_signature_of(other.private_key(), changed[255].payload());
+    changed[255].set_signature(TransactionSignature(wrong));
+    let signature = BlockSignature::new(
+        0,
+        checked_signature_from_hash(signer.private_key(), header.hash()),
+    );
+    let invalid = SignedBlock::presigned(signature, header, changed);
     for workers in [Some(1), Some(4)] {
         validate_admission_with_workers(&block, &state, &authority, false, workers)
             .expect("canonical entrypoint order");
         assert!(matches!(
             validate_admission_with_workers(&reordered, &state, &authority, false, workers),
             Err(BlockValidationError::MerkleRootMismatch)
+        ));
+        assert_invalid_signature(&validate_admission_with_workers(
+            &invalid, &state, &authority, false, workers,
         ));
     }
 }
@@ -1042,8 +1054,9 @@ fn signed_duplicate_detection_compares_envelopes_across_prepared_owners() {
     }
 }
 
+/// Two skips move a failed signature into the preceding group of 64.
 #[test]
-fn ed25519_windows_keep_group_boundaries_across_held_and_refused_inputs() {
+fn ed25519_compaction_keeps_group_boundaries_across_held_and_refused_inputs() {
     use crate::tx::{BatchGate, PreparedSigned, SignatureCheck};
 
     let (state, _, _, txs) = evidence_fixture();
@@ -1064,7 +1077,7 @@ fn ed25519_windows_keep_group_boundaries_across_held_and_refused_inputs() {
     let mut bad = txs[1].clone();
     bad.set_signature(txs[2].signature().clone());
     // With 1,022 good inputs before two skips, the sixteenth group
-    // of 64 spans the staging window boundary and ends at slot 1,025.
+    // of 64 includes slot 1,024 and ends at slot 1,025.
     let mut inputs: Vec<_> = txs.iter().cycle().take(1_029).collect();
     inputs[1_023] = &forged;
     inputs[1_024] = &bad;
@@ -1080,9 +1093,15 @@ fn ed25519_windows_keep_group_boundaries_across_held_and_refused_inputs() {
             .collect();
         let mut verdicts = vec![None; inputs.len()];
         ValidBlock::verify_ed25519_groups(&inputs, &prepared, 64, pool, &gate, &mut verdicts);
+        let mut refusal = None;
         for (idx, verdict) in verdicts.iter().enumerate() {
             match idx {
-                1_024 => assert!(matches!(verdict, Some(SignatureCheck::Failed(_)))),
+                1_024 => {
+                    let Some(SignatureCheck::Failed(error)) = verdict else {
+                        panic!("missing original signature failure at slot {idx}");
+                    };
+                    refusal = Some(error.clone());
+                }
                 960..=1_023 | 1_025 => assert!(verdict.is_none(), "slot {idx}"),
                 _ => assert!(
                     matches!(verdict, Some(SignatureCheck::Verified(receipt))
@@ -1091,14 +1110,133 @@ fn ed25519_windows_keep_group_boundaries_across_held_and_refused_inputs() {
                 ),
             }
         }
+        refusal.unwrap()
     };
-    check(None);
-    check(Some(&workers));
-    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 24), || {
-        check(Some(&workers))
-    });
+    let serial = check(None);
+    assert_eq!(check(Some(&workers)), serial);
+    let metered =
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 24), || {
+            check(Some(&workers))
+        });
+    assert_eq!(metered, serial);
 }
 
+/// Compare the exact keys, identities and positions from fresh owners. A worker
+/// with an active codec scope leaves every input for the original caller.
+#[test]
+fn compacted_ed25519_keys_match_serial_across_skips_and_busy_workers() {
+    use crate::tx::{BatchGate, PreparedSigned, admission_work::RefuseBatches};
+
+    let (state, _, signer, txs) = evidence_fixture();
+    let other = checked_random_keypair();
+    let second = TransactionBuilder::new(
+        *state.network_id_ref(),
+        AccountId::of(other.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "second signer".to_owned())])
+    .sign(other.private_key());
+    let forged = crate::unit_test_support::forged_witness_transaction(&txs[0], &other);
+    let copy = second.clone();
+    let parameters = state.transaction_admission_parameters();
+    let gate = BatchGate {
+        expected_network_id: state.network_id_ref(),
+        max_clock_drift: parameters.sumeragi().max_clock_drift(),
+        limits: parameters.transaction(),
+        admission_policy: Some(parameters.require_crypto_policy().unwrap()),
+        now: second.creation_time().max(txs[0].creation_time()),
+    };
+    // The first three slots have a held refusal, a false witness and a
+    // byte-identical but different owner. Repeat the gaps between signers.
+    let inputs: Vec<_> = (0..257)
+        .map(|idx| match idx % 5 {
+            1 => &forged,
+            2 | 4 => &second,
+            _ => &txs[0],
+        })
+        .collect();
+    let prepare = || {
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(idx, &tx)| crate::block::PreparedBlockTransaction {
+                signed: match idx % 5 {
+                    0 => None,
+                    2 => Some(PreparedSigned::frame(&copy)),
+                    _ => Some(PreparedSigned::frame(tx)),
+                },
+                equation: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let collect = |pool: Option<&rayon::ThreadPool>, gate: &BatchGate<'_>| {
+        let prepared = prepare();
+        let mut rows = Vec::new();
+        let keys = ValidBlock::collect_ed25519_candidates(
+            &inputs,
+            &prepared,
+            pool,
+            gate,
+            |idx, identities| rows.push((idx, *identities)),
+        );
+        assert_eq!(keys.len(), rows.len());
+        (keys, rows)
+    };
+    let pool = state.pipeline_parallelism().pool().unwrap();
+    let serial = collect(None, &gate);
+    assert_eq!(serial.0.len(), 102);
+    for (key, (idx, identities)) in serial.0.iter().zip(&serial.1) {
+        let expected = match *idx % 5 {
+            3 => &signer,
+            4 => &other,
+            _ => panic!("ineligible input {idx} reached the batch"),
+        };
+        assert_eq!(
+            key.as_bytes().as_slice(),
+            expected.public_key().to_bytes().1
+        );
+        assert_eq!(
+            identities.stateless_cache_key,
+            crate::tx::StatelessValidationCacheKey::new(inputs[*idx])
+        );
+    }
+    assert_eq!(collect(Some(&pool), &gate), serial);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build_scoped(
+            |worker| {
+                let _flags = norito::core::DecodeFlagsGuard::enter(0);
+                worker.run();
+            },
+            |busy| assert_eq!(collect(Some(busy), &gate), serial),
+        )
+        .unwrap();
+    let denied = BatchGate {
+        admission_policy: None,
+        ..gate
+    };
+    assert!(collect(Some(&pool), &denied).0.is_empty());
+
+    // A local batch scratch refusal gives neither signer a negative verdict.
+    // With singleton groups only the second signer's slots lose their receipt.
+    let _refused = RefuseBatches::for_key(&serial.0[1]);
+    for workers in [None, Some(pool.as_ref())] {
+        let mut verdicts = vec![None; inputs.len()];
+        ValidBlock::verify_ed25519_groups(&inputs, &prepare(), 1, workers, &gate, &mut verdicts);
+        for (idx, verdict) in verdicts.into_iter().enumerate() {
+            if idx % 5 == 3 {
+                assert!(
+                    matches!(verdict, Some(crate::tx::SignatureCheck::Verified(receipt))
+                    if receipt.envelope() == crate::tx::StatelessValidationCacheKey::new(inputs[idx]))
+                );
+            } else {
+                assert!(verdict.is_none(), "slot {idx}");
+            }
+        }
+    }
+}
+
+/// Interleaved payers, exact hits and oversize runs keep their input slots.
 #[test]
 fn grouped_equations_keep_original_slots_and_skip_existing_evidence() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1149,16 +1287,92 @@ fn grouped_equations_keep_original_slots_and_skip_existing_evidence() {
                 .collect();
             let pending: Vec<_> = result.iter().map(Option::is_none).collect();
             let calls: Vec<_> = (0..n).map(|_| AtomicUsize::new(0)).collect();
-            ValidBlock::fill_ed25519_equations(&pool, &keys[..n], &mut result, |i| {
-                calls[i].fetch_add(1, Ordering::Relaxed);
-                (messages[i].as_slice(), signatures[i].payload())
-            });
+            let caller = std::thread::current().id();
+            let folds = std::cell::Cell::new(0);
+            ValidBlock::fill_ed25519_equations(
+                &pool,
+                &keys[..n],
+                &mut result,
+                |i| {
+                    calls[i].fetch_add(1, Ordering::Relaxed);
+                    (messages[i].as_slice(), signatures[i].payload())
+                },
+                Some(&|| {
+                    assert_eq!(caller, std::thread::current().id());
+                    folds.set(folds.get() + 1);
+                }),
+            );
+            let missing = pending.iter().filter(|&&p| p).count();
+            assert_eq!(folds.get(), usize::from(missing >= 48));
             assert_eq!(result, expected[..n]);
             for (count, missing) in calls.iter().zip(pending) {
                 assert_eq!(count.load(Ordering::Relaxed), usize::from(missing));
             }
         }
     }
+    // A single key spanning several jobs, including an invalid row (219).
+    let indices: Vec<_> = (0..keys.len()).step_by(3).cycle().take(769).collect();
+    let repeated = vec![keys[0]; indices.len()];
+    let mut result = vec![None; indices.len()];
+    ValidBlock::fill_ed25519_equations(
+        &pool,
+        &repeated,
+        &mut result,
+        |j| {
+            let i = indices[j];
+            (messages[i].as_slice(), signatures[i].payload())
+        },
+        None,
+    );
+    for (slot, i) in result.into_iter().zip(indices) {
+        assert_eq!(slot, expected[i]);
+    }
+}
+
+/// Bare admission verifies but issues no node-bound proof. A fresh wire
+/// decode can reuse exactly the equations recorded by this State's ingress.
+#[test]
+fn bare_admission_and_recorded_ingress_have_distinct_equation_coverage() {
+    use iroha_version::codec::{DecodeVersioned as _, EncodeVersioned as _};
+
+    let _cache = crate::tx::isolate_ed25519_evidence();
+    let (state, authority, signer, txs) = evidence_fixture();
+    let parameters = state.transaction_admission_parameters();
+    let policy = parameters.require_crypto_policy().unwrap();
+    let mut decoded = Vec::new();
+    for tx in &txs {
+        let (_clock, clock) = TimeSource::new_mock(tx.creation_time());
+        let accepted = crate::tx::AcceptedTransaction::accept_with_time_source(
+            tx.clone(),
+            state.network_id_ref(),
+            parameters.sumeragi().max_clock_drift(),
+            parameters.transaction(),
+            policy,
+            &clock,
+        )
+        .unwrap();
+        let wire = accepted.entrypoint().encode_versioned();
+        drop(accepted);
+        let TransactionEntrypoint::External(input) =
+            TransactionEntrypoint::decode_all_versioned(&wire).unwrap()
+        else {
+            panic!("expected an external input");
+        };
+        decoded.push(input);
+    }
+    let block = presigned_block_with_creation_after_txs(&signer, decoded);
+    assert_same_metadata_and_hits(&state, &block, &[false; 7]);
+    assert_same_verdict(&state, &authority, &block);
+    record_local_evidence(&state, &txs[..3]);
+    assert_same_metadata_and_hits(
+        &state,
+        &block,
+        &[true, true, true, false, false, false, false],
+    );
+    assert_same_verdict(&state, &authority, &block);
+    record_local_evidence(&state, &txs[3..]);
+    assert_same_metadata_and_hits(&state, &block, &[true; 7]);
+    assert_same_verdict(&state, &authority, &block);
 }
 
 #[test]

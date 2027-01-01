@@ -56,7 +56,16 @@ fn initialization(
 }
 
 #[test]
-fn progress_and_client_changes_are_separate_effects_on_the_same_network() {
+fn progress_and_client_changes_are_separate_effects_on_the_same_client() {
+    progress_stays_apart_from_client_changes(SccpNetworkV1::TonMainnet, SccpNetworkV1::TonMainnet);
+    // The KUSD route has no client of its own. It reads the one of TON testnet.
+    progress_stays_apart_from_client_changes(
+        SccpNetworkV1::TonTestnetKusd,
+        SccpNetworkV1::TonTestnet,
+    );
+}
+
+fn progress_stays_apart_from_client_changes(route: SccpNetworkV1, chain: SccpNetworkV1) {
     use iroha_data_model::sccp::governance::{
         SccpActivateLightClientProfileActionV1, SccpAttestDeploymentProgressActionV1,
         SccpDeploymentProgressV1,
@@ -65,8 +74,7 @@ fn progress_and_client_changes_are_separate_effects_on_the_same_network() {
     let mut block = state.block(header(NOW));
     let mut tx = block.transaction();
     store::parameters::set(&mut tx, Some(SccpParametersV1::taira_default()));
-    let network = SccpNetworkV1::TonMainnet;
-    let mut replacement = initialization(&tx, network).actions.remove(0);
+    let mut replacement = initialization(&tx, chain).actions.remove(0);
     let SccpGovernanceActionV1::InitializeLightClient(init) = &mut replacement else {
         unreachable!();
     };
@@ -103,12 +111,12 @@ fn progress_and_client_changes_are_separate_effects_on_the_same_network() {
     ] {
         let attest = SccpGovernanceActionV1::AttestSccpDeploymentProgress(
             SccpAttestDeploymentProgressActionV1 {
-                network,
+                network: route,
                 revision: 1,
                 at,
             },
         );
-        for change in [&replacement, &activation(network)] {
+        for change in [&replacement, &activation(chain)] {
             for actions in [
                 vec![attest.clone(), change.clone()],
                 vec![change.clone(), attest.clone()],
@@ -131,9 +139,9 @@ fn progress_and_client_changes_are_separate_effects_on_the_same_network() {
         let unrelated = proposal(vec![attest, activation(SccpNetworkV1::EthereumMainnet)]);
         preflight_attempt(&mut tx, &unrelated).expect("different networks are independent");
     }
-    assert!(store::light_clients::get(tx.world(), &network).is_none());
+    assert!(store::light_clients::get(tx.world(), &chain).is_none());
     assert_eq!(
-        store::governance_revision(tx.world(), &SccpGovernanceSubjectV1::LightClient(network)),
+        store::governance_revision(tx.world(), &SccpGovernanceSubjectV1::LightClient(chain)),
         0
     );
     assert!(!tx.is_execution_deferred());

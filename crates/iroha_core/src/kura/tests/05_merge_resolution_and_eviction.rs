@@ -574,10 +574,11 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
     );
 }
 
-#[test]
-fn append_block_batch_at_rewrites_tail() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut block_store = BlockStore::new(dir.path());
+/// Create a store of two blocks and return it with another block for its last height.
+fn store_with_replacement_tail(
+    root: &Path,
+) -> (BlockStore, iroha_data_model::block::SharedSignedBlock) {
+    let mut block_store = BlockStore::new(root);
     block_store.create_files_if_they_do_not_exist().unwrap();
     let leader = checked_keypair();
     let block1: iroha_data_model::block::SharedSignedBlock =
@@ -599,6 +600,13 @@ fn append_block_batch_at_rewrites_tail() {
         .into(),
     );
     assert_ne!(replacement.hash(), block2.hash(), "replacement must differ");
+    (block_store, replacement)
+}
+
+#[test]
+fn append_block_batch_at_rewrites_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut block_store, replacement) = store_with_replacement_tail(dir.path());
     block_store
         .append_block_batch_at(1, std::slice::from_ref(&replacement), 0, None)
         .unwrap();
@@ -612,6 +620,42 @@ fn append_block_batch_at_rewrites_tail() {
     block_store.read_block_data(start, &mut bytes).unwrap();
     let decoded = decode_framed_signed_block(&bytes).expect("decode replaced block");
     assert_eq!(decoded.hash(), replacement.hash());
+}
+
+#[test]
+fn staged_rewrite_restores_the_old_tail_after_a_failed_journal_sync() {
+    for target in JOURNALS {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut block_store, replacement) = store_with_replacement_tail(dir.path());
+        block_store.flush_pending_fsync(true).unwrap();
+        let before = paid_journal_files(dir.path());
+        block_store.fail_next_journal_sync = Some(target);
+        let refused =
+            block_store.append_block_batch_at(1, std::slice::from_ref(&replacement), 0, None);
+        assert!(
+            matches!(&refused, Err(Error::IO(..))),
+            "{target:?}: {refused:?}"
+        );
+        assert!(block_store.fail_next_journal_sync.is_none());
+        assert_eq!(paid_journal_files(dir.path()), before, "{target:?}");
+        assert_eq!(block_store.commit_marker_count, 2);
+        assert!(block_store.commit_marker_pending.is_none());
+        assert!(!block_store.fsync_pending_for_tests());
+
+        // The rollback wrote and synced every old byte, so the same store goes on.
+        block_store
+            .append_block_batch_at(1, std::slice::from_ref(&replacement), 0, None)
+            .unwrap();
+        assert_eq!(
+            block_store.read_block_hashes(1, 1).unwrap(),
+            vec![replacement.hash()]
+        );
+        drop(block_store);
+        let mut reopened = BlockStore::new(dir.path());
+        reopened.prepare_strict_journals(true).unwrap();
+        assert_eq!(reopened.commit_marker_count, 2);
+        assert_eq!(reopened.read_block_hash(1).unwrap(), replacement.hash());
+    }
 }
 #[test]
 fn strict_init_kura() {
@@ -635,6 +679,7 @@ fn strict_init_kura() {
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
         },
@@ -666,6 +711,7 @@ fn raw_block_read_preserves_wire_without_promoting_execution_custody() {
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
         },
@@ -744,6 +790,7 @@ fn raw_block_reads_do_not_authenticate_reopened_transaction_index() {
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
         },
@@ -784,7 +831,13 @@ fn drop_persisted_blocks_keeps_genesis_and_recent_blocks() {
             (block.hash(), Some(block))
         })
         .collect();
-    Kura::drop_persisted_blocks(&mut block_data, 2, 2);
+    Kura::drop_persisted_blocks(
+        &mut block_data,
+        2,
+        2,
+        &mut ResidentBodyCharges::new(u64::MAX),
+        &mut Vec::new(),
+    );
     assert_eq!(
         block_data
             .as_slice()
@@ -794,7 +847,13 @@ fn drop_persisted_blocks_keeps_genesis_and_recent_blocks() {
         4,
         "no blocks should be dropped while within retention"
     );
-    Kura::drop_persisted_blocks(&mut block_data, 4, 2);
+    Kura::drop_persisted_blocks(
+        &mut block_data,
+        4,
+        2,
+        &mut ResidentBodyCharges::new(u64::MAX),
+        &mut Vec::new(),
+    );
     assert!(block_data[0].1.is_some(), "genesis block stays cached");
     assert!(
         block_data[1].1.is_none(),
@@ -812,7 +871,13 @@ fn drop_persisted_blocks_keeps_unpersisted_blocks() {
             (block.hash(), Some(block))
         })
         .collect();
-    Kura::drop_persisted_blocks(&mut block_data, 4, 2);
+    Kura::drop_persisted_blocks(
+        &mut block_data,
+        4,
+        2,
+        &mut ResidentBodyCharges::new(u64::MAX),
+        &mut Vec::new(),
+    );
     assert!(block_data[0].1.is_some(), "genesis block stays cached");
     assert!(
         block_data[1].1.is_none(),
@@ -855,6 +920,7 @@ fn get_block_returns_none_when_data_missing() {
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
         },
@@ -1049,7 +1115,13 @@ fn drop_persisted_blocks_evicts_only_what_leaves_the_window() {
     for persisted in 3..=8 {
         let block = generator.next();
         block_data.push((block.hash(), Some(block)));
-        Kura::drop_persisted_blocks(&mut block_data, persisted, 2);
+        Kura::drop_persisted_blocks(
+            &mut block_data,
+            persisted,
+            2,
+            &mut ResidentBodyCharges::new(u64::MAX),
+            &mut Vec::new(),
+        );
         for (index, (_, body)) in block_data.as_slice().iter().enumerate() {
             assert_eq!(
                 body.is_some(),
@@ -1059,7 +1131,13 @@ fn drop_persisted_blocks_evicts_only_what_leaves_the_window() {
         }
     }
     // Shrinking the window evicts the whole newly exposed run at once.
-    Kura::drop_persisted_blocks(&mut block_data, 8, 1);
+    Kura::drop_persisted_blocks(
+        &mut block_data,
+        8,
+        1,
+        &mut ResidentBodyCharges::new(u64::MAX),
+        &mut Vec::new(),
+    );
     for (index, (_, body)) in block_data.as_slice().iter().enumerate() {
         assert_eq!(body.is_some(), index == 0 || index == 7, "index={index}");
     }

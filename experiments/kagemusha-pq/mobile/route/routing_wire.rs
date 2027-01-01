@@ -1,20 +1,27 @@
 //! Test-only canonical reconstruction of a routed query. The final
-//! public graph value is derived locally. No acceptance bit is returned.
+//! public graph value is derived locally. The three masked equations
+//! are checked here. This reader cannot authorize a transfer.
 use super::*;
 const TIGHT: usize = BODY - 8 * 16;
 const START: usize = P * 8 + 48;
-const SIZE: usize = TIGHT + 2 * 6 * 16;
+const PACKET: usize = orbit::image::WIDTH * 8;
+const OFFSET: usize = TIGHT + 2 * 6 * 16;
+const SIZE: usize = OFFSET + PACKET;
+struct Image {
+    rows: orbit::image::Cubics,
+}
 const MAX: usize = SIZE + 80;
-const _: () = assert!(SIZE == 4792 && TRANSCRIPT + 64 == 3552);
+const _: () = assert!(SIZE == 4984 && TRANSCRIPT + 64 + PACKET == 3744);
 
 #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
-#[norito_schema(name = "iroha::kagemusha_pq::MaskedRoutedQueryV1")]
+#[norito_schema(name = "iroha::kagemusha_pq::TiledImageRequestV1")]
 struct Request {
     version: u8,
     body: Vec<u8>,
 }
 
-fn encode_query(p: &[F], t: &Tape, m: &point::Messages, b: &narrow::Query) -> Result<Vec<u8>> {
+fn encode_query(p: &[F], t: &Tape, m: &point::Messages, gap: &narrow::Private) -> Result<Vec<u8>> {
+    let b = &gap.query;
     ensure!(p.len() == P + 28);
     let _guard = WireLayoutGuard::enter(WireLayout::Compact);
     let v = encode(&p[..P], t, m, &b.seal)?;
@@ -35,11 +42,16 @@ fn encode_query(p: &[F], t: &Tape, m: &point::Messages, b: &narrow::Query) -> Re
             body.extend(x.to_canonical_u64().to_le_bytes());
         }
     }
+    ensure!(body.len() == OFFSET);
+    ensure!(narrow::prefix(&t.rounds) == b.seed, "wrong public tape");
+    for x in gap.image.iter().flatten().flat_map(|x| x.0) {
+        body.extend(x.to_canonical_u64().to_le_bytes());
+    }
     ensure!(body.len() == SIZE);
     Ok(to_bytes_bounded(&Request { version: 1, body }, MAX)?)
 }
 
-fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2])> {
+fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2], Image)> {
     ensure!((SIZE..=MAX).contains(&bytes.len()));
     let _guard = WireLayoutGuard::enter(WireLayout::Compact);
     let frame: Request =
@@ -56,6 +68,10 @@ fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2])> {
     for v in x.iter_mut().flatten() {
         *v = read_ext(&mut s)?;
     }
+    let mut rows = [[E::ZERO; 4]; 3];
+    for v in rows.iter_mut().flatten() {
+        *v = read_ext(&mut s)?;
+    }
     ensure!(s.is_empty() && x[0] != x[1]);
     ensure!(x.iter().flatten().all(|&t| t != E::ZERO && t != E::ONE));
     let common = to_bytes_bounded(
@@ -65,7 +81,7 @@ fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2])> {
         },
         MAX_BYTES,
     )?;
-    Ok((parse(&common)?, x))
+    Ok((parse(&common)?, x, Image { rows }))
 }
 
 fn derive_query(
@@ -73,7 +89,7 @@ fn derive_query(
     child: &[F],
     bytes: &[u8],
     read: impl Fn([E; 6]) -> E,
-) -> Result<(Vec<F>, narrow::Query)> {
+) -> Result<(Vec<F>, Statement, narrow::Query, orbit::image::Cubics)> {
     let (
         Parsed {
             public,
@@ -82,6 +98,7 @@ fn derive_query(
             split,
         },
         x,
+        image,
     ) = decode(bytes)?;
     ensure!(child == public);
     crate::relation::Statement::parse(&public)?;
@@ -97,8 +114,9 @@ fn derive_query(
         point: v.point,
         y: v.value,
     };
-    let query = narrow::Query::derive(&p, &s, split)?;
-    Ok((p, query))
+    let query = narrow::Query::derive(&p, &s, split, narrow::prefix(&tape.rounds))?;
+    query.verify_image(&s, &image.rows)?;
+    Ok((p, s, query, image.rows))
 }
 
 pub(in crate::recursive::whole) fn replay_route(
@@ -106,13 +124,15 @@ pub(in crate::recursive::whole) fn replay_route(
     p: &[F],
     t: &Tape,
     m: &point::Messages,
-    b: &narrow::Query,
+    gap: &narrow::Private,
+    occupied: usize,
     read: impl Fn([E; 6]) -> E,
 ) -> Result<()> {
-    let bytes = encode_query(p, t, m, b)?;
-    let (restored, boundary) = derive_query(plan, &p[..P], &bytes, read)?;
-    ensure!(p == restored && &boundary == b);
-    process(&p[..P], &bytes, &b.trace(p, &t.digest))?;
+    let b = &gap.query;
+    let bytes = encode_query(p, t, m, gap)?;
+    let (restored, s, boundary, image) = derive_query(plan, &p[..P], &bytes, read)?;
+    ensure!(p == restored && &boundary == b && image == gap.image);
+    process(&p[..P], &bytes, &b.trace(p, &s, &image, occupied)?)?;
     let mut wrong = [F::ZERO; P];
     wrong.copy_from_slice(&p[..P]);
     wrong[P - 1] += F::ONE;
@@ -147,16 +167,58 @@ pub(in crate::recursive::whole) fn replay_route(
     malformed.body.copy_from_slice(&good);
     malformed.body[TIGHT..TIGHT + 8].fill(255);
     ensure!(decode(&to_bytes_bounded(&malformed, MAX)?).is_err());
+    // Parse a fresh frame for each prefix change. Hold the remaining
+    // query inputs fixed to isolate the dependency on each seed word.
+    for j in 0..28 {
+        malformed.body.copy_from_slice(&good);
+        let i = START + 8 * j;
+        let word = &mut malformed.body[i..i + 8];
+        let x = F::from_canonical_u64(u64::from_le_bytes(word[..].try_into()?));
+        ensure!(x == b.seed[j]);
+        word.copy_from_slice(&(x + F::ONE).to_canonical_u64().to_le_bytes());
+        let (parsed, _, changed) = decode(&to_bytes_bounded(&malformed, MAX)?)?;
+        let mut expected = b.seed;
+        expected[j] += F::ONE;
+        let seed = narrow::prefix(&parsed.tape.rounds);
+        ensure!(seed == expected);
+        ensure!(
+            narrow::Query::derive(p, &s, b.seal, seed)
+                .and_then(|q| q.verify_image(&s, &changed.rows))
+                .is_err()
+        );
+        malformed.body[i..i + 8].copy_from_slice(&F::ORDER.to_le_bytes());
+        ensure!(decode(&to_bytes_bounded(&malformed, MAX)?).is_err());
+    }
+    for j in 0..orbit::image::WIDTH {
+        malformed.body.copy_from_slice(&good);
+        let start = OFFSET + j * 8;
+        let word = &mut malformed.body[start..start + 8];
+        let value = F::from_canonical_u64(u64::from_le_bytes(word[..].try_into()?)) + F::ONE;
+        word.copy_from_slice(&value.to_canonical_u64().to_le_bytes());
+        let (parsed, _, changed) = decode(&to_bytes_bounded(&malformed, MAX)?)?;
+        ensure!(
+            narrow::Query::derive(p, &s, b.seal, narrow::prefix(&parsed.tape.rounds))
+                .and_then(|q| q.verify_image(&s, &changed.rows))
+                .is_err(),
+            "changed image accepted"
+        );
+        malformed.body[start..start + 8].copy_from_slice(&F::ORDER.to_le_bytes());
+        ensure!(decode(&to_bytes_bounded(&malformed, MAX)?).is_err());
+    }
     eprintln!(
-        "route_replay request={} body={SIZE} inline=3552 carry=192 omitted=128 reconstructed=32 reads=2 authentication_pending=true",
+        "cubic_image bytes={PACKET} equations=3 changed=24 noncanonical=24 prefix_changes=28 prefix_noncanonical=28 source_opening=false"
+    );
+    eprintln!(
+        "route_replay request={} body={SIZE} inline=3744 carry=192 omitted=128 reconstructed=32 reads=2 authentication_pending=true",
         bytes.len()
     );
     Ok(())
 }
 
 // This runs only in the test executable. An independent process reconstructs
-// the plan from the compiled relation. No assignment, pad, remainder or
-// query result crosses the pipe toward that reader.
+// the plan from the compiled relation. The first two rounds supply the seed. Three
+// translated cubics accompany the transcript. No raw remainder, mask,
+// salt, commitment preimage or assignment crosses the pipe.
 fn statement_id(public: &[F]) -> String {
     let mut h = Sha384::new();
     h.update(b"KP/ROUTE/STATEMENT/1");
@@ -173,7 +235,7 @@ pub(in crate::recursive::whole) fn public_trace(
 ) -> Result<String> {
     let mut bytes = Vec::with_capacity(MAX + 1);
     input.take((MAX + 1) as u64).read_to_end(&mut bytes)?;
-    let (parsed, _) = decode(&bytes)?;
+    let (parsed, _, _) = decode(&bytes)?;
     ensure!(
         statement_id(&parsed.public) == expected,
         "unexpected statement or key"
@@ -183,13 +245,13 @@ pub(in crate::recursive::whole) fn public_trace(
 
 pub(in crate::recursive::whole) fn replay_public(
     plan: &Plan,
+    occupied: usize,
     public: &[F],
     bytes: &[u8],
     read: impl Fn([E; 6]) -> E,
 ) -> Result<String> {
-    let (p, b) = derive_query(plan, public, bytes, read)?;
-    let (parsed, _) = decode(bytes)?;
-    Ok(b.trace(&p, &parsed.tape.digest))
+    let (p, s, b, image) = derive_query(plan, public, bytes, read)?;
+    b.trace(&p, &s, &image, occupied)
 }
 
 fn process(public: &[F], bytes: &[u8], expected: &str) -> Result<()> {
@@ -224,7 +286,7 @@ fn process(public: &[F], bytes: &[u8], expected: &str) -> Result<()> {
         "public query disagreement"
     );
     eprintln!(
-        "quartic_reader matched=true request={} graph_rebuilt=true private_inputs=0 authentication_pending=true",
+        "quartic_reader matched=true request={} graph_rebuilt=true image_verified=true private_inputs=0 authentication_pending=true",
         bytes.len()
     );
     Ok(())

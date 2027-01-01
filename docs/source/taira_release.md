@@ -81,6 +81,11 @@ Genesis also signs the [SCCP founding selection](../../specs/live_runtime_upgrad
 Without it the operator could register routes but not activate them.
 Create the key with `kagami keys --algorithm ed25519`, because other algorithms are refused.
 
+`--fhe-governor-public-key ed0120…` also seats the
+[governor of the FHE test policy](../../configs/soranexus/taira/README.md#genesis-citizens).
+It is optional, and a network founded without one can never run an FHE job. The
+recorded exception does not mention it, so the owner must amend the exception first.
+
 Before anything stops, the host proves both live networks from its own records,
 including the four original BPNG validators, which keep running. The signed
 inventory names the state directory of every validator by device and inode. The

@@ -6229,7 +6229,7 @@
     "evidence": [
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_SPEND: u32 = 0xB5;"},
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_PAIR: u32 = 0xB6;"},
-     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": ".record_spend_pair(spends)?;"},
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": ".record_spend_pair(spends)"},
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
       "symbol": "fn handle_axt_stage_anchored_spend( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
@@ -10062,7 +10062,7 @@
     "effect": "read",
     "sdk": "true",
     "product": "wg",
-    "does": "Read a bounded ordered set of exact original State rows with inclusion or absence under the current certified keyed Global execution. Requires signed all-ledger or exact direct read authority for all positions. Python StateProofSchemaV1 and verify_state_rows_v1 verify the selected schema, certified height and exact rows independently.",
+    "does": "Read a bounded ordered set of exact original State rows with inclusion or absence under the present certified keyed Global execution or one of the recent ones that the node keeps. Requires signed all-ledger or exact direct read authority for all positions. Python StateProofSchemaV1 and verify_state_rows_v1 verify the selected schema, certified height and exact rows independently.",
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/ledger_state_rows.rs", "symbol": "pub async fn handler("},
     "sdk_literal": "/v1/ledger/state-proof/",
@@ -11942,7 +11942,7 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "budget_ledger.get(&record.budget_key).ok_or_else(|| { json::Error::InvalidField { field: \"world.axt_replay_ledger\"",
-     "what": "Each replay record refers to a retained permanent budget family.",
+     "what": "Each replay record refers to a budget family that is still retained.",
      "state_field": "world.axt_replay_ledger"
     },
     {
@@ -11954,7 +11954,7 @@
     {
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "symbol": "record .validate_for_key(key) .map_err(|error| json::Error::InvalidField { field: \"world.axt_handle_budget_ledger\"",
-     "what": "Validate every permanent budget record against its key.",
+     "what": "Validate every retained budget record against its key.",
      "state_field": "world.axt_handle_budget_ledger"
     },
     {
@@ -14795,8 +14795,20 @@
    {
     "family": "rust",
     "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
+    "product": "soracloud_fhe",
+    "symbols": ["fhe_governance_permission"]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
     "product": "voting",
     "symbols": ["grants_parliament_manager", "parliament_parameters"]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/taira_validator_config_retirement.rs",
+    "product": "ram_lfe",
+    "symbols": ["retained_ram_lfe", "select_ram_lfe"]
    },
    {
     "family": "rust",

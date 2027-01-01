@@ -209,12 +209,33 @@ fn registration_preparation_refuses_what_current_tenures_exclude() {
         assert!(refused.contains("maximum validator capacity"), "{refused}");
         tx.nexus.staking.max_validators = configured;
     }
-    // Execution may retire an exit before it counts the lane, so this record excludes nobody.
-    let mut record = original;
-    record.status = PublicLaneValidatorStatus::Exiting(0);
-    tx.world.public_lane_validators.insert(key, record);
+    // Execution cannot retire a closed record while it holds stake.
     tx.nexus.staking.max_validators = nonzero!(1_u32);
-    prepare(&tx, &ALICE_ID, &fresh).expect("a released exit can free its slot");
+    let mut record = original;
+    for status in [
+        PublicLaneValidatorStatus::Exiting(0),
+        PublicLaneValidatorStatus::Exited,
+        PublicLaneValidatorStatus::Slashed(Hash::new(b"closed")),
+    ] {
+        record.status = status;
+        tx.world
+            .public_lane_validators
+            .insert(key.clone(), record.clone());
+        let refused = prepare(&tx, &ALICE_ID, &fresh).unwrap_err();
+        assert!(refused.contains("maximum validator capacity"), "{refused}");
+    }
+    // A pending withdrawal alone still holds the slot.
+    record.total_stake = Quantity::zero();
+    record.self_stake = Quantity::zero();
+    tx.world.public_lane_validators.insert(key, record);
+    let refused = prepare(&tx, &ALICE_ID, &fresh).unwrap_err();
+    assert!(refused.contains("maximum validator capacity"), "{refused}");
+    // Execution may retire a drained record before it counts the lane.
+    tx.world
+        .public_lane_stake_shares
+        .remove(stake_key(LaneId::SINGLE, incumbent, incumbent))
+        .expect("the incumbent's own position");
+    prepare(&tx, &ALICE_ID, &fresh).expect("a drained exit can free its slot");
 }
 
 #[test]
@@ -260,9 +281,9 @@ fn bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity() 
     // Exercise the slot rule alone after losing the self position. The
     // operator can restore it, but a new nominator cannot take its place.
     let policy = tx.staking_monetary_policy().unwrap();
-    delegation::check_new_share_capacity(&tx.world, &own, policy, 0).unwrap();
+    delegation::check_new_share_capacity(&tx.world, &own, policy).unwrap();
     let other = stake_key(LaneId::SINGLE, owner, &ALICE_ID);
-    let err = delegation::check_new_share_capacity(&tx.world, &other, policy, 0).unwrap_err();
+    let err = delegation::check_new_share_capacity(&tx.world, &other, policy).unwrap_err();
     assert!(
         err.to_string().contains("maximum stake-share capacity"),
         "{err}"

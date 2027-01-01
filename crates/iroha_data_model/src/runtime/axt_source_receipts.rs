@@ -8,9 +8,10 @@ use super::definition::{
 pub const MODULE: &str = "iroha.runtime.axt.source_receipts.v1";
 /// Identity within the root's ordered service entries.
 pub const SERVICE: &str = MODULE;
-/// The reference closure includes the original execution position, State and effects.
+/// The reference closure includes the original execution position, State and effects,
+/// and the block-closing removal of expired spend guards with their budget families.
 pub const SERVICE_CLOSURE: &[u8] =
-    b"iroha:runtime:axt:source-receipts:v1:keyed-state-ordered-effects-ordinary-write";
+    b"iroha:runtime:axt:source-receipts:v1:keyed-state-ordered-effects-ordinary-write-expired-family-pruning";
 
 /// Determine receipt ownership from an authenticated selection and its immutable definitions.
 /// No local catalog, witness store, feature flag or mutable configuration is consulted.

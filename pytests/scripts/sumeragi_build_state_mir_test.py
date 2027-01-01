@@ -34,6 +34,7 @@ def replace_in_item(mir, header, old, new):
     return mir[:start] + body.replace(old, new) + mir[end:]
 
 
+AIM = "::aim_proposal(_1: &mut Core, _2: u64, _3: u64, _4: u64) -> ()"
 REQUEST = "::request_build(_1: &mut Core) -> ()"
 TICK = "::build_tick(_1: &mut Core) -> ()"
 WAIT = "::wait_for_work(_1: &mut Core, _2: u64, _3: bool, _4: bool) -> ()"
@@ -62,6 +63,9 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
 
 
 @pytest.mark.parametrize(("header", "old", "new", "lean"), [
+    # Retiming must name the next height, including at the u64 boundary.
+    (AIM, "const 1_u64", "const 2_u64", "checkedAdd i.tipHeight 2 != some i.height"),
+    (AIM, ">::ne(", ">::eq(", "checkedAdd i.tipHeight 1 == some i.height"),
     # A retry at the exact deadline is eligible only with the right checked witness and body.
     (RETRY, "_7 = Ge(move _8, move _9)", "_7 = Gt(move _8, move _9)", "i.now.toNat > min"),
     ("::retry_excluded_high::{closure#0}(_1:", ">::eq(move _4, move _7)", ">::ne(move _4, move _7)",
@@ -77,7 +81,7 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     (TICK, "wait_for_work(copy _1, copy _8, copy _12, const false)",
      "wait_for_work(copy _1, copy _8, copy _12, const true)", "waitForWork req ready true i.request i.wake s"),
     # A new request would start ready.
-    (REQUEST, "deadline: move _33, ready: const false }", "deadline: move _33, ready: const true }",
+    (REQUEST, "deadline: move _34, ready: const false }", "deadline: move _34, ready: const true }",
      "build := .requested r.req r.deadline true"),
     # on_payload_built would act on another request's payload.
     (BUILT, "_12 = Ne(copy _2, copy _5)", "_12 = Eq(copy _2, copy _5)", "if i.req == r then s else"),
@@ -95,6 +99,13 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
 
 
 @pytest.mark.parametrize(("header", "old", "new"), [
+    # A hint must use the pacemaker's due time and preserve the scheduled state.
+    (AIM, "Option::<u64>::Some(copy _3)", "Option::<u64>::Some(copy _2)"),
+    (AIM, "switchInt(move _17) -> [0: bb8, otherwise: bb14];", "goto -> bb8;"),
+    (AIM, "switchInt(move _19) -> [1: bb10, otherwise: bb9];",
+     "switchInt(move _19) -> [2: bb10, otherwise: bb9];"),
+    (AIM, "::propose_time(", "::pace("),
+    (AIM, "Build::Scheduled(copy _20)", "Build::Scheduled(copy _2)"),
     # Retry must compare with Idle, use the actual local fetch delay and call the TC verifier.
     ("::retry_excluded_high::promoted[0]: &Build", "_1 = Build::Idle;", "_1 = Build::Scheduled(const 0_u64);"),
     (RETRY, "api::LocalParams).7: u64", "api::LocalParams).6: u64"),

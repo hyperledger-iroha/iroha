@@ -7,6 +7,9 @@
 mod anchor_prefix;
 mod anchor_prefix_tests;
 mod native_read;
+mod solana_transfer;
+mod ton_transfer;
+mod value_transfer;
 
 use std::{
     num::NonZeroU64,

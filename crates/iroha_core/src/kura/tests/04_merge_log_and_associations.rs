@@ -10,10 +10,30 @@ fn canonical_storage_budget_base_for_test(kura: &Kura) -> u64 {
         .expect("current native append base fits u64")
 }
 
+/// The single-transfer fixture for quota checks and handoff invalidation.
 #[inline(never)]
 fn paid_append_frames() -> [iroha_data_model::block::SharedSignedBlock; 2] {
+    paid_append_batch(1)
+}
+
+/// Produce one original certificate over distinct fee-paying transfer intents.
+#[inline(never)]
+fn paid_append_batch(count: u32) -> [iroha_data_model::block::SharedSignedBlock; 2] {
+    let (mut chain, batch) = paid_append_source(count);
+    assert_eq!(chain.commit(batch), vec![true; count as usize]);
+    [1, 2].map(|height| chain.committed(height).block().clone())
+}
+
+/// Sign enough distinct paid inputs to exercise either writer. Larger fixtures
+/// fund every fee and specify their original source envelope in genesis.
+fn paid_append_source(
+    count: u32,
+) -> (
+    CertifiedTestChain,
+    Vec<iroha_data_model::transaction::SignedTransaction>,
+) {
     use crate::sumeragi::test_chain::native_payment::{
-        PaymentKind, asset, fee_asset, payment_chain, recipient,
+        PaymentKind, asset, fee_asset, payment_chain, payment_config, recipient,
     };
     use iroha_data_model::{
         asset::AssetId,
@@ -21,25 +41,884 @@ fn paid_append_frames() -> [iroha_data_model::block::SharedSignedBlock; 2] {
         transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent},
     };
 
-    let (mut chain, signer) = payment_chain(PaymentKind::Applied, 3);
+    let (chain, signer) = if count <= 10 {
+        payment_chain(PaymentKind::Applied, count + 2)
+    } else {
+        use iroha_data_model::parameter::{
+            FastpqSourcePolicyV1, Parameter, system::BlockParameters,
+        };
+        let mut config = payment_config(World::new(), PaymentKind::Applied, count + 2, count + 2);
+        let mut policy = BlockParameters::new(std::num::NonZeroU64::new(u64::from(count)).unwrap());
+        policy.execution_output.max_pipeline_triggers = 1;
+        policy.fastpq_source = FastpqSourcePolicyV1::from_sizing(
+            policy.execution_output,
+            policy.fastpq_source.intrinsic,
+            policy.fastpq_source.mandatory,
+            count,
+        )
+        .unwrap();
+        config
+            .genesis_parameters
+            .extend(policy.parameters().map(Parameter::Block));
+        config.pipeline.workers = 2;
+        let signer = config.genesis_key.clone();
+        (CertifiedTestChain::start(config).unwrap(), signer)
+    };
     let payer = chain.genesis_account().clone();
-    let mut tx = TransactionBuilder::new(
-        chain.network_id(),
-        payer.clone(),
-        FeePaymentIntent::authority(
-            vec![FeeChargeLimit::new(
-                FeeChargeKind::Nexus,
-                fee_asset(),
-                1_u32.into(),
-            )],
-            None,
-        ),
+    let mut batch = Vec::new();
+    for index in 0..count {
+        let mut tx = TransactionBuilder::new(
+            chain.network_id(),
+            payer.clone(),
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    fee_asset(),
+                    1_u32.into(),
+                )],
+                None,
+            ),
+        );
+        tx.set_creation_time(Duration::from_millis(10_100 + u64::from(index)));
+        let transfer = Transfer::asset_quantity(
+            AssetId::of(asset("cash"), payer.clone()),
+            1_u32,
+            recipient(),
+        );
+        batch.push(tx.with_instructions([transfer]).sign(signer.private_key()));
+    }
+    (chain, batch)
+}
+
+/// Stops before marker publication, faults in marker publication, and success.
+#[derive(Clone, Copy, Debug)]
+enum PaidAppendStop {
+    /// Stop during the data, hashes or index append, in journal order.
+    Journal(usize),
+    /// Stop before one of the three ordered barriers.
+    Barrier(usize),
+    /// Refuse the pre-publication marker read.
+    OldMarker,
+    /// Recover a torn temporary with the old stable marker.
+    TornTemporary,
+    /// Leave a synced temporary with the old stable marker.
+    Temporary,
+    /// Refuse replacement before writing the temporary.
+    MarkerWrite,
+    /// Refuse replacement and the independent readback.
+    WriteAndRead,
+    /// Fail one or both attempts to sync the directory.
+    Directory(u8),
+    /// Lose the acknowledgement after replacement.
+    Ack,
+    /// Lose the acknowledgement and the confirmation read.
+    AckAndRead,
+    /// Return normally after all barriers.
+    Complete,
+}
+
+/// Exact contents under the store, including any surviving temporary.
+fn paid_journal_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let name = PathBuf::from(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            for (child, bytes) in paid_journal_files(&entry.path()) {
+                files.insert(name.join(child), bytes);
+            }
+        } else {
+            files.insert(name, fs::read(entry.path()).unwrap());
+        }
+    }
+    files
+}
+
+/// Simulate lost writes by retaining just the written prefix of the actual
+/// append. For barriers issue the actual preceding syncs, then stop. No drop
+/// of a batched store can publish the pending marker.
+fn stop_paid_append(store: &mut BlockStore, stop: PaidAppendStop, old_data_len: u64) -> Result<()> {
+    use PaidAppendStop::*;
+    match stop {
+        Journal(torn) => {
+            store.drop_cached_handles();
+            for (index, (name, old)) in [
+                (DATA_FILE_NAME, old_data_len),
+                (HASHES_FILE_NAME, SIZE_OF_BLOCK_HASH),
+                (INDEX_FILE_NAME, BlockIndex::SIZE),
+            ]
+            .into_iter()
+            .enumerate()
+            .skip(torn)
+            {
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(store.path_to_blockchain.join(name))
+                    .unwrap();
+                let retained = if index == torn {
+                    old + (file.metadata().unwrap().len() - old) / 2
+                } else {
+                    old
+                };
+                file.set_len(retained).unwrap();
+            }
+            return Ok(());
+        }
+        Barrier(_) | Temporary | TornTemporary => {
+            if matches!(stop, Barrier(0)) {
+                return Ok(());
+            }
+            store.sync_target(FsyncTarget::Data, BlockStore::ensure_data_file)?;
+            if matches!(stop, Barrier(1)) {
+                return Ok(());
+            }
+            store.sync_target(FsyncTarget::Hashes, BlockStore::ensure_hashes_file)?;
+            if matches!(stop, Barrier(2)) {
+                return Ok(());
+            }
+            store.sync_target(FsyncTarget::Index, BlockStore::ensure_index_file)?;
+            if matches!(stop, Temporary | TornTemporary) {
+                store
+                    .fail_next_commit_marker_after_temp_sync
+                    .store(true, Ordering::Release);
+                let outcome = store.write_commit_marker(2);
+                if matches!(stop, TornTemporary) {
+                    let temp = fs::OpenOptions::new()
+                        .write(true)
+                        .open(store.commit_marker_path().with_extension("norito.tmp"))
+                        .unwrap();
+                    temp.set_len(temp.metadata().unwrap().len() / 2).unwrap();
+                }
+                return outcome;
+            }
+            return Ok(());
+        }
+        OldMarker => store
+            .fail_next_commit_marker_read
+            .store(true, Ordering::Release),
+        MarkerWrite => store
+            .fail_next_commit_marker_write
+            .store(true, Ordering::Release),
+        WriteAndRead => store
+            .fail_next_commit_marker_write_and_readback
+            .store(true, Ordering::Release),
+        Directory(failures) => FAIL_COMMIT_MARKER_DIR_SYNCS.set(failures),
+        Ack => store
+            .fail_next_commit_marker_ack_after_persist
+            .store(true, Ordering::Release),
+        AckAndRead => store
+            .fail_next_commit_marker_ack_and_readback
+            .store(true, Ordering::Release),
+        Complete => {}
+    }
+    store.flush_pending_fsync(true)
+}
+
+/// Only the original, unmodified local execution may reach Kura with its
+/// charged result. Revalidation of a byte-identical clone is still required.
+#[test]
+fn paid_append_consumes_only_the_original_sealed_result() {
+    use crate::sumeragi::test_chain::Signers;
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::paid_append_consumes_only_the_original_sealed_result",
+    ) {
+        return;
+    }
+    for (remeasure, refuse_first, wrong_qc, change_cap) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        let (mut chain, batch) = paid_append_source(257);
+        let observer = chain.replay_block_store().append_observer_for_test();
+        let kura = Arc::clone(chain.kura());
+        let proposal = chain.proposal(None, batch);
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending
+            .inspect(move |view| {
+                assert!(view.block.has_sealed_result());
+                if remeasure {
+                    *view.block = view.block.clone();
+                    assert!(!view.block.has_sealed_result());
+                }
+            })
+            .unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        let expected = pending
+            .inspect_staged(|block, _| {
+                assert_eq!(block.network_entrypoint_count(), 257);
+                assert!(block.output_results().all(|result| result.is_ok()));
+                block.encode_wire().unwrap()
+            })
+            .unwrap();
+        if refuse_first || wrong_qc {
+            let root = kura.block_store.lock().path_to_blockchain.clone();
+            let before = paid_journal_files(&root);
+            if wrong_qc {
+                observer.assert_certificate_refusal_retires_image(&pending);
+            } else {
+                kura.fail_next_store_for_tests();
+                assert!(pending.append_prepared().is_err());
+            }
+            assert_eq!(kura.exact_durable_blocks_count().unwrap(), 1);
+            assert_eq!(paid_journal_files(&root), before);
+        }
+        APPEND_PROPOSAL_COMPARISONS.set(0);
+        APPEND_RESULT_REUSES.set(0);
+        APPEND_PIN_FITS.set(false);
+        let saved = norito::core::max_archive_len();
+        if change_cap {
+            // Isolated process. Still enough room for every certified field.
+            let cap = saved - 1;
+            assert!(cap > expected.len() as u64);
+            norito::core::set_max_archive_len(cap);
+        }
+        let append = pending.append_prepared();
+        norito::core::set_max_archive_len(saved);
+        append.unwrap();
+        let hit = usize::from(!remeasure && !refuse_first && !wrong_qc && !change_cap);
+        assert_eq!(
+            APPEND_PROPOSAL_COMPARISONS.get(),
+            1 - hit * usize::from(APPEND_PIN_FITS.get())
+        );
+        assert_eq!(APPEND_RESULT_REUSES.get(), hit);
+        assert_eq!(
+            kura.canonical_block_wire_bytes_for_testing(nonzero!(2_usize))
+                .unwrap(),
+            expected
+        );
+        pending.publish(Signers::Quorum).unwrap();
+    }
+}
+
+/// Suspend the owner inside inspection while a bad QC for the same staged
+/// decision is refused. No retry can ever acquire that result, even on unwind.
+#[test]
+fn paid_append_withdraws_before_inspection_and_concurrent_certificate_refusal() {
+    use crate::sumeragi::test_chain::Signers;
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::paid_append_withdraws_before_inspection_and_concurrent_certificate_refusal",
+    ) {
+        return;
+    }
+    for unwind in [false, true] {
+        let (mut chain, batch) = paid_append_source(257);
+        let observer = chain.replay_block_store().append_observer_for_test();
+        let kura = Arc::clone(chain.kura());
+        let proposal = chain.proposal(None, batch);
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        let expected = pending
+            .inspect_staged(|block, _| block.encode_wire().unwrap())
+            .unwrap();
+        APPEND_PROPOSAL_COMPARISONS.set(0);
+        APPEND_RESULT_REUSES.set(0);
+        APPEND_PIN_FITS.set(false);
+        observer.refuse_during_inspection(&mut pending, unwind);
+        assert_eq!(
+            APPEND_PROPOSAL_COMPARISONS.get(),
+            usize::from(!unwind && !APPEND_PIN_FITS.get())
+        );
+        assert_eq!(APPEND_RESULT_REUSES.get(), usize::from(!unwind));
+        if unwind {
+            assert_eq!(kura.exact_durable_blocks_count().unwrap(), 1);
+            pending.append_prepared().unwrap();
+            assert_eq!(APPEND_PROPOSAL_COMPARISONS.get(), 1);
+            assert_eq!(APPEND_RESULT_REUSES.get(), 0);
+        }
+        assert_eq!(kura.exact_durable_blocks_count().unwrap(), 2);
+        assert_eq!(
+            kura.canonical_block_wire_bytes_for_testing(nonzero!(2_usize))
+                .unwrap(),
+            expected
+        );
+        pending.publish(Signers::Quorum).unwrap();
+    }
+}
+
+std::thread_local! {
+    /// Layout eligibility observed after the original slot has been withdrawn.
+    pub(crate) static APPEND_PIN_FITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Full comparisons performed on this append thread.
+    pub(crate) static APPEND_PROPOSAL_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// One controlled unwind under the original journal and writer guards.
+    static UNWIND_IN_JOURNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Distinguish the controlled journal unwind from an assertion failure.
+struct JournalUnwind;
+
+/// Exercise unwinding with physical guards live, before any write.
+pub(super) fn unwind_after_append_journal_lock() {
+    if UNWIND_IN_JOURNAL.replace(false) {
+        std::panic::panic_any(JournalUnwind);
+    }
+}
+
+/// The canonical fence waiter must see a same-pool refund before returning
+/// to the append. Poll once after the refund so a regression cannot hang.
+#[test]
+fn paid_append_fence_callback_observes_its_own_execution_refund() {
+    use crate::{sumeragi::test_chain::Signers, unit_test_support::release_registration};
+    use iroha_allocation::{AllocationBudget, AllocationRefusal};
+    use std::{
+        sync::atomic::AtomicBool,
+        task::{Context, Wake, Waker},
+    };
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::paid_append_fence_callback_observes_its_own_execution_refund",
+    ) {
+        return;
+    }
+
+    /// Reenter the original execution pool synchronously at fence release.
+    struct Refund {
+        /// Check that this is the release following resident publication.
+        kura: Arc<Kura>,
+        /// The very pool used by the witnessed append.
+        pool: AllocationBudget,
+        /// Only a ready second poll counts as a successful wake.
+        observed: AtomicBool,
+    }
+    impl Wake for Refund {
+        fn wake(self: Arc<Self>) {
+            if !self
+                .kura
+                .block_data
+                .try_lock()
+                .is_some_and(|data| data.len() == 2)
+            {
+                return;
+            }
+            let mut waiter = release_registration(&self.pool);
+            let credit = self.pool.try_reserve_bytes(1).unwrap();
+            let Err(AllocationRefusal::Capacity { release, .. }) =
+                self.pool.try_reserve_bytes(self.pool.limit_bytes())
+            else {
+                panic!("expected the original pool to have live owners");
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(waiter.poll_wait(&release, &mut cx).is_pending());
+            drop(credit);
+            self.observed.store(
+                waiter.poll_wait(&release, &mut cx).is_ready(),
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    let (mut chain, batch) = paid_append_source(257);
+    let refund = Arc::new(Refund {
+        kura: chain.kura().clone(),
+        pool: chain.execution_budget(),
+        observed: AtomicBool::new(false),
+    });
+    let proposal = chain.proposal(None, batch);
+    let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+    pending.prepare(Signers::Quorum).unwrap();
+    let mut registration = release_registration(&refund.pool);
+    let release = refund.kura.canonical_chain_lock.observe_release();
+    let waker = Waker::from(refund.clone());
+    assert!(
+        registration
+            .poll_wait(&release, &mut Context::from_waker(&waker))
+            .is_pending()
     );
-    tx.set_creation_time(Duration::from_millis(10_100));
-    let transfer = Transfer::asset_quantity(AssetId::of(asset("cash"), payer), 1_u32, recipient());
-    let signed = tx.with_instructions([transfer]).sign(signer.private_key());
-    assert_eq!(chain.commit(vec![signed]), [true]);
-    [1, 2].map(|height| chain.committed(height).block().clone())
+    pending.append_prepared().unwrap();
+    assert!(refund.observed.load(Ordering::SeqCst));
+}
+
+/// Queue a synchronous execution-pool waiter after worker shutdown leaves
+/// the image as the last owner of P. The append uses a distinct, equal Q.
+#[test]
+fn paid_append_payload_refund_can_reenter_resident_index() {
+    use crate::sumeragi::test_chain::Signers;
+    use iroha_allocation::AllocationRefusal;
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        task::{Context, Wake, Waker},
+    };
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::paid_append_payload_refund_can_reenter_resident_index",
+    ) {
+        return;
+    }
+
+    /// Set when Kura has dispatched the notifications of its chain fence.
+    #[derive(Default)]
+    struct FenceReleased(std::sync::atomic::AtomicBool);
+    impl Wake for FenceReleased {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Try first so a regression fails the test instead of wedging it.
+    struct ReadHeight {
+        /// Original Kura whose resident guard protects this append.
+        kura: Arc<Kura>,
+        /// The payload refund must follow the deferred fence notifications.
+        fence: Arc<FenceReleased>,
+        /// Height visible at the instant the waiter ran.
+        height: std::sync::atomic::AtomicUsize,
+    }
+    impl Wake for ReadHeight {
+        fn wake(self: Arc<Self>) {
+            // A blocked probe during unwind must report failure outside the
+            // callback, without panicking twice or waiting on the same mutex.
+            let free = self.fence.0.load(Ordering::SeqCst)
+                && self
+                    .kura
+                    .publication_fences_for_test()
+                    .iter()
+                    .all(|(_, lock)| lock.try_lock().is_some())
+                && self.kura.block_store_write_lock.try_lock().is_some()
+                && self.kura.block_store.try_lock().is_some()
+                && self.kura.block_data.try_lock().is_some()
+                && self.kura.block_plain_text_path.try_lock().is_some();
+            if free {
+                let lease = self.kura.try_publication_lease();
+                if !matches!(lease, Err(KuraPublicationPreparationError::Busy { .. })) {
+                    drop(lease);
+                    self.height
+                        .store(self.kura.blocks_count(), Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    for (refuse, unwind) in [(false, false), (true, false), (false, true)] {
+        let (mut chain, batch) = paid_append_source(257);
+        let pool = chain.execution_budget();
+        let observer = chain.replay_block_store().append_observer_for_test();
+        let waiter = Arc::new(ReadHeight {
+            kura: chain.kura().clone(),
+            fence: Arc::default(),
+            height: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let waker = Waker::from(waiter.clone());
+        let proposal = chain.proposal(None, batch);
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        let commit = pending.prepared_commit_for_test();
+        let expected = pending
+            .inspect_staged(|block, _| block.encode_wire().unwrap())
+            .unwrap();
+        let payload_len = commit.block.payload().as_slice().len();
+        drop(pending);
+        let mut registration = crate::unit_test_support::release_registration(&pool);
+        let mut fence_registration = crate::unit_test_support::release_registration(&pool);
+        let kura = waiter.kura.clone();
+        let fence_waker = Waker::from(waiter.fence.clone());
+        let registered = Rc::new(Cell::new(None));
+        let retained = registered.clone();
+        let original = pool.clone();
+        APPEND_PIN_FITS.set(false);
+        APPEND_PROPOSAL_COMPARISONS.set(0);
+        APPEND_RESULT_REUSES.set(0);
+        if refuse {
+            waiter.kura.fail_next_store_for_tests();
+        }
+        UNWIND_IN_JOURNAL.set(unwind);
+        let (replacement, outcome) =
+            observer.append_equal_body_for_test(commit.block, &commit.qc, move || {
+                // Discard leaves a prepared decision live. Joining the worker now
+                // retires all its other references before the release observation.
+                drop(chain);
+                // Stopping the worker may release the fence, so observe it only now.
+                let fence = kura.canonical_chain_lock.observe_release();
+                assert!(
+                    fence_registration
+                        .poll_wait(&fence, &mut Context::from_waker(&fence_waker))
+                        .is_pending()
+                );
+                let Err(AllocationRefusal::Capacity { release, .. }) =
+                    original.try_reserve_bytes(original.limit_bytes())
+                else {
+                    panic!("expected a live execution-pool owner");
+                };
+                assert!(
+                    registration
+                        .poll_wait(&release, &mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                retained.set(Some((
+                    registration,
+                    fence_registration,
+                    original.reserved_bytes(),
+                )));
+            });
+        let (_registration, _fence_registration, before) = registered.take().unwrap();
+        assert_eq!(APPEND_PROPOSAL_COMPARISONS.get(), 1);
+        let published = !refuse && !unwind;
+        let height = if published { 2 } else { 1 };
+        if unwind {
+            assert!(outcome.unwrap_err().is::<JournalUnwind>());
+        } else {
+            assert_eq!(outcome.unwrap().is_err(), refuse);
+        }
+        assert!(!UNWIND_IN_JOURNAL.get());
+        assert_eq!(APPEND_RESULT_REUSES.get(), usize::from(published));
+        if APPEND_PIN_FITS.get() {
+            assert!(pool.reserved_bytes() + payload_len <= before);
+            assert_eq!(waiter.height.load(Ordering::SeqCst), height);
+        }
+        assert_eq!(waiter.kura.blocks_count(), height);
+        assert_eq!(waiter.kura.exact_durable_blocks_count().unwrap(), height);
+        if published {
+            assert_eq!(
+                waiter
+                    .kura
+                    .canonical_block_wire_bytes_for_testing(nonzero!(2_usize))
+                    .unwrap(),
+                expected
+            );
+        }
+        drop(replacement);
+    }
+}
+
+/// The slot is sampled after source resolution, including on an early QC refusal.
+#[test]
+fn paid_append_observes_staging_changes_during_authority_resolution() {
+    use crate::sumeragi::test_chain::Signers;
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::paid_append_observes_staging_changes_during_authority_resolution",
+    ) {
+        return;
+    }
+    for (clear, refuse) in [(true, false), (false, false), (false, true)] {
+        let (mut chain, batch) = paid_append_source(257);
+        let observer = chain.replay_block_store().append_observer_for_test();
+        let proposal = chain.proposal(None, batch);
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        observer.change_staging_during_authority(&pending, clear, refuse);
+    }
+}
+
+/// Challenge the final allocation gate with a live image for each substitution.
+#[test]
+fn paid_append_rejects_substitutes_with_a_real_withdrawal() {
+    use crate::sumeragi::test_chain::Signers;
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::paid_append_rejects_substitutes_with_a_real_withdrawal",
+    ) {
+        return;
+    }
+    for certificate in [false, true] {
+        let (mut chain, batch) = paid_append_source(257);
+        let staging = chain.replay_block_store().staging().clone();
+        let budget = chain.execution_budget();
+        let proposal = chain.proposal(None, batch);
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        staging.assert_rejected_paid_substitute(&mut pending, &budget, certificate);
+    }
+}
+
+/// Run independent journals through the same stops and strict restart.
+#[test]
+fn compared_paid_append_matches_typed_journals_at_every_publication_boundary() {
+    use PaidAppendStop::*;
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::compared_paid_append_matches_typed_journals_at_every_publication_boundary",
+    ) {
+        return;
+    }
+    use crate::sumeragi::test_chain::Signers;
+    let (mut chain, batch) = paid_append_source(257);
+    let genesis = chain.committed(1).block().clone();
+    let proposal = chain.proposal(None, batch);
+    let staging = chain.replay_block_store().staging().clone();
+    let kura = Arc::clone(chain.kura());
+    let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+    pending.prepare(Signers::Quorum).unwrap();
+    APPEND_RESULT_REUSES.set(0);
+    let body = pending.prepared_commit_for_test().block;
+    let (paid, result, sealed, _pin) =
+        staging.assert_paid_append_binding(&pending, body.payload().as_slice());
+    let installed = sealed
+        .as_ref()
+        .map(|proof| result.journal_comparison(proof));
+    assert_eq!(APPEND_RESULT_REUSES.get(), 0);
+    assert_eq!(kura.exact_durable_blocks_count().unwrap(), 1);
+    assert_eq!(paid.fastpq_transcripts().len(), 257);
+    let original = paid
+        .canonical_resultless_proposal()
+        .unwrap()
+        .encode_wire()
+        .unwrap();
+    let compared = ComparedProposal::compare(&paid, &original)
+        .unwrap()
+        .unwrap();
+    assert!(compared.covers_stored_wire(&paid));
+    let expected = paid.encode_wire().unwrap();
+    assert_eq!(
+        result
+            .try_wire(&paid, retained_result::Comparison::fresh(&compared))
+            .unwrap()
+            .as_framed(),
+        expected
+    );
+    // Already withdrawn for the crash matrix. The actual retry must now
+    // succeed with the original writer and the identical certified bytes.
+    pending.append_prepared().unwrap();
+    assert_eq!(APPEND_RESULT_REUSES.get(), 0);
+    assert_eq!(
+        kura.canonical_block_wire_bytes_for_testing(nonzero!(2_usize))
+            .unwrap(),
+        expected
+    );
+    pending.publish(Signers::Quorum).unwrap();
+    drop(pending);
+    assert_eq!(
+        paid.canonical_wire_with_proposal(Some(&compared))
+            .unwrap()
+            .as_framed(),
+        expected
+    );
+    let roundtrip = decode_framed_signed_block(&expected).unwrap();
+    assert_eq!(roundtrip.encode_wire().unwrap(), expected);
+    let other = ComparedProposal::compare(&roundtrip, &original)
+        .unwrap()
+        .unwrap();
+    assert!(
+        result
+            .try_wire(&roundtrip, retained_result::Comparison::fresh(&other))
+            .is_none()
+    );
+    assert!(
+        result
+            .try_wire(&paid, retained_result::Comparison::fresh(&other))
+            .is_none()
+    );
+    // This test runs in a dedicated process. Compare fresh borrows at the
+    // actual payload limit and one byte below it, including the error values.
+    let saved_limit = norito::core::max_archive_len();
+    let length = (expected.len() - 1 - norito::core::Header::SIZE) as u64;
+    for limit in [length, length - 1] {
+        norito::core::set_max_archive_len(limit);
+        let bounded = ComparedProposal::compare(&paid, &original)
+            .unwrap()
+            .unwrap();
+        assert!(bounded.covers_stored_wire(&paid));
+        assert!(
+            result
+                .try_wire(&paid, retained_result::Comparison::fresh(&bounded))
+                .is_none()
+        );
+        let typed = paid.encode_wire().map_err(|error| format!("{error:?}"));
+        let projected = paid
+            .canonical_wire_with_proposal(Some(&bounded))
+            .map(|wire| wire.into_vec())
+            .map_err(|error| format!("{error:?}"));
+        assert_eq!(typed.is_ok(), limit == length);
+        assert_eq!(projected, typed);
+    }
+    norito::core::set_max_archive_len(saved_limit);
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(!matches!(
+        ComparedProposal::compare(&paid, &corrupt),
+        Ok(Some(_))
+    ));
+    // Exercise both comparisons at the actual disk boundary. Only the
+    // proof varies. Each journal gets independent one-shot result handles.
+    let quota = |proposal: Option<retained_result::Comparison<'_>>,
+                 image: bool,
+                 change_profile: bool,
+                 contend: bool| {
+        use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+        let mut kura = Kura::blank_kura_for_testing();
+        kura.store_block(genesis.clone()).unwrap();
+        let root = kura.block_store.lock().path_to_blockchain.clone();
+        let before = paid_journal_files(&root);
+        let exact = canonical_storage_budget_base_for_test(&kura)
+            + expected.len() as u64
+            + BlockIndex::SIZE
+            + SIZE_OF_BLOCK_HASH;
+        let handoff = || {
+            proposal.map(|compared| AppendProposal {
+                compared,
+                result: image.then(|| result.for_journal()),
+                opening: None,
+                budgeted: None,
+            })
+        };
+        let mut short = handoff();
+        APPEND_RESULT_REUSES.set(0);
+        Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = exact - 1;
+        assert!(matches!(
+            kura.check_storage_budget(&paid, short.as_mut()),
+            Err(Error::StorageBudgetExceeded { required, limit, .. })
+                if required == exact && limit == exact - 1
+        ));
+        assert_eq!(APPEND_RESULT_REUSES.get(), usize::from(image));
+        assert!(
+            short
+                .as_ref()
+                .is_none_or(|p| p.budgeted.is_none() && p.result.is_none())
+        );
+        assert_eq!(paid_journal_files(&root), before);
+        assert_eq!(kura.exact_durable_blocks_count().unwrap(), 1);
+        Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = exact;
+        let mut handoff = handoff();
+        APPEND_RESULT_REUSES.set(0);
+        kura.check_storage_budget(&paid, handoff.as_mut()).unwrap();
+        assert_eq!(APPEND_RESULT_REUSES.get(), usize::from(image));
+        if let Some(handoff) = &handoff {
+            assert!(handoff.result.is_none());
+            assert_eq!(handoff.budgeted.as_ref().unwrap().as_framed(), expected);
+        }
+        APPEND_FRAME_REUSES.set(0);
+        APPEND_RESULT_REUSES.set(0);
+        {
+            let _profile = change_profile
+                .then(|| ChainDiscriminantGuard::enter(chain_discriminant().wrapping_add(1)));
+            // Keep the real writer busy until the blocking branch is reached.
+            // That branch must discard the funded frame before waiting.
+            let held = contend.then(|| kura.lock_block_store_for_write());
+            let writer = acquire_for_append(
+                &mut handoff,
+                || kura.block_store_write_lock.try_lock(),
+                || {
+                    drop(held);
+                    kura.lock_block_store_for_write()
+                },
+            );
+            if contend {
+                let handoff = handoff.as_ref().unwrap();
+                assert!(handoff.budgeted.is_none() && handoff.result.is_none());
+            }
+            kura.persist_block_at_height_while_locked(&paid, 2, &writer, handoff)
+                .unwrap();
+        }
+        assert_eq!(
+            APPEND_FRAME_REUSES.get(),
+            usize::from(proposal.is_some() && !change_profile && !contend)
+        );
+        assert_eq!(APPEND_RESULT_REUSES.get(), 0);
+        assert_eq!(
+            kura.canonical_block_wire_bytes_for_testing(nonzero!(2_usize))
+                .unwrap(),
+            expected
+        );
+    };
+    let fresh = retained_result::Comparison::fresh(&compared);
+    quota(None, false, false, false);
+    quota(Some(fresh), false, false, false);
+    for proof in [Some(fresh), installed].into_iter().flatten() {
+        for (change_profile, contend) in [(false, false), (true, false), (false, true)] {
+            quota(Some(proof), true, change_profile, contend);
+        }
+    }
+    let run = |stop, reuse: bool, sealed: bool, use_installed: bool| {
+        let temp = TempDir::new().unwrap();
+        let dir = primary_blocks_dir(&temp);
+        let mut store = BlockStore::with_fsync(&dir, FsyncMode::Batched, Duration::from_secs(3600));
+        store.create_files_if_they_do_not_exist().unwrap();
+        store.append_block_to_chain(&genesis).unwrap();
+        store.flush_pending_fsync(true).unwrap();
+        let old = store.data_file_len().unwrap();
+        APPEND_RESULT_REUSES.set(0);
+        let mut append = |proof: retained_result::Comparison<'_>| {
+            let proposal = reuse.then_some(AppendProposal {
+                compared: proof,
+                result: sealed.then(|| result.for_journal()),
+                opening: None,
+                budgeted: None,
+            });
+            store
+                .append_block_batch_at(1, std::slice::from_ref(&paid), 0, proposal)
+                .unwrap();
+        };
+        append(if use_installed {
+            installed.unwrap()
+        } else {
+            fresh
+        });
+        assert_eq!(APPEND_RESULT_REUSES.get(), usize::from(sealed));
+        assert_eq!(store.commit_marker_count, 1);
+        let outcome = stop_paid_append(&mut store, stop, old);
+        assert_eq!(FAIL_COMMIT_MARKER_DIR_SYNCS.get(), 0);
+        let visible = store.commit_marker_count;
+        // Normalize only the random directory name. Compare the full failure,
+        // including error kind, journal name and any reconciliation detail.
+        let sandbox = temp.path().file_name().unwrap().to_string_lossy();
+        let error = outcome
+            .err()
+            .map(|error| format!("{error:?}").replace(sandbox.as_ref(), "<store>"));
+        let confirmed = matches!(stop, Directory(1) | Ack | Complete);
+        assert_eq!(visible, if confirmed { 2 } else { 1 });
+        assert_eq!(
+            error.is_some(),
+            matches!(
+                stop,
+                OldMarker
+                    | TornTemporary
+                    | Temporary
+                    | MarkerWrite
+                    | WriteAndRead
+                    | Directory(2)
+                    | AckAndRead
+            )
+        );
+        drop(store);
+        let before = paid_journal_files(&dir);
+        let mut restored = BlockStore::new(&dir);
+        restored.create_files_if_they_do_not_exist().unwrap();
+        let height = restored.read_exact_durable_index_count().unwrap();
+        let published = matches!(stop, Directory(_) | Ack | AckAndRead | Complete);
+        assert_eq!(height, if published { 2 } else { 1 });
+        let tip = restored.read_commit_marker().unwrap().unwrap().tip_hash;
+        assert_eq!(
+            tip,
+            Some(if published {
+                paid.hash()
+            } else {
+                genesis.hash()
+            })
+        );
+        drop(restored);
+        (
+            visible,
+            error,
+            before,
+            height,
+            tip,
+            paid_journal_files(&dir),
+        )
+    };
+    for stop in [
+        Journal(0),
+        Journal(1),
+        Journal(2),
+        Barrier(0),
+        Barrier(1),
+        Barrier(2),
+        Barrier(3),
+        OldMarker,
+        TornTemporary,
+        Temporary,
+        MarkerWrite,
+        WriteAndRead,
+        Directory(1),
+        Directory(2),
+        Ack,
+        AckAndRead,
+        Complete,
+    ] {
+        let typed = run(stop, false, false, false);
+        assert_eq!(run(stop, true, false, false), typed, "{stop:?}");
+        assert_eq!(run(stop, true, true, false), typed, "{stop:?}");
+        if installed.is_some() {
+            assert_eq!(run(stop, true, true, true), typed, "{stop:?}");
+        }
+    }
 }
 
 #[test]
@@ -76,7 +955,9 @@ fn quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_gra
             + BlockIndex::SIZE
             + SIZE_OF_BLOCK_HASH;
         let mut proposal = AppendProposal {
-            compared: &compared,
+            compared: retained_result::Comparison::fresh(&compared),
+            result: None,
+            opening: None,
             budgeted: None,
         };
         Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = exact - 1;
@@ -132,7 +1013,9 @@ fn quota_checked_frame_retires_on_contention_and_never_skips_metered_work() {
         .unwrap()
         .unwrap();
     let mut proposal = Some(AppendProposal {
-        compared: &compared,
+        compared: retained_result::Comparison::fresh(&compared),
+        result: None,
+        opening: None,
         budgeted: None,
     });
     norito::with_decode_limits_scope(

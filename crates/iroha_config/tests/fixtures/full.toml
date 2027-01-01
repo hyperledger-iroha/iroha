@@ -253,6 +253,7 @@ treasury_rate = "0"
 init_mode = "strict"
 store_dir = "./storage"
 blocks_in_memory = 1024
+resident_block_bytes = 2_147_483_648
 fsync_mode = "batched"
 fsync_interval_ms = 50
 

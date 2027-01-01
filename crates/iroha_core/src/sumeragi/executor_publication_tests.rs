@@ -1275,6 +1275,10 @@ fn kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope()
         );
         assert!(witness(block).covers(block));
         assert!(!witness(block).covers_structure(block));
+        assert!(
+            !witness(block).certifies(block),
+            "a preparation alone proves no certificate"
+        );
         assert!(!witness(block).covers(&independent));
         assert!(!witness(&independent).covers(&independent));
         {
@@ -1345,6 +1349,37 @@ fn kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope()
     });
 }
 
+/// Cloning before prepare loses the original attachment. Verify the genuine
+/// witness again and confirm that its new measurement alone cannot skip inputs.
+#[test]
+fn remeasured_execution_rechecks_inputs_at_append() {
+    with_worker(|chain, worker, blocks, _| {
+        let (body, qc) = executed(chain, worker);
+        let PublicationPhase::Executed { valid, .. } = &mut worker.live.as_mut().unwrap().phase
+        else {
+            panic!("original execution");
+        };
+        let (_, measurement) = valid.measured_execution_wire().unwrap();
+        *valid = valid.clone();
+        assert!(valid.measured_execution_wire().is_none());
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let PublicationPhase::Prepared {
+            staged,
+            prepared_wire,
+            ..
+        } = &worker.live.as_ref().unwrap().phase
+        else {
+            panic!("remeasured execution");
+        };
+        assert_eq!(
+            prepared_wire.for_append(&staged.executed),
+            Some((measurement, false))
+        );
+        blocks.assert_append_traversals(&staged.executed, prepared_wire, 1);
+    });
+}
+
+/// A checked original alone skips the input-root traversal on the append path.
 #[test]
 fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append() {
     use iroha_data_model::block::SharedSignedBlock;
@@ -1352,6 +1387,12 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
 
     with_worker(|chain, worker, blocks, _| {
         let (body, qc) = executed(chain, worker);
+        let PublicationPhase::Executed { valid, .. } = &worker.live.as_ref().unwrap().phase else {
+            panic!("original execution");
+        };
+        let original = valid
+            .measured_execution_wire()
+            .map(|(_, identity)| identity);
         assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
         let PublicationPhase::Prepared {
             staged,
@@ -1362,7 +1403,13 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
             panic!("original prepared owner");
         };
         let measured = staged.executed.executed_block_wire_identity().unwrap();
+        assert_eq!(original, Some(measured));
         assert_eq!(prepared_wire.for_block(&staged.executed), Some(measured));
+        assert_eq!(
+            prepared_wire.for_append(&staged.executed),
+            Some((measured, true))
+        );
+        blocks.assert_append_traversals(&staged.executed, prepared_wire, 0);
         let independent = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
             .unwrap()
             .initialize(staged.executed.as_ref().clone());
@@ -1371,9 +1418,14 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
             measured
         );
         assert_eq!(prepared_wire.for_block(&independent), None);
+        assert_eq!(prepared_wire.for_append(&independent), None);
+        blocks.assert_append_traversals(&independent, prepared_wire, 1);
         norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
-            || assert_eq!(prepared_wire.for_block(&staged.executed), None),
+            || {
+                assert_eq!(prepared_wire.for_block(&staged.executed), None);
+                assert_eq!(prepared_wire.for_append(&staged.executed), None);
+            },
         );
         with_bounded_encode_work(
             EncodeWorkLimits {
@@ -1384,6 +1436,7 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
             },
             || {
                 assert_eq!(prepared_wire.for_block(&staged.executed), None);
+                assert_eq!(prepared_wire.for_append(&staged.executed), None);
                 Ok(())
             },
         )
@@ -3603,6 +3656,34 @@ fn native_context_archive_decoder_refusal_retains_original_execution_and_retries
 }
 
 #[test]
+fn a_panicking_result_release_latches_recovery_once() {
+    with_worker(|chain, worker, _blocks, _events| {
+        let block = proposal(chain, worker);
+        let hash = block.hash(&**worker.context.crypto.as_ref().unwrap());
+        worker.retire_append_result();
+        assert!(
+            worker.recovery.is_none(),
+            "an ordinary release keeps working"
+        );
+
+        witnessed_block::PANIC_ON_RELEASE.set(true);
+        worker.retire_append_result();
+        assert!(!witnessed_block::PANIC_ON_RELEASE.get());
+        let reason = worker.recovery.clone().expect("the panic is latched");
+        assert!(matches!(
+            worker.execute(&block, hash, false),
+            Err(PublicationError::RecoveryRequired(ref again)) if *again == reason
+        ));
+
+        // A later failure does not replace the first cause.
+        worker.recovery = Some("original cause".into());
+        witnessed_block::PANIC_ON_RELEASE.set(true);
+        worker.retire_append_result();
+        assert_eq!(worker.recovery.as_deref(), Some("original cause"));
+    });
+}
+
+#[test]
 fn native_context_archive_corrupt_commitment_remains_sticky_recovery() {
     use iroha_data_model::sumeragi_finality::{
         NativeLaneStateProof, SUMERAGI_LANE_STATE_WITNESS_KEY,
@@ -4876,6 +4957,45 @@ fn original_worker_completed_world_cut_refuses_changed_publication_source() {
             ));
             assert_eq!(observation.snapshot(), completed);
         });
+    });
+}
+
+/// The output check runs beside the World seal and is read after it. A changed
+/// attachment still requires recovery before the one-shot inputs are consumed.
+#[test]
+fn output_changed_after_its_seal_requires_recovery_before_any_result() {
+    with_worker(|chain, worker, _blocks, _events| {
+        let block = proposal(chain, worker);
+        let block_hash = block.hash(&**worker.context.crypto.as_ref().unwrap());
+        let outcome = worker.run_execution_with_finisher(&block, block_hash, false, |worker| {
+            // The original refuses a further signature. Swap in a decoded copy with one:
+            // it keeps the proposal and changes the executed wire.
+            let valid: &mut SignedBlock = worker.finishing.as_mut().unwrap().valid.as_mut();
+            let mut changed =
+                iroha_data_model::block::decode_framed_signed_block(&valid.encode_wire().unwrap())
+                    .unwrap();
+            changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
+            assert_eq!(changed.hash(), valid.hash());
+            *valid = changed;
+            worker.finish_execution_with_encoder(false, encode_result_preimage)
+        });
+        assert!(
+            matches!(outcome, Err(PublicationError::RecoveryRequired(_))),
+            "a changed attachment must require recovery: {outcome:?}"
+        );
+        assert_eq!(
+            worker.recovery.as_deref(),
+            Some(
+                "original sealed finality header requires recovery: \
+                 execution output attachment changed after its seal"
+            )
+        );
+        assert!(matches!(
+            worker.finishing.as_ref().unwrap().phase,
+            FinishingPhase::ContextProof { refusal: None, .. }
+        ));
+        assert!(worker.live.is_none());
+        assert!(!worker.results.contains_key(&block_hash));
     });
 }
 

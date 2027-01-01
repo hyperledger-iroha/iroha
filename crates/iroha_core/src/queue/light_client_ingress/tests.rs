@@ -524,8 +524,9 @@ fn a_frame_costs_nothing_if_memory_ran_out_before_its_verification() {
     drop(fixture);
     let view = state.view();
     let refuse = |origin, transaction: &SignedTransaction, good_frames, left| {
+        let mut proof = ProofCharge::new(origin);
         let mut ingress = ShortOfMemory {
-            limits: LightClientAdmission::new(&queue, origin),
+            limits: LightClientAdmission::new(&queue, &mut proof),
             pool: view.execution_budget(),
             good_frames,
             left,

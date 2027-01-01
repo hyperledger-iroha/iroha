@@ -4,8 +4,9 @@
 //! consumes the same native verifier and rechecks the exact captured source and proposal.
 //! TODO: nested native body/result decoding retains its incomplete funding contract; this owner does not enable request-funded HTTP reads.
 
-use super::super::{AdmittedFrameRead, funded_authority::FundedAuthorityGraph};
+use super::super::AdmittedFrameRead;
 use super::parent_service_context::ParentServiceCurrent;
+use super::parent_service_relation::{ParentServiceAuthority, verify_native_relation};
 use super::*;
 use iroha_allocation::AllocationBudget;
 use iroha_data_model::block::SharedSignedBlock;
@@ -19,7 +20,8 @@ pub struct ParentServicePreparation {
     pub(super) producer_copy: parent_service_copy::ParentServiceCopyPreparation,
     pub(super) offered_qc: ParentServiceQcPreparation,
     pub(super) signers: ParentServiceSignersPreparation,
-    authority: Option<FundedAuthorityGraph>,
+    // Also keeps the verdict of the native parent relation that it proved.
+    authority: Option<ParentServiceAuthority>,
     predecessor: Option<ReceiptRead>,
     parent: Option<ReceiptRead>,
     portable: Option<iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1>,
@@ -395,7 +397,8 @@ impl ParentServicePreparation {
                 self.authority = Some(
                     parent_service_authority(predecessor, parent, &budget)
                         .map_err(parent_verification_source)?
-                        .into_graph(),
+                        .into_graph()
+                        .into(),
                 );
             }
             return Ok(());
@@ -437,7 +440,8 @@ impl ParentServicePreparation {
                 self.authority = Some(
                     parent_service_authority(archived, parent, &budget)
                         .map_err(parent_verification_source)?
-                        .into_graph(),
+                        .into_graph()
+                        .into(),
                 );
             }
             return Ok(());
@@ -469,7 +473,8 @@ impl ParentServicePreparation {
             self.authority = Some(
                 executed_successor_authority(predecessor, parent, &budget)
                     .map_err(parent_verification_source)?
-                    .into_graph(),
+                    .into_graph()
+                    .into(),
             );
         }
         Ok(())
@@ -704,6 +709,88 @@ impl ParentServicePreparation {
             .ok_or_else(|| parent_source_failure("omitted checkpoint parent has no native body"))
     }
 
+    /// The two full native receipts of a preparation, with the measurements of the parent.
+    /// An archived or portable predecessor has no receipt, and its relation keeps no verdict.
+    fn native_receipts<'a>(
+        original: Option<&Original>,
+        predecessor: Option<&'a ReceiptRead>,
+        parent: Option<&'a ReceiptRead>,
+    ) -> Option<(
+        &'a CommittedBlock,
+        &'a CommittedBlock,
+        Option<&'a MeasuredBlockWire>,
+    )> {
+        if original?.archived_predecessor.is_some() {
+            return None;
+        }
+        let predecessor = predecessor.filter(|read| read.complete)?;
+        let parent = parent.filter(|read| read.complete)?;
+        Some((
+            predecessor.frame.committed(),
+            parent.frame.committed(),
+            parent.carrier.body.as_ref(),
+        ))
+    }
+
+    /// Prove the relation of the two native receipts and keep the verdict in their authority.
+    /// The caller has just passed `require_complete`.
+    fn prove_native_relation(&mut self) -> Result<(), ParentServiceError> {
+        if self.portable.is_some() {
+            return Ok(());
+        }
+        let Some((predecessor, parent, measured)) = Self::native_receipts(
+            self.original.as_ref(),
+            self.predecessor.as_ref(),
+            self.parent.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let (instance, root_scope) = self.authenticated.expect("original signed genesis");
+        self.authority
+            .as_mut()
+            .expect("complete authority backing")
+            .prove(
+                PrefixVerifierContext {
+                    instance,
+                    root_scope,
+                },
+                predecessor,
+                parent,
+                measured,
+            )
+    }
+
+    /// The relation of the retained parent, by the verdict of this authority or by the whole
+    /// check, and then the assembly parent. The caller has just passed `require_complete`.
+    pub(super) fn check_producer_relation(
+        &self,
+        parent: &SignedBlock,
+    ) -> Result<(), ParentServiceError> {
+        let (predecessor, _, authority, config, context) = self.service_inputs();
+        let original = self.native_current()?;
+        let proved = self.portable.is_none()
+            && Self::native_receipts(
+                self.original.as_ref(),
+                self.predecessor.as_ref(),
+                self.parent.as_ref(),
+            )
+            .zip(self.authority.as_ref())
+            .is_some_and(|((predecessor, parent, _), authority)| {
+                authority.has_proved(context, predecessor, parent)
+            });
+        if !proved {
+            verify_native_relation(
+                context,
+                predecessor,
+                original,
+                self.completed_parent().map(|(_, measured)| measured),
+                authority,
+                config,
+            )?;
+        }
+        check_parent_service_original(parent, original)
+    }
+
     /// Prepare the destination copy before queue leases, retaining original native inputs.
     pub(crate) fn prepare_producer_copy(
         &mut self,
@@ -714,7 +801,9 @@ impl ParentServicePreparation {
         if let Some(authority) = &mut self.authority {
             authority.set_availability_pool(workers);
         }
-        self.require_producer_relation(view, parent)?;
+        self.require_complete(view, parent.header().height().get())?;
+        self.prove_native_relation()?;
+        self.check_producer_relation(parent)?;
         let original = self
             .parent
             .as_ref()
@@ -808,6 +897,9 @@ impl ParentServicePreparation {
         ]
     }
 }
+
+#[cfg(test)]
+mod relation_tests;
 
 #[cfg(test)]
 mod taira_tests {

@@ -4,21 +4,27 @@ import FastpqDigest
 its header hash, bare external payload bytes, sealed carrier identities,
 and the result of reveal authentication against the pre-block record.
 The signed identity, replay index, journal height and rollback view
-are computed here. Lists model observable lookup, hiding tree layout.
+are computed here. Lists model observable lookup, hiding the sorted runs of
+history and their merges. `BlockReader.atCut_eq` relates the runs to one list.
 
 TODO: refine pre-block sealed-record authentication, reader acquisition,
-physical B+ tree edits and allocation failure paths to this model. -/
+the ordered search in a run, background merges of adjacent runs and
+allocation failure paths to this model. -/
 
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn for_each_canonical_carrier_membership_hash(
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn carrier_outer_identity(
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn authenticated_signed_replay_alias(
 -- Rust: crates/iroha_core/src/state/carrier_source_admission.rs::pub(super) fn fill_from_preblock(
 -- Rust: crates/iroha_core/src/state.rs::fn stage_canonical_carrier_membership_from_slice(
--- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn admit_tip_from_sources<
+-- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn admit_tip_from_sources(
+-- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn tip_from_sources(
 -- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn membership_at_cut<
 -- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn admit_publication(
 -- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn publish_in_place(
 -- Rust: crates/iroha_core/src/state/storage_transactions/history.rs::fn advance(
+-- Rust: crates/iroha_core/src/state/storage_transactions/history.rs::fn build_successor(
+-- Rust: crates/iroha_core/src/state/storage_transactions/runs.rs::pub(super) fn get<Q>(
+-- Rust: crates/iroha_core/src/state/storage_transactions/runs.rs::pub(super) fn merge_runs(
 
 namespace Fastpq.Security.LedgerHistory
 open SourceAdmission (Hash)

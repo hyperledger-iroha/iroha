@@ -65,8 +65,14 @@ one `bytes` argument, the interpreter reuses the validation of the freshly
 installed Blob before any guest instruction runs. It charges the fixed pointer
 cost for checking ownership, address, length, privacy and ABI policy. Captured
 tables, nested calls and results still pay for full validation. Staging checks
-the Blob again and charges 16 plus one per pair payload byte. Output reservations
-cover both expanded spends. Existing profiles reject `0xB6`.
+the Blob again and charges 16 plus one per pair payload byte. Core checks output
+capacity for both expanded spends before staging. It charges retained output
+and binds the first caller only after both records pass. A refused pair leaves
+the earlier spends and their charges intact. Exceeding the output limit still
+blocks export. Existing profiles reject `0xB6`.
+
+The [issuing steps](../amx.md#issuing-spends) write the argument for either
+profile: one spend for `axt::stage_anchored_spend`, two for this operation.
 
 ## Oracle candidate gas
 

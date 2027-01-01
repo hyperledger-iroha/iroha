@@ -25,8 +25,10 @@ application = ["rand", "json", "ecc-batch", "bfv-accel", "pqc"]
 # Select the native Ed25519 kernels on supported CPUs.
 consensus = ["rand", "bls", "ed25519-native", "ed25519-dalek/fast"]
 ed25519-native = ["dep:graviola"]
-# Reuse the TLS provider's accelerated ChaCha20-Poly1305 for transport records.
-p2p-accel = ["dep:aws-lc-rs"]
+# Reuse the TLS provider's accelerated AES-256-GCM for transport records.
+# The accelerated transport can also use the AES crate's default dispatch
+# in its RustCrypto kernels. Keep that feature out of portable proof workers.
+p2p-accel = ["dep:aws-lc-rs", "aes-gcm/aes"]
 # Complete portable shipping node surface.
 node-crypto = ["application", "consensus", "gost", "sm", "rayon"]
 json = ["norito/json"]
@@ -200,6 +202,12 @@ zeroize = { version = "1.8.2", default-features = false, features = [
 ] }
 
 aead = { version = "0.6.1", default-features = false, features = ["alloc"] }
+# Wipes the key schedule of the portable cipher below when it is dropped.
+aes = { version = "0.9.3", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.11.0", default-features = false, features = [
+  "alloc",
+  "zeroize",
+] }
 aws-lc-rs = { version = "1.18.2", default-features = false, features = [
   "alloc",
   "non-fips",

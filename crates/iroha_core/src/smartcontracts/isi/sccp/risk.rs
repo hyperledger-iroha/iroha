@@ -1,6 +1,6 @@
 //! Admission and release controls for the governed SCCP risk implementation.
 //! Restrict new exposure without blocking evidence, refunds or existing redemptions.
-use super::{Error, escrow, hold, liability, light_clients, store};
+use super::{Error, escrow, hold, liability, light_clients, solana_limits, store};
 use crate::{
     runtime::{catalog::additions::SCCP_RISK, release_catalog},
     smartcontracts::isi::staking::validator_tenure_contains_height,
@@ -14,7 +14,6 @@ use iroha_data_model::{
     runtime::definition::{DefinitionDescriptorV1, EntrypointV1, RootSelectionV1},
     sccp::{
         escrow::sccp_taira_xor_asset_definition_id,
-        inbound::SccpInboundRecordV1,
         registry::SccpRouteActivationV1,
         risk::{SccpRiskV1, risk_key},
     },
@@ -23,7 +22,7 @@ use iroha_model_base::topology::LaneId;
 use iroha_primitives::numeric::QuantityAccumulator;
 use mv::storage::StorageReadOnly as _;
 
-mod continuity;
+pub(super) mod continuity;
 pub(super) use continuity::{executable, permits_reconciliation};
 
 type Key = (SccpNetworkV1, u32);
@@ -179,16 +178,25 @@ pub(super) fn put(
 }
 
 /// Record once, even when the initial attempt fails for reasons unrelated to rate limiting.
-pub(super) fn enroll(stx: &mut StateTransaction<'_, '_>, id: [u8; 32]) -> Result<(), Error> {
+/// Refunds of a network with attested events wait here too.
+pub(super) fn enroll(
+    stx: &mut StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    id: [u8; 32],
+) -> Result<(), Error> {
     let world = &*stx.world;
     require_selected(world)?;
-    let grace = store::parameters::get(world)
-        .as_ref()
-        .ok_or_else(|| refuse("missing SCCP parameters"))?
-        .forgery_evidence_grace_ms;
-    let unlock = store::liability_clock::get(world)
-        .checked_add(grace)
-        .ok_or_else(|| refuse("SCCP release time overflow"))?;
+    let clock = *store::liability_clock::get(world);
+    let unlock = if network.is_attested() {
+        solana_limits::unlock(clock)
+    } else {
+        let grace = store::parameters::get(world)
+            .as_ref()
+            .ok_or_else(|| refuse("missing SCCP parameters"))?
+            .forgery_evidence_grace_ms;
+        clock.checked_add(grace)
+    }
+    .ok_or_else(|| refuse("SCCP release time overflow"))?;
     let key = hex::encode(id);
     if world.sccp_release_at().get(&key).is_some() {
         return Err(refuse("SCCP proof is already enrolled"));
@@ -220,13 +228,24 @@ pub(crate) fn rotate(mut risk: SccpRiskV1, lc: u64) -> Option<SccpRiskV1> {
     Some(risk)
 }
 
-pub(super) fn permits(
+/// Apply the release rules of `network` ([`permits`], or [`solana_limits::permits`] for one with
+/// attested events).
+pub(super) fn permits_on(
+    network: SccpNetworkV1,
     risk: SccpRiskV1,
     lc: u64,
     unlock: Option<u64>,
     cap: u128,
     amount: u128,
 ) -> bool {
+    if network.is_attested() {
+        solana_limits::permits(risk, lc, unlock, cap, amount)
+    } else {
+        permits(risk, lc, unlock, cap, amount)
+    }
+}
+
+fn permits(risk: SccpRiskV1, lc: u64, unlock: Option<u64>, cap: u128, amount: u128) -> bool {
     let (Some(risk), Some(unlock)) = (rotate(risk, lc), unlock) else {
         return false;
     };
@@ -239,7 +258,7 @@ pub(super) fn permits(
 
 /// Keep the canonical lowercase State key on the stack for all release reads.
 /// Only a write needs to retain an owned key beyond this lookup.
-pub(super) fn release_time(id: &[u8; 32], lookup: impl FnOnce(&str) -> Option<u64>) -> Option<u64> {
+pub(crate) fn release_time(id: &[u8; 32], lookup: impl FnOnce(&str) -> Option<u64>) -> Option<u64> {
     let mut key = [0; 64];
     hex::encode_to_slice(id, &mut key).expect("two hexadecimal digits per byte");
     lookup(std::str::from_utf8(&key).expect("hexadecimal digits are ASCII"))
@@ -247,18 +266,19 @@ pub(super) fn release_time(id: &[u8; 32], lookup: impl FnOnce(&str) -> Option<u6
 
 pub(super) fn release_allowed(
     stx: &StateTransaction<'_, '_>,
-    record: &SccpInboundRecordV1,
+    (network, revision): Key,
     amount: u128,
     id: [u8; 32],
 ) -> Result<bool, Error> {
     let world = &*stx.world;
     require_selected(world)?;
-    let cap = store::routes::get(world, &record.network)
-        .and_then(|r| r.revisions.get(&record.revision))
+    let cap = store::routes::get(world, &network)
+        .and_then(|r| r.revisions.get(&revision))
         .ok_or_else(|| refuse("missing SCCP revision"))?
         .max_wrapped_supply;
-    Ok(permits(
-        get(world, (record.network, record.revision)),
+    Ok(permits_on(
+        network,
+        get(world, (network, revision)),
         *store::liability_clock::get(world),
         release_time(&id, |key| world.sccp_release_at().get(key).copied()),
         cap,
@@ -679,6 +699,15 @@ mod tests {
             .expect("admit removal of the penalty record")
             .expect("the applied penalty exists");
         check_collateral(&*stx.world, candidate).expect_err("missing prior penalty disposition");
+    }
+
+    #[test]
+    fn attested_events_release_nothing_early_and_a_tenth_later() {
+        let risk = SccpRiskV1::default();
+        let on = |network, lc, amount| permits_on(network, risk, lc, Some(10), 100, amount);
+        let (evm, solana) = (SccpNetworkV1::EthereumMainnet, SccpNetworkV1::SolanaMainnet);
+        assert!(on(evm, 0, 10) && !on(solana, 0, 1));
+        assert!(on(evm, 10, 100) && on(solana, 10, 10) && !on(solana, 10, 11));
     }
 
     #[test]

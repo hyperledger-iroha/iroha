@@ -64,6 +64,47 @@ fn exact_canonical_artifacts_retain_original_source_and_original_pool() {
 }
 
 #[test]
+fn certificate_parts_decode_without_a_block_and_keep_every_refusal() {
+    let source = fixture();
+    let budget = AllocationBudget::new(1 << 25);
+    let certificate = source.commit_certificate().unwrap();
+    let whole = CertificateRead::new(source.clone(), budget.clone())
+        .complete(&budget)
+        .unwrap_or_else(|_| panic!("valid canonical artifacts"));
+    let (header, commit_qc, availability) = decode_parts(certificate, &budget).unwrap();
+    assert_eq!(header, whole.header);
+    assert_eq!(commit_qc, whole.commit_qc);
+    assert_eq!(availability, whole.availability);
+    assert!(availability.admitted_to(&budget));
+    drop((whole, availability));
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    let refused = AllocationBudget::new(0);
+    assert!(matches!(
+        decode_parts(certificate, &refused),
+        Err(CertificateReadError::Admission(_))
+    ));
+    assert_eq!(refused.reserved_bytes(), 0);
+
+    // Each part is read by the canonical decoder, so an extra byte anywhere refuses.
+    for part in 0..3 {
+        let mut parts = [
+            certificate.consensus_header().to_vec(),
+            certificate.commit_qc().to_vec(),
+            certificate.availability().to_vec(),
+        ];
+        parts[part].push(0);
+        let [header, qc, table] = parts;
+        let changed = with_parts(&source, header, qc, table);
+        assert!(
+            decode_parts(changed.commit_certificate().unwrap(), &budget).is_err(),
+            "part {part}"
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn every_backing_and_shared_control_refusal_retains_exact_original_owners() {
     let base = fixture();
     let measure = AllocationBudget::new(1 << 25);

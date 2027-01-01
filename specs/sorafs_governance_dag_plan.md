@@ -1,6 +1,6 @@
 ---
 title: Governance DAG Publishing Pipeline
-summary: SF-12 implementation status for deterministic Kubo publication, signed-HTTP head CAS, sealed recovery, a bounded authenticated mirror, and remaining deployment evidence.
+summary: SF-12 implementation status for signed-HTTP head CAS, sealed recovery, a bounded authenticated mirror, digest-linked history archives, and remaining deployment evidence.
 ---
 
 # Governance DAG Publishing Pipeline
@@ -117,10 +117,10 @@ checked fixed-envelope arithmetic. It no longer clones the source payload or
 allocates dummy node/block/CID frames during preflight. Block and source readers
 use their respective binary limits;
 runtime indexes, JSON mirrors, queues, and signed heads retain the independent
-64 MiB mutable-state limit. The public service's `max_request_bytes` default
-and minimum are `134283264`, so a block admitted by the canonical schema cannot
-be rejected only by the service transport setting. Per-variant semantic
-collection/string ceilings are enforced before nested validation.
+64 MiB mutable-state limit. The public service sends one kind of request body,
+the signed head, so its `max_request_bytes` default and minimum are `65536`.
+Per-variant semantic collection/string ceilings are enforced before nested
+validation.
 
 The `sorafs_governance_dag` service implementation, exposed through the public
 `run_governance_dag_service` library launcher, is the always-on production
@@ -132,17 +132,14 @@ producer write-ahead intent is active. The service performs this check on both
 sides of its bounded source read so a concurrent producer cannot expose source
 state before its checkpoint CAS commits.
 
-Objects are published through one deterministic Kubo UnixFS profile. The
-service uploads and recursively pins every new block plus the signed head, then
-reads each object back against its locally derived CID. Files up to 1 MiB use a
-raw CIDv1 SHA-256 block; larger files use fixed 1 MiB raw leaves
-under one canonical DAG-PB UnixFS file root, with at most 1,024 links. The Kubo
-request fixes CID version, hash, chunker, raw leaves, link limit, directory
-wrapping, and trickle behavior. The service derives the expected root locally,
-rejects any different Kubo result, pins the object, and reads the exact bytes
-back. Head publication uses authenticated HTTP compare-and-swap or IPNS
-resolve/publish/readback, selected by the closed V1 service configuration; both
-paths authenticate the exact qualified endpoint and verify the published head.
+The service publishes from its own store and needs no external object store.
+The node's signed runtime DAG is the authority for every block; the service's
+mirror serves the retained suffix, by governance block or node CID, encoded
+digest, or exact signed bytes. Every object is identified by the governance CID
+it already carries plus its BLAKE3 digest and length. Head publication uses
+authenticated HTTP compare-and-swap with one strong ETag. It authenticates the
+exact qualified endpoint and reads the installed head back before the service
+seals its checkpoint.
 
 A service-specific authenticated checkpoint and write-ahead publish intent occupy
 distinct slots in the deployment-injected monotonic store. The typed mirror
@@ -150,17 +147,41 @@ candidate binds the sealed intent digest before publication; restart either
 continues that exact intent or reconstructs byte-identical mirror JSON from the
 authenticated source and checkpoint. V1 mirror retention is protocol-fixed at
 65,536 source blocks and 512 MiB of canonical source-block bytes, whichever
-limit is reached first; node-local retention knobs are rejected. Before the
-public-head CAS, the service verifies or repairs every retained block and head
-object and requires repaired uploads to produce the same locally derived CID.
-The first steady-state pass performs a full head and retained-object audit.
-Later polls revalidate the head and rotate through retained blocks under the
-64-entry/16 MiB audit budget, always checking at least the selected first block.
-If a pin or object disappears after CAS, these audits restore it from the
-authenticated bytes and require the same deterministic CID before readiness.
+limit is reached first; node-local retention knobs are rejected.
+
+Before a block leaves that suffix, the service writes it into a block-prefix
+archive. One archive holds at most 1,024 consecutive signed blocks, and its
+canonical Norito bytes are at most 1 MiB longer than the largest V1 block. The service writes it create-only as
+`block-prefix-archives-v1/<blake3 hex>.to` in its own state directory, flushes
+the file and its directory, reads the exact bytes back, and only then seals the
+archive digest in the publish intent. The public-head CAS and the checkpoint
+follow. The archive names its predecessor by generation and digest, so the
+digest in the sealed checkpoint authenticates the whole chain back to block
+zero. Every archived block also keeps its own publisher signature and chain
+link. Archive bytes are a function of the sealed intent and the authenticated
+source: a restart repeats an interrupted write, accepts a file that is already
+complete, and never reads a temporary left by a crash. Startup verifies the
+complete archive chain against the source; each later poll verifies the newest
+archive. A sealed archive that is missing or damaged withdraws readiness, and
+the service refuses to publish until the file is restored.
+
+Every steady-state poll reads the public head twice, matches every source block
+against the producer's sealed index and the checkpoint, and compares the
+complete mirror index with the checkpoint. There is no partial audit. A damaged
+source block, mirror index or archive, or a public head that differs from the
+checkpoint, withdraws readiness. Readiness returns only after one complete
+coherent pass.
+
+Independent copies are an operator's choice, never an automatic payment. An
+archive file is an ordinary payload, so an operator makes an independent copy
+by publishing it as a paid SoraFS object with `sorafs_cli`. A reader starts
+from the archive digest in the sealed checkpoint, checks each archive's BLAKE3
+digest, and follows `predecessor.digest`; the store that served the bytes needs
+no trust. To restore a lost archive, put any copy with the same digest back
+under the same name with file mode `0600`.
 
 Every outbound control-plane request is authenticated through a rotation-aware
-runtime provider selected by an opaque configuration handle. For each Kubo and
+runtime provider selected by an opaque configuration handle. For the
 signed-head endpoint, configuration derives an exact
 `GovernanceDagRequestIngressBindingV1` over scope, normalized endpoint digest,
 Ed25519 key, body ceiling, and timing policy. The provider's live
@@ -183,14 +204,13 @@ absolute request target. The in-memory replay cache is an isolated-test utility
 and is not production qualification evidence. No shipped ingress route consumes
 the receiver yet, so it and its request-authentication verifier are compiled
 only for `sorafs_node` tests until that route is wired.
-The standard outbound path already consumes verified nonces through separate
-sealed IPFS and signed-head slots; these slots preserve the authenticated
-request namespace across process restart.
+The standard outbound path already consumes verified nonces through one sealed
+signed-head slot, which preserves the authenticated request namespace across
+process restart.
 Immediately before signing and again after final request construction, the
-client requires the signed-head URL to equal its qualified endpoint exactly;
-Kubo requests must retain the same scheme, host, effective port, and normalized
-base-path prefix. A future caller therefore cannot reuse a qualified signer for
-a cross-origin or sibling-path request.
+client requires the signed-head URL to equal its qualified endpoint exactly. A
+future caller therefore cannot reuse a qualified signer for a cross-origin or
+sibling-path request.
 
 Signer, authenticator, and checkpoint providers return non-zero public policy
 revisions and digests. Startup pins those qualifications before opening state
@@ -199,8 +219,8 @@ or resolving endpoints, and every operation rejects identity drift. The public
 provider set through a deployment-owned registry; missing, stale, incomplete,
 substituted, or test-marked results fail with typed redacted errors before state
 access. The stock `irohad` launcher resolves the embedded signer, sealed CAS
-store, and both request authenticators through its local broker boundary before
-Sumeragi startup.
+store, and signed-head request authenticator through its local broker boundary
+before Sumeragi startup.
 
 Preparation also returns a service-owned `GovernanceDagMirrorReadHandleV1`.
 Each read reopens the typed mirror and sealed checkpoint, verifies both retained
@@ -209,12 +229,25 @@ and after the read. Reconciliation failure and runner drop withdraw that epoch,
 so retained clones cannot serve a cached generation after service liveness is
 lost. The process also serves a bounded public mirror, head, block, node,
 checkpoint, health, and Prometheus surface, with readiness withdrawn whenever
-the supervised service loses its authenticated authority.
+the supervised service loses its authenticated authority. Two read-only routes
+return stored objects as `application/vnd.iroha.norito`:
+
+- `GET /v1/sorafs/governance/dag/blocks/{block_cid_hex}/bytes` returns the exact
+  signed bytes of one retained block.
+- `GET /v1/sorafs/governance/dag/archives/{archive_blake3_hex}` returns one
+  block-prefix archive.
+
+Both routes require lowercase 32-byte hex and an authenticated ready mirror,
+hash the stored bytes on every request, bound the body by the object's V1
+limit, and use the quoted BLAKE3 digest as a strong ETag. They answer `400` for
+a noncanonical key, `404` for an unknown object, `503` while the mirror is not
+ready, and `500` when the stored bytes fail verification.
 
 SF-12 deployment qualification still requires the supervised broker and
-genuine external software signer, sealed store, exclusive authenticated Kubo/head receivers with one
-shared sealed atomic replay namespace, package integration, any scale-motivated
-mirror backend, and captured multi-instance rollout evidence.
+genuine external software signer, sealed store, an exclusive authenticated
+head receiver with one shared sealed atomic replay namespace, package
+integration, any scale-motivated mirror backend, and captured multi-instance
+rollout evidence.
 
 Implemented foundations include:
 - `GovernanceLogNodeV1`, `GovernanceLogPayloadV1`,
@@ -376,17 +409,16 @@ Implemented foundations include:
   different signed DAG heads. Publisher-service artifacts must also carry
   `policy_digest_hex`, and governance approval artifacts must match that
   publisher policy digest plus its receiver-policy, replay-namespace, and
-  replica-set qualification digests and the complete per-Kubo and per-signed-
-  head ingress-binding digests before promotion. Zero authority digests are
+  replica-set qualification digests and the complete signed-head
+  ingress-binding digest before promotion. Zero authority digests are
   invalid. Every recognized bound artifact requires its publisher anchor even
   when that artifact is optional for a custom subset gate. Publisher evidence fixes
-  the Kubo UnixFS and signed-HTTP CAS profiles; mirror/governance evidence fixes
+  the signed-HTTP CAS profile; mirror/governance evidence fixes
   the V1 retention limits; recovery, observability, and dashboard evidence bind
-  same-CID repair, rotating-audit, and fresh liveness-bound read guarantees.
-  Public-head, policy, and ingress-qualification binding failures are recorded
-  on the offending artifact before required-kind validity is computed. The
-  retired IPNS evidence kind and collection flag are rejected rather than
-  treated as compatibility aliases.
+  readiness withdrawal, steady-state-audit, and fresh liveness-bound read
+  guarantees. Public-head, policy, and ingress-qualification binding failures
+  are recorded on the offending artifact before required-kind validity is
+  computed. Unknown evidence kinds and collection flags are rejected.
 - Typed appeal finance transparency rollups: `sorafs_manifest` validates
   `SoraFsAppealFinanceWeeklyRollupV1` payloads and can aggregate validated
   finance reports into deterministic weekly dashboard rows for the filesystem
@@ -534,15 +566,15 @@ Implemented foundations include:
 Still outstanding:
 - Package and supervise `sorafs_governance_dag` in the supported deployment
   bundles, implement and provision the independently administered external software signer,
-  rotation-aware Kubo/head authenticators, and sealed monotonic checkpoint-store
+  rotation-aware head authenticator, and sealed monotonic checkpoint-store
   adapters that derive their qualification revision/digest from the external
-  control plane and reject revoked/stale policy internally. Their live
-  `ingress_qualification` probes must bind the exact configured endpoints to an
+  control plane and reject revoked/stale policy internally. The live
+  `ingress_qualification` probe must bind the exact configured endpoint to an
   exclusive `GovernanceDagHttpRequestReceiverV1` ingress backed by one sealed
   atomic replay namespace shared by the complete replica set. The deployment
   must provide the receiver-side sealed cross-replica replay adapter. The generic
   packaged binary now lives with `irohad`, requires a canonical public chain ID,
-  projects only the Kubo authenticator, signed-head authenticator, and sealed
+  projects only the signed-head authenticator and sealed
   checkpoint-store roles, and resolves them through the stock fixed local
   runtime-provider broker. Missing, substituted, stale, revoked, test-marked,
   or incomplete broker providers fail before state access. Deployment packages
@@ -558,7 +590,7 @@ Still outstanding:
   deployment profile requires it.
 - Publish operator-facing live-head/checkpoint convenience commands over the
   already shipped service API where they materially improve operations.
-- Capture Kubo, signed-head CAS, dashboard, alert-routing, and disaster-recovery
+- Capture signed-head CAS, archive, dashboard, alert-routing, and disaster-recovery
   evidence that passes the reconciled SF-12 rollout gate. The checked-in
   checker, planner, canary builder, examples, and tests already enforce the
   signed-HTTP-only head and exact ingress-qualification contract.
@@ -567,9 +599,9 @@ Still outstanding:
 - Capture governance artifacts such as adverts, replication orders, PoR events, repairs, settlements, reputation snapshots, verdicts, and reports in append-only evidence.
 - Preserve deterministic validation through Norito payloads and publisher signatures.
 - Provide a verifiable public DAG head so operators, SDKs, and auditors can retrieve current governance state.
-- Keep local filesystem evidence byte-identical to objects admitted by the
-  fixed Kubo UnixFS profile while treating authenticated signed-HTTP heads and
-  sealed checkpoints as the durable cross-operator recovery boundary.
+- Serve the exact signed bytes of local filesystem evidence while treating
+  authenticated signed-HTTP heads and sealed checkpoints as the durable
+  cross-operator recovery boundary.
 
 ## Current Data Model
 The shipped canonical governance log node is `GovernanceLogNodeV1`. Its fields
@@ -662,9 +694,9 @@ archive or ingest:
 
 These filesystem publishers are local materialization hooks. The separate
 `sorafs_governance_dag` service consumes their verified signed runtime chain,
-publishes content through the fixed Kubo UnixFS profile, updates the signed-HTTP
+serves its blocks from the authenticated mirror, updates the signed-HTTP
 head through strong-ETag CAS, and exposes bounded
-historical queries. The optional runtime DAG signer writes local signed
+historical queries and archives. The optional runtime DAG signer writes local signed
 block/head bytes only for payload variants already represented by
 `GovernanceLogPayloadV1`.
 
@@ -673,17 +705,18 @@ block/head bytes only for payload variants already represented by
 |-----------|----------------|--------------------------|
 | Ingest service | Subscribe to Torii/governance evidence, load full payloads, and verify signatures. | Shipped: filesystem publishers materialize typed payloads and a signed runtime chain; `sorafs_governance_dag` revalidates the bounded source snapshot and rejects rollback, forks, unsupported payload kinds, or signature drift before publication. |
 | DAG builder | Wrap validated payloads into DAG blocks, compute parent linkage, and assemble CAR segments. | Shipped: local builders, CARv2 segments, signed runtime blocks/heads, source-chain validation, and deterministic replay are implemented. |
-| Publisher | Publish canonical blocks and a signed public head. | Shipped: locally derived fixed-profile Kubo CIDs, verified add/pin/list/cat, pre-CAS object repair, and signed-HTTP strong-ETag compare-and-swap with SSRF controls, bounded responses, and sealed intent/checkpoint recovery. |
+| Publisher | Publish canonical blocks and a signed public head. | Shipped: digest-linked block-prefix archives with create-only writes and readback, and signed-HTTP strong-ETag compare-and-swap with SSRF controls, bounded responses, and sealed intent/checkpoint recovery. |
 | Mirror datastore | Maintain queryable block and payload indexes. | Shipped as a protocol-retained authenticated typed JSON mirror derived from the sealed checkpoint and source. RocksDB/IPLD remains an optional scale backend rather than a prerequisite for protocol correctness. |
-| Dashboard/API backend | Serve governance history, block lookup, snapshots, and proof queries. | Shipped: the always-on service exposes bounded mirror/head/block/node/checkpoint, health, and metrics routes; Torii also exposes local pre-publication indexes. |
+| Dashboard/API backend | Serve governance history, block lookup, snapshots, and proof queries. | Shipped: the always-on service exposes bounded mirror/head/block/node/checkpoint/archive, health, and metrics routes; Torii also exposes local pre-publication indexes. |
 | Operator CLI | Inspect heads, list/fetch blocks, export snapshots, verify chains, and rebuild heads. | Local archive list/show/verify/export/build/verify-build/rebuild-head/checkpoint/checkpoint-verify/checkpoint-recover/mirror-build/mirror-query is shipped for `.to` governance nodes and block/head snapshots. Direct convenience wrappers for the public service can be added without changing the protocol boundary. |
 
 ## Target Publishing Workflow
 1. Ingest validates a Norito payload and deduplicates it by digest.
 2. The builder links the payload to the current head, computes a deterministic block CID, and writes a CAR segment.
 3. A validator re-derives the CID, checks parent availability, verifies the payload and publisher signature, and quarantines invalid blocks.
-4. The publisher verifies or repairs every fixed-profile Kubo object, then
-   updates the signed-HTTP head through strong-ETag compare-and-swap.
+4. The publisher archives every block that leaves the mirror, commits the mirror
+   index, then updates the signed-HTTP head through strong-ETag
+   compare-and-swap.
 5. Torii or the dashboard backend announces the new head for subscribers.
 6. Clients resolve the head, verify signatures and digests, and replay blocks back to a trusted checkpoint.
 
@@ -701,23 +734,26 @@ has to prove this workflow against the governed public deployment.
   `iroha_config`; it pins the provider's non-zero public policy
   revision/digest before durable startup and rechecks them for every signature.
   Private signing material has no configuration or file path.
-- The always-on service accepts only injected rotation-aware authenticators and
-  a sealed monotonic CAS checkpoint store whose opaque handles exactly match
+- The always-on service accepts only an injected rotation-aware head
+  authenticator and a sealed monotonic CAS checkpoint store whose opaque handles exactly match
   `iroha_config`. Their non-zero qualification revisions/digests are pinned
   before mutable state or endpoint access and rechecked for every authenticated
   request and sealed-state operation; exact record revisions and canonical
   payload digests remain enforced by the CAS layer. Configuration carries only
   opaque handles and public policy identities, never key or token paths.
-- Both public control-plane endpoints must return a live
+- The public signed-head endpoint must return a live
   `GovernanceDagRequestIngressQualificationV1` matching the configured
   `GovernanceDagRequestIngressBindingV1`. Qualification requires the exact
   endpoint, Ed25519 key, body and timing limits, an exclusive authenticated
   receiver, and one shared sealed atomic replay namespace covering every
   ingress replica through envelope expiry.
 - Mirror retention is the fixed V1 suffix of at most 65,536 blocks and 512 MiB
-  of canonical source bytes. Each checkpoint generation must pass a full first
-  audit before readiness; steady polls recheck the signed head and rotate
-  through the retained object set.
+  of canonical source bytes. Every poll must recheck the signed head, the
+  complete source prefix and the complete mirror index before the service is
+  ready.
+- Pruned blocks stay in digest-linked archives whose newest digest is sealed in
+  the checkpoint. A missing or damaged sealed archive must fail closed; it may
+  be restored only by a file with the same BLAKE3 digest.
 - Mirror reads use the installed liveness-bound capability and authenticate the
   typed mirror plus sealed checkpoint on every read. A failed reconciliation,
   changed readiness epoch, or stopped runner must return unavailable rather
@@ -742,25 +778,24 @@ materialization:
 - `sorafs_governance_dag_head_age_seconds{sink}` reports the signed
   runtime DAG head age for the filesystem sink when runtime DAG state is
   written or refreshed.
-- The always-on service exports Kubo publish success/failure and byte counters,
-  backlog, signed-head age, Kubo pin lag, last successful public-head update
-  time, validation failures, and mirror coherence. Any failed reconciliation
+- The always-on service exports publish success/failure and byte counters under
+  `sink="mirror"`, backlog, signed-head age, last successful publication time,
+  validation failures, and mirror coherence. Any failed reconciliation
   latches the drift gauge and withdraws public readiness; only a complete
   checkpoint-coherent reconciliation clears it.
 - `dashboards/grafana/sorafs_governance_dag.json` visualizes local publication
   outcomes, published bytes, backlog, head age, and publish age.
 - `dashboards/alerts/sorafs_governance_dag_rules.yml` alerts on publication and
-  validation failures, Kubo pin lag, mirror drift, backlog, stale heads, and
+  validation failures, mirror drift, backlog, stale heads, and
   missing recent publications. Its publication-failure annotation is valid for
   both service-level and payload-kind-labelled series.
 
 Still-required rollout evidence must demonstrate block count by payload kind,
 publish duration/SLOs, validation failures, and alert delivery alongside the
-already exported signed-head, queue, pin-lag, mirror-drift, and public-head
-signals.
+already exported signed-head, queue, mirror-drift, and public-head signals.
 
 Required live alerts include no new public block for the configured SLA,
-validation failure, pin lag, signed-head update failure, and mirror/index drift.
+validation failure, signed-head update failure, and mirror/index drift.
 
 ## Testing Strategy
 Implemented coverage exists for governance log validation and signature
@@ -782,10 +817,9 @@ verifies mirror parsing and response projection, typed source/checkpoint
 metadata, ETag revalidation, malformed and missing CID rejection through real
 handlers, and fail-closed behavior when no mirror capability is installed. A
 source regression also runs the publisher, installs its checkpoint-coherent
-capability, exercises real Torii head/block `200` responses, removes committed
-Kubo objects and observes deterministic repair, then verifies `503` after the
-runner exits; executing that regression remains part of the outstanding focused
-validation work. Focused `sorafs_node` coverage
+capability, exercises real Torii head/block `200` responses, then verifies `503`
+after the runner exits; executing that regression remains part of the
+outstanding focused validation work. Focused `sorafs_node` coverage
 verifies successful real-reader installation, visibility from clones created
 before installation in both bootstrap and checkpoint-coherent states,
 duplicate rejection, and wrong-root rejection without slot consumption. It
@@ -823,32 +857,28 @@ coverage verifies local CAR queue backlog counting and signed runtime-head age
 saturation.
 
 Required before rollout:
-- Run the checked-in real-Kubo signed-head restart/tamper lane and archive its
-  output. `.github/workflows/sorafs-governance-dag-kubo.yml` downloads the
-  checksum-pinned Kubo `v0.42.0` release, rejects any runtime version mismatch,
-  and compares Iroha's local CID derivation against Kubo at 1 MiB minus one,
-  exactly 1 MiB, 1 MiB plus one, and the maximum admitted object size.
 - End-to-end replay of fixtures from `fixtures/sorafs_manifest/governance/`, PoR, repair, settlement, and reputation evidence.
 - Snapshot/export/import tests that preserve block hashes.
-- Failure tests for pinning outage, publisher key failure, invalid parent, duplicate payload, and mirror recovery.
+- Failure tests for signed-head outage, publisher key failure, invalid parent, duplicate payload, and mirror recovery.
 
 Implemented local unit tests now cover DAG block creation, CID derivation,
 signature-payload stability, parent linkage, missing-parent failure, signed head
 manifest validation, and head block-count mismatch rejection. The always-on
-service source additionally has mock-Kubo/signed-HTTP adversarial coverage for pin/readback,
+service source additionally has signed-HTTP adversarial coverage for readback,
 CAS conflicts, response bounds, SSRF policy, checkpoint/intent corruption,
 restart recovery, mirror tamper, rollback, replay/deletion, provider
 missing/mismatch/outage, per-request credential rotation, forbidden secret-path
 rejection without following symlinks, and fork rejection. It also includes
-focused regressions for the fixed UnixFS chunk-boundary vectors, protocol-fixed
-mirror retention, deterministic mirror reconstruction, liveness-bound reader
-withdrawal, exact ingress qualification, and repair of a crash-resumed intent's
-objects before public-head CAS. Embedded signer
+focused regressions for protocol-fixed mirror retention, deterministic mirror
+reconstruction, liveness-bound reader withdrawal, exact ingress qualification,
+create-only archive writes, archive readback, damaged and missing archives,
+restart between the archive, intent, mirror, and public-head steps, and the
+bounds of both stored-object routes. A signed-head lane restarts the service and
+damages a source block, and checks that readiness is withdrawn and then
+recovers. Embedded signer
 coverage rejects malformed/weak keys, mismatched or drifting identities,
-invalid signatures, and secret-bearing provider failures. The opt-in Kubo lane
-exercises fixed-profile boundary conformance, signed-head restart, and tamper
-behavior against the exact checksum-pinned release used by its dedicated CI
-workflow. Cargo execution of these source tests remains pending, followed by
+invalid signatures, and secret-bearing provider failures. Cargo execution of
+these source tests remains pending, followed by
 governed release-environment execution with real deployment providers and
 captured deployment evidence.
 
@@ -941,23 +971,25 @@ The rollout evidence scripts have focused Python coverage in:
 
 ## Rollout Evidence Gate
 
-Use the rollout gate when the deployed ingest service, fixed-profile Kubo
-publisher, signed-HTTP head service, bounded authenticated mirror, checkpoint
+Use the rollout gate when the deployed ingest service, publisher, signed-HTTP
+head service, bounded authenticated mirror, checkpoint
 recovery workflow, liveness-bound Torii reads, live observability, end-to-end
 tests, and governance packet have produced reviewed, payload-free JSON
 evidence. The V1 evidence objects and dashboard route rows are schema-closed.
-Publisher evidence must prove the deterministic 1 MiB/raw-leaf/balanced Kubo
-UnixFS profile, locally derived CIDv1 SHA-256 roots, strong single-ETag
-signed-HTTP CAS and readback, and the exact exclusive receiver/shared sealed
-atomic replay qualification. It exports non-zero digests of the complete Kubo
-and signed-head ingress bindings; governance approval must match both, as well
-as the receiver-policy, replay-namespace, replica-set, and publisher-policy
-identities. Optional recognized bound evidence is rejected when its publisher
-anchor is absent. Mirror and governance evidence must bind the
-protocol-fixed 65,536-block/512 MiB suffix. Recovery, observability, dashboard,
-and `publication_e2e` evidence respectively prove same-CID post-loss repair,
-the full-first then 64-entry/16 MiB rotating audit, fresh checkpoint-coherent
-reads, and reader withdrawal after service liveness ends.
+Publisher evidence must prove strong single-ETag signed-HTTP CAS and readback,
+and the exact exclusive receiver/shared sealed atomic replay qualification. It
+exports the non-zero digest of the complete signed-head ingress binding;
+governance approval must match it, as well as the receiver-policy,
+replay-namespace, replica-set, and publisher-policy identities. Optional
+recognized bound evidence is rejected when its publisher anchor is absent.
+Mirror and governance evidence must bind the
+protocol-fixed 65,536-block/512 MiB suffix. Mirror evidence also proves that
+block bytes are served exactly and that the archive chain verifies from the
+sealed digest. Recovery, observability, dashboard,
+and `publication_e2e` evidence respectively prove that a damaged source
+withdraws readiness while the public head stays unchanged, that readiness waits
+for a complete steady-state audit, fresh checkpoint-coherent reads, and reader
+withdrawal after service liveness ends.
 RocksDB/IPLD is required only if the governed SF-12 capacity measurement rejects
 the shipped bounded JSON mirror:
 
@@ -988,11 +1020,10 @@ python3 scripts/build_sorafs_governance_dag_canary.py \
 The checker recognizes `sorafs.governance_dag.*` SF-12 rollout schemas for
 ingest service, publisher service, mirror datastore, operator recovery,
 dashboard API, observability, `publication_e2e`, and governance approval
-evidence. The retired IPNS kind and flag are not aliases. It reports `ready`
-only when every required kind is present,
+evidence. It reports `ready` only when every required kind is present,
 every recognized artifact is valid, raw DAG blocks, raw heads, CAR payloads,
 node payloads, response bodies, private keys, bearer tokens, signed
-transactions, and ledgers are absent, route latency, IPFS pin lag, and public
+transactions, and ledgers are absent, route latency and public
 head age stay under configured thresholds, those timing fields are
 non-negative integer-unit evidence, enough public blocks and payload kinds are
 covered, and governance is bound to `iroha_config`. Ingest-service
@@ -1017,12 +1048,12 @@ bound artifact fingerprints must match `valid_public_head_cids`, and
 policy-bound artifact fingerprints must match `valid_policy_digests` before
 final promotion can report ready. Governance approval must additionally carry
 the same receiver-policy, replay-namespace, and replica-set digests as its
-publisher-service evidence, plus the same complete Kubo and signed-head ingress-
-binding digests. The aggregate gate independently rechecks all five ingress
+publisher-service evidence, plus the same complete signed-head ingress-binding
+digest. The aggregate gate independently rechecks all four ingress
 metadata anchors against the governance-approval fingerprint. Governance DAG
 rollout summaries must expose exactly one active public head CID, publisher
 policy digest, checkpoint digest, receiver-policy digest, replay-namespace
-digest, replica-set digest, Kubo ingress-binding digest, and signed-head
+digest, replica-set digest, and signed-head
 ingress-binding digest; mixed valid anchors fail closed before final promotion
 can report ready. Governance DAG
 payload-safety artifacts must explicitly set `payload_bytes_included`,
@@ -1053,12 +1084,12 @@ publisher rather than synthesized from the pre-publication filesystem hooks.
   `valid_checkpoint_digests`, and aggregate readiness validates those checkpoint
   digests as payload-free metadata tied to recognized artifact fingerprints.
 - Done addendum: `sorafs_governance_dag` provides the always-on validated source
-  ingest, locally derived fixed-profile Kubo CIDs with verified
-  add/pin/readback, signed-HTTP CAS head publication, sealed intent/checkpoint
-  recovery, pre-CAS object repair, protocol-fixed mirror retention, full-first
-  and rotating steady audits, runtime-authenticated outbound requests, and a
-  liveness-bound public mirror. Both control-plane providers must attest the
-  exact exclusive receiver and shared sealed atomic replay namespace. The
+  ingest, signed-HTTP CAS head publication, sealed intent/checkpoint
+  recovery, protocol-fixed mirror retention, digest-linked block-prefix
+  archives, a complete audit on every steady poll, runtime-authenticated
+  outbound requests, and a liveness-bound public mirror. The head authenticator
+  must attest the exact exclusive receiver and shared sealed atomic replay
+  namespace. The
   public library boundary accepts only opaque signer/authenticator/store traits
   and public policy identities.
 - Done addendum: the embedded producer has explicit joint outgoing/incoming signatures on its

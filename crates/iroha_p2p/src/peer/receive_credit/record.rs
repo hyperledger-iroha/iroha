@@ -922,7 +922,7 @@ mod gossip_tests {
         *,
     };
     use crate::network::message::Topic;
-    use iroha_crypto::encryption::ChaCha20Poly1305 as Cipher;
+    use iroha_crypto::encryption::Aes256Gcm as Cipher;
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     #[test]

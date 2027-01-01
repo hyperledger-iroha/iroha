@@ -115,6 +115,22 @@ pub struct VerifiedAvailability<'a> {
     block_hash: Hash32,
 }
 
+/// Exact borrowed payload bytes, with their digest once the calling thread has computed
+/// it beside the row checks of [`verify_availability_with_payload`]. This is no verdict:
+/// [`VerifiedAvailability::verify_hashed_payload`] still compares it with the signed header.
+pub struct HashedPayload<'a> {
+    bytes: &'a [u8],
+    digest: Option<Hash32>,
+}
+
+impl HashedPayload<'_> {
+    /// The digest computed earlier for these same bytes, or else now.
+    fn digest(&self, crypto: &dyn Crypto) -> Hash32 {
+        self.digest
+            .unwrap_or_else(|| crate::preimage::payload_hash(crypto, self.bytes))
+    }
+}
+
 fn content_end(chunks: usize) -> usize {
     4 + chunks * 32
 }
@@ -146,36 +162,79 @@ pub fn row_digest(crypto: &dyn Crypto, row: &[u8]) -> Hash32 {
     crypto.hash_chunks(&[b"sumeragi/availability/row", row])
 }
 
-// Parallel work receives only row coordinates and an immutable view of this same verifier.
-// A worker cannot report a bulk success or supply an output. Every slot is produced here,
-// and an omitted slot is computed on the caller before it can be consumed. Signatures,
-// original backing, refusal state and the order of observable errors stay on the caller.
-fn ordered_rows<T: Send + Sync, E>(
+/// A hint to stop issuing speculative work. Only the ordered consumer can
+/// accept a result or return an error, even if every visitor stops early.
+trait RowOutcome {
+    /// Whether later rows are unnecessary once the caller reaches this one.
+    fn failed(&self) -> bool;
+}
+
+impl RowOutcome for Hash32 {
+    fn failed(&self) -> bool {
+        false
+    }
+}
+
+impl RowOutcome for Result<(), AvailabilityError> {
+    fn failed(&self) -> bool {
+        self.is_err()
+    }
+}
+
+/// Share independent checks or digests across a bounded set of visitors. Only the
+/// caller consumes results, in signed order, and owns the table and signing state.
+/// Missing work is computed locally with the same verifier before consumption.
+/// `beside` is optional work for the calling thread while the first window runs. It is
+/// not called when the rows are not shared, so its owner must also be able to do without.
+fn ordered_rows<T: RowOutcome + Send + Sync, E>(
     crypto: &dyn Crypto,
     count: usize,
     parallel: bool,
     compute: impl Fn(usize, &dyn Crypto) -> T + Sync,
     mut consume: impl FnMut(T) -> Result<(), E>,
+    mut beside: Option<&mut dyn FnMut()>,
 ) -> Result<(), E> {
-    use std::sync::OnceLock;
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
 
-    // Fixed stack scratch, independent of the signed maximum. One window is enough
-    // for a full-width stripe or several stripes of the recommended geometry.
-    const WINDOW: usize = 32;
+    // A full 16 MiB payload at the recommended 4+2 layout has 16 stripes.
+    // Let the same 32 visitors drain all 96 rows without two intermediate
+    // pool joins. Larger tables reuse the fixed stack slots after each join.
+    const VISITORS: usize = 32;
+    const WINDOW: usize = 96;
     if parallel
         && count >= 6
         && let Some(workers) = crypto.availability_workers()
         && std::ptr::addr_eq(crypto, workers)
     {
+        let mut slots = [const { OnceLock::<T>::new() }; WINDOW];
         for base in (0..count).step_by(WINDOW) {
             let len = WINDOW.min(count - base);
-            let mut slots = [const { OnceLock::<T>::new() }; WINDOW];
             let rows = &mut slots[..len];
-            workers.for_each_row(len, &|offset| {
-                if let Some(slot) = rows.get(offset) {
-                    slot.get_or_init(|| compute(base + offset, workers));
+            // The cursor assigns consecutive indices, never a verdict. Once a
+            // failure is observed all earlier rows have already been claimed.
+            // Stop issuing work, join in-flight checks and return the earliest
+            // error below. OnceLock and the join publish the actual results.
+            let next = AtomicUsize::new(0);
+            let visit = |_: usize| {
+                loop {
+                    let offset = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = rows.get(offset) else {
+                        break;
+                    };
+                    let outcome = slot.get_or_init(|| compute(base + offset, workers));
+                    if outcome.failed() {
+                        next.fetch_max(len, Ordering::Relaxed);
+                        break;
+                    }
                 }
-            });
+            };
+            match beside.take() {
+                Some(work) => workers.for_each_row_beside(len.min(VISITORS), &visit, work),
+                None => workers.for_each_row(len.min(VISITORS), &visit),
+            }
             for (offset, slot) in rows.iter_mut().enumerate() {
                 consume(
                     slot.take()
@@ -246,6 +305,35 @@ pub fn verify_manifest<'a>(
     })
 }
 
+/// [`verify_manifest`] with the overlap of [`verify_availability_with_payload`].
+fn verify_manifest_with_payload<'a>(
+    instance: Hash32,
+    config: &'a HeightConfig,
+    header: &'a BlockHeader,
+    frame: &'a AvailabilityFrame,
+    payload: &'a [u8],
+    budget: &AllocationBudget,
+    crypto: &dyn Crypto,
+) -> Result<(VerifiedManifest<'a>, HashedPayload<'a>), AvailabilityError> {
+    if !frame.admitted_to(budget) {
+        return Err(AvailabilityError::ForeignBudget);
+    }
+    let (table, payload) = verify_availability_with_payload(
+        instance,
+        config,
+        header,
+        frame.as_slice(),
+        payload,
+        crypto,
+    )?;
+    let manifest = VerifiedManifest {
+        table,
+        frame,
+        config: ManifestConfig::Borrowed(config),
+    };
+    Ok((manifest, payload))
+}
+
 /// Authenticate a borrowed complete signature table against the independently trusted schedule.
 /// This grants only evidence authenticity, never native ownership or received/durable custody.
 /// All instance, epoch, author, geometry, digest and original-signature checks are shared with
@@ -261,6 +349,44 @@ pub fn verify_availability<'a>(
     bytes: &'a [u8],
     crypto: &dyn Crypto,
 ) -> Result<VerifiedAvailability<'a>, AvailabilityError> {
+    verify_table(instance, config, header, bytes, None, crypto).map(|(table, _)| table)
+}
+
+/// Run [`verify_availability`] for a caller that already holds the payload and checks it next.
+/// While workers check the row signatures, the calling thread computes the payload digest
+/// instead of only waiting. The digest is returned uncompared, so a table error still comes
+/// first and [`VerifiedAvailability::verify_hashed_payload`] keeps its own errors and order.
+/// A payload of another length, or a verifier without workers, leaves the digest to that call.
+///
+/// # Errors
+/// Exactly the errors of [`verify_availability`]. No property of `payload` is an error here.
+pub fn verify_availability_with_payload<'a>(
+    instance: Hash32,
+    config: &HeightConfig,
+    header: &'a BlockHeader,
+    bytes: &'a [u8],
+    payload: &'a [u8],
+    crypto: &dyn Crypto,
+) -> Result<(VerifiedAvailability<'a>, HashedPayload<'a>), AvailabilityError> {
+    let (table, digest) = verify_table(instance, config, header, bytes, Some(payload), crypto)?;
+    Ok((
+        table,
+        HashedPayload {
+            bytes: payload,
+            digest,
+        },
+    ))
+}
+
+/// The one signed-table relation behind both entry points above.
+fn verify_table<'a>(
+    instance: Hash32,
+    config: &HeightConfig,
+    header: &'a BlockHeader,
+    bytes: &'a [u8],
+    payload: Option<&[u8]>,
+    crypto: &dyn Crypto,
+) -> Result<(VerifiedAvailability<'a>, Option<Hash32>), AvailabilityError> {
     if header.instance != instance
         || header.epoch != config.epoch.id
         || !config.epoch.contains(header.height)
@@ -295,6 +421,17 @@ pub fn verify_availability<'a>(
     if !crypto.verify(author, &bytes[..used], &signature) {
         return Err(AvailabilityError::Signature);
     }
+    // Only a payload of the signed length can match the signed digest.
+    let payload = payload.filter(|payload| payload.len() == shape.payload_bytes());
+    let mut digest = None;
+    let mut hash_payload = || {
+        digest = payload.map(|payload| crate::preimage::payload_hash(crypto, payload));
+    };
+    let beside: Option<&mut dyn FnMut()> = if payload.is_some() {
+        Some(&mut hash_payload)
+    } else {
+        None
+    };
     // The manifest signature gates all row work. Verify every fixed-width statement
     // individually. ML-DSA decoding owns a temporary allocation and remains serial.
     ordered_rows(
@@ -322,8 +459,9 @@ pub fn verify_availability<'a>(
             Ok(())
         },
         std::convert::identity,
+        beside,
     )?;
-    Ok(value)
+    Ok((value, digest))
 }
 
 impl VerifiedAvailability<'_> {
@@ -367,24 +505,48 @@ impl VerifiedAvailability<'_> {
         workspace: &mut [u16],
         crypto: &dyn Crypto,
     ) -> Result<(), AvailabilityError> {
+        let payload = HashedPayload {
+            bytes: payload,
+            digest: None,
+        };
+        self.verify_hashed_payload(&payload, codeword, workspace, crypto)
+    }
+    /// [`Self::verify_payload`] for the payload of [`verify_availability_with_payload`].
+    /// `crypto` must be the verifier that call used.
+    ///
+    /// # Errors
+    /// Exactly the errors of [`Self::verify_payload`], in the same order.
+    pub fn verify_hashed_payload(
+        &self,
+        payload: &HashedPayload<'_>,
+        codeword: &mut [u8],
+        workspace: &mut [u16],
+        crypto: &dyn Crypto,
+    ) -> Result<(), AvailabilityError> {
         self.check_payload(payload, crypto)?;
         self.shape
-            .encode_into(payload, codeword, workspace)
+            .encode_into(payload.bytes, codeword, workspace)
             .map_err(|_| AvailabilityError::Shape)?;
-        self.check_codeword(codeword, crypto)
+        self.check_codeword(codeword, None, crypto)
     }
-    fn check_payload(&self, payload: &[u8], crypto: &dyn Crypto) -> Result<(), AvailabilityError> {
-        if payload.len() != self.shape.payload_bytes()
+    fn check_payload(
+        &self,
+        payload: &HashedPayload<'_>,
+        crypto: &dyn Crypto,
+    ) -> Result<(), AvailabilityError> {
+        if payload.bytes.len() != self.shape.payload_bytes()
             || (!cfg!(sumeragi_mutation = "MS20c")
-                && crate::preimage::payload_hash(crypto, payload) != self.header.payload_hash)
+                && payload.digest(crypto) != self.header.payload_hash)
         {
             return Err(AvailabilityError::Digest);
         }
         Ok(())
     }
+    // `beside` is optional work for the calling thread, see `ordered_rows`.
     fn check_codeword(
         &self,
         codeword: &[u8],
+        beside: Option<&mut dyn FnMut()>,
         crypto: &dyn Crypto,
     ) -> Result<(), AvailabilityError> {
         if codeword.len() != self.shape.encoded_bytes() {
@@ -404,6 +566,7 @@ impl VerifiedAvailability<'_> {
                 Ok(())
             },
             std::convert::identity,
+            beside,
         )
     }
     /// Exact block identity bound by every original signature.
@@ -434,7 +597,7 @@ impl VerifiedManifest<'_> {
         codeword: &[u8],
         crypto: &dyn Crypto,
     ) -> Result<(), AvailabilityError> {
-        self.table.check_codeword(codeword, crypto)
+        self.table.check_codeword(codeword, None, crypto)
     }
 
     /// Exact original authenticated header identity.
@@ -443,16 +606,21 @@ impl VerifiedManifest<'_> {
     }
 }
 
+/// Differential checks for bounded parallel row work and ordered publication.
+#[cfg(test)]
+mod row_tests;
+
 #[cfg(test)]
 mod tests {
     // Signed-table authentication and real RS16 custody controls.
     use super::*;
     use crate::{
-        crypto::Signer,
-        testing::{FakeValidators, TEST_EPOCH},
-        types::{ChainParams, ControlWitness},
+        crypto::{AggregationError, AvailabilityWorkers, Signer},
+        testing::{FakeCrypto, FakeValidators, TEST_EPOCH},
+        types::{AggregateSignature, ChainParams, ControlWitness, PublicKey},
     };
     use iroha_primitives::erasure::rs16::compact::{Encoded, encode_funded};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const INSTANCE: Hash32 = Hash32([0x1a; 32]);
 
@@ -1052,6 +1220,120 @@ mod tests {
             signed_bad.reconstruct(&received, &f.budget, &f.keys.crypto),
             Err(AcquisitionError::Manifest(AvailabilityError::Digest))
         ));
+    }
+
+    /// The calling thread finishes its own work before any visitor starts, the reverse of
+    /// the provided method, so that no verdict can depend on the order.
+    #[derive(Default)]
+    struct OverlappingWorkers {
+        payload_digests: AtomicUsize,
+        overlaps: AtomicUsize,
+    }
+    impl AvailabilityWorkers for OverlappingWorkers {
+        fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+            (0..count).for_each(visit);
+        }
+        fn for_each_row_beside(
+            &self,
+            count: usize,
+            visit: &(dyn Fn(usize) + Sync),
+            beside: &mut dyn FnMut(),
+        ) {
+            self.overlaps.fetch_add(1, Ordering::Relaxed);
+            beside();
+            self.for_each_row(count, visit);
+        }
+    }
+    impl Crypto for OverlappingWorkers {
+        fn availability_workers(&self) -> Option<&dyn AvailabilityWorkers> {
+            Some(self)
+        }
+        fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+            if chunks.first() == Some(&crate::preimage::TAG_PAY) {
+                self.payload_digests.fetch_add(1, Ordering::Relaxed);
+            }
+            FakeCrypto::new().hash_chunks(chunks)
+        }
+        fn verify(&self, key: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+            FakeCrypto::new().verify(key, msg, sig)
+        }
+        fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
+            FakeCrypto::new().aggregate(sigs)
+        }
+        fn verify_aggregate(
+            &self,
+            keys: &[&PublicKey],
+            msg: &[u8],
+            sig: &AggregateSignature,
+        ) -> bool {
+            FakeCrypto::new().verify_aggregate(keys, msg, sig)
+        }
+        fn verify_aggregate_multi(
+            &self,
+            groups: &[(Vec<&PublicKey>, Vec<u8>)],
+            sig: &AggregateSignature,
+        ) -> bool {
+            FakeCrypto::new().verify_aggregate_multi(groups, sig)
+        }
+    }
+
+    /// Computing the payload digest beside the row checks changes no verdict and no order:
+    /// a table error comes first, and bytes of another length are never digested.
+    #[test]
+    fn payload_digest_beside_row_checks_keeps_every_verdict_in_its_order() {
+        let f = Fixture::new();
+        let shape = f.encoded.shape();
+        let table = f.frame.as_slice();
+        let mut bad_row = table.to_vec();
+        *bad_row.last_mut().unwrap() ^= 1;
+        let mut bad_manifest = table.to_vec();
+        bad_manifest[content_end(shape.chunk_count())] ^= 1;
+        let mut changed = f.payload.clone();
+        changed[0] ^= 1;
+        let digest = Err(AvailabilityError::Digest);
+        let signature = Err(AvailabilityError::Signature);
+        for (table, payload, overlaps, expected) in [
+            (table, &f.payload[..], 1, Ok(())),
+            (table, &changed[..], 1, digest),
+            (table, &f.payload[1..], 0, digest),
+            (&bad_row[..], &changed[..], 1, signature),
+            (&bad_manifest[..], &changed[..], 0, signature),
+        ] {
+            let mut codeword = vec![0; shape.encoded_bytes()];
+            let mut scratch = vec![0; shape.workspace_words()];
+            let serial = &f.keys.crypto;
+            let reference = verify_availability(INSTANCE, &f.config, &f.header, table, serial)
+                .and_then(|verified| {
+                    verified.verify_payload(payload, &mut codeword, &mut scratch, serial)
+                });
+            assert_eq!(reference, expected);
+            codeword.fill(0);
+            let crypto = OverlappingWorkers::default();
+            let result = verify_availability_with_payload(
+                INSTANCE, &f.config, &f.header, table, payload, &crypto,
+            )
+            .and_then(|(verified, payload)| {
+                verified.verify_hashed_payload(&payload, &mut codeword, &mut scratch, &crypto)
+            });
+            assert_eq!(result, expected);
+            assert_eq!(crypto.overlaps.load(Ordering::Relaxed), overlaps);
+            // The digest of the overlap is the only one, also when it is refused.
+            assert_eq!(crypto.payload_digests.load(Ordering::Relaxed), overlaps);
+            if expected.is_ok() {
+                assert_eq!(codeword, f.encoded.codeword());
+            }
+        }
+        let crypto = OverlappingWorkers::default();
+        let restored = BodyRestoration::new(
+            source(&f),
+            f.header.clone(),
+            f.frame.clone(),
+            original_payload(&f),
+        )
+        .complete(&f.budget, &crypto)
+        .unwrap_or_else(|(_, error)| panic!("restoration: {error:?}"));
+        assert_eq!(restored.payload().as_slice(), f.payload);
+        assert_eq!(crypto.payload_digests.load(Ordering::Relaxed), 1);
     }
 
     #[test]

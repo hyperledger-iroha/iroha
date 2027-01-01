@@ -331,6 +331,19 @@ reject duplicate decoded JSON keys. `contract debug-call` and
 `contract debug-view` print their whole report on stdout and exit 1 when the
 run fails.
 
+`iroha offline axt prove` and `iroha offline axt sign` turn an AXT issuance
+exported by `iroha3d --check-replay --axt-issuance-request` into the contract
+argument that redeems its spends. `prove` takes `--bundle`, `--bundle-sha256`,
+`--terms` and `--output`, and uses no key. `sign` takes `--issuance`,
+`--issuance-sha256`, `--issuer-key-file` and `--output`. It verifies the complete
+issuance before it opens the key file. The key file holds one canonical private
+key, is owned by the caller and has mode 0600 or 0400. Both commands run without a
+client configuration, write one new file in an existing owner-private directory and
+submit nothing. The terms file is closed JSON with `descriptor`, `budget`,
+`group_binding`, `expiry_slot`, `first_handle_counter` and `max_clock_skew_ms`; set
+the last two to `null` for the exported counter and no extra skew. See
+[issuing spends](../../specs/amx.md#issuing-spends) for the counter order and limits.
+
 `iroha offline registration-package` verifies and packages a successful Global
 KAGEMUSHA token registration without submitting or signing a transaction. Supply
 an owner-private `--input-dir` containing sealed `scheme.norito`,
@@ -575,17 +588,17 @@ and both unbond commands. Leave at least the minimum nomination bond or
 withdraw the whole nomination. Retain a unique canonical `--request-id` hash
 and reuse it when finalizing. Set `--release-at-ms` to a Unix timestamp in
 milliseconds at least the configured delay after the scheduling block.
-Nominations allow at most one nominal epoch beyond that minimum. A validator's
-own withdrawal or exit has no upper bound in the protocol, and its release time
-cannot be moved earlier, so `schedule-unbond` and `exit` refuse a value more than
-366 days after the local clock unless `--allow-distant-release` is present.
+The protocol refuses any withdrawal or exit released later than one nominal epoch
+beyond that delay. A validator's own remaining stake must be zero or still meet the
+registration minimum.
 
 Check the pending request and its original deposit lots in the stake response.
 Finalization waits for the release time and all applicable liability windows.
 Current and frozen committee duties can hold the validator's self-stake even
 after a nomination matures. Once an exited or slashed validator's tenure has
-ended, its operator may schedule the full remaining nomination or finalize a
-matured request with `--staker` set to the owner. Only the owner receives it.
+ended, any account may schedule the full remaining stake of any position, the
+validator's own included, or finalize a matured request with `--staker` set to the
+owner. Only the owner receives it.
 
 **Plans and rewards.** Registration, bonding, and finalization require a
 Norito JSON `PublicLaneMonetaryPlanV1`. Each plan binds the target network,
@@ -1017,11 +1030,10 @@ iroha app sorafs gateway direct-mode rollback
 
 ### Taikai publication
 
-Any account can open a stream by paying the network fee. The CLI signs one
-`Log` transaction with the event, stream, DA lane and quoted fee limit. After
-confirmation, use the returned transaction hash with the same publisher, event,
-stream and lane. Each fragment gets its own signed envelope commitment and
-producer-approved pin scope.
+Any account can open a stream by paying the ordinary transaction fee. Nobody has to
+approve it. The opening transaction names the event, the stream and the DA lane, and its
+hash identifies the stream from then on. The same opening covers every rendition and every
+operator that stores a copy.
 
 ```bash
 iroha --fee-payer authority app taikai open-stream \
@@ -1030,67 +1042,76 @@ iroha --fee-payer authority app taikai open-stream \
 iroha app taikai ingest watch --source-dir ./cmaf/main \
   --event-id concert --stream-id stage --da-lane 0 \
   --rendition-id main --ladder-preset fhd-1080p-av1 \
+  --segment-duration 1600000 --init-segment ./cmaf/main/init.mp4 \
   --stream-transaction-hash "$STREAM_TRANSACTION" \
   --publish-da --operator-public-key "$TORII_RECEIPT_KEY" \
   --checkpoint-segments 10 --da-journal-dir ./state/concert \
-  --output-root ./artifacts/concert --summary-out ./artifacts/concert/segments.ndjson
+  --output-root ./artifacts/concert --summary-out ./artifacts/concert/main.ndjson
 ```
 
-Publish closed, immutable files under increasing names such as `000001.m4s`.
-Start one watcher per rendition. Give them the same durable journal, transaction
-and ordered Torii targets. The journal assigns one DA sequence across all renditions
-and tracks media sequence and timestamps separately for each. On interruption,
-restart with the same arguments to retry the saved signed request and continue
-after the last completed filename. Other rendition watchers wait for the
-pending fragment and rescan after its owner finishes.
-The private `cursor.norito` holds the original fragment and any pin signature
-until all outputs are durable. If Torii's final response was lost, the watcher
-resends the exact witnessed bytes. Once it records that response, it can
-rebuild missing output files locally even if the encoder removed the source.
-Files removed before their first capture consume no sequence number.
+The [publisher example](../../sdk/examples/taikai_publisher/README.md) runs an encoder and
+one watcher per rendition with a single command, and shows how to play the stream.
 
-To keep another copy, add `--mirror "${BACKUP_RECEIPT_KEY}=https://backup.example.org"`
-to every watcher from the first fragment. Repeat for up to eight mirrors.
-Each target needs a distinct operator key and HTTP(S) origin on the same
-network with matching storage terms. The watcher sends the configured Basic
-credentials and API token only to the configured origin. Keep credentials
-out of endpoint URLs. Every target receives the same signed media
-under the same paid opening. Each operator returns a separate receipt.
-Publication waits for every requested pin, in order. If a target is down,
-restart with the same targets to resume there. Earlier successful pins
-remain in place. The journal binds the endpoints and keys for the stream.
+**Source files.** Run one watcher per rendition. Publish closed, immutable files under
+increasing names such as `000001.m4s`. `--segment-duration` is the exact length of a
+fragment in microseconds. `--init-segment` signs the CMAF initialization segment with every
+fragment, so a player needs no other source. The watcher warns when a fragment is not CMAF,
+does not start with a keyframe, or moves away from its signed time. `--end-file PATH` ends
+the watcher after the last fragment once the encoder has created that file.
 
-Keep one summary file per stream. The watcher reserves its append position
-before publication. It can finish a partially written entry on restart.
-Replacing or truncating this file while a fragment is pending stops recovery.
-Keep the original file, output root and journal together until recovery ends.
-The summary retains the original input path and uses absolute artifact paths
-so a retry can finish the same entry after the encoder rotates its directory.
+**Journal.** All watchers of a stream share one `--da-journal-dir` and the same operators.
+The journal assigns one DA sequence across all renditions. It stores each signed request
+before anything is sent. After an interruption, run the same command again. The watcher sends
+the exact signed bytes until the operators hold them and then continues with the next file.
+A rendition has one watcher at a time. A second one waits for the first to end.
 
-For a multi-rendition checkpoint, add the same list such as
-`--checkpoint-renditions main,low` to all watchers. Each waits at its boundary
-until the last rendition signs the complete routing manifest. Checkpoints begin
-at media sequence zero and cover 1 to 120 segments per rendition. Omit
-`--checkpoint-segments` to publish individual segments without routing windows.
+**Deleting source files.** Let the watcher do it with `--delete-source`, which removes a file
+after its signed copy is saved. If the encoder removes a file that was not signed yet, the
+rendition continues with the next one under the same sequence number. It then stays ahead of
+the other renditions by one fragment, because sequence numbers have no holes. The watcher
+warns when this happens.
 
-The summary links to each CAR, envelope, DA manifest, signed segment manifest
-(`ssm`), optional routing manifest (`trm`), request and receipt. The signed
-request binds the exact binary `da_manifest` bytes. The watcher also derives
-`da_manifest_json` from that manifest for inspection and capacity planning.
-It regenerates this JSON on retry and never uses it to authorize publication.
-With mirrors, each `da_mirrors` entry records the operator public key and
-paths to a Norito receipt and pin authorization. The primary request contains
-the common media and the primary witness. For a mirror, use its own witness
-from `pin_authorization` in place of the primary witness.
-The summary and each mirror entry report `source_expires_at_unix` in seconds.
-This is the earliest finalized timestamp at which Torii may reclaim that copy.
-Receipts establish past acknowledgements. After a prolonged interruption,
-the first copy may already have expired when the last target acknowledges.
+**Operators.** `--mirror "${BACKUP_RECEIPT_KEY}=https://backup.example.org"` stores every
+fragment with another Torii operator as well. Repeat it for up to eight. Each needs its own
+receipt key and HTTP(S) origin. The credentials of the client configuration go to the
+configured origin only. One worker per operator sends the fragments in order, so a slow
+operator delays neither the encoder nor the other operators.
 
-A `published` response confirms local Torii custody. Use `--da-rent-policy` and
-the DA retention flags when the endpoint uses custom settings. Omit
-`--publish-da` for local packaging. Without a stream transaction this creates
-an offline draft with no segment signature.
+A fragment counts as published when all operators hold it. With `--min-operators N`, `N`
+copies are enough. If an operator then misses `--max-backlog` fragments that the others have
+published, the journal drops it from the stream for good and says so. The default of 192 is
+about 100 seconds of three renditions, longer than a request can hang. Fragments that too few
+operators hold do not count, so an outage of all operators drops nobody unless one of them
+stays that far behind afterwards. The watcher stops reading media once `--max-backlog` fragments wait,
+and exits after `--retry-secs` without progress. That includes a checkpoint that another
+rendition does not reach. A refusal that a retry cannot change stops publication to that operator
+at once. So does a 404 or an answer that is not from Torii, but only until the operator has
+signed its first answer. Afterwards it counts as an outage behind a proxy. Nothing signed is lost. Give all watchers of a stream the same three
+values.
+
+At the end of its source, a watcher gives operators beyond `--min-operators` up to
+`--retry-secs` to catch up. If they still miss fragments then, run the same command again later.
+
+**Evidence.** The summary has one line per published fragment. It names the CAR, envelope,
+DA manifest, segment signing manifest (`ssm`), routing manifest (`trm`) if any, and the
+signed request. Each entry in `operators` is a verified receipt: the operator's key, the
+paths of the receipt and of the pin authorization, when it was acknowledged, and
+`source_expires_at_unix`, after which that operator may delete its copy. Use one summary
+file per watcher. If you remove or empty it, stop the watcher first. The next one writes the
+whole entry of an unfinished fragment to the new file.
+`--keep-media COUNT` deletes the CAR and the request of older published fragments and keeps
+all signatures, manifests and receipts.
+
+**Checkpoints.** `--checkpoint-segments COUNT` closes a window every 1 to 120 fragments with
+a routing manifest. With several renditions give all watchers the same list, such as
+`--checkpoint-renditions main,low,audio`. Each waits at the boundary for the others. Without
+these options every fragment stands on its own.
+
+A receipt proves that the operator stored the fragment at that time. It does not prove that
+the operator still has it, or that several operators are independent of each other. Use
+`--da-rent-policy` and the DA retention flags if an operator has other settings than the
+defaults. Without `--publish-da` the watcher signs and packages locally. Without
+`--stream-transaction-hash` it writes unsigned drafts.
 
 ### Kaigi calls
 

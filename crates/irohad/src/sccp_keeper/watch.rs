@@ -28,10 +28,15 @@ use iroha_sccp_rpc::{
         BlockId, BlockTag, DestinationLogDirection, DestinationLogPage, DestinationReceiptCursor,
         EvmCallRequest, EvmLog, MAX_DESTINATION_LOG_BLOCKS, decode_certificate,
     },
+    solana::SolanaClient,
     ton::{AccountId as TonAccount, LiteClientError},
 };
 
+use self::solana::SolanaCursor;
 use super::*;
+
+#[path = "watch_solana.rs"]
+mod solana;
 
 const SCAN_PAGE: usize = 64;
 const EVM_RECHECK_BLOCKS: u64 = 64;
@@ -253,6 +258,7 @@ struct Row {
     denials: u8,
     evm: EvmCursor,
     ton: TonCursor,
+    solana: SolanaCursor,
 }
 
 /// What held the older scan of a poll whose recent scan completed. The newest blocks decide
@@ -589,6 +595,7 @@ fn denies_history(error: &eyre::Report) -> bool {
 enum Source {
     Evm(EvmClient),
     Ton(Box<LiteClient>),
+    Solana(SolanaClient),
 }
 impl Source {
     /// Leave an endpoint whose answers do not hold together. The transport itself moves on
@@ -604,6 +611,7 @@ impl Source {
         match self {
             Self::Evm(client) => client.transport().rotate_preferred(),
             Self::Ton(client) => client.rotate_preferred(),
+            Self::Solana(client) => client.transport().rotate_preferred(),
         }
     }
 }
@@ -752,6 +760,10 @@ impl Lane {
             | SccpNetworkV1::TonTestnetKusd => Source::Ton(Box::new(
                 LiteClient::from_keeper_config(network, config, seed)?.with_budget(budget.clone()),
             )),
+            SccpNetworkV1::SolanaMainnet => Source::Solana(SolanaClient::new(
+                HttpTransport::from_keeper_config(config, HttpEndpointKind::Solana, seed)?
+                    .with_budget(budget.clone()),
+            )),
             SccpNetworkV1::SoraTaira => eyre::bail!("Taira is not a destination"),
         };
         Ok(Self {
@@ -793,6 +805,7 @@ impl Lane {
                         denials: 0,
                         evm: EvmCursor::default(),
                         ton: TonCursor::default(),
+                        solana: SolanaCursor::default(),
                     },
                     &self.cursors,
                 )?;
@@ -849,6 +862,9 @@ impl Lane {
             (Source::Ton(client), SccpDeploymentV1::Ton(deployment)) => {
                 Deferred::resume(&mut row.ton.deferred, current, &mut row.ton.older, |c| c.lt);
                 self.poll_ton(client, deployment.master_account, &mut row, host, control)
+            }
+            (Source::Solana(client), SccpDeploymentV1::Solana(deployment)) => {
+                self.poll_solana(client, deployment, current, &mut row, host, control)
             }
             _ => eyre::bail!("registered deployment family differs"),
         };
@@ -1342,10 +1358,14 @@ mod tests {
             LiteClientConfig::default(),
             FailoverPolicy::default(),
         )));
-        for source in [evm, ton] {
+        let solana = Source::Solana(SolanaClient::new(
+            HttpTransport::from_keeper_config(&config, HttpEndpointKind::Bsc, 0).unwrap(),
+        ));
+        for source in [evm, ton, solana] {
             let preferred = |source: &Source| match source {
                 Source::Evm(client) => client.transport().endpoints().preferred(),
                 Source::Ton(client) => client.servers().preferred(),
+                Source::Solana(client) => client.transport().endpoints().preferred(),
             };
             let first = preferred(&source);
             let rejected = InvalidWatchData("invalid watch response").into();
@@ -1432,6 +1452,7 @@ mod tests {
             denials: 0,
             evm: EvmCursor::default(),
             ton: TonCursor::default(),
+            solana: SolanaCursor::default(),
         }
     }
 
@@ -2353,6 +2374,7 @@ mod tests {
             denials: 0,
             evm: EvmCursor::default(),
             ton: TonCursor::default(),
+            solana: SolanaCursor::default(),
         };
         row.observe_ton(ton_watch::Progress::Checkpoint {
             height: 4,

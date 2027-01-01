@@ -363,10 +363,10 @@ impl<'storage> TransactionsBlock<'storage> {
     /// `max_row_visits` bounds physical entries inspected, including history
     /// filtered out of either cut. The two existing visitors inspect the latest
     /// set once and history twice; admission precedes any row scan or callback.
-    /// Map lengths use container metadata while the same writer is retained.
-    /// This is not a bound on empty hash buckets or elapsed time: the containers
-    /// do not expose a stable bucket-inspection contract. Consumer encoding and
-    /// allocation work require their own original, funded owner.
+    /// The history length counts every promoted entry, so a hash committed again
+    /// counts twice; it does not depend on how far background merges got. This
+    /// is not a bound on elapsed time. Consumer encoding and allocation work
+    /// require their own original, funded owner.
     ///
     /// # Errors
     ///

@@ -984,7 +984,7 @@ pub mod sccp_instruction_enum {
             sccp::{
                 AcceptSccpPausePanelSeatV1, AdvanceSccpLightClientV1, EndorseSccpFastPauseV1,
                 FundSccpReconciliationV1, InitializeSccpV1, ProveSccpForgedMintV1,
-                ProveSccpRotationV1, RecordSccpMessage, ReportSccpLightClientEquivocationV1,
+                ProveSccpRotationV1, RecordSccpMessage, RegisterSccpTokenV1, ReportSccpLightClientEquivocationV1,
                 SettleSccpV1, SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1,
                 SubmitSccpOutboundVoidV1,
             },
@@ -1172,6 +1172,12 @@ pub mod sccp_instruction_enum {
                 }
                 .into(),
             ),
+            (
+                RegisterSccpTokenV1::WIRE_ID,
+                RegisterSccpTokenV1 {
+                    asset_definition: crate::sccp::escrow::sccp_taira_kusd_asset_definition_id(),
+                }.into(),
+            ),
         ]
     }
 
@@ -1179,7 +1185,7 @@ pub mod sccp_instruction_enum {
     fn sccp_instructions_use_their_v1_wire_ids() {
         let registry = crate::instruction_registry::default();
         let samples = boxed_samples();
-        assert_eq!(samples.len(), 13, "the complete SCCP v1 instruction set");
+        assert_eq!(samples.len(), 14, "the complete SCCP v1 instruction set");
         for (wire_id, instruction) in &samples {
             let type_name = Instruction::id(&**instruction);
             assert!(
@@ -1347,6 +1353,7 @@ pub mod sccp_instruction_enum {
                 "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1",
                 "iroha.sccp.fund_reconciliation.v1",
                 "iroha.sccp.prove_rotation.v1",
+                "iroha.sccp.register_token.v1",
             ]
         );
     }

@@ -1,7 +1,7 @@
 //! Non-shipping fixtures for the production record writer and credit-release path.
 
 use super::{super::*, Writing};
-use iroha_crypto::{Algorithm, KeyPair, encryption::ChaCha20Poly1305};
+use iroha_crypto::{Algorithm, KeyPair, encryption::Aes256Gcm};
 use std::{
     future::Future,
     pin::Pin,
@@ -13,7 +13,7 @@ const BINDING: [u8; 32] = [7; 32];
 
 /// A fixed plaintext and authenticated record header, prepared outside timing.
 pub struct RecordFixture {
-    crypto: cryptographer::Cryptographer<ChaCha20Poly1305>,
+    crypto: cryptographer::Cryptographer<Aes256Gcm>,
     layout: ncore::FixedFrameLayout<Header>,
     header: Header,
     plaintext: Vec<u8>,
@@ -87,10 +87,10 @@ impl RecordFixture {
         let length = run::checked_data_message_lengths(&self.plaintext)
             .expect("count benchmark frame")
             .payload_frame;
-        run::check_receive_credit_len::<ChaCha20Poly1305>(length, crate::MAX_ENCRYPTED_FRAME_BYTES)
+        run::check_receive_credit_len::<Aes256Gcm>(length, crate::MAX_ENCRYPTED_FRAME_BYTES)
             .expect("check benchmark frame cap");
         let request = Header::request(BINDING, Class::Lane, 1, length).expect("benchmark request");
-        record::PreparedRecord::data::<ChaCha20Poly1305>(
+        record::PreparedRecord::data::<Aes256Gcm>(
             request,
             &self.layout,
             &self.plaintext,

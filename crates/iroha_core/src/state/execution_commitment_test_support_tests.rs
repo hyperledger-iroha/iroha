@@ -55,7 +55,7 @@ fn borrowed_keyed_projection_matches_the_retained_consensus_execution() {
     let (valid, mut staged) = execute(&prepared);
     let projected = staged.execution_commitment_for_testing(&valid).unwrap();
     let retained = staged.seal_state_transition().unwrap();
-    assert_eq!(staged.seal_original_execution().unwrap(), retained);
+    assert_eq!(staged.seal_original_execution(|_| ()).unwrap().0, retained);
     assert!(staged.world_cut_capture.is_none());
     assert_eq!(
         projected.parent_world_state_root,

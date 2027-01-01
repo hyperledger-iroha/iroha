@@ -191,6 +191,59 @@ fn ordinary_attachment_reuse_still_rejects_a_later_signature_on_the_same_proposa
     block.verified_execution_output(&source).unwrap();
 }
 
+/// The repeated output check runs beside the event root, or after the whole seal
+/// in a codec scope. In both places it must refuse a World changed after the
+/// output seal, with the error of the direct check.
+#[test]
+fn original_seal_still_refuses_a_world_changed_after_the_output_seal() {
+    use iroha_data_model::events::time::{TimeEvent, TimeInterval};
+    let limits = || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    for workers in [1, 2] {
+        let (mut state, mut source) = seal_fixture();
+        state.edit_pipeline_for_testing(|pipeline| pipeline.workers = workers);
+        let (mut block, _recording) = recorded_network_block(&state, &source);
+        block
+            .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
+            .unwrap();
+        // Ordinary code cannot reach a sealed World. Change it below that guard.
+        // Process events are no World value, so these only occupy the workers.
+        block
+            .fields
+            .as_mut()
+            .unwrap()
+            .world
+            .external_event_buf
+            .extend((0..2049).map(|since_ms| {
+                iroha_data_model::events::EventBox::Time(TimeEvent::new(TimeInterval {
+                    since_ms,
+                    length_ms: 1,
+                }))
+            }));
+        let sealed = |block: &mut StateBlock<'_>| {
+            drop(block.world_cut_capture.take());
+            block
+                .seal_original_execution(|overlay| {
+                    overlay.verified_execution_output(&source).map(drop)
+                })
+                .unwrap()
+                .1
+        };
+        sealed(&mut block).unwrap();
+        norito::with_decode_limits_scope(limits(), || sealed(&mut block)).unwrap();
+
+        let world = &mut block.fields.as_mut().unwrap().world;
+        world
+            .smart_contract_state
+            .insert("altered/after-seal".parse().unwrap(), vec![1]);
+        let error = "World values changed after the execution output seal";
+        let direct = block.verified_execution_output(&source).map(drop);
+        assert_eq!(direct.unwrap_err(), error);
+        assert_eq!(sealed(&mut block).unwrap_err(), error);
+        let metered = norito::with_decode_limits_scope(limits(), || sealed(&mut block));
+        assert_eq!(metered.unwrap_err(), error);
+    }
+}
+
 fn commitment_context() -> (
     iroha_data_model::block::consensus::ExecWitness,
     crate::sumeragi::commitment::WorldStateTransition,

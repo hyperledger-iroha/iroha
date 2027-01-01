@@ -10,7 +10,8 @@ struct UnsignedRequest {
     network: SccpNetworkV1,
     payer: String,
     unsigned_hex: String,
-    signing_hash: String,
+    /// Hash to sign. A Solana key signs the unsigned bytes themselves.
+    signing_hash: Option<String>,
 }
 
 fn emit(
@@ -21,6 +22,39 @@ fn emit(
     record: &iroha::data_model::sccp::outbound::SccpOutboundMessageRecordV1,
     message_id: [u8; 32],
 ) -> Result<()> {
+    if record.network == SccpNetworkV1::SolanaMainnet {
+        ensure!(
+            args.ton_wallet.is_none(),
+            "Solana export selects the payer with --payer"
+        );
+        let payer = args
+            .payer
+            .as_deref()
+            .ok_or_else(|| eyre!("Solana unsigned export requires --payer"))?;
+        let destination = solana::commands::destination(
+            &context.sccp_config()?,
+            client,
+            original,
+            Some(record.revision),
+            &args.rpc_url,
+        )?;
+        let (action, unsigned) = solana::commands::unsigned_finalize(
+            (client, original),
+            &destination,
+            record,
+            message_id,
+            solana::parse_address(payer)?,
+            args,
+        )?;
+        return context.print_data(&UnsignedRequest {
+            action,
+            format: "solana-legacy-message",
+            network: record.network,
+            payer: payer.to_owned(),
+            unsigned_hex: hex::encode(unsigned),
+            signing_hash: None,
+        });
+    }
     let bundle = client
         .sccp()
         .message_proof(&message_id, parse_proof_height(&args.at)?)?;
@@ -110,7 +144,7 @@ fn emit(
             network: record.network,
             payer: format!("0:{}", hex::encode(wallet)),
             unsigned_hex: hex::encode(unsigned.to_boc()?),
-            signing_hash: hex::encode(unsigned.hash()),
+            signing_hash: Some(hex::encode(unsigned.hash())),
         }
     } else {
         ensure!(
@@ -183,7 +217,7 @@ fn emit(
             network: record.network,
             payer: format!("0x{}", hex::encode(payer)),
             unsigned_hex: unsigned.hex(),
-            signing_hash: hex::encode(unsigned.signing_hash),
+            signing_hash: Some(hex::encode(unsigned.signing_hash)),
         }
     };
     context.print_data(&request)
@@ -212,6 +246,17 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &FinalizeArgs) -> Result
         &args.flow,
         message_id,
     )?;
+    if record.network == SccpNetworkV1::SolanaMainnet {
+        return solana::commands::Session::open(
+            context,
+            (&client, &original),
+            &flow,
+            record.revision,
+            &args.rpc_url,
+            key_file,
+        )?
+        .finalize(context, &record, message_id, &args.at);
+    }
     if record.network.is_ton() {
         use iroha_sccp_wallet::flow::SccpFlowActionV1 as Action;
         let (destination, wallet) = ton_destination(
@@ -358,7 +403,7 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &FinalizeArgs) -> Result
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Next {
+pub(super) enum Next {
     Checkpoint { from: u64, target: u64 },
     Control(u64),
     Finalize,
@@ -385,7 +430,8 @@ fn next(generation: u64, current: u64, applied: u64, newest: u64, paused: bool) 
     Ok(Next::Finalize)
 }
 
-fn observe_next(
+/// What must happen on the destination before the next mint.
+pub(super) fn observe_next(
     client: &BlockingClient,
     original: &origin::AuthenticatedOrigin,
     route: (SccpNetworkV1, u32),
@@ -662,7 +708,17 @@ pub(super) fn maintain(context: &mut impl RunContext, args: &CommitteeSyncArgs) 
             format!("destination-upkeep:{}:{revision}", network.profile_key()).as_bytes(),
         ),
     )?;
-    let ready = if network.is_ton() {
+    let ready = if network == SccpNetworkV1::SolanaMainnet {
+        solana::commands::Session::open(
+            context,
+            (&client, &original),
+            &flow,
+            revision,
+            &args.rpc_url,
+            &args.key_file,
+        )?
+        .ready(context, false)?
+    } else if network.is_ton() {
         let (destination, wallet) = ton_destination(
             &config,
             &client,

@@ -1,10 +1,11 @@
 import Sumeragi.AvailabilitySafety
 import Sumeragi.AvailabilityReturnRules
 
-/-! The compact decoder checks every row of each reconstructed stripe, copies the
-remaining systematic bytes and rejects nonzero padding. The input here is the
-byte view of its reconstructed row slices. Partial writes on error never produce
-a successful result. -/
+/-! The compact decoder checks received rows, copies the requested systematic
+bytes and rejects nonzero padding. Before releasing that result, manifest custody
+checks every signed commitment over the same reconstructed codeword. We combine
+these checks into one predicate on the reconstructed row slices. A partial write
+or a failed commitment check cannot yield a successful result. -/
 namespace Sumeragi.Availability.DecoderReturn
 
 private def stripeData (g : Shape) (rows : WordRows) (s : Nat) : Bytes :=
@@ -97,8 +98,8 @@ private theorem visit_iff (accepted : Nat → Bool) (data : Nat → Bytes)
         exact (fail (Bool.and_eq_true_iff.mpr ⟨headOk, List.all_eq_true.mpr
           (fun b hb => (padding_iff b).mpr (allZeros b (.inl hb)))⟩)).elim
 
-/-- Given the reconstructed row view and the original commitment callback,
-return the exact bytes copied from all checked systematic stripes. -/
+/-- Combine decoding and manifest row checks on one fixed row view. Return the
+exact bytes copied from all checked systematic stripes. -/
 def finish (p : Primitives) (f : Frame) (g : Shape) (slots : Slots)
     (rows : WordRows) (length : Nat) : Option Bytes :=
   visit (checkStripe p f g slots rows) (stripeData g rows) (List.range g.stripes) length

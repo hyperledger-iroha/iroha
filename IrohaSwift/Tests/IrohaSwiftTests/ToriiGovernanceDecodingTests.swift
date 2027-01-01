@@ -618,7 +618,7 @@ final class ToriiGovernanceDecodingTests: XCTestCase {
             sccpProposalBody(subject: #"{"subject":"unknown","key":null}"#),
             sccpProposalBody(subject: #"{"subject":"parameters","key":{"network":"bsc_mainnet","profile":null}}"#),
             sccpProposalBody(subject: #"{"subject":"route","key":{"network":"sora","profile":null}}"#),
-            sccpProposalBody(subject: #"{"subject":"route","key":{"network":"solana_mainnet","profile":null}}"#),
+            sccpProposalBody(subject: #"{"subject":"route","key":{"network":"solana_testnet","profile":null}}"#),
             sccpProposalBody(subject: #"{"subject":"light_client","key":{"network":"tron_mainnet","profile":null}}"#),
             sccpProposalBody(subject: #"{"subject":"route","key":{"network":"bsc_mainnet","profile":"default"}}"#),
             sccpProposalBody(subject: #"{"subject":"route","key":{"network":"bsc_mainnet"}}"#),

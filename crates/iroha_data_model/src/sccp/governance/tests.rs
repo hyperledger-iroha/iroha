@@ -743,6 +743,18 @@ fn initialize_light_client_is_checked() {
 fn activate_light_client_profile_is_checked() {
     assert_eq!(validate(vec![activate_profile(ETH, 2)]), Ok(()));
     assert_eq!(validate(vec![activate_profile(TON, u32::MAX)]), Ok(()));
+    // Solana has no version from genesis, so its first one is activated.
+    let solana = SccpNetworkV1::SolanaMainnet;
+    assert_eq!(validate(vec![activate_profile(solana, 1)]), Ok(()));
+    assert_eq!(
+        validate(vec![activate_profile(solana, 0)]),
+        Err(
+            SccpGovernanceStaticError::GenesisLightClientProfileVersion {
+                action: 0,
+                version: 0
+            }
+        )
+    );
     for version in [0, 1] {
         assert_eq!(
             validate(vec![activate_profile(ETH, version)]),

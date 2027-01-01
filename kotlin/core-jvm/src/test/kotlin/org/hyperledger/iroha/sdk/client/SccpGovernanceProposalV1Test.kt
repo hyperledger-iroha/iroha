@@ -127,6 +127,53 @@ class SccpGovernanceProposalV1Test {
     }
 
     @Test
+    fun solanaFollowsTheRulesOfTheAttestedNetwork() {
+        val name = "solana_mainnet"
+
+        fun changed(
+            action: String,
+            vararg values: Pair<String, Any?>,
+        ): Map<String, Any?> {
+            val value = SccpProposalFixtures.proposal(action, name)
+            val body = SccpProposalFixtures.body(value)
+            if (action == "register_route") {
+                body["deployment"] =
+                    linkedMapOf(
+                        "family" to "solana",
+                        "deployment" to
+                            linkedMapOf("program" to List(32) { 1 }, "route" to List(32) { 2 }, "program_hash" to List(32) { 0 }),
+                    )
+            }
+            for ((path, replacement) in values) SccpProposalFixtures.replace(body, path.split('.'), replacement)
+            return value
+        }
+
+        fun refused(value: Map<String, Any?>) {
+            assertFailsWith<IllegalArgumentException> { read(value) }
+        }
+        val cap = BigInteger.ONE.shiftLeft(64)
+        read(changed("register_route", "max_wrapped_supply" to cap.subtract(BigInteger.ONE).toString()))
+        refused(changed("register_route", "max_wrapped_supply" to cap.toString()))
+        for ((field, bytes) in listOf(
+            "program" to List(32) { 0 },
+            "route" to List(32) { 0 },
+            "route" to List(32) { 1 },
+            "program_hash" to List(31) { 0 },
+        )) refused(changed("register_route", "deployment.deployment.$field" to bytes))
+        for (other in listOf("bsc_mainnet", "ton_mainnet")) {
+            val body = SccpProposalFixtures.map(SccpProposalFixtures.action("register_route", other)["payload"])
+            refused(changed("register_route", "deployment" to body["deployment"]))
+        }
+        // Its light client starts with a profile that Parliament activates and keeps no checkpoints.
+        read(changed("activate_light_client_profile", "version" to 1))
+        refused(changed("activate_light_client_profile", "version" to 0))
+        refused(changed("install_trusted_checkpoint"))
+        read(changed("initialize_light_client", "params.checkpoint_stride" to 0, "params.ws_bound_ms" to 1))
+        refused(changed("initialize_light_client", "params.checkpoint_stride" to 0, "params.ws_bound_ms" to 0))
+        refused(changed("initialize_light_client", "params.checkpoint_stride" to 1, "params.ws_bound_ms" to 1))
+    }
+
+    @Test
     fun outboundTtlMustLeaveAHeartbeatAndThePinMargin() {
         val proposal = SccpProposalFixtures.proposal("set_parameters")
         val body = SccpProposalFixtures.body(proposal)

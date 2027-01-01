@@ -70,6 +70,8 @@ mod query_memory_reclamation_tests;
 #[cfg(feature = "app_api")]
 mod ram_lfe_taira;
 #[cfg(feature = "app_api")]
+mod recent_state_rows;
+#[cfg(feature = "app_api")]
 mod reserve_account_proof;
 #[cfg(feature = "app_api")]
 mod reserve_policy_proof;
@@ -77,6 +79,7 @@ mod resource_names_state;
 mod response_memory_custody;
 /// SCCP v1 public read API.
 mod sccp;
+pub use sccp::solana::{SolanaAttestor, committee_state as solana_committee_state};
 mod sns_lease;
 mod staking_preparation;
 #[cfg(all(feature = "app_api", feature = "bench"))]
@@ -2756,6 +2759,9 @@ struct AppState {
     transaction_batch_max_transactions: usize,
     transaction_batch_max_bytes: usize,
     state: Arc<CoreState>,
+    /// Certified State rows of the last few heights, for readers on slow links.
+    #[cfg(feature = "app_api")]
+    recent_state_rows: Arc<recent_state_rows::RecentStateRows>,
     #[cfg(feature = "app_api")]
     musubi_search: Arc<RwLock<iroha_core::musubi_search::MusubiSearchIndexV1>>,
     /// Summaries of blocks the Explorer feed has read, so repeat reads skip body I/O.
@@ -2878,8 +2884,10 @@ struct AppState {
     #[cfg(feature = "app_api")]
     recipient_lookup_rate_limiter: limits::RateLimiter,
     da_ingest: iroha_config::parameters::actual::DaIngest,
+    da_ingest_compute_inflight: da::DaWorkLimit,
+    da_upload_finishes: da::DaWorkLimit,
     #[cfg(feature = "app_api")]
-    da_compute_lane: da::ComputeLane,
+    taikai_openings: da::Openings,
     da_spooler: Option<Arc<da::DaSpooler>>,
     sumeragi: Option<iroha_core::sumeragi::node::NodeHandle>,
     #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -2983,6 +2991,7 @@ struct AppState {
     vpn_receipts: Arc<DashMap<AccountId, Vec<vpn::VpnReceiptRecord>>>,
     vpn_state_lock: Arc<std::sync::Mutex<vpn::VpnRuntimeState>>,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
+    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
     #[cfg(feature = "connect")]
     torii_proxy_pending: PendingToriiProxyRequests,
     #[cfg(feature = "connect")]
@@ -13585,13 +13594,16 @@ async fn handler_internal_torii_proxy_request(
             "internal Torii proxy requests require an authenticated operator-signature identity",
         );
     };
-    if matches!(&request.request, ToriiProxyRequestKindV1::HostedHttp(_)) {
-        // Tenants decide how long these run. They have their own lane on the peer transport and
-        // must not occupy this bridge's memory reservation.
+    if matches!(
+        &request.request,
+        ToriiProxyRequestKindV1::HostedHttp(_) | ToriiProxyRequestKindV1::SolanaShare(_)
+    ) {
+        // Tenants and the endpoints of Solana decide how long these run. They have their own lanes
+        // on the peer transport and must not occupy this bridge's memory reservation.
         return torii_proxy_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_proxy_request",
-            "hosted HTTP requests use the peer transport",
+            "hosted HTTP and Solana share requests use the peer transport",
         );
     }
     let immediate_sender_peer_id = Some(PeerId::new(authenticated_operator.0));
@@ -16255,7 +16267,8 @@ fn should_execute_incoming_torii_proxy_request_locally(
         ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::SignedQueryFanout { .. }
         | ToriiProxyRequestKindV1::Read(_)
-        | ToriiProxyRequestKindV1::ReadFanout(_) => true,
+        | ToriiProxyRequestKindV1::ReadFanout(_)
+        | ToriiProxyRequestKindV1::SolanaShare(_) => true,
         ToriiProxyRequestKindV1::SubmitTransaction { .. }
         | ToriiProxyRequestKindV1::SignedQuery { .. }
         | ToriiProxyRequestKindV1::HostedHttp(_) => {
@@ -20258,6 +20271,7 @@ fn torii_proxy_request_kind_name(request: &ToriiProxyRequestKindV1) -> &'static 
         ToriiProxyRequestKindV1::Read(_) => "read",
         ToriiProxyRequestKindV1::ReadFanout(_) => "read_fanout",
         ToriiProxyRequestKindV1::HostedHttp(_) => "hosted_http",
+        ToriiProxyRequestKindV1::SolanaShare(_) => "solana_share",
     }
 }
 #[cfg(feature = "connect")]
@@ -20276,7 +20290,8 @@ fn torii_proxy_attempt_timeout(request: &ToriiProxyRequestKindV1) -> Duration {
         | ToriiProxyRequestKindV1::SignedQuery { .. }
         | ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::Read(_)
-        | ToriiProxyRequestKindV1::HostedHttp(_) => DEFAULT_ROUTE_TIMEOUT,
+        | ToriiProxyRequestKindV1::HostedHttp(_)
+        | ToriiProxyRequestKindV1::SolanaShare(_) => DEFAULT_ROUTE_TIMEOUT,
         ToriiProxyRequestKindV1::SignedQueryFanout { .. }
         | ToriiProxyRequestKindV1::ReadFanout(_) => DEFAULT_ROUTE_TIMEOUT + Duration::from_secs(5),
     }
@@ -21120,6 +21135,22 @@ fn normalize_proxied_transaction_submission_response(
 }
 mod ordinary_transaction_ingress;
 
+/// Charge the submitting client or forwarding peer for fee-exempt proofs before relaying
+/// the transaction. The receiving node charges this node as the immediate forwarder.
+#[cfg(feature = "connect")]
+fn charge_forwarded_proofs(
+    app: &SharedAppState,
+    source: iroha_core::queue::SubmissionSource,
+    transaction: &iroha_core::tx::AcceptedTransaction<'_>,
+) -> Result<(), Error> {
+    app.queue
+        .charge_forwarded_proofs(source, transaction, app.state.as_ref())
+        .map_err(|error| Error::PushIntoQueue {
+            source: Box::new(error),
+            backpressure: current_torii_backpressure(app.as_ref()),
+        })
+}
+
 #[cfg(feature = "connect")]
 async fn execute_torii_transaction_via_proxy(
     app: &SharedAppState,
@@ -21138,6 +21169,10 @@ async fn execute_torii_transaction_via_proxy(
             format,
         )
         .await;
+    }
+    let source = ordinary_transaction_ingress::submission_source();
+    if let Err(refused) = charge_forwarded_proofs(app, source, &accepted_transaction) {
+        return refused.into_response();
     }
     let transaction = accepted_transaction.entrypoint().clone();
     let hash = transaction.hash();
@@ -23097,6 +23132,20 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         let (status, code, message) = IncomingProxyRefusal::UntrustedIngress.answer();
         return torii_proxy_error_response(status, code, message);
     }
+    // A share comes from this node's own key, so the request is never forwarded.
+    if let ToriiProxyRequestKindV1::SolanaShare(asked) = &proxy_request.request {
+        let Some(peer) = immediate_sender_peer_id
+            .as_ref()
+            .filter(|peer| torii_proxy_authenticated_peer_is_trusted(app.as_ref(), peer))
+        else {
+            return torii_proxy_error_response(
+                StatusCode::FORBIDDEN,
+                "torii_proxy_peer_not_trusted",
+                "a Solana share is only for a registered peer",
+            );
+        };
+        return sccp::solana::answer_peer(app, peer, *asked).await;
+    }
     // Fanout request variants carry the potentially large signed-query byte
     // vector. Dispatch them by ownership before the legacy proxy context clone
     // below so ingress never duplicates that vector merely to select a route.
@@ -23207,6 +23256,13 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
             }
             let route = plan.coordinator_route();
             if !should_execute_route_locally(app, route) {
+                let source = ordinary_transaction_ingress::forwarded_submission_source(
+                    app,
+                    immediate_sender_peer_id.as_ref(),
+                );
+                if let Err(refused) = charge_forwarded_proofs(app, source, &accepted) {
+                    return refused.into_response();
+                }
                 let forwarded =
                     request_head.with_request(ToriiProxyRequestKindV1::SubmitTransaction {
                         transaction: accepted.entrypoint().clone(),
@@ -23311,6 +23367,9 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::SignedQueryFanout { .. } => {
             unreachable!("signed fanout variants dispatch before proxy context cloning")
+        }
+        ToriiProxyRequestKindV1::SolanaShare(_) => {
+            unreachable!("a Solana share is answered before routing")
         }
         #[cfg(feature = "app_api")]
         ToriiProxyRequestKindV1::Read(read_request) => {
@@ -37595,6 +37654,7 @@ pub struct Torii {
     account_onboarding: Option<AccountOnboardingSigner>,
     vpn_relay_trust: Option<Arc<VpnRelayTrust>>,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
+    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
 }
 /// Optional runtime-owned Torii dependencies that are not present in all embeddings.
 ///
@@ -37619,6 +37679,7 @@ pub struct ToriiRuntimeDeps {
         Arc<dyn privacy_issuance_api::BootleLanternIssuanceRuntimeProviderRegistryV1>,
     >,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
+    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
     sorafs_node: Option<sorafs_node::NodeHandle>,
     sorafs_provider_attestation_inventory: Option<Arc<dyn sorafs_node::MusubiProviderAttestationInventoryReaderV1>>,
     #[cfg(feature = "app_api")]
@@ -37748,6 +37809,7 @@ impl ToriiRuntimeDeps {
             private_settlement_phase_signer: None,
             bootle_lantern_issuance_provider_registry: None,
             soracloud_runtime: None,
+            solana_attestor: None,
             sorafs_node: None,
             sorafs_provider_attestation_inventory: None,
             #[cfg(feature = "app_api")]
@@ -37885,6 +37947,12 @@ impl ToriiRuntimeDeps {
     #[must_use]
     pub fn with_soracloud_runtime(mut self, runtime: SharedSoracloudRuntime) -> Self {
         self.soracloud_runtime = Some(runtime);
+        self
+    }
+    /// Attach the node's Solana attestor. Torii connects it to the other validators.
+    #[must_use]
+    pub fn with_solana_attestor(mut self, attestor: Arc<sccp::solana::SolanaAttestor>) -> Self {
+        self.solana_attestor = Some(attestor);
         self
     }
     /// Attach a prebuilt embedded `SoraFS` node handle.
@@ -39955,6 +40023,8 @@ impl Torii {
                 INGEST => limited_canonical_account_post(da::handler_post_da_ingest, app_state, body_limit, body_limit);
                 INGEST_PARTS => limited_canonical_account_post(da::handler_post_da_parts, app_state, part_limit, part_limit);
                 MANIFEST => public_get(da::handler_get_da_manifest);
+                TAIKAI_FRAGMENTS => public_get(da::handler_get_taikai_fragments);
+                TAIKAI_SHARD => public_get(da::handler_get_taikai_shard);
             );
         }
         mount_catalog_route_rows!(
@@ -39997,6 +40067,7 @@ impl Torii {
             LIGHT_CLIENT_SETS => public_get(sccp::handler_light_client_sets);
             LIGHT_CLIENT_CHECKPOINTS => public_get(sccp::handler_light_client_checkpoints);
             REGISTRY => public_get(sccp::handler_registry);
+            SOLANA_ATTESTATIONS => limited_public_post(sccp::solana::handler_attestations, sccp::solana::MAX_REQUEST_BYTES);
             FORGERY_HOLD => public_get(sccp::handler_forgery_hold);
             FAST_PAUSE => public_get(sccp::handler_fast_pause);
             EVIDENCE_ANCHOR => public_get(sccp::handler_evidence_anchor);
@@ -41480,6 +41551,7 @@ impl Torii {
             PIPELINE_STATUS_CACHE_TTL,
         ));
         let soracloud_runtime = runtime_deps.soracloud_runtime.clone();
+        let solana_attestor = runtime_deps.solana_attestor.clone();
         let shared_sorafs_node = runtime_deps.sorafs_node.clone();
         #[cfg(feature = "app_api")]
         let shared_sorafs_stream_token_signer_client =
@@ -43093,6 +43165,7 @@ ingress,
             account_onboarding,
             vpn_relay_trust,
             soracloud_runtime,
+            solana_attestor,
         };
 
         torii.validate_startup_configuration()?;
@@ -43273,6 +43346,10 @@ ingress,
         validate_semaphore_permits(
             "da_ingest.max_concurrent_compute_jobs",
             self.da_ingest.max_concurrent_compute_jobs.get(),
+        )?;
+        validate_semaphore_permits(
+            "da_ingest.max_queued_compute_jobs",
+            self.da_ingest.max_queued_compute_jobs.get(),
         )?;
         let mcp_max_inflight_dispatches = validate_semaphore_permits(
             "mcp.max_inflight_dispatches",
@@ -43544,6 +43621,11 @@ ingress,
                 replay_lifecycle_lock: Arc::new(parking_lot::Mutex::new(())),
                 spooler: None,
             });
+        }
+        // These files hold no custody, so a problem with them does not stop the node.
+        #[cfg(feature = "app_api")]
+        if let Err(error) = da::remove_unpublished_artifacts(&self.da_ingest.manifest_store_dir) {
+            iroha_logger::warn!(%error, "unfinished DA files of an earlier run remain in the spool");
         }
         let replay_store_dir = self.da_ingest.replay_cache_store_dir.clone();
         let replay_cursor_store = da::ReplayCursorStore::open_with_max_lane_epochs(
@@ -43850,12 +43932,22 @@ ingress,
         let verified_source_compile_inflight = Arc::new(tokio::sync::Semaphore::new(
             verified_source_max_concurrent_compiles,
         ));
-        validate_semaphore_permits(
+        let da_ingest_max_concurrent_compute_jobs = validate_semaphore_permits(
             "da_ingest.max_concurrent_compute_jobs",
             self.da_ingest.max_concurrent_compute_jobs.get(),
         )?;
-        #[cfg(feature = "app_api")]
-        let da_compute_lane = da::ComputeLane::new(self.da_ingest.max_concurrent_compute_jobs);
+        let da_ingest_max_queued_compute_jobs = validate_semaphore_permits(
+            "da_ingest.max_queued_compute_jobs",
+            self.da_ingest.max_queued_compute_jobs.get(),
+        )?;
+        let da_ingest_compute_inflight = da::DaWorkLimit::new(
+            da_ingest_max_concurrent_compute_jobs,
+            da_ingest_max_queued_compute_jobs,
+        );
+        let da_upload_finishes = da::DaWorkLimit::new(
+            da_ingest_max_concurrent_compute_jobs,
+            da_ingest_max_queued_compute_jobs,
+        );
         let mcp_tools = Arc::new(if self.mcp.enabled {
             mcp::build_tool_specs(&self.mcp)
         } else {
@@ -43935,6 +44027,8 @@ ingress,
             transaction_batch_max_transactions: self.transaction_batch_max_transactions,
             transaction_batch_max_bytes: self.transaction_max_content_len,
             state: self.state.clone(),
+            #[cfg(feature = "app_api")]
+            recent_state_rows: Arc::default(),
             #[cfg(feature = "app_api")]
             musubi_search: self.musubi_search.clone(),
             #[cfg(feature = "app_api")]
@@ -44053,8 +44147,10 @@ ingress,
             #[cfg(feature = "app_api")]
             recipient_lookup_rate_limiter: self.recipient_lookup_rate_limiter.clone(),
             da_ingest: self.da_ingest.clone(),
+            da_ingest_compute_inflight,
+            da_upload_finishes,
             #[cfg(feature = "app_api")]
-            da_compute_lane,
+            taikai_openings: da::Openings::new(self.da_ingest.replay_cache_max_lane_epochs.get()),
             da_spooler: da_runtime.spooler,
             sumeragi: self.sumeragi.clone(),
             #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -44168,6 +44264,7 @@ ingress,
             vpn_receipts: Arc::new(DashMap::new()),
             vpn_state_lock: Arc::new(std::sync::Mutex::new(vpn::VpnRuntimeState::default())),
             soracloud_runtime: self.soracloud_runtime.clone(),
+            solana_attestor: self.solana_attestor.clone(),
             #[cfg(feature = "connect")]
             torii_proxy_pending: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             #[cfg(feature = "connect")]
@@ -44237,6 +44334,8 @@ ingress,
                 )
             });
         }
+        #[cfg(feature = "connect")]
+        sccp::solana::connect(&app_state);
         let router = self.compose_api_router(&(app_state), cors_layer)?;
         if let Some(spooler) = app_state.da_spooler.as_ref() {
             spooler
@@ -44653,6 +44752,15 @@ ingress,
                     shutdown_signal.clone(),
                 )),
             });
+            #[cfg(feature = "app_api")]
+            critical_workers.push(ToriiCriticalWorker {
+                name: "recent_state_rows",
+                task: tokio::spawn(recent_state_rows::keep(
+                    app_state.recent_state_rows.clone(),
+                    app_state.state.clone(),
+                    shutdown_signal.clone(),
+                )),
+            });
         }
         if let Some(runtime) = self.iso_bridge.as_ref() {
             critical_workers.push(ToriiCriticalWorker {
@@ -44817,6 +44925,27 @@ ingress,
             critical_workers.push(ToriiCriticalWorker {
                 name: "musubi_search_projection",
                 task: self.spawn_musubi_search_projection_worker(shutdown_signal.clone()),
+            });
+        }
+        #[cfg(feature = "app_api")]
+        if !emergency_fast {
+            critical_workers.push(ToriiCriticalWorker {
+                name: "da_media_custody",
+                task: da::spawn_media_custody_worker(
+                    da::MediaCustody {
+                        spool: self.da_ingest.manifest_store_dir.clone(),
+                        network_id: *self.state.network_id_ref(),
+                        receipt_log: Arc::clone(&app_state.da_receipt_log),
+                        replay_cache: Arc::clone(&app_state.da_replay_cache),
+                        lifecycle: Arc::clone(&app_state.da_replay_lifecycle_lock),
+                        stream_idle_secs: self.da_ingest.stream_idle_secs.get(),
+                        anchored: self.da_ingest.taikai_anchor.is_some(),
+                        shutdown: shutdown_signal.clone(),
+                    },
+                    &self.da_ingest,
+                    app_state.telemetry_handle(),
+                    Arc::clone(&self.state),
+                ),
             });
         }
         #[cfg(feature = "app_api")]

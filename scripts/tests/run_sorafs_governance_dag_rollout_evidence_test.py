@@ -55,8 +55,6 @@ def complete_args(tmp_path: Path) -> list[str]:
         "86400",
         "--max-route-latency-ms",
         "1200",
-        "--max-pin-lag-secs",
-        "1200",
         "--max-head-age-secs",
         "1500",
         "--min-blocks",
@@ -117,7 +115,6 @@ def test_dry_run_prints_complete_governance_dag_rollout_plan(
     assert plan["thresholds"] == {
         "max_evidence_age_secs": 86400,
         "max_head_age_secs": 1500,
-        "max_pin_lag_secs": 1200,
         "max_route_latency_ms": 1200,
         "min_blocks": 4,
         "min_payload_kinds": 6,
@@ -132,7 +129,7 @@ def test_dry_run_prints_complete_governance_dag_rollout_plan(
     publisher_fields = plan["evidence_contract"]["publisher_service"][
         "required_payload_fields"
     ]
-    assert "kubo_unixfs_profile" in publisher_fields
+    assert "signed_head_ingress_binding_digest_hex" in publisher_fields
     assert "strong_single_etag_verified" in publisher_fields
     assert "ingress_enforcement" in publisher_fields
     assert "replay_posture" in publisher_fields
@@ -153,7 +150,7 @@ def test_dry_run_prints_complete_governance_dag_rollout_plan(
         in plan["evidence_contract"]["dashboard_api"]["required_payload_fields"]
     )
     assert (
-        "audit_max_bytes_per_poll"
+        "steady_state_audit_verified"
         in plan["evidence_contract"]["observability"]["required_payload_fields"]
     )
     assert (
@@ -175,11 +172,11 @@ def test_dry_run_prints_complete_governance_dag_rollout_plan(
     assert str(tmp_path / "payloads" / "dashboard-api.json") in verifier
     assert verifier.count("--publisher-service-evidence") == 0
     assert verifier.count("--require-kind") == len(MODULE.DEFAULT_REQUIRED_KINDS)
-    assert "--max-pin-lag-secs" in verifier
+    assert "--max-head-age-secs" in verifier
     assert "--now-unix" in verifier
 
 
-def test_retired_ipns_kind_and_flag_are_rejected(tmp_path: Path, capsys) -> None:
+def test_unknown_kind_and_flag_are_rejected(tmp_path: Path, capsys) -> None:
     assert (
         MODULE.main(
             [
@@ -187,7 +184,7 @@ def test_retired_ipns_kind_and_flag_are_rejected(tmp_path: Path, capsys) -> None
                 str(tmp_path / "evidence-kind"),
                 *topology_args(tmp_path),
                 "--require-kind",
-                "ipfs_ipns_e2e",
+                "unknown_e2e",
                 "--dry-run",
             ]
         )
@@ -195,7 +192,7 @@ def test_retired_ipns_kind_and_flag_are_rejected(tmp_path: Path, capsys) -> None
     )
     assert "unknown required evidence kind" in capsys.readouterr().err
 
-    retired = write_payload(tmp_path / "retired-ipns.json")
+    unknown = write_payload(tmp_path / "unknown-e2e.json")
     assert (
         MODULE.main(
             [
@@ -204,8 +201,8 @@ def test_retired_ipns_kind_and_flag_are_rejected(tmp_path: Path, capsys) -> None
                 *topology_args(tmp_path),
                 "--require-kind",
                 "publication_e2e",
-                "--ipfs-ipns-e2e-evidence",
-                str(retired),
+                "--unknown-e2e-evidence",
+                str(unknown),
                 "--dry-run",
             ]
         )
@@ -277,7 +274,6 @@ def test_plan_json_nested_shapes_are_validated(tmp_path: Path) -> None:
     rendered["thresholds"] = {
         "max_evidence_age_secs": -1,
         "max_route_latency_ms": 0,
-        "max_pin_lag_secs": False,
         "max_head_age_secs": "soon",
         "min_blocks": 0,
         "min_payload_kinds": "many",
@@ -348,10 +344,6 @@ def test_plan_json_nested_shapes_are_validated(tmp_path: Path) -> None:
     )
     assert (
         "Governance DAG rollout runner plan thresholds.max_route_latency_ms must be a positive integer"
-        in diagnostics
-    )
-    assert (
-        "Governance DAG rollout runner plan thresholds.max_pin_lag_secs must be a positive integer"
         in diagnostics
     )
     assert (

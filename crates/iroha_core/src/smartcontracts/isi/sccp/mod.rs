@@ -60,7 +60,9 @@ pub(crate) mod risk;
 mod rotation;
 pub mod self_claim;
 pub mod settle;
+pub(crate) mod solana_limits;
 pub mod store;
+pub mod token_registration;
 pub mod verifier_budget;
 pub mod voids;
 pub mod witness;
@@ -84,7 +86,7 @@ use iroha_data_model::{
         sccp::{
             AcceptSccpPausePanelSeatV1, AdvanceSccpLightClientV1, EndorseSccpFastPauseV1,
             FundSccpReconciliationV1, InitializeSccpV1, ProveSccpForgedMintV1, ProveSccpRotationV1,
-            RecordSccpMessage, ReportSccpLightClientEquivocationV1, SettleSccpV1,
+            RecordSccpMessage, RegisterSccpTokenV1, ReportSccpLightClientEquivocationV1, SettleSccpV1,
             SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1, SubmitSccpOutboundVoidV1,
         },
     },
@@ -102,6 +104,7 @@ pub fn is_sccp_instruction(instruction: &dyn Instruction) -> bool {
         || any.is::<EndorseSccpFastPauseV1>()
         || any.is::<iroha_data_model::isi::chain::Keepalive>()
         || any.is::<RecordSccpMessage>()
+        || any.is::<RegisterSccpTokenV1>()
         || any.is::<FundSccpReconciliationV1>()
         || any.is::<ProveSccpRotationV1>()
         || any.is::<SubmitSccpInboundMessageV1>()
@@ -156,6 +159,7 @@ delegate_value_execute! {
 }
 
 delegate_execute! {
+    RegisterSccpTokenV1 => token_registration::execute,
     iroha_data_model::isi::chain::Keepalive => keepalive::execute,
     InitializeSccpV1 => init::execute_initialize,
     AcceptSccpPausePanelSeatV1 => fast_pause::execute_accept,

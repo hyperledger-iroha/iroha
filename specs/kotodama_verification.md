@@ -16,6 +16,11 @@ or a `#[verified]` function is *specified*.
 `koto build` discharges every obligation of a specified unit and fails when one is refuted, unknown
 or unsupported. There is no flag that builds a specified unit without proving it.
 
+Test builds check the full typed source before generating the harness, including
+private helpers in a unit with no deployable entrypoint. This applies to the
+ordinary, runtime lifecycle and paired AXT profiles. When a test build also
+produces a runtime image, entry coverage and bytecode checks use that image.
+
 Verification happens on the developer's machine and in CI. Nodes, the IVM, artifacts and consensus
 are unchanged: a specified unit compiles to exactly the bytes it would compile to without its
 specification, except that a public `requires` clause compiles to the runtime check it names.

@@ -403,23 +403,15 @@ def test_release_requires_both_native_cli_help_commands():
         assert not suite.filters
 
 
-def test_windows_kubo_step_authenticates_archive_and_requires_both_real_runs():
-    workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
-    step = workflow.split("- name: Check real Kubo publication", 1)[1].split("- name:", 1)[0]
-    assert "if: matrix.group == 'sorafs'" in step
-    assert re.search(r"KUBO_WINDOWS_AMD64_SHA256: [0-9a-f]{64}\n", step)
-    assert step.index("sha256sum --check --strict") < step.index("python -m zipfile -e")
-    assert 'SORAFS_RUN_KUBO_INTEGRATION: "1"' in step
-    assert "export SORAFS_KUBO_BIN=" in step
-    assert "--ignored --exact --test-threads=1" in step
-    kubo = {
-        name
-        for suite in runner.GROUPS["sorafs"]
-        for name in suite.allowed_ignores
-        if "::real_kubo_publication_" in name
-    }
-    assert len(kubo) == 2 and all(name in step for name in kubo)
-    assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in step
+def test_sorafs_node_requires_the_governance_publication_and_archive_tests():
+    node, = (s for s in runner.GROUPS["sorafs"] if (s.package, s.target) == ("sorafs_node", ("--lib",)))
+    for name, count in (
+        ("publication_signed_head_restart_and_tamper_lane", 1),
+        ("block_prefix_archive_store_", 2),
+        ("pruned_prefix_archives_resume_and_fail_closed_across_restarts", 1),
+    ):
+        assert node.minimum[name] == count
+        assert not any(name in ignored for ignored in node.allowed_ignores)
 
 
 def test_cargo_selection_uses_existing_targets_and_features():

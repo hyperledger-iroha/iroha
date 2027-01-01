@@ -234,14 +234,14 @@ fn original_seal_matches_independent_projection_and_rechecks_the_retained_cut() 
         let limit = budget.limit_bytes();
         budget.set_limit_bytes(held);
         assert!(matches!(
-            block.seal_original_execution(),
+            block.seal_original_execution(|_| ()),
             Err(OriginalSealError::Journal(CutError::Deferred(_)))
         ));
         assert!(block.world_cut_capture.is_none());
         assert_eq!(budget.reserved_bytes(), held);
         budget.set_limit_bytes(limit);
 
-        assert_eq!(block.seal_original_execution().unwrap(), expected);
+        assert_eq!(block.seal_original_execution(|_| ()).unwrap().0, expected);
         let capture = block.world_cut_capture.as_ref().unwrap();
         assert_eq!(capture.entries, independent.entries);
         assert_eq!(capture.root, independent.root);
@@ -254,7 +254,7 @@ fn original_seal_matches_independent_projection_and_rechecks_the_retained_cut() 
         };
         assert_eq!(rows(capture), rows(&independent));
         let original = capture.rows.as_slice().as_ptr();
-        assert_eq!(block.seal_original_execution().unwrap(), expected);
+        assert_eq!(block.seal_original_execution(|_| ()).unwrap().0, expected);
         assert_eq!(
             block
                 .world_cut_capture
@@ -269,7 +269,7 @@ fn original_seal_matches_independent_projection_and_rechecks_the_retained_cut() 
         // A stale count or a changed overlay must never be accepted on retry.
         block.world_cut_capture.as_mut().unwrap().entries ^= 1;
         assert!(matches!(
-            block.seal_original_execution(),
+            block.seal_original_execution(|_| ()),
             Err(OriginalSealError::Journal(CutError::Invalid(_)))
         ));
         block.world_cut_capture.as_mut().unwrap().entries ^= 1;
@@ -278,10 +278,135 @@ fn original_seal_matches_independent_projection_and_rechecks_the_retained_cut() 
             .smart_contract_state
             .insert(key("app/new"), vec![4]);
         assert!(matches!(
-            block.seal_original_execution(),
+            block.seal_original_execution(|_| ()),
             Err(OriginalSealError::Journal(CutError::Invalid(_)))
         ));
     }
+}
+
+/// Emit enough events for the workers and one ordinary World write.
+fn emit(block: &mut StateBlock<'_>, events: u64) {
+    use iroha_data_model::events::{
+        EventBox,
+        time::{TimeEvent, TimeInterval},
+    };
+    block
+        .world
+        .smart_contract_state
+        .insert(key("app/row"), vec![1]);
+    block
+        .world
+        .external_event_buf
+        .extend((0..events).map(|since_ms| {
+            EventBox::Time(TimeEvent::new(TimeInterval {
+                since_ms,
+                length_ms: 1,
+            }))
+        }));
+}
+
+fn overlap_fixture(workers: usize) -> crate::state::State {
+    // No other fixture shares this budget, so its balance can be compared.
+    let pool = AllocationBudget::new(usize::MAX);
+    let mut state = crate::state::State::new_for_testing(
+        World::try_with_execution_budget([], [], [], &pool).unwrap(),
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    state.edit_pipeline_for_testing(|pipeline| pipeline.workers = workers);
+    state
+}
+
+fn overlap_header(height: u64) -> iroha_data_model::block::BlockHeader {
+    let height = std::num::NonZeroU64::new(height).unwrap();
+    iroha_data_model::block::BlockHeader::new(height, None, None, 5, 0)
+}
+
+/// The check runs once, on the State thread. It precedes the retained cut only
+/// in an ordinary block without a codec scope, and never changes the result.
+#[test]
+fn output_check_overlaps_only_an_ordinary_unmetered_seal() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let caller = std::thread::current().id();
+    let run = |workers: usize, height: u64, metered: bool| {
+        let state = overlap_fixture(workers);
+        let mut block = state.block(overlap_header(height));
+        emit(&mut block, if metered { 0 } else { 2049 });
+        let expected = block.seal_state_transition().unwrap();
+        let checks = std::cell::Cell::new(0);
+        let mut seal = || {
+            block
+                .seal_original_execution(|overlay| {
+                    checks.set(checks.get() + 1);
+                    (
+                        std::thread::current().id(),
+                        overlay.world_cut_capture.is_none(),
+                    )
+                })
+                .unwrap()
+        };
+        let (transition, (thread, early)) = if metered {
+            let mut work = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+            let limits = EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: usize::MAX,
+                max_depth: 256,
+            };
+            with_cumulative_encode_work(&mut work, || {
+                with_bounded_encode_work(limits, || Ok(seal()))
+            })
+            .unwrap()
+            .unwrap()
+        } else {
+            seal()
+        };
+        assert_eq!(transition, expected);
+        assert_eq!(thread, caller);
+        assert_eq!(checks.get(), 1);
+        assert_eq!(early, height > 1 && !metered);
+        assert!(block.world_cut_capture.is_some());
+        transition
+    };
+    for (height, metered) in [(2, false), (2, true), (1, false)] {
+        assert_eq!(run(1, height, metered), run(2, height, metered));
+    }
+}
+
+/// An error of the seal is returned before the verdict of the check, which was
+/// already known. A worker's panic keeps no cut, so the same overlay can retry.
+#[test]
+fn original_seal_precedes_the_check_and_an_interrupted_seal_keeps_no_cut() {
+    use crate::sumeragi::commitment::EVENT_WORKER_FAULT;
+
+    let state = overlap_fixture(2);
+    let budget = state.ivm_execution_budget();
+    let mut block = state.block(overlap_header(2));
+    emit(&mut block, 2049);
+    let expected = block.seal_state_transition().unwrap();
+    let held = budget.reserved_bytes();
+    let pool = state.pipeline_parallelism().pool().unwrap();
+    pool.broadcast(|_| EVENT_WORKER_FAULT.set(true));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block.seal_original_execution(|_| ())
+    }));
+    pool.broadcast(|_| EVENT_WORKER_FAULT.set(false));
+    assert!(outcome.is_err());
+    assert!(block.world_cut_capture.is_none());
+    assert_eq!(budget.reserved_bytes(), held);
+
+    let refused = |_: &StateBlock<'_>| Err::<(), _>("output");
+    assert_eq!(
+        block.seal_original_execution(refused).unwrap(),
+        (expected, Err("output"))
+    );
+    block.world_cut_capture.as_mut().unwrap().entries ^= 1;
+    assert!(matches!(
+        block.seal_original_execution(refused),
+        Err(OriginalSealError::Journal(CutError::Invalid(_)))
+    ));
 }
 
 #[test]
@@ -327,7 +452,7 @@ fn original_seal_preserves_both_metered_projection_charges() {
                     );
                     Ok(transition)
                 } else {
-                    Ok(block.seal_original_execution().unwrap())
+                    Ok(block.seal_original_execution(|_| ()).unwrap().0)
                 }
             })
         })

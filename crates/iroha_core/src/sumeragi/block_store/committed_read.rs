@@ -63,21 +63,7 @@ impl CommittedRead {
                     Ok(decoded) => self.phase = Phase::Decoded(decoded),
                     Err((job, error)) => {
                         self.phase = Phase::Certificate(job);
-                        return Err(match error {
-                            CertificateReadError::Admission(error) => {
-                                super::super::storage_attempt::byte(error)
-                            }
-                            CertificateReadError::Decode(error) => {
-                                BodyReadError::from_decode(error).into_attempt()
-                            }
-                            CertificateReadError::Canonical(original) => {
-                                crate::execution_attempt::canonical_decode_attempt_error(
-                                    original,
-                                    |error| io::Error::new(io::ErrorKind::InvalidData, error),
-                                )
-                            }
-                            error => io::Error::new(io::ErrorKind::InvalidData, error).into(),
-                        });
+                        return Err(certificate_error(error));
                     }
                 },
                 Phase::Decoded(decoded) => {
@@ -139,18 +125,13 @@ impl CommittedRead {
         body_read::validate_decoded(source, decoded, &*self.crypto, self.root_scope)
             .map_err(BodyReadError::into_attempt)?;
         let header = &decoded.header;
-        if header.skipped_leaders.len() > source.config().committee.n() {
-            return Err(invalid("stored header exceeds the historical committee").into());
-        }
-        iroha_sumeragi::availability::verify_manifest(
-            source.instance(),
-            source.config(),
+        verify_table(
+            source,
             header,
             &decoded.availability,
             &self.budget,
             &*self.crypto,
-        )
-        .map_err(|error| invalid(format!("invalid committed availability: {error:?}")))?;
+        )?;
         // Bind the stored proposal to the certified header with the native chain hash. This
         // streams canonical bytes into the hasher; it retains no full payload or RS16 scratch.
         let payload_len = decoded
@@ -221,6 +202,41 @@ impl CommittedRead {
             }
         }
     }
+}
+/// Keep the original refusal of a certificate decode apart from corruption.
+pub(super) fn certificate_error(error: CertificateReadError) -> Attempt<io::Error> {
+    match error {
+        CertificateReadError::Admission(error) => super::super::storage_attempt::byte(error),
+        CertificateReadError::Decode(error) => BodyReadError::from_decode(error).into_attempt(),
+        CertificateReadError::Canonical(original) => {
+            crate::execution_attempt::canonical_decode_attempt_error(original, |error| {
+                io::Error::new(io::ErrorKind::InvalidData, error)
+            })
+        }
+        error => io::Error::new(io::ErrorKind::InvalidData, error).into(),
+    }
+}
+/// Verify the signed availability table of a header whose certificate made `source`.
+pub(super) fn verify_table(
+    source: &AvailabilitySource,
+    header: &BlockHeader,
+    availability: &iroha_sumeragi::availability::AvailabilityFrame,
+    budget: &AllocationBudget,
+    crypto: &dyn iroha_sumeragi::crypto::Crypto,
+) -> Result<(), Attempt<io::Error>> {
+    if header.skipped_leaders.len() > source.config().committee.n() {
+        return Err(invalid("stored header exceeds the historical committee").into());
+    }
+    iroha_sumeragi::availability::verify_manifest(
+        source.instance(),
+        source.config(),
+        header,
+        availability,
+        budget,
+        crypto,
+    )
+    .map_err(|error| invalid(format!("invalid committed availability: {error:?}")))?;
+    Ok(())
 }
 /// A claimed QC never supplies its own authority. Full verification precedes source construction.
 pub(super) fn certified_source(

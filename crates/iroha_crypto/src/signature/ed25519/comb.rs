@@ -51,9 +51,7 @@ fn comb_digits(scalar: &Scalar) -> [u16; 16] {
     })
 }
 
-/// C_j = [2^(16j)]P. Split the 16 columns into independent signed tables.
-/// A digit selects D(d) = sum_j (2*d_j - 1) C_j. Since D(!d) = -D(d),
-/// store only entries with the high bit clear, followed by C_15 once.
+/// Build the signed tables for C_j = [2^(16j)]P and append C_15 once.
 fn build_table(base: EdwardsPoint, widths: &[usize]) -> Option<Box<[EdwardsPoint]>> {
     let mut columns = [base; 16];
     for i in 1..16 {
@@ -66,6 +64,15 @@ fn build_table(base: EdwardsPoint, widths: &[usize]) -> Option<Box<[EdwardsPoint
     let size: usize = widths.iter().map(|width| 1 << (width - 1)).sum();
     let mut points = Vec::new();
     points.try_reserve_exact(size + 1).ok()?;
+    append_groups(&mut points, &columns, widths);
+    points.push(columns[15]);
+    Some(points.into_boxed_slice())
+}
+
+/// Append signed groups to pre-reserved storage. A digit selects
+/// D(d) = sum_j (2*d_j - 1) C_j. Since D(!d) = -D(d), store only
+/// entries with the high bit clear.
+fn append_groups(points: &mut Vec<EdwardsPoint>, columns: &[EdwardsPoint; 16], widths: &[usize]) {
     let mut rest = &columns[..];
     for &width in widths {
         let (group, next) = rest.split_at(width);
@@ -84,8 +91,14 @@ fn build_table(base: EdwardsPoint, widths: &[usize]) -> Option<Box<[EdwardsPoint
         }
     }
     debug_assert!(rest.is_empty());
-    points.push(columns[15]);
-    Some(points.into_boxed_slice())
+}
+
+/// The ordinary B table is also the low half of a folded run.
+fn base_table() -> Option<&'static [EdwardsPoint]> {
+    /// Allocate the low basepoint groups at most once across all workers.
+    static BASE: LazyLock<Option<Box<[EdwardsPoint]>>> =
+        LazyLock::new(|| build_table(ED25519_BASEPOINT_POINT, &[8, 8]));
+    BASE.as_deref()
 }
 
 #[inline]
@@ -105,13 +118,12 @@ pub(super) struct Comb {
 }
 
 impl Comb {
+    /// Construct the original compact key groups against the shared basepoint.
     pub(super) fn try_new(base: EdwardsPoint) -> Option<Self> {
         // Three smaller tables cost only 16+16+32 entries per public key.
         // The two wider tables for B are shared across all keys and threads.
-        static BASE: LazyLock<Option<Box<[EdwardsPoint]>>> =
-            LazyLock::new(|| build_table(ED25519_BASEPOINT_POINT, &[8, 8]));
         Some(Self {
-            base: BASE.as_deref()?,
+            base: base_table()?,
             key: build_table(base, &[5, 5, 6])?,
         })
     }
@@ -130,6 +142,99 @@ impl Comb {
             acc = add_digit(acc, &key[32..64], h[row] >> 10);
             acc = add_digit(acc, &base[..128], s[row]);
             acc = add_digit(acc, &base[128..256], s[row] >> 8);
+        }
+        acc
+    }
+}
+
+/// Double eight times using Dalek's three-doubling cofactor operation.
+/// This shifts a precomputation column only. The final equation is uncofactored.
+#[inline]
+fn shift_eight(point: EdwardsPoint) -> EdwardsPoint {
+    let point = point.mul_by_cofactor().mul_by_cofactor();
+    let point = point + point;
+    point + point
+}
+
+/// Add one signed row split into two independent eight-column groups.
+#[inline]
+fn add_row(acc: EdwardsPoint, table: &[EdwardsPoint], digit: u16) -> EdwardsPoint {
+    let acc = add_digit(acc, &table[..128], digit);
+    add_digit(acc, &table[128..256], digit >> 8)
+}
+
+/// Temporary verification tables for a run of one public key. These never
+/// enter the individual verifier's retained table cache or directory.
+pub(super) enum RunComb {
+    /// Keep the smaller setup cost for short runs.
+    Compact(Comb),
+    /// One key table with two halves, and two shared basepoint tables.
+    Folded {
+        /// Low and shifted groups of -A followed by the first accumulator.
+        key: Box<[EdwardsPoint]>,
+        /// Low groups of B, also used by the individual verifier.
+        base: &'static [EdwardsPoint],
+        /// Groups of [256]B, common to all folded runs.
+        shifted: &'static [EdwardsPoint],
+    },
+}
+
+impl RunComb {
+    /// Reserve one key table. At 64 inputs the extra 448 table entries cost
+    /// seven additions per input against 26 saved in the evaluation loop.
+    pub(super) fn try_new(negative_key: EdwardsPoint, count: usize) -> Option<Self> {
+        /// Only folded runs need this second process-wide basepoint table.
+        static SHIFTED: LazyLock<Option<Box<[EdwardsPoint]>>> =
+            LazyLock::new(|| build_table(shift_eight(ED25519_BASEPOINT_POINT), &[8, 8]));
+        if count < 64 {
+            return Comb::try_new(negative_key).map(Self::Compact);
+        }
+        let base = base_table()?;
+        let shifted = SHIFTED.as_deref()?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(513).ok()?;
+        // Interleave the two ladders so each of the 31 eight-bit shifts is
+        // computed only once. The same digit transpose serves both shapes.
+        let mut low = [negative_key; 16];
+        let mut high = [negative_key; 16];
+        high[0] = shift_eight(negative_key);
+        for i in 1..16 {
+            low[i] = shift_eight(high[i - 1]);
+            high[i] = shift_eight(low[i]);
+        }
+        append_groups(&mut key, &low, &[8, 8]);
+        append_groups(&mut key, &high, &[8, 8]);
+        // Each scalar's signed digits subtract 2^256. The top shifted
+        // column has weight 2^248. Double the combined correction once
+        // here and seven more times between the eight rows.
+        let correction = high[15] + shifted[256];
+        key.push(correction + correction);
+        Some(Self::Folded {
+            key: key.into_boxed_slice(),
+            base,
+            shifted,
+        })
+    }
+
+    /// Evaluate the same public verification equation with independent
+    /// scalars per signature. Row r+8 contributes 256 times row r's weight,
+    /// so the shifted table lets both rows use the same doubling.
+    pub(super) fn double_scalar(&self, h: &Scalar, s: &Scalar) -> EdwardsPoint {
+        let (key, base, shifted) = match self {
+            Self::Compact(comb) => return comb.double_scalar(h, s),
+            Self::Folded { key, base, shifted } => (key, *base, *shifted),
+        };
+        let h = comb_digits(h);
+        let s = comb_digits(s);
+        let mut acc = key[512];
+        for row in (0..8).rev() {
+            if row != 7 {
+                acc = acc + acc;
+            }
+            acc = add_row(acc, &key[..256], h[row]);
+            acc = add_row(acc, &key[256..512], h[row + 8]);
+            acc = add_row(acc, base, s[row]);
+            acc = add_row(acc, shifted, s[row + 8]);
         }
         acc
     }
@@ -432,10 +537,18 @@ mod tests {
         assert!(!matches(&key, &point, &Scalar::ONE, &Scalar::ZERO, &r));
     }
 
+    /// Both run shapes must evaluate exactly the same point as direct multiplication.
     #[test]
     fn signed_combs_match_dalek_at_scalar_boundaries_and_randomly() {
         let point = ED25519_BASEPOINT_POINT * Scalar::from(12345_u64);
-        let comb = Comb::try_new(-point).unwrap();
+        let compact = RunComb::try_new(-point, 63).unwrap();
+        let folded = RunComb::try_new(-point, 64).unwrap();
+        assert!(matches!(&compact, RunComb::Compact(_)));
+        assert!(matches!(&folded, RunComb::Folded { .. }));
+        crate::test_allocations::with_allocation_failure(
+            std::mem::size_of::<[EdwardsPoint; 513]>(),
+            || assert!(RunComb::try_new(-point, 64).is_none()),
+        );
         let mut scalars = vec![Scalar::ZERO, Scalar::ONE, -Scalar::ONE, Scalar::from(2u8)];
         for bit in 0..253 {
             let mut bytes = [0; 32];
@@ -449,10 +562,9 @@ mod tests {
             scalars.push(Scalar::from_bytes_mod_order_wide(&wide));
         }
         for (h, s) in scalars.iter().zip(scalars.iter().rev()) {
-            assert_eq!(
-                comb.double_scalar(h, s),
-                EdwardsPoint::vartime_double_scalar_mul_basepoint(h, &-point, s)
-            );
+            let expected = EdwardsPoint::vartime_double_scalar_mul_basepoint(h, &-point, s);
+            assert_eq!(compact.double_scalar(h, s), expected);
+            assert_eq!(folded.double_scalar(h, s), expected);
         }
     }
 

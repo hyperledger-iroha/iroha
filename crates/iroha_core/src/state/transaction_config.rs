@@ -38,6 +38,11 @@ impl<'block, T> TransactionConfig<'block, T> {
         self.staged = Some(replacement);
     }
 
+    /// Whether application would replace the original value.
+    pub(super) const fn is_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
     pub(super) fn apply(self) {
         if let Some(staged) = self.staged {
             *self.original = *staged;
@@ -67,6 +72,18 @@ impl<T: Clone> DerefMut for TransactionConfig<'_, T> {
 pub(crate) enum ProofDedup<'block> {
     Direct(&'block mut crate::zk::DedupCache),
     Output(TransactionConfig<'block, crate::zk::DedupCache>),
+}
+
+#[cfg(feature = "zk-preverify")]
+impl ProofDedup<'_> {
+    /// Whether an output attempt waits to publish preverified proofs. A direct
+    /// caller edits the block cache itself, so nothing here can rule that out.
+    pub(super) const fn may_have_edits(&self) -> bool {
+        match self {
+            Self::Direct(_) => true,
+            Self::Output(cache) => cache.is_staged(),
+        }
+    }
 }
 
 #[cfg(feature = "zk-preverify")]

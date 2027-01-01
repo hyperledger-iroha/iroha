@@ -181,10 +181,18 @@ action-phase failures return nothing (§5.3.5 "Bounce flags").
 `raw_reserve` mode 2 retains
 the minter's funded `MINTER_FLOOR` and prior balance within the admitted step budget;
 buckets reserve the greater of `BUCKET_FLOOR` and their prior balance. Quotes
-include seven days of storage grace. Maximum custody is prepaid for 100 years
-at current prices: minter 2,380 cells/790,000 bits, bucket 1,080 cells/83,000 bits,
-wallet 1,080 cells/86,000 bits. All three graphs include the full 512-entry
-capacity; native tests enforce both upper bounds and at most 5% headroom.
+include seven days of storage grace. The minter prepays 100 years of its maximum
+custody, 2,380 cells/790,000 bits with all 512 operations; a native test enforces
+that bound with at most 5% headroom. A bucket and a wallet hold a receipt for a
+few blocks, so they reserve for the receipts they hold and not for the capacity
+of 512: `BUCKET_FLOOR` is 100 years of 28 cells/10,400 bits and the wallet's floor
+five years of 40 cells/13,400 bits, plus 2 cells/154 bits for each receipt. Every
+dispatch carries the floor of its own receipt, and the destination checks the
+floor of the state it will leave before the effect, so overlapping operations at
+one destination stay funded. Native tests cover one receipt to 512, spread and
+consecutive keys, and 20 receipts in flight at one bucket and one wallet. A
+bucket keeps the long period because its flags prevent replay. A wallet does not
+need it: the minter never repeats a mint whose receipt is missing.
 Capacity is checked before effects, with no eviction or unbounded retry map.
 A mid-flight price change can require a newly funded retry, preserving the
 operation and receipt across failed deliveries.

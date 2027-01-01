@@ -45,7 +45,8 @@ pub use global_foundation::{
     citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter,
     local_time_ironwood_genesis_v1, npos_election_genesis_parameter_v1,
     private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
-    sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+    sccp_genesis_parameter_v1, sccp_solana_citizen_referenda_genesis_parameter_v1,
+    sccp_solana_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
 };
 mod ironwood_signing_keys;
 pub(crate) mod ivm_c10;
@@ -969,11 +970,13 @@ impl ReleaseCatalog {
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::SCCP_RISK.module
+                || addition.module == additions::SCCP_TOKEN_REGISTRATION.module
                 || addition.module == additions::PARLIAMENT_ECONOMICS.module
                 || addition.module == additions::KAIGI_SESSIONS.module
                 || addition.module == additions::NPOS_ELECTION.module
                 || addition.module == additions::INROU_WATERMARKS.module
                 || addition.module == additions::APPLICATION_POLLS.module
+                || addition.module == additions::MLDSA_APPLICATION_POLLS.module
                 || addition.module == additions::STAKING_COMMISSION.module
                 || addition.module == additions::PRIVATE_FEE_CUSTODY.module
                 || addition.module == additions::PRIVATE_SPONSORSHIP.module
@@ -1075,6 +1078,7 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::APPLICATION_POLLS)?;
+        catalog.compile_single_rebind(additions::MLDSA_APPLICATION_POLLS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
         catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
@@ -1141,6 +1145,7 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::APPLICATION_POLLS)?;
+        catalog.compile_single_rebind(additions::MLDSA_APPLICATION_POLLS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
         catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
@@ -1840,6 +1845,8 @@ impl ReleaseCatalog {
             self.single_rebind_for(current, additions::INROU_WATERMARKS)?
         } else if module == additions::APPLICATION_POLLS.module {
             self.single_rebind_for(current, additions::APPLICATION_POLLS)?
+        } else if module == additions::MLDSA_APPLICATION_POLLS.module {
+            self.single_rebind_for(current, additions::MLDSA_APPLICATION_POLLS)?
         } else if module == additions::STAKING_COMMISSION.module {
             self.single_rebind_for(current, additions::STAKING_COMMISSION)?
         } else if module == additions::PRIVATE_SPONSORSHIP.module {
@@ -1966,7 +1973,9 @@ impl ReleaseCatalog {
             Some(additions::NPOS_ELECTION.rebinds[0])
         } else if module == additions::INROU_WATERMARKS.module {
             Some(additions::INROU_WATERMARKS.rebinds[0])
-        } else if module == additions::APPLICATION_POLLS.module {
+        } else if module == additions::APPLICATION_POLLS.module
+            || module == additions::MLDSA_APPLICATION_POLLS.module
+        {
             Some(additions::APPLICATION_POLLS.rebinds[0])
         } else if module == additions::STAKING_COMMISSION.module {
             Some(additions::STAKING_COMMISSION.rebinds[0])

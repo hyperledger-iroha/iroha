@@ -575,6 +575,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(sccp::ReportSccpLightClientEquivocationV1 => "iroha.instruction.v1::sccp::ReportSccpLightClientEquivocationV1"),
     built_in_wire_id!(crate::isi::sccp::FundSccpReconciliationV1 => "iroha.sccp.fund_reconciliation.v1", register, tolerant),
     built_in_wire_id!(crate::isi::sccp::ProveSccpRotationV1 => "iroha.sccp.prove_rotation.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::sccp::RegisterSccpTokenV1 => "iroha.sccp.register_token.v1", register, tolerant),
     built_in_wire_id!(confidential::PublishPedersenParams => "iroha.instruction.v1::confidential::PublishPedersenParams", register),
     built_in_wire_id!(confidential::SetPedersenParamsLifecycle => "iroha.instruction.v1::confidential::SetPedersenParamsLifecycle", register),
     built_in_wire_id!(confidential::PublishPoseidonParams => "iroha.instruction.v1::confidential::PublishPoseidonParams", register),

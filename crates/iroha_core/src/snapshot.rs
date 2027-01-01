@@ -2742,6 +2742,7 @@ enum CanonicalWsvPath {
 struct CanonicalWsvOverrides<'a> {
     external_event_buf: Option<&'a str>,
     axt_replay_ledger: Option<&'a str>,
+    axt_handle_budget_ledger: Option<&'a str>,
     smart_contract_state: Option<&'a str>,
     da_pin_indexes: [Option<&'a str>; 4],
 }
@@ -2951,6 +2952,7 @@ fn update_snapshot_wsv_object_hash<'a>(
             match member.key.as_str() {
                 "external_event_buf" => overrides.external_event_buf,
                 "axt_replay_ledger" => overrides.axt_replay_ledger,
+                "axt_handle_budget_ledger" => overrides.axt_handle_budget_ledger,
                 "smart_contract_state" => overrides.smart_contract_state,
                 "da_pin_intents_by_ticket" => overrides.da_pin_indexes[0],
                 "da_pin_intents_by_alias" => overrides.da_pin_indexes[1],
@@ -6024,11 +6026,12 @@ pub(crate) fn canonical_staged_state_snapshot_bytes(state_block: &StateBlock<'_>
         .and_then(json::Value::as_object_mut)
         .expect("staged state snapshot world must be an object");
     world.insert("external_event_buf".to_owned(), event_buffer);
+    let [replay, budgets] = state_block
+        .json_serialize_committed_axt_guards()
+        .map_or([None, None], |projection| projection.map(Some));
     for (field, projection) in [
-        (
-            "axt_replay_ledger",
-            state_block.json_serialize_committed_axt_replay_ledger(),
-        ),
+        ("axt_replay_ledger", replay),
+        ("axt_handle_budget_ledger", budgets),
         (
             "smart_contract_state",
             state_block.json_serialize_committed_smart_contract_state(),
@@ -6076,14 +6079,15 @@ pub(crate) fn canonical_staged_state_snapshot_hash(
     serialize_staged_state_snapshot(state_block, &mut snapshot_json);
     let mut external_event_buf = String::new();
     state_block.json_serialize_committed_external_event_buffer(&mut external_event_buf);
-    let axt_replay_ledger = state_block.json_serialize_committed_axt_replay_ledger();
+    let axt_guards = state_block.json_serialize_committed_axt_guards();
     let smart_contract_state = state_block.json_serialize_committed_smart_contract_state();
     let da_pin_indexes = state_block.json_serialize_committed_da_pin_indexes();
     canonical_snapshot_wsv_hash_with_overrides(
         snapshot_json.as_bytes(),
         CanonicalWsvOverrides {
             external_event_buf: Some(&external_event_buf),
-            axt_replay_ledger: axt_replay_ledger.as_deref(),
+            axt_replay_ledger: axt_guards.as_ref().map(|value| value[0].as_str()),
+            axt_handle_budget_ledger: axt_guards.as_ref().map(|value| value[1].as_str()),
             smart_contract_state: smart_contract_state.as_deref(),
             da_pin_indexes: da_pin_indexes.each_ref().map(|value| value.as_deref()),
         },

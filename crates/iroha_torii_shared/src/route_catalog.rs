@@ -2436,6 +2436,20 @@ pub mod data_availability {
         "/v1/da/manifests/{ticket}",
     )
     .with_feature_gate(FeatureGate::Feature("app_api"));
+    /// List the published fragments of one paid Taikai stream.
+    pub const TAIKAI_FRAGMENTS: RouteDescriptor = public_get(
+        "data_availability.taikai.fragment.list",
+        "/v1/taikai/streams/{transaction}/fragments",
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI);
+    /// Read one retained shard of a published Taikai fragment.
+    pub const TAIKAI_SHARD: RouteDescriptor = public_get(
+        "data_availability.taikai.shard.read",
+        "/v1/taikai/streams/{transaction}/fragments/{sequence}/shards/{index}",
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI);
     /// List supported data-availability proof policies.
     pub const PROOF_POLICIES: RouteDescriptor = public_get(
         "data_availability.proof_policy.list",
@@ -2484,6 +2498,8 @@ pub mod data_availability {
         INGEST,
         INGEST_PARTS,
         MANIFEST,
+        TAIKAI_FRAGMENTS,
+        TAIKAI_SHARD,
         PROOF_POLICIES,
         COMMITMENTS,
         COMMITMENTS_PROVE,
@@ -5084,6 +5100,21 @@ pub mod sccp {
         public_get("sccp.committee.read", "/v1/sccp/committees/{generation}");
     /// Read every route with its escrow, stranded balance and revisions.
     pub const REGISTRY: RouteDescriptor = public_get("sccp.registry.read", "/v1/sccp/registry");
+    /// Read one paid SCCP token registration by asset definition ID.
+    pub const TOKEN: RouteDescriptor =
+        public_get("sccp.token.read", "/v1/sccp/tokens/{definition_id}");
+    /// Have the committee sign a Solana record or clock. The request changes no State.
+    pub const SOLANA_ATTESTATIONS: RouteDescriptor = RouteDescriptor::new(
+        "sccp.solana.attestations",
+        HttpMethod::Post,
+        "/v1/sccp/solana/attestations",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI)
+    .with_cors_options(true);
     /// Read effective forgery holds, quarantine and reconciliation accounting.
     pub const FORGERY_HOLD: RouteDescriptor =
         public_get("sccp.forgery_hold.read", "/v1/sccp/forgery-hold");
@@ -5173,6 +5204,8 @@ pub mod sccp {
         LIGHT_CLIENT_SETS,
         LIGHT_CLIENT_CHECKPOINTS,
         REGISTRY,
+        TOKEN,
+        SOLANA_ATTESTATIONS,
         FORGERY_HOLD,
         FAST_PAUSE,
         EVIDENCE_ANCHOR,

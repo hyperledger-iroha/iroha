@@ -362,7 +362,9 @@ example : let a : Anchor := ⟨1,[]⟩
 def rustRules : List (String × String) := [
   ("crashReplayRange", "let stored = blocks.height();
     for height in restored.max(GENESIS_HEIGHT).saturating_add(1)..=stored"),
-  ("crashReplayResult", r#"match self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay)? {
+  ("crashReplayPrepare", r#"let prepared = self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay);
+    self.retire_append_result();"#),
+  ("crashReplayResult", r#"match prepared? {
       Some(result) if result == qc.result => {}
       Some(_) => {
         return Err(PublicationError::Retryable(

@@ -62,6 +62,7 @@ def options(**changes):
         base_api_port=19080,
         base_p2p_port=12337,
         storage_budget_mb=1024,
+        validator_workers=5,
         preparation_lookahead=256,
         preparation_concurrency=8,
         preparation_ahead_ms=2000,
@@ -558,6 +559,62 @@ def test_lane_activation_commits_pings_until_the_instances_run(monkeypatch):
     assert pings == ["scaling-lane-activation-0", "scaling-lane-activation-1"]
 
 
+def test_capacity_readiness_rereads_every_peer_after_lazy_refresh(tmp_path, monkeypatch):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    slots = iter([0, 0, 11, 0, 11, 11, 11, 11])
+    ports = []
+    bounds = []
+
+    def fetch(endpoint, route, deadline, policy):
+        assert endpoint.host == "127.0.0.1" and route == "/metrics"
+        assert policy.metrics_body_bytes == 327680
+        ports.append(endpoint.port)
+        bounds.append(deadline)
+        return f"{gate.INPUT_SLOTS_METRIC} {next(slots)}\n".encode(), None
+
+    monkeypatch.setattr(gate.probe, "_fetch", fetch)
+    monkeypatch.setattr(gate.time, "sleep", lambda _: None)
+    net.wait_for_input_slots(options(metrics_body_bytes=327680), time.monotonic() + 5)
+    assert ports == list(range(17000, 17004)) * 2
+    assert len(set(bounds)) == 1
+
+
+@pytest.mark.parametrize("last", ["0", "12", "bad", "11\nsumeragi_global_work_input_slots 11"])
+def test_capacity_readiness_rejects_inconsistent_slots(tmp_path, monkeypatch, last):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    reads = []
+
+    def fetch(endpoint, *_):
+        reads.append(endpoint.port)
+        slots = last if endpoint.port == 17003 else "11"
+        return f"{gate.INPUT_SLOTS_METRIC} {slots}\n".encode(), None
+
+    monkeypatch.setattr(gate.probe, "_fetch", fetch)
+    monkeypatch.setattr(gate.time, "sleep", lambda _: None)
+    with pytest.raises(gate.GateError, match="input slots"):
+        net.wait_for_input_slots(options(), time.monotonic() + 5)
+    assert len(reads) == 4 * (gate.probe.MAX_METRICS_ATTEMPTS if last == "0" else 1)
+
+
+def test_capacity_readiness_cannot_extend_startup_or_accept_a_late_round(tmp_path, monkeypatch):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    clock = [0.0]
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gate.time, "monotonic_ns", lambda: int(clock[0] * NS))
+
+    def fetch(endpoint, *_):
+        clock[0] += 1.0
+        return f"{gate.INPUT_SLOTS_METRIC} 11\n".encode(), None
+
+    monkeypatch.setattr(gate.probe, "_fetch", fetch)
+    with pytest.raises(gate.GateError, match="input slots"):
+        net.wait_for_input_slots(options(), 4.0)
+    assert clock[0] == 4.0
+    with pytest.raises(gate.GateError, match="input slots"):
+        net.wait_for_input_slots(options(), 4.0)
+    assert clock[0] == 4.0
+
+
 def test_lane_activation_does_not_accept_late_readiness_or_submit_after_expiry(monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
@@ -635,6 +692,22 @@ def test_consensus_snapshots_use_the_generated_operator_and_each_original_endpoi
     assert reads == [(tmp_path / f"client{i}.toml", name) for name in ("lanes", "status") for i in range(4)]
 
 
+@pytest.mark.parametrize("cpus, workers", [(None, 1), (3, 1), (8, 2), (20, 5), (31, 7), (64, 8)])
+def test_validator_workers_are_shared_once_for_the_whole_plan(monkeypatch, cpus, workers):
+    monkeypatch.setattr(gate.os, "cpu_count", lambda: cpus)
+    plan = gate.resolve_options(gate.build_parser().parse_args([]))
+    assert plan.validator_workers == workers
+    record = gate.plan_record(plan, {}, {}, gate.evidence_budget(plan, gate.worker_static_files()))
+    monkeypatch.setattr(gate.os, "cpu_count", lambda: 12)
+    assert gate.options_from_plan(record).validator_workers == workers
+
+
+@pytest.mark.parametrize("workers", [True, 0, 9, 5.0, None])
+def test_invalid_validator_workers_are_rejected(workers):
+    with pytest.raises(ValueError, match="validator worker"):
+        gate.validate_options(options(validator_workers=workers))
+
+
 def test_gate_listens_only_on_probed_loopback_ports_with_original_handshake(tmp_path):
     net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
     net.net_dir.mkdir()
@@ -644,7 +717,7 @@ def test_gate_listens_only_on_probed_loopback_ports_with_original_handshake(tmp_
             '[network.soranet_handshake.pow]\ndifficulty = 7\n'
             f'[torii]\naddress = "{gate.soak.addr_literal("0.0.0.0", 17000 + index)}"\n'
         )
-    net.patch_configs(None, 4096)
+    net.configure_validators(options(storage_budget_mb=1))
     for index in range(net.validators):
         config = net.config(index).read_text()
         for section, port in (("network", 18000), ("torii", 17000)):
@@ -652,7 +725,9 @@ def test_gate_listens_only_on_probed_loopback_ports_with_original_handshake(tmp_
                 "127.0.0.1", port + index
             )
         assert '[network.soranet_handshake.pow]\ndifficulty = 7' in config
-        assert "local_budget_bytes = 4096" in config
+        assert f"local_budget_bytes = {gate.MIB}" in config
+        for key in ("scheduler_min_threads", "scheduler_max_threads", "rayon_global_threads", "workers"):
+            assert f"{key} = 5" in config
 
 
 def test_failed_operator_read_never_echoes_signing_inputs(tmp_path, monkeypatch):
@@ -691,11 +766,36 @@ def test_load_accounts_pass_the_seed_in_an_owner_only_file_and_remove_it(tmp_pat
     assert not seen["path"].exists()
 
 
+def test_run_requires_capacity_before_funding_within_the_original_startup(tmp_path, monkeypatch):
+    plan = options()
+    ledger = gate.evidence_budget(plan, gate.worker_static_files())
+    monkeypatch.setattr(gate.soak, "port_free", lambda _: True)
+    for method in ("generate", "configure_validators", "start"):
+        monkeypatch.setattr(gate.GateNetwork, method, lambda *args: None)
+    clock = [12.0]
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+
+    def ready(net, timeout_s, max_restarts):
+        assert timeout_s == 300 and max_restarts == 0
+        clock[0] += 180
+
+    def capacity(net, options, deadline):
+        assert options is plan and deadline - clock[0] == 120
+        raise gate.GateError("capacity unavailable")
+
+    monkeypatch.setattr(gate.soak, "wait_for_torii", ready)
+    monkeypatch.setattr(gate.GateNetwork, "wait_for_input_slots", capacity)
+    monkeypatch.setattr(gate.GateNetwork, "load_accounts", lambda *args: pytest.fail("premature funding"))
+    record = gate.run_one(tmp_path, plan, {}, tmp_path / "iroha3d", "0" * 64, ledger, 0, 1, "one_lane", "fixture")
+    assert record["status"] == "failed" and record["failure"] == "capacity unavailable"
+    assert record["global_ceiling"]["input_slots"] is None
+
+
 def test_run_does_not_hide_startup_retries_or_publish_timed_out_arguments(tmp_path, monkeypatch):
     plan = options()
     ledger = gate.evidence_budget(plan, gate.worker_static_files())
     monkeypatch.setattr(gate.soak, "port_free", lambda _: True)
-    for method in ("generate", "patch_configs", "start"):
+    for method in ("generate", "configure_validators", "start"):
         monkeypatch.setattr(gate.GateNetwork, method, lambda *args: None)
 
     def wait(net, timeout_s, max_restarts):
@@ -1423,9 +1523,22 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
             receipt[f"{prefix}_bytes"] = len(raw)
             receipt[f"{prefix}_sha256"] = hashlib.sha256(raw).hexdigest()
         record["load"] = {"invocation_id": invocation, "receipt": receipt, "exit_code": 0}
+        record["validator_workers"] = plan_options.validator_workers
         record["load_profile"] = plan_options.load_profile
         record["offered_load_tps"] = gate.decimal_text(rate)
         (directory / "run.json").write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize("workers", [4, None, 5.0])
+def test_analyze_rejects_changed_validator_workers(tmp_path, workers):
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
+    path = gate.run_directory(tmp_path, 1, "four_lane") / "run.json"
+    record = json.loads(path.read_text())
+    record["validator_workers"] = workers
+    path.write_text(json.dumps(record))
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert not verdict["criteria"]["runs_complete"]
 
 
 def test_analyze_recomputes_the_verdict_from_files(tmp_path, capsys):

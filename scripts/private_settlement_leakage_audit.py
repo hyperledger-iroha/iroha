@@ -1418,6 +1418,20 @@ SETTLEMENT_STATE_RAW_ONLY_TABLES = (
     "private_settlement_nullifiers",
     "private_settlement_aborts",
 )
+# The governed successor `iroha.private_settlement.padding.v1` installs one more table. Its
+# comparison is named before a campaign and requires all nine tables; the baseline still
+# requires exactly eight. Neither schema accepts the other's snapshots.
+SETTLEMENT_PADDING_TABLE = "private_settlement_padding"
+SETTLEMENT_STATE_BASELINE = "baseline-v1"
+SETTLEMENT_STATE_PADDING = "padding-v1"
+SETTLEMENT_STATE_SCHEMAS = {
+    SETTLEMENT_STATE_BASELINE: frozenset(
+        {*SETTLEMENT_STATE_SUBTREES, *SETTLEMENT_STATE_RAW_ONLY_TABLES}
+    ),
+    SETTLEMENT_STATE_PADDING: frozenset(
+        {*SETTLEMENT_STATE_SUBTREES, *SETTLEMENT_STATE_RAW_ONLY_TABLES, SETTLEMENT_PADDING_TABLE}
+    ),
+}
 _STR, _INT, _NULL, _BYTES = "str", "int", "null", "bytes"
 # `PRIVATE_SETTLEMENT_BLS_BYTES_V1` (`crates/iroha_data_model/src/nexus/private_settlement.rs`).
 PRIVATE_SETTLEMENT_BLS_BYTES = 96
@@ -1579,6 +1593,21 @@ _SETTLEMENT_ROW_SCHEMAS: dict[str, Any] = {
         "finalized_height": _INT,
     },
 }
+# `PrivateSettlementPaddingRevisionV1` (`nexus/private_settlement/padding.rs`).
+_PADDING_REVISION = {
+    "governance": {
+        "audit_policy_digest": _HASH,
+        "audit_key_epoch": _INT,
+        "lifecycle": {
+            "governance_revision": _INT,
+            "activation_height": _INT,
+            "retirement_height": _optional(_INT),
+        },
+        "governance_digest": _HASH,
+    },
+    "capsule_padding": {"padding": _STR, "value": _NULL},
+}
+_CAPSULE_PADDING_CLASSES = ("ki_b4", "ki_b16", "ki_b64", "ki_b256")
 _STAGED_LOCK_RECORDS = {
     "Bundle": {
         "barrier": {
@@ -1693,14 +1722,116 @@ def _settlement_row(
     return ("output",), signature
 
 
-def settlement_state_rows(world: Any, label: str) -> Counter[tuple[Any, ...]]:
-    """Role-aligned structural rows of the four settlement subtrees of one generation."""
+def _framed_key_payload(key: Any, path: str) -> bytes:
+    """The payload of one Norito-framed snapshot key with the compact-length layout."""
+
+    if not isinstance(key, str) or _STATE_KEY.fullmatch(key) is None:
+        raise AuditInputError(f"{path} has a non-canonical key")
+    raw = bytes.fromhex(key)
+    if (
+        len(raw) <= NORITO_HEADER_BYTES
+        or raw[:4] != NORITO_HEADER_MAGIC
+        or raw[NORITO_HEADER_BYTES - 1] != NORITO_COMPACT_LEN_FLAGS
+        or int.from_bytes(raw[23:31], "little") != len(raw) - NORITO_HEADER_BYTES
+    ):
+        raise AuditInputError(f"{path} key is not one framed Norito value")
+    return raw[NORITO_HEADER_BYTES:]
+
+
+def _padding_rows(world: dict[str, Any], label: str) -> Counter[tuple[Any, ...]]:
+    """Structural rows of the successor's class table, current and undo.
+
+    The class sets the size of every retained capsule and is public, so both sides must hold
+    the same class for the same revision of the same data space: class and revision belong to
+    the compared role. Everything else compares by structure, as in the other tables. Each cut
+    must hold revisions 1 through n of every pool in that cut and of no other pool, and an
+    undo value must equal the current row, because rows are never rewritten.
+    """
+
+    def sections(table: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        value = world[table]
+        if not isinstance(value, dict) or set(value) != {"blocks", "revert"}:
+            raise AuditInputError(f"{label} {table} does not hold exactly blocks and revert")
+        if any(not isinstance(value[section], dict) for section in value):
+            raise AuditInputError(f"{label} {table} holds a section that is not a map")
+        return value["blocks"], value["revert"]
+
+    pools, pool_reverts = sections("private_settlement_pools")
+    current, undo = sections(SETTLEMENT_PADDING_TABLE)
+    path = f"{label} {SETTLEMENT_PADDING_TABLE}"
+    dataspaces = {
+        _framed_key_payload(key, f"{label} private_settlement_pools"): value["route"]["dataspace_id"]
+        for key, value in pools.items()
+    }
+    absent_pools = {
+        _framed_key_payload(key, f"{label} private_settlement_pools")
+        for key, value in pool_reverts.items()
+        if value is None
+    }
+    identities: dict[str, tuple[bytes, int]] = {}
+    roles: dict[str, tuple[Any, ...]] = {}
+    rows: Counter[tuple[Any, ...]] = Counter()
+    for key, value in current.items():
+        payload = _framed_key_payload(key, path)
+        fields = [
+            payload[at : at + length] for at, length in _norito_fields(payload, 0, len(payload))
+        ]
+        if len(fields) != 2 or len(fields[1]) != 8:
+            raise AuditInputError(f"{path} key does not hold exactly a pool and a revision")
+        pool, revision = fields[0], int.from_bytes(fields[1], "little")
+        if pool not in dataspaces:
+            raise AuditInputError(f"{path} names a pool the snapshot does not hold")
+        signature: list[tuple[str, str, int]] = []
+        _state_signature(value, _PADDING_REVISION, f"{SETTLEMENT_PADDING_TABLE}.blocks", signature)
+        padding = value["capsule_padding"]["padding"]
+        if padding not in _CAPSULE_PADDING_CLASSES:
+            raise AuditInputError(f"{path} has an unknown capsule class")
+        if value["governance"]["lifecycle"]["governance_revision"] != revision:
+            raise AuditInputError(f"{path} row differs from the revision in its key")
+        identities[key] = (pool, revision)
+        roles[key] = ("padding", dataspaces[pool], revision, padding)
+        rows[(SETTLEMENT_PADDING_TABLE, "blocks", roles[key], len(key), tuple(signature))] += 1
+    for key, entry in undo.items():
+        if key not in roles:
+            raise AuditInputError(f"{path} reverts a key it does not hold")
+        if entry is None:
+            rows[(SETTLEMENT_PADDING_TABLE, "revert", ("absent", *roles[key]), len(key), ())] += 1
+        elif entry == {"value": current[key]}:
+            rows[(SETTLEMENT_PADDING_TABLE, "revert", roles[key], len(key), ())] += 1
+        else:
+            raise AuditInputError(f"{path} rewrites a retained revision")
+    prior_rows = {key for key in current if key not in undo or undo[key] is not None}
+    for cut, held, kept in (
+        ("current", set(dataspaces), set(current)),
+        ("undo", set(dataspaces) - absent_pools, prior_rows),
+    ):
+        revisions: dict[bytes, list[int]] = {pool: [] for pool in held}
+        for key in kept:
+            pool, revision = identities[key]
+            if pool not in revisions:
+                raise AuditInputError(f"{path} {cut} cut holds a revision without its pool")
+            revisions[pool].append(revision)
+        if any(sorted(found) != list(range(1, len(found) + 1)) or not found
+               for found in revisions.values()):
+            raise AuditInputError(f"{path} {cut} cut does not hold every revision of each pool")
+    return rows
+
+
+def settlement_state_rows(
+    world: Any, label: str, schema: str = SETTLEMENT_STATE_BASELINE
+) -> Counter[tuple[Any, ...]]:
+    """Role-aligned structural rows of the decoded settlement subtrees of one generation."""
 
     if not isinstance(world, dict):
         raise AuditInputError(f"{label} world is not an object")
+    if schema not in SETTLEMENT_STATE_SCHEMAS:
+        raise AuditInputError(f"unknown settlement state schema {schema!r}")
     tables = {key for key in world if key.startswith("private_settlement_")}
-    if tables != {*SETTLEMENT_STATE_SUBTREES, *SETTLEMENT_STATE_RAW_ONLY_TABLES}:
-        raise AuditInputError(f"{label} world does not hold exactly the eight settlement tables")
+    if tables != SETTLEMENT_STATE_SCHEMAS[schema]:
+        raise AuditInputError(
+            f"{label} world does not hold exactly the {len(SETTLEMENT_STATE_SCHEMAS[schema])} "
+            f"settlement tables of {schema}"
+        )
     rows: Counter[tuple[Any, ...]] = Counter()
     live: dict[str, dict[str, tuple[Any, ...]]] = {}
     deltas: dict[tuple[str, int], list[Any]] = {}
@@ -1772,6 +1903,9 @@ def settlement_state_rows(world: Any, label: str) -> Counter[tuple[Any, ...]]:
                 raise AuditInputError(f"{label} output row matches no unique delta position")
             role = ("output", reference["leg_ordinal"], positions.pop())
         rows[(subtree, section, role, len(key), tuple(signature))] += 1
+    if schema == SETTLEMENT_STATE_PADDING:
+        # Runs last: the pool rows it relies on were decoded above.
+        rows.update(_padding_rows(world, label))
     return rows
 
 
@@ -1793,11 +1927,14 @@ def _snapshot_generation_rows(
 
 
 def compare_settlement_state_structure(
-    left: dict[str, list[bytes]], right: dict[str, list[bytes]]
+    left: dict[str, list[bytes]],
+    right: dict[str, list[bytes]],
+    schema: str = SETTLEMENT_STATE_BASELINE,
 ) -> dict[str, Any]:
     """Decision 2(iii): compare the decoded settlement subtrees generation by generation.
 
-    Every validator must have at least one generation compared.
+    Every validator must have at least one generation compared, and every generation of both
+    sides must hold exactly the tables of the one predeclared `schema`.
     """
 
     def generations(documents: list[bytes], label: str) -> dict[int, Any]:
@@ -1838,9 +1975,11 @@ def compare_settlement_state_structure(
                 }
             )
         for height in sorted(set(left_generations) & set(right_generations)):
-            left_rows = settlement_state_rows(left_generations[height], f"left {peer} h{height}")
+            left_rows = settlement_state_rows(
+                left_generations[height], f"left {peer} h{height}", schema
+            )
             right_rows = settlement_state_rows(
-                right_generations[height], f"right {peer} h{height}"
+                right_generations[height], f"right {peer} h{height}", schema
             )
             compared_generations += 1
             compared_rows += sum(left_rows.values())
@@ -1876,6 +2015,7 @@ def compare_settlement_state_structure(
         mismatches.append({"part": "generations", "detail": "no snapshot generation was compared"})
     return {
         "passed": not mismatches,
+        "schema": schema,
         "generations_compared": compared_generations,
         "rows_compared": compared_rows,
         "mismatches": mismatches,
@@ -1902,7 +2042,9 @@ def _validate_structure_side(root: Path, side: str) -> None:
         ) from error
 
 
-def compare_paired_structure(left: Path, right: Path) -> dict[str, Any]:
+def compare_paired_structure(
+    left: Path, right: Path, settlement_schema: str = SETTLEMENT_STATE_BASELINE
+) -> dict[str, Any]:
     """Structural checks of one paired experiment, reported separately from the raw rule.
 
     The raw differential stays as `compare_capture_roots` reports it; these checks add the
@@ -1945,6 +2087,7 @@ def compare_paired_structure(left: Path, right: Path) -> dict[str, Any]:
     settlement = compare_settlement_state_structure(
         snapshots(left, left_inventories, "left"),
         snapshots(right, right_inventories, "right"),
+        settlement_schema,
     )
     carrier = compare_carrier_shape(
         left_rows.get((CARRIER_SHAPE_SURFACE, "carrier-shape.json")),
@@ -2134,6 +2277,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         type=Path,
         help="write the paired structural checks (requires the differential roots)",
     )
+    parser.add_argument(
+        "--settlement-schema",
+        choices=sorted(SETTLEMENT_STATE_SCHEMAS),
+        default=SETTLEMENT_STATE_BASELINE,
+        help="the settlement tables both sides must hold; declare it before the campaign",
+    )
     return parser.parse_args(argv)
 
 
@@ -2160,7 +2309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.differential_left is None or args.differential_right is None:
                 raise AuditInputError("structural checks require both differential roots")
             structure = compare_paired_structure(
-                args.differential_left, args.differential_right
+                args.differential_left, args.differential_right, args.settlement_schema
             )
             args.structure_output.write_text(
                 json.dumps(structure, indent=2, sort_keys=True) + "\n", encoding="utf-8"

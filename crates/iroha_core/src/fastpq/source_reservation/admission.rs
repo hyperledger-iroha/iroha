@@ -14,7 +14,7 @@ use iroha_data_model::parameter::{
 use super::ReservationError;
 use super::entry_bundle::{
     EntryBundleOwner, EntryBundleReservationError, EntryBundleReservationLedger,
-    EntryBundleReservationTransaction,
+    EntryBundleReservationTransaction, MeasuredEntryBundle,
 };
 use super::{ReservationContext, ReservationPolicy, SourceUsage};
 use crate::fastpq::FastpqSourceStatementBuildLimits;
@@ -108,6 +108,48 @@ impl PreparedSourceFragment<'_> {
     }
 }
 
+/// Frozen framing bounds. It measures entries but owns no capacity.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceEntryMeter(FastpqSourceStatementBuildLimits);
+
+impl SourceEntryMeter {
+    /// Frame one entry exactly as the ordered journal would before reserving it.
+    pub(crate) fn measure<'a>(
+        self,
+        hash: Hash,
+        bundle: impl IntoIterator<Item = &'a TransferTranscript>,
+    ) -> Result<MeasuredEntryBundle, EntryBundleReservationError> {
+        MeasuredEntryBundle::measure(hash, bundle, self.0)
+    }
+
+    /// Sum consecutive entries of the final archive, each with its own bundle.
+    ///
+    /// Only nonnegative checked sums and a maximum cross entry boundaries, so
+    /// disjoint ranges can be measured on any thread and added in any order.
+    /// `None` is a miss and not a verdict: an empty bundle, a refused frame, or
+    /// a codec scope of this thread that could observe the order.
+    pub(crate) fn total<'a>(
+        self,
+        entries: impl IntoIterator<Item = (&'a Hash, &'a Vec<TransferTranscript>)>,
+    ) -> Option<FastpqSourceLimitsV1> {
+        if !norito::core::unmetered_encode_root()
+            || norito::core::effective_decode_flags().is_some()
+            || norito::core::prepaid_validation_active()
+        {
+            return None;
+        }
+        let mut total = FastpqSourceLimitsV1::ZERO;
+        for (hash, bundle) in entries {
+            if bundle.is_empty() {
+                return None;
+            }
+            let measured = PreparedSourceQuota::final_entry_usage(*hash, bundle, self.0).ok()?;
+            total = total.checked_add_entries(measured).ok()?;
+        }
+        Some(total)
+    }
+}
+
 /// Canonical diagnostic used by actual execution owners after an intrinsic refusal.
 pub const SOURCE_INTRINSIC_REJECTION: &str = "FASTPQ source intrinsic limit exceeded";
 
@@ -174,6 +216,33 @@ impl SourceQuotaTransaction<'_> {
             return Err("FASTPQ fee admission requires an empty retained source entry".into());
         }
         Ok(())
+    }
+
+    /// Retain a run of fresh ordinary invocations with their complete measured
+    /// bundles inside this one rollback journal.
+    ///
+    /// Usage only grows, so no order of `entries` changes the total or whether
+    /// the run fits. Hash order keeps each lookup near the previous one.
+    ///
+    /// The run is one physical attempt. Any refusal fails the whole journal, so
+    /// its owner must drop it and execute the original inputs one by one.
+    pub(crate) fn retain_measured_entries<'m>(
+        &mut self,
+        entries: impl IntoIterator<Item = &'m MeasuredEntryBundle>,
+    ) -> Result<(), String> {
+        if self.failed {
+            return Err("FASTPQ source transaction was poisoned".into());
+        }
+        let result = match self.ordinary.as_mut() {
+            None => Err("FASTPQ source journal is unavailable".to_owned()),
+            Some(ordinary) => entries.into_iter().try_for_each(|entry| {
+                ordinary
+                    .retain_measured(entry)
+                    .map_err(|error| error.to_string())
+            }),
+        };
+        self.failed |= result.is_err();
+        result
     }
 
     /// Inspect the already retained invocation; diagnostic capture cannot mint E.
@@ -666,6 +735,83 @@ impl PreparedSourceQuota {
         })
     }
 
+    /// Remeasure one complete invocation, including all original private paths.
+    fn final_entry_usage(
+        hash: Hash,
+        bundle: &[TransferTranscript],
+        limits: FastpqSourceStatementBuildLimits,
+    ) -> Result<FastpqSourceLimitsV1, String> {
+        use crate::fastpq::source_prefix_lengths::entry::measure_fastpq_source_entry_frame_usage;
+
+        let measured = measure_fastpq_source_entry_frame_usage(hash, bundle, limits)
+            .map_err(|error| error.to_string())?;
+        Ok(FastpqSourceLimitsV1 {
+            max_executed_entries: 1,
+            max_transcripts: measured
+                .transcripts
+                .try_into()
+                .map_err(|_| "final FASTPQ T exceeds u32")?,
+            max_deltas: measured
+                .deltas
+                .try_into()
+                .map_err(|_| "final FASTPQ D exceeds u32")?,
+            max_input_transcript_bytes: measured
+                .input_transcript_bytes
+                .try_into()
+                .map_err(|_| "final FASTPQ I exceeds u64")?,
+            max_statement_bytes: measured
+                .max_statement_bytes
+                .try_into()
+                .map_err(|_| "final FASTPQ M exceeds u64")?,
+            max_total_statement_bytes: measured
+                .total_statement_bytes
+                .try_into()
+                .map_err(|_| "final FASTPQ S exceeds u64")?,
+        })
+    }
+
+    /// Borrow only the block framing bounds that the final archive is measured under.
+    pub(crate) fn final_meter(&self) -> Result<SourceEntryMeter, String> {
+        construction(self.profile.block).map(SourceEntryMeter)
+    }
+
+    /// Reconcile the producer's unique ordinary calls when each has a bundle.
+    /// All three indexes are in hash order. No error is selected in this order and
+    /// no journal is retained on a miss. The owner then replays in execution order.
+    ///
+    /// `measured` is the total that workers took from this same map with
+    /// `final_meter`. Without it the archive is measured here. Either total
+    /// counts only if it equals the usage that the original journal holds.
+    pub(crate) fn try_retain_dense_calls(
+        &self,
+        calls: &BTreeSet<Hash>,
+        transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
+        measured: Option<FastpqSourceLimitsV1>,
+    ) -> Option<SourceQuotaSeal> {
+        if calls.is_empty()
+            || calls.len() != transcripts.len()
+            || !norito::core::unmetered_encode_root()
+            || norito::core::effective_decode_flags().is_some()
+            || norito::core::prepaid_validation_active()
+            || self.native.entry_hashes().next().is_some()
+            || self.mandatory.entry_hashes().next().is_some()
+            || self.native.usage() != SourceUsage::ZERO
+            || self.mandatory.usage() != SourceUsage::ZERO
+        {
+            return None;
+        }
+        if !calls.iter().eq(transcripts.keys())
+            || !self.ordinary.entry_hashes().eq(calls.iter().copied())
+        {
+            return None;
+        }
+        let total = match measured {
+            Some(total) => total,
+            None => self.final_meter().ok()?.total(transcripts)?,
+        };
+        (usage(total) == self.ordinary.usage()).then(|| self.retain_reconciled())
+    }
+
     /// Remeasure the final original archive and compare all six owned dimensions.
     pub(crate) fn reconcile(
         &self,
@@ -690,32 +836,11 @@ impl PreparedSourceQuota {
             // empty bundle) can contribute at most one hit to the final count.
             let bundle = transcripts.get(&entry.entry_hash);
             matched_bundles += usize::from(bundle.is_some());
-            let measured = crate::fastpq::source_prefix_lengths::entry::measure_fastpq_source_entry_frame_usage(
-                entry.entry_hash, bundle.into_iter().flatten(), construction(self.profile.block)?,
-            ).map_err(|error| error.to_string())?;
-            let measured = FastpqSourceLimitsV1 {
-                max_executed_entries: 1,
-                max_transcripts: measured
-                    .transcripts
-                    .try_into()
-                    .map_err(|_| "final FASTPQ T exceeds u32")?,
-                max_deltas: measured
-                    .deltas
-                    .try_into()
-                    .map_err(|_| "final FASTPQ D exceeds u32")?,
-                max_input_transcript_bytes: measured
-                    .input_transcript_bytes
-                    .try_into()
-                    .map_err(|_| "final FASTPQ I exceeds u64")?,
-                max_statement_bytes: measured
-                    .max_statement_bytes
-                    .try_into()
-                    .map_err(|_| "final FASTPQ M exceeds u64")?,
-                max_total_statement_bytes: measured
-                    .total_statement_bytes
-                    .try_into()
-                    .map_err(|_| "final FASTPQ S exceeds u64")?,
-            };
+            let measured = Self::final_entry_usage(
+                entry.entry_hash,
+                bundle.map(Vec::as_slice).unwrap_or_default(),
+                construction(self.profile.block)?,
+            )?;
             match entry.execution_kind {
                 FastpqSourceExecutionKindV1::ExecutionCall => {
                     ordinary_usage = ordinary_usage.checked_add_entries(measured)?;
@@ -774,13 +899,18 @@ impl PreparedSourceQuota {
         transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
     ) -> Result<SourceQuotaSeal, String> {
         self.reconcile(entries, transcripts)?;
-        Ok(SourceQuotaSeal {
+        Ok(self.retain_reconciled())
+    }
+
+    /// Keep the exact live ledger identities only after all three pools match.
+    fn retain_reconciled(&self) -> SourceQuotaSeal {
+        SourceQuotaSeal {
             ordinary: self.ordinary.retain_commit_seal(),
             native: self.native.retain_commit_seal(),
             mandatory: self.mandatory.retain_commit_seal(),
             profile: self.profile,
             output: self.output,
-        })
+        }
     }
 
     /// Check original pools against the exact policies frozen before block effects.
@@ -818,6 +948,11 @@ impl PreparedSourceQuota {
             );
         }
         Ok(())
+    }
+
+    /// Borrow only the ordinary framing bounds for measurement on another thread.
+    pub(crate) fn ordinary_meter(&self) -> SourceEntryMeter {
+        SourceEntryMeter(self.ordinary.construction_limits())
     }
 
     /// Begin one ordinary physical fragment; dropping it restores exact usage.
@@ -862,6 +997,12 @@ impl PreparedSourceQuota {
     /// Exact committed ordinary usage, independent of the mandatory holdback.
     pub(crate) fn ordinary_usage(&self) -> SourceUsage {
         self.ordinary.usage()
+    }
+
+    #[cfg(test)]
+    /// Every committed ordinary identity with the usage charged to each and in total.
+    pub(crate) fn ordinary_facts(&self) -> (SourceUsage, Vec<(iroha_crypto::Hash, SourceUsage)>) {
+        (self.ordinary.usage(), self.ordinary.entry_usages())
     }
 
     #[cfg(test)]

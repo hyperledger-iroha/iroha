@@ -75,11 +75,26 @@ fn assert_nomination_deposit(
     Ok(())
 }
 
-/// Select a finite wall-clock unlock; eligibility still requires certified replacement
-/// and the complete authenticated evidence/slashing horizon.
-pub fn finite_release_deadline() -> Result<u64> {
+/// Length of one nominal epoch under the signed cadence. No release may be later
+/// than this span past the unbonding delay, which these networks sign as zero.
+pub fn nominal_epoch_ms(admin: &Client) -> Result<u64> {
+    EPOCH
+        .checked_mul(
+            admin
+                .client()
+                .query_single(FindParameters)?
+                .sumeragi()
+                .block_cadence_ms()
+                .get(),
+        )
+        .ok_or_else(|| eyre!("nominal epoch duration overflow"))
+}
+
+/// Select a wall-clock unlock in the middle of the admitted epoch; eligibility still
+/// requires certified replacement and the complete authenticated evidence/slashing horizon.
+pub fn finite_release_deadline(nominal_epoch_ms: u64) -> Result<u64> {
     let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-    now.checked_add(60_000)
+    now.checked_add(nominal_epoch_ms / 2)
         .ok_or_else(|| eyre!("disposable release timestamp overflow"))
 }
 
@@ -635,8 +650,6 @@ impl WithdrawalLifecycle {
             .observed_height
             .checked_add(1)
             .ok_or_else(|| eyre!("nomination lot height overflow"))?;
-        // The real-time release request has a one-epoch upper bound.
-        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let pending = PublicLaneUnbonding {
             request_id: Hash::new_from_chunks(&[
                 b"iroha:nomination-exit:v1",
@@ -644,9 +657,7 @@ impl WithdrawalLifecycle {
             ]),
             lots: [(first, amount.clone())].into(),
             amount: amount.clone(),
-            release_at_ms: now
-                .checked_add(self.nominal_epoch_ms / 2)
-                .ok_or_else(|| eyre!("delegated release time overflow"))?,
+            release_at_ms: finite_release_deadline(self.nominal_epoch_ms)?,
             slashable_through_height: self.pending.slashable_through_height,
             liability_release_height: self.pending.liability_release_height,
         };
@@ -1729,6 +1740,9 @@ pub async fn schedule_retained_withdrawal(
         npos.evidence_horizon_blocks == EPOCH * 2 && npos.slashing_delay_blocks == SLASHING_DELAY,
         "withdrawal must use the signed evidence and slashing horizons"
     );
+    let nominal_epoch_ms = EPOCH
+        .checked_mul(parameters.sumeragi().block_cadence_ms().get())
+        .ok_or_else(|| eyre!("nominal epoch duration overflow"))?;
     let bonded: u64 = if genesis_validator { 1_000 } else { 2_000 };
     let pending = PublicLaneUnbonding {
         request_id: Hash::new_from_chunks(&[
@@ -1741,7 +1755,7 @@ pub async fn schedule_retained_withdrawal(
         )]
         .into(),
         amount: bonded.into(),
-        release_at_ms: finite_release_deadline()?,
+        release_at_ms: finite_release_deadline(nominal_epoch_ms)?,
         slashable_through_height: return_preparation.last_height,
         liability_release_height: return_preparation
             .last_height
@@ -1766,9 +1780,7 @@ pub async fn schedule_retained_withdrawal(
         reserve_validator: reserve_validator.account.clone(),
         pending,
         bonded,
-        nominal_epoch_ms: EPOCH
-            .checked_mul(parameters.sumeragi().block_cadence_ms().get())
-            .ok_or_else(|| eyre!("nominal epoch duration overflow"))?,
+        nominal_epoch_ms,
         network_id: network.network_id(),
         retained_stake: Quantity::zero(),
         history,
@@ -1793,7 +1805,7 @@ pub async fn schedule_retained_withdrawal(
             },
         ))
         .await?;
-    lifecycle.pending.release_at_ms = finite_release_deadline()?;
+    lifecycle.pending.release_at_ms = finite_release_deadline(nominal_epoch_ms)?;
     let scheduled = submit_signed(
         &lifecycle.owner.client,
         SchedulePublicLaneUnbond {

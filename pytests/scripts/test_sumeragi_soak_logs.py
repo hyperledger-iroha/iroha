@@ -124,6 +124,35 @@ class ParsingTests(unittest.TestCase):
             with self.assertRaises(soak.AuditParseError, msg=bad):
                 soak.parse_signed(bad)
 
+    def test_reserved_proposal_occupies_the_proposal_slot_without_a_signature(self) -> None:
+        reserve = f"reserved_proposal:2:{h(1)}"
+        proposal = f"proposal:2:{h(1)}"
+        field = f"{reserve},prepare:2:{h(1)}:{h(2)},timeout:3:-"
+        text = (
+            f"{iso(T0)} DEBUG {soak.AUDIT_TARGET}: {soak.DURABLE_MESSAGE} instance={INSTANCE} "
+            f"key={KEY_A} height=5 epoch=1 signed={field}"
+        )
+        decoded = records([[durable_json(T0, 5, field)], [text]])
+        self.assertEqual(len(decoded), 2)
+        for record in decoded:
+            self.assertIsNone(record.signed.proposal)
+            self.assertEqual(record.signed.reserved_proposal, (2, h(1)))
+            self.assertEqual(record.signed.prepare, (2, h(1), h(2)))
+            self.assertEqual(record.signed.timeout, (3, None))
+        self.assertIsNone(soak.parse_signed(proposal).reserved_proposal)
+        for bad in (
+            f"{reserve},{reserve}",
+            f"{reserve},reserved_proposal:3:{h(2)}",
+            f"{reserve},{proposal}",
+            f"{proposal},{reserve}",
+            "reserved_proposal:2",
+            f"reserved_proposal:x:{h(1)}",
+            "reserved_proposal:2:ZZ",
+            f"{reserve}:extra",
+        ):
+            with self.assertRaises(soak.AuditParseError, msg=bad):
+                soak.parse_signed(bad)
+
     def test_json_and_text_formats_decode_the_same_event(self) -> None:
         json_line = applied_json(T0, 5, 0xB5)
         compact = (
@@ -251,6 +280,80 @@ class SignOnceTests(unittest.TestCase):
         ]
         lane = [durable_json(T0 + 1, 1, f"prepare:0:{h(7)}:{h(8)}", instance=LANE)]
         self.assertEqual(self.check([boot0 + lane, boot1]), [])
+
+    def test_reservation_survives_restart_and_signs_only_its_own_block(self) -> None:
+        reserve = f"reserved_proposal:0:{h(1)}"
+        signed = f"proposal:0:{h(1)}"
+        later = f"reserved_proposal:1:{h(2)}"
+        boots = [
+            [durable_json(T0, 5, reserve)],
+            [durable_json(T0 + 1, 5, reserve), durable_json(T0 + 2, 5, signed)],
+            [durable_json(T0 + 3, 5, signed), durable_json(T0 + 4, 5, later)],
+            [
+                durable_json(T0 + 5, 5, f"reserved_proposal:2:{h(3)}"),
+                durable_json(T0 + 6, 5, f"proposal:2:{h(3)}"),
+                durable_json(T0 + 7, 6, "-"),
+            ],
+        ]
+        self.assertEqual(self.check(boots), [])
+
+    def test_reservation_conflicts_are_not_double_signatures(self) -> None:
+        reserve = f"reserved_proposal:1:{h(1)}"
+        for other in (f"reserved_proposal:1:{h(2)}", f"proposal:1:{h(2)}"):
+            with self.subTest(other=other):
+                violations = self.check([[durable_json(T0, 5, reserve)], [durable_json(T0 + 1, 5, other)]])
+                self.assertEqual(kinds(violations), ["conflicting-proposal-reservation"])
+                self.assertEqual(violations[0].detail["blocks"], [h(1), h(2)])
+        # Even a signature that conflicts with a reservation counts as a signature.
+        violations = self.check(
+            [
+                [durable_json(T0, 5, reserve)],
+                [durable_json(T0 + 1, 5, f"proposal:1:{h(2)}")],
+                [durable_json(T0 + 2, 5, f"proposal:1:{h(1)}")],
+            ]
+        )
+        self.assertEqual(kinds(violations), ["conflicting-proposal-reservation", "double-proposal"])
+
+    def test_restart_cannot_forget_or_undo_a_proposal_choice(self) -> None:
+        reserve = f"reserved_proposal:2:{h(1)}"
+        signed = f"proposal:2:{h(1)}"
+        for before, after in (
+            (reserve, "-"),
+            (reserve, f"reserved_proposal:1:{h(2)}"),
+            (reserve, f"proposal:1:{h(1)}"),
+            (signed, reserve),
+            (signed, f"reserved_proposal:1:{h(2)}"),
+            (signed, f"reserved_proposal:2:{h(2)}"),
+        ):
+            with self.subTest(before=before, after=after):
+                violations = self.check([[durable_json(T0, 5, before)], [durable_json(T0 + 1, 5, after)]])
+                self.assertIn("record-regression", kinds(violations))
+                self.assertNotIn("double-proposal", kinds(violations))
+
+    def test_rollback_to_an_older_signed_view_keeps_the_latest_reservation(self) -> None:
+        violations = self.check(
+            [
+                [durable_json(T0, 5, f"proposal:0:{h(1)}")],
+                [durable_json(T0 + 1, 5, f"reserved_proposal:2:{h(2)}")],
+                [durable_json(T0 + 2, 5, f"reserved_proposal:0:{h(1)}")],
+                [durable_json(T0 + 3, 5, f"proposal:1:{h(3)}")],
+            ]
+        )
+        self.assertEqual(kinds(violations), ["record-regression", "record-regression"])
+        self.assertEqual([v.detail["boot"] for v in violations], [2, 3])
+        self.assertTrue(all(v.detail["before"] == [2, h(2)] for v in violations))
+
+    def test_reservation_is_scoped_to_the_key_instance_and_height(self) -> None:
+        other = f"reserved_proposal:0:{h(2)}"
+        boots = [
+            [durable_json(T0, 5, f"reserved_proposal:0:{h(1)}")],
+            [
+                durable_json(T0 + 1, 5, other, key=KEY_B),
+                durable_json(T0 + 2, 5, other, instance=LANE),
+                durable_json(T0 + 3, 6, other),
+            ],
+        ]
+        self.assertEqual(self.check(boots), [])
 
     def test_two_prepares_of_one_view_across_a_restart_are_a_double_sign(self) -> None:
         violations = self.check(

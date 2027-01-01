@@ -2,12 +2,13 @@
 //! custody and rejection paths without installing a privileged DA producer.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use blake3::hash as blake3_hash;
-use eyre::{Result, eyre};
+use eyre::{Result, WrapErr as _, eyre};
 use integration_tests::sandbox::{SerializedNetwork, start_network_async_or_skip};
 use iroha_config::parameters::actual::DaReplicationPolicy;
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, PublicKey, SignatureOf};
 use iroha_data_model::{
     Level,
+    asset::AssetId,
     block::consensus::NexusFeeSettlementV1,
     da::{
         ingest::{
@@ -24,6 +25,7 @@ use iroha_data_model::{
     isi::{Log, SetParameter},
     nexus::FeeDebitSource,
     parameter::Parameter,
+    query::asset::prelude::FindAssetById,
     sorafs::pin_registry::StorageClass,
     taikai::{
         TaikaiAvailabilityClass, TaikaiRenditionRouteV1, TaikaiRoutingManifestV1,
@@ -45,6 +47,7 @@ use reqwest::{Client, Response, StatusCode};
 use sorafs_car::taikai_publication::prepare_publication;
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -201,7 +204,7 @@ async fn resume_published_upload(
         ..upload
     };
     let refused = send(other, DaUploadAction::Begin).await?;
-    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(refused.status(), StatusCode::TOO_EARLY);
     assert!(
         refused
             .text()
@@ -591,9 +594,8 @@ async fn recover_from_peer(
     let missing = manifest
         .chunks
         .iter()
-        .filter(|chunk| chunk.role == ChunkRole::Data)
-        .nth(1)
-        .ok_or_else(|| eyre!("expected multiple data shards"))?
+        .rfind(|chunk| chunk.role == ChunkRole::Data)
+        .ok_or_else(|| eyre!("expected a data shard"))?
         .index;
     let mut withheld = false;
     let mut read_parity = false;
@@ -615,6 +617,32 @@ async fn recover_from_peer(
     Ok(())
 }
 
+/// Start the second peer with its own receipt key on its existing storage.
+async fn start_mirror(network: &Network, operator: &KeyPair) -> Result<()> {
+    let mut torii = toml::Table::new();
+    torii.insert(
+        "receipt_public_key".into(),
+        operator.public_key().to_string().into(),
+    );
+    torii.insert(
+        "receipt_private_key".into(),
+        ExposedPrivateKey(operator.private_key().clone())
+            .try_to_multihash_string()?
+            .into(),
+    );
+    let mut layer = toml::Table::new();
+    layer.insert("torii".into(), torii.into());
+    let mirror = &network.peers()[1];
+    let layers = network
+        .config_layers_for_peer(mirror)
+        .chain([Cow::Owned(layer)]);
+    tokio::time::timeout(
+        network.peer_startup_timeout(),
+        mirror.start_checked(layers, None),
+    )
+    .await?
+}
+
 async fn open_mirrored_stream(
     network: &Network,
 ) -> Result<(TaikaiStreamBindingV1, KeyPair, KeyPair)> {
@@ -629,31 +657,8 @@ async fn open_mirrored_stream(
     assert_ne!(first.public_key(), second.public_key());
     // Keep the paid opening and peer-relative storage. Change only the
     // secondary's receipt key, before either peer has accepted media.
-    let mut torii = toml::Table::new();
-    torii.insert(
-        "receipt_public_key".into(),
-        second.public_key().to_string().into(),
-    );
-    torii.insert(
-        "receipt_private_key".into(),
-        ExposedPrivateKey(second.private_key().clone())
-            .try_to_multihash_string()?
-            .into(),
-    );
-    let mut layer = toml::Table::new();
-    layer.insert("torii".into(), torii.into());
-    let timeout = network.peer_startup_timeout();
-    tokio::time::timeout(timeout, secondary.shutdown()).await?;
-    tokio::time::timeout(
-        timeout,
-        secondary.start_checked(
-            network
-                .config_layers_for_peer(secondary)
-                .chain([Cow::Owned(layer)]),
-            None,
-        ),
-    )
-    .await??;
+    tokio::time::timeout(network.peer_startup_timeout(), secondary.shutdown()).await?;
+    start_mirror(network, &second).await?;
     network.ensure_blocks(height).await?;
     assert_ne!(
         primary.kura_store_dir().canonicalize()?,
@@ -723,6 +728,517 @@ async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss(
     Ok(())
 }
 
+/// The replication policy of the publisher sample with shorter lease windows, so that the
+/// real finalized-time transitions fit a test run.
+fn sample_policy(hot: u64, cold: u64) -> Result<toml::Value> {
+    let settings: toml::Table =
+        include_str!("../../sdk/examples/taikai_publisher/live_cache.toml").parse()?;
+    let mut policy = settings["torii"]["da_ingest"]["replication_policy"].clone();
+    for name in ["overrides", "taikai_availability"] {
+        let retention = &mut policy[name][0]["retention"];
+        assert_eq!(retention["hot_retention_secs"].as_integer(), Some(600));
+        assert_eq!(retention["cold_retention_secs"].as_integer(), Some(600));
+        retention["hot_retention_secs"] = i64::try_from(hot)?.into();
+        retention["cold_retention_secs"] = i64::try_from(cold)?.into();
+    }
+    Ok(policy)
+}
+
+/// Client configuration of the account that paid for the stream.
+fn write_client_config(
+    work: &PrivateDirectory,
+    network: &Network,
+    operator: &NetworkPeer,
+) -> Result<()> {
+    let config = format!(
+        "chain = {:?}\nnetwork_id = {:?}\ntorii_url = {:?}\ntorii_request_timeout_ms = 90000\n\
+         [account]\nchain_discriminant = {}\npublic_key = {:?}\nprivate_key = {:?}\n",
+        network.chain_id().to_string(),
+        network.network_id().to_string(),
+        operator.torii_url(),
+        operator.client().client().account_chain_discriminant(),
+        ALICE_KEYPAIR.public_key().to_string(),
+        ExposedPrivateKey(ALICE_KEYPAIR.private_key().clone()).try_to_multihash_string()?
+    );
+    work.write_atomic("client.toml", config.as_bytes(), PublishMode::CreateNew)?;
+    Ok(())
+}
+
+/// One phase of the media driver.
+struct Rehearsal {
+    process: tokio::process::Child,
+    deadline: tokio::time::Instant,
+}
+
+impl Rehearsal {
+    /// Wait for the end of the phase.
+    async fn finish(&mut self) -> Result<()> {
+        let status = tokio::time::timeout_at(self.deadline, self.process.wait())
+            .await
+            .wrap_err("the rehearsal takes too long")??;
+        assert!(status.success(), "the rehearsal failed: {status}");
+        Ok(())
+    }
+
+    /// Fail if the driver has ended or takes too long.
+    fn require_running(&mut self, goal: &str) -> Result<()> {
+        if let Some(status) = self.process.try_wait()? {
+            return Err(eyre!("the rehearsal ended before {goal}: {status}"));
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(eyre!("the rehearsal takes too long to reach {goal}"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Rehearsal {
+    /// The driver stops its publisher and viewer on SIGTERM, but it cannot on SIGKILL.
+    fn drop(&mut self) {
+        let Some(process) = self.process.id() else {
+            return;
+        };
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &process.to_string()])
+            .status();
+        for _ in 0..450 {
+            if !matches!(self.process.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Start one phase of the media driver with the keys and addresses of both operators.
+fn start_rehearsal(
+    phase: &str,
+    work: &PrivateDirectory,
+    stream: TaikaiStreamBindingV1,
+    operators: [(&KeyPair, &NetworkPeer); 2],
+) -> Result<Rehearsal> {
+    let segments: u64 =
+        std::env::var("IROHA_TAIKAI_LIVE_SEGMENTS").map_or(Ok(0), |segments| segments.parse())?;
+    let driver = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pytests/scripts/taikai_live_rehearsal_test.py");
+    let mut cmd = tokio::process::Command::new("python3");
+    cmd.arg("-B")
+        .arg(driver)
+        .arg(phase)
+        .arg(work.path())
+        .arg(stream.transaction_hash.to_string())
+        .arg(ALICE_KEYPAIR.public_key().to_string())
+        .env_remove("PYTHONOPTIMIZE")
+        .kill_on_drop(true);
+    for (key, peer) in operators {
+        cmd.arg(key.public_key().to_string()).arg(peer.torii_url());
+    }
+    for (_, peer) in operators {
+        cmd.arg(peer.kura_store_dir().join("da_manifests"));
+    }
+    Ok(Rehearsal {
+        process: cmd.spawn()?,
+        // Only a stuck rehearsal needs this long, even on a busy computer.
+        deadline: tokio::time::Instant::now() + Duration::from_secs(3_600 + 4 * segments),
+    })
+}
+
+/// Wait until the viewer of a live rehearsal has shown this many slots.
+async fn wait_for_slots(driver: &mut Rehearsal, work: &PrivateDirectory, slots: u64) -> Result<()> {
+    let progress = work.path().join("progress");
+    loop {
+        driver.require_running(&format!("slot {slots}"))?;
+        let shown = fs::read_to_string(&progress).unwrap_or_default();
+        if shown.parse::<u64>().is_ok_and(|shown| shown >= slots) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Fee balance of the publisher as one operator reports it.
+async fn publisher_balance(network: &Network, peer: &NetworkPeer) -> Result<Quantity> {
+    let fees = iroha_genesis::signed_genesis_root_fee_policy(&network.genesis().0)?;
+    let asset = AssetId::new(fees.fee_asset_id, ALICE_ID.clone());
+    let client = peer.client();
+    read_on_dedicated_thread(move || {
+        let found = client.client().query_single(FindAssetById::new(asset))?;
+        Ok(found.value().clone())
+    })
+    .await
+}
+
+/// Publish from a real-time encoder and follow the stream without an interruption while the
+/// first operator is stopped and started again. The driver also disturbs the other link.
+#[tokio::test]
+#[ignore = "requires iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
+async fn taikai_live_stream_survives_operator_loss() -> Result<()> {
+    let network = start_network_async_or_skip(streaming_network()?, "taikai_live_stream")
+        .await?
+        .ok_or_else(|| eyre!("the live rehearsal requires a four-peer network"))?;
+    let (stream, first, second) = open_mirrored_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
+    let paid = publisher_balance(&network, secondary).await?;
+    let temp = tempfile::tempdir()?;
+    let work = PrivateDirectory::open_or_create(temp.path().canonicalize()?.join("live"))?;
+    write_client_config(&work, &network, primary)?;
+    let operators = [(&first, primary), (&second, secondary)];
+    let mut driver = start_rehearsal("live", &work, stream, operators)?;
+    wait_for_slots(&mut driver, &work, 12).await?;
+    let timeout = network.peer_startup_timeout();
+    tokio::time::timeout(timeout, primary.shutdown()).await?;
+    wait_for_slots(&mut driver, &work, 24).await?;
+    let restarted = primary.start_checked(network.config_layers_for_peer(primary), None);
+    tokio::time::timeout(timeout, restarted).await??;
+    driver.finish().await?;
+    work.remove_private("client.toml")?;
+    // The opening paid for every fragment, rendition, operator and retry.
+    assert_eq!(publisher_balance(&network, secondary).await?, paid);
+    network.shutdown_and_release().await;
+    Ok(())
+}
+
+/// Kill every watcher again and again at random moments. The journal must still publish each
+/// fragment exactly once to both operators, without another fee.
+#[tokio::test]
+#[ignore = "requires iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
+async fn taikai_publisher_survives_repeated_kills() -> Result<()> {
+    let network = start_network_async_or_skip(streaming_network()?, "taikai_publisher_kills")
+        .await?
+        .ok_or_else(|| eyre!("the crash rehearsal requires a four-peer network"))?;
+    let (stream, first, second) = open_mirrored_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
+    let paid = publisher_balance(&network, secondary).await?;
+    let temp = tempfile::tempdir()?;
+    let work = PrivateDirectory::open_or_create(temp.path().canonicalize()?.join("crash"))?;
+    write_client_config(&work, &network, primary)?;
+    let operators = [(&first, primary), (&second, secondary)];
+    start_rehearsal("crash", &work, stream, operators)?
+        .finish()
+        .await?;
+    work.remove_private("client.toml")?;
+    assert_eq!(publisher_balance(&network, secondary).await?, paid);
+    network.shutdown_and_release().await;
+    Ok(())
+}
+
+/// End the second operator with SIGKILL while it stores live media, again and again. Both
+/// operators must end up with every fragment, stored once, without another fee.
+#[tokio::test]
+#[ignore = "requires iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
+async fn taikai_operator_survives_repeated_kills() -> Result<()> {
+    const KILLS: u64 = 12;
+    // The driver publishes 40 fragments of each of its three tracks.
+    const FRAGMENTS: usize = 3 * 40;
+    let network = start_network_async_or_skip(streaming_network()?, "taikai_operator_kills")
+        .await?
+        .ok_or_else(|| eyre!("the crash rehearsal requires a four-peer network"))?;
+    let (stream, first, second) = open_mirrored_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
+    let paid = publisher_balance(&network, primary).await?;
+    let temp = tempfile::tempdir()?;
+    let work = PrivateDirectory::open_or_create(temp.path().canonicalize()?.join("operator"))?;
+    write_client_config(&work, &network, primary)?;
+    let operators = [(&first, primary), (&second, secondary)];
+    let mut driver = start_rehearsal("operator", &work, stream, operators)?;
+    let published = work.path().join("published");
+    let seed = std::env::var("IROHA_TAIKAI_CRASH_SEED").unwrap_or_else(|_| "7".to_owned());
+    let mut kills = 0;
+    let mut stored = Vec::<usize>::new();
+    // The driver requires kills at three different moments of the publication.
+    while !published.try_exists()?
+        && (kills < KILLS || stored.iter().collect::<BTreeSet<_>>().len() <= 3)
+    {
+        driver.require_running(&format!("kill {}", kills + 1))?;
+        let random = blake3_hash(format!("{seed}/{kills}").as_bytes());
+        let millis = 300 + 16 * u64::from(random.as_bytes()[0]);
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+        // The publisher pauses between its attempts. Two of three kills wait for new media, so
+        // that on a slow computer they do not all hit an operator that has nothing to do.
+        let before = stored.last().copied().unwrap_or(0);
+        while kills % 3 != 0 && stored_fragments(secondary)? <= before && !published.try_exists()? {
+            driver.require_running("the second operator stores new media")?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let process = secondary
+            .process_id()
+            .await
+            .ok_or_else(|| eyre!("the second operator is not running"))?;
+        let killed = tokio::process::Command::new("kill")
+            .args(["-KILL", &process.to_string()])
+            .status()
+            .await?;
+        assert!(killed.success(), "cannot kill process {process}");
+        secondary.shutdown_if_started().await;
+        stored.push(stored_fragments(secondary)?);
+        start_mirror(&network, &second).await?;
+        kills += 1;
+    }
+    assert!(kills >= 3, "publication ended after only {kills} kills");
+    let stored: Vec<_> = stored.iter().map(ToString::to_string).collect();
+    work.write_atomic("kills", stored.join(",").as_bytes(), PublishMode::CreateNew)?;
+    driver.finish().await?;
+    for peer in [primary, secondary] {
+        assert_eq!(
+            stored_fragments(peer)?,
+            FRAGMENTS,
+            "each fragment is stored once"
+        );
+    }
+    work.remove_private("client.toml")?;
+    assert_eq!(publisher_balance(&network, primary).await?, paid);
+    network.shutdown_and_release().await;
+    Ok(())
+}
+
+/// The number of fragments whose shards an operator holds.
+fn stored_fragments(peer: &NetworkPeer) -> Result<usize> {
+    let artifacts = peer.kura_store_dir().join("da_manifests/artifacts");
+    if !artifacts.try_exists()? {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for shelf in fs::read_dir(artifacts)? {
+        for ticket in fs::read_dir(shelf?.path())? {
+            count += usize::from(ticket?.path().join("source").try_exists()?);
+        }
+    }
+    Ok(count)
+}
+
+/// Submit ordinary transactions until `done` returns. Only finalized blocks move the clock
+/// of retained media, and an idle chain produces none.
+async fn with_block_traffic<T>(
+    network: &Network,
+    done: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let traffic = async {
+        for count in 0_u64.. {
+            let client = network.client();
+            read_on_dedicated_thread(move || {
+                client.submit(
+                    Log::new(Level::INFO, format!("block traffic {count}")),
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )?;
+                Ok(())
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok::<(), eyre::Report>(())
+    };
+    tokio::select! {
+        result = done => result,
+        stopped = traffic => {
+            stopped?;
+            Err(eyre!("block traffic ended"))
+        }
+    }
+}
+
+/// How to recognize the files of a stream in the spool of an operator that has no other media.
+/// Some are named by the stream, others by a ticket or a digest.
+fn stream_marks(stream: TaikaiStreamBindingV1) -> [String; 6] {
+    let transaction: &[u8; 32] = stream.transaction_hash.as_ref();
+    [
+        hex::encode(transaction),
+        format!("{:016x}", stream.epoch()),
+        "artifacts/".to_owned(),
+        "source-quota/live/".to_owned(),
+        "taikai-published/".to_owned(),
+        "window-slots/".to_owned(),
+    ]
+}
+
+/// Files of an operator's spool that still belong to this stream. The operator may remove
+/// files meanwhile.
+fn stream_files(spool: &Path, stream: TaikaiStreamBindingV1) -> Result<Vec<PathBuf>> {
+    let marks = stream_marks(stream);
+    let mut found = Vec::new();
+    let mut open = vec![spool.to_path_buf()];
+    while let Some(directory) = open.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                open.push(path);
+                continue;
+            }
+            let name = path.strip_prefix(spool)?.to_string_lossy().into_owned();
+            if marks.iter().any(|mark| name.contains(mark)) {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether an operator still remembers the highest sequence of this stream. Both files hold
+/// JSON, so a stream is in them as the decimal number of its epoch.
+fn has_replay_record(directory: &Path, stream: TaikaiStreamBindingV1) -> Result<bool> {
+    let epoch = stream.epoch().to_string();
+    for name in ["replay_cursors.norito.json", "replay_cursors.journal"] {
+        let records = match fs::read(directory.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            records => records?,
+        };
+        if records
+            .windows(epoch.len())
+            .any(|part| part == epoch.as_bytes())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Publish for many retention periods. The operators' storage must stop growing while the
+/// viewer follows, and the finished stream must leave nothing behind, also after a restart.
+#[tokio::test]
+#[ignore = "requires iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
+async fn taikai_long_stream_keeps_storage_bounded_and_retires() -> Result<()> {
+    const RETENTION: u64 = 20;
+    // A busy computer may need long for one fragment, and the stream must not be idle then.
+    const IDLE: i64 = 120;
+    let policy = sample_policy(RETENTION, RETENTION)?;
+    let builder = streaming_network()?.with_config_layer(move |layer| {
+        layer
+            .write(["torii", "da_ingest", "stream_idle_secs"], IDLE)
+            .write(["torii", "da_ingest", "replication_policy"], policy);
+    });
+    let network = start_network_async_or_skip(builder, "taikai_bounded_storage")
+        .await?
+        .ok_or_else(|| eyre!("the storage rehearsal requires a four-peer network"))?;
+    let (stream, first, second) = open_mirrored_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
+    let temp = tempfile::tempdir()?;
+    let work = PrivateDirectory::open_or_create(temp.path().canonicalize()?.join("bounded"))?;
+    write_client_config(&work, &network, primary)?;
+    let operators = [(&first, primary), (&second, secondary)];
+    let mut driver = start_rehearsal("bounded", &work, stream, operators)?;
+    let spools = [primary, secondary].map(|peer| peer.kura_store_dir().join("da_manifests"));
+    let replays = [primary, secondary].map(|peer| peer.kura_store_dir().join("da_replay"));
+    // The search for leftovers below proves nothing if it cannot find the files of a running
+    // stream.
+    const REPLAY: &str = "replay record";
+    let mut unseen = stream_marks(stream).to_vec();
+    unseen.push(REPLAY.to_owned());
+    let watched = async {
+        while !unseen.is_empty() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let files = stream_files(&spools[1], stream)?;
+            let recorded = has_replay_record(&replays[1], stream)?;
+            unseen.retain(|mark| {
+                !(mark == REPLAY && recorded
+                    || files
+                        .iter()
+                        .any(|file| file.to_string_lossy().contains(mark)))
+            });
+        }
+        Ok::<(), eyre::Report>(())
+    };
+    let played = async {
+        tokio::pin!(watched);
+        tokio::select! {
+            ended = driver.finish() => ended,
+            result = &mut watched => {
+                result?;
+                driver.finish().await
+            }
+        }
+    };
+    with_block_traffic(&network, played).await?;
+    work.remove_private("client.toml")?;
+    assert_eq!(
+        unseen,
+        Vec::<String>::new(),
+        "no such files were ever found"
+    );
+    let retired = async {
+        loop {
+            let mut left = Vec::new();
+            for spool in &spools {
+                left.extend(stream_files(spool, stream)?);
+            }
+            for replay in &replays {
+                if has_replay_record(replay, stream)? {
+                    left.push(replay.clone());
+                }
+            }
+            if left.is_empty() {
+                return Ok::<(), eyre::Report>(());
+            }
+            fs::write(work.path().join("left"), format!("{left:#?}"))?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let limit = Duration::from_secs(420);
+    tokio::time::timeout(limit, with_block_traffic(&network, retired))
+        .await
+        .wrap_err_with(|| {
+            let left = fs::read_to_string(work.path().join("left")).unwrap_or_default();
+            format!("the finished stream still occupies {left}")
+        })??;
+    // The replay window is gone, so its sequences could be used again. The age of the
+    // opening transaction refuses them, before and after a restart.
+    let [again, _] = live_pair(&network, stream, 0, |request| {
+        request.retention_policy.hot_retention_secs = RETENTION;
+        request.retention_policy.cold_retention_secs = RETENTION;
+    })?;
+    for restart in [false, true] {
+        if restart {
+            tokio::time::timeout(network.peer_startup_timeout(), primary.shutdown()).await?;
+            let layers = network.config_layers_for_peer(primary);
+            tokio::time::timeout(
+                network.peer_startup_timeout(),
+                primary.start_checked(layers, None),
+            )
+            .await??;
+        }
+        let refused = post_ingest(&network, &again).await?;
+        let status = refused.status();
+        let reason = refused.text().await?;
+        assert_eq!(status, StatusCode::GONE, "{reason}");
+        assert!(reason.contains("open a new stream"), "{reason}");
+        assert_eq!(stream_files(&spools[0], stream)?, Vec::<PathBuf>::new());
+        assert!(!has_replay_record(&replays[0], stream)?);
+    }
+    network.shutdown_and_release().await;
+    Ok(())
+}
+
+/// Fill the disk of the operators and then the disk of the publisher. The driver explains
+/// which small file systems it needs and how to create them.
+#[tokio::test]
+#[ignore = "requires two small file systems, iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
+async fn taikai_stream_survives_full_disks() -> Result<()> {
+    let network = start_network_async_or_skip(streaming_network()?, "taikai_full_disks")
+        .await?
+        .ok_or_else(|| eyre!("the disk rehearsal requires a four-peer network"))?;
+    let (stream, first, second) = open_mirrored_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
+    let paid = publisher_balance(&network, secondary).await?;
+    let temp = tempfile::tempdir()?;
+    let work = PrivateDirectory::open_or_create(temp.path().canonicalize()?.join("disk"))?;
+    write_client_config(&work, &network, primary)?;
+    let operators = [(&first, primary), (&second, secondary)];
+    start_rehearsal("disk", &work, stream, operators)?
+        .finish()
+        .await?;
+    work.remove_private("client.toml")?;
+    assert_eq!(publisher_balance(&network, secondary).await?, paid);
+    network.shutdown_and_release().await;
+    Ok(())
+}
+
 /// Exercise the actual CLI processes on a paid stream and give the player
 /// only the authenticated sidecars and the surviving operator's shard subset.
 #[tokio::test]
@@ -748,17 +1264,7 @@ async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
             .env_remove("PYTHONOPTIMIZE");
         cmd
     };
-    let config = format!(
-        "chain = {:?}\nnetwork_id = {:?}\ntorii_url = {:?}\ntorii_request_timeout_ms = 90000\n\
-         [account]\nchain_discriminant = {}\npublic_key = {:?}\nprivate_key = {:?}\n",
-        network.chain_id().to_string(),
-        network.network_id().to_string(),
-        primary.torii_url(),
-        primary.client().client().account_chain_discriminant(),
-        ALICE_KEYPAIR.public_key().to_string(),
-        ExposedPrivateKey(ALICE_KEYPAIR.private_key().clone()).try_to_multihash_string()?
-    );
-    work.write_atomic("client.toml", config.as_bytes(), PublishMode::CreateNew)?;
+    write_client_config(&work, &network, primary)?;
     let published = run("publish")
         .arg(first.public_key().to_string())
         .arg(format!("{}={}", second.public_key(), secondary.torii_url()))
@@ -768,9 +1274,19 @@ async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
     assert!(published?.success(), "mirrored CLI publication failed");
     tokio::time::timeout(network.peer_startup_timeout(), primary.shutdown()).await?;
     assert!(!primary.is_running() && primary.process_id().await.is_none());
+    // A viewer knows both operators and needs nothing else after the first is gone.
+    let watched = run("remote")
+        .arg(ALICE_KEYPAIR.public_key().to_string())
+        .args([primary.torii_url(), secondary.torii_url()])
+        .status()
+        .await?;
+    assert!(
+        watched.success(),
+        "playback from the remaining operator failed"
+    );
 
     let inventory = work.create_child("inventory")?;
-    for name in ["720p", "480p"] {
+    for name in ["720p", "480p", "audio"] {
         let root = work.path().join(name);
         let receipts = root.join("da_receipts");
         let mut count = 0;
@@ -785,22 +1301,31 @@ async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
             };
             let mut request: DaIngestRequest = norito::decode_canonical(&fs::read(&path)?)?;
             let read = |suffix: &str| fs::read(receipts.join(format!("{slug}.{suffix}.norito")));
-            let a: DaIngestReceipt = norito::decode_canonical(&read("receipt")?)?;
-            let b: DaIngestReceipt = norito::decode_canonical(&read("m1.receipt")?)?;
-            let pin: DaPinScopeAuthorizationV1 = norito::decode_canonical(&read("m1.pin")?)?;
-            let proposal = |receipt: &DaIngestReceipt| {
-                DaPinScopeProposalV1::new(
+            // The request is common to all operators. Each has its own receipt and witness.
+            assert!(request.pin_scope_signatures.is_empty());
+            let mut witnesses = Vec::new();
+            for (operator, prefix) in [(&first, ""), (&second, "m1.")] {
+                let receipt: DaIngestReceipt =
+                    norito::decode_canonical(&read(&format!("{prefix}receipt"))?)?;
+                let pin: DaPinScopeAuthorizationV1 =
+                    norito::decode_canonical(&read(&format!("{prefix}pin"))?)?;
+                assert_eq!(pin.signatures.len(), 1);
+                let proposal = DaPinScopeProposalV1::new(
                     pin.scope.clone(),
                     receipt.pin_scope_commitment_digest(request.sequence),
-                )
-            };
-            assert_ne!(pin.signatures, request.pin_scope_signatures);
-            assert_eq!(request.pin_scope_signatures.len(), 1);
-            assert_eq!(pin.signatures.len(), 1);
-            iroha::da::verify_da_pin_receipt(&request, &proposal(&a), &a, first.public_key())?;
-            request.pin_scope_signatures = pin.signatures;
-            iroha::da::verify_da_pin_receipt(&request, &proposal(&b), &b, second.public_key())?;
-            recover_from_peer(secondary, &request, &b, Some(&inventory)).await?;
+                );
+                request.pin_scope_signatures.clone_from(&pin.signatures);
+                iroha::da::verify_da_pin_receipt(
+                    &request,
+                    &proposal,
+                    &receipt,
+                    operator.public_key(),
+                )?;
+                witnesses.push((receipt, pin.signatures));
+            }
+            assert_ne!(witnesses[0].1, witnesses[1].1);
+            let mirrored = &witnesses[1].0;
+            recover_from_peer(secondary, &request, mirrored, Some(&inventory)).await?;
             count += 1;
         }
         assert_eq!(count, 6);
@@ -928,28 +1453,17 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
 
 #[tokio::test]
 async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
-    // One short data shard, two parity shards, one staging extent and
-    // four blocks for the directory, completion and publication markers.
-    const ONE_TICKET: i64 = 48 * 1024;
+    // A fragment of one short data shard and two parity shards charges about 30 blocks, 20 of
+    // them for its evidence. Paid streams get three quarters of the budget, which hold two
+    // fragments but never a third.
+    const BUDGET: i64 = 96 * 4096;
     const RETENTION: u64 = 3;
-    // Exercise both entries of the publisher sample. Shorten only the two
-    // lease windows so the real finalized-time transitions fit a test run.
-    let settings: toml::Table =
-        include_str!("../../sdk/examples/taikai_publisher/live_cache.toml").parse()?;
-    let mut policy = settings["torii"]["da_ingest"]["replication_policy"].clone();
-    for name in ["overrides", "taikai_availability"] {
-        let retention = &mut policy[name][0]["retention"];
-        assert_eq!(retention["hot_retention_secs"].as_integer(), Some(20));
-        assert_eq!(retention["cold_retention_secs"].as_integer(), Some(60));
-        retention["hot_retention_secs"] = 1_i64.into();
-        retention["cold_retention_secs"] = i64::try_from(RETENTION)?.into();
-    }
+    let policy = sample_policy(1, RETENTION)?;
     let builder = streaming_network()?.with_config_layer(move |layer| {
         layer
             .write(
                 ["torii", "da_ingest", "source_storage_budget_bytes"],
-                // A pair leaves one ticket free. The producer's share refuses a third.
-                3 * ONE_TICKET,
+                BUDGET,
             )
             .write(["torii", "da_ingest", "replication_policy"], policy);
     });
@@ -992,7 +1506,7 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
                 let reason = full.text().await?;
                 assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{reason}");
                 assert!(
-                    reason.contains("producer holds its share of the retained source budget"),
+                    reason.contains("retained source budget is full"),
                     "{reason}"
                 );
                 for path in previous.iter().flat_map(|(_, receipt)| paths(receipt)) {
@@ -1008,6 +1522,20 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
                 Ok(())
             })
             .await?;
+            // Nobody has to ask for it. Finalized time alone releases media and evidence.
+            tokio::time::timeout(Duration::from_secs(60), async {
+                for (_, receipt) in &previous {
+                    while paths(receipt).iter().any(|path| path.exists())
+                        || read_committed_manifest(&network.peers()[0], receipt)
+                            .await
+                            .is_ok()
+                    {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            })
+            .await
+            .wrap_err("expired custody was not released")?;
         }
         let mut live = Vec::new();
         for fragment in [first, second] {
@@ -1021,14 +1549,14 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
             live.push((signed, receipt));
         }
         for (expired, receipt) in &previous {
-            for path in paths(receipt) {
-                assert!(!path.try_exists()?, "expired ticket remains: {path:?}");
-            }
-            // Expiry retires local media custody while preserving the signed history.
+            // The sequence stays used after its receipt is gone.
             let rejected = post_ingest(&network, expired).await?;
             assert_eq!(rejected.status(), StatusCode::CONFLICT);
-            assert!(rejected.text().await?.contains("retention has expired"));
-            read_committed_manifest(&network.peers()[0], receipt).await?;
+            let reason = rejected.text().await?;
+            assert!(reason.contains("has expired"), "{reason}");
+            for path in paths(receipt) {
+                assert!(!path.try_exists()?, "expired ticket returned: {path:?}");
+            }
         }
         previous = live;
     }
@@ -1103,8 +1631,8 @@ fn taikai_replication_policy_uses_availability_overrides() {
     let cases = [
         Expectation {
             availability: TaikaiAvailabilityClass::Hot,
-            hot_retention_secs: 24 * 60 * 60,
-            cold_retention_secs: 14 * 24 * 60 * 60,
+            hot_retention_secs: 60 * 60,
+            cold_retention_secs: 60 * 60,
             replicas: 5,
             storage_class: StorageClass::Hot,
             governance_tag: "da.taikai.live",
@@ -1112,7 +1640,7 @@ fn taikai_replication_policy_uses_availability_overrides() {
         Expectation {
             availability: TaikaiAvailabilityClass::Warm,
             hot_retention_secs: 6 * 60 * 60,
-            cold_retention_secs: 30 * 24 * 60 * 60,
+            cold_retention_secs: 6 * 60 * 60,
             replicas: 4,
             storage_class: StorageClass::Warm,
             governance_tag: "da.taikai.warm",
@@ -1120,7 +1648,7 @@ fn taikai_replication_policy_uses_availability_overrides() {
         Expectation {
             availability: TaikaiAvailabilityClass::Cold,
             hot_retention_secs: 60 * 60,
-            cold_retention_secs: 180 * 24 * 60 * 60,
+            cold_retention_secs: 24 * 60 * 60,
             replicas: 3,
             storage_class: StorageClass::Cold,
             governance_tag: "da.taikai.archive",
