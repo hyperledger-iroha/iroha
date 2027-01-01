@@ -33,7 +33,7 @@ pub use evidence::{handler_evidence, handler_evidence_page};
 mod governance_metadata;
 pub use governance_metadata::{
     handler_governance, handler_governance_proposal, handler_governance_proposals,
-    handler_governance_readiness, handler_registry,
+    handler_governance_readiness, handler_registry, handler_token,
 };
 mod light_client_metadata;
 pub use light_client_metadata::{

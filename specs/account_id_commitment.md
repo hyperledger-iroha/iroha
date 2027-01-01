@@ -4983,14 +4983,19 @@ list hold the evidence.
   - The implementation and both specifications describe (a). A change to (b) requires an owner decision.
   - Meanwhile: everything.
 - **Item 33, attribution of a Torii batch refusal (low).**
-  - Question: whether a refused batch names the refused input.
-  - Facts: a refusal of `/v1/pipeline/transactions/batch` is atomic and
-    carries no input index (`lib_pipeline_handlers.rs:96-106`), so the
-    honest neighbours of a refused input get its verdict. Present at base
-    and unchanged by step 1.
-  - Options: leave it as it is for the first release, or add the index; a
-    per-input outcome body is a public API change.
-  - Recommended: none recorded.
+  - Question: whether a batch refused before dispatch names the refused input.
+  - Facts: `/v1/pipeline/transactions/batch` checks every input before it
+    dispatches any. The first refusal there fails the whole batch with that
+    input's status and code, without an index, and nothing is admitted. After
+    dispatch starts, a refusal returns 207 with one outcome for each input in
+    request order. The Rust client exposes these through
+    `TransactionBatchAdmissionError::outcomes()` and returns `None` for a
+    lost, malformed or mismatched reply.
+  - Options: (a) leave it for the first release; (b) add the index to a
+    refusal before dispatch, with its status and code unchanged; (c) return
+    207 for these refusals too, which changes the route's contract.
+  - Recommended: (b). It is a public API addition and requires an owner
+    decision.
   - Blocks: nothing in the series.
   - Meanwhile: the batch route keeps today's semantics.
 - **Item 34, the retired-schema genesis test.** Resolved with (c). Preserve
@@ -5430,15 +5435,16 @@ Decisions and open items in detail
     through D4). The replay exception has its own proof and permits no
     admission (item 40).
 33. Attribution of a Torii batch refusal (found by round 3B). Torii's batch
-    handler (`lib_pipeline_handlers.rs`) admits the inputs in a loop and
-    fails the whole request at the first refusal, with that input's status
-    and code and no input index; the Rust client reports the whole batch as
-    failed with every hash. Section 5.3's batch rule holds for the refused
-    input, whose own verdict keeps its precedence; its honest neighbours
-    receive that verdict instead of their own. Present at base, and step 1
-    leaves it unchanged. Options: leave it for the first release, or return
-    the index, for example as a per-input outcome body before any dispatch,
-    which changes the public API. Owner question, low.
+    handler (`lib_pipeline_handlers.rs`) checks all inputs before it
+    dispatches any. The first refusal in these checks fails the whole request
+    with that input's status and code and no input index, and admits nothing.
+    Once dispatch starts, each input keeps its own result: a partial admission
+    returns 207 with ordered hashes, statuses and codes, which the Rust client
+    exposes through `TransactionBatchAdmissionError::outcomes()`. Section
+    5.3's batch rule holds for the refused input, whose own verdict keeps its
+    precedence. Open: whether a refusal before dispatch also names its input,
+    which adds to the public API. Owner question, low. The question list
+    above gives the options.
 34. **Resolved with (c).** The original Taira genesis remains signed historical
     evidence. Its retired transaction layout prevents the current decoder
     from reaching the predecessor check. The first-release rule retires that

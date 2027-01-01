@@ -287,7 +287,6 @@ capture_world_table_once!(
     kaigi_roster_pages,
     "world.kaigi_roster_pages"
 );
-capture_world_table_once!(capture_sccp_tokens_once, sccp_tokens, "world.sccp_tokens");
 capture_world_table_once!(capture_kaigi_seats_once, kaigi_seats, "world.kaigi_seats");
 capture_world_table_once!(
     capture_kaigi_deposits_once,
@@ -309,6 +308,7 @@ capture_world_table_once!(
     economic_records,
     "world.economic_records"
 );
+capture_world_table_once!(capture_sccp_tokens_once, sccp_tokens, "world.sccp_tokens");
 capture_world_table_once!(capture_sccp_risk_once, sccp_risk, "world.sccp_risk");
 capture_world_table_once!(
     capture_sccp_release_at_once,

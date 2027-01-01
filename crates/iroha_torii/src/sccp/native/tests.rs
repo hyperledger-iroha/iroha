@@ -321,6 +321,15 @@ async fn native_handlers_reject_bad_selectors_before_source_or_worker_admission(
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     let remote = "127.0.0.1:1234".parse().unwrap();
+    let token = handler_token(
+        State(app.clone()),
+        Path("not-an-asset-id".into()),
+        Extension(RouteExecutionDeadline(deadline)),
+        HeaderMap::new(),
+        ConnectInfo(remote),
+    )
+    .await
+    .unwrap();
     let finality = handler_finality(
         State(app.clone()),
         Path("1".into()),
@@ -359,7 +368,7 @@ async fn native_handlers_reject_bad_selectors_before_source_or_worker_admission(
     )
     .await
     .unwrap();
-    for response in [finality, message, control, rotations] {
+    for response in [token, finality, message, control, rotations] {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

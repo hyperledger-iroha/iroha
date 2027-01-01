@@ -11,7 +11,7 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/route.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 export TMPDIR="$PWD" LEAN_PATH="$PWD" LEAN_NUM_THREADS=1
-for module in Gap Roots Weights Cubic Direct LowRank MiddleFold MiddleUnique Quartic Blocks QuarticMask Common Recover CubicMap Image PackedImage OffsetQuery PackedClaim Support JointMask BlockMask BlockContribution IndependentMask DetachedMask BlockFold FixedCubics Count Average Goldilocks Injection Triangular Publish MaskedView PrefixSeed JointSeals MaskedParents PacketHybrid RankBudget BlockBudget DirectMask PairCount Sampling Source Diagonal JointRound Routing Reconstruct Adaptive Groups Mix Composition Sequential Selector RouteAudit; do
+for module in Gap Roots Weights Cubic Direct LowRank Branch MiddleFold MiddleUnique Quartic Blocks QuarticMask Common Recover CubicMap Image PackedImage OffsetQuery Share ArityBound PackedClaim Support Panel PanelSupport Merged Stack JointMask BlockMask BlockContribution IndependentMask DetachedMask BlockFold FixedCubics Count Average Goldilocks Injection Triangular Publish MaskedView PrefixSeed JointSeals MaskedParents PacketHybrid IdealShare RankBudget BlockBudget DirectMask PairCount Scalar PanelQuery Transpose Late Compose Sampling Source Diagonal JointRound Routing Reconstruct Adaptive Groups Mix Composition Sequential Selector RouteAudit; do
     case "$module" in
         Gap|Roots|Weights|Cubic) cp "$gap/$module.lean" . ;;
         *) cp "$here/$module.lean" . ;;

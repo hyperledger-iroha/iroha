@@ -778,7 +778,7 @@ pub mod isi {
         if derives {
             return Err(Error::InvalidParameter(
                 InvalidParameterError::SmartContract(
-                    "a trigger action cannot derive `RecordSccpMessage` or `FundSccpReconciliationV1`. SCCP debits require a signed instruction or a multisig proposal approved by signed transactions"
+                    "a trigger action cannot derive `RecordSccpMessage`, `FundSccpReconciliationV1` or `RegisterSccpTokenV1`. SCCP debits require a signed instruction or a multisig proposal approved by signed transactions"
                         .into(),
                 ),
             ));

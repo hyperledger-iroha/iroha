@@ -6,7 +6,7 @@ and count the compression calls. They make no assumption on hash security.
 -/
 namespace Route.Source
 
-abbrev base : Nat := 16777216
+abbrev base : Nat := 4294967296
 abbrev word : Nat := 18446744073709551616
 abbrev prime : Nat := 18446744069414584321
 
@@ -34,14 +34,28 @@ theorem modes (x y z : Bool) :
 theorem byte_pair (a b : Nat) (ha : a < 256) (hb : b < 256) : a+b ≤ 510 := by
   omega
 
-/-- The top limb uses the same bound with its third contribution zero. -/
-theorem sigma (a b c : Nat) (ha : a ≤ 510) (hb : b ≤ 510) (hc : c ≤ 510) :
-    a+256*(b+256*c) ≤ 2*(base-1) := by
+/-- Four byte-pair sums are packed without truncating their ninth bits.
+    The coefficients are 1, 256, 65536 and 16777216. -/
+theorem sigma (a b c d : Nat)
+    (ha : a ≤ 510) (hb : b ≤ 510) (hc : c ≤ 510) (hd : d ≤ 510) :
+    a + 256*(b + 256*(c + 256*d)) ≤ 2*(base-1) := by
   unfold base
   omega
 
-/-- Integer bounds for a 24-bit slice, including the complement case.
-    Inputs to each following slice get a three-bit carry. -/
+/-- The packing relation with Boolean low and carry outputs. -/
+def bits (x : Nat → Bool) : Nat → Nat
+  | 0 => 0
+  | k+1 => 2^k * (x k).toNat + bits x k
+
+theorem bits_lt (x : Nat → Bool) (n : Nat) : bits x n < 2^n := by
+  induction n with
+  | zero => simp [bits]
+  | succ k ih =>
+    rw [bits,Nat.pow_succ,Nat.mul_two]
+    cases h : x k <;> simp only [Bool.toNat_false,Bool.toNat_true,Nat.mul_zero,Nat.mul_one] <;> omega
+
+/-- Integer bounds for both 32-bit slices, retaining all three carry bits.
+    The second expression uses the complemented third word instead of k+y. -/
 theorem carry (s w x y c k : Nat) (hs : s ≤ 2*(base-1)) (hw : w < base)
     (hx : x < base) (hy : y < base) (hc : c < 8) (hk : k < base) :
     s+w+x+y+c+k < 8*base ∧
@@ -58,13 +72,41 @@ theorem carry_exact (sum low high : Nat) (hs : sum < 8*base)
   unfold base at *
   omega
 
-/-- The top eight bits and carry out of the third limb are discarded. -/
-theorem repack (a b c u v w h i j : Nat)
-    (ha : a = u + base*h)
-    (hb : b + h = v + base*i)
-    (hc : c + i = w + base*j) :
-    (a+base*b+base*base*c) % word =
-      (u+base*v+base*base*(w%65536)) % word := by
+/-- The subtraction mode adds the all-ones constant first, then subtracts
+    twice the third word. This local natural-number difference cannot underflow. -/
+theorem minus_limb (s w x y c : Nat) (hy : y < base) :
+    s+w+x+y+c+(base-1) - 2*y = s+w+x+c+(base-1-y) := by
+  omega
+
+/-- The two copies of the gate deliver exact low limbs and carries. -/
+theorem bit_carry (sum : Nat) (low high : Nat → Bool) (hs : sum < 8*base)
+    (eq : sum % prime = (bits low 32 + base * bits high 3) % prime) :
+    bits low 32 = sum % base ∧ bits high 3 = sum / base :=
+  carry_exact _ _ _ hs (bits_lt low 32) (bits_lt high 3) eq
+
+/-- Keep both entire limbs. Only the carry out of the second is discarded. -/
+theorem repack (a b u v h i : Nat) (ha : a = u + base*h)
+    (hb : b + h = v + base*i) :
+    (a+base*b) % word = (u+base*v) % word := by
+  unfold base word at *
+  omega
+
+/-- A full two-limb addition with its high carry range-checked too.
+    a includes the initial carry. b excludes the carry coming from a. -/
+theorem two_limbs (a b u v h i : Nat)
+    (ha : a < 8*base) (hb : b + h < 8*base)
+    (hu : u < base) (hv : v < base) (hh : h < 8) (hi : i < 8)
+    (ea : a % prime = (u + base*h) % prime)
+    (eb : (b+h) % prime = (v + base*i) % prime) :
+    (a + base*b) % word = u + base*v ∧
+    h = a / base ∧ i = (b+h) / base := by
+  obtain ⟨eu,eh⟩ := carry_exact a u h ha hu hh ea
+  obtain ⟨ev,ei⟩ := carry_exact (b+h) v i hb hv hi eb
+  unfold base word at *
+  omega
+
+theorem complement (a b : Nat) (ha : a < base) (hb : b < base) :
+    (base-1-a) + base*(base-1-b) = word-1-(a + base*b) := by
   unfold base word at *
   omega
 
@@ -75,22 +117,34 @@ theorem update (d e t s : Nat) (hd : d < word) (he : e = (d+t)%word) :
   unfold word at *
   omega
 
-/-- The selected 24, 24 and 16-bit limbs require 3, 3 and 2 byte
-    gates respectively. Feed-forward sums use only the limb gates. -/
-def sigmaPerWord := 24/8 + 24/8 + 16/8
-def gatesPerBlock := (64 + 2*80)*(sigmaPerWord+3) + 8*3
+/-- Every non-feed addition needs four byte-pair gates and one limb
+    gate per half. The eight feed-forward additions use just the limbs. -/
+def sigmaPerWord := 2 * (32/8)
+def gatesPerBlock := (64 + 2*80)*(sigmaPerWord+2) + 8*2
+
+/-- Four byte pairs, three input words and the incoming carry occupy
+    eight wires. The outputs include 32 bits, their packed value, the
+    carry and its three checked bits. There is no second low output. -/
+def limbWires := 8 + 32 + 1 + 1 + 3
+def limbConstraints := (32 + 3) + 1 + 3
 
 def blocks (bytes : Nat) := (bytes+17+127)/128
 
+/-- Count only the specified custom gates. Input checks, ordinary gates,
+    finalization and blinding are separate. The two long messages have
+    16- and 20-byte tags, a 32-byte salt and an 8-byte length. The last
+    line includes both private seals in each slot, excluding the already
+    present public wrapper counted on the third line. -/
 theorem count :
     7+45*8+17 = 3*128 ∧ blocks (7+45*8) = 3 ∧
-    sigmaPerWord = 8 ∧ gatesPerBlock = 2488 ∧
-    2*blocks (7+45*8)*gatesPerBlock = 14928 ∧
-    blocks (21+21+32+8+8*1048576) = 65537 ∧
+    sigmaPerWord = 8 ∧ gatesPerBlock = 2256 ∧
+    2*blocks (7+45*8)*gatesPerBlock = 13536 ∧
+    limbWires = 45 ∧ limbWires ≤ 49 ∧ limbConstraints = 39 ∧
+    blocks (16+32+8+8*1048576) = 65537 ∧
     blocks (20+32+8+2*16*1048576) = 262145 ∧
     blocks (10+21*8) = 2 ∧ blocks (10+48+28*8) = 3 ∧
-    2*(65537+262145)*gatesPerBlock = 1630545632 ∧
-    2*(65537+262145+2*(2+3))*gatesPerBlock = 1630595392 := by decide +kernel
+    2*(65537+262145)*gatesPerBlock = 1478501184 ∧
+    2*(65537+262145+2*(2+3))*gatesPerBlock = 1478546304 := by decide +kernel
 
 /-!
 Row accounting for the auxiliary proof only. ConstantArityBits is
@@ -147,9 +201,14 @@ end Route.Source
 #print axioms Route.Source.modes
 #print axioms Route.Source.byte_pair
 #print axioms Route.Source.sigma
+#print axioms Route.Source.bits_lt
 #print axioms Route.Source.carry
 #print axioms Route.Source.carry_exact
+#print axioms Route.Source.minus_limb
+#print axioms Route.Source.bit_carry
 #print axioms Route.Source.repack
+#print axioms Route.Source.two_limbs
+#print axioms Route.Source.complement
 #print axioms Route.Source.update
 #print axioms Route.Source.count
 #print axioms Route.Source.schedules

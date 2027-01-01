@@ -58,6 +58,16 @@ def keccak(text):
     return once(text, section(text, "//! The claim on the output weighs", "//! A claim is"), "")
 
 
+def ring_switch(text):
+    # The kernel samples one map after every Keccak reduction has finished.
+    # Keep the pinned arithmetic and its tests, dropping the single-point driver.
+    text = once(text, "use crate::transcript::Transcript;\n", "")
+    text = once(text, section(text, "/// The 64 claims", "#[cfg(test)]"), "")
+    for item in ("const RING_MAP_WIDTH:", "fn ring_target(", "fn ring_coefficients(", "fn ring_weight("):
+        text = once(text, item, "pub(super) " + item)
+    return text
+
+
 def prepare(repo, output):
     def read(name):
         return git(repo, "show", f"{REV}:crates/verifier/src/{name}.rs")
@@ -78,6 +88,7 @@ def prepare(repo, output):
         transcript, "/// Round-by-round target", "/// What a walk read"
     ), "")
     files["keccak"] = keccak(read("keccak"))
+    files["ring_switch"] = ring_switch(files["ring_switch"])
     layout = read("layout")
     constants = ("K_BITS", "KECCAK_MIN_STEPS_LOG", "KECCAK_DEPTH", "MIN_STACKED_LOG", "MAX_STACKED_LOG")
     files["layout"] = "use crate::whir::INITIAL_FOLDING_FACTOR;\n" + "".join(

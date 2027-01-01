@@ -37,17 +37,14 @@ individual evaluation messages. Both sizing circuits include the actual
 Receive transition. Authenticating the table reads remains open. Only
 the original FRI proofs authorize payments.
 
-The [routing study](route/README.md) applies the same two conditional
-parent reductions across monetary steps. Two sets of six public
-coordinates address fixed wiring. Each active slot checks the SHA-384
-wrapper of a hiding source commitment, eight pads and 29 fresh words.
-Both slots guard the extra 18 mask directions. Each checks two quadratic
-evaluations and one quartic evaluation. It reconstructs twelve private
-coefficients from a 192-byte masked packet and the private wrapper
-inputs. A separate process rebuilds the public weights for seven
-scalar equations on one vector of 485,468 words. The prover checks
-those equations against the source. The reader still lacks a hiding
-opening that binds the values to that source and its degree limits.
+The [routing study](route/README.md) rebuilds both parents from
+diagnostic bytes, expected statements and the fixed wiring table.
+The sender seals an early table including the offsets and pads, then
+seals both late vectors. Each parent derives two scalars after the
+192-byte packet, checks the target in two ways and evaluates the
+public weights of a single linear claim over all three vectors.
+Only the sender checks the private sum. The 306 bytes left in the
+monetary model still need to authenticate that sum against both seals.
 Only the pinned FRI proof authorizes the wallet.
 
 The [two-point study](twin/README.md) derives both queries in a

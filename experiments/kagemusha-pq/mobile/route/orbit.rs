@@ -278,6 +278,23 @@ pub(super) fn constrain(
         t,
         [scale, step, rhs],
     );
+    let binding = from_fn(|_| fs.get_challenge(b));
+    let function = scalar::functional::Inputs {
+        binding,
+        ends: z,
+        tower: t,
+        factors: [
+            [Wide(lanes[0][0], zero), Wide(lanes[0][1], zero)],
+            [Wide(lanes[1][0], zero), Wide(lanes[1][1], zero)],
+            [scale, step],
+        ],
+        point,
+        y,
+        pads,
+        packet: &packet,
+        rows: &rows,
+    };
+    function.constrain(b, out);
     // Rows are native base coordinates in the order u, v, tau.
     let square = t.mul(b, t);
     let cube = square.mul(b, t);
@@ -373,11 +390,15 @@ mod tests {
         let seed = from_fn(|i| F::from_canonical_usize(2 * i + 1));
         let query = narrow::Query::derive(&[F::ZERO; P + 28], &s, [F::TWO; 8], seed)?;
         let image = query.make_image(&s, &Residues(expected), &pad, &coins)?;
-        let native = narrow::Private {
+        let native = narrow::Frame {
+            functional: scalar::functional::derive(&query, &s, &image, &coins),
             query,
-            inner: [F::ZERO; 8],
-            pads: pad,
-            coins,
+            shifts: shift::Public {
+                inner: [F::ZERO; 8],
+                pads: pad,
+                coins,
+            },
+            translated: Residues(expected),
             image,
         };
         let wire = native.registers();
@@ -397,14 +418,25 @@ mod tests {
             Ok(pw)
         };
         let witness = |values| -> Result<_> {
-            Ok(generate_partial_witness::<F, Config, 2>(
+            generate_partial_witness::<F, Config, 2>(
                 assign(values, &wire[narrow::START..])?,
                 &data.prover_only,
                 &data.common,
-            )?)
+            )
         };
         let w = witness(expected)?;
         ensure!(w.get_targets(&out) == native.registers());
+        // These derived words are not supplied to either parent. A
+        // separately imposed wrong scalar, target or weight must fail.
+        for i in narrow::START - scalar::functional::WORDS..narrow::START {
+            let mut pw = assign(expected, &wire[narrow::START..])?;
+            pw.set_target(out[i], wire[i] + F::ONE)?;
+            ensure!(
+                generate_partial_witness::<F, Config, 2>(pw, &data.prover_only, &data.common)
+                    .is_err(),
+                "changed public functional"
+            );
+        }
         for i in narrow::START..wire.len() {
             let mut bad = wire.clone();
             bad[i] += F::ONE;

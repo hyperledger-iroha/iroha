@@ -1290,6 +1290,11 @@ mod tests {
         use crate::smartcontracts::isi::sccp::test_support::SampleInstructions as I;
         let one = |instruction: InstructionBox| shape(vec![instruction]);
         assert_eq!(
+            one(I::register_token().into()),
+            None,
+            "registration also pays the ordinary transaction fee"
+        );
+        assert_eq!(
             one(I::advance().into()),
             Some(SccpExemptClassV1::KeeperAdvance {
                 network: I::advance().network

@@ -304,6 +304,47 @@ power for as long as the route has a revision.
 A route has numbered **revisions** (`u32`, from 1). Each revision binds exactly
 one deployed destination contract (§4.14).
 
+#### 2.3.1 Permissionless token registration
+
+With `iroha.sccp.tokens.v1` active and SCCP enabled, any signer can register an
+existing Taira asset with global balances. The signer needs no issuer role,
+operator key, citizen bond or listing vote. The only input to
+`RegisterSccpTokenV1` (`iroha.sccp.register_token.v1`) is `asset_definition`,
+the canonical asset definition ID. A symbol, alias or destination address
+cannot select the definition.
+
+A successful first registration transfers **10 XOR** from the signer's own
+balance to the fee sink in the committed parent block. The network also
+charges its ordinary transaction fee. A sponsor of that fee does not pay the
+registration charge. The sink cannot pay itself. The transfer, new receipt
+and any new protocol custody account commit together. A missing asset,
+insufficient balance, duplicate or later transaction failure leaves no
+registration charge. Ordinary transaction fee rules still apply.
+
+`world.sccp_tokens` records the payer and block height under the definition ID.
+The payer gains no minting, withdrawal or administrative rights. Issuer
+retirement removes the receipt along with the definition, so a later use of
+the same ID must register again. Existing route liabilities retain their
+ordinary protection under §4.15.
+
+On a network that lacks the TON testnet KUSD route, paid registration of the
+canonical KUSD definition also provisions the empty profile and its derived
+escrow. The definition must pass the route's global balance and precision
+checks. No other token can claim that profile by using the same symbol.
+A token can be registered before a destination supports it. Only a verified
+destination revision can carry transfers (§4.14). Registration never selects
+a contract, changes an existing route or authorizes a mint.
+
+Use the same canonical ID for the signed command and the public lookup.
+
+```sh
+iroha --fee-payer authority sccp register-token --asset "$ASSET_DEFINITION_ID"
+iroha sccp token --asset "$ASSET_DEFINITION_ID"
+```
+
+Use `--emit-instructions` in place of `--fee-payer authority` to inspect the
+unsigned instruction. Check the route registry for activation separately.
+
 ### 2.4 Source chains
 
 `source_chain(p)` is the profile whose light client verifies events of `p`: it
@@ -4212,7 +4253,9 @@ are operator-governed.
   only the route's asset (§2.3), and no route reads another route's balance.
   `InitializeSccpV1` creates the four XOR escrows in baseline genesis.
   Either [signed SCCP recipe](live_runtime_upgrades.md#34-optional-signed-global-foundations)
-  also creates the TON testnet KUSD escrow. Installing software that recognizes
+  also creates the TON testnet KUSD escrow. On an earlier foundation a paid
+  KUSD registration (§2.3.1) can create the missing escrow and empty route.
+  Installing software that recognizes
   another profile leaves the original registrations and events unchanged. The
   Solana escrow is created when the Parliament activates that network's first
   profile (§4.14.3).
@@ -4489,6 +4532,7 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
 | `InitializeSccpV1` | genesis block only | — |
 | `Keepalive` | any Ed25519 authority, which may be unregistered | exempt when eligible (§4.7.4 K5); a block with a non-due keepalive is `Invalid` (K2) |
 | `SubmitSccpForgeryEvidenceV1` | any, which may be unregistered | exempt when eligible (ingress pre-verified and deduplicated, §4.9); a block whose evidence fails at execution is `Invalid` (R-EX) |
+| `RegisterSccpTokenV1` | any signer (§2.3.1) | 10 XOR on first registration plus the ordinary transaction fee |
 | `RecordSccpMessage` | the sender | ordinary |
 | `SubmitSccpInboundMessageV1` | any | ordinary; exempt on success as an eligible self-claim (§4.12.4) |
 | `SettleSccpV1` | any | ordinary; exempt on success as an eligible inbound self-claim that can progress (§4.12.4) |
@@ -6302,6 +6346,7 @@ service refusal, never an empty list or a claim that source data was pruned.
 | Route | Path | Content |
 |---|---|---|
 | `sccp.capabilities` | `GET /v1/sccp/capabilities` | `{network_id, chain_id, consensus_instance, finality constants (X layout id, DST_SIG, RESULT_TAG, RESULT_BODY_TAG), parameters, committed_height, current_generation (with its deadline), liability_clock, coalition_slashable_floor (§9.11), the forgery-hold summary, the seated panel ids, the launch-gate state (§10.2), profiles (the newest compiled light-client profile of each network with supported_until_ms), profiles_policy_hash (commitment to the versions active at the next block, the SCCP input of the confidential policy digest, §4.13.2), light_client_profiles[{network, version, profile_hash, activation_height, proposal_id, supported_until_ms}] (active at the next block), path templates, limits (page sizes)}` |
+| `sccp.token` | `GET /v1/sccp/tokens/{definition_id}` | paid registration with `asset_definition`, `registered_by` and `registered_at_height`. Missing returns 404. |
 | `sccp.registry` | `GET /v1/sccp/registry` | routes, escrow, `stranded`, revisions, deployments, initial committee pin, activation, `destination_frozen`, `destination_paused`, `next_control_nonce`, liability, cap, `next_outbound_nonce`, `forgery_floor`, quarantine, and each network's active fast pause |
 | `sccp.messages.recent` | `GET /v1/sccp/messages/recent?direction=outbound\|inbound&network&before&limit≤50` | records of one direction (default outbound), newest first: outbound by `(height, commitment_index)` with their state, inbound by `(proven_at_height, message_id)`; `next_before` is `<height>:<index>` or `<height>:<message id hex>`. The inbound listing scans every inbound record until state indexes them by height |
 | `sccp.message.status` | `GET /v1/sccp/messages/{message_id}` | `SccpMessageStatusV1`: `outbound{record, state}` with state `recorded{deadline_ms, provable}\|voided\|refunded\|stranded` (`provable` once the record height is committed), `inbound{record}` whose status is `pending{reason}\|released\|bounced{bounce_message_id}`, or `unknown` (no record: a burn not proven yet) |

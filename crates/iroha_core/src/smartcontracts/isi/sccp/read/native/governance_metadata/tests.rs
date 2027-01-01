@@ -36,6 +36,47 @@ fn parity<
 }
 
 #[test]
+fn token_registration_is_keyed_by_definition_and_charged_to_the_request() {
+    let state = blank_state();
+    let mut block = state.block(header(40));
+    let mut tx = block.transaction();
+    let id = iroha_data_model::sccp::escrow::sccp_taira_kusd_asset_definition_id();
+    let pool = AllocationBudget::new(4096);
+    let stop = AtomicBool::new(false);
+    assert!(matches!(
+        token(&tx, id.aid_bytes(), &pool, control(&stop)),
+        Err(SccpNativeReadError::NotFound(_))
+    ));
+    tx.world.sccp_tokens.insert(
+        id.clone(),
+        iroha_data_model::sccp::registry::SccpTokenRegistrationV1 {
+            registered_by: authority(3),
+            registered_at_height: 39,
+        },
+    );
+    let result = token(&tx, id.aid_bytes(), &pool, control(&stop)).unwrap();
+    assert_eq!(result.data().asset_definition, id);
+    assert_eq!(result.data().registered_by, authority(3));
+    assert_eq!(result.data().registered_at_height, 39);
+    assert!(pool.reserved_bytes() > 0);
+    drop(result);
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert!(
+        token(
+            &tx,
+            id.aid_bytes(),
+            &AllocationBudget::new(1),
+            control(&stop)
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        token(&tx, [0; 16], &pool, control(&stop)),
+        Err(SccpNativeReadError::Request(_))
+    ));
+}
+
+#[test]
 fn registry_and_revisions_borrow_original_graphs_and_preserve_every_codec() {
     let state = blank_state();
     let mut block = state.block(header(40));

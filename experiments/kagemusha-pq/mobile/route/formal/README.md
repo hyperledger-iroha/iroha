@@ -270,7 +270,95 @@ opening, a commitment to that vector or an authenticated degree bound.
 two endpoints and the quotient at the tower point. It proves the
 three denominators are nonzero when the endpoints differ and the
 tower point has nonzero high limb. This concerns the algebra of the
-slot, assuming the private wrapper data.
+slot for any supplied shift. In the circuit the shift comes from
+the frame and restored public words.
+
+[Share](Share.lean) uses additivity in the 29 offset words. It proves
+the two orders of translation agree, public reconstruction inverts
+the public part, and the original and reconstructed triples have the
+same residual even when it is nonzero. The three-site check determines
+the third translated cubic under the interpolation hypotheses. For
+each scalar, subtracting the known 29-word contribution gives exactly
+the original query on the source and private offsets. The bridge
+assumes that one source and one offset vector are used throughout.
+
+[ArityBound](ArityBound.lean) counts a specific sumcheck encoding on
+this 458,948-word input. On an axis of size a the product of two
+interpolants reserves slots through degree 2(a−1). Omit one slot
+using the previous claim. Since a ≤ 2^(a−1), a product of axis
+sizes above 2¹⁸ requires a sum of at least 19 for a−1. Nineteen
+binary axes attain the minimum of 38 elements. They cost 304, 608
+or 1,216 bytes at fixed widths of 8, 16 or 32 bytes, before a terminal
+opening, commitments or framing. This excludes the two extension
+encodings under 306 bytes. It says nothing about other encodings
+or the security of any of these choices.
+
+On the physical table there are 2²⁰ coordinates. The same argument
+now requires 40 elements, or at least 320, 640 and 1,280 bytes at
+the three widths. This exceeds 306 bytes even at the smallest width.
+
+For the combined stack, even the 3 × 2²⁰ live positions exceed 2²¹.
+This encoding takes at least 44 elements, or 352, 704 and 1,408 bytes,
+without the final opening. These counts include no security estimate.
+
+## From a sealed table to a weighted claim
+
+[Panel](Panel.lean) proves that inserting the private offsets and
+pads into a vacant block and replacing its weights preserves the
+desired inner product. [PanelSupport](PanelSupport.lean) supplies
+vacancy for the scatter with its anchor corrections, assuming the
+support bounds. In this early equation the pads have zero weight.
+The combined equation below assigns both pads their late weights.
+
+[Branch](Branch.lean) proves the power and high-part recurrences on
+the Boolean cube and their multilinear extension at arbitrary field
+coordinates. [Merged](Merged.lean) proves that the selected fixed state
+can be subtracted before the final six steps, so both contributions
+share one low scan. Its compact form assumes the specified head
+weights. These statements concern the equations implemented in
+[functional.rs](../functional.rs). They do not certify Rust compilation.
+
+[Scalar](Scalar.lean) bounds the set of passing scalars for a fixed
+incorrect claim. [PanelQuery](PanelQuery.lean) identifies the physical
+inner product with the offset functional and carries that bound through
+the packing. For two fixed parents, if either is wrong, all jointly
+passing pairs lie in a set of at most six values in the corresponding
+coordinate. Under a uniform marginal on that coordinate the probability
+is at most 6/p⁴, below 2⁻²⁵³. There is no product of error probabilities
+here. This bound assumes the private equality is actually verified.
+It does not establish that the source preimage is fixed or known,
+that the transcript samples an independent field element, or that
+adaptive recursive composition is sound in the quantum random oracle
+model.
+
+[Transpose](Transpose.lean) checks the two updated offset weights,
+the public correction and direct target, and both negative pad terms.
+The per-site split follows under the individual consistency hypotheses.
+[Stack](Stack.lean) proves the 64-position correction, the joint
+contraction and the 22-coordinate multilinear evaluation, using a
+separate geometric sum for the two late blocks. The second block
+contributes zero regardless of its contents.
+
+[Late](Late.lean) treats the combined equality as E(ρ) + σ L(ρ) = 0.
+For fixed inputs with a wrong early claim or a wrong late value, at
+most six ρ permit every σ. For every other ρ at most one σ works.
+The number of accepting pairs divided by the size of the whole pair
+space is at most 7/p⁴, below 2⁻²⁵³. Joint acceptance requires passage
+in each slot, including any incorrect one. Applying that bound requires
+a uniform pair in the incorrect slot. These lemmas do not infer a
+uniform pair from a hash transcript or authenticate a private vector.
+Three evaluations do not by themselves determine a long polynomial.
+
+[Compose](Compose.lean) connects component agreement to the full
+product residual. With the source, pivot, multilinear weights, pads
+and late vectors fixed across all sites, a coefficient mismatch
+gives a nonzero polynomial of degree at most 2n. Either all three
+sites lie in a fixed set of at most 2n roots or the scalar exception
+bound applies to that instance. The endpoint count is below 2⁻²¹⁴
+as a fraction of the explicit pair denominator above. It requires
+distinct admissible endpoints and the same residual across the
+counted choices. This does not assign that probability to a hash
+transcript or a prover choosing its own inputs adaptively.
 
 ## Masked packet
 
@@ -280,6 +368,27 @@ points, and unique recovery of the third cubic from the free pair
 under the public equation. For fixed offsets and pads it proves
 cancellation of the translation. This last fact assumes the same
 offsets for both openings. It does not bind them to a vector digest.
+
+[IdealShare](IdealShare.lean) handles the packet with the private
+offsets inside the source digest. After replacing both compressed
+seals, fix the seed, public shifts, underlying free values and 13
+private tail words before drawing the 16 independent uniform head
+words. The response is an affine translation of those heads with a
+unique inverse. This needs no uniformity of the seed or public shifts.
+The exact histogram identity extends to a second state selected by
+the first published response. Further computation must see those
+heads only through the responses and use the common continuation.
+Under the assumed seal laws, publication identities and independence
+conditions, the four-seal distance stays below 2⁻²²². After a common
+acceptance event of reference probability at least one half, it is
+below 2⁻²²¹. These hypotheses have not been verified for the wallet.
+The result excludes arbitrary retries, extra opening messages and
+end-to-end simulation.
+
+The following counts also study a distinct conditional model with
+direct dependence of the wrapper on the offset words. Its additional
+prefix argument is unnecessary for the translation after seal
+replacement above.
 
 [Triangular](Triangular.lean) and [MaskedView](MaskedView.lean)
 handle 16 free coordinates. For independent uniform A in F¹⁶, B in
@@ -338,12 +447,14 @@ The actual randomness source remains an implementation assumption.
 
 [Source](Source.lean) checks canonical splitting, local Boolean and
 carry identities, the complement update and compression counts. It
-does not formalize the full Rust SHA implementation. The inner X input
+does not formalize the full Rust SHA implementation. The inner Y input
 needs 65,537 SHA-384 blocks and the late input needs 262,145.
 Each compressed commitment adds two blocks for its tag and three for
-the final hash. At 2,488 gates per block, directly repeating all these
-hashes for two parents would add 1,630,595,392 gates before input packing.
-This count rules out that specific replay in 32,768 rows.
+the final hash. At 2,256 gates per block, directly repeating all these
+hashes for two parents would add 1,478,546,304 gates before input packing.
+That lemma counts only the vector digests and both seal constructions.
+The packed panel occupies space inside the same source digest.
+This direct replay exceeds the entire 32,768-row circuit budget.
 The source wrapper itself takes three blocks. The model also counts
 the backend blinding rows at degree 2¹⁵. Four octary folds require
 4,828 rows and leave 27,940 for the circuit including finalization.

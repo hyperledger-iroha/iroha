@@ -107,6 +107,7 @@ fn sccp_native_routes_match_catalog_and_exact_selectors() {
         assert!(!paths.contains_key(retired));
     }
     for (route, schema) in [
+        (sccp::TOKEN, "SccpTokenRegistrationV1"),
         (sccp::MESSAGE_PROOF, "SccpMessageProofBundleV1"),
         (sccp::CONTROL_PROOF, "SccpControlProofBundleV1"),
         (sccp::FINALITY, "SccpCertificateV1"),
@@ -186,6 +187,32 @@ fn sccp_native_routes_match_catalog_and_exact_selectors() {
         assert!(responses["200"]["headers"].get("ETag").is_none());
         assert!(responses.get("304").is_none());
     }
+}
+
+#[test]
+fn sccp_token_schema_binds_the_asset_definition_and_paid_receipt() {
+    use iroha_torii_shared::route_catalog::sccp;
+    let registration = iroha_sccp::api::SccpTokenRegistrationV1 {
+        asset_definition: iroha_data_model::sccp::escrow::sccp_taira_kusd_asset_definition_id(),
+        registered_by: iroha_test_samples::ALICE_ID.clone(),
+        registered_at_height: 1,
+    };
+    let schemas = openapi_schemas();
+    let name = "SccpTokenRegistrationV1";
+    let value = norito::json::to_value(&registration).unwrap();
+    assert_closed_fields(&schemas, name, &value);
+    let properties = &schemas[name]["properties"];
+    assert_eq!(
+        properties["registered_at_height"]["minimum"].as_u64(),
+        Some(1)
+    );
+    let document = canonical_document();
+    let operation = &document["paths"][sccp::TOKEN.path()]["get"];
+    let parameter = &operation["parameters"][0];
+    assert_eq!(parameter["name"].as_str(), Some("definition_id"));
+    assert_eq!(parameter["in"].as_str(), Some("path"));
+    assert_eq!(parameter["schema"], properties["asset_definition"]);
+    assert!(operation["responses"].get("404").is_some());
 }
 
 #[test]

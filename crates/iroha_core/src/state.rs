@@ -4884,7 +4884,8 @@ pub struct WorldData {
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: Storage<String, u64>,
     /// Permissionless SCCP registrations by asset definition.
-    pub(crate) sccp_tokens: Storage<AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
+    pub(crate) sccp_tokens:
+        Storage<AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
     /// Priced private-settlement bundles: the live registration with its recorded Commit
     /// certificates, or the terminal receipt or release.
     pub(crate) priced_settlement_bundles: Storage<PricedBundleIdV1, PricedBundleStateV1>,
@@ -6076,7 +6077,11 @@ pub struct WorldBlockFields<'world> {
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: StorageField<'world, String, u64>,
     /// Permissionless SCCP registrations by asset definition.
-    pub(crate) sccp_tokens: StorageField<'world, AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
+    pub(crate) sccp_tokens: StorageField<
+        'world,
+        AssetDefinitionId,
+        iroha_data_model::sccp::registry::SccpTokenRegistrationV1,
+    >,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageField<'world, PricedBundleIdV1, PricedBundleStateV1>,
@@ -7740,6 +7745,7 @@ impl WorldBlock<'_> {
             sccp_light_client_profiles,
             sccp_risk,
             sccp_release_at,
+            sccp_tokens,
         );
         Ok(())
     }
@@ -8080,7 +8086,12 @@ pub struct WorldTransaction<'block, 'world> {
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: WorldMap<'block, 'world, String, u64>,
     /// Permissionless SCCP registrations by asset definition.
-    pub(crate) sccp_tokens: WorldMap<'block, 'world, AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
+    pub(crate) sccp_tokens: WorldMap<
+        'block,
+        'world,
+        AssetDefinitionId,
+        iroha_data_model::sccp::registry::SccpTokenRegistrationV1,
+    >,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         WorldMap<'block, 'world, PricedBundleIdV1, PricedBundleStateV1>,
@@ -10580,7 +10591,11 @@ pub struct WorldView<'world> {
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: StorageView<'world, String, u64>,
     /// Permissionless SCCP registrations by asset definition.
-    pub(crate) sccp_tokens: StorageView<'world, AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
+    pub(crate) sccp_tokens: StorageView<
+        'world,
+        AssetDefinitionId,
+        iroha_data_model::sccp::registry::SccpTokenRegistrationV1,
+    >,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageView<'world, PricedBundleIdV1, PricedBundleStateV1>,

@@ -40067,6 +40067,7 @@ impl Torii {
             LIGHT_CLIENT_SETS => public_get(sccp::handler_light_client_sets);
             LIGHT_CLIENT_CHECKPOINTS => public_get(sccp::handler_light_client_checkpoints);
             REGISTRY => public_get(sccp::handler_registry);
+            TOKEN => public_get(sccp::handler_token);
             SOLANA_ATTESTATIONS => limited_public_post(sccp::solana::handler_attestations, sccp::solana::MAX_REQUEST_BYTES);
             FORGERY_HOLD => public_get(sccp::handler_forgery_hold);
             FAST_PAUSE => public_get(sccp::handler_fast_pause);

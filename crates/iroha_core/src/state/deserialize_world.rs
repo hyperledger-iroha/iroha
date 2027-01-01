@@ -9503,7 +9503,10 @@ fn decode_world_fields_for_chain(
     let sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1> =
         take_required_table(&mut map, "sccp_risk")?;
     let sccp_release_at: Storage<String, u64> = take_required_table(&mut map, "sccp_release_at")?;
-    let sccp_tokens: Storage<iroha_data_model::asset::AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1> = take_required_table(&mut map, "sccp_tokens")?;
+    let sccp_tokens: Storage<
+        iroha_data_model::asset::AssetDefinitionId,
+        iroha_data_model::sccp::registry::SccpTokenRegistrationV1,
+    > = take_required_table(&mut map, "sccp_tokens")?;
     let kaigi_calls: Storage<
         iroha_data_model::kaigi::KaigiId,
         iroha_data_model::kaigi::session::KaigiCallV1,
