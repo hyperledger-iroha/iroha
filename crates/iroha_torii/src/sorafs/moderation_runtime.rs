@@ -1786,6 +1786,10 @@ mod tests {
                 ModerationStrictIngressFailureV1::Backpressure,
             ),
             (
+                ForgeryIngressError::LightClientRateLimited,
+                ModerationStrictIngressFailureV1::Backpressure,
+            ),
+            (
                 ForgeryIngressError::Duplicate,
                 ModerationStrictIngressFailureV1::PermanentRejection,
             ),

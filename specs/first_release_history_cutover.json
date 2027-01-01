@@ -1509,7 +1509,7 @@
       "A future authenticated checkpoint must state its height, block hash and certified result, how they are authenticated against the genesis-bound committee schedule, and the suffix it verifies: the blocks after the checkpoint, replayed and compared with their certificates.",
       "It verifies nothing below its height and cannot retroactively validate discarded history."
     ],
-    "section_sha256": "d8f764dda5a35136d358af5a743834c6e2647c8f53533eddba663fe5ef235a40",
+    "section_sha256": "64f9ee3a23609afe55621a66f50d9329fb2a243fc701cbd7215fca186abcd9f6",
     "anchors": [
       {
         "path": "crates/iroha_core/src/sumeragi/node.rs",
@@ -1528,10 +1528,6 @@
         "contains": "(false, Some(_)) => Err(StateRestoreError::NativeExecutionReplayRequired),"
       },
       {
-        "path": "crates/iroha_core/src/state/taira_successor/source.rs",
-        "contains": "if !keyed_state || certified.is_some() {"
-      },
-      {
         "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",
         "contains": "if captured != claim.certified {"
       },
@@ -1542,18 +1538,6 @@
       {
         "path": "crates/iroha_core/src/state/native_execution_tip.rs",
         "contains": "\"Taira recovery requires a current snapshot above the archived prefix\".into(),"
-      },
-      {
-        "path": "crates/iroha_core/src/state/taira_successor/source.rs",
-        "contains": "impl SnapshotHistory for SourceHistory<'_> {"
-      },
-      {
-        "path": "crates/iroha_core/src/state/taira_successor/source.rs",
-        "contains": "pins.check_root(root)?;"
-      },
-      {
-        "path": "crates/irohad/src/taira_cut_refusal.rs",
-        "contains": "!iroha_core::sumeragi::node::TAIRA_CUT_SOURCE,"
       },
       {
         "path": "crates/iroha_core/src/state/world_projection.rs",

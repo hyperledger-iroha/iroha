@@ -2620,12 +2620,8 @@ fn mk_app_state_for_tests_with_native_scope(
         iroha_core::da::ReplayCacheConfig::new(),
     ));
     let da_ingest = iroha_config::parameters::actual::DaIngest::default();
-    let da_upload_finishes = Arc::new(tokio::sync::Semaphore::new(
-        da_ingest.max_concurrent_compute_jobs.get(),
-    ));
-    let da_ingest_compute_inflight = Arc::new(tokio::sync::Semaphore::new(
-        da_ingest.max_concurrent_compute_jobs.get(),
-    ));
+    #[cfg(feature = "app_api")]
+    let da_compute_lane = da::ComputeLane::new(da_ingest.max_concurrent_compute_jobs);
     let da_receipt_signer = checked_torii_test_keypair_from_seed_byte(
         0xb4,
         Algorithm::Secp256k1,
@@ -2781,9 +2777,14 @@ fn mk_app_state_for_tests_with_native_scope(
         torii_proxy_http_ingress_envelope,
         torii_proxy_memory_inflight: Arc::new(tokio::sync::Semaphore::new(1)),
         torii_proxy_receiver_memory_inflight: Arc::new(tokio::sync::Semaphore::new(1)),
+        torii_proxy_receiver_body_inflight: ByteWeightedMemoryPool::new(
+            torii_proxy_http_ingress_envelope.body_bytes,
+        )
+        .expect("fixture proxy envelope admits a nonempty body"),
         query_ingress_inflight: Arc::new(tokio::sync::Semaphore::new(
             query_memory.ingress_slots.get(),
         )),
+        query_delivery_shares: super::query_delivery_shares(&query_fanout_inflight),
         query_fanout_inflight,
         app_routed_read_body_inflight: ByteWeightedMemoryPool::new(
             query_memory.routed_read_body_pool_bytes,
@@ -2970,8 +2971,8 @@ fn mk_app_state_for_tests_with_native_scope(
             Some(defaults::torii::recipient_lookup::REQUESTS_PER_MINUTE),
         ),
         da_ingest,
-        da_ingest_compute_inflight,
-        da_upload_finishes,
+        #[cfg(feature = "app_api")]
+        da_compute_lane,
         da_spooler: None,
         #[cfg(feature = "app_api")]
         sorafs_cache,

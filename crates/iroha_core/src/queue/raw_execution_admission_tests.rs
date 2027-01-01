@@ -111,7 +111,7 @@ fn private_root_refuses_gossiped_raw_ivm_with_the_same_typed_error() {
     let plan = queue
         .route_plan_with_state(&raw, &state)
         .expect("the queue's own routing resolves raw IVM, which is why admission must decide");
-    let admitted = queue.admit_gossip_with_state(raw, &state, &plan);
+    let admitted = queue.admit_gossip_with_state(raw, &state, &plan, None);
     assert!(
         matches!(
             &admitted,

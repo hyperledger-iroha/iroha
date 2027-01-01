@@ -1015,11 +1015,7 @@ fn fold_block(
                 if failure.is_some() {
                     return;
                 }
-                let transaction = BorrowedNetworkTransaction {
-                    entrypoint,
-                    entrypoint_hash: entrypoint.hash(),
-                    result,
-                };
+                let transaction = BorrowedNetworkTransaction::new(entrypoint, result);
                 match project_transaction(
                     &transaction,
                     block_height,

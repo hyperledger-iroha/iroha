@@ -7695,3 +7695,59 @@ def test_integrated_game_and_time_limits_keep_consensus_owners_and_enforcement()
                 assert any("no longer contains" in problem for problem in found), (identifier, found)
             finally:
                 CHECKER["_OVERRIDES"].pop(path)
+
+
+@pytest.mark.parametrize(
+    ("part", "whole", "texts"),
+    [
+        (
+            "_INTEGER_ITEM_PART",
+            "INTEGER_ITEM",
+            ["const A: u64 = 1;", "{ pub(crate) static B_2 : usize = 2;", "pub\tconst C:u8\n= 3;"],
+        ),
+        ("_CONST_NAME", "CONST_DEFINITION", ["pub(in a::b) const A: Id = X;", "{const\tB:u8=1;"]),
+        ("_STATIC_NAME", "STATIC_DEFINITION", ["pub static A: Lazy<u8> = X;", ";static\tB: u8=1;"]),
+        ("_INLINE_MODULE_PART", "INLINE_MODULE", ["  pub(super) mod tests {", "mod\ta{"]),
+        (
+            "_CAP_FUNCTION_PART",
+            "CAP_FUNCTION",
+            ["min(a, b)", "x + cmp::max::<u64> (a, b)", "<u64 as Ord>::clamp(n, 2, 64)"],
+        ),
+    ],
+)
+def test_a_pre_check_finds_a_part_of_every_match(part: str, whole: str, texts: list) -> None:
+    for text in texts:
+        found = CHECKER[whole].search(text)
+        assert found is not None, text
+        assert CHECKER[part].search(found.group(0)) is not None, text
+    assert CHECKER[part].search("fn quiet(limit: &u64) -> bool { a.minimum(b) }") is None
+
+
+def test_patterns_check_the_character_in_front_of_a_word() -> None:
+    for name, text, count in (
+        ("_USE_STATEMENT", "use a; reuse b; x.use c;", 2),
+        ("_MODULE_DECLARATION", "mod a; amod b; {mod c {", 2),
+        ("_ITEM_DEFINITION", "const A: u8 = 1; xconst B: u8 = 1; (static C: u8", 2),
+        ("RELATIONAL", "a < b; a <= b; a<b; a <=b; a >> b; a => b", 2),
+    ):
+        assert len(CHECKER[name].findall(text)) == count, (name, text)
+    mask = CHECKER["code_mask"]
+    assert mask("xr\"a\\\" b\" y") == "xr" + " " * 8 + "y"
+    assert mask("br#\"a\"b\"# y b'c' b\"d\"") == " " * 10 + "y" + " " * 10
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "const A: u64 = 1;\npub const B: usize = 2;",
+        "{const A: u8 = 1;const B: u8 = 2;}\n\n\tpub(crate) static C: u32\n= 3;",
+        "\nconst A: u64 = 1; x const B: u64 = 2;",
+        "pub(\nconst A: u64 = 1; ) const B: u64 = 2;",
+        "impl<const N: usize> S<N> { const A: u16 = 1; }",
+        "fn quiet() {}",
+    ],
+)
+def test_the_fast_search_finds_every_integer_item(text: str) -> None:
+    expected = [(match.group(1), match.end()) for match in CHECKER["INTEGER_ITEM"].finditer(text)]
+    found = CHECKER["_integer_items"](text)
+    assert [(match.group(1), match.end()) for match in found] == expected

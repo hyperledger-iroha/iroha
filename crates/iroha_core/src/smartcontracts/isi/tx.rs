@@ -72,20 +72,18 @@ fn transaction_filter_candidate_block_heights(
             .narrow_block_heights_by_transaction_authority(&mut best, authority);
     }
     if !filters.authority_in.is_empty() {
-        let mut candidates = BTreeSet::new();
-        for authority in &filters.authority_in {
-            let indexed = state_ro
-                .kura()
-                .get_block_heights_by_transaction_authority(authority)?;
-            candidates.extend(indexed);
-        }
-        intersect_block_candidate_heights(&mut best, candidates);
+        state_ro
+            .kura()
+            .narrow_block_heights_by_transaction_authorities(&mut best, &filters.authority_in)?;
     }
     if filters.ts_ge.is_some() || filters.ts_le.is_some() {
-        let candidates = state_ro
+        state_ro
             .kura()
-            .get_block_heights_by_transaction_timestamp_range(filters.ts_ge, filters.ts_le)?;
-        intersect_block_candidate_heights(&mut best, candidates);
+            .narrow_block_heights_by_transaction_timestamp_range(
+                &mut best,
+                filters.ts_ge,
+                filters.ts_le,
+            )?;
     }
     if let Some(result_ok) = filters.result_ok {
         state_ro
@@ -93,14 +91,12 @@ fn transaction_filter_candidate_block_heights(
             .narrow_block_heights_by_transaction_result_status(&mut best, result_ok);
     }
     if !filters.result_ok_in.is_empty() {
-        let mut candidates = BTreeSet::new();
-        for result_ok in filters.result_ok_in.iter().copied() {
-            let indexed = state_ro
-                .kura()
-                .get_block_heights_by_transaction_result_status(result_ok)?;
-            candidates.extend(indexed);
-        }
-        intersect_block_candidate_heights(&mut best, candidates);
+        state_ro
+            .kura()
+            .narrow_block_heights_by_transaction_result_statuses(
+                &mut best,
+                &filters.result_ok_in,
+            )?;
     }
     best
 }
@@ -727,13 +723,12 @@ pub(crate) fn read_finalized_event_carrier(
 
 /// Read one complete native execution for an off-chain reader.
 ///
-/// The carrier is authenticated by a descending walk that starts at the
-/// nearest verified history checkpoint at or above `height` (or the tip), so
-/// any height costs at most
-/// [`HISTORY_CHECKPOINT_INTERVAL`](crate::kura::history_checkpoints::HISTORY_CHECKPOINT_INTERVAL)
-/// `+ 1` source blocks, unlike [`read_finalized_execution_carrier`], which
-/// verifies the whole prefix from signed genesis. Its source work depends on
-/// node-local checkpoints, so on-chain readers must use the prefix reader.
+/// Start at the nearest retained checkpoint at or above `height` or at the tip.
+/// Treat a single height as a one-block page so the next descending read or
+/// retry can resume at the parent of the last authenticated child. The parent
+/// frame still requires full admission and verification. Source work depends
+/// on node-local checkpoints, so on-chain readers must use
+/// [`read_finalized_execution_carrier`].
 /// # Errors
 /// Rejects zero/exceeded bounds, unavailable or contradicted history, retired
 /// carriers and inconsistent outputs.
@@ -758,7 +753,7 @@ pub(crate) fn read_executed_carrier_from_checkpoints(
     read_budget.with(|| {
         source
             .with_read_budget(read_budget)
-            .visit_executed_backwards_from_checkpoints(
+            .visit_transaction_page_from_checkpoints(
                 height,
                 height,
                 |blocks, bytes| {
@@ -2710,6 +2705,37 @@ pub(crate) mod tests {
                 .iter()
                 .all(|transaction| transaction.result().as_ref().is_err())
         );
+    }
+    #[test]
+    fn transaction_plan_charges_a_carrier_even_when_different_inputs_match_each_filter() {
+        let fixture = canonical_query_fixture();
+        let view = fixture.state.view();
+        // Only the second input has this authority. Only the first is within
+        // the time bound. The carrier still belongs in the metered walk.
+        let second = fixture.store.blocks[fixture.target_height.get() - 1]
+            .network_entrypoint_at(1)
+            .unwrap();
+        let filter = CompoundPredicate::<CommittedTransaction>::from_filters(CommittedTxFilters {
+            authority_in: vec![second.authority_opt().unwrap().clone()],
+            ts_le: Some(fixture.target_timestamp_ms),
+            result_ok_in: vec![false],
+            ..Default::default()
+        });
+        assert_eq!(
+            transaction_query_plan(&filter, &view),
+            Some(BTreeSet::from([fixture.target_height]))
+        );
+        assert!(execute_indexed_carrier_query(&view, &filter).is_empty());
+        let error = visit_committed_transactions_with_work_budget(
+            &view,
+            &filter,
+            64,
+            1,
+            TRANSACTION_HISTORY_MAX_BYTES,
+            |_, _| Ok(ControlFlow::Continue(())),
+        )
+        .expect_err("a single unit cannot admit the selected two-input carrier");
+        assert_eq!(error, QueryExecutionFail::GasBudgetExceeded);
     }
     #[test]
     fn finalized_carrier_reader_and_state_wrapper_admit_exact_wire_and_work() {

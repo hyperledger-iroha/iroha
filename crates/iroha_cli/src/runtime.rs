@@ -368,8 +368,8 @@ pub struct EndorseChangeSetArgs {
     /// Path to a JSON file with the `ChangeSetV1` to endorse
     #[arg(long, value_name = "PATH")]
     file: std::path::PathBuf,
-    /// File holding the release signer's private key (multihash hex); it is read at run time
-    /// and never printed
+    /// Absolute path of an owner-only file (mode 0600 or 0400) holding the release signer's
+    /// private key (multihash hex); it is read at run time and never printed
     #[arg(long, value_name = "PATH")]
     signer_key_file: std::path::PathBuf,
 }
@@ -380,12 +380,10 @@ impl Run for EndorseChangeSetArgs {
         let id = change_set
             .id()
             .map_err(|error| eyre!("change-set identity: {error}"))?;
-        let key = read_private_key(&self.signer_key_file)?;
-        let signer = iroha::crypto::KeyPair::from(key.clone())
-            .public_key()
-            .clone();
-        let endorsement = ChangeSetEndorsementV1::sign(id, signer, &key)
-            .map_err(|error| eyre!("failed to sign the endorsement: {error}"))?;
+        let key = read_signing_key(&self.signer_key_file)?;
+        let endorsement =
+            ChangeSetEndorsementV1::sign(id, key.public_key().clone(), key.private_key())
+                .map_err(|error| eyre!("failed to sign the endorsement: {error}"))?;
         context.print_data(&endorsement)
     }
 }
@@ -492,8 +490,8 @@ pub struct EndorseArgs {
     /// Path to a JSON file with the `ContainmentV1` to endorse
     #[arg(long, value_name = "PATH")]
     file: std::path::PathBuf,
-    /// File holding the panel member's private key (multihash hex); it is read at run time and
-    /// never printed
+    /// Absolute path of an owner-only file (mode 0600 or 0400) holding the panel member's
+    /// private key (multihash hex); it is read at run time and never printed
     #[arg(long, value_name = "PATH")]
     member_key_file: std::path::PathBuf,
     /// Endorsement time in Unix milliseconds; it must not be after the authorizing block's
@@ -508,10 +506,7 @@ impl Run for EndorseArgs {
         let id = containment
             .id()
             .map_err(|error| eyre!("containment identity: {error}"))?;
-        let key = read_private_key(&self.member_key_file)?;
-        let member = iroha::crypto::KeyPair::from(key.clone())
-            .public_key()
-            .clone();
+        let key = read_signing_key(&self.member_key_file)?;
         let at_ms = match self.at_ms {
             Some(at_ms) => at_ms,
             None => u64::try_from(
@@ -522,8 +517,9 @@ impl Run for EndorseArgs {
             )
             .wrap_err("the system time exceeds u64 milliseconds")?,
         };
-        let endorsement = EndorsementV1::sign(id, at_ms, member, &key)
-            .map_err(|error| eyre!("failed to sign the endorsement: {error}"))?;
+        let endorsement =
+            EndorsementV1::sign(id, at_ms, key.public_key().clone(), key.private_key())
+                .map_err(|error| eyre!("failed to sign the endorsement: {error}"))?;
         context.print_data(&endorsement)
     }
 }
@@ -559,13 +555,10 @@ fn read_json<T: norito::json::JsonDeserialize>(path: &std::path::Path, what: &st
         .wrap_err_with(|| format!("failed to read the {what} file {}", path.display()))?;
     norito::json::from_str(&text).wrap_err_with(|| format!("malformed {what} JSON"))
 }
-fn read_private_key(path: &std::path::Path) -> Result<iroha::crypto::PrivateKey> {
-    std::fs::read_to_string(path)
-        .wrap_err("failed to read the key file")?
-        .trim()
-        .parse::<iroha::crypto::ExposedPrivateKey>()
-        .map(|exposed| exposed.0)
-        .map_err(|_| eyre!("the key file does not hold a private key"))
+/// Load the signing key a runtime command names, under the custody rules every other key-file
+/// flag of this CLI applies ([`crate::operator_key::load_account_signing_key_pair`]).
+fn read_signing_key(path: &std::path::Path) -> Result<iroha::crypto::KeyPair> {
+    crate::operator_key::load_account_signing_key_pair(path)
 }
 fn decode_hex_32(what: &str, value: &str) -> Result<[u8; 32]> {
     let bytes = hex::decode(value.trim().trim_start_matches("0x"))
@@ -653,9 +646,9 @@ mod tests {
 
     #[test]
     fn a_release_signer_endorses_and_the_proposal_carries_the_endorsement() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let (_directory, directory) = crate::operator_key::private_test_directory();
         let change_set = change_set();
-        let change_set_file = directory.path().join("change_set.json");
+        let change_set_file = directory.join("change_set.json");
         std::fs::write(
             &change_set_file,
             norito::json::to_json(&change_set).expect("change-set JSON"),
@@ -666,8 +659,8 @@ mod tests {
         let exposed = iroha::crypto::ExposedPrivateKey(signer.private_key().clone())
             .try_to_multihash_string()
             .expect("key multihash");
-        let key_file = directory.path().join("signer.key");
-        std::fs::write(&key_file, &exposed).expect("write the signer key");
+        let key_file = directory.join("signer.key");
+        crate::operator_key::write_private_test_file(&key_file, exposed.as_bytes());
 
         let mut context = Captured::default();
         EndorseChangeSetArgs {
@@ -687,7 +680,7 @@ mod tests {
         assert_eq!(&endorsement.signer, signer.public_key());
         endorsement.verify().expect("a valid endorsement");
 
-        let endorsement_file = directory.path().join("endorsement.json");
+        let endorsement_file = directory.join("endorsement.json");
         std::fs::write(&endorsement_file, &printed).expect("write the endorsement");
         let mut context = Captured::default();
         ProposeArgs {
@@ -703,6 +696,35 @@ mod tests {
         assert_eq!(
             context.submitted,
             Some(Executable::Instructions(vec![expected].into()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_signing_key_another_account_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_directory, directory) = crate::operator_key::private_test_directory();
+        let signer =
+            iroha::crypto::KeyPair::from_seed(vec![0x22; 32], iroha::crypto::Algorithm::Ed25519);
+        let exposed = iroha::crypto::ExposedPrivateKey(signer.private_key().clone())
+            .try_to_multihash_string()
+            .expect("key multihash");
+        let key_file = directory.join("member.key");
+        crate::operator_key::write_private_test_file(&key_file, exposed.as_bytes());
+        assert_eq!(
+            read_signing_key(&key_file)
+                .expect("an owner-only key")
+                .public_key(),
+            signer.public_key()
+        );
+
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644))
+            .expect("share the key file");
+        let refusal = format!("{:?}", read_signing_key(&key_file).expect_err("shared key"));
+        assert!(
+            !refusal.contains(&exposed),
+            "the key never reaches the error"
         );
     }
 

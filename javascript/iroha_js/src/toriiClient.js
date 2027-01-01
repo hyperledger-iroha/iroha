@@ -2756,16 +2756,25 @@ export class ToriiClient {
    * totals (`specs/finance/bond_ops.md`). Holder entitlements are paged by
    * {@link ToriiClient#getBondEntitlements}. At most 20 records per page; the
    * response is capped at 16 MiB.
-   * @param {{limit?: number, cursor?: string | null, filter?: string, signal?: AbortSignal}} [options]
+   * The request is signed with `canonicalAuth`, or with the client's `canonicalRequestAuth`
+   * when only that is configured. An unsigned read sees public data spaces only.
+   * @param {{limit?: number, cursor?: string | null, filter?: string, signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
    * @returns {Promise<{items: Array<Record<string, unknown>>, nextCursor: string | null, total?: number | bigint}>}
    */
   async listBonds(options = {}) {
     const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(options, "listBonds");
-    assertSupportedOptionKeys(rest, new Set(["limit", "cursor", "filter"]), "listBonds options");
+    assertSupportedOptionKeys(
+      rest,
+      new Set(["limit", "cursor", "filter", CANONICAL_AUTH_FIELD]),
+      "listBonds options",
+    );
+    const canonicalAuth = rest.canonicalAuth === undefined
+      ? this.#canonicalRequestAuth : ToriiClient._normalizeCanonicalAuth(rest.canonicalAuth);
     const response = await this._request("GET", "/v1/bonds", {
       params: bondRecordPageParams(rest, "listBonds"),
       headers: JSON_ACCEPT_HEADERS,
       signal,
+      canonicalAuth,
     });
     await this._expectStatus(response, [200]);
     const payload = await this._readBoundedLosslessIntegerJson(
@@ -2778,19 +2787,24 @@ export class ToriiClient {
   }
 
   /**
-   * Fetch one native bond record (`GET /v1/bonds/{bond_id}`); null when the bond
-   * is not registered (404). The response is capped at 2 MiB.
+   * Fetch one native bond record (`GET /v1/bonds/{bond_id}`); null when the reader
+   * sees no such bond (404). The response is capped at 2 MiB.
+   * The request is signed with `canonicalAuth`, or with the client's `canonicalRequestAuth`
+   * when only that is configured. An unsigned read sees public data spaces only.
    * @param {string} bondId canonical Base58 asset-definition address of the bond
-   * @param {{signal?: AbortSignal}} [options]
+   * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async getBond(bondId, options = {}) {
     const bond = normalizeAssetDefinitionId(bondId, "getBond.bondId");
     const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(options, "getBond");
-    assertSupportedOptionKeys(rest, new Set([]), "getBond options");
+    assertSupportedOptionKeys(rest, new Set([CANONICAL_AUTH_FIELD]), "getBond options");
+    const canonicalAuth = rest.canonicalAuth === undefined
+      ? this.#canonicalRequestAuth : ToriiClient._normalizeCanonicalAuth(rest.canonicalAuth);
     const response = await this._request("GET", `/v1/bonds/${encodeURIComponent(bond)}`, {
       headers: JSON_ACCEPT_HEADERS,
       signal,
+      canonicalAuth,
     });
     if (response.status === 404) {
       return null;
@@ -2812,10 +2826,12 @@ export class ToriiClient {
   /**
    * Page the record-date entitlements of one bond
    * (`GET /v1/bonds/{bond_id}/entitlements`), in cash-flow then holder order;
-   * null when the bond is not registered. `index` and `holder` select one cash
+   * null when the reader sees no such bond. `index` and `holder` select one cash
    * flow or one holder. At most 1000 rows per page; capped at 4 MiB.
+   * The request is signed with `canonicalAuth`, or with the client's `canonicalRequestAuth`
+   * when only that is configured. An unsigned read sees public data spaces only.
    * @param {string} bondId canonical Base58 asset-definition address of the bond
-   * @param {{index?: number, holder?: string, limit?: number, cursor?: string | null, signal?: AbortSignal}} [options]
+   * @param {{index?: number, holder?: string, limit?: number, cursor?: string | null, signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
    * @returns {Promise<{items: Array<Record<string, unknown>>, nextCursor: string | null, total?: number | bigint} | null>}
    */
   async getBondEntitlements(bondId, options = {}) {
@@ -2823,9 +2839,11 @@ export class ToriiClient {
     const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(options, "getBondEntitlements");
     assertSupportedOptionKeys(
       rest,
-      new Set(["index", "holder", "limit", "cursor"]),
+      new Set(["index", "holder", "limit", "cursor", CANONICAL_AUTH_FIELD]),
       "getBondEntitlements options",
     );
+    const canonicalAuth = rest.canonicalAuth === undefined
+      ? this.#canonicalRequestAuth : ToriiClient._normalizeCanonicalAuth(rest.canonicalAuth);
     const holder = rest.holder === undefined
       ? undefined
       : normalizeAccountId(rest.holder, "getBondEntitlements.holder");
@@ -2836,6 +2854,7 @@ export class ToriiClient {
         params: bondEntitlementPageParams({ ...rest, holder }, "getBondEntitlements"),
         headers: JSON_ACCEPT_HEADERS,
         signal,
+        canonicalAuth,
       },
     );
     if (response.status === 404) {
@@ -8998,19 +9017,25 @@ export class ToriiClient {
 
   /**
    * Fetch a subscription (`GET /v1/subscriptions/{subscription_id}`).
+   * The request is signed with `canonicalAuth`, or with the client's `canonicalRequestAuth`
+   * when only that is configured. An unsigned read sees public data spaces only.
    * @param {string} subscriptionId
-   * @param {{signal?: AbortSignal}} [options]
+   * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
    * @returns {Promise<SubscriptionGetResponse | null>}
    */
   async getSubscription(subscriptionId, options = {}) {
     const normalizedId = requireNonEmptyString(subscriptionId, "subscriptionId");
-    const { signal } = normalizeSignalOnlyOption(options, "getSubscription");
+    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(options, "getSubscription");
+    assertSupportedOptionKeys(rest, new Set([CANONICAL_AUTH_FIELD]), "getSubscription options");
+    const canonicalAuth = rest.canonicalAuth === undefined
+      ? this.#canonicalRequestAuth : ToriiClient._normalizeCanonicalAuth(rest.canonicalAuth);
     const response = await this._request(
       "GET",
       `/v1/subscriptions/${encodeURIComponent(normalizedId)}`,
       {
         headers: JSON_ACCEPT_HEADERS,
         signal,
+        canonicalAuth,
       },
     );
     if (response.status === 404) {
@@ -9276,8 +9301,10 @@ export class ToriiClient {
   /**
    * Fetch ISO 20022 message status (`GET /v1/iso20022/messages/{msg_id}`).
    * This node observation does not independently verify monetary settlement.
+   * Message ids are unique per sender. Without `sender`, Torii reads the caller's own
+   * message first, then the only one with this id that the caller may read.
    * @param {string} messageId
-   * @param {{signal?: AbortSignal}} [options]
+   * @param {{signal?: AbortSignal, retryProfile?: string, sender?: string}} [options]
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async getIsoMessageStatus(messageId, options = {}) {
@@ -9290,19 +9317,33 @@ export class ToriiClient {
     if (payload == null) {
       return null;
     }
-    return requireIsoStatusForMessage(normalizeIsoStatusResponse(payload, "ISO status response"), normalizedId);
+    const status = requireIsoStatusForMessage(
+      normalizeIsoStatusResponse(payload, "ISO status response"), normalizedId,
+    );
+    const { sender } = transportOptions;
+    if (sender !== undefined && status.admitting_participant_id !== sender) {
+      rejectError("ISO status response admitting_participant_id does not match the requested sender");
+    }
+    return status;
   }
 
   /**
    * Poll until the node reports a terminal ISO status.
    * The result is an observation, not an independently verified monetary receipt.
+   * `sender` names the participant whose message is meant, as in {@link getIsoMessageStatus}.
    * @param {string} messageId
-   * @param {IsoMessageWaitOptions} [options]
+   * @param {IsoMessageWaitOptions & {sender?: string}} [options]
    * @returns {Promise<Record<string, unknown>>}
    */
   async waitForIsoMessageStatus(messageId, options = {}) {
     const normalizedId = requireNonEmptyString(messageId, "messageId");
-    return this._pollIsoMessageStatus(normalizedId, ToriiClient._normalizeIsoWaitOptions(options));
+    const path = "waitForIsoMessageStatus.options";
+    const { sender, ...wait } = requireIsoPlainObject(options ?? {}, path);
+    const polling = ToriiClient._normalizeIsoWaitOptions(wait, {}, path);
+    const { sender: named } = normalizeIsoStatusOptions(
+      sender === undefined ? {} : { sender }, "waitForIsoMessageStatus",
+    );
+    return this._pollIsoMessageStatus(normalizedId, { ...polling, sender: named });
   }
 
   static _normalizeIsoWaitOptions(options, inherited = {}, optionPath = "waitForIsoMessageStatus.options") {
@@ -9411,7 +9452,8 @@ export class ToriiClient {
   }
 
   async _pollIsoMessageStatus(normalizedId, options, expectedHash = null, hashReported = false) {
-    const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll } = options;
+    const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll, sender } = options;
+    const request = sender === undefined ? { signal, retryProfile } : { signal, retryProfile, sender };
     const runStep = async (step) => {
       try {
         return await waitForPromiseWithSignal(step(), signal);
@@ -9424,7 +9466,7 @@ export class ToriiClient {
     const readStatus = async () => {
       const read = this.getIsoMessageStatus;
       throwIfAborted(signal);
-      const pending = Reflect.apply(read, this, [normalizedId, { signal, retryProfile }]);
+      const pending = Reflect.apply(read, this, [normalizedId, { ...request }]);
       // Copy a synchronous record immediately or a promised record in the first
       // reaction, before the reader can recycle it while runStep unwinds.
       const record = typeof pending?.then === JS_TYPE_FUNCTION ? await pending : pending;
@@ -9698,7 +9740,9 @@ export class ToriiClient {
     // Canonical authentication and caller-supplied nonce headers are one-shot.
     // It is unsafe to replay them after dispatch or to let Fetch follow a
     // redirect after the original endpoint may already have admitted the body.
-    if (hasOneShotAuth) {
+    // Fetch also drops only Authorization on a cross-origin redirect. It would
+    // carry X-API-Token and a 307/308 body past the host and scheme checks above.
+    if (hasOneShotAuth || hasSensitiveTransport) {
       init.redirect = "error";
     } else if (options.redirect !== undefined) {
       init.redirect = options.redirect;
@@ -9719,8 +9763,6 @@ export class ToriiClient {
         query: url.search.startsWith("?") ? url.search.slice(1) : url.search,
         body: bodyForSigning,
         privateKey: canonicalAuth.privateKey,
-        // Single-key Torii authentication requires the signer's public key.
-        includePublicKeyHeader: true,
       });
       for (const [key, value] of objectEntries(canonicalHeaders)) {
         setHeader(initHeaders, key, value);
@@ -12394,7 +12436,7 @@ function normalizeIsoStatusOptions(options, context) {
     );
   }
   const extras = objectKeys(options).filter(
-    (key) => key !== "signal" && key !== "retryProfile",
+    (key) => key !== "signal" && key !== "retryProfile" && key !== "sender",
   );
   if (extras.length > 0) {
     throw createValidationError(
@@ -12408,7 +12450,11 @@ function normalizeIsoStatusOptions(options, context) {
   if (options.retryProfile !== undefined && options.retryProfile !== null) {
     retryProfile = requireNonEmptyString(options.retryProfile, `${optionPath}.retryProfile`);
   }
-  return { signal, retryProfile };
+  let sender;
+  if (options.sender !== undefined && options.sender !== null) {
+    sender = requireNonEmptyString(options.sender, `${optionPath}.sender`);
+  }
+  return { signal, retryProfile, sender };
 }
 
 function requireIsoPlainObject(value, context) {

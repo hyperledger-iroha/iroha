@@ -81,6 +81,11 @@ pub enum CheckpointError {
     /// The record names another network.
     #[error("the record belongs to another network")]
     Network,
+    /// Only the original Taira adoption was authorized by node configuration alone.
+    #[error(
+        "adoption authorization must be zero on the original Taira network and nonzero elsewhere"
+    )]
+    Authorization,
     /// The record names a height that is not committed yet, or height zero.
     #[error("the record names a block that is not committed")]
     NotCommitted,
@@ -293,7 +298,8 @@ impl RuntimeAdoptionAnchorV1 {
     /// Check that the root of `network`, whose committed tip is `committed_height`, may ratify
     /// this anchor (§13): it holds no boundary yet (`lowest` is the lowest one it holds), the
     /// record names this network and the block the chain committed at its height, and every
-    /// member of the current `committee` signed it.
+    /// member of the current `committee` signed it. Only the original Taira adoption
+    /// has an all-zero authorization.
     ///
     /// The record names the committee of the adoption height, which may differ from the
     /// committee that ratifies it: the current validators vouch for it with the rest of the
@@ -320,6 +326,12 @@ impl RuntimeAdoptionAnchorV1 {
         }
         if self.record.network != *network {
             return Err(CheckpointError::Network);
+        }
+        // All validators attest to the exact record. Node configuration is checked before
+        // signing and never enters replicated execution.
+        let taira = *network.as_bytes() == crate::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+        if (self.record.authorization == [0; 32]) != taira {
+            return Err(CheckpointError::Authorization);
         }
         committed_block(
             self.record.height,

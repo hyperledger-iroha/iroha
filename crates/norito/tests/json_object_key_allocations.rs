@@ -224,16 +224,134 @@ mod json_cleanup_comb;
 use json_cleanup_comb::{CombContainer, deep_comb, pair};
 
 #[test]
-fn skipping_an_object_stores_each_decoded_key_once() {
-    let allocation = |length| {
-        let input = format!(r#"{{"{}":null}}"#, "k".repeat(length));
-        let (result, _, bytes) = measured(|| json::validate_json(&input));
+fn skipping_an_object_borrows_plain_keys_and_only_copies_escaped_text() {
+    let allocation = |key: &str| {
+        let input = format!(r#"{{"{key}":null}}"#);
+        let (result, calls, bytes) = measured(|| json::validate_json(&input));
         result.unwrap();
-        bytes
+        (calls, bytes)
     };
-    // The set node and the traversal stack have the same size in both cases.
-    let short = allocation(16);
-    assert_eq!(allocation(16 + 4096), short + 4096);
+    let (calls, frames) = allocation(&"k".repeat(16));
+    assert_eq!(calls, 1, "only the frame stack");
+    assert_eq!(allocation(&"k".repeat(16 + 4096)), (1, frames));
+    assert_eq!(allocation(r"k\u96ea"), (2, frames + "k雪".len()));
+
+    let input = format!(
+        "[{}]",
+        [r#"{"id":1,"name":"雪","a":0,"b":[]}"#; 1024].join(",")
+    );
+    let (result, calls, _) = measured(|| json::validate_json(&input));
+    result.unwrap();
+    assert_eq!(calls, 1, "small sibling objects share the frame stack");
+}
+
+#[test]
+fn skip_table_charges_match_physical_growth() {
+    use norito::core::{DecodeLimits, with_decode_limits_measured};
+
+    let limits = DecodeLimits::new(64, 16, 64, 1 << 20, 8);
+    for n in [4, 5, 7, 8, 14, 15, 28, 29] {
+        let keys = (0..n)
+            .map(|i| format!(r#""key{i}":0"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = format!("{{{keys}}}");
+        let ((result, _, bytes), usage) =
+            with_decode_limits_measured(limits, || measured(|| json::validate_json(&input)));
+        result.unwrap();
+        // Plain keys retain their logical byte charge even though they borrow.
+        let key_bytes: usize = (0..n).map(|i| format!("key{i}").len()).sum();
+        assert_eq!(usage.total_allocated_bytes(), bytes + key_bytes, "keys={n}");
+    }
+}
+
+#[test]
+fn skipping_keyless_values_needs_no_heap_storage() {
+    let input = format!(
+        "[{}]",
+        [r#"["\u96ea",{},null,true,-19,0,42]"#; 1024].join(",")
+    );
+    let (result, calls, bytes) = measured(|| json::validate_json(&input));
+    result.unwrap();
+    assert_eq!((calls, bytes), (0, 0));
+}
+
+#[test]
+fn scalar_to_value_matches_reparsing_without_allocations() {
+    use json::Value;
+    use std::{mem::discriminant, num::NonZeroU128};
+
+    fn check(input: &dyn json::JsonSerialize) {
+        let text = json::to_json(input).unwrap();
+        let expected = json::parse_value(&text).unwrap();
+        let (actual, count, bytes) = measured(|| json::to_value(input).unwrap());
+        assert_eq!((count, bytes), (0, 0), "{text}");
+        assert_eq!(actual, expected, "{text}");
+        // Number equality alone intentionally ignores integer storage width and sign.
+        if let (Value::Number(a), Value::Number(b)) = (actual, expected) {
+            assert_eq!(discriminant(&a), discriminant(&b), "{text}");
+        }
+    }
+
+    for input in [
+        &true as &dyn json::JsonSerialize,
+        &false,
+        &i8::MIN,
+        &i16::MIN,
+        &i32::MIN,
+        &i64::MIN,
+        &isize::MIN,
+        &0_i64,
+        &i64::MAX,
+        &u8::MAX,
+        &u16::MAX,
+        &u32::MAX,
+        &u64::MAX,
+        &usize::MAX,
+        &0_u128,
+        &u128::from(u64::MAX),
+        &(u128::from(u64::MAX) + 1),
+        &u128::MAX,
+        &NonZeroU128::MAX,
+        &&42_u64,
+        &&mut -42_i32,
+        &Value::Bool(false),
+        &Value::from(42_i64),
+        &Value::from(u64::MAX),
+        &Value::from(42_u128),
+        &Value::from(u128::MAX),
+    ] {
+        check(input);
+    }
+}
+
+#[test]
+fn scalar_to_value_keeps_inherited_depth_checks() {
+    let nested = norito::core::DecodeBudgetContext::new(fast_depth_limits(1))
+        .with_enclosing_depth(1, 1)
+        .unwrap();
+    norito::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), || {
+        assert_eq!(json::to_value(&true).unwrap(), json::Value::Bool(true));
+        nested.with(|| {
+            for result in [
+                json::to_value(&u128::MAX),
+                json::array([true]),
+                json::object([("key", json::Value::from(1_i64))]),
+            ] {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .into_core_error()
+                        .decode_resource_error(),
+                    Some(norito::core::DecodeResourceError::NestingDepthExceeded {
+                        depth: 1,
+                        limit: 0,
+                        context: "decode budget",
+                    })
+                );
+            }
+        });
+    });
 }
 
 #[test]

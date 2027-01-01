@@ -1,9 +1,7 @@
 # Sumeragi Taira reset runbook
 
-**Scope** — A fresh network with signed reset authorization. To continue
-commissioned Taira's ledger across the account ID cutover, preserve the
-original signed genesis, NPoS elections, signatures and history through a
-[governed handoff](../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
+**Scope** — A fresh network with signed reset authorization. This release
+cannot continue commissioned Taira's ledger across the account ID cutover.
 A replacement genesis creates a separate network.
 
 Operator obligations of Sumeragi for a Taira reset: a fresh genesis with the current consensus

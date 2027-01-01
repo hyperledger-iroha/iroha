@@ -18,7 +18,7 @@ use iroha_data_model::block::BlockHeader;
 use norito::{
     codec::{Decode, Encode},
     core::{Compression, Header, payload_padding_for_layout},
-    decode_from_bytes, to_bytes,
+    decode_from_bytes, encode_canonical,
 };
 use std::{
     fs,
@@ -499,7 +499,7 @@ impl QueryIndexJournal {
             version: Self::JOURNAL_VERSION,
             status: self.status,
         };
-        let bytes = to_bytes(&payload).map_err(QueryIndexJournalError::Encode)?;
+        let bytes = encode_canonical(&payload).map_err(QueryIndexJournalError::Encode)?;
         let tmp_path = Self::temp_path(&self.path);
         let write = |source| QueryIndexJournalError::Write {
             path: self.path.clone(),
@@ -593,6 +593,7 @@ impl QueryIndexJournal {
 mod tests {
     use super::*;
     use iroha_crypto::Hash;
+    use norito::to_bytes;
     fn sample_hash(byte: u8) -> HashOf<BlockHeader> {
         HashOf::from_untyped_unchecked(Hash::new([byte; Hash::LENGTH]))
     }
@@ -833,7 +834,12 @@ mod tests {
         let path = dir.path().join(QueryIndexJournal::JOURNAL_FILE);
         let mut journal = QueryIndexJournal::new(path.clone());
         journal.set_latest(42, Some(sample_hash(0xAB)));
-        journal.persist().expect("persist journal");
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(
+                norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
+            );
+            journal.persist().expect("persist journal");
+        }
         let persisted = PersistedQueryIndexStatus {
             version: QueryIndexJournal::JOURNAL_VERSION,
             status: journal.snapshot(),

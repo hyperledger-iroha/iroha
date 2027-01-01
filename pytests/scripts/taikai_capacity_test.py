@@ -38,6 +38,7 @@ def test_constants_and_accounting_match_torii_and_watch() -> None:
     quota = (ROOT / "crates/iroha_torii/src/da/source_quota.rs").read_text()
     assert product(quota, "const MAX_TICKETS: usize =") == CAPACITY.MAX_TICKETS
     assert product(quota, "const BLOCK: u64 =") == CAPACITY.BLOCK
+    assert product(quota, "const SHARE_OF_FREE: usize =") == CAPACITY.SHARE_OF_FREE
     for fragment in (
         "let mut charge = 2 * BLOCK;",
         "if taikai { charge += 2 * BLOCK;",
@@ -45,6 +46,8 @@ def test_constants_and_accounting_match_torii_and_watch() -> None:
         "charge += bytes + BLOCK;",
         "staging = staging.max(bytes + BLOCK);",
         "charge: charge + staging,",
+        "own_tickets > 0 && (own_tickets + 1 > free_tickets * SHARE_OF_FREE || "
+        "own_bytes.saturating_add(wanted.charge) > free_bytes.saturating_mul(SHARE_OF_FREE as u64))",
     ):
         assert fragment in " ".join(quota.split())
     geometry = (ROOT / "crates/sorafs_manifest/src/da.rs").read_text()
@@ -81,6 +84,15 @@ def test_each_extent_rounds_separately_and_largest_is_staged() -> None:
         CAPACITY.ticket_charge([1] * (CAPACITY.MAX_CHUNKS + 1))
 
 
+def test_producer_share_is_the_most_that_torii_admits() -> None:
+    assert CAPACITY.producer_share(100, 0) == CAPACITY.producer_share(100, 1) == 100
+    factor = CAPACITY.SHARE_OF_FREE
+    for free in range(200):
+        share = CAPACITY.producer_share(free, 2)
+        assert share <= factor * (free - share)
+        assert share + 1 > factor * (free - share - 1)
+
+
 def test_representative_ladder_and_explicit_shorter_policy() -> None:
     args = [
         "--streams", "30",
@@ -93,38 +105,39 @@ def test_representative_ladder_and_explicit_shorter_policy() -> None:
     assert report["renditions"]["480p"]["charge_bytes"] == 1_286_144
     assert report["required_peak"] == {"tickets": 36_288_000, "bytes": 58_265_174_016_000}
     assert report["exceeded"] == ["bytes", "tickets"]
-    assert report["continuous_first_incomplete_batch"] == {"at_us": 88_000_000, "limits": ["bytes"]}
+    assert report["continuous_first_incomplete_batch"] == {"at_us": 66_000_000, "limits": ["bytes"]}
     assert report["max_whole_streams_per_spool"] == 0
     assert report["minimum_independent_spools"] is None
 
-    # Dividing total bytes by spool size suggests seven. Keeping each
-    # stream's two renditions together takes eight independent spools.
+    # Dividing total bytes by the producer's share suggests nine. Keeping each
+    # stream's two renditions together takes ten independent spools.
     event = cli(*args, "--duration-secs", "600", status=1)
     assert event["per_stream_peak"] == {"tickets": 600, "bytes": 963_379_200}
-    assert event["stream_capacity_by_limit"] == {"bytes": 4, "tickets": 6}
-    assert event["max_whole_streams_per_spool"] == 4
-    assert event["minimum_independent_spools"] == 8
+    assert event["stream_capacity_by_limit"] == {"bytes": 3, "tickets": 5}
+    assert event["max_whole_streams_per_spool"] == 3
+    assert event["minimum_independent_spools"] == 10
 
     report = cli(*args, "--hot-retention-secs", "20", "--cold-retention-secs", "60",
                  "--finalized-lag-secs", "4")
     assert report["required_peak"] == {"tickets": 1_920, "bytes": 3_082_813_440}
     assert report["continuous_first_incomplete_batch"] is None
-    assert report["max_whole_streams_per_spool"] == 41
+    assert report["producer_share"] == {"tickets": 3_072, "bytes": 3_221_225_472}
+    assert report["max_whole_streams_per_spool"] == 31
     assert report["minimum_independent_spools"] == 1
 
 
 def test_each_spool_accounts_for_existing_reservations_before_placing_streams() -> None:
     args = ["--chunks", "a=1", "--streams", "5", "--duration-secs", "4",
-            "--reserved-bytes", "100", "--reserved-tickets", "4091"]
-    event = cli(*args, "--budget-bytes", "262244", status=1)
+            "--reserved-bytes", "100", "--reserved-tickets", "4090"]
+    event = cli(*args, "--budget-bytes", "349626", status=1)
     assert event["per_stream_peak"] == {"tickets": 2, "bytes": 65_536}
     assert event["stream_capacity_by_limit"] == {"bytes": 4, "tickets": 2}
     assert event["minimum_independent_spools"] == 3
     # One byte short after the per-spool reservation makes placement impossible.
-    event = cli(*args, "--budget-bytes", "65635", status=1)
+    event = cli(*args, "--budget-bytes", "87481", status=1)
     assert event["stream_capacity_by_limit"] == {"bytes": 0, "tickets": 2}
     assert event["minimum_independent_spools"] is None
-    assert cli(*args, "--budget-bytes", "65636", status=1)["minimum_independent_spools"] == 5
+    assert cli(*args, "--budget-bytes", "87482", status=1)["minimum_independent_spools"] == 5
 
 
 def test_ticket_ceiling_no_clock_and_bounded_event() -> None:
@@ -152,8 +165,9 @@ def test_manifest_policy_clock_offsets_and_budget_boundary(tmp_path: Path) -> No
     path.write_text(json.dumps(manifest))
     args = ["--manifest", f"test={path}", "--issued-ahead-secs", "1", "--finalized-lag-secs", "1",
             "--reserved-bytes", "100", "--segment-duration-us", "1500000"]
-    assert cli(*args, "--budget-bytes", "245860")["required_peak"] == {"bytes": 245860, "tickets": 5}
-    assert cli(*args, "--budget-bytes", "245859", status=1)["exceeded"] == ["bytes"]
+    # Five tickets of 49,152 bytes are three quarters of what others leave free.
+    assert cli(*args, "--budget-bytes", "327780")["required_peak"] == {"bytes": 245860, "tickets": 5}
+    assert cli(*args, "--budget-bytes", "327779", status=1)["exceeded"] == ["bytes"]
     manifest["chunks"][1]["index"] = 0
     path.write_text(json.dumps(manifest))
     cli(*args, status=2)

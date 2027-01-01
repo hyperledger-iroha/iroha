@@ -13,6 +13,7 @@ Each member has a minimal compact field length. -/
 -- Rust: crates/iroha_data_model/src/transaction/signed.rs::fn finish(self) -> Result<usize
 -- Rust: crates/norito/src/core.rs::pub fn with_slice_record_decoder<R>(
 -- Rust: crates/norito/src/core.rs::pub fn take_field<'a>(
+-- Rust: crates/norito/src/core.rs::pub(crate) fn read_field_len(
 -- Rust: crates/norito/src/core.rs::fn take_prefixed_slice(
 -- Rust: crates/norito/src/core.rs::pub fn with_layout<R>(
 -- Rust: crates/norito/src/core.rs::fn decode_field_with_slice_decoder<T>(

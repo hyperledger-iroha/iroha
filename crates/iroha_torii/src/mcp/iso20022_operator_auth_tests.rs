@@ -58,6 +58,36 @@ fn iso20022_operator_auth_is_complete_and_profile_is_query_bound() {
 }
 
 #[test]
+fn iso20022_status_route_binds_the_optional_sender() {
+    let route = |query: Option<Value>| {
+        let mut arguments = norito::json!({ "path": { "msg_id": "PAY/1" } })
+            .as_object()
+            .expect("arguments")
+            .clone();
+        if let Some(query) = query {
+            arguments.insert("query".to_owned(), query);
+        }
+        iso20022_status_route(&arguments)
+    };
+    let plain = "/v1/iso20022/messages/PAY%2F1";
+    assert_eq!(route(None).as_deref(), Ok(plain));
+    assert_eq!(route(Some(norito::json!({}))).as_deref(), Ok(plain));
+    assert_eq!(
+        route(Some(norito::json!({ "sender": "originator-bank" }))),
+        Ok(format!("{plain}?sender=originator-bank"))
+    );
+    for refused in [
+        norito::json!("originator-bank"),
+        norito::json!({ "sender": " " }),
+        norito::json!({ "sender": 7 }),
+        norito::json!({ "sender": null }),
+        norito::json!({ "participant": "originator-bank" }),
+    ] {
+        route(Some(refused)).expect_err("refused status query");
+    }
+}
+
+#[test]
 fn iso20022_profile_enforces_the_canonical_raw_query_limit() {
     const PREFIX_BYTES: usize = "profile=".len();
     let exact =

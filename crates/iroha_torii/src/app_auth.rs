@@ -2068,16 +2068,9 @@ struct CanonicalRequestReplayContext<'a> {
     admission: &'a mut Option<CanonicalRequestReplayAdmission>,
 }
 
-fn check_replay(
-    account: &AccountId,
-    registered: bool,
-    nonce: &str,
-    replay_cache: &ReplayCache,
-    minimum_ttl: Duration,
-    replay: Option<&mut CanonicalRequestReplayContext<'_>>,
-) -> Result<(), crate::Error> {
+fn replay_key(account: &AccountId, nonce: &str) -> Result<Hash, crate::Error> {
     const DOMAIN: &[u8] = b"iroha:app-auth:replay:v1\0";
-    let replay_key = Hash::new_from_writer(|mut writer| {
+    Hash::new_from_writer(|mut writer| {
         writer.write_all(DOMAIN)?;
         norito::core::write_canonical_to_writer(account, &mut writer)
             .map_err(std::io::Error::other)?;
@@ -2087,7 +2080,18 @@ fn check_replay(
         crate::Error::Query(ValidationFail::QueryFailed(
             iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
         ))
-    })?;
+    })
+}
+
+fn check_replay(
+    account: &AccountId,
+    registered: bool,
+    nonce: &str,
+    replay_cache: &ReplayCache,
+    minimum_ttl: Duration,
+    replay: Option<&mut CanonicalRequestReplayContext<'_>>,
+) -> Result<(), crate::Error> {
+    let replay_key = replay_key(account, nonce)?;
     if replay.as_ref().is_some_and(|context| {
         context.admission.as_ref().is_some_and(|admitted| {
             admitted.request_binding == context.request_binding && admitted.replay_key == replay_key
@@ -4067,6 +4071,14 @@ mod tests {
         assert_eq!(
             verified.verified_signers,
             vec![key_pair.public_key().clone()]
+        );
+        let (_, replay_cache) = auth_runtime_snapshot();
+        assert_eq!(
+            replay_cache.owner_of(
+                replay_key(&authority, "fee-quote-self-register-success").expect("replay key")
+            ),
+            Some(ReplayOwner::Unregistered),
+            "an absent account must not spend the replay capacity of registered accounts"
         );
         let replay = verify_fee_quote_canonical_request(
             &state,

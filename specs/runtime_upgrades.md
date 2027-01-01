@@ -868,7 +868,9 @@ The checkpoint policy and the two certified facts about a root's history are com
   - `RatifyRuntimeAdoptionAnchorV1 { anchor }` commits the `AdoptionRecordV1` with one statement
     of it from every validator. The root holds no boundary yet, and the record names this
     network and the block the chain committed at its height. A ratified anchor never changes.
-    `authorization` is zero for a network whose node configuration authorized the adoption.
+    `authorization` is zero exactly on the original `TAIRA_NETWORK_ID_V1`. No node of another
+    network signs an adoption record, because no other network can start on a predecessor's
+    history.
   - `RaiseRuntimeStartupFloorV1 { floor, attestations }` commits a floor. A raise needs the
     committed policy, names the block the chain committed at its height, and lies above the
     latest floor and the anchor. The kernel, not the relayer, sets the time the floor comes into
@@ -1555,6 +1557,12 @@ The checkpoint stays as the history boundary (`iroha_core::state::upgrade_checkp
 `[snapshot.upgrade_checkpoint]` names `H` and its block hash, and Kura refuses a store whose block at
 `H` has another hash. Blocks up to `H` are never re-executed or replayed: startup restores a
 snapshot of this release above `H`, and `--check-replay` refuses to start below it.
+
+No other network can adopt the foundation over a predecessor's history. A node of another
+network refuses `[snapshot.upgrade_checkpoint]`, a ratified adoption record and stopped-store
+replay with either. Startup and replay on Taira require an authenticated snapshot, the ratified
+anchor and the commissioned archive, and they compare the anchor with the configured checkpoint
+again after replay.
 
 ### Taking over a Taira store
 

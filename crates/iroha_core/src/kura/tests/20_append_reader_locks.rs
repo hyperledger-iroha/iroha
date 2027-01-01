@@ -35,7 +35,7 @@ fn park_append_after_durable_marker(
         }
     });
     parked_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("the append must reach its durable marker");
     (writer, resume_tx)
 }
@@ -77,7 +77,7 @@ fn resident_chain_reads_do_not_wait_for_a_durable_append() {
             .expect("report resident-chain reads");
     });
     let observed = reader_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("resident-chain reads must not wait for the journal writes and syncs");
     reader.join().expect("join the resident-chain reader");
     assert_eq!(
@@ -98,6 +98,45 @@ fn resident_chain_reads_do_not_wait_for_a_durable_append() {
     );
     assert_eq!(
         kura.get_block_height_by_hash(second_hash),
+        Some(nonzero!(2_usize))
+    );
+}
+
+#[test]
+fn reading_the_previous_tip_survives_an_append_after_the_resident_lookup() {
+    let (_directory, kura, first_hash, second) = kura_with_one_stored_block();
+    let second_hash = second.hash();
+    let appender = Arc::clone(&kura);
+    let append: Box<dyn FnOnce()> = Box::new(move || {
+        appender
+            .store_block(second)
+            .expect("append the second block");
+    });
+    AFTER_BLOCK_READ_SNAPSHOT.set(Some(append));
+    let budget = crate::state::AllocationBudget::new(64 * 1024 * 1024);
+    let first = kura
+        .get_block(nonzero!(1_usize), &budget)
+        .expect("read across the append")
+        .expect("appending a block cannot remove its predecessor");
+    assert_eq!(first.hash(), first_hash);
+    assert_eq!(kura.get_block_hash(nonzero!(2_usize)), Some(second_hash));
+}
+
+#[test]
+fn strict_reads_accept_the_maximum_retention_window() {
+    let (_directory, _config, kura) = kura_root_fixture(NonZeroUsize::MAX);
+    establish_dummy_store_primary_anchor(&kura);
+    let mut blocks = NativeBlocks::new();
+    kura.store_block(blocks.next())
+        .expect("store the first block");
+    let second = blocks.next();
+    kura.store_block(second.clone())
+        .expect("store the second block");
+    let budget = crate::state::AllocationBudget::new(64 * 1024 * 1024);
+    let tip = kura.get_block(nonzero!(2_usize), &budget).unwrap().unwrap();
+    assert_eq!(tip.hash(), second.hash());
+    assert_eq!(
+        kura.get_block_height_by_hash(tip.hash()),
         Some(nonzero!(2_usize))
     );
 }
@@ -139,10 +178,10 @@ fn durable_store_reader_never_runs_ahead_of_the_resident_chain() {
     assert_eq!(resident_chain.len(), 1);
     drop(resident_chain);
     let durable = reader_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("the durable reader resumes after publication");
     let resident = reader_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("the resident read follows the durable read");
     reader.join().expect("join the durable reader");
     assert_eq!(

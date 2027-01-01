@@ -694,11 +694,10 @@ Run these with a new binary before it replaces an old one:
   archived block and below the durable tip. Its certified successor must be
   available. There is no replay from genesis on that network. A successful
   probe alone cannot authorize a [governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
-- For the one-time [Taira handoff](../../docs/source/sumeragi_pq_archive.md#check-the-handoff-and-the-four-restored-stores),
-  add `--export-taira-history <new-directory>` to the offline replay on each
-  restored validator. This requires the first snapshot after the archive
-  boundary and a matched certified successor. It exports original Kura frames
-  and the restored replay index for comparison in the offline importer.
+- On original Taira, `--export-taira-history <new-directory>` with the offline
+  replay exports the original Kura frames and the restored replay index. It
+  requires the first snapshot after the archive boundary and a matched
+  certified successor.
 - For other networks, `iroha3d --config <file> --check-storage` inspects a stopped node's store:
   it opens Kura in emergency-Fast mode (taking the store-root lock, so a store
   owned by a running node is refused), decodes every retained block body with

@@ -148,10 +148,6 @@ pub(super) fn taira_root(
     view: &(impl StateReadOnly + ?Sized),
 ) -> Result<Option<TairaRoot>, ExecutionAttemptError<ChainReadError>> {
     let kura = view.kura();
-    #[cfg(feature = "taira-cut")]
-    if kura.taira_cut_decisions().is_some() {
-        return super::taira_cut::cut_root(view).map(Some);
-    }
     let Some(root) = TairaRoot::from_kura(kura)? else {
         return Ok(None);
     };

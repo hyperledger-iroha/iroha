@@ -30,6 +30,24 @@ pub fn decode_byte_element_sequence_into(
         note_payload_access(bytes, end);
         return Ok((count, end));
     }
+    if count != 0
+        && byte_run_fits(count)
+        && let Some((body, used)) = canonical_byte_run(&header)
+        && copy_byte_run(body, header.flags, &mut destination[..count])?
+    {
+        // The last scalar reaches furthest, even for a context starting inside the run.
+        record_slice_access(&bytes[used - 1..used], 1);
+        return Ok((count, used));
+    }
+    decode_ordered_bytes(&header, destination)
+}
+
+/// Walk unproven framing and report refusals at their original element.
+fn decode_ordered_bytes(
+    header: &SequenceHeader<'_>,
+    destination: &mut [u8],
+) -> Result<(usize, usize), Error> {
+    let bytes = header.bytes;
     let mut index = 0;
     let used = header.visit(|span| {
         let element = span.get(bytes)?;
@@ -50,7 +68,7 @@ pub fn decode_byte_element_sequence_into(
         Ok(())
     })?;
     note_payload_access(bytes, used);
-    Ok((count, used))
+    Ok((header.count, used))
 }
 
 /// The scalar relation shared by u8 slice, archived and element decoding.
@@ -97,6 +115,64 @@ fn byte_element_values(body: &[u8], flags: u8) -> impl Iterator<Item = u8> + '_ 
     let stride = byte_element_stride(flags);
     body.chunks_exact(stride)
         .map(move |element| element[stride - 1])
+}
+
+/// Prove only the declared run. Its enclosing field owns any suffix.
+fn canonical_byte_run<'a>(header: &SequenceHeader<'a>) -> Option<(&'a [u8], usize)> {
+    let len = header
+        .count
+        .checked_mul(byte_element_stride(header.flags))?;
+    let used = header.offset.checked_add(len)?;
+    let body = header.bytes.get(header.offset..used)?;
+    canonical_byte_element_body(body, header.flags).then_some((body, used))
+}
+
+/// Skip the scan if any field would fail. The header has already paid for
+/// the count. Every byte needs one field unit at the same additional depth.
+fn byte_run_fits(count: usize) -> bool {
+    DECODE_NESTING_DEPTH.get() != usize::MAX
+        && active_decode_limits_remaining().is_none_or(|limits| {
+            limits.max_field_bytes() != 0
+                && limits.max_nesting_depth() != 0
+                && limits.max_total_allocated_bytes() >= count
+        })
+}
+
+/// Copy a nonempty canonical run. Shared counters may change after the
+/// read-only probe, so the actual charges remain authoritative.
+fn copy_byte_run(body: &[u8], flags: u8, out: &mut [u8]) -> Result<bool, Error> {
+    budget_scope::with_active(|layers| {
+        let count = limit_to_u64(out.len());
+        let values = byte_element_values(body, flags);
+        if layers.len() > 1 {
+            // Shared counters cannot be debited atomically as a group. Keep
+            // one ordered charge per field and stop at the refusing prefix.
+            for (index, (slot, value)) in out.iter_mut().zip(values).enumerate() {
+                if let Err(error) = reserve_allocation_in(layers, 1) {
+                    let stride = byte_element_stride(flags);
+                    record_slice_access(&body[index * stride..], stride - 1);
+                    return Err(error);
+                }
+                *slot = value;
+            }
+        } else {
+            // A failed single-counter debit leaves it untouched. Replay in
+            // order to charge and write exactly the admitted prefix.
+            if let Some(layer) = layers.get(0) {
+                let budget = &layer.budget;
+                let limit = limit_to_u64(budget.limits.max_total_allocated_bytes());
+                if charge_atomic_budget(&budget.counters.total_allocated_bytes, count, limit)
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+            }
+            for (slot, value) in out.iter_mut().zip(values) {
+                *slot = value;
+            }
+        }
+        Ok(true)
+    })
 }
 
 /// Inspect an exact body of individually framed bytes after the caller admitted its count.
@@ -176,24 +252,15 @@ pub(super) fn decode_canonical_byte_array<const N: usize>(
 pub(super) fn decode_byte_element_sequence(
     header: &SequenceHeader<'_>,
 ) -> Result<Option<(Vec<u8>, usize)>, Error> {
+    let Some((body, used)) = canonical_byte_run(header) else {
+        return Ok(None);
+    };
     let SequenceHeader {
         bytes,
         count,
         flags,
-        offset,
+        ..
     } = *header;
-    let Some(used) = count
-        .checked_mul(byte_element_stride(flags))
-        .and_then(|body| body.checked_add(offset))
-    else {
-        return Ok(None);
-    };
-    let Some(body) = bytes.get(offset..used) else {
-        return Ok(None);
-    };
-    if !canonical_byte_element_body(body, flags) {
-        return Ok(None);
-    }
     reserve_decode_sequence_storage::<SequenceSpan>(count)?;
     if count != 0 {
         check_decode_field_length(1)?;
@@ -202,13 +269,7 @@ pub(super) fn decode_byte_element_sequence(
     note_payload_access(bytes, used);
     // The caller selects this path only for u8. Keep the same storage
     // admission before allocating the vector that the caller takes over.
-    let storage = reserve_decode_sequence_storage::<u8>(count)?;
-    let mut values = Vec::new();
-    values
-        .try_reserve(count)
-        .map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(storage),
-        })?;
+    let mut values = try_decode_exact_vec::<u8>(count)?;
     if count != 0 {
         // Every element enters the same single nesting level and leaves it again.
         drop(DecodeDepthGuard::enter()?);
@@ -220,7 +281,7 @@ pub(super) fn decode_byte_element_sequence(
 /// Decode the raw layout shared by `Vec<u8>` and dense byte sequences.
 pub(super) fn decode_raw_byte_sequence(bytes: &[u8]) -> Result<(Vec<u8>, usize), Error> {
     let (slice, end) = take_prefixed_slice(bytes, 0, read_seq_len_slice)?;
-    let mut raw = try_decode_vec_with_capacity::<u8>(slice.len())?;
+    let mut raw = try_decode_exact_vec::<u8>(slice.len())?;
     raw.extend_from_slice(slice);
     Ok((raw, end))
 }
@@ -382,6 +443,219 @@ mod tests {
                         decode_byte_element_sequence_into(&bytes, &mut output[..len - 1]),
                         Err(Error::LengthMismatch)
                     ));
+                }
+            }
+        }
+    }
+
+    fn ordered_into(bytes: &[u8], output: &mut [u8]) -> Result<(usize, usize), Error> {
+        let header = SequenceHeader::read(bytes)?;
+        if header.count > output.len() {
+            return Err(Error::LengthMismatch);
+        }
+        decode_ordered_bytes(&header, output)
+    }
+
+    /// Compare the full observation, including partial writes and the failing prefix.
+    fn compare_caller_storage(bytes: &[u8], capacity: usize, limits: DecodeLimits) {
+        let observe = |ordered| {
+            let _payload = PayloadCtxGuard::enter(bytes);
+            let mut output = vec![0xcc; capacity];
+            let (result, usage) = with_decode_limits_measured(limits, || {
+                if ordered {
+                    ordered_into(bytes, &mut output)
+                } else {
+                    decode_byte_element_sequence_into(bytes, &mut output)
+                }
+            });
+            (
+                result.map_err(|e| format!("{e:?}")),
+                usage,
+                payload_ctx_max_access(),
+                output,
+            )
+        };
+        assert_eq!(
+            observe(false),
+            observe(true),
+            "{limits:?}, capacity {capacity}"
+        );
+    }
+
+    #[test]
+    fn caller_storage_matches_ordered_at_every_cap_and_partial_debit() {
+        for flags in [0, header_flags::COMPACT_LEN] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            for count in [0, 1, 4, 33, 1953] {
+                let values: Vec<_> = (0..count).map(|i| i as u8).collect();
+                let mut bytes = encode(&values);
+                bytes.extend_from_slice(&[1, 0xff]);
+                let exact = DecodeLimits::new(count, 1, count, 2 * count, 1);
+                compare_caller_storage(&bytes, count, exact);
+                compare_caller_storage(
+                    &bytes,
+                    count + 1,
+                    DecodeLimits::new(count, 0, count, 2 * count, 0),
+                );
+                if count == 0 {
+                    continue;
+                }
+                compare_caller_storage(&bytes, count - 1, exact);
+                for limits in [
+                    DecodeLimits::new(count - 1, 1, count, 2 * count, 1),
+                    DecodeLimits::new(count, 0, count, 2 * count, 1),
+                    DecodeLimits::new(count, 1, count - 1, 2 * count, 1),
+                    DecodeLimits::new(count, 1, count, 2 * count, 0),
+                ] {
+                    compare_caller_storage(&bytes, count + 1, limits);
+                }
+                let check_cap = |cap| {
+                    compare_caller_storage(
+                        &bytes,
+                        count + 1,
+                        DecodeLimits::new(count, 1, count, cap, 1),
+                    );
+                };
+                if count <= 4 {
+                    (0..=2 * count + 1).for_each(check_cap);
+                } else {
+                    [count - 1, count, 2 * count - 1, 2 * count + 1]
+                        .into_iter()
+                        .for_each(check_cap);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caller_storage_preserves_refusal_order_on_malformed_runs() {
+        for flags in [0, header_flags::COMPACT_LEN] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let valid = encode(&[0x11, 0x22, 0x33]);
+            let check = |bytes: &[u8]| {
+                for limits in [
+                    DecodeLimits::new(3, usize::MAX, 3, usize::MAX, 1),
+                    DecodeLimits::new(3, 1, 3, 4, 1),
+                    DecodeLimits::new(3, 0, 3, 3, 0),
+                    DecodeLimits::new(3, 1, 3, 6, 0),
+                ] {
+                    compare_caller_storage(bytes, 3, limits);
+                }
+            };
+            for end in 0..valid.len() {
+                check(&valid[..end]);
+            }
+            check(&u64::MAX.to_le_bytes());
+            for i in 0..3 {
+                let start = 8 + i * byte_element_stride(flags);
+                for prefix in [0, 2, 0xff] {
+                    let mut bad = valid.clone();
+                    bad[start] = prefix;
+                    bad.push(0x55);
+                    check(&bad);
+                }
+                let mut bad = valid.clone();
+                if flags == 0 {
+                    bad[start + 7] = 1;
+                } else {
+                    bad.splice(start..=start, [0x81, 0]);
+                }
+                check(&bad);
+            }
+        }
+    }
+
+    #[test]
+    fn caller_storage_keeps_layer_provenance_depth_and_relative_access() {
+        for flags in [0, header_flags::COMPACT_LEN] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let bytes = encode(&[0x11, 0x22, 0x33]);
+            for (outer, inner) in [(7, 6), (6, 6), (7, 5), (5, 4), (4, 6)] {
+                for depth in [1, 2] {
+                    let observe = |ordered| {
+                        let _payload = PayloadCtxGuard::enter(&bytes[8..]);
+                        let mut output = [0xcc; 4];
+                        let mut inner_usage = None;
+                        let inner_limits = DecodeLimits::new(3, 1, 3, inner, 1);
+                        let outer_limits = DecodeLimits::new(3, 1, 4, outer, depth);
+                        let run = || {
+                            if ordered {
+                                ordered_into(&bytes, &mut output)
+                            } else {
+                                decode_byte_element_sequence_into(&bytes, &mut output)
+                            }
+                        };
+                        let (result, outer_usage) =
+                            with_decode_limits_measured(outer_limits, || {
+                                enforce_decode_sequence_length(1).unwrap();
+                                let _depth = DecodeDepthGuard::enter().unwrap();
+                                classify_decode_attempt(|| {
+                                    let (result, usage) =
+                                        with_decode_limits_measured(inner_limits, run);
+                                    inner_usage = Some(usage);
+                                    result
+                                })
+                            });
+                        let result = result.map_err(|e| {
+                            (
+                                e.kind(),
+                                e.refused_by_enclosing_layer(),
+                                e.error().decode_resource_error(),
+                            )
+                        });
+                        (
+                            result,
+                            outer_usage,
+                            inner_usage,
+                            payload_ctx_max_access(),
+                            output,
+                        )
+                    };
+                    assert_eq!(observe(false), observe(true), "{outer} {inner} {depth}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caller_storage_rechecks_a_shared_debit_after_the_probe() {
+        for flags in [0, header_flags::COMPACT_LEN] {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let bytes = encode(&[0x11, 0x22, 0x33]);
+            for nested in [false, true] {
+                let _payload = PayloadCtxGuard::enter(&bytes);
+                let mut output = [0xcc; 3];
+                let context = DecodeBudgetContext::new(DecodeLimits::new(3, 1, 3, 6, 1));
+                let run = || {
+                    context.with(|| {
+                        let header = SequenceHeader::read(&bytes).unwrap();
+                        assert!(byte_run_fits(header.count));
+                        let (body, _) = canonical_byte_run(&header).unwrap();
+                        // Model another user of this counter spending one unit during the scan.
+                        reserve_decode_allocation(1).unwrap();
+                        copy_byte_run(body, flags, &mut output)
+                    })
+                };
+                if nested {
+                    let (result, usage) =
+                        with_decode_limits_measured(DecodeLimits::new(3, 1, 3, 7, 1), run);
+                    assert!(matches!(
+                        result,
+                        Err(Error::TotalAllocationExceeded {
+                            attempted: 7,
+                            limit: 6
+                        })
+                    ));
+                    assert_eq!(usage.total_allocated_bytes(), 7);
+                    assert_eq!(context.consumed_allocated_bytes(), 6);
+                    assert_eq!(output, [0x11, 0x22, 0xcc]);
+                    assert_eq!(payload_ctx_max_access(), Some(bytes.len() - 1));
+                } else {
+                    let mut run = run;
+                    assert!(!run().unwrap());
+                    assert_eq!(context.consumed_allocated_bytes(), 4);
+                    assert_eq!(output, [0xcc; 3]);
+                    assert_eq!(payload_ctx_max_access(), Some(8));
                 }
             }
         }

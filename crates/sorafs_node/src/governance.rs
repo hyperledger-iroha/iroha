@@ -2458,7 +2458,18 @@ pub(crate) struct FilesystemGovernancePublisher {
     publication_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     runtime_dag_test_observed_timestamp: AtomicU64,
-    _root_lock: File,
+    _root_lock: GovernancePublisherLock,
+}
+/// Exclusive ownership of a publisher root, released when this value is dropped.
+#[derive(Debug)]
+struct GovernancePublisherLock(File);
+impl Drop for GovernancePublisherLock {
+    fn drop(&mut self) {
+        // The lock belongs to the open file description, which a child spawned by any thread
+        // shares until its exec closes inherited descriptors. Release it here, not with the
+        // last duplicate. Closing the file afterwards releases it even if this fails.
+        let _ = self.0.unlock();
+    }
 }
 #[derive(Debug, Clone)]
 /// Retained canonical root and platform-stable directory identities for fencing.
@@ -3339,7 +3350,7 @@ impl FilesystemGovernancePublisher {
         Ok(guard)
     }
 }
-fn acquire_governance_publisher_lock(root: &Path) -> io::Result<File> {
+fn acquire_governance_publisher_lock(root: &Path) -> io::Result<GovernancePublisherLock> {
     let lock_path = root.join(GOVERNANCE_PUBLISHER_LOCK_FILE);
     validate_output_path(&lock_path)?;
     let before_open = match named_metadata(&lock_path) {
@@ -3385,7 +3396,7 @@ fn acquire_governance_publisher_lock(root: &Path) -> io::Result<File> {
                 )));
             }
             validate_output_path(&lock_path)?;
-            Ok(file)
+            Ok(GovernancePublisherLock(file))
         }
         Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -5262,6 +5273,27 @@ fn decode_governance_publication_state_snapshot(
         ));
     }
     Ok(state)
+}
+/// Whether `identity` is still the committed publication generation of a retained root.
+///
+/// Reads the commit trailers only, so an unchanged authority costs the same whatever its size.
+/// Any irregularity is answered with `false`; the caller then loads the authority, which
+/// reports the exact failure.
+pub(crate) fn governance_publication_is_current_v1(
+    root_guard: &GovernanceFilesystemRootGuard,
+    identity: (u64, [u8; 32]),
+) -> bool {
+    let committed = || -> Result<(u64, [u8; 32]), GovernancePublishError> {
+        root_guard.revalidate()?;
+        reject_legacy_governance_publication_authorities(root_guard.root(), root_guard)?;
+        let config = governance_two_slot_config_v1(GOVERNANCE_PUBLICATION_STORE_SPEC_V1)?;
+        let committed = root_guard
+            .rooted_directory()
+            .existing_two_slot_store_identity_v1(config)?;
+        root_guard.revalidate()?;
+        Ok(committed)
+    };
+    committed().is_ok_and(|committed| committed == identity)
 }
 /// Load one exact publication-authority generation through a retained root.
 ///

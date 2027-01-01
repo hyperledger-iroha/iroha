@@ -107,14 +107,6 @@ pub(crate) fn serialize_block_bounded(
     bounded_service_fields!(world, out, serialize_block_bounded)
 }
 
-/// Append the same envelopes directly from the committed State.
-pub(crate) fn serialize_bounded(
-    world: &World,
-    out: &mut crate::snapshot::checkpoint_capture::encoding::Writer,
-) -> Result<(), json::BoundedJsonError> {
-    bounded_service_fields!(world, out, serialize_bounded)
-}
-
 fn invalid(message: impl Into<String>) -> json::Error {
     json::Error::InvalidField {
         field: "state.service_state".to_owned(),

@@ -22,20 +22,20 @@ final class AccountAddressFixtureTests: XCTestCase {
         let address = try AccountAddress.fromI105(vector.encodings.i105.string,
                                                   expectedPrefix: vector.encodings.i105.prefix)
         XCTAssertEqual(
-            try address.canonicalHex().lowercased(),
+            address.canonicalHex().lowercased(),
             vector.encodings.canonicalHex.lowercased(),
             "\(vector.caseId): canonical hex mismatch"
         )
 
-        let i105 = try address.toI105(networkPrefix: vector.encodings.i105.prefix)
+        let i105 = address.toI105(networkPrefix: vector.encodings.i105.prefix)
         XCTAssertEqual(i105, vector.encodings.i105.string, "\(vector.caseId): i105 mismatch")
 
         // Parse entry points should lead back to the same canonical bytes.
         let parsedI105 = try AccountAddress.parseEncoded(vector.encodings.i105.string,
                                                      expectedPrefix: vector.encodings.i105.prefix)
         XCTAssertEqual(
-            try parsedI105.canonicalHex(),
-            try address.canonicalHex(),
+            parsedI105.canonicalHex(),
+            address.canonicalHex(),
             "\(vector.caseId): i105 parse canonical mismatch"
         )
 

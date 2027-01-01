@@ -5,14 +5,10 @@
 //! to a particular source, release and target. The encoding pin is available
 //! only after ordinary finality has certified the first two current decisions.
 
-use super::{TairaEncodingBoundaryV1, TairaHistoryV1, TairaSourceAnchorV1};
+use super::{TairaEncodingBoundaryV1, TairaSourceAnchorV1};
 use crate::{
     block::BlockHeader,
-    parameter::system::ConsensusMode,
-    sumeragi_finality::{
-        SumeragiFinalityProof,
-        pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1},
-    },
+    sumeragi_finality::pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1},
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, PublicKey, Signature};
 
@@ -244,58 +240,6 @@ impl TairaMigrationPlanV1 {
         Ok(())
     }
 
-    /// Reproduce the exact plan and encoding boundary from an authenticated prefix and
-    /// both certified current decisions before requesting any detached attestations.
-    /// The caller must compare the boundary and the local evidence with independent pins.
-    /// This check grants no migration authority. It leaves the original history unchanged.
-    ///
-    /// # Errors
-    /// Refuses a mismatched source, noncontiguous decision, changed consensus mode,
-    /// invalid plan, either inconsistent published World root, or an A+2 that the evidence
-    /// does not name.
-    pub fn prepare_handoff(
-        before_last: &TairaHistoryV1,
-        last: &SumeragiFinalityProof,
-        current: &SumeragiFinalityProof,
-        successor: &SumeragiFinalityProof,
-        local: TairaMigrationEvidenceV1,
-    ) -> Result<(Self, TairaEncodingBoundaryV1), MigrationError> {
-        let mut history = before_last.clone();
-        let anchor = history
-            .advance_with_source_anchor(last)
-            .map_err(|_| MigrationError::Source)?;
-        let first = history
-            .advance_current(current)
-            .map_err(|_| MigrationError::Successor)?;
-        let expected = Self::prepare(&anchor, first.header().hash(), first.result().0, local)?;
-        let second = history
-            .advance_current(successor)
-            .map_err(|_| MigrationError::Successor)?;
-        second
-            .verify_immediate_global_successor_of(&first, anchor.network_id(), TAIRA_CHAIN_ID_V1)
-            .map_err(|_| MigrationError::Successor)?;
-        for block in [&first, &second] {
-            let schedule = &block.commitment().schedule;
-            if schedule.current.mode != ConsensusMode::Npos
-                || schedule
-                    .boundary
-                    .as_ref()
-                    .is_some_and(|b| b.next.mode != ConsensusMode::Npos)
-            {
-                return Err(MigrationError::Successor);
-            }
-        }
-        if first.header().prev_block_hash() != Some(anchor.block_hash())
-            || first.commitment().execution.parent_world_state_root.0 != local.published_source
-            || second.commitment().execution.parent_world_state_root.0 != local.published_target
-        {
-            return Err(MigrationError::Successor);
-        }
-        local.check_successor(second.header().hash(), second.result().0)?;
-        let boundary = expected.boundary;
-        Ok((expected, boundary))
-    }
-
     /// Domain-separated canonical message for each validator's local signing service.
     ///
     /// # Errors
@@ -308,56 +252,6 @@ impl TairaMigrationPlanV1 {
             &norito::encode_canonical(self).map_err(|_| MigrationError::Encoding)?,
         );
         Ok(bytes)
-    }
-
-    /// Read back a statement that [`Self::signing_bytes`] wrote, for the program that signs it.
-    /// This proves the form only. The signer still compares every value with its own files.
-    ///
-    /// # Errors
-    /// Refuses another domain or chain, trailing or noncanonical bytes, and an invalid plan.
-    pub fn from_signing_bytes(bytes: &[u8]) -> Result<Self, MigrationError> {
-        let frame = bytes
-            .strip_prefix(DOMAIN)
-            .and_then(|rest| rest.strip_prefix(TAIRA_CHAIN_ID_V1.as_bytes()))
-            .filter(|frame| !frame.is_empty() && frame.len() <= MAX_CERTIFICATE)
-            .ok_or(MigrationError::Encoding)?;
-        let plan: Self = norito::decode_canonical_with_limits(
-            frame,
-            norito::canonical_decode_limits(frame.len()),
-        )
-        .map_err(|_| MigrationError::Encoding)?;
-        if plan.signing_bytes()? != bytes {
-            return Err(MigrationError::Encoding);
-        }
-        Ok(plan)
-    }
-
-    /// The foundation, A and A+1, each with its height or result.
-    #[must_use]
-    pub fn boundary(&self) -> &TairaEncodingBoundaryV1 {
-        &self.boundary
-    }
-
-    /// Consensus hash, execution World root and State root of A, in this order.
-    #[must_use]
-    pub fn source_commitments(&self) -> [[u8; 32]; 3] {
-        [
-            self.source_consensus,
-            self.source_execution_world,
-            self.source_state,
-        ]
-    }
-
-    /// The four validators that finalized A, in the order of their signatures.
-    #[must_use]
-    pub fn committee(&self) -> &[PublicKey; 4] {
-        &self.committee
-    }
-
-    /// The values that this statement certifies.
-    #[must_use]
-    pub fn evidence(&self) -> &TairaMigrationEvidenceV1 {
-        &self.evidence
     }
 
     /// Collect signatures without accepting a roster selected by the submitter.
@@ -417,27 +311,6 @@ impl TairaMigrationCertificateV1 {
             return Err(MigrationError::Encoding);
         }
         Ok(cert)
-    }
-
-    /// Verify the final archive decision, first two current decisions and
-    /// publication roots on a copy. Return the exact commissioning boundary.
-    /// The original history remains untouched on failure and success.
-    ///
-    /// # Errors
-    /// Refuses any mismatch with local read-back, an invalid archive,
-    /// failed signature, noncontiguous native decision or wrong published World.
-    pub fn verify_handoff(
-        certificate: &[u8],
-        before_last: &TairaHistoryV1,
-        last: &SumeragiFinalityProof,
-        current: &SumeragiFinalityProof,
-        successor: &SumeragiFinalityProof,
-        local: TairaMigrationEvidenceV1,
-    ) -> Result<TairaEncodingBoundaryV1, MigrationError> {
-        let (expected, boundary) =
-            TairaMigrationPlanV1::prepare_handoff(before_last, last, current, successor, local)?;
-        Self::verify_bytes(certificate, &expected)?;
-        Ok(boundary)
     }
 }
 

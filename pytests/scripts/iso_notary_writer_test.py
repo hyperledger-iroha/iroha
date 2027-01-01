@@ -51,7 +51,11 @@ def index_entry(record):
             )
         }
     )
-    entry["filename"] = audit.ADAPTER._expected_message_filename(entry["message_id"])
+    sender = record["parties"]["admitting_participant_id"]
+    entry["admitting_participant_id"] = sender
+    entry["filename"] = audit.ADAPTER._expected_message_filename(
+        sender, entry["message_id"]
+    )
     entry["pacs002_code"] = record["status_history"][-1]["pacs002_code"]
     return entry
 
@@ -181,7 +185,6 @@ class IsoNotaryWriterTest(unittest.TestCase):
     def test_return_rejects_digest_correct_invalid_fields(self):
         for key, value in (
             ("disposition", "unknown"),
-            ("original_message_id", "reported_return"),
             ("original_message_id", ""),
             ("original_transaction_hash", "2" * 64),
             ("original_transaction_hash", None),
@@ -227,6 +230,30 @@ class IsoNotaryWriterTest(unittest.TestCase):
         record = load_record("reported_return")
         record["metadata"]["message_type"] = "pacs.008"
         self.verify_modified(record, "enclosing return")
+
+    def test_return_may_carry_the_message_id_of_its_original(self):
+        # Ids are unique per sender: the counterparty numbers its return independently.
+        pending = load_record("pending_return")
+        original = load_record("pending_native")
+        original["context"]["native_payment"] = None
+        pending["message_id"] = original["message_id"]
+        self.verify_sources([pending, original])
+
+    def test_record_sender_must_match_the_index(self):
+        record = load_record("null_context")
+        entry = index_entry(record)
+        entry["admitting_participant_id"] = "other-bank"
+        for module, failure in (
+            (audit.ADAPTER, audit.ADAPTER.AdapterError),
+            (receipt.VERIFIER, receipt.VERIFIER.ReceiptError),
+        ):
+            with (
+                self.subTest(verifier=module.__name__),
+                self.assertRaisesRegex(failure, "admitting_participant_id does not match"),
+            ):
+                module._verify_persisted_record_source(
+                    entry, FIXTURES / "null_context.json", "record"
+                )
 
     def test_return_accepts_quantity_boundaries(self):
         record = load_record("reported_return")

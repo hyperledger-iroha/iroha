@@ -157,6 +157,60 @@ fn default_snapshot_decode_depth_matches_norito() {
         norito::core::MAX_VALUE_NESTING_DEPTH,
     );
 }
+// A complete node file for `network` with an upgrade checkpoint.
+fn load_upgrade_checkpoint(
+    network: NetworkId,
+) -> std::result::Result<Option<super::UpgradeCheckpoint>, String> {
+    let mut table = base_table();
+    table
+        .get_mut("genesis")
+        .and_then(Value::as_table_mut)
+        .expect("genesis table")
+        .insert("expected_hash".into(), Value::String(network.to_string()));
+    let mut checkpoint = Table::new();
+    checkpoint.insert("height".into(), Value::Integer(44));
+    checkpoint.insert("block_hash".into(), Value::String("ab".repeat(32)));
+    table
+        .entry("snapshot")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .expect("snapshot table")
+        .insert("upgrade_checkpoint".into(), Value::Table(checkpoint));
+    let root = actual::Root::from_toml_source(TomlSource::inline(table))
+        .map_err(|error| format!("{error:?}"))?;
+    root.snapshot.upgrade_checkpoint.checkpoint_for(&network)
+}
+fn taira_network() -> NetworkId {
+    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+        iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+    )))
+}
+#[test]
+fn only_taira_configures_an_upgrade_checkpoint() {
+    let other = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"network with its own genesis",
+    )));
+    let error = load_upgrade_checkpoint(other).unwrap_err();
+    assert!(error.contains("only the original Taira network"), "{error}");
+    let checkpoint = load_upgrade_checkpoint(taira_network())
+        .expect("Taira's checkpoint")
+        .expect("configured");
+    assert_eq!(checkpoint.height, 44);
+    assert_eq!(checkpoint.block_hash, [0xAB; 32]);
+}
+#[test]
+fn retired_adoption_record_setting_is_refused() {
+    let mut table = base_table();
+    let mut checkpoint = Table::new();
+    checkpoint.insert("adoption_record".into(), Value::String("cd".repeat(32)));
+    table
+        .entry("snapshot")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .expect("snapshot table")
+        .insert("upgrade_checkpoint".into(), Value::Table(checkpoint));
+    assert!(actual::Root::from_toml_source(TomlSource::inline(table)).is_err());
+}
 #[test]
 fn snapshot_rejects_retired_bootstrap_authority() {
     for enabled in [false, true] {
@@ -226,8 +280,14 @@ fn kura_fastpq_artifact_policy_parses_nested_file_config_and_rejects_zero_or_inc
         );
         if valid {
             let parsed = parsed.unwrap().kura.fastpq_artifacts;
-            assert_eq!(parsed.max_artifact_bytes.get(), usize::try_from(artifact).unwrap());
-            assert_eq!(parsed.max_artifacts.get(), usize::try_from(records).unwrap());
+            assert_eq!(
+                parsed.max_artifact_bytes.get(),
+                usize::try_from(artifact).unwrap()
+            );
+            assert_eq!(
+                parsed.max_artifacts.get(),
+                usize::try_from(records).unwrap()
+            );
             assert_eq!(parsed.max_total_bytes.get(), u64::try_from(total).unwrap());
         }
     }

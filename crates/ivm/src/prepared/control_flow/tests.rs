@@ -226,3 +226,16 @@ fn native_contract_preparation_funds_and_retains_its_original_graph() {
     drop(flow);
     assert_eq!(budget.reserved_bytes(), 0);
 }
+
+#[test]
+fn boundary_index_requires_an_exact_stored_word_address() {
+    let boundaries = [0, 4, 8, 12];
+    for pc in (0..=17).chain([u64::MAX - 3, u64::MAX]) {
+        assert_eq!(
+            boundary_index(&boundaries, pc),
+            boundaries.binary_search(&pc).ok()
+        );
+    }
+    assert_eq!(boundary_index(&[], 0), None);
+    assert_eq!(boundary_index(&[0, 8], 4), None);
+}

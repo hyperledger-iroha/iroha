@@ -174,6 +174,12 @@ pub mod offline_compact;
 mod public_table;
 #[path = "backend/transcript_profile.rs"]
 mod transcript_profile;
+#[cfg(feature = "dev-tools")]
+#[path = "backend/xmss_path.rs"]
+pub mod xmss_path;
+#[cfg(feature = "dev-tools")]
+#[path = "backend/xmss_stark.rs"]
+pub mod xmss_stark;
 const FIELD_ONE: u64 = 1;
 #[cfg(any(test, feature = "dev-tools"))]
 const TRACE_COMMITMENT_ROLE_V1: &[u8] = b"trace-commitment";

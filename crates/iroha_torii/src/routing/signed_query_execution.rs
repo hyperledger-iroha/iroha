@@ -49,8 +49,8 @@ impl SignedQueryAdmission {
             .ok_or(SignedQueryAdmissionConfigError)?;
         // A request created at the furthest accepted future skew can remain
         // valid for this complete interval. Using the same configured window
-        // for body polling preserves every admissible signed request while
-        // preventing a slow client from retaining an ingress slot forever.
+        // bounds body polling, together with the listener's own body deadline: a
+        // body that completes later cannot be admitted any more.
         let body_read_timeout = max_time_to_live
             .checked_add(max_clock_skew)
             .ok_or(SignedQueryAdmissionConfigError)?;
@@ -884,6 +884,50 @@ mod signed_query_verification_tests {
             )))
         ));
         consume(512, true).expect("a registered authority has its own part");
+    }
+    #[test]
+    fn queries_signed_with_unregistered_keys_cannot_lock_out_registered_accounts() {
+        let account = checked_routing_fixture_keypair(
+            0xe4,
+            Algorithm::Ed25519,
+            "derive registered signed-query authority fixture key",
+        );
+        let stranger = checked_routing_fixture_keypair(
+            0xe5,
+            Algorithm::Ed25519,
+            "derive unregistered signed-query authority fixture key",
+        );
+        let network_id = network_id(0x4d);
+        let registered = AccountId::new(account.public_key().clone());
+        let admission = admission_with_capacity(
+            network_id,
+            NonZeroUsize::new(512).expect("nonzero replay capacity"),
+        );
+        // Unregistered authorities share 256 nonces of so small a cache.
+        let mut payload = fresh_signed_find_abi_version(&stranger, network_id, 21).payload;
+        for seed in 0_u32..256 {
+            payload.nonce[..4].copy_from_slice(&seed.to_le_bytes());
+            consume_signed_query_nonce(&payload, &admission, false, NOW_MS)
+                .expect("within the shared part");
+        }
+        let verify = |signer: &KeyPair, nonce_seed| {
+            super::verify_signed_query_request_at(
+                fresh_signed_find_abi_version(signer, network_id, nonce_seed),
+                &admission,
+                NOW_MS,
+                |authority| *authority == registered,
+            )
+        };
+        let Err(error) = verify(&stranger, 22) else {
+            panic!("the capacity for unregistered authorities must be full");
+        };
+        assert!(matches!(
+            error,
+            Error::Query(ValidationFail::QueryFailed(
+                QueryExecutionFail::CapacityLimit
+            ))
+        ));
+        verify(&account, 23).expect("a registered account keeps its replay capacity");
     }
     #[test]
     fn replay_evidence_covers_the_signed_expiry_and_the_clock_skew() {

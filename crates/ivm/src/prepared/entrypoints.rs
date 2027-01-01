@@ -1,4 +1,4 @@
-//! Fixed entrypoint indexes and bounded reusable reachability scratch.
+//! Fixed entrypoint indexes and bounded one-pass reachability scratch.
 
 use super::PreparedControlFlow;
 use crate::error::{VmDeferral, VmTrap};
@@ -78,25 +78,23 @@ impl Entrypoints {
         budget: Option<&AllocationBudget>,
     ) -> Result<Self, VMError> {
         let mut entries = Fixed::new(descriptors.len(), budget)?;
-        let mut scratch = Reachability::new(
-            if descriptors.is_empty() {
-                0
-            } else {
-                instructions.len()
-            },
-            budget,
-        )?;
+        let private_inputs = if descriptors.is_empty() {
+            None
+        } else {
+            Some(PrivateInputReach::new(instructions, graph, budget)?)
+        };
         for (index, descriptor) in descriptors.iter().enumerate() {
             entries.values_mut()[index] = EntrypointIndex {
                 descriptor_index: index,
                 absolute_pc: instruction_entry_pc
                     .checked_add(descriptor.entry_pc)
                     .ok_or(VMError::Trap(VmTrap::DecodeError))?,
-                requires_private_inputs: scratch.reaches_private_input(
-                    instructions,
-                    graph,
-                    descriptor.entry_pc,
-                )?,
+                requires_private_inputs: private_inputs
+                    .as_ref()
+                    .and_then(|reach| {
+                        reach.reaches_private_input(instructions, descriptor.entry_pc)
+                    })
+                    .ok_or(VMError::Trap(VmTrap::DecodeError))?,
             };
         }
         // Sorting moves inline indexes only. Names stay with their immutable
@@ -133,65 +131,99 @@ impl Entrypoints {
     }
 }
 
+/// Scratch of one instruction. Links hold an instruction index plus one; zero is none.
 #[derive(Clone, Copy, Default)]
 struct Visit {
-    discovered: bool,
-    queued_index: usize,
+    reaches_private_input: bool,
+    /// Slot `n` holds the `n`th instruction that was marked.
+    queued_link: u32,
+    /// Latest instruction that transfers here.
+    first_source: u32,
+    /// Next instruction with the same transfer target as this one.
+    next_source: u32,
 }
 
-struct Reachability(Fixed<Visit>);
-impl Reachability {
-    fn new(instructions: usize, budget: Option<&AllocationBudget>) -> Result<Self, VMError> {
-        Fixed::new(instructions, budget).map(Self)
-    }
-    fn reaches_private_input(
-        &mut self,
+/// Every instruction that can reach a private input, marked in one backward pass.
+///
+/// A forward walk per entrypoint repeats all code that entrypoints share.
+struct PrivateInputReach(Fixed<Visit>);
+impl PrivateInputReach {
+    fn new(
         instructions: ValidatedInstructions<'_>,
         graph: &PreparedControlFlow,
-        entry_pc: u64,
-    ) -> Result<bool, VMError> {
-        let slots = self.0.values_mut();
-        slots.fill(Visit::default());
-        let entry = instructions
-            .index_of(entry_pc)
-            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-        slots
-            .get_mut(entry)
-            .ok_or(VMError::Trap(VmTrap::DecodeError))?
-            .discovered = true;
-        slots[0].queued_index = entry;
-        let (mut head, mut tail) = (0, 1);
-        while head < tail {
-            let index = slots[head].queued_index;
-            head += 1;
-            let op = instructions
-                .get(index)
-                .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-            let syscall = crate::instruction::wide::decoded_syscall_number(op.inst);
-            if syscall == Some(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT) {
-                return Ok(true);
-            }
-            for pc in graph
-                .node(op.pc)
-                .ok_or(VMError::Trap(VmTrap::DecodeError))?
-                .successors()
+        budget: Option<&AllocationBudget>,
+    ) -> Result<Self, VMError> {
+        let invalid = || VMError::Trap(VmTrap::DecodeError);
+        let link = |index: usize| {
+            u32::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_add(1))
+                .ok_or_else(invalid)
+        };
+        let successors = |index: usize| {
+            let op = instructions.get(index).ok_or_else(invalid)?;
+            let node = graph.node(op.pc).ok_or_else(invalid)?;
+            Ok::<_, VMError>((op, node.successors()))
+        };
+        let mut visits = Fixed::<Visit>::new(instructions.len(), budget)?;
+        let slots = visits.values_mut();
+        let (mut head, mut tail) = (0, 0);
+        for index in 0..slots.len() {
+            let (op, targets) = successors(index)?;
+            if crate::instruction::wide::decoded_syscall_number(op.inst)
+                == Some(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT)
             {
-                let next = instructions
-                    .index_of(*pc)
-                    .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-                if !slots[next].discovered {
-                    // Mark on enqueue: every instruction enters the queue once,
-                    // even for loops, shared joins and duplicate successors.
-                    slots[next].discovered = true;
-                    slots
-                        .get_mut(tail)
-                        .ok_or(VMError::Trap(VmTrap::DecodeError))?
-                        .queued_index = next;
-                    tail += 1;
+                mark(slots, &mut tail, link(index)?);
+            }
+            let mut linked = false;
+            for pc in targets {
+                let target = instructions.index_of(*pc).ok_or_else(invalid)?;
+                // An instruction finds the one before it without a link.
+                if target == index + 1 {
+                    continue;
                 }
+                // The only other successor of an instruction is its transfer target.
+                if std::mem::replace(&mut linked, true) {
+                    return Err(invalid());
+                }
+                slots[index].next_source = slots[target].first_source;
+                slots[target].first_source = link(index)?;
             }
         }
-        Ok(false)
+        while head < tail {
+            let index = slots[head].queued_link as usize - 1;
+            head += 1;
+            let (op, _) = successors(index)?;
+            if let Some(previous) = index.checked_sub(1)
+                && successors(previous)?.1.contains(&op.pc)
+            {
+                mark(slots, &mut tail, link(previous)?);
+            }
+            let mut source = slots[index].first_source;
+            while source != 0 {
+                mark(slots, &mut tail, source);
+                source = slots[source as usize - 1].next_source;
+            }
+        }
+        Ok(Self(visits))
+    }
+
+    fn reaches_private_input(
+        &self,
+        instructions: ValidatedInstructions<'_>,
+        pc: u64,
+    ) -> Option<bool> {
+        let index = instructions.index_of(pc)?;
+        Some(self.0.values().get(index)?.reaches_private_input)
+    }
+}
+
+/// Mark on enqueue: every instruction enters the queue at most once.
+fn mark(slots: &mut [Visit], tail: &mut usize, link: u32) {
+    let visit = &mut slots[link as usize - 1];
+    if !std::mem::replace(&mut visit.reaches_private_input, true) {
+        slots[*tail].queued_link = link;
+        *tail += 1;
     }
 }
 

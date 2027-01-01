@@ -151,7 +151,7 @@ last block with the predecessor encoding and the first current one. See the
 [recovery prerequisites](../../docs/source/sumeragi_pq_archive.md#recovery-prerequisites).
 
 Install `taira-pins.norito` under `pq-finality/` and the checked proofs in
-`pq-finality/taira-history/` on each validator. Follow the [archive procedure](../../docs/source/sumeragi_pq_archive.md#taira-npos-migration-only).
+`pq-finality/taira-history/` on each validator. Follow the [archive procedure](../../docs/source/sumeragi_pq_archive.md#original-taira-network-only).
 Distribute the separately tagged `policy.norito` with its authenticated digest.
 The existing history, witness, publication, stream and receipt commands use
 this same policy. Heights 2 through H use original native proofs under

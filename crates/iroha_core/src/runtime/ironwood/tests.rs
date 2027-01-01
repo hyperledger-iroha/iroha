@@ -602,6 +602,50 @@ fn ironwood_compiled_owner_index_matches_archived_contract_classification() {
 }
 
 #[test]
+fn storage_cache_requires_the_exact_baseline_and_preserves_encode_refusals() {
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+
+    let catalog = super::super::release_catalog().unwrap();
+    let mut selection = catalog.baseline.clone();
+    let mut cache = StorageValidationCache::default();
+    cache.validate(&selection, || Ok(())).unwrap();
+    assert_eq!(cache.0[0].0, catalog.baseline_id);
+
+    let exhausted = EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations: 0,
+        max_depth: usize::MAX,
+    };
+    let result = with_bounded_encode_work(exhausted, || {
+        let error = cache.validate(&selection, || unreachable!()).unwrap_err();
+        assert!(error.starts_with("selection encoding failed"));
+        Ok(())
+    });
+    assert!(matches!(
+        result,
+        Err(BoundedEncodeWorkError::Refused(
+            EncodeWorkRefusal::Operations
+        ))
+    ));
+
+    // Same storage, different last field. The cached baseline cannot authorize it.
+    selection.completion_closures.push(
+        iroha_data_model::runtime::definition::CompletionClosureV1 {
+            obligation: [7; 32],
+            definitions: vec![selection.services_profile],
+        },
+    );
+    assert_eq!(
+        cache.validate(&selection, || Err("different selection".into())),
+        Err("different selection".into())
+    );
+    assert_eq!(cache.0[1].0, selection.id().unwrap());
+}
+
+#[test]
 fn ironwood_compiled_storage_validation_cache_hits_and_bounds_memory() {
     let catalog = super::super::release_catalog().unwrap();
     let mut cache = super::StorageValidationCache::default();
@@ -874,8 +918,20 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
     let (network, anchor, initial) = parliament_with_signing_keys();
     let reads = RESTRICTED_DATASPACE_READ.module;
     let ballot = CITIZEN_REFERENDA_KEYLESS.module;
+    let polls = crate::runtime::catalog::additions::APPLICATION_POLLS.module;
     let mut combined = None;
-    for modules in [&[reads][..], &[ballot], &[reads, ballot], &[ballot, reads]] {
+    let mut combined_polls = None;
+    for modules in [
+        &[reads][..],
+        &[ballot],
+        &[reads, ballot],
+        &[ballot, reads],
+        &[polls],
+        &[reads, polls],
+        &[polls, ballot],
+        &[reads, ballot, polls],
+        &[polls, ballot, reads],
+    ] {
         let mut previous = anchor.clone();
         let mut published = initial.clone();
         for (height, &module) in (19_000_u64..).zip(modules) {
@@ -913,6 +969,7 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
         for (owner, module) in [
             (owners.restricted_read, reads),
             (owners.citizen_referenda, ballot),
+            (owners.application_polls, polls),
         ] {
             assert_eq!(
                 owner.and_then(|id| catalog.native_module(&id)),
@@ -920,9 +977,18 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
             );
         }
         assert_eq!(next.bindings.len(), previous.bindings.len() + 3);
-        if modules.len() == 2 {
+        assert_eq!(
+            crate::runtime::application_polls_enabled(&next).unwrap(),
+            modules.contains(&polls)
+        );
+        if modules.contains(&reads) && modules.contains(&ballot) {
             let pair = (previous.id().unwrap(), next.id().unwrap());
-            assert_eq!(combined.get_or_insert(pair), &pair);
+            let expected = if modules.contains(&polls) {
+                &mut combined_polls
+            } else {
+                &mut combined
+            };
+            assert_eq!(expected.get_or_insert(pair), &pair);
         }
         let creator = CreateAnonymousRuntimeUpgradeAttemptV1 {
             request: AnonymousRuntimeUpgradeRequestV1::Initial {
@@ -933,7 +999,9 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
         assert!(norito::canonical_frame_len(&creator).unwrap() <= 1 << 20);
 
         let mut mixed = previous.clone();
-        let wire = if modules.contains(&reads) {
+        let wire = if modules.contains(&polls) {
+            crate::runtime::catalog::additions::APPLICATION_POLLS.rebinds[0]
+        } else if modules.contains(&reads) {
             RESTRICTED_DATASPACE_READ.rebinds[0]
         } else {
             CITIZEN_REFERENDA.rebinds[0]
@@ -1057,6 +1125,34 @@ fn parliament_cutover_retains_only_the_exact_2536_repair_kernel() {
         );
         let result = change.apply(&repaired, &known).unwrap();
         assert_eq!(result.selection, expected);
+        // Activating polls after the authenticated repair survives the cutover
+        // with exactly the same owner as activating them on the successor.
+        let polls = crate::runtime::catalog::additions::APPLICATION_POLLS.module;
+        let with_polls = base
+            .activation(polls, &repaired, &known, network, 20_000, [3; 32])
+            .unwrap()
+            .apply(&repaired, &known)
+            .unwrap();
+        let mut poll_known = known.clone();
+        poll_known.extend(with_polls.published);
+        let cutover = draft(network, &with_polls.selection, &poll_known)
+            .unwrap()
+            .apply(&with_polls.selection, &poll_known)
+            .unwrap();
+        let after = base
+            .activation(
+                polls,
+                &expected,
+                &base.definitions,
+                network,
+                20_200,
+                [3; 32],
+            )
+            .unwrap()
+            .apply(&expected, &base.definitions)
+            .unwrap();
+        assert_eq!(cutover.selection, after.selection);
+        assert!(crate::runtime::application_polls_enabled(&after.selection).unwrap());
         assert!(
             result
                 .selection

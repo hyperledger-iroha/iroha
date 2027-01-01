@@ -610,7 +610,8 @@ struct QueryIngressMemoryEnvelope {
 /// Complete memory admitted while one authenticated peer delivers an internal
 /// Torii proxy request over HTTP.
 ///
-/// A dedicated single-slot bridge lane holds this complete reservation before polling the body. The
+/// A dedicated single-slot bridge lane holds this complete reservation once the signed body has
+/// arrived; a body in transit has its own pool of one body, charged for the bytes received. The
 /// high-water phases cover the signed raw frame plus the decoded request, and then the moved
 /// decoded envelope, one shared outbound frame and bounded codec scratch. Candidate attempts
 /// are sequential and retain at most one bounded retry diagnostic beside the next response.
@@ -932,7 +933,15 @@ struct ByteWeightedMemoryPool {
     bytes_per_permit: NonZeroU64,
     total_permits: NonZeroU32,
     generation: u64,
+    /// When a native proof read last failed to collect its complete working set.
+    failed_drain: Arc<parking_lot::Mutex<Option<tokio::time::Instant>>>,
 }
+/// Longest time for which one native proof read may keep free query credit from other reads while
+/// it collects its complete working set.
+const NATIVE_WORKING_SET_DRAIN: Duration = Duration::from_millis(100);
+/// How long native proof reads take what is free, without collecting, after a failed drain. A read
+/// that was cancelled while it collected counts as failed.
+const NATIVE_WORKING_SET_DRAIN_PAUSE: Duration = Duration::from_secs(2);
 impl ByteWeightedMemoryPool {
     fn new(pool_bytes: usize) -> Option<Self> {
         let max_permits = tokio::sync::Semaphore::MAX_PERMITS
@@ -964,6 +973,7 @@ impl ByteWeightedMemoryPool {
             bytes_per_permit,
             total_permits,
             generation: next_byte_weighted_pool_generation(),
+            failed_drain: Arc::default(),
         })
     }
     fn permits_for_parts<const N: usize>(&self, byte_parts: [u64; N]) -> Option<NonZeroU32> {
@@ -972,6 +982,15 @@ impl ByteWeightedMemoryPool {
         })?;
         let permits = NonZeroU32::new(permits)?;
         (permits.get() <= self.total_permits.get()).then_some(permits)
+    }
+    /// Permits out of `held` that an owner of `bytes` does not need. Zero if this pool cannot
+    /// represent `bytes`.
+    fn surplus_permits(&self, held: usize, bytes: usize) -> usize {
+        u64::try_from(bytes)
+            .ok()
+            .and_then(|bytes| self.permits_for_parts([bytes]))
+            .and_then(|needed| usize::try_from(needed.get()).ok())
+            .map_or(0, |needed| held.saturating_sub(needed))
     }
     fn can_reserve_parts<const N: usize>(&self, byte_parts: [u64; N]) -> bool {
         self.permits_for_parts(byte_parts).is_some()
@@ -985,6 +1004,60 @@ impl ByteWeightedMemoryPool {
             .clone()
             .try_acquire_many_owned(permits.get())
             .ok()
+    }
+    /// Take all free credit up to `most` bytes at once, or nothing if less than `least` bytes are
+    /// free. Returns the credit and the bytes that it admits.
+    fn try_acquire_free(
+        &self,
+        least: usize,
+        most: usize,
+    ) -> Option<(tokio::sync::OwnedSemaphorePermit, usize)> {
+        let least = self.permits_for_parts([u64::try_from(least).ok()?])?;
+        let all = self.permits_for_parts([u64::try_from(most).ok()?])?;
+        loop {
+            // Tokio reports no free permit while an earlier reader waits, so this never
+            // overtakes one.
+            let free = u32::try_from(self.semaphore.available_permits()).unwrap_or(u32::MAX);
+            let permits = free.min(all.get());
+            if permits < least.get() {
+                return None;
+            }
+            match self.semaphore.clone().try_acquire_many_owned(permits) {
+                Ok(credit) => {
+                    // Whole permits can stand for a little more than `most`.
+                    let bytes = u64::from(permits).checked_mul(self.bytes_per_permit.get())?;
+                    return Some((credit, usize::try_from(bytes).ok()?.min(most)));
+                }
+                // Another read took part of it in between. The rest can still be enough.
+                Err(tokio::sync::TryAcquireError::NoPermits) => {}
+                Err(tokio::sync::TryAcquireError::Closed) => return None,
+            }
+        }
+    }
+    /// Whether `bytes` of credit are free now.
+    fn has_free(&self, bytes: usize) -> bool {
+        u64::try_from(bytes)
+            .ok()
+            .and_then(|bytes| self.permits_for_parts([bytes]))
+            .and_then(|needed| usize::try_from(needed.get()).ok())
+            .is_some_and(|needed| self.semaphore.available_permits() >= needed)
+    }
+    /// Whether a native proof read may keep free credit from others to collect its working set.
+    fn may_drain(&self) -> bool {
+        self.failed_drain
+            .lock()
+            .is_none_or(|failed| failed.elapsed() >= NATIVE_WORKING_SET_DRAIN_PAUSE)
+    }
+    fn note_failed_drain(&self) {
+        *self.failed_drain.lock() = Some(tokio::time::Instant::now());
+    }
+    /// Start to collect `complete` bytes. See [`NativeWorkingSetDrain`].
+    fn drain(&self, complete: usize) -> NativeWorkingSetDrain<'_> {
+        NativeWorkingSetDrain {
+            pool: self,
+            complete,
+            collected: false,
+        }
     }
     fn capacity_bytes(&self) -> u64 {
         u64::from(self.total_permits.get())
@@ -1004,6 +1077,24 @@ impl ByteWeightedMemoryPool {
     }
     fn generation(&self) -> u64 {
         self.generation
+    }
+}
+/// One attempt of a native proof read to collect its complete working set.
+///
+/// An attempt that ends without the set starts the pause, however it ends. A client that gives up
+/// just before the attempt fails would otherwise keep the free credit of the pool from all other
+/// reads by asking again, over and over. An attempt that gave the complete set back kept nothing
+/// from others and starts no pause.
+struct NativeWorkingSetDrain<'a> {
+    pool: &'a ByteWeightedMemoryPool,
+    complete: usize,
+    collected: bool,
+}
+impl Drop for NativeWorkingSetDrain<'_> {
+    fn drop(&mut self) {
+        if !self.collected && !self.pool.has_free(self.complete) {
+            self.pool.note_failed_drain();
+        }
     }
 }
 /// Immutable app-local limits used for every ordinary query on one Torii.
@@ -1304,13 +1395,14 @@ fn try_acquire_torii_proxy_receiver_memory(
         .clone()
         .try_acquire_owned()
         .map(ToriiProxyMemoryReservation::new)
-        .map_err(|_| {
-            torii_proxy_error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                "proxy_capacity_exceeded",
-                "Torii proxy receiver memory capacity is exhausted",
-            )
-        })
+        .map_err(|_| torii_proxy_receiver_capacity_response())
+}
+fn torii_proxy_receiver_capacity_response() -> Response {
+    torii_proxy_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "proxy_capacity_exceeded",
+        "Torii proxy receiver memory capacity is exhausted",
+    )
 }
 fn hold_torii_proxy_memory_in_response_body(
     response: Response,
@@ -1383,16 +1475,14 @@ async fn acquire_finite_finality_credit(
     if admission.fanout_memory.is_some() {
         return Ok(admission);
     }
-    let envelope = QueryFanoutMemoryEnvelope::for_native_finality(
-        app.finality_working_set_bytes,
-        app.torii_proxy_max_response_bytes,
-    )?;
+    let complete = app.finality_working_set_bytes;
+    let response_bytes = app.torii_proxy_max_response_bytes;
+    // A configured ceiling below the native profile refuses the read, however busy the pool is.
+    QueryFanoutMemoryEnvelope::for_native_finality(complete, response_bytes)?;
     let pool = &app.query_fanout_inflight;
-    let bytes =
-        u64::try_from(envelope.working_set_bytes).map_err(|_| query_fanout_memory_exhausted())?;
-    let permit = loop {
-        if let Some(permit) = pool.try_acquire_parts([bytes]) {
-            break permit;
+    let (permit, bytes) = loop {
+        if let Some(credit) = pool.try_acquire_free(complete, complete) {
+            break credit;
         }
         // The default native reservation fills the entire fanout pool. A
         // routed read may already own bytes and need a worker to finish. Give
@@ -1402,23 +1492,20 @@ async fn acquire_finite_finality_credit(
         if app.query_queue_timeout.is_zero() || tokio::time::Instant::now() >= deadline {
             return Err(query_fanout_memory_exhausted());
         }
-        let permit = tokio::time::timeout_at(
-            deadline,
-            acquire_query_pool_credit(app, envelope.working_set_bytes),
-        )
-        .await
-        .ok()
-        .flatten()
-        .filter(|_| tokio::time::Instant::now() < deadline)
-        .ok_or_else(query_fanout_memory_exhausted)?;
+        let credit = tokio::time::timeout_at(deadline, acquire_native_working_set(app))
+            .await
+            .ok()
+            .flatten()
+            .filter(|_| tokio::time::Instant::now() < deadline)
+            .ok_or_else(query_fanout_memory_exhausted)?;
         if let Some(renewed) = try_acquire_query_admission(app, true) {
             if renewed.fanout_memory.is_some() {
                 return Err(query_fanout_memory_exhausted());
             }
             admission = renewed;
-            break permit;
+            break credit;
         }
-        drop(permit);
+        drop(credit);
         if !retry_workers {
             return Err(query_fanout_memory_exhausted());
         }
@@ -1435,6 +1522,12 @@ async fn acquire_finite_finality_credit(
     };
     history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)
         .map_err(|_| query_fanout_memory_exhausted())?;
+    // Less credit than the native profile needs still serves a proof of ordinary size, under
+    // the profile of the ladder worker. `prepare_for_request` refuses a larger one as capacity.
+    let envelope = match QueryFanoutMemoryEnvelope::for_native_finality(bytes, response_bytes) {
+        Ok(envelope) => envelope,
+        Err(_) => QueryFanoutMemoryEnvelope::for_bodyless_finality(bytes)?,
+    };
     admission.fanout_memory = Some(QueryFanoutMemoryReservation::from_admitted_fanout(
         permit,
         envelope,
@@ -1461,11 +1554,65 @@ fn try_acquire_bodyless_finality_memory(
 fn try_acquire_native_finality_memory(
     app: &SharedAppState,
 ) -> Result<QueryFanoutMemoryReservation, Response> {
-    let envelope = QueryFanoutMemoryEnvelope::for_native_finality(
-        app.finality_working_set_bytes,
-        app.torii_proxy_max_response_bytes,
-    )?;
-    try_acquire_query_memory_envelope(app, envelope)
+    let complete = app.finality_working_set_bytes;
+    let response_bytes = app.torii_proxy_max_response_bytes;
+    QueryFanoutMemoryEnvelope::for_native_finality(complete, response_bytes)?;
+    let (permit, bytes) =
+        try_acquire_native_working_set(app).ok_or_else(query_fanout_memory_exhausted)?;
+    QueryFanoutMemoryReservation::from_admitted_fanout(
+        permit,
+        QueryFanoutMemoryEnvelope::for_native_finality(bytes, response_bytes)?,
+        app.query_fanout_inflight.generation(),
+    )
+}
+/// Credit for a native proof read without waiting: the complete configured working set, or all
+/// that is free if that is at least one ordinary working set.
+fn try_acquire_native_working_set(
+    app: &AppState,
+) -> Option<(tokio::sync::OwnedSemaphorePermit, usize)> {
+    let complete = app.finality_working_set_bytes;
+    app.query_fanout_inflight
+        .try_acquire_free(complete.min(app.query_fanout_working_set_bytes), complete)
+}
+/// Wait for the credit of a native proof read. Returns it with the bytes that it admits.
+///
+/// The complete working set is the whole pool by default. A queued tokio acquisition takes every
+/// free permit and keeps it until its demand is complete, but the pool is hardly ever empty: an
+/// unread response, an idle query cursor or an open event stream each keep some credit. A read
+/// that waits for the complete set until its deadline would stop all other reads for that time and
+/// then fail. It therefore collects the complete set for a moment only, which is enough for running
+/// reads to finish, and not again for a while if that failed. Otherwise it takes what is free, or
+/// waits its turn for one ordinary working set as every other read does. No stream of small reads
+/// can overtake it there.
+async fn acquire_native_working_set(
+    app: &AppState,
+) -> Option<(tokio::sync::OwnedSemaphorePermit, usize)> {
+    let complete = app.finality_working_set_bytes;
+    let pool = &app.query_fanout_inflight;
+    if !app.query_queue_timeout.is_zero() && pool.may_drain() {
+        // Outlives the queued acquisition, whose credit is back in the pool when this ends.
+        let mut drain = pool.drain(complete);
+        let collected = tokio::time::timeout(
+            NATIVE_WORKING_SET_DRAIN,
+            acquire_query_pool_credit(app, complete),
+        )
+        .await;
+        if let Ok(credit) = collected {
+            drain.collected = credit.is_some();
+            return credit.map(|credit| (credit, complete));
+        }
+    }
+    if let Some(credit) = try_acquire_native_working_set(app) {
+        return Some(credit);
+    }
+    let ordinary = complete.min(app.query_fanout_working_set_bytes);
+    let mut credit = acquire_query_pool_credit(app, ordinary).await?;
+    // The reads that kept the pool busy may have finished in the meantime.
+    let Some((more, bytes)) = pool.try_acquire_free(1, complete - ordinary) else {
+        return Some((credit, ordinary));
+    };
+    credit.merge(more);
+    Some((credit, ordinary + bytes))
 }
 #[expect(
     clippy::result_large_err,
@@ -1602,11 +1749,10 @@ fn routed_read_owner_weight(app: &AppState, working_set_bytes: usize) -> Option<
     let weight = working_set_bytes.checked_sub(query_fanout_candidate_snapshot_overhead_bytes()?)?;
     Some((weight, true))
 }
-/// Queue an HTTP routed read before polling its body or decoding its query. The
-/// listener already bounds its raw HTTP head; the separate waiter count bounds
-/// how many of those heads remain here. No signed-query ingress permit or decoded
-/// request is pinned while waiting for the working set: a body stays unread in
-/// its connection until this read owns `working_set_bytes`.
+/// Queue an HTTP routed read before decoding its query or its complete body. The
+/// listener already bounds its raw HTTP head and the body-retention pool its body;
+/// the separate waiter count bounds how many of them remain here. No signed-query
+/// ingress permit or decoded request is pinned while waiting for the working set.
 async fn acquire_app_routed_read_http_memory(
     app: &SharedAppState,
     working_set_bytes: usize,
@@ -1678,6 +1824,31 @@ fn hold_query_fanout_memory_in_response_body(
 ) -> Response {
     hold_query_fanout_memory_reservation_in_response_body(response, reservation)
 }
+/// As [`hold_query_fanout_memory_in_response_body`], for a finished response whose body is one
+/// buffer of exact size. The credit that only its production needed returns at once, and the
+/// credit of its bytes and controls stays until the last byte is gone.
+fn deliver_query_fanout_memory_in_response_body(
+    app: &AppState,
+    response: Response,
+    reservation: QueryFanoutMemoryReservation,
+) -> Response {
+    // Without an exact size nothing proves what the body needs, and all credit stays.
+    let encoded_bytes = axum::body::HttpBody::size_hint(response.body())
+        .exact()
+        .and_then(|bytes| usize::try_from(bytes).ok());
+    let mut response = hold_query_fanout_memory_in_response_body(response, reservation);
+    let held = response
+        .extensions_mut()
+        .remove::<QueryFanoutMemoryReservation>();
+    if let Some(held) = held {
+        let token = match encoded_bytes {
+            Some(bytes) => held.into_delivery_beside(&app.query_fanout_inflight, bytes),
+            None => held,
+        };
+        response.extensions_mut().insert(token);
+    }
+    response
+}
 /// Cloneable ownership token used to transfer one fanout reservation across
 /// response-body and proxy-snapshot representations without reacquiring it.
 #[derive(Clone)]
@@ -1692,19 +1863,118 @@ struct QueryFanoutMemoryReservation {
     _permit: RetainedFanoutPermit,
 }
 
-type AdmittedFanoutPermit = iroha_allocation::shared::Shared<
-    iroha_allocation::AllocationCharge,
-    tokio::sync::OwnedSemaphorePermit,
->;
+type AdmittedFanoutPermit =
+    iroha_allocation::shared::Shared<FanoutControl, tokio::sync::OwnedSemaphorePermit>;
+
+/// What an admitted permit keeps beside the one permit that charges its control block.
+///
+/// This payload is destroyed after its control block is freed, so the credit in `working`
+/// returns to the pool as late as the charge of the block does.
+struct FanoutControl {
+    _layout: iroha_allocation::AllocationCharge,
+    /// What the client that reads the response holds of `AppState::query_delivery_shares`.
+    reader: std::sync::OnceLock<shares::Share>,
+    /// All query credit but that one permit. A finished response returns its surplus from here.
+    working: parking_lot::Mutex<tokio::sync::OwnedSemaphorePermit>,
+}
+impl FanoutControl {
+    fn new(
+        layout: iroha_allocation::AllocationCharge,
+        permit: &mut tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        let working = permit
+            .split(permit.num_permits().saturating_sub(1))
+            .expect("a permit can split off less than it holds");
+        Self {
+            _layout: layout,
+            reader: std::sync::OnceLock::new(),
+            working: parking_lot::Mutex::new(working),
+        }
+    }
+
+    /// Bytes of `pool` that this owner still holds, or `None` for the credit of another pool.
+    fn held_bytes(&self, pool: &ByteWeightedMemoryPool) -> Option<u64> {
+        let working = self.working.lock();
+        Arc::ptr_eq(working.semaphore(), &pool.semaphore).then(|| {
+            u64::try_from(working.num_permits())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1)
+                .saturating_mul(pool.bytes_per_permit.get())
+        })
+    }
+
+    /// Return all credit of `pool` above `bytes`. Credit never grows here.
+    fn keep_bytes(&self, pool: &ByteWeightedMemoryPool, bytes: usize) {
+        let mut working = self.working.lock();
+        if !Arc::ptr_eq(working.semaphore(), &pool.semaphore) {
+            return;
+        }
+        // The control block keeps its own permit besides `working`.
+        let held = working.num_permits();
+        let surplus = pool.surplus_permits(held + 1, bytes).min(held);
+        let surplus = working.split(surplus);
+        // Wake the readers that wait for this credit without the lock.
+        drop(working);
+        drop(surplus);
+    }
+}
+
+/// The credit of a response whose bytes own it.
+struct ResponseFanoutPermit {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    /// What the client that reads the response holds of `AppState::query_delivery_shares`.
+    reader: std::sync::OnceLock<shares::Share>,
+}
+
+/// Names the credit of a response in its extensions without holding it.
+#[derive(Clone)]
+struct UnreadQueryMemory(std::sync::Weak<ResponseFanoutPermit>);
+
+impl UnreadQueryMemory {
+    /// As [`QueryFanoutMemoryReservation::charge_reader`]. Credit of another pool is not charged.
+    fn charge_reader(&self, app: &AppState, client: &str) -> bool {
+        let Some(owner) = self.0.upgrade() else {
+            return true;
+        };
+        let pool = &app.query_fanout_inflight;
+        if !Arc::ptr_eq(owner.permit.semaphore(), &pool.semaphore) {
+            return true;
+        }
+        let bytes = u64::try_from(owner.permit.num_permits())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(pool.bytes_per_permit.get());
+        charge_query_reader(&owner.reader, app, client, bytes)
+    }
+}
+
+/// Charge `bytes` of query memory to `client` once, for as long as `reader` lives. Returns false
+/// and changes nothing if the client has no room for them.
+fn charge_query_reader(
+    reader: &std::sync::OnceLock<shares::Share>,
+    app: &AppState,
+    client: &str,
+    bytes: u64,
+) -> bool {
+    if reader.get().is_some() {
+        return true;
+    }
+    let shares = &app.query_delivery_shares;
+    let Some(share) = shares.try_take_at_most_limit(client, bytes) else {
+        return false;
+    };
+    // If the memory was charged in the meantime, that charge stays and this one returns.
+    drop(reader.set(share));
+    true
+}
 
 #[derive(Clone)]
 enum RetainedFanoutPermit {
     Query {
-        _permit: AdmittedFanoutPermit,
+        permit: AdmittedFanoutPermit,
     },
     /// This other native pool retains responses but never grants query production.
     Response {
-        _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+        owner: Arc<ResponseFanoutPermit>,
     },
 }
 
@@ -1736,7 +2006,10 @@ impl QueryFanoutMemoryReservation {
     fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         Self {
             _permit: RetainedFanoutPermit::Response {
-                _permit: Arc::new(permit),
+                owner: Arc::new(ResponseFanoutPermit {
+                    permit,
+                    reader: std::sync::OnceLock::new(),
+                }),
             },
             admission: None,
             producer: None,
@@ -1748,7 +2021,7 @@ impl QueryFanoutMemoryReservation {
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
     fn from_admitted_fanout(
-        permit: tokio::sync::OwnedSemaphorePermit,
+        mut permit: tokio::sync::OwnedSemaphorePermit,
         envelope: QueryFanoutMemoryEnvelope,
         pool_generation: u64,
     ) -> Result<Self, Response> {
@@ -1767,24 +2040,91 @@ impl QueryFanoutMemoryReservation {
         // containing the permit would refund before its enclosing control freed.
         #[cfg(test)]
         query_memory_reclamation_tests::before_permit_allocation();
-        let permit = match AdmittedFanoutPermit::try_new(charge, permit) {
+        let control = FanoutControl::new(charge, &mut permit);
+        let permit = match AdmittedFanoutPermit::try_new(control, permit) {
             Ok(permit) => permit,
-            Err((charge, permit, _)) => {
-                drop(charge);
+            Err((control, permit, _)) => {
+                let FanoutControl {
+                    _layout: charge,
+                    reader,
+                    working,
+                } = control;
+                drop((reader, charge));
                 drop(reserved);
                 drop(producer);
-                drop(permit);
+                drop((working, permit));
                 return Err(crate::native_projection_response::capacity().into_response());
             }
         };
         Ok(Self {
-            _permit: RetainedFanoutPermit::Query { _permit: permit },
+            _permit: RetainedFanoutPermit::Query { permit },
             admission: Some(AdmittedQueryFanoutMemory {
                 envelope,
                 pool_generation,
                 local_only: false,
             }),
             producer: Some(producer),
+        })
+    }
+
+    /// Charge the credit that this memory holds to the client that reads the response, until the
+    /// last byte of it is gone. Returns false and changes nothing if the client has no room for
+    /// it. Credit of another pool is not charged.
+    fn charge_reader(&self, app: &AppState, client: &str) -> bool {
+        match &self._permit {
+            RetainedFanoutPermit::Query { permit } => permit
+                .held_bytes(&app.query_fanout_inflight)
+                .is_none_or(|bytes| charge_query_reader(&permit.reader, app, client, bytes)),
+            RetainedFanoutPermit::Response { .. } => self.unread().charge_reader(app, client),
+        }
+    }
+
+    /// Turn the owner of a finished response into the token that its extensions carry, and
+    /// return the credit that only the production of the response needed.
+    ///
+    /// The producer must have charged every byte of the response to this owner's budgets. That
+    /// backing and the complete response-control corridor stay booked until the last byte is
+    /// gone. Production under this owner closes before any credit returns. The token keeps the
+    /// credit alive and grants no further read.
+    fn into_delivery(self, pool: &ByteWeightedMemoryPool) -> Self {
+        self.into_delivery_beside(pool, 0)
+    }
+
+    /// As [`Self::into_delivery`], for a response that also owns `uncharged_bytes` of backing
+    /// which this owner's budgets do not count.
+    fn into_delivery_beside(
+        mut self,
+        pool: &ByteWeightedMemoryPool,
+        uncharged_bytes: usize,
+    ) -> Self {
+        let producer = self.producer.take();
+        if let (RetainedFanoutPermit::Query { permit }, Some(producer)) =
+            (&self._permit, producer.as_ref())
+        {
+            let bytes = producer.close_production().saturating_add(uncharged_bytes);
+            permit.keep_bytes(pool, bytes);
+        }
+        drop(producer);
+        self.admission = None;
+        self
+    }
+
+    /// The token that the extensions of a response carry while its bytes own this credit under
+    /// the still open producer. As [`Self::into_delivery`], but no credit returns early.
+    fn delivery_token(&self) -> Self {
+        Self {
+            producer: None,
+            admission: None,
+            _permit: self._permit.clone(),
+        }
+    }
+
+    /// Name this credit for a response whose bytes own it. The response carries the name in its
+    /// extensions, so that the credit can be charged to the client that reads the bytes.
+    fn unread(&self) -> UnreadQueryMemory {
+        UnreadQueryMemory(match &self._permit {
+            RetainedFanoutPermit::Query { .. } => std::sync::Weak::new(),
+            RetainedFanoutPermit::Response { owner } => Arc::downgrade(owner),
         })
     }
 

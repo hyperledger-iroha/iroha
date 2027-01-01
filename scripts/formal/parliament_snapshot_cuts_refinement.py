@@ -60,8 +60,8 @@ REVERT = """
     }
 """
 
-# Match the offline component reader explicitly. It admits a World under the
-# caller's budget and cannot supply a certified State or a height to build_state.
+# Keep both readers under the reviewed module. A new restore entry point
+# must be checked against the same height and budget requirements.
 MODULE = """
     pub(crate) mod deserialize {
         use iroha_model_base::domain::DomainId;
@@ -70,17 +70,6 @@ MODULE = """
         use iroha_model_base::topology::LaneId;
         include!("state/deserialize_core.rs");
         include!("state/deserialize_world.rs");
-        $(#[doc = $_world_doc:literal])*
-        pub(super) fn reopen_taira_world(
-            input: &str,
-            budget: &iroha_allocation::AllocationBudget,
-        ) -> Result<World, StateRestoreError> {
-            let ivm = IVM::new(0);
-            let map = SnapshotJsonMap::parse_admitted(input, "world", canonical_world_field_order(), budget)?;
-            parse_world_for_chain(
-                budget, map, &IvmSeed { ivm: &ivm, _marker: PhantomData $(,)? }, None $(,)?
-            )
-        }
     }
 """
 

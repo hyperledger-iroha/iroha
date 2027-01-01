@@ -145,7 +145,7 @@ network_id = NetworkId.parse(
     "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
 )
 
-with ToriiClient("http://127.0.0.1:8080", auth_token="dev-token") as client:
+with ToriiClient("http://127.0.0.1:8080", auth_token="dev-token", allow_local_http=True) as client:
     envelope, final = client.build_and_submit_transaction(
         network_id=network_id,
         authority=authority,
@@ -179,6 +179,13 @@ client = create_torii_client(
 
 ### First-release defaults
 
+- Tokens, signed requests, Connect role tokens and private keys go out over
+  `https` or `wss` only; the client raises `ValueError` before it signs or sends
+  anything. For a local development node pass `allow_local_http=True` to
+  `ToriiClient`, `create_torii_client`, `NoritoRpcConfig` or `NexusAppConfig`.
+  The option admits `http` and `ws` to `localhost`, loopback addresses and
+  private IPv4 addresses, never to another host. A WebSocket to such a node
+  ignores the environment's `http_proxy`.
 - Torii base URLs are origins, request paths stay on that origin, and redirects
   are disabled. Automatic retries are limited to idempotent methods by default;
   mutation helpers dispatch once.
@@ -1022,6 +1029,7 @@ network_id = NetworkId.parse(
 
 client = ToriiClient(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     local_signing_context=LocalSigningContext(network_id),
     canonical_request_auth=ToriiCanonicalRequestAuth(
         network_id=network_id.literal,
@@ -1191,7 +1199,7 @@ previous month's usage). Fixed monthly plans use `pricing.kind = "fixed"` and
 ```python
 from iroha_python import ToriiClient
 
-client = ToriiClient("http://127.0.0.1:8080", auth_token="provider-token")
+client = ToriiClient("http://127.0.0.1:8080", auth_token="provider-token", allow_local_http=True)
 
 usage_plan = {
     "provider": "3oE9sLeRGP49Cu7mQ1nF4wtKAm29BG4TGLiRsaXe7mhbMP5WZ113nNW1N6RbqF",
@@ -1300,6 +1308,7 @@ operator_key_pair = Ed25519KeyPair.from_private_key(
 )
 client = create_torii_client(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     operator_signing_context=OperatorSigningContext(network_id, operator_key_pair),
 )
 
@@ -1547,7 +1556,7 @@ import base64
 from iroha_python import NetworkId, create_torii_client
 from iroha_python.connect import create_connect_session_preview
 
-client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token")
+client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 preview = create_connect_session_preview(
     network_id=NetworkId.from_bytes(bytes([0xA5]) * 32),
     node="node.example:443",
@@ -2147,6 +2156,8 @@ The response also carries `management_token` for session deletion/per-session st
 session IDs and role tokens. It keeps the token out of the URL and sends it
 once as `Authorization: Bearer ...`; default, API-token, account, and operator
 authentication headers are not inherited by the WebSocket upgrade.
+A redirected WebSocket handshake raises `ConnectionError`, so the token reaches
+only the configured host.
 When broadcast relay is enabled, Torii gossips session claims over authenticated
 Iroha P2P so app and wallet WebSockets can rendezvous through different Torii
 nodes. Claims expose token hashes and the relay MAC key to peers, not raw app,
@@ -2317,7 +2328,7 @@ info = client.create_connect_session_info({
     "nonce": base64.urlsafe_b64encode(preview.nonce).rstrip(b"=").decode(),
 })
 print(info.sid, info.app_uri)
-client = create_torii_client("http://localhost:8080", auth_token="admin-token")
+client = create_torii_client("http://localhost:8080", auth_token="admin-token", allow_local_http=True)
 client.send_connect_control_frame(
     "session-id",
     ConnectControlClose(role="App", code=4100, reason="finished", retryable=False),
@@ -2385,6 +2396,7 @@ from iroha_python import (
 
 client = create_torii_client(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     operator_signing_context=operator_signing_context,
 )
 canonical_auth = ToriiCanonicalRequestAuth(
@@ -2463,6 +2475,7 @@ from iroha_python import OperatorSigningContext, ToriiCanonicalRequestAuth, Tori
 
 client = ToriiClient(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     operator_signing_context=OperatorSigningContext(network_id, operator_key_pair),
 )
 canonical_auth = ToriiCanonicalRequestAuth(
@@ -2547,6 +2560,7 @@ operator_context = OperatorSigningContext(
 )
 operator_client = ToriiClient(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     operator_signing_context=operator_context,
 )
 
@@ -2593,6 +2607,7 @@ from iroha_python import ToriiClient
 
 operator_client = ToriiClient(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     operator_signing_context=operator_context,
 )
 
@@ -2700,6 +2715,7 @@ from iroha_python import OperatorSigningContext, ToriiClient
 
 client = ToriiClient(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     operator_signing_context=OperatorSigningContext(
         network_id=exact_genesis_network_id,
         key_pair=operator_key_pair,
@@ -2764,7 +2780,7 @@ portfolio reads:
 ```python
 from iroha_python import ToriiClient
 
-client = ToriiClient("http://127.0.0.1:8080", auth_token="admin-token")
+client = ToriiClient("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 uaid_literal = "uaid:" + "aabb" * 16  # exact lowercase literal; final nibble keeps LSB=1
 
 portfolio = client.get_uaid_portfolio_typed(uaid_literal, asset_id="xor#wonderland")
@@ -2818,7 +2834,7 @@ NX-16 rollout with deterministic parsing.
 ```python
 from iroha_python import F, Instruction, NetworkId, ToriiClient, authority_fee_payment
 
-client = ToriiClient("http://127.0.0.1:8080", auth_token="admin-token")
+client = ToriiClient("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 trigger_id = "hourly-reward"
 
 # 1) Build the instruction with the high-level helper.
@@ -2871,9 +2887,10 @@ Triggers are registered and removed only through transactions; Torii has no
 ```python
 from iroha_python import F, ToriiClient
 
-client = ToriiClient("http://127.0.0.1:8080", auth_token="admin-token")
+client = ToriiClient("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 operator_client = ToriiClient(
     "http://127.0.0.1:8080",
+    allow_local_http=True,
     operator_signing_context=operator_context,
 )
 

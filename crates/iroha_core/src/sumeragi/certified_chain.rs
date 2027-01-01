@@ -117,9 +117,7 @@ pub(crate) use archive_prefix::{ArchiveCapturePrefix, ArchivePrefixPoint};
 mod successor_context;
 mod taira_resume;
 pub(crate) use successor_context::SuccessorContextPreparation;
-#[cfg(not(feature = "taira-cut"))]
 use taira_resume::taira_context;
-#[cfg(not(feature = "taira-cut"))]
 pub(crate) use taira_resume::{authenticated_instance, authenticated_root};
 mod prefix_checkpoints;
 mod retained_query_authority;
@@ -139,14 +137,6 @@ mod current_cut;
 mod portable_resume;
 mod query_projection;
 mod sealed_parent;
-#[cfg(feature = "taira-cut")]
-mod taira_cut;
-#[cfg(feature = "taira-cut")]
-use taira_cut::taira_context;
-#[cfg(feature = "taira-cut")]
-pub(crate) use taira_cut::{
-    archived_tip as taira_cut_tip, authenticated_instance, authenticated_root,
-};
 mod taira_prefix;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 pub(crate) mod taira_suffix_fixture;
@@ -4257,9 +4247,9 @@ pub use execution_read::{
     AuthenticatedExecutionBlock, NativeExecutionRead, NativeExecutionReadError,
     NativeExecutionReadLimits, NativeExecutionReadResource, read_authenticated_execution,
 };
+pub use state_certificate::ParentServiceError;
 #[cfg(any(test, feature = "iroha-core-tests", feature = "bench"))]
 pub(crate) use state_certificate::admit_parent_service_fixture;
-pub use state_certificate::{ArchivedTairaParent, ParentServiceError};
 pub(crate) use state_certificate::{ParentServicePreparation, VerifiedParentService};
 
 #[cfg(test)]

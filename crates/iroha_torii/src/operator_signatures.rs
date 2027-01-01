@@ -26,7 +26,7 @@
 use crate::{
     JsonBody, SharedAppState,
     app_auth::{CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1, decode_bounded_canonical_base64_value},
-    bounded_replay_cache::{InsertError as ReplayInsertError, ReplayCache},
+    bounded_replay_cache::{InsertError as ReplayInsertError, ReplayCache, ReplayOwner},
     canonical_request_message, json_entry, json_object,
 };
 use axum::{
@@ -255,6 +255,13 @@ impl OperatorSignatureError {
             "Torii proxy request target does not match the receiving peer",
         )
     }
+    fn torii_proxy_peer_not_trusted() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "torii_proxy_peer_not_trusted",
+            "internal Torii proxy signer is not a trusted network peer",
+        )
+    }
     fn torii_proxy_receiver_unavailable() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -285,6 +292,26 @@ impl IntoResponse for OperatorSignatureError {
         }
         resp
     }
+}
+/// Which keys may sign a request.
+#[derive(Clone, Copy)]
+enum OperatorKeyPolicy<'a> {
+    /// Only the configured operator keys.
+    Allowlisted,
+    /// Any valid key: the handler binds it to the requested resource afterwards.
+    Bound {
+        /// Whether the ledger lists the key. Anyone can make other keys, so their nonces
+        /// share one part of the replay capacity.
+        is_listed: &'a dyn Fn(&PublicKey) -> bool,
+    },
+}
+/// What the headers of an internal Torii-proxy request claim before its signature is verified.
+struct ToriiProxyClaims<'a> {
+    public_key: PublicKey,
+    target_peer_id: PeerId,
+    timestamp_ms: u64,
+    nonce: &'a str,
+    signature: Signature,
 }
 /// Signature-based operator authentication state.
 pub struct OperatorSignatures {
@@ -491,8 +518,10 @@ impl OperatorSignatures {
         }
         Ok(())
     }
+    /// `owner` limits the nonces of keys that nobody checked against a list to one share.
     fn admit_nonce(
         replay_cache: &ReplayCache,
+        owner: Option<ReplayOwner>,
         nonce: &str,
         public_key: &PublicKey,
     ) -> Result<(), OperatorSignatureError> {
@@ -507,7 +536,13 @@ impl OperatorSignatures {
             b"\0",
             nonce.as_bytes(),
         ]);
-        match replay_cache.check_and_insert_digest(replay_key) {
+        let admitted = match owner {
+            None => replay_cache.check_and_insert_digest(replay_key),
+            Some(owner) => {
+                replay_cache.check_and_insert_with_minimum_ttl(replay_key, owner, Duration::ZERO)
+            }
+        };
+        match admitted {
             Ok(()) => Ok(()),
             Err(ReplayInsertError::Replay) => Err(OperatorSignatureError::replay()),
             Err(ReplayInsertError::Capacity | ReplayInsertError::LifetimeOverflow) => {
@@ -550,11 +585,11 @@ impl OperatorSignatures {
         method: &crate::Method,
         uri: &crate::Uri,
         body: &[u8],
-        require_allowlisted_key: bool,
+        policy: OperatorKeyPolicy<'_>,
     ) -> Result<(), OperatorSignatureError> {
         let public_key_literal = Self::parse_required_header(headers, HEADER_OPERATOR_PUBLIC_KEY)?;
         let public_key = Self::parse_public_key_literal(public_key_literal)?;
-        if require_allowlisted_key && !self.is_key_allowed(&public_key) {
+        if matches!(policy, OperatorKeyPolicy::Allowlisted) && !self.is_key_allowed(&public_key) {
             return Err(OperatorSignatureError::key_not_allowed());
         }
         let timestamp_str = Self::parse_required_header(headers, HEADER_OPERATOR_TIMESTAMP_MS)?;
@@ -578,12 +613,14 @@ impl OperatorSignatures {
         // Admit the nonce only after authenticating the request. `check_and_insert` is atomic for
         // a replay key, so concurrently verified requests using the same nonce still have exactly
         // one winner without letting unauthenticated traffic consume or evict cache entries.
-        let replay_cache = if require_allowlisted_key {
-            &self.operator_replay_cache
-        } else {
-            &self.identity_bound_replay_cache
+        let (replay_cache, owner) = match policy {
+            OperatorKeyPolicy::Allowlisted => (&self.operator_replay_cache, None),
+            OperatorKeyPolicy::Bound { is_listed } => (
+                &self.identity_bound_replay_cache,
+                (!is_listed(&public_key)).then_some(ReplayOwner::Unregistered),
+            ),
         };
-        Self::admit_nonce(replay_cache, nonce, &public_key)?;
+        Self::admit_nonce(replay_cache, owner, nonce, &public_key)?;
         Ok(())
     }
     fn authorize_bytes(
@@ -593,7 +630,7 @@ impl OperatorSignatures {
         uri: &crate::Uri,
         body: &[u8],
     ) -> Result<(), OperatorSignatureError> {
-        self.authorize_bytes_with_policy(headers, method, uri, body, true)
+        self.authorize_bytes_with_policy(headers, method, uri, body, OperatorKeyPolicy::Allowlisted)
     }
     fn authorize_request(
         &self,
@@ -609,11 +646,18 @@ impl OperatorSignatures {
         &self,
         req: &axum::http::Request<Body>,
         body_bytes: &[u8],
+        is_listed: &dyn Fn(&PublicKey) -> bool,
     ) -> Result<(), OperatorSignatureError> {
         if body_bytes.len() > self.max_body_bytes {
             return Err(OperatorSignatureError::payload_too_large());
         }
-        self.authorize_bytes_with_policy(req.headers(), req.method(), req.uri(), body_bytes, false)
+        self.authorize_bytes_with_policy(
+            req.headers(),
+            req.method(),
+            req.uri(),
+            body_bytes,
+            OperatorKeyPolicy::Bound { is_listed },
+        )
     }
     fn torii_proxy_target_peer_id(headers: &HeaderMap) -> Result<PeerId, OperatorSignatureError> {
         PublicKey::from_canonical_str_for_decode(Self::parse_required_header(
@@ -663,16 +707,15 @@ impl OperatorSignatures {
         message.extend_from_slice(nonce.as_bytes());
         Ok(message)
     }
-    fn authorize_torii_proxy_bytes(
+    /// Check everything that a proxy request's headers can show without its body.
+    ///
+    /// The signature also covers the body, so the claimed key is not authenticated yet.
+    fn torii_proxy_claims<'a>(
         &self,
-        headers: &HeaderMap,
-        method: &crate::Method,
-        uri: &crate::Uri,
-        body: &[u8],
+        headers: &'a HeaderMap,
         receiver_peer_id: &PeerId,
-    ) -> Result<(), OperatorSignatureError> {
-        let public_key_literal = Self::parse_required_header(headers, HEADER_OPERATOR_PUBLIC_KEY)?;
-        let public_key = Self::parse_public_key_literal(public_key_literal)?;
+    ) -> Result<ToriiProxyClaims<'a>, OperatorSignatureError> {
+        let public_key = Self::request_public_key(headers)?;
         let target_peer_id = Self::torii_proxy_target_peer_id(headers)?;
         if &target_peer_id != receiver_peer_id {
             return Err(OperatorSignatureError::torii_proxy_target_mismatch());
@@ -684,6 +727,29 @@ impl OperatorSignatures {
         let signature = parse_operator_signature_for_public_key(&signature_bytes, &public_key)?;
         validate_operator_signature_for_public_key(&signature, &public_key)?;
         self.validate_freshness(timestamp_ms, nonce)?;
+        Ok(ToriiProxyClaims {
+            public_key,
+            target_peer_id,
+            timestamp_ms,
+            nonce,
+            signature,
+        })
+    }
+    fn authorize_torii_proxy_bytes(
+        &self,
+        headers: &HeaderMap,
+        method: &crate::Method,
+        uri: &crate::Uri,
+        body: &[u8],
+        receiver_peer_id: &PeerId,
+    ) -> Result<(), OperatorSignatureError> {
+        let ToriiProxyClaims {
+            public_key,
+            target_peer_id,
+            timestamp_ms,
+            nonce,
+            signature,
+        } = self.torii_proxy_claims(headers, receiver_peer_id)?;
         let message = Self::torii_proxy_request_message(
             &self.network_id,
             method,
@@ -696,7 +762,7 @@ impl OperatorSignatures {
         signature
             .verify(&public_key, &message)
             .map_err(|_| OperatorSignatureError::bad_signature())?;
-        Self::admit_nonce(&self.torii_proxy_replay_cache, nonce, &public_key)?;
+        Self::admit_nonce(&self.torii_proxy_replay_cache, None, nonce, &public_key)?;
         Ok(())
     }
     fn authorize_torii_proxy_request(
@@ -1010,9 +1076,11 @@ pub async fn enforce_identity_bound_signature(
         Err(error) => return error.into_response(),
     };
     let mut req = axum::http::Request::from_parts(parts, Body::from(body_bytes.clone()));
-    if let Err(error) = app
-        .operator_signatures
-        .authorize_request_for_bound_key(&req, &body_bytes)
+    if let Err(error) =
+        app.operator_signatures
+            .authorize_request_for_bound_key(&req, &body_bytes, &|public_key| {
+                is_listed_peer(&app, public_key)
+            })
     {
         return error.into_response();
     }
@@ -1023,6 +1091,18 @@ pub async fn enforce_identity_bound_signature(
     req.extensions_mut()
         .insert(AuthenticatedOperatorPublicKey(authenticated_public_key));
     next.run(req).await
+}
+/// Whether the ledger lists `public_key` as a peer of this network.
+fn is_listed_peer(app: &SharedAppState, public_key: &PublicKey) -> bool {
+    #[cfg(any(feature = "app_api", feature = "connect"))]
+    {
+        crate::torii_proxy_authenticated_peer_is_trusted(app, &PeerId::new(public_key.clone()))
+    }
+    #[cfg(not(any(feature = "app_api", feature = "connect")))]
+    {
+        let _ = (app, public_key);
+        false
+    }
 }
 fn torii_proxy_receiver_peer_id(app: &SharedAppState) -> Option<PeerId> {
     #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -1035,11 +1115,39 @@ fn torii_proxy_receiver_peer_id(app: &SharedAppState) -> Option<PeerId> {
         None
     }
 }
+/// Collect a proxy request body, charged for the bytes received and not to the receiver lane.
+async fn collect_torii_proxy_body(
+    app: &SharedAppState,
+    body: Body,
+    max_body_bytes: usize,
+) -> Result<axum::body::Bytes, Response> {
+    let memory = crate::AppRoutedReadBodyMemory::try_new(
+        &app.torii_proxy_receiver_body_inflight,
+        max_body_bytes,
+    )
+    .ok_or_else(crate::torii_proxy_receiver_capacity_response)?;
+    let read = crate::collect_app_routed_read_body(body, max_body_bytes, None, memory);
+    match tokio::time::timeout(app.operator_signatures.body_read_timeout, read).await {
+        Ok(Ok(admitted)) => Ok(admitted.bytes),
+        Ok(Err(response)) => Err(match response.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => {
+                OperatorSignatureError::payload_too_large().into_response()
+            }
+            StatusCode::TOO_MANY_REQUESTS => crate::torii_proxy_receiver_capacity_response(),
+            _ => response,
+        }),
+        Err(_) => Err(OperatorSignatureError::body_read_timeout().into_response()),
+    }
+}
 /// Verify the route-specific internal Torii-proxy signature.
 ///
-/// This guard accepts any cryptographically valid peer key, binds the request to this receiver,
-/// and uses a replay cache isolated from both privileged operator and generic identity-bound
-/// traffic. The handler must still authorize the authenticated peer for the routed request.
+/// This guard admits only peers that the ledger lists, binds the request to this receiver, and
+/// uses a replay cache isolated from both privileged operator and generic identity-bound traffic.
+/// The handler must still authorize the authenticated peer for the routed request.
+///
+/// There is one receiver lane, so nothing that an outsider controls may hold it: the headers are
+/// checked before the body is read, a body in transit is charged to its own pool for the bytes
+/// received, and the lane is taken only for a complete request with a valid signature.
 pub async fn enforce_torii_proxy_peer_signature(
     State(app): State<SharedAppState>,
     req: Request,
@@ -1050,13 +1158,18 @@ pub async fn enforce_torii_proxy_peer_signature(
     let Some(receiver_peer_id) = torii_proxy_receiver_peer_id(&app) else {
         return OperatorSignatureError::torii_proxy_receiver_unavailable().into_response();
     };
-    // The peer signature itself needs the complete raw body. Hold the peer
-    // receiver working-set permit through handler completion. Local quorum
-    // collectors and public signed-query ingress have separate reservations.
-    let proxy_memory_permit = match crate::try_acquire_torii_proxy_receiver_memory(&app) {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
+    match app
+        .operator_signatures
+        .torii_proxy_claims(req.headers(), &receiver_peer_id)
+    {
+        Ok(claims) if is_listed_peer(&app, &claims.public_key) => {}
+        Ok(_) => return OperatorSignatureError::torii_proxy_peer_not_trusted().into_response(),
+        Err(error) => return error.into_response(),
+    }
+    // A busy lane refuses the request before its body is transferred and its nonce is used.
+    if app.torii_proxy_receiver_memory_inflight.available_permits() == 0 {
+        return crate::torii_proxy_receiver_capacity_response();
+    }
     let ingress_envelope = app.torii_proxy_http_ingress_envelope;
     let decode_limits = match ingress_envelope.decode_limits() {
         Ok(limits) => limits,
@@ -1066,15 +1179,9 @@ pub async fn enforce_torii_proxy_peer_signature(
     // This route wraps a configured-size inner request, so its canonical
     // signed envelope has a separate protocol-bounded framing allowance.
     let max_body_bytes = ingress_envelope.body_bytes;
-    let body_bytes = match collect_operator_signature_body(
-        body,
-        max_body_bytes,
-        app.operator_signatures.body_read_timeout,
-    )
-    .await
-    {
+    let body_bytes = match collect_torii_proxy_body(&app, body, max_body_bytes).await {
         Ok(bytes) => bytes,
-        Err(error) => return error.into_response(),
+        Err(response) => return response,
     };
     let mut req = axum::http::Request::from_parts(parts, Body::from(body_bytes.clone()));
     if let Err(error) = app.operator_signatures.authorize_torii_proxy_request(
@@ -1085,6 +1192,12 @@ pub async fn enforce_torii_proxy_peer_signature(
     ) {
         return error.into_response();
     }
+    // Hold the peer receiver working-set permit through handler completion. Local quorum
+    // collectors and public signed-query ingress have separate reservations.
+    let proxy_memory_permit = match crate::try_acquire_torii_proxy_receiver_memory(&app) {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let authenticated_public_key = match OperatorSignatures::request_public_key(req.headers()) {
         Ok(public_key) => public_key,
         Err(error) => return error.into_response(),
@@ -1729,8 +1842,16 @@ mod tests {
         );
         auth.authorize_bytes(&generic_headers, &crate::Method::POST, &uri, body)
             .expect("privileged operator replay partition admits its first use");
-        auth.authorize_bytes_with_policy(&generic_headers, &crate::Method::POST, &uri, body, false)
-            .expect("generic identity-bound replay partition admits its independent first use");
+        auth.authorize_bytes_with_policy(
+            &generic_headers,
+            &crate::Method::POST,
+            &uri,
+            body,
+            OperatorKeyPolicy::Bound {
+                is_listed: &|_| true,
+            },
+        )
+        .expect("generic identity-bound replay partition admits its independent first use");
         auth.authorize_torii_proxy_bytes(
             &proxy_headers,
             &crate::Method::POST,
@@ -1751,7 +1872,9 @@ mod tests {
                 &crate::Method::POST,
                 &uri,
                 body,
-                false,
+                OperatorKeyPolicy::Bound {
+                    is_listed: &|_| true,
+                },
             )
             .expect_err("identity-bound partition must reject its own replay")
             .code,
@@ -1770,8 +1893,15 @@ mod tests {
             "operator_signature_replay"
         );
     }
+    /// Make `peer` a listed peer of the fixture's network.
+    fn list_test_peer(app: &SharedAppState, peer: &KeyPair) {
+        let mut topology = app.state.commit_topology.block();
+        topology.clear();
+        topology.push(PeerId::from(peer.public_key().clone()));
+        topology.commit();
+    }
     #[tokio::test]
-    async fn torii_proxy_middleware_exposes_authenticated_unlisted_peer_identity() {
+    async fn torii_proxy_middleware_exposes_authenticated_listed_peer_identity() {
         let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
         let receiver_key_pair = checked_ed25519_keypair();
         let receiver = PeerId::from(receiver_key_pair.public_key().clone());
@@ -1779,6 +1909,7 @@ mod tests {
             .expect("unique test app state")
             .local_peer_id = Some(receiver.clone());
         let remote_peer = checked_ed25519_keypair();
+        list_test_peer(&app, &remote_peer);
         let expected_remote_public_key = remote_peer.public_key().clone();
         let body = b"canonical-norito-request";
         let uri: crate::Uri = "/v1/internal/torii/proxy".parse().expect("Torii proxy URI");
@@ -1848,9 +1979,104 @@ mod tests {
         assert_eq!(error.code, "operator_signature_body_timeout");
     }
     #[tokio::test]
-    async fn stalled_torii_proxy_body_timeout_releases_peer_receiver_lane() {
+    async fn torii_proxy_middleware_refuses_outsiders_without_reading_or_remembering_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let receiver = PeerId::from(checked_ed25519_keypair().public_key().clone());
+        {
+            let state = Arc::get_mut(&mut app).expect("unique test app state");
+            state.local_peer_id = Some(receiver.clone());
+            Arc::get_mut(&mut state.operator_signatures)
+                .expect("unique operator-signature state")
+                .torii_proxy_replay_cache = ReplayCache::new(
+                Duration::from_secs(300),
+                NonZeroUsize::new(1).expect("nonzero replay capacity"),
+            );
+        }
+        let uri: crate::Uri = "/v1/internal/torii/proxy".parse().expect("Torii proxy URI");
+        let proxy_layer = axum::middleware::from_fn_with_state::<
+            _,
+            _,
+            (axum::extract::State<SharedAppState>, axum::extract::Request),
+        >(app.clone(), enforce_torii_proxy_peer_signature);
+        let router = axum::Router::new()
+            .route(
+                uri.path(),
+                post(|| async { StatusCode::NO_CONTENT }).layer(proxy_layer),
+            )
+            .with_state(app.clone());
+        let stranger = checked_ed25519_keypair();
+        let claimed = signed_torii_proxy_request_headers(
+            &stranger,
+            app.state.network_id_ref(),
+            &receiver,
+            &crate::Method::POST,
+            &uri,
+            b"",
+        )
+        .expect("stranger's proxy headers");
+        for (headers, status) in [
+            (HeaderMap::new(), StatusCode::UNAUTHORIZED),
+            (claimed, StatusCode::FORBIDDEN),
+        ] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&polls);
+            let body = Body::from_stream(futures::stream::poll_fn(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::<
+                    Option<std::result::Result<axum::body::Bytes, std::convert::Infallible>>,
+                >::Pending
+            }));
+            let mut request = axum::http::Request::builder()
+                .method(crate::Method::POST)
+                .uri(uri.clone())
+                .body(body)
+                .expect("outsider's proxy request");
+            request.headers_mut().extend(headers);
+            let response = tokio::time::timeout(
+                crate::test_utils::HANG_LIMIT,
+                router.clone().oneshot(request),
+            )
+            .await
+            .expect("an outsider is refused before its body is awaited")
+            .expect("Torii proxy middleware response");
+            assert_eq!(response.status(), status);
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                app.torii_proxy_receiver_memory_inflight.available_permits(),
+                1
+            );
+        }
+        // The one replay slot is still free for a listed peer.
+        let peer = checked_ed25519_keypair();
+        list_test_peer(&app, &peer);
+        let headers = signed_torii_proxy_request_headers(
+            &peer,
+            app.state.network_id_ref(),
+            &receiver,
+            &crate::Method::POST,
+            &uri,
+            b"",
+        )
+        .expect("listed peer's proxy headers");
+        let mut request = axum::http::Request::builder()
+            .method(crate::Method::POST)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("listed peer's proxy request");
+        request.headers_mut().extend(headers);
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("Torii proxy middleware response");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+    #[tokio::test]
+    async fn stalled_torii_proxy_body_never_owns_peer_receiver_lane() {
         let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
         let receiver_key_pair = checked_ed25519_keypair();
+        let remote_peer = checked_ed25519_keypair();
+        list_test_peer(&app, &remote_peer);
         {
             let state = Arc::get_mut(&mut app).expect("unique test app state");
             state.local_peer_id = Some(PeerId::from(receiver_key_pair.public_key().clone()));
@@ -1884,11 +2110,22 @@ mod tests {
             >()
             .await
         });
-        let request = axum::http::Request::builder()
+        let headers = signed_torii_proxy_request_headers(
+            &remote_peer,
+            app.state.network_id_ref(),
+            &PeerId::from(receiver_key_pair.public_key().clone()),
+            &crate::Method::POST,
+            &uri,
+            b"never sent",
+        )
+        .expect("listed peer's proxy headers");
+        let mut request = axum::http::Request::builder()
             .method(crate::Method::POST)
             .uri(uri)
             .body(Body::from_stream(stalled))
             .expect("stalled Torii proxy request");
+        request.headers_mut().extend(headers);
+        let bodies = app.torii_proxy_receiver_body_inflight.available_bytes();
         let response_task = tokio::spawn(async move {
             router
                 .oneshot(request)
@@ -1897,12 +2134,16 @@ mod tests {
         });
         tokio::time::timeout(crate::test_utils::HANG_LIMIT, body_polled_rx)
             .await
-            .expect("stalled body must be polled after acquiring proxy admission")
+            .expect("a listed peer's body must be polled")
             .expect("body poll signal");
         assert_eq!(
             app.torii_proxy_receiver_memory_inflight.available_permits(),
-            0,
-            "the stalled body must own the peer receiver lane until its deadline"
+            1,
+            "a body in transit must leave the receiver lane to complete requests"
+        );
+        assert_eq!(
+            bodies - app.torii_proxy_receiver_body_inflight.available_bytes(),
+            crate::APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES as u64
         );
         let response = tokio::time::timeout(crate::test_utils::HANG_LIMIT, response_task)
             .await
@@ -1920,11 +2161,54 @@ mod tests {
         assert_eq!(
             app.torii_proxy_receiver_memory_inflight.available_permits(),
             1,
-            "timing out a stalled peer body must release the peer receiver lane"
+            "a timed-out peer body must not leave the receiver lane occupied"
+        );
+        assert_eq!(
+            app.torii_proxy_receiver_body_inflight.available_bytes(),
+            bodies
         );
         assert_eq!(app.torii_proxy_memory_inflight.available_permits(), 0);
         drop(local_collector);
         assert_eq!(app.torii_proxy_memory_inflight.available_permits(), 1);
+    }
+    #[test]
+    fn unlisted_identity_bound_keys_cannot_lock_out_listed_peers() {
+        let peer = checked_ed25519_keypair();
+        let stranger = checked_ed25519_keypair();
+        // Unlisted keys share 256 nonces of so small a cache.
+        let auth = operator_signatures_with_capacity(&checked_ed25519_keypair(), 257);
+        let uri: crate::Uri = "/v1/private-settlement/fixture".parse().expect("bound URI");
+        let is_listed = |public_key: &PublicKey| public_key == peer.public_key();
+        let authorize = |signer: &KeyPair, nonce: &str| {
+            let headers = signed_headers_with_nonce(
+                signer,
+                &crate::Method::POST,
+                &uri,
+                b"{}",
+                crate::utils::unix_now_ms(),
+                nonce,
+            );
+            auth.authorize_bytes_with_policy(
+                &headers,
+                &crate::Method::POST,
+                &uri,
+                b"{}",
+                OperatorKeyPolicy::Bound {
+                    is_listed: &is_listed,
+                },
+            )
+        };
+        for index in 0..256 {
+            authorize(&stranger, &format!("stranger-{index}"))
+                .expect("unlisted keys use their share of the capacity");
+        }
+        assert_eq!(
+            authorize(&checked_ed25519_keypair(), "stranger-256")
+                .expect_err("the share of all unlisted keys is full")
+                .code,
+            "operator_signature_replay_cache_unavailable"
+        );
+        authorize(&peer, "peer-1").expect("a listed peer keeps its replay capacity");
     }
     #[test]
     fn bad_signature_does_not_consume_its_claimed_nonce() {

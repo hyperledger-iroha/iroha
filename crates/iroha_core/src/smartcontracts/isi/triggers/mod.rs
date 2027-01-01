@@ -610,74 +610,10 @@ pub mod isi {
                 iroha_data_model::runtime::deferred::DeferredConsentKeyV1::Trigger(id.clone()),
             );
         }
-        let account_ids: Vec<AccountId> = state_transaction
-            .world
-            .account_permissions
-            .iter()
-            .map(|(holder, _)| holder.clone())
-            .collect();
-        for holder in account_ids {
-            let should_remove = state_transaction
-                .world
-                .account_permissions
-                .get(&holder)
-                .is_some_and(|permissions| {
-                    permissions.iter().any(|permission| {
-                        is_permission_trigger_associated_with_any(permission, trigger_ids)
-                    })
-                });
-            if !should_remove {
-                continue;
-            }
-            let remove_entry = state_transaction
-                .world
-                .account_permissions
-                .get_mut(&holder)
-                .is_some_and(|permissions| {
-                    permissions.retain(|permission| {
-                        !is_permission_trigger_associated_with_any(permission, trigger_ids)
-                    });
-                    permissions.is_empty()
-                });
-            if remove_entry {
-                state_transaction
-                    .world
-                    .account_permissions
-                    .remove(holder.clone());
-            }
-            state_transaction.invalidate_permission_cache_for_account(&holder);
-        }
-        let role_ids: Vec<RoleId> = state_transaction
-            .world
-            .roles
-            .iter()
-            .map(|(role_id, _)| role_id.clone())
-            .collect();
-        for role_id in role_ids {
-            let should_remove = state_transaction
-                .world
-                .roles
-                .get(&role_id)
-                .is_some_and(|role| {
-                    role.permissions().any(|permission| {
-                        is_permission_trigger_associated_with_any(permission, trigger_ids)
-                    })
-                });
-            if !should_remove {
-                continue;
-            }
-            let impacted_accounts = state_transaction.accounts_with_role(&role_id);
-            if let Some(role) = state_transaction.world.roles.get_mut(&role_id) {
-                role.permissions.retain(|permission| {
-                    !is_permission_trigger_associated_with_any(permission, trigger_ids)
-                });
-                role.permission_epochs
-                    .retain(|permission, _| role.permissions.contains(permission));
-            }
-            if !impacted_accounts.is_empty() {
-                state_transaction.invalidate_permission_cache_for(impacted_accounts.iter());
-            }
-        }
+        crate::smartcontracts::isi::helpers::remove_matching_permissions(
+            state_transaction,
+            |permission| is_permission_trigger_associated_with_any(permission, trigger_ids),
+        );
     }
     pub(crate) fn register_trigger_internal(
         authority: &AccountId,

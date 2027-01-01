@@ -2,10 +2,10 @@
 //!
 //! An address of the old release holds the key of its account. One of this release holds a
 //! commitment to it, and the accounts of contracts, bridges and the gas custody got a class of
-//! their own. The old text does not show that class, so nothing is computed here. The converter
-//! writes the old and the new text of every account into one table (`taira-verify-history
-//! --migration address-table`), and this module only looks texts up. An address that is not in
-//! the table is refused by the name of its setting. No message repeats an address.
+//! their own. The old text does not show that class, so nothing is computed here. The operator
+//! supplies one table with the old and the new text of every account, and this module only looks
+//! texts up. An address that is not in the table is refused by the name of its setting. No
+//! message repeats an address.
 
 use super::*;
 use iroha_data_model::account::{

@@ -254,7 +254,12 @@ isi "iroha.private_settlement.activate_padded_pool.v1" where
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::impl PrivateSettlementValidityLimitsV1",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(",
-    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_bootstrap_v1("]
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_bootstrap_v1(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := activate
   characterization := [activate_ok]
   effects := [activate_effects]
@@ -277,7 +282,12 @@ isi "iroha.private_settlement.rotate_padded_pool_policy.v1" where
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(",
-    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"]
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := rotate
   characterization := [rotate_ok]
   effects := [rotate_effects]

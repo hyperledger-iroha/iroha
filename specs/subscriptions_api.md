@@ -274,6 +274,25 @@ Alternative:
 - `POST /v1/subscriptions/{subscription_id}/usage` - build an unsigned usage transaction.
 - `POST /v1/subscriptions/{subscription_id}/charge-now` - build an unsigned charge-now draft.
 
+### Visibility of reads
+
+The five reads (both lists, both queries and the single subscription) accept an optional
+canonical account signature and use the data space visibility of the other collections. A
+subscription is visible when the caller may read the data space of its NFT's domain; a plan is
+visible when the caller may read the home of its asset definition. Without a signature, only
+public data spaces are visible. The signature of an account that holds
+`CanReadRestrictedDataspace` for a data space, or `CanReadAllLedgerData`, adds the rows it may
+read.
+
+Rows that are not visible are left out of pages, totals, aggregates and cursors. A single
+subscription that is not visible gets the same `404` as an ID that was never registered or an NFT
+that is no subscription. If a visible subscription uses a plan that is not visible, `plan` is null.
+
+The routes that prepare a transaction are signed and do not filter by data space, because the
+ledger does not ask for a read grant when the transaction executes. Creation checks the caller's
+permissions for the NFT before it reads the plan or a trigger ID. The owner actions give one
+refusal for a subscription that does not exist and for one that belongs to another account.
+
 ### POST /v1/subscriptions/plans
 Validates and prepares a plan-registration transaction. `authority` must match
 `plan.provider`; Torii never receives a private key and does not submit the draft.
@@ -387,7 +406,8 @@ The CLI uses shared collection flags, for example
 `iroha app subscriptions subscription list --filter 'status = "active"' --all`.
 
 ### GET /v1/subscriptions/{subscription_id}
-Returns the subscription state, latest invoice (if any), and plan metadata (if present).
+Returns the subscription state, latest invoice (if any), and plan metadata (if present and
+[visible](#visibility-of-reads)), or `404` if the caller sees no such subscription.
 
 ### Owner action revisions
 
@@ -546,7 +566,9 @@ Ordinary billing then schedules the next payment or retry.
 The canonical HTTP records live in `iroha_torii_shared::subscriptions` and are
 consumed directly by Torii. List reads use `client.list_page(...)` or `client.list(...)`
 with `Collection::SubscriptionPlans` or `Collection::Subscriptions` and a `ListQuery`.
-A single subscription uses `client.subscriptions().get(...)`.
+A single subscription uses `client.subscriptions().get(...)`. These client reads are unsigned and
+see public data spaces only; `account.list_page(...)`, `account.list(...)` and
+`account.subscriptions().get(...)` sign the same reads.
 Account-bound preparation uses `account.subscriptions().prepare_plan(...)`,
 `.prepare(...)`, `.prepare_pause(...)`, `.prepare_resume(...)`,
 `.prepare_cancel(...)`, `.prepare_keep(...)`, `.prepare_charge(...)`, and

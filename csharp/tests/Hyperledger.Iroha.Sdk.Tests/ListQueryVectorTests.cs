@@ -154,6 +154,16 @@ public sealed class ListQueryVectorTests
     }
 
     [Fact]
+    public void SelectedFieldContainingACommaRequiresPost()
+    {
+        var query = new ListQuery { Select = ["id", "metadata.city,label"] };
+        Assert.Equal("""{"select":["id","metadata.city,label"]}""", query.ToJson());
+        Assert.Equal(query, ListQuery.FromJson(query.ToJson()));
+        Assert.Equal("invalid_select", Assert.Throws<ListQueryException>(() => query.ToQueryPairs()).Code);
+        Assert.Equal("select=id%2Cmetadata.city", new ListQuery { Select = ["id", "metadata.city"] }.ToQueryString());
+    }
+
+    [Fact]
     public void QueryBodyMembersUseTheCanonicalOrder()
     {
         var query = new ListQuery
@@ -232,6 +242,7 @@ public sealed class ListQueryVectorTests
         foreach (var (body, needle) in new[]
         {
             ("""{"aggregate":{"groupby":["a"],"metrics":[{"alias":"n","fn":"count"}]}}""", "unknown member `groupby`"),
+            ("""{"aggregate":{"group_by":null,"metrics":[{"alias":"n","fn":"count"}]}}""", "`group_by` must be an array"),
             ("""{"aggregate":{"metrics":[{"alias":"n","fn":"count","feild":"a"}]}}""", "invalid metric member `feild`"),
             ("""{"aggregate":{"group_by":["a","b","c","d","e","f","g","h","i"],"metrics":[{"alias":"n","fn":"count"}]}}""", "at most 8 fields"),
             (manyMetrics, "at most 16 metrics"),

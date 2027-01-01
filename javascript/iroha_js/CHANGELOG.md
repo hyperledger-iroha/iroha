@@ -4,6 +4,11 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- `ToriiClient` and `ToriiBrowserClient` refuse a redirect of any request that carries a
+  credential header or private key material. Fetch would send `X-API-Token` and the body on to
+  the new host. An event stream fails when one frame exceeds 8 Mi characters.
+  `SoranetPuzzleClient` refuses every redirect.
+
 - Browser contract deployment validates the lowercase, marked block hash returned by Torii deployment state.
 
 - `getBlock` returns `createdAt: null` for a block whose time Torii does not know (an empty
@@ -35,11 +40,10 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   `x-iroha-public-key`. The native host is ABI 34 and admits account keys through
   `accountPublicKeyAdmit`.
 
-- Single-key requests from `ToriiClient`, `ToriiBrowserClient` and
-  `buildCanonicalJsonRequest` now send `X-Iroha-Public-Key` with the signing key
-  in padded standard base64 (specs/account_id_commitment.md section 6.3).
-  The signed message is unchanged.
-  `buildCanonicalRequestHeaders` sends it only with `includePublicKeyHeader: true`.
+- Single-key requests from `ToriiClient`, `ToriiBrowserClient`,
+  `buildCanonicalJsonRequest` and `buildCanonicalRequestHeaders` now send
+  `X-Iroha-Public-Key` with the signing key in padded standard base64
+  (specs/account_id_commitment.md section 6.3). The signed message is unchanged.
   Browser deployments must allow this header in CORS preflights. A caller-supplied
   copy marks a client as credentialed (HTTPS required). Canonical client requests,
   SoraFS reputation witnesses and ISO 20022 and browser operator requests refuse it.

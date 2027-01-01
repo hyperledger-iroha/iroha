@@ -97,9 +97,19 @@ public final class NoritoRpcClient {
         }
         request.allHTTPHeaderFields = finalHeaders
 
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(
+            for: request,
+            delegate: ToriiRejectRedirectTaskDelegate.shared
+        )
         guard let httpResponse = response as? HTTPURLResponse else {
+            bytes.task.cancel()
             throw NoritoRpcError(statusCode: -1, body: "Response was not HTTPURLResponse")
+        }
+        guard let data = try await bytes.collect(maximumBytes: ToriiClient.responseMaximumBytes) else {
+            throw NoritoRpcError(
+                statusCode: httpResponse.statusCode,
+                body: "Response exceeded the \(ToriiClient.responseMaximumBytes)-byte limit"
+            )
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
             let bodyText = String(data: data, encoding: .utf8) ?? "Unable to read response body"

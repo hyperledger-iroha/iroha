@@ -555,6 +555,29 @@ impl InnerLimiter {
         let required = (cost.max(1) as f64).min(self.burst);
         self.allow_required(key, required, now)
     }
+    #[cfg(feature = "zk-verify-batch")]
+    fn pay_rest_of_cost_capped_to_burst(
+        &mut self,
+        key: &str,
+        cost: u64,
+        paid: u64,
+        now: Instant,
+    ) -> Result<(), Duration> {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Token costs use the same floating-point approximation as bucket capacity and refill."
+        )]
+        let (whole, paid) = ((cost as f64).min(self.burst), paid as f64);
+        let required = whole - paid;
+        if required <= 0.0 || self.allow_required(key, required, now) {
+            return Ok(());
+        }
+        let missing = self
+            .buckets
+            .get(key)
+            .map_or(0.0, |bucket| whole - bucket.tokens);
+        Err(Duration::try_from_secs_f64(missing / self.rate_per_sec).unwrap_or(Duration::MAX))
+    }
     fn allow_required(&mut self, key: &str, required: f64, now: Instant) -> bool {
         let burst = self.burst;
         let rate_per_sec = self.rate_per_sec;
@@ -873,6 +896,30 @@ impl RateLimiter {
                     Instant::now(),
                 ),
         )
+    }
+    /// Consume what is left of a weighted cost once `paid` units of it have been consumed.
+    ///
+    /// The whole cost is capped to the burst, as in [`Self::allow_cost_capped_to_burst`], so a
+    /// request whose cost is known only after its admission can be served by every burst.
+    ///
+    /// # Errors
+    /// A refusal consumes nothing more, but the `paid` units stay spent, because the work before
+    /// the refusal was done. It returns the time after which the bucket holds the whole cost, so
+    /// that the repeated request can pay both parts.
+    #[cfg(feature = "zk-verify-batch")]
+    pub fn pay_rest_of_cost_capped_to_burst(
+        &self,
+        key: &str,
+        cost: u64,
+        paid: u64,
+    ) -> Result<(), Duration> {
+        if self.inner.disabled {
+            return Ok(());
+        }
+        self.inner
+            .shard_for(key)
+            .lock()
+            .pay_rest_of_cost_capped_to_burst(key, cost, paid, Instant::now())
     }
     /// Atomically consumes `count` tokens for one key.
     ///
@@ -2145,6 +2192,83 @@ mod tests {
         assert!(
             !limiter.allow("capped").await,
             "an oversized weighted request must consume the full configured burst"
+        );
+    }
+    #[cfg(feature = "zk-verify-batch")]
+    #[test]
+    fn rest_of_a_cost_adds_up_to_the_capped_cost() {
+        let start = Instant::now();
+        let mut limiter = InnerLimiter::new(1.0, 8.0, 1);
+        assert!(limiter.allow_cost("exact", 1, start));
+        assert_eq!(
+            limiter.pay_rest_of_cost_capped_to_burst("exact", 5, 1, start),
+            Ok(())
+        );
+        assert!(limiter.allow_cost("exact", 3, start));
+        assert!(!limiter.allow_cost("exact", 1, start));
+
+        // A full bucket serves a cost above the burst; one that is not full refuses it.
+        let later = start + Duration::from_secs(8);
+        assert!(limiter.allow_cost("exact", 1, later));
+        assert_eq!(
+            limiter.pay_rest_of_cost_capped_to_burst("exact", 4096, 1, later),
+            Ok(())
+        );
+        assert!(!limiter.allow_cost("exact", 1, later));
+        assert!(
+            limiter
+                .pay_rest_of_cost_capped_to_burst("exact", 2, 1, later)
+                .is_err()
+        );
+
+        // Nothing is left to pay with a burst of one unit.
+        let mut limiter = InnerLimiter::new(1.0, 1.0, 1);
+        assert!(limiter.allow_cost("one", 1, start));
+        assert_eq!(
+            limiter.pay_rest_of_cost_capped_to_burst("one", 4096, 1, start),
+            Ok(())
+        );
+    }
+    #[cfg(feature = "zk-verify-batch")]
+    #[test]
+    fn a_refused_rest_names_the_wait_after_which_the_whole_cost_is_paid() {
+        // Half a unit per second, as with a configured rate of 30 requests per minute.
+        let mut limiter = InnerLimiter::new(0.5, 8.0, 1);
+        let mut now = Instant::now();
+        assert!(limiter.allow_cost("batch", 6, now));
+        // Repeating every second spends the first unit each time and never refills the bucket.
+        for _ in 0..3 {
+            assert!(limiter.allow_cost("batch", 1, now));
+            assert!(
+                limiter
+                    .pay_rest_of_cost_capped_to_burst("batch", 6, 1, now)
+                    .is_err()
+            );
+            now += Duration::from_secs(1);
+        }
+        now += Duration::from_secs(2);
+        assert!(limiter.allow_cost("batch", 1, now));
+        let wait = limiter
+            .pay_rest_of_cost_capped_to_burst("batch", 6, 1, now)
+            .expect_err("the bucket is not full enough");
+        let elapsed = wait
+            .checked_sub(Duration::from_secs(1))
+            .expect("the bucket needs at least one second to refill");
+        assert!(0.5_f64.mul_add(elapsed.as_secs_f64(), limiter.buckets["batch"].tokens) < 6.0);
+        now += wait;
+        assert!(limiter.allow_cost("batch", 1, now));
+        assert_eq!(
+            limiter.pay_rest_of_cost_capped_to_burst("batch", 6, 1, now),
+            Ok(())
+        );
+
+        // A cost above the burst waits for a full bucket.
+        assert!(limiter.allow_cost("batch", 8, now + Duration::from_secs(16)));
+        now += Duration::from_secs(18);
+        assert!(limiter.allow_cost("batch", 1, now));
+        assert_eq!(
+            limiter.pay_rest_of_cost_capped_to_burst("batch", 4096, 1, now),
+            Err(Duration::from_secs(16))
         );
     }
     #[tokio::test]

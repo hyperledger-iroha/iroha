@@ -71,8 +71,8 @@ class ListQuery private constructor(
     /**
      * `GET` parameters in canonical order, not yet percent-encoded.
      *
-     * @throws ListQueryException for aggregates, which have no URL form, and for filters with
-     *   object or array literals, which exist only in the JSON form
+     * @throws ListQueryException for queries requiring `POST /query`, including aggregates,
+     *   object or array filter literals and selected field names containing commas
      */
     fun toQueryPairs(): List<Map.Entry<String, String>> {
         if (aggregate != null) {
@@ -86,7 +86,12 @@ class ListQuery private constructor(
         filter?.let { add("filter", it.toString()) }
         filterText?.let { add("filter", it) }
         if (sort.isNotEmpty()) add("sort", SortKey.render(sort))
-        select?.let { fields -> add("select", fields.joinToString(",") { it.path }) }
+        select?.let { fields ->
+            if (fields.any { ',' in it.path }) {
+                throw ListQueryException("select", "selected field names containing commas require POST /query")
+            }
+            add("select", fields.joinToString(",") { it.path })
+        }
         limit?.let { add("limit", it.toString()) }
         cursor?.let { add("cursor", it) }
         if (includeTotal) add("include_total", "true")

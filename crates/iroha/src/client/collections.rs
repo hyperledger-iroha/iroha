@@ -111,7 +111,8 @@ impl AccountClient {
         CollectionStream::new(CollectionReader::Account(self.clone()), collection, query)
     }
 
-    fn signs_reads(&self) -> bool {
+    /// Whether this account's reads carry its canonical request signature.
+    pub(super) fn signs_reads(&self) -> bool {
         self.signing_capability == AccountSigningCapability::Direct
     }
 }

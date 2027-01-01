@@ -32,8 +32,8 @@ button.addEventListener("iroha-connect-error", (event) => {
 button.addEventListener(IROHA_CONNECT_EVENTS.state, (event) => {
   const state: IrohaConnectState = event.detail;
   if (state.status === "awaiting") {
-    const uri: string = state.walletUri;
-    void uri;
+    const uris: string[] = [state.walletUri, state.launchUri, state.qrUri];
+    void uris;
   }
 });
 button.strings = { trigger: "Connect" };

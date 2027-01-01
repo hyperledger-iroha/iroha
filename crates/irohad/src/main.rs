@@ -9175,10 +9175,10 @@ fn run_main_with_config_guard(
                 }
             }
         };
-        pq_launcher::signing_records::admit_start(
-            config,
+        pq_launcher::seat::admit_start(
+            NetworkId::from_genesis_hash(config.genesis.expected_hash),
+            &config.sumeragi.records_dir,
             args.startup.sumeragi_assert_fresh_key,
-            args.startup.sumeragi_storage_restored,
         )
         .map_err(Report::new)
         .change_context(MainError::IrohaStart)

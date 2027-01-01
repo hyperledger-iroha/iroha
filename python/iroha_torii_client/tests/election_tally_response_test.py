@@ -99,7 +99,7 @@ def auth(signed):
 def test_election_tally_client_signs_one_exact_streamed_post() -> None:
     response = StreamResponse(encoded(payload()))
     session = RecordingSession(response)
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     signed = []
     authorization = auth(signed)
     assert client.get_election_tally("election-1", canonical_auth=authorization) == (
@@ -109,7 +109,7 @@ def test_election_tally_client_signs_one_exact_streamed_post() -> None:
     request, options = session.calls[0]
     body = b'{"election_id":"election-1"}'
     assert (request.method, request.url, request.body) == (
-        "POST", "http://node.test/v1/zk/vote/tally", body
+        "POST", "https://node.test/v1/zk/vote/tally", body
     )
     assert signed == [
         canonical_network_request_signature_message(
@@ -132,7 +132,7 @@ def test_election_tally_client_signs_one_exact_streamed_post() -> None:
 def test_election_tally_client_rejects_invalid_selector_or_auth_before_dispatch() -> None:
     response = StreamResponse(encoded(payload()))
     session = RecordingSession(response)
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     with pytest.raises((TypeError, ValueError)):
         client.get_election_tally(".alias", canonical_auth=auth([]))
     with pytest.raises((TypeError, ValueError)):

@@ -275,6 +275,8 @@ def _run_preview_mode(args: argparse.Namespace, parser: argparse.ArgumentParser)
             args.base_url,
             auth_token=args.auth_token,
             api_token=args.api_token,
+            # Plain HTTP is still refused unless --base-url names a local node.
+            allow_local_http=True,
         )
         result = bootstrap_connect_preview_session(
             client,
@@ -459,6 +461,8 @@ def main() -> None:
         args.base_url,
         auth_token=args.auth_token,
         api_token=args.api_token,
+        # Plain HTTP is still refused unless --base-url names a local node.
+        allow_local_http=True,
     )
 
     try:

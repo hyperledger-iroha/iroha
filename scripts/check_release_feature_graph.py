@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "2c7378871a76f978fa3197104320c8b6bdaeb76e96e52cd924954780d5da1aeb"
+    "eacce4114c045061d8dfa8e5017f5870e6723c86fefe87aed18d3dbdf009269c"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -154,7 +154,6 @@ HOSTILE_CARGO_ENVIRONMENT = frozenset(
 FORBIDDEN_FEATURES = (
     'irohad_lib feature "mutation-testing"',
     'iroha feature "test-fixtures"',
-    'iroha_core feature "taira-cut"',
     'iroha_core feature "iroha-core-tests"',
     'iroha_core_zk feature "test-utils"',
     'iroha_core_privacy feature "test-utils"',

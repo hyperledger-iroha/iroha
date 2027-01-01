@@ -398,6 +398,10 @@ impl<'n, K: Clone + Ord + Debug, V: Clone, C: 'n> Iterator for Iter<'n, K, V, C>
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
+
+    fn count(self) -> usize {
+        self.remaining
+    }
 }
 
 impl<K: Clone + Ord + Debug, V: Clone, C> DoubleEndedIterator for Iter<'_, K, V, C> {
@@ -443,6 +447,10 @@ impl<'n, K: Clone + Ord + Debug, V: Clone, C: 'n> Iterator for KeyIter<'n, K, V,
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
     }
+
+    fn count(self) -> usize {
+        self.iter.count()
+    }
 }
 
 impl<K: Clone + Ord + Debug, V: Clone, C> DoubleEndedIterator for KeyIter<'_, K, V, C> {
@@ -479,6 +487,10 @@ impl<'n, K: Clone + Ord + Debug, V: Clone, C: 'n> Iterator for ValueIter<'n, K, 
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.iter.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.iter.count()
     }
 }
 
@@ -966,6 +978,53 @@ mod tests {
                 assert_eq!(iter.next_back(), None);
             }
         }
+    }
+
+    #[test]
+    fn full_counts_match_traversal_after_partial_and_mixed_consumption() {
+        fn check<I: DoubleEndedIterator>(make: impl Fn() -> I, size: usize) {
+            // Traverse independently of the cursor length and size hint.
+            assert_eq!(make().fold(0, |n, _| n + 1), size);
+            for taken in 0..=size + 1 {
+                let mut iter = make();
+                for step in 0..taken {
+                    let item = if step % 2 == 0 {
+                        iter.next_back()
+                    } else {
+                        iter.next()
+                    };
+                    assert_eq!(item.is_some(), step < size);
+                }
+                assert_eq!(iter.count(), size.saturating_sub(taken));
+            }
+        }
+
+        for size in [0, 1, L_CAPACITY, L_CAPACITY + 1, L_CAPACITY * 16 + 3] {
+            let map: crate::bptree::BptreeMap<usize, usize> =
+                (0..size).map(|key| (key, key * 2)).collect();
+            let read = map.read();
+            check(|| read.iter(), size);
+            check(|| read.keys(), size);
+            check(|| read.values(), size);
+        }
+    }
+
+    #[test]
+    fn full_counts_follow_edits_and_retained_roots() {
+        let map: crate::bptree::BptreeMap<usize, usize> = (0..128).map(|key| (key, key)).collect();
+        let retained = map.read();
+        let mut writer = map.write();
+        assert_eq!(writer.insert(16, 0), Some(16));
+        assert_eq!(writer.remove(&128), None);
+        assert_eq!(writer.remove(&90), Some(90));
+        writer.split_off_lt(&32);
+        assert_eq!(writer.iter().count(), 95);
+        assert!(writer.keys().copied().eq((32..128).filter(|&k| k != 90)));
+        writer.commit();
+        let current = map.read();
+        assert_eq!(retained.iter().count(), 128);
+        assert_eq!(current.iter().count(), 95);
+        assert_eq!(current.range(32..64).count(), 32);
     }
 
     #[test]

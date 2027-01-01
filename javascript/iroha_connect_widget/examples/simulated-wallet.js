@@ -27,7 +27,7 @@ export function createSimulatedWallet({ onChange = () => undefined } = {}) {
       const query = new URLSearchParams({
         sid: randomToken(),
         network_id: preview.networkId.literal,
-        // Match the size of a registered ML-KEM-768 launch URI in the offline QR preview.
+        // The size of a registered ML-KEM-768 launch URI.
         app_pk: randomToken(1184),
         nonce: randomToken(16),
         node: preview.node,
@@ -46,6 +46,12 @@ export function createSimulatedWallet({ onChange = () => undefined } = {}) {
     resolveConnectLaunchUri: (_role, _preview, session) => session.wallet_uri,
     resolveConnectLaunchUriForProtocol: (_role, _preview, session, protocol) =>
       session.wallet_uri.replace(/^iroha:/u, `${protocol}:`),
+    resolveConnectQrUri(session) {
+      const query = new URL(session.wallet_uri).searchParams;
+      query.delete("app_pk");
+      query.set("v", "2");
+      return `iroha://connect?${query}`;
+    },
     createAccountInspector: () => async () => ({}),
     createConnectAppSession() {
       const socket = new EventTarget();

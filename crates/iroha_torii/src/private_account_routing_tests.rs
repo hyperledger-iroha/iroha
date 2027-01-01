@@ -99,6 +99,35 @@ async fn private_unlabeled_account_routes_to_exact_signed_root_without_universal
 }
 
 #[tokio::test]
+async fn global_account_routes_include_only_scoped_or_public_data_spaces_until_scope_is_unknown() {
+    let owner = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
+    let missing = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
+    let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
+        World::with([], [Account::new(owner.clone()).build(&owner)], []),
+        crate::tests_runtime_handlers::private_ingress_nexus_for_test(),
+    );
+    let public = [
+        RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
+        RoutingDecision::new(LaneId::new(1), DataSpaceId::new(1)),
+    ];
+    let restricted = RoutingDecision::new(LaneId::new(2), DataSpaceId::new(10));
+    assert_eq!(
+        resolve_torii_target_account_routes(&app, &owner).unwrap(),
+        public
+    );
+    assert_eq!(
+        resolve_torii_target_account_routes(&app, &missing).unwrap(),
+        [public[0], public[1], restricted]
+    );
+    let view = app.state.view();
+    assert!(matches!(
+        resolve_torii_route_for_dataspace_id_in(&view, restricted.dataspace_id, |_| false),
+        Err(queue::RoutingResolveError::NoLaneForDataspace { dataspace_id })
+            if dataspace_id == restricted.dataspace_id
+    ));
+}
+
+#[tokio::test]
 async fn private_physical_account_route_does_not_grant_a_stranger_or_anonymous_read() {
     let (app, owner, stranger, _) = private_app();
     for caller in [None, Some(&stranger)] {
@@ -309,6 +338,11 @@ async fn private_account_and_permissions_read_require_current_physical_root_gran
         !torii_dataspace_read_visibility(&app, Some(&owner))
             .allows_account(&app.state.world_view(), &owner)
     );
+    assert_eq!(
+        torii_repo_agreement_read_visibility(&app, Some(&owner)),
+        torii_dataspace_read_visibility(&app, Some(&owner)),
+        "being a party to an agreement does not replace the grant either"
+    );
 }
 
 #[tokio::test]
@@ -449,6 +483,109 @@ async fn global_restricted_alias_preserves_exact_owner_permission_pages() {
                 assert!(items.is_empty());
             }
         }
+    }
+}
+
+/// An alias in a restricted data space opens the balances that its owner holds there, without a
+/// read grant. The repo agreements of that account follow the same rule, and nobody else gains one.
+#[tokio::test]
+async fn global_restricted_alias_preserves_exact_party_repo_agreement_read() {
+    use iroha_data_model::{
+        asset::AssetDefinition,
+        domain::Domain,
+        repo::{RepoAgreement, RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
+    };
+
+    async fn agreements(app: &SharedAppState, caller: Option<&AccountId>) -> usize {
+        routing::collection_sources::execute_collection_local(
+            None,
+            &app.state,
+            &routing::collection_sources::CollectionTarget::RepoAgreements,
+            iroha_torii_shared::list_query::ListQuery::new(),
+            &app.telemetry_handle(),
+            &torii_repo_agreement_read_visibility(app, caller),
+        )
+        .await
+        .expect("repo agreements")
+        .items
+        .len()
+    }
+
+    let [party, counterparty, stranger]: [AccountId; 3] = std::array::from_fn(|_| {
+        AccountId::new(iroha_crypto::KeyPair::random().public_key().clone())
+    });
+    let restricted = DataSpaceId::new(10);
+    let home = DomainId::try_new("vault", "restricted").unwrap();
+    let bond = AssetDefinitionId::derive_from_components(home.clone(), "bond".parse().unwrap());
+    let balance = |account: &AccountId| {
+        AssetId::with_scope(
+            bond.clone(),
+            account.clone(),
+            AssetBalanceScope::Dataspace(restricted),
+        )
+    };
+    let mut world = World::with_assets(
+        [Domain::new(home.clone()).build(&stranger)],
+        [&party, &counterparty, &stranger]
+            .map(|account| Account::new(account.clone()).build(account)),
+        [AssetDefinition::numeric(
+            bond.clone(),
+            "Bond",
+            AssetBalancePolicy::DataspaceRestricted,
+            Some(home),
+        )
+        .build(&stranger)],
+        [Asset::new(balance(&party), Quantity::from(1_u32))],
+        [],
+    );
+    world.insert_repo_agreement_for_testing(&RepoAgreement::new(
+        RepoAgreementId::new("own".parse().unwrap()),
+        party.clone(),
+        counterparty.clone(),
+        RepoCashLeg::new(bond.clone(), 100_u32),
+        balance(&counterparty),
+        RepoCollateralLeg::new(bond.clone(), 110_u32),
+        balance(&counterparty),
+        100,
+        90_000,
+        1_000,
+        RepoGovernance::new(1_000, 0, false),
+        None,
+    ));
+    let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
+        world,
+        crate::tests_runtime_handlers::private_ingress_nexus_for_test(),
+    );
+    for caller in [None, Some(&party), Some(&counterparty), Some(&stranger)] {
+        assert_eq!(agreements(&app, caller).await, 0, "{caller:?}");
+    }
+
+    crate::tests_runtime_handlers::commit_dynamic_account_alias_for_routing_test(
+        &app,
+        &party,
+        "party@restricted",
+        restricted,
+    );
+    assert!(!torii_dataspace_read_visibility(&app, Some(&party)).allows_dataspace(restricted));
+    let route = torii_account_assets_read_routes(&app, &party, Some(&party))
+        .expect("routes of the party")
+        .into_iter()
+        .find(|route| route.dataspace_id == restricted)
+        .expect("route of the alias");
+    let own_balances = torii_account_assets_route_visibility(
+        &app,
+        &ToriiFanoutRouteScopeV1::TargetAccount {
+            account_id: party.to_string(),
+            caller_account_id: Some(party.to_string()),
+        },
+        &party.to_string(),
+        route,
+    )
+    .expect("own balances");
+    assert!(own_balances.allows_asset(&app.state.world_view(), &balance(&party)));
+    assert_eq!(agreements(&app, Some(&party)).await, 1);
+    for caller in [None, Some(&counterparty), Some(&stranger)] {
+        assert_eq!(agreements(&app, caller).await, 0, "{caller:?}");
     }
 }
 

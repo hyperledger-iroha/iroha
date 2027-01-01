@@ -564,14 +564,19 @@ mod tests {
         selections.extend(stock);
         selections.extend(spartan_kernel);
         // Core applies Time and Ironwood last. Select them first here, then
-        // require the same exact compact witnesses for all four combinations.
+        // require the same exact compact witnesses for all eight combinations.
         let reads = "iroha.dataspace.restricted_read_delegation.v1";
         let referenda = "iroha.governance.referenda.keyless.v1";
         let delegated = activate_for_testing(reads, &signing_keys);
         let keyless = activate_for_testing(referenda, &signing_keys);
         let both = activate_for_testing(reads, &keyless);
         assert_eq!(both, activate_for_testing(referenda, &delegated));
-        selections.extend([signing_keys, delegated, keyless, both]);
+        let roots = [signing_keys, delegated, keyless, both];
+        let polled = roots.each_ref().map(|selection| {
+            activate_for_testing("iroha.governance.application_polls.v1", selection)
+        });
+        selections.extend(roots);
+        selections.extend(polled);
         assert_eq!(
             SUPPORTED_LIFECYCLE_PAIRS,
             selections.iter().map(pair).collect::<Vec<_>>()

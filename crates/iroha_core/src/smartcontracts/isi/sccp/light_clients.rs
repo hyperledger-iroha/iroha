@@ -981,6 +981,29 @@ pub fn preverify_keeper_advance(
     instruction: &AdvanceSccpLightClientV1,
     authority: &AccountId,
 ) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
+    preverify_keeper_advance_from(
+        world,
+        view,
+        next_block_height,
+        instruction,
+        authority,
+        &mut super::admission::Unlimited,
+    )
+}
+
+/// [`preverify_keeper_advance`] for a submission whose verification `ingress` limits.
+///
+/// # Errors
+///
+/// As [`preverify_keeper_advance`], and what `ingress` refuses.
+pub(crate) fn preverify_keeper_advance_from(
+    world: &(impl WorldReadOnly + ?Sized),
+    view: &(impl super::admission::SccpAdmissionView + ?Sized),
+    next_block_height: u64,
+    instruction: &AdvanceSccpLightClientV1,
+    authority: &AccountId,
+    ingress: &mut dyn super::admission::LightClientIngress,
+) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
     let network = instruction.network;
     let current = store::light_clients::get(world, &network)
         .ok_or_else(|| SccpAdmissionRejectV1::new("the light client is not installed"))?;
@@ -990,6 +1013,8 @@ pub fn preverify_keeper_advance(
     {
         return Err(SccpAdmissionRejectV1::new("stale expected state hash"));
     }
+    let keys = keeper_advance_keys(authority, network);
+    ingress.claim(&keys)?;
     let profiles = admission_profiles(world, next_block_height)?;
     let limits = view.sccp_verifier_limits();
     let budget = view.sccp_execution_budget();
@@ -1005,6 +1030,7 @@ pub fn preverify_keeper_advance(
             "advance exceeds zk.sccp.{limit}"
         )));
     }
+    ingress.verify(&work)?;
     let delta = prepared
         .verify_advance(
             &profiles,
@@ -1012,13 +1038,13 @@ pub fn preverify_keeper_advance(
             network,
             view.committed_time_ms(),
         )
-        .map_err(SccpAdmissionRejectV1::from_attempt)?;
+        .map_err(|error| super::admission::verification_refused(error, ingress))?;
     if iroha_sccp::light_client::state::admitted::SccpLcDeltaReadV1::head(&delta).is_none() {
         return Err(SccpAdmissionRejectV1::new(
             "the advance does not move the head",
         ));
     }
-    Ok(keeper_advance_keys(authority, network))
+    Ok(keys)
 }
 
 /// Return the admission keys of an exempt keeper advance of `network` from `authority`: at

@@ -398,7 +398,7 @@ final class NexusAppClientTests: XCTestCase {
             fixture.input.destinationAccountID,
             expectedPrefix: fixture.accountChainDiscriminant
         )
-        let wrongChainDestination = try destination.toI105(
+        let wrongChainDestination = destination.toI105(
             chainDiscriminant: fixture.accountChainDiscriminant + 1
         )
         let client = NexusAppClient(
@@ -442,7 +442,7 @@ final class NexusAppClientTests: XCTestCase {
             fixture.authority,
             expectedPrefix: fixture.accountChainDiscriminant
         )
-        let wrongChainAuthority = try authority.toI105(
+        let wrongChainAuthority = authority.toI105(
             chainDiscriminant: fixture.accountChainDiscriminant + 1
         )
         let approvalClient = NexusAppClient(
@@ -1211,7 +1211,7 @@ final class NexusAppClientTests: XCTestCase {
         for account in [authority, destination, String(sourceParts[1])] {
             let address = try AccountAddress.parseEncoded(account,
                                                           expectedPrefix: discriminant)
-            guard try address.toI105(chainDiscriminant: discriminant) == account else {
+            guard address.toI105(chainDiscriminant: discriminant) == account else {
                 throw NexusAppError(code: "invalid_fixture",
                                     message: "Fixture account is not canonical for its declared chain.")
             }

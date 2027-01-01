@@ -1159,6 +1159,24 @@ fn filesystem_publisher_root_has_a_single_process_owner() {
     FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
         .expect("publisher root ownership releases on drop");
 }
+#[cfg(unix)]
+#[test]
+fn filesystem_publisher_ownership_ends_with_the_publisher_not_a_surviving_duplicate() {
+    let temp = tempdir().expect("tempdir");
+    let owner = FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
+        .expect("acquire publisher root");
+    // A child spawned concurrently shares every descriptor until its exec closes them; this
+    // duplicate of the lock's own descriptor stands in for that child.
+    let duplicate = owner
+        ._root_lock
+        .0
+        .try_clone()
+        .expect("duplicate lock descriptor");
+    drop(owner);
+    FilesystemGovernancePublisher::try_new(temp.path().to_path_buf())
+        .expect("ownership ends with the publisher, not with its last duplicate");
+    drop(duplicate);
+}
 #[test]
 fn filesystem_publisher_restart_rejects_runtime_signer_revision_substitution() {
     let temp = tempdir().expect("tempdir");

@@ -253,6 +253,13 @@
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn is_permission_account_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_rekeyed_id_was_not_given_up(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(super) fn ensure_rekey_preserves_liability(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_account_rekey_preserves_monetary_policy(",
@@ -715,6 +722,13 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn invalidate_outstanding_proposals(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn is_permission_account_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition("
    ],
    "obligations": [
@@ -2094,10 +2108,6 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn checked_contract_lifecycle(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn contract_upgrade_added_scalars(",
-    "crates/iroha_core/src/smartcontracts/code.rs::fn stored_artifact_has_retired_abi(",
-    "crates/iroha_core/src/runtime/retired_host_profile.rs::pub fn stamped_on(",
-    "crates/iroha_core/src/runtime/retired_host_profile.rs::const STAMPS:",
-    "crates/ivm_abi/src/metadata.rs::pub const MAGIC:",
     "crates/ivm_abi/src/upgrade.rs::pub fn validate_contract_upgrade<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
@@ -2113,6 +2123,14 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn enable_registered_manifest_triggers(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_c10_manifest_triggers(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn remove_registered_manifest_triggers(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_c10_trigger(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn is_permission_trigger_associated_with_any(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_pending_contract_lifecycle(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn set_pending_contract_lifecycle("
    ],
@@ -2370,10 +2388,6 @@
     "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
     "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn contract_upgrade_added_scalars(",
-    "crates/iroha_core/src/smartcontracts/code.rs::fn stored_artifact_has_retired_abi(",
-    "crates/iroha_core/src/runtime/retired_host_profile.rs::pub fn stamped_on(",
-    "crates/iroha_core/src/runtime/retired_host_profile.rs::const STAMPS:",
-    "crates/ivm_abi/src/metadata.rs::pub const MAGIC:",
     "crates/ivm_abi/src/upgrade.rs::pub fn validate_contract_upgrade<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::DeactivateContractInstance",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for SetContractAlias"
@@ -2521,6 +2535,12 @@
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn remove(&mut self, id: &TriggerId)",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_c10_trigger(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn is_permission_trigger_associated_with_any(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn remove("
    ],
    "obligations": [
@@ -6193,7 +6213,13 @@
     "crates/iroha_core/src/validation_fee.rs::pub(crate) fn is_enacted_validation_fee_payout_trigger(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn mod_repeats(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_c10_trigger(",
-    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids("
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn is_permission_trigger_associated_with_any(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>("
    ],
    "obligations": [
     {
@@ -9117,6 +9143,9 @@
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_asset_escrow_entry(",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn ensure_resolution_split(",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn has_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::fn transfer_numeric_asset_for_escrow(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_native_escrow_movement(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_with_scope(",
@@ -10181,7 +10210,9 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovementBatch",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_repo_agreement_entry(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::pub(super) fn ensure_bilateral_counterparty_consent(",
-    "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources("
+    "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -10472,6 +10503,8 @@
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn create_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn remove_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_receipt(",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::pub(crate) fn prepare_conditional_escrow_opening(",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::pub(crate) fn record_funded(",
@@ -10676,6 +10709,8 @@
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn ensure_bilateral_settlement_shape(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn resolve_authorized_settlement_leg_asset_ids(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_receipt(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::impl VerifiedSettlementNumericPair",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_settlement_numeric_pair(",
@@ -10900,6 +10935,8 @@
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn ensure_bilateral_settlement_shape(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn resolve_authorized_settlement_leg_asset_ids(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_receipt(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::impl VerifiedSettlementNumericPair",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_settlement_numeric_pair(",
@@ -11121,6 +11158,9 @@
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::impl Execute for SetFxCorridorPolicy",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn can_set_fx_corridor_policy(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn fx_policy_registry(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn validate_fx_policy_entities(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn prepare_fx_policy_registry(",
@@ -22727,7 +22767,7 @@
     "crates/iroha_core/src/governance/economic_authority/roll.rs::pub(crate) fn register_first_draw(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::pub(crate) fn confirmation_voters(",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs::fn apply_close(",
-    "crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of<'a>(",
+    "crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::pub(super) fn first_assembly<'a>(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::fn taken<'a>(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::fn roll_of<'a>(",
@@ -37818,7 +37858,12 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn plan_privacy_root_history_update_v1",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1",
-    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn certified_pool_bootstrap"
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn certified_pool_bootstrap",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -37897,7 +37942,12 @@
     "crates/iroha_core/src/smartcontracts/isi/asset/public_balance_scope.rs::pub(crate) fn validate_committed_public_balance_scope",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn plan_privacy_root_history_update_v1",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
-    "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1"
+    "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38005,7 +38055,12 @@
     "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs::fn check_pgc_bootstrap(",
     "crates/iroha_core/src/executor/attachment_custody.rs::pub(crate) fn consume(",
     "crates/iroha_data_model/src/privacy/protocol.rs::impl PrivacyRuntimePgcAccountBootstrapV1",
-    "crates/iroha_core_privacy/src/privacy_state/pgc_account_root.rs::pub fn derive_privacy_pgc_account_state_root_v1("
+    "crates/iroha_core_privacy/src/privacy_state/pgc_account_root.rs::pub fn derive_privacy_pgc_account_state_root_v1(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38088,7 +38143,12 @@
     "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn build_proof_managed_frontier_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment(",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn prepare_privacy_public_reserve_custody_v1(",
-    "crates/iroha_core/src/smartcontracts/isi/asset/public_balance_scope.rs::pub(crate) fn validate_committed_public_balance_scope("
+    "crates/iroha_core/src/smartcontracts/isi/asset/public_balance_scope.rs::pub(crate) fn validate_committed_public_balance_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38182,7 +38242,12 @@
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
     "crates/iroha_core_privacy/src/privacy_engines/fcmp_plus_plus/tree.rs::pub fn build_fcmp_frontier_v1(",
-    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn fcmp_bootstrap_output("
+    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn fcmp_bootstrap_output(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38263,7 +38328,12 @@
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
     "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn build_proof_managed_frontier_v1(",
-    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment("
+    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38342,7 +38412,12 @@
     "crates/iroha_core_privacy/src/privacy_profiles.rs::fn compiled_zk_ams_profile_v1(",
     "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs::pub fn zk_ams_mkhe_readiness_v1(",
     "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/receipt_capability_audit.rs::pub(super) fn zk_ams_mkhe_receipt_capability_audit_v1(",
-    "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation("
+    "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38382,7 +38457,12 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::impl PrivacyRootHeadRecordV1",
     "crates/iroha_data_model/src/privacy/protocol.rs::impl PrivacyRuntimeRootPublicationV1",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1",
-    "crates/iroha_core/src/runtime.rs::pub(crate) fn ensure_privacy_protocol_storage_v1"
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn ensure_privacy_protocol_storage_v1",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38476,7 +38556,11 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn privacy_bootle_lantern_issuer_policy_count_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn bootle_lantern_issuer_policy_governance(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
-    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance"
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38551,6 +38635,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RegisterPrivacyVegaIssuerV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_vega_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -38591,6 +38679,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RegisterPrivacyZkAcePolicyV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_zk_ace_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -38636,6 +38728,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509CertificatePolicyRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_trust_anchor_root_state_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::fn validate_zk_x509_root_history_v1"
@@ -38718,6 +38814,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509CrlRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_trust_anchor_root_state_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::fn validate_zk_x509_root_history_v1",
@@ -38802,6 +38902,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509TrustAnchorRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn plan_zk_x509_ca_root_append_v1(",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn plan_zk_x509_root_append_v1(",
@@ -38889,7 +38993,11 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn load_privacy_bootle_lantern_issuer_policy_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn bootle_lantern_issuer_policy_governance(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
-    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance"
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -38977,6 +39085,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RevokePrivacyVegaIssuerV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_vega_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -39017,6 +39129,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RevokePrivacyZkAcePolicyV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_zk_ace_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -39062,6 +39178,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509CertificatePolicyRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_data_model/src/privacy/credentials.rs::pub fn validate_zk_x509_certificate_policy_revocation_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_policy_revocation_dependencies_v1("
@@ -39172,6 +39292,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509CrlRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_data_model/src/privacy/credentials.rs::pub fn validate_zk_x509_crl_revocation_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_trust_anchor_root_state_v1(",
@@ -39269,6 +39393,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509TrustAnchorRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_data_model/src/privacy/credentials.rs::pub fn validate_zk_x509_trust_anchor_revocation_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_trust_anchor_revocation_dependencies_v1("
@@ -39382,7 +39510,11 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn load_privacy_bootle_lantern_issuer_policy_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn bootle_lantern_issuer_policy_governance(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
-    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance"
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -39470,6 +39602,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RotatePrivacyVegaIssuerV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_vega_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -39510,6 +39646,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RotatePrivacyZkAcePolicyV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_zk_ace_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -39555,6 +39695,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509CertificatePolicyRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_data_model/src/privacy/credentials.rs::pub fn validate_zk_x509_certificate_policy_rotation_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_trust_anchor_root_state_v1(",
@@ -39652,6 +39796,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509CrlRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_data_model/src/privacy/credentials.rs::pub fn validate_zk_x509_crl_rotation_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn validate_privacy_zk_x509_trust_anchor_root_state_v1(",
@@ -39751,6 +39899,10 @@
     "crates/iroha_core_privacy/src/privacy_state.rs::fn load_privacy_zk_x509_governance_index_v1(",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkX509TrustAnchorRecordV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_data_model/src/privacy/credentials.rs::pub fn validate_zk_x509_trust_anchor_rotation_v1(",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn plan_zk_x509_ca_root_append_v1(",
@@ -39847,6 +39999,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for SchedulePrivacyConsensusPolicyUpdateV1",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyConsensusPolicyUpdateV1",
     "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyConsensusLimitsV1",
     "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyConsensusPolicyV1",
@@ -39928,7 +40084,12 @@
     "crates/iroha_core/src/runtime.rs::pub(crate) fn ensure_privacy_protocol_storage_v1",
     "crates/iroha_core/src/runtime/ironwood.rs::pub(crate) fn enabled(selection:",
     "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyProtocolPolicyV1",
-    "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyProtocolLimitsUpdateV1"
+    "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyProtocolLimitsUpdateV1",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -40012,7 +40173,12 @@
     "crates/iroha_core/src/state/parameter_publication.rs::pub(crate) fn install_parameter_change(",
     "crates/iroha_core/src/pipeline_gas_policy/ingress.rs::pub(crate) fn prepare_parameter_with_cadence(",
     "crates/iroha_core/src/runtime.rs::pub(crate) fn ensure_privacy_protocol_storage_v1(",
-    "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyProtocolPolicyV1"
+    "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyProtocolPolicyV1",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -41338,7 +41504,12 @@
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::impl PrivateSettlementValidityLimitsV1",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(",
-    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_bootstrap_v1("
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_bootstrap_v1(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -41447,7 +41618,12 @@
     "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn build_proof_managed_frontier_v1(",
     "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(",
     "crates/iroha_data_model/src/nexus/private_settlement/context/authority.rs::pub fn private_settlement_native_route_v1(",
-    "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1("
+    "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -41833,7 +42009,12 @@
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(",
     "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(",
-    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -41956,7 +42137,12 @@
     "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1",
-    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"
    ],
    "obligations": [
     {
@@ -43639,6 +43825,14 @@
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn remove_zeros<",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set_lifecycle_journal.rs::pub(super) fn lifecycle_remove_depleted(",
     "crates/iroha_core/src/state/c10_trigger_runtime.rs::pub(super) fn consume_c10_repeat(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_c10_trigger(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn is_permission_trigger_associated_with_any(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn trigger_expectation(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn trigger_ready_in_transaction(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority("
@@ -44327,6 +44521,13 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for AddSignatory {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn is_permission_account_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_with_signatory(",
     "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
@@ -44533,6 +44734,13 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for RemoveSignatory {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn is_permission_account_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_without_signatory(",
     "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
@@ -44738,6 +44946,13 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for SetAccountQuorum {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn is_permission_account_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_with_threshold(",
     "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
@@ -47535,6 +47750,7 @@
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_monetary_policy(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn is_permission_account_associated(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs_authority.rs::pub(crate) fn guard_account_removal(",
     "crates/iroha_core/src/smartcontracts/isi/bond.rs::pub(crate) fn ensure_account_not_retained_by_bonds(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_account_can_unregister(",
@@ -47543,7 +47759,15 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn remove_asset_with_quantity_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_c10_trigger(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn is_permission_trigger_associated_with_any(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::pub(crate) fn remove_nft_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/nft.rs::fn is_permission_nft_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn close_account(",
     "crates/iroha_core/src/state.rs::pub fn remove_account_roles(&mut self, account: &AccountId) {",
     "crates/iroha_core/src/state.rs::pub(crate) fn remove_account_alias_bindings_for_account(",
@@ -47715,6 +47939,12 @@
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn monetary_policy_cuts<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_asset_definition_not_retained_by_monetary_policy(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_asset_definition_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn is_permission_asset_definition_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_retail_daily_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn remove_asset(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn retire_definition(",
@@ -47874,7 +48104,14 @@
     "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn first_call_in_domain",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_domain_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn remove_domain_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn is_permission_domain_associated(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::pub(crate) fn remove_nft_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/nft.rs::fn is_permission_nft_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_account_not_retained_by_retail_daily_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_asset_definitions_not_retained_by_retail_daily_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn remove_asset(",
@@ -48038,12 +48275,13 @@
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::pub(crate) fn remove_nft_associated_permissions(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::fn is_permission_nft_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
     "crates/iroha_core/src/state.rs::pub(crate) fn remove_nft_entry(",
     "crates/iroha_core/src/state.rs::pub(crate) fn untrack_nft_owner(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn accounts_with_role(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
-    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:"
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>("
    ],
    "obligations": [
     {
@@ -48360,6 +48598,11 @@
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn is_permission_trigger_associated_with_any(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn remove(&mut self, id: &TriggerId)",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn remove_from<F:",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn remove_original_trigger(",
@@ -49281,7 +49524,7 @@
      "id": "Iroha.Isi.Runtime.Boundary.ratify_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) (w w' : Iroha.World Iroha.Isi.Runtime.Boundary.State),\n  (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.ok ((), w') ↔\n    w.fam.keyed = true ∧\n      w.fam.boundaries = [] ∧\n        r.network = w.fam.network ∧\n          (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧\n            Iroha.Isi.Runtime.Boundary.hashAt w.fam r.height = some r.blockHash ∧\n              (∀ (g : Bool × Iroha.Err),\n                  g ∈\n                      Iroha.Isi.Runtime.coverage w.fam.committee Iroha.Isi.Runtime.Boundary.Statement.validator\n                        (c.anchorOk r) ss →\n                    g.fst = true) ∧\n                w' =\n                  { ledger := w.ledger, authz := w.authz,\n                    fam :=\n                      have __src := w.fam;\n                      { network := __src.network, height := __src.height, nowMs := __src.nowMs, hashes := __src.hashes,\n                        committee := __src.committee, installed := __src.installed, keyed := __src.keyed,\n                        policy := __src.policy, boundaries := [Iroha.Isi.Runtime.Boundary.Boundary.anchor r ss] } }",
+     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) (w w' : Iroha.World Iroha.Isi.Runtime.Boundary.State),\n  (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.ok ((), w') ↔\n    w.fam.keyed = true ∧\n      w.fam.boundaries = [] ∧\n        r.network = w.fam.network ∧\n          Iroha.Isi.Runtime.Boundary.authorized r = true ∧\n            (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧\n              Iroha.Isi.Runtime.Boundary.hashAt w.fam r.height = some r.blockHash ∧\n                (∀ (g : Bool × Iroha.Err),\n                    g ∈\n                        Iroha.Isi.Runtime.coverage w.fam.committee Iroha.Isi.Runtime.Boundary.Statement.validator\n                          (c.anchorOk r) ss →\n                      g.fst = true) ∧\n                  w' =\n                    { ledger := w.ledger, authz := w.authz,\n                      fam :=\n                        have __src := w.fam;\n                        { network := __src.network, height := __src.height, nowMs := __src.nowMs,\n                          hashes := __src.hashes, committee := __src.committee, installed := __src.installed,\n                          keyed := __src.keyed, policy := __src.policy,\n                          boundaries := [Iroha.Isi.Runtime.Boundary.Boundary.anchor r ss] } }",
      "location": null,
      "axioms": [
       "Quot.sound",

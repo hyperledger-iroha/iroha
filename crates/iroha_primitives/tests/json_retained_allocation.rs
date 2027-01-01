@@ -136,3 +136,19 @@ fn direct_decode_refunds_original_scratch_control_and_text_allocator_refusals() 
     drop(retained);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn aggregate_admission_copy_reports_text_and_control_refusals_and_retries() {
+    let mut source = Json::from_str_norito(r#"{"tag":"alpha"}"#).unwrap();
+    assert!(source.try_isolate_for_aggregate());
+    for index in 1..=2 {
+        let result = fail_allocation(index, || source.try_clone_for_admission());
+        assert!(matches!(
+            result,
+            Err(norito::Error::AllocationFailed { .. })
+        ));
+    }
+    let copy = source.try_clone_for_admission().unwrap();
+    assert_eq!(copy, source);
+    assert!(!copy.ptr_eq(&source));
+}

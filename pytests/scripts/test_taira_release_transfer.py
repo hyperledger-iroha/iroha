@@ -349,8 +349,7 @@ def remote_entry(e, stream):
         with self.assertRaisesRegex(transfer.TransferError, "byte closure"):
             transfer.load_signed_modules({"taira_retry": b""}, self.root)
 
-    def preparation_fixture(self, scope="basic", target="x86_64-unknown-linux-gnu", machine=62, *, payload=None,
-                            in_place=False):
+    def preparation_fixture(self, scope="basic", target="x86_64-unknown-linux-gnu", machine=62, *, payload=None):
         import taira_release as release
         output = self.root / "preparation"
         output.mkdir(mode=0o700)
@@ -360,7 +359,7 @@ def remote_entry(e, stream):
         (attempt / "bin").mkdir(mode=0o700)
         header = elf(machine)
         rows = []
-        for name, package in (*transfer.BINARIES, *(release.in_place_binaries(release.IN_PLACE_RUNS) if in_place else ())):
+        for name, package in transfer.BINARIES:
             path = attempt / "bin" / name
             transfer.write_new(path, header, mode=0o500)
             rows.append({"name": name, "package": package, "path": str(path),
@@ -378,14 +377,10 @@ def remote_entry(e, stream):
             snapshot = release.frozen_snapshot(source, entries, self.root)
             base.update(commit=payload.commit, tree=payload.tree, signer_fingerprint=payload.pin,
                         source_snapshot_sha256=transfer.sha(canonical_json_bytes(snapshot)))
-        if in_place:
-            base.update({f"{row[0]}_command": ["fixture"] for row in release.IN_PLACE_RUNS})
         request = dict(base, schema=release.SESSION_SCHEMA,
                        repo_root=str(payload.repo if payload else SCRIPTS.parent), target_dir=str(self.root))
         result = dict(base, artifacts=rows, timings_seconds={}, attempt="attempts/000001",
-                      **release.write_feature_lists(attempt, base, rows, [
-                          [package + " 2.0.0 -"]
-                          for package in ("iroha_core", *("iroha_data_model",) * 3)[:4 if in_place else 1]]))
+                      resolved_features_sha256=release.write_feature_list(attempt, base, rows, ["iroha_core 2.0.0 -"]))
         raw = release.canonical_json_bytes(result)
         for path, value in ((output / "request.json", request),
                             (output / "checks.json", {"request": request, "passed": scope != "build-only"}),
@@ -466,7 +461,7 @@ def remote_entry(e, stream):
                            lambda build: build.pop("resolved_features_sha256"))
 
     def test_receiver_refuses_a_result_with_any_other_field(self):
-        for name in ("unknown", "seat_signer_features_sha256", "resolved_features"):
+        for name in ("unknown", "other_features_sha256", "resolved_features"):
             self.refuse_result(name, "native preparation identity differs",
                                lambda build: build.update({name: "d" * 64}))
 
@@ -495,45 +490,12 @@ def remote_entry(e, stream):
             with self.assertRaisesRegex(release.ReleaseArtifactError, "resolved-features.txt"):
                 admit()
 
-    def test_a_package_for_an_in_place_upgrade_is_not_transferred(self):
-        release, plan, build, output = self.preparation_fixture(in_place=True)
-        programs = ("taira-seat-sign", "taira-cut-run", "taira-verify-history", "taira-cut-transactions",
-                    "taira-checkpoint-check")
-        self.assertEqual(tuple(row["name"] for row in build["artifacts"][len(transfer.NAMES):]), programs)
-        # The names are written down in both scripts.
-        self.assertEqual(transfer.IN_PLACE, {f"{row[0]}_command": tuple(name for name, _ in row[1])
-                                             for row in release.IN_PLACE_RUNS})
-        request = release.read_record(output / "request.json")
-        base = {key: value for key, value in request.items() if key not in ("schema", "repo_root", "target_dir")}
-        release.verify_capture(build, base, output)  # The preparation itself is complete and valid.
-
-        def admitted(record, message):
-            with patch.object(release, "read_record", return_value=record), \
-                 self.assertRaisesRegex(transfer.TransferError, message):
-                transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
-
-        reason = ": a package for an in-place upgrade does not travel by this script$"
-        admitted(request, f"^this release holds {', '.join(programs)}{reason}")
-        ordinary = {key: value for key, value in request.items() if key not in transfer.IN_PLACE}
-        for field, names in transfer.IN_PLACE.items():
-            with self.subTest(programs=names):
-                admitted({**ordinary, field: ["fixture"]}, f"^this release holds {', '.join(names)}{reason}")
-        # Any other field is refused as before.
-        admitted({**ordinary, "other_command": ["fixture"]}, "current exact preparation request required")
-        with self.assertRaisesRegex(transfer.TransferError, "preparation request/checkpoint changed"):
-            transfer.preparation_payloads(plan, build, SCRIPTS.parent)
-        # The receiver refuses all of it together, and each program and each field alone.
-        further = build["artifacts"][len(transfer.NAMES):]
-        fields = {f"{row[0]}_{end}": build[f"{row[0]}_{end}"]
-                  for row in release.IN_PLACE_RUNS for end in ("command", "features_sha256")}
-        self.refuse_result("all-of-it", "native preparation identity differs", lambda received: received.update(
-            fields, artifacts=[*received["artifacts"], *further]))
-        for program in further:
-            self.refuse_result(program["name"], "native preparation artifact census differs",
-                               lambda received: received["artifacts"].append(program))
-        for field, value in fields.items():
-            self.refuse_result(field, "native preparation identity differs",
-                               lambda received: received.update({field: value}))
+    def test_sender_refuses_a_request_with_any_other_field(self):
+        release, plan, _, output = self.preparation_fixture()
+        request = dict(release.read_record(output / "request.json"), other_command=["fixture"])
+        with patch.object(release, "read_record", return_value=request), \
+             self.assertRaisesRegex(transfer.TransferError, "current exact preparation request required"):
+            transfer.admit_preparation(plan, {"taira_release": release}, "b" * 40, SCRIPTS.parent)
 
     def test_ovh_host_gate_applies_before_capacity_import_and_native_execution(self):
         request = {"build": {"target": transfer.TARGET}}

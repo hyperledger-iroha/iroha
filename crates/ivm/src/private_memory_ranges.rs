@@ -1,9 +1,9 @@
 //! Fallibly owned, canonical private-byte intervals for one VM.
 //!
-//! Binary search keeps privacy queries logarithmic in the interval count.
-//! Updates shift a contiguous range slice; the active execution owner funds its
-//! backing before a guest store can mutate memory. The bounded linear update
-//! work remains a performance qualification item for fragmented workloads.
+//! Binary search locates interval boundaries. A public overwrite shifts the
+//! surviving tail at most once. The active execution owner funds any growth
+//! before a guest store can mutate memory. Linear tail shifts remain a
+//! performance qualification item for fragmented workloads.
 
 use crate::error::VmDeferral;
 use std::ops::Range;
@@ -228,33 +228,38 @@ impl PrivateMemoryRanges {
         if range.start >= range.end || self.ranges.is_empty() {
             return;
         }
-        let mut index = self.lower_bound(range.start);
-        if index > 0 && self.ranges[index - 1].1 > range.start {
-            index -= 1;
-        }
-        while let Some(&(start, end)) = self.ranges.get(index) {
-            if start >= range.end {
-                break;
-            }
-            if end <= range.start {
-                index += 1;
-                continue;
-            }
-            if start < range.start && end > range.end {
-                self.ranges[index].1 = range.start;
-                self.ranges.insert_reserved(index + 1, (range.end, end));
-                break;
-            }
-            if start < range.start {
-                self.ranges[index].1 = range.start;
-                index += 1;
-                continue;
-            }
+        let first = self.lower_bound(range.start);
+        // Only the predecessor can straddle the left edge or require a split.
+        if first > 0 && self.ranges[first - 1].1 > range.start {
+            let end = self.ranges[first - 1].1;
+            self.ranges[first - 1].1 = range.start;
             if end > range.end {
-                self.ranges[index].0 = range.end;
-                break;
+                self.ranges.insert_reserved(first, (range.end, end));
+                return;
             }
-            self.ranges.remove_at(index);
+        }
+
+        let Some(&(start, end)) = self.ranges.get(first) else {
+            return;
+        };
+        if start >= range.end {
+            return;
+        }
+        // Disjoint intervals have sorted ends. Only search for the end of
+        // a covered run if the first interval is entirely overwritten.
+        let tail = if end <= range.end {
+            first + 1 + self.ranges[first + 1..].partition_point(|&(_, end)| end <= range.end)
+        } else {
+            first
+        };
+        // Clip the first survivor before moving the tail just once.
+        if let Some((start, _)) = self.ranges.get_mut(tail)
+            && *start < range.end
+        {
+            *start = range.end;
+        }
+        if first < tail {
+            self.ranges.remove_range(first..tail);
         }
     }
 

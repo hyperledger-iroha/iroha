@@ -720,9 +720,9 @@ public struct ToriiListQuery: Hashable, Sendable {
 
     /// `GET` parameters in canonical order (not yet percent-encoded).
     ///
-    /// - Throws: `ToriiListQueryError` when a control is invalid, the query
-    ///   has an aggregate, or the filter has object or array literals; only
-    ///   `POST /query` accepts those.
+    /// - Throws: `ToriiListQueryError` for invalid controls or queries requiring
+    ///   `POST /query`, including aggregates, object or array filter literals
+    ///   and selected field names containing commas.
     public func queryItems() throws -> [URLQueryItem] {
         try validate()
         guard aggregate == nil else {
@@ -736,6 +736,12 @@ public struct ToriiListQuery: Hashable, Sendable {
             items.append(URLQueryItem(name: "sort", value: sort.map(\.description).joined(separator: ",")))
         }
         if let select {
+            guard !select.contains(where: { $0.rawValue.utf8.contains(UInt8(ascii: ",")) }) else {
+                throw ToriiListQueryError(
+                    parameter: "select",
+                    message: "selected field names containing commas require POST /query"
+                )
+            }
             items.append(URLQueryItem(name: "select", value: select.map(\.rawValue).joined(separator: ",")))
         }
         if let limit {

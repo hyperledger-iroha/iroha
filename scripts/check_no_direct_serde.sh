@@ -44,6 +44,12 @@ is_allowed() {
   return 1
 }
 
+# Paths of the Rust sources of a crate that match an extended regular expression.
+rust_sources_matching() {
+  [[ -d "$1/src" ]] || return 0
+  find "$1/src" -type f -name '*.rs' -exec grep -lE "$2" {} + || true
+}
+
 violations=()
 
 for search_root in crates tools; do
@@ -69,15 +75,13 @@ for search_root in crates tools; do
 
     # Scan non-test source for serde usage
     if ! is_allowed "$rel_dir"; then
+      # One grep reads all sources of a crate; a process per file takes minutes on a busy host.
       while IFS= read -r src; do
-        # Grep for common serde usage patterns
-        if grep -HnE '\b(use[[:space:]]+)?serde(_json)?(::|[[:space:]]*\{)' "$src" >/dev/null; then
-          violations+=("$src: direct serde/serde_json import in production code")
-        fi
-        if grep -HnE '#\[derive\([^\]]*(Serialize|Deserialize)' "$src" >/dev/null; then
-          violations+=("$src: derives Serialize/Deserialize in production code")
-        fi
-      done < <(find "$crate_dir/src" -type f -name '*.rs' 2>/dev/null || true)
+        violations+=("$src: direct serde/serde_json import in production code")
+      done < <(rust_sources_matching "$crate_dir" '\b(use[[:space:]]+)?serde(_json)?(::|[[:space:]]*\{)')
+      while IFS= read -r src; do
+        violations+=("$src: derives Serialize/Deserialize in production code")
+      done < <(rust_sources_matching "$crate_dir" '#\[derive\([^]]*\b(Serialize|Deserialize)\b')
     fi
   done < <(find "$root_path" -mindepth 2 -maxdepth 4 -name Cargo.toml | sort)
 done

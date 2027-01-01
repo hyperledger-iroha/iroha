@@ -182,7 +182,7 @@ def _governance_ballot_draft_response() -> dict[str, Any]:
 
 def _governance_client(session: RecordingSession) -> ToriiClient:
     return ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=LocalSigningContext(GOVERNANCE_NETWORK_ID),
         sorafs_alias_policy=TEST_SORAFS_ALIAS_POLICY,
@@ -260,7 +260,7 @@ def test_high_level_parliament_request_rejects_ambient_credentials(
     elif credential_kind == "session_cookie":
         session.cookies.set("session", "ambient-cookie")
     else:
-        session.proxies["http"] = "http://ambient-user:ambient-password@proxy.test:8080"
+        session.proxies["https"] = "http://ambient-user:ambient-password@proxy.test:8080"
 
     with pytest.raises(ValueError, match=r"(?:credential|ambient|proxy)"):
         client.get_governance_capabilities_v1(canonical_auth=GOVERNANCE_AUTH)
@@ -311,7 +311,7 @@ def test_governance_ballot_binds_canonical_principal_before_dispatch() -> None:
 def test_governance_ballot_307_is_one_shot_even_when_post_retries_are_configured() -> None:
     session = RecordingSession(StubResponse(status_code=307, payload={"redirect": True}))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=LocalSigningContext(GOVERNANCE_NETWORK_ID),
         retry_on_methods=["POST"],
@@ -346,10 +346,10 @@ def test_governance_get_identifiers_are_canonical_unreserved_path_segments() -> 
     ) is None
 
     assert [call["url"] for call in session.calls] == [
-        f"http://node.test/v1/gov/proposals/{proposal_id}",
-        "http://node.test/v1/gov/referenda/ref.one~1",
-        "http://node.test/v1/gov/tally/ref_two-2",
-        "http://node.test/v1/gov/locks/Ref3",
+        f"https://node.test/v1/gov/proposals/{proposal_id}",
+        "https://node.test/v1/gov/referenda/ref.one~1",
+        "https://node.test/v1/gov/tally/ref_two-2",
+        "https://node.test/v1/gov/locks/Ref3",
     ]
 
 
@@ -601,7 +601,7 @@ def test_governance_mutations_preserve_supported_canonical_payloads(
 
     assert len(session.calls) == 1
     assert session.calls[0]["method"] == "POST"
-    assert session.calls[0]["url"] == f"http://node.test{path}"
+    assert session.calls[0]["url"] == f"https://node.test{path}"
     expected = dict(payload)
     if method_name in _GOVERNANCE_BALLOT_METHODS:
         expected["network_id"] = GOVERNANCE_NETWORK_ID.literal

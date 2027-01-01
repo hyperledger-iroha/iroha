@@ -67,6 +67,18 @@ pub(super) fn replay_exact_checkpoint(
             "exact checkpoint replay requires the checkpoint's certified successor",
         ));
     }
+    let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
+    if config
+        .snapshot
+        .upgrade_checkpoint
+        .checkpoint_for(&network)
+        .map_err(failure)?
+        .is_some()
+    {
+        return Err(failure(
+            "exact floor replay cannot read archived Taira genesis",
+        ));
+    }
     let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
     let stored_genesis = source
         .get_block(NonZeroUsize::MIN, &budget)
@@ -85,7 +97,6 @@ pub(super) fn replay_exact_checkpoint(
     let (consensus_mode, context) = signed_genesis_context_metadata(genesis).map_err(failure)?;
     startup_root_topology::validate(&config.nexus, consensus_mode, context.root_scope)
         .map_err(failure)?;
-    let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
     let manifests = freeze_lane_manifests_for_startup_replay(&config.nexus)
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
     let started = Instant::now();
@@ -108,15 +119,6 @@ pub(super) fn replay_exact_checkpoint(
         },
     )
     .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    if let Some(checkpoint) = config
-        .snapshot
-        .upgrade_checkpoint
-        .checkpoint()
-        .map_err(failure)?
-    {
-        copy.set_upgrade_checkpoint(&UpgradeCheckpointV1::from_config(&checkpoint))
-            .map_err(failure)?;
-    }
     // This empty object supplies configuration only. The opaque Core owner restores H into
     // a separate State; neither an empty fallback nor a different snapshot can satisfy it.
     let mut template = state_configuration_template(config, &copy, &budget, genesis, network)?;

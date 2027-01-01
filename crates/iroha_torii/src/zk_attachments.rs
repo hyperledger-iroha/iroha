@@ -33,7 +33,7 @@ use sha2::{Digest as _, Sha256};
 #[cfg(test)]
 use std::sync::Arc;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
     fs,
@@ -112,6 +112,8 @@ static ZK_PROVER_PROCESSING_STATE_LOCK: OnceLock<SyncMutex<()>> = OnceLock::new(
 static ATTACHMENT_ENTRY_PAIRS_DIRTY: AtomicBool = AtomicBool::new(false);
 static ATTACHMENT_MUTATION_DIRECTORY_DIRTY: AtomicBool = AtomicBool::new(true);
 static ATTACHMENT_STORE_GATE: OnceLock<RwLock<()>> = OnceLock::new();
+/// What the store retains, or `None` until an admission has to read it.
+static ATTACHMENT_USAGE: SyncMutex<Option<AttachmentUsage>> = SyncMutex::new(None);
 /// Maximum encoded size of one persisted attachment metadata record.
 pub(super) const ATTACHMENT_META_FILE_MAX_BYTES: u64 = 64 * 1024;
 /// Tenant namespace for the attachments store.
@@ -2705,6 +2707,7 @@ fn reconcile_attachment_entry_pairs_if_dirty() -> std::io::Result<()> {
 /// recovery, pending mutation recovery, or attachment-pair reconciliation fails.
 pub fn init_persistence() -> std::io::Result<()> {
     let _store_guard = attachment_store_write_lock();
+    *ATTACHMENT_USAGE.lock() = None;
     ensure_root_dir()?;
     recover_attachment_writer_temps()?;
     recover_attachment_mutation_transaction()?;
@@ -2857,9 +2860,14 @@ fn save_meta(tenant: &AttachmentTenant, meta: &AttachmentMeta) -> std::io::Resul
     validate_attachment_metadata_contract(meta, tenant.as_str(), &id)
         .map_err(invalid_attachment_file)?;
     let path = meta_path(tenant, &id);
-    ensure_attachment_dirs_durable(tenant)?;
-    persist_bytes_atomically(&path, body.as_bytes(), ".tmp")?;
-    ensure_prover_processing_reference(tenant.as_str(), &id)
+    change_attachment_usage(
+        || {
+            ensure_attachment_dirs_durable(tenant)?;
+            persist_bytes_atomically(&path, body.as_bytes(), ".tmp")?;
+            ensure_prover_processing_reference(tenant.as_str(), &id)
+        },
+        |usage| usage.retain(tenant.as_str(), &id, AttachmentCharge::of(meta)),
+    )
 }
 fn persist_body(tenant: &AttachmentTenant, id: &str, body: &[u8]) -> std::io::Result<()> {
     let id = sanitize_attachment_id(id).ok_or_else(|| {
@@ -3013,6 +3021,13 @@ fn apply_attachment_delete_transaction(
     transaction: &AttachmentDeleteTransaction,
 ) -> std::io::Result<()> {
     validate_attachment_delete_transaction(transaction)?;
+    change_attachment_usage(
+        || remove_attachment_files(transaction),
+        |usage| usage.release(&transaction.tenant, &transaction.id),
+    )
+}
+/// Unlink one attachment and its processing reference.
+fn remove_attachment_files(transaction: &AttachmentDeleteTransaction) -> std::io::Result<()> {
     let _guard = prover_processing_state_lock().lock();
     if delete_target_pair_is_complete(&transaction.tenant, &transaction.id)?
         && !delete_target_processing_reference_exists(&transaction.tenant, &transaction.id)?
@@ -3465,16 +3480,6 @@ fn quota_scan_entry_within_limit(scanned: &mut u64, limit: u64) -> bool {
 }
 fn quota_metas_for_tenant(
     tenant: &AttachmentTenant,
-    scan: &mut AttachmentQuotaScanBudget,
-) -> std::io::Result<Vec<AttachmentMeta>> {
-    let directory = attachments_dir(tenant);
-    let Some(directory_handle) = open_pinned_direct_directory(&directory)? else {
-        return Ok(Vec::new());
-    };
-    quota_metas_for_tenant_in(tenant, &directory, &directory_handle, scan)
-}
-fn quota_metas_for_tenant_in(
-    tenant: &AttachmentTenant,
     directory: &Path,
     directory_handle: &fs::File,
     scan: &mut AttachmentQuotaScanBudget,
@@ -3526,54 +3531,118 @@ fn quota_metas_for_tenant_in(
     verify_pinned_direct_directory(directory, directory_handle)?;
     Ok(metas)
 }
-fn other_tenants_quota_usage(
-    submitting_tenant: &AttachmentTenant,
-    scan: &mut AttachmentQuotaScanBudget,
-) -> std::io::Result<(u64, u64)> {
-    let root = attachments_root_dir();
-    let Some((root_handle, root_names)) =
-        open_pinned_directory_names(&root, ATTACHMENT_META_SCAN_MAX_FILES)?
-    else {
-        return Ok((0, 0));
-    };
-    let mut count = 0_u64;
-    let mut bytes = 0_u64;
-    let mut root_entries_scanned = 0_u64;
-    for raw_tenant in root_names {
-        if !quota_scan_entry_within_limit(&mut root_entries_scanned, ATTACHMENT_META_SCAN_MAX_FILES)
-        {
-            return Err(invalid_attachment_file(format!(
-                "attachment quota root scan exceeds {ATTACHMENT_META_SCAN_MAX_FILES} entries"
-            )));
-        }
-        let tenant_key = sanitize_tenant_key(&raw_tenant)
-            .filter(|tenant| tenant == &raw_tenant)
-            .ok_or_else(|| {
-                invalid_attachment_file(format!(
-                    "attachment root contains a non-canonical tenant entry: {raw_tenant}"
-                ))
-            })?;
-        let tenant = AttachmentTenant(tenant_key);
-        let directory = attachments_dir(&tenant);
-        let Some(directory_handle) =
-            open_direct_directory_in_pinned_directory(&root, &root_handle, &raw_tenant)?
-        else {
-            return Err(invalid_attachment_file(format!(
-                "attachment tenant directory disappeared during quota scan: {}",
-                directory.display()
-            )));
-        };
-        if tenant.as_str() == submitting_tenant.as_str() {
-            verify_pinned_direct_directory(&directory, &directory_handle)?;
-            continue;
-        }
-        for meta in quota_metas_for_tenant_in(&tenant, &directory, &directory_handle, scan)? {
-            count = count.saturating_add(1);
-            bytes = bytes.saturating_add(meta.size);
+/// What one retained attachment counts towards its quotas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttachmentCharge {
+    created_ms: u64,
+    size: u64,
+}
+impl AttachmentCharge {
+    fn of(meta: &AttachmentMeta) -> Self {
+        Self {
+            created_ms: meta.created_ms,
+            size: meta.size,
         }
     }
-    verify_pinned_direct_directory(&root, &root_handle)?;
-    Ok((count, bytes))
+}
+/// The attachments the store under `root` retains.
+///
+/// Admission counts from this index, because reading every tenant's records for one upload would
+/// let a single account make all others wait. [`save_meta`] and
+/// [`apply_attachment_delete_transaction`] are the only writers of metadata records and keep it in
+/// step through [`change_attachment_usage`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AttachmentUsage {
+    root: PathBuf,
+    tenants: BTreeMap<String, BTreeMap<String, AttachmentCharge>>,
+    count: u64,
+    bytes: u64,
+}
+impl AttachmentUsage {
+    /// Read and check every metadata record of the store.
+    fn read(root: PathBuf, scan: &mut AttachmentQuotaScanBudget) -> std::io::Result<Self> {
+        let Some((root_handle, root_names)) =
+            open_pinned_directory_names(&root, ATTACHMENT_META_SCAN_MAX_FILES)?
+        else {
+            return Ok(Self {
+                root,
+                ..Self::default()
+            });
+        };
+        let mut usage = Self::default();
+        let mut root_entries_scanned = 0_u64;
+        for raw_tenant in root_names {
+            if !quota_scan_entry_within_limit(
+                &mut root_entries_scanned,
+                ATTACHMENT_META_SCAN_MAX_FILES,
+            ) {
+                return Err(invalid_attachment_file(format!(
+                    "attachment quota root scan exceeds {ATTACHMENT_META_SCAN_MAX_FILES} entries"
+                )));
+            }
+            let tenant_key = sanitize_tenant_key(&raw_tenant)
+                .filter(|tenant| tenant == &raw_tenant)
+                .ok_or_else(|| {
+                    invalid_attachment_file(format!(
+                        "attachment root contains a non-canonical tenant entry: {raw_tenant}"
+                    ))
+                })?;
+            let tenant = AttachmentTenant(tenant_key);
+            let directory = root.join(tenant.as_str());
+            let Some(directory_handle) =
+                open_direct_directory_in_pinned_directory(&root, &root_handle, &raw_tenant)?
+            else {
+                return Err(invalid_attachment_file(format!(
+                    "attachment tenant directory disappeared during quota scan: {}",
+                    directory.display()
+                )));
+            };
+            for meta in quota_metas_for_tenant(&tenant, &directory, &directory_handle, scan)? {
+                usage.retain(tenant.as_str(), &meta.id, AttachmentCharge::of(&meta));
+            }
+        }
+        verify_pinned_direct_directory(&root, &root_handle)?;
+        Ok(Self { root, ..usage })
+    }
+    /// Count one attachment, in place of what the same tenant and id counted before.
+    fn retain(&mut self, tenant: &str, id: &str, charge: AttachmentCharge) {
+        self.release(tenant, id);
+        self.tenants
+            .entry(tenant.to_owned())
+            .or_default()
+            .insert(id.to_owned(), charge);
+        self.count = self.count.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(charge.size);
+    }
+    /// Stop counting one attachment.
+    fn release(&mut self, tenant: &str, id: &str) {
+        let Some(attachments) = self.tenants.get_mut(tenant) else {
+            return;
+        };
+        if let Some(charge) = attachments.remove(id) {
+            self.count = self.count.saturating_sub(1);
+            self.bytes = self.bytes.saturating_sub(charge.size);
+        }
+        if attachments.is_empty() {
+            self.tenants.remove(tenant);
+        }
+    }
+}
+/// Change one metadata record and then `count` the change.
+///
+/// The index is taken away first: a failed change leaves the record in doubt, and the next
+/// admission then reads the store again.
+fn change_attachment_usage(
+    change: impl FnOnce() -> std::io::Result<()>,
+    count: impl FnOnce(&mut AttachmentUsage),
+) -> std::io::Result<()> {
+    let usage = ATTACHMENT_USAGE.lock().take();
+    change()?;
+    if let Some(mut usage) = usage.filter(|usage| usage.root == attachments_root_dir()) {
+        count(&mut usage);
+        *ATTACHMENT_USAGE.lock() = Some(usage);
+    }
+    Ok(())
 }
 fn plan_attachment_quota_admission(
     tenant: &AttachmentTenant,
@@ -3581,23 +3650,41 @@ fn plan_attachment_quota_admission(
     incoming_size: u64,
 ) -> std::io::Result<Option<Vec<String>>> {
     let limits = quota_limits_cfg();
-    let mut scan = AttachmentQuotaScanBudget::new(ATTACHMENT_TENANT_SCAN_MAX_ENTRIES);
-    let mut metas = quota_metas_for_tenant(tenant, &mut scan)?;
-    let current_count = metas.len();
+    let root = attachments_root_dir();
+    let mut usage = ATTACHMENT_USAGE.lock();
+    let counted = match usage.take() {
+        Some(counted) if counted.root == root => counted,
+        _ => AttachmentUsage::read(
+            root,
+            &mut AttachmentQuotaScanBudget::new(ATTACHMENT_TENANT_SCAN_MAX_ENTRIES),
+        )?,
+    };
+    let counted = usage.insert(counted);
+    let own = counted.tenants.get(tenant.as_str());
+    let current_count = own.map_or(0, BTreeMap::len);
+    let own_bytes = own.map_or(0_u64, |own| {
+        own.values()
+            .fold(0, |total, charge| total.saturating_add(charge.size))
+    });
+    let other_tenants_count = counted
+        .count
+        .saturating_sub(u64::try_from(current_count).unwrap_or(u64::MAX));
+    let other_tenants_bytes = counted.bytes.saturating_sub(own_bytes);
     // A content-addressed repost replaces the same tenant-local entry. Do not
     // count or evict it as if another attachment were being added: doing so
     // would also discard the durable prover-processing reference for content
     // that remains live after this request.
-    metas.retain(|meta| meta.id != incoming_id);
-    metas.sort_by(|a, b| {
-        a.created_ms
-            .cmp(&b.created_ms)
-            .then_with(|| a.id.cmp(&b.id))
+    let mut retained: Vec<(&str, AttachmentCharge)> = own
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| id.as_str() != incoming_id)
+        .map(|(id, charge)| (id.as_str(), *charge))
+        .collect();
+    retained.sort_by_key(|&(id, charge)| (charge.created_ms, id));
+    let mut total_bytes = retained.iter().fold(0_u64, |total, (_, charge)| {
+        total.saturating_add(charge.size)
     });
-    let mut total_bytes = metas
-        .iter()
-        .fold(0_u64, |total, meta| total.saturating_add(meta.size));
-    let mut count_after_add = u64::try_from(metas.len())
+    let mut count_after_add = u64::try_from(retained.len())
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let per_tenant_max_count = if limits.per_tenant_max_count == 0 {
@@ -3610,7 +3697,6 @@ fn plan_attachment_quota_admission(
     } else {
         limits.per_tenant_max_bytes
     };
-    let (other_tenants_count, other_tenants_bytes) = other_tenants_quota_usage(tenant, &mut scan)?;
     let mut idx = 0usize;
     let mut removed_ids: Vec<String> = Vec::new();
     while (count_after_add > per_tenant_max_count
@@ -3620,10 +3706,10 @@ fn plan_attachment_quota_admission(
             .saturating_add(total_bytes)
             .saturating_add(incoming_size)
             > limits.global_max_bytes)
-        && idx < metas.len()
+        && idx < retained.len()
     {
-        let victim = &metas[idx];
-        removed_ids.push(victim.id.clone());
+        let (victim_id, victim) = retained[idx];
+        removed_ids.push(victim_id.to_owned());
         total_bytes = total_bytes.saturating_sub(victim.size);
         count_after_add = count_after_add.saturating_sub(1);
         idx += 1;
@@ -3711,7 +3797,8 @@ async fn handle_post_attachment_inner(
         .and_then(|v| v.to_str().ok())
         .and_then(normalize_mime);
     let sanitize_start = Instant::now();
-    let sanitize_result = sanitize_attachment(declared_type.clone(), body.clone(), admission).await;
+    let sanitize_result =
+        sanitize_attachment(declared_type.clone(), body.clone(), admission.clone()).await;
     let sanitize_ms = u64::try_from(sanitize_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let telemetry = telemetry_handle();
     telemetry.with_metrics(|tel| tel.observe_torii_attachment_sanitize_ms(sanitize_ms));
@@ -3798,9 +3885,11 @@ async fn handle_post_attachment_inner(
         let h = iroha_crypto::Hash::new(&sanitized_body);
         hex::encode::<[u8; 32]>(h.into())
     };
-    let guard = quota_lock().lock().await;
+    // The proof slot moves with the work: a client that goes away cannot start another upload
+    // while this one is still being stored.
+    let owner = (quota_lock().lock().await, admission);
     answer_from_store(move || {
-        let _guard = guard;
+        let _owner = owner;
         store_attachment(
             &tenant,
             id,
@@ -4323,8 +4412,13 @@ async fn handle_get_attachment_inner(
             .into_response();
     };
     let read = {
-        let (tenant, id) = (tenant.clone(), clean.clone());
-        STORE_LANE.run(move || read_attachment(&tenant, &id)).await
+        let (tenant, id, admission) = (tenant.clone(), clean.clone(), admission.clone());
+        STORE_LANE
+            .run(move || {
+                let _admission = admission;
+                read_attachment(&tenant, &id)
+            })
+            .await
     };
     let (meta, bytes) = match read {
         Ok(Ok(attachment)) => attachment,
@@ -4549,6 +4643,8 @@ async fn collect_expired_attachments_once(
 }
 fn collect_expired_attachments(shutdown: &ShutdownSignal, ttl: Duration) -> std::io::Result<()> {
     let _store_guard = attachment_store_write_lock();
+    // Count from the disk again once per pass, so files changed outside this process are noticed.
+    *ATTACHMENT_USAGE.lock() = None;
     prepare_attachment_mutation_locked()?;
     let root = attachments_root_dir();
     let (root_handle, root_names) =

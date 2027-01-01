@@ -11798,7 +11798,7 @@
     {
      "path": "crates/iroha_core/src/state.rs",
      "symbol": "crate::smartcontracts::isi::producer_finance::validate_restore(",
-     "note": "Rebuild the custody, loans, claims and indexes of every economic mandate from its retained records and refuse a State that differs. Runs while State is constructed and again when the snapshot indexes are finalized. It verifies no proof."
+     "note": "Rebuild the custody, loans, claims and indexes of every economic mandate from its retained records at the committed height and block time, and refuse a State that differs. `validate_economic_custody` runs it while State is constructed and again when the snapshot indexes are finalized. It verifies no proof."
     },
     {
      "path": "crates/iroha_core/src/state.rs",
@@ -12489,7 +12489,7 @@
      "count": 2,
      "route": "restore"
     },
-    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "restore"},
+    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 1, "route": "restore"},
     {
      "token": "restore_rebuild",
      "name": "validate_restored_game_history",
@@ -12751,7 +12751,7 @@
    {"id": "rescue", "pattern": "[Rr]escue"},
    {"id": "sm3", "pattern": "\\bSm3\\b"}
   ],
-  "exclude": ["(^|/)tests?(/|\\.rs$)", "_tests?\\.rs$", "/tests/", "fixture"],
+  "exclude": ["(^|/)tests?(/|\\.rs$)", "_tests?\\.rs$", "_tests?/", "/tests/", "fixture"],
   "primitive_audit": {
    "what": "The primitive-level audit and its deterministic vectors are task H.1's artifact. This inventory records which product uses which digest and points at H.1's keys; it repeats no vector.",
    "owner_task": "H.1",
@@ -13369,7 +13369,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 9},
+    "census": {"blake2b": 9, "iroha_hash": 10},
     "native": [
      {
       "role": "governance hash scheme",
@@ -14167,12 +14167,6 @@
      "token": "execution_profile_registry",
      "path": "crates/iroha_core/src/state/deserialize_world.rs",
      "count": 3,
-     "site": "race.source_hash_profile"
-    },
-    {
-     "token": "execution_profile_registry",
-     "path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs",
-     "count": 1,
      "site": "race.source_hash_profile"
     },
     {

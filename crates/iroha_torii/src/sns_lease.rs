@@ -140,21 +140,28 @@ pub async fn handler(
     let admission = acquire_query_admission(app.as_ref(), true).await?;
     // Native history reads admit the complete original block bodies, including
     // maximum-size transactions, under the existing finality memory allowance.
-    let bytes = app.finality_working_set_bytes;
-    let memory = crate::acquire_query_pool_credit(&app, bytes)
+    // In a busy pool they work with less, and the limits below follow that amount.
+    let (mut memory, bytes) = crate::acquire_native_working_set(&app)
         .await
         .ok_or_else(capacity)?;
-    let memory = QueryFanoutMemoryReservation::new(memory);
+    let reduced_credit = bytes < app.finality_working_set_bytes;
     let budget = AllocationBudget::new(bytes);
     let maximum = app
         .torii_proxy_max_response_bytes
         .min(MAX_SNS_LEASE_PROOF_BYTES_V1);
     let state = app.state.clone();
+    let owner_app = std::sync::Arc::clone(&app);
     let response =
         routing::run_admitted_blocking(admission, "SNS lease worker failed", move || {
             let limits = lease_source_limits(bytes);
             let view = state.view();
-            let tip = current_lease_tip(&view, height, limits, &budget)?;
+            let tip = current_lease_tip(&view, height, limits, &budget).map_err(|error| {
+                if reduced_credit {
+                    crate::native_projection_response::reduced_credit_refusal(error)
+                } else {
+                    error
+                }
+            })?;
             drop(view);
             let mut body = state
                 .with_native_sns_lease_cut_v1(&tip, &selector, &budget, |world, record| {
@@ -167,8 +174,17 @@ pub async fn handler(
                     .map_err(|_| "SNS lease projection encoding refused".to_owned())
                 })
                 .map_err(|_| unavailable())?;
+            // Only the read needed the complete working set, and the sealed cut retains no graph.
+            // An unread response keeps the credit of its charged bytes and no more.
+            let surplus = owner_app
+                .query_fanout_inflight
+                .surplus_permits(memory.num_permits(), budget.reserved_bytes());
+            drop(memory.split(surplus));
+            let memory = QueryFanoutMemoryReservation::new(memory);
+            let unread = memory.unread();
             body.memory = Some(memory);
             let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
+            response.extensions_mut().insert(unread);
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static(match format {

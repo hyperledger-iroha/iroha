@@ -339,7 +339,8 @@ fn ingress_gossip_admission_matches_separate_gossip_admission() {
                 separate.queue.admit_gossip_with_state(
                     accept_ingress_input(tx, &separate.time_source),
                     &separate.state,
-                    plan
+                    plan,
+                    None
                 )
             )
         })

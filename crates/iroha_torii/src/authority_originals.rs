@@ -127,9 +127,25 @@ async fn handle(
         principal,
     );
     rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
-    // Acquire original aggregate capacity before receiving/decoding the private
-    // request. The pre-admitted bound covers bounded body collection, canonical
-    // decode backing and validation's transient native re-encoding; none escapes.
+    // Nobody has authenticated this request yet. Its body arrives under the separate credit for
+    // such bodies, so an upload that stalls owns no query memory.
+    let received = read_unverified_body(
+        &app,
+        &headers,
+        body,
+        NATIVE_AUTHORITY_ORIGINALS_REQUEST_MAX_BYTES_V1,
+        app.app_api_routed_read_body_read_timeout,
+    )
+    .await
+    .map_err(|error| match error {
+        UnverifiedBodyError::Capacity => capacity(),
+        UnverifiedBodyError::Read(_) => {
+            conversion_error("authority originals request body exceeds its finite bound".into())
+        }
+    })?;
+    // Acquire original aggregate capacity before decoding the private request. The
+    // pre-admitted bound covers the received body, canonical decode backing and
+    // validation's transient native re-encoding; none escapes.
     let bytes = app.query_fanout_working_set_bytes;
     let memory = crate::acquire_query_pool_credit(&app, bytes)
         .await
@@ -151,11 +167,7 @@ async fn handle(
                 .ok_or_else(capacity)?,
         )
         .map_err(|_| capacity())?;
-    let body = axum::body::to_bytes(body, NATIVE_AUTHORITY_ORIGINALS_REQUEST_MAX_BYTES_V1)
-        .await
-        .map_err(|_| {
-            conversion_error("authority originals request body exceeds its finite bound".into())
-        })?;
+    let body = received.into_reserved();
     let account = authenticate_body(&app, &headers, &parts.method, &parts.uri, body.as_ref())?;
     let (request, digest, challenge) =
         request_original(body.as_ref(), app.state.network_id_ref(), &headers)?;
@@ -383,8 +395,10 @@ async fn handle(
                     )
                     .map_err(|_| unavailable())?,
             };
+            let unread = memory.unread();
             encoded.memory = Some(memory);
             let mut response = AxResponse::new(Body::from(Bytes::from_owner(encoded)));
+            response.extensions_mut().insert(unread);
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static(match format {

@@ -147,7 +147,12 @@ isi "iroha.privacy.bootstrap_proof_managed_pool.v1" / "MoneroFcmpPlusPlusV1" whe
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
     "crates/iroha_core_privacy/src/privacy_engines/fcmp_plus_plus/tree.rs::pub fn build_fcmp_frontier_v1(",
-    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn fcmp_bootstrap_output("]
+    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn fcmp_bootstrap_output(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := run
   characterization := [success]
   effects := [withinFamily]
@@ -184,7 +189,12 @@ isi "iroha.privacy.bootstrap_proof_managed_pool.v1" / "IrohaIvmPrivateNoteStarkV
     "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn build_proof_managed_frontier_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment(",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn prepare_privacy_public_reserve_custody_v1(",
-    "crates/iroha_core/src/smartcontracts/isi/asset/public_balance_scope.rs::pub(crate) fn validate_committed_public_balance_scope("]
+    "crates/iroha_core/src/smartcontracts/isi/asset/public_balance_scope.rs::pub(crate) fn validate_committed_public_balance_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := run
   characterization := [success]
   effects := [withinFamily]
@@ -215,7 +225,12 @@ isi "iroha.privacy.bootstrap_proof_managed_pool.v1" / "PqMaspStarkV1" where
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
     "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn build_proof_managed_frontier_v1(",
-    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment("]
+    "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment(",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := run
   characterization := [success]
   effects := [withinFamily]

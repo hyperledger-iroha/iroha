@@ -1,4 +1,5 @@
 //! Final gossip-consumer ownership of an authenticated P2P admission.
+use iroha_model_base::peer::PeerId;
 use iroha_p2p::peer::message::PeerMessageRetentionGuard;
 
 /// One incoming gossip and its uncloneable transport byte/count owner.
@@ -7,6 +8,8 @@ use iroha_p2p::peer::message::PeerMessageRetentionGuard;
 pub struct RetainedGossip<T> {
     payload: T,
     retention: PeerMessageRetentionGuard,
+    /// Who produced the message, if its consumer needs to know.
+    origin: Option<PeerId>,
 }
 impl<T> std::fmt::Debug for RetainedGossip<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -17,17 +20,37 @@ impl<T> RetainedGossip<T> {
     /// Move the existing P2P guard together with its payload into an actor.
     /// No guard clone, permit reacquisition, or unretained production overload.
     pub fn new(payload: T, retention: PeerMessageRetentionGuard) -> Self {
-        Self { payload, retention }
+        Self {
+            payload,
+            retention,
+            origin: None,
+        }
+    }
+    /// Name the peer that produced the message. It is the peer of the delivered `PeerMessage`:
+    /// the transport verified its signature if another hop relayed the frame.
+    #[must_use]
+    pub fn produced_by(mut self, origin: PeerId) -> Self {
+        self.origin = Some(origin);
+        self
     }
     /// The authenticated transport hop that supplied this complete message.
-    pub(crate) fn authenticated_via(&self) -> &iroha_model_base::peer::PeerId {
+    pub(crate) fn authenticated_via(&self) -> &PeerId {
         self.retention.authenticated_via()
+    }
+    /// The authenticated peer that produced this message. It is the transport hop, unless a relay
+    /// hub forwarded the message of another peer.
+    pub(crate) fn origin(&self) -> &PeerId {
+        self.origin
+            .as_ref()
+            .unwrap_or_else(|| self.authenticated_via())
     }
     pub(crate) fn payload(&self) -> &T {
         &self.payload
     }
     pub(crate) fn with_payload<R>(self, consume: impl FnOnce(T) -> R) -> R {
-        let Self { payload, retention } = self;
+        let Self {
+            payload, retention, ..
+        } = self;
         let result = consume(payload);
         // Keep the exact owner on this stack through every validation, persistence
         // and queue handoff in the callback, including unwinding on failure.
@@ -84,6 +107,17 @@ mod tests {
             8
         );
         assert_eq!(count.available_permits(), 1);
+    }
+    #[test]
+    fn a_relayed_message_names_its_producer() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        let message = RetainedGossip::synthetic_for_test(());
+        assert_eq!(message.origin(), message.authenticated_via());
+        let key = KeyPair::try_from_seed(vec![82; 32], Algorithm::BlsNormal).unwrap();
+        let producer = PeerId::new(key.public_key().clone());
+        let message = message.produced_by(producer.clone());
+        assert_eq!(message.origin(), &producer);
+        assert_ne!(message.authenticated_via(), &producer);
     }
     #[test]
     fn retained_count_is_released_by_a_panicking_consumer() {

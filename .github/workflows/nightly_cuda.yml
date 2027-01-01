@@ -20,6 +20,9 @@ env:
   CARGO_TARGET_DIR: target/cuda-nightly
   RUST_TEST_THREADS: "1"
 
+permissions:
+  contents: read
+
 jobs:
   cuda-driverless:
     runs-on: ubuntu-latest

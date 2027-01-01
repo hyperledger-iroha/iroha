@@ -287,8 +287,10 @@ jobs:
         with:
           cache-on-failure: "true"
       - name: Resolve artifact version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          input_version="${{ github.event.inputs.version }}"
+          input_version="$INPUT_VERSION"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             version="${GITHUB_REF_NAME}"
           elif [[ -n "$input_version" ]]; then
@@ -489,8 +491,10 @@ jobs:
         with:
           cache-on-failure: "true"
       - name: Resolve artifact version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          input_version="${{ github.event.inputs.version }}"
+          input_version="$INPUT_VERSION"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             version="${GITHUB_REF_NAME}"
           elif [[ -n "$input_version" ]]; then

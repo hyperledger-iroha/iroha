@@ -13,10 +13,13 @@ pub(crate) use sumeragi_wake::SumeragiQueueRegistration;
 use sumeragi_wake::SumeragiQueueReservation;
 use sumeragi_wake::SumeragiQueueWake;
 mod forgery_ingress;
-pub use forgery_ingress::ForgeryIngressError;
 use forgery_ingress::SubmissionOrigin;
+pub use forgery_ingress::{ForgeryIngressError, SubmissionSource};
 mod ingress_admission;
+use ingress_admission::gossip_origin;
 pub use ingress_admission::{IngressAdmission, IngressAdmissionUnavailable};
+mod light_client_ingress;
+mod pairing_bucket;
 mod resident_owner;
 pub(crate) use resident_owner::QueuedTransaction;
 use resident_owner::{QueueResidentLedger, ResidentCounters, ResidentPartition};
@@ -491,6 +494,9 @@ pub struct Queue {
     /// Node-wide SCCP forgery repeat cache (pairings in flight and refused signatures) and
     /// pairing bucket, shared by every ingress handle.
     forgery_ingress: parking_lot::Mutex<Option<forgery_ingress::ForgeryIngressState>>,
+    /// Light-client verification of keeper advances and self-claims that each source owes,
+    /// shared by every ingress handle.
+    light_client_ingress: parking_lot::Mutex<light_client_ingress::LightClientBucket>,
     /// Authoritative cached routing plan per entrypoint hash.
     routing_plans: DashMap<EntrypointHash, RoutingPlan>,
     /// Cached encoded length per queued transaction hash.
@@ -1279,7 +1285,7 @@ impl BackpressureHandle {
 pub enum Error {
     /// Local admission did not complete: {0}
     Deferred(crate::execution_attempt::ExecutionDeferred),
-    /// Native SCCP forgery ingress did not admit this attempt: {0}
+    /// Native SCCP evidence ingress did not admit this attempt: {0}
     SccpForgeryIngress(ForgeryIngressError),
     /// Queue is full
     Full,
@@ -1588,7 +1594,7 @@ struct EagerAdmissionStateAccess<'view, 'state> {
     local_manifest: Option<ManifestEligibility>,
     next_block_height: u64,
     ledger_time_ms: u64,
-    /// Who submits the transaction; only the SCCP forgery ingress reads it.
+    /// Who submits the transaction; only the SCCP ingress limits read it.
     origin: SubmissionOrigin,
 }
 impl EagerAdmissionStateAccess<'_, '_> {
@@ -1874,18 +1880,25 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
                 .admit_forgery(self.view, transaction, self.origin)
                 .map(Some);
         }
-        crate::smartcontracts::isi::sccp::admission::classify(
+        let mut ingress = light_client_ingress::LightClientAdmission::new(queue, self.origin);
+        crate::smartcontracts::isi::sccp::admission::classify_from(
             self.view.world(),
             self.view,
             self.next_block_height,
             transaction,
+            &mut ingress,
         )
-        .map_err(|reject| match reject.deferred {
-            Some(original) => Error::Deferred(original),
-            None => Error::NexusFeeAdmissionRejected {
-                code: FeeRejectionCode::OperationNotAllowed,
-                reason: reject.to_string(),
-            },
+        .map_err(|reject| {
+            if let Some(refusal) = ingress.into_refusal() {
+                return refusal;
+            }
+            match reject.deferred {
+                Some(original) => Error::Deferred(original),
+                None => Error::NexusFeeAdmissionRejected {
+                    code: FeeRejectionCode::OperationNotAllowed,
+                    reason: reject.to_string(),
+                },
+            }
         })
     }
     fn manifest_authority_eligible_lanes(
@@ -3635,6 +3648,7 @@ impl Queue {
                 ballot_verifiers: anonymous_ballots::BallotVerifiers::default(),
                 ballot_bounds: anonymous_ballots,
                 forgery_ingress: parking_lot::Mutex::new(None),
+                light_client_ingress: parking_lot::Mutex::default(),
                 txs_per_user: DashMap::new(),
                 routing_plans: DashMap::new(),
                 tx_encoded_len: DashMap::new(),
@@ -4906,12 +4920,14 @@ impl Queue {
     /// view, and it skips re-deriving a plan that this view's installed router derived.
     /// Every other routing and admission check runs exactly as in that sequence. The TEU
     /// backlog gauges are left to the caller's one [`Self::publish_teu_backlog_with_state`]
-    /// per gossip batch.
+    /// per gossip batch. The admission counts against `producer`, the authenticated peer that
+    /// produced the gossip, as in [`IngressAdmission::attribute_gossip_to`].
     pub(crate) fn admit_gossip_with_state(
         &self,
         tx: AcceptedTransaction<'static>,
         state: &State,
         advertised: &RoutingPlan,
+        producer: Option<&iroha_model_base::peer::PeerId>,
     ) -> GossipAdmission {
         let mut alignment = QueuePrivacyRetirements::default();
         let mut retired = QueuePrivacyRetirements::default();
@@ -4932,7 +4948,7 @@ impl Queue {
                             retired: &mut retired,
                             reads: &mut AdmissionReads::default(),
                         },
-                        SubmissionOrigin::Remote,
+                        gossip_origin(view, producer),
                         TeuBacklogPublication::AfterBatch,
                     )))
                 })
@@ -6076,10 +6092,10 @@ impl Queue {
     /// Push a transaction that this node's own SCCP keeper built and signed.
     ///
     /// Admission is identical to [`Self::push_with_lane_with_state`] with one exception
-    /// (`specs/sccp.md` §4.9 ingress): forgery evidence skips the repeat cache and the
-    /// node-wide pairing bucket, which remote floods share, but still runs every other
-    /// check and the full pairing. Only the in-node keeper calls this; Torii, P2P gossip
-    /// and every other remote source use the throttled entrypoints.
+    /// (`specs/sccp.md` §4.9 and §4.19 ingress): forgery evidence, advances and self-claims
+    /// skip the repeat cache and the pairing buckets, which remote floods use up, but still
+    /// run every other check and the full verification. Only the in-node keeper calls this;
+    /// Torii, P2P gossip and every other remote source use the throttled entrypoints.
     ///
     /// # Errors
     /// See [`enum@Error`]
@@ -6111,6 +6127,22 @@ impl Queue {
             Some(routing_plan),
             SubmissionOrigin::Remote,
         )
+    }
+    /// Push a transaction that `source` sent to Torii, with its routing plan if one is resolved.
+    ///
+    /// Admission is identical to [`Self::push_with_lane_with_state`], except that the light-client
+    /// work of a fee-exempt submission uses the allowance of `source`.
+    ///
+    /// # Errors
+    /// See [`enum@Error`]
+    pub fn push_submission_with_state(
+        &self,
+        tx: AcceptedTransaction<'static>,
+        state: &State,
+        routing_plan: Option<RoutingPlan>,
+        source: SubmissionSource,
+    ) -> Result<RoutingDecision, Failure> {
+        self.push_with_lane_internal_with_state_and_routing(tx, state, routing_plan, source.0)
     }
     /// Pushes an accepted transaction into the queue, routing it to the lane resolved from the
     /// supplied [`StateView`].

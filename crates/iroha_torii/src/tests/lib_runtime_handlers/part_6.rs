@@ -85,6 +85,148 @@ async fn finite_finality_cancellation_and_worker_races_refund_all_credit() {
     }
 }
 
+/// Some query credit is nearly always in use: an unread response, an idle cursor and an open event
+/// stream each keep a little. A native proof read neither waits for it nor stops other reads.
+#[tokio::test(start_paused = true)]
+async fn finite_finality_shares_a_pool_that_is_never_empty() {
+    let app = mk_native_app_state_for_tests();
+    let pool = &app.query_fanout_inflight;
+    let complete = app.finality_working_set_bytes;
+    let ordinary = app.query_fanout_working_set_bytes;
+    let available = pool.available_permits();
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(30);
+    let read = || {
+        let admission = try_acquire_query_admission(&app, true).unwrap();
+        Box::pin(acquire_finite_finality_memory(&app, admission, deadline))
+    };
+    let admitted = |grant: &QueryAdmissionPermit| {
+        let memory = grant.fanout_memory.as_ref().unwrap();
+        memory.admitted_envelope(&app).unwrap().working_set_bytes
+    };
+    let kept = pool.try_acquire_parts([1]).unwrap();
+
+    // An ordinary read behind the proof read waits for a moment, not for the 30 seconds.
+    let mut proof = read();
+    assert!(futures::poll!(proof.as_mut()).is_pending());
+    let mut other = Box::pin(acquire_query_pool_credit(&app, ordinary));
+    assert!(futures::poll!(other.as_mut()).is_pending());
+    let (proof, other) = tokio::join!(proof, other);
+    let (proof, other) = (proof.unwrap(), other.unwrap());
+    assert!((100..=101).contains(&start.elapsed().as_millis()));
+    assert_eq!(admitted(&proof), complete - 1 - ordinary);
+    assert_eq!(pool.available_permits(), 0);
+    drop((proof, other));
+
+    // The next proof reads do not hold back credit again. They take what is free at once.
+    let next = read().await.unwrap();
+    assert_eq!(admitted(&next), complete - 1);
+    drop(next);
+    let direct = try_acquire_native_finality_memory(&app).unwrap();
+    assert_eq!(
+        direct.admitted_envelope(&app).unwrap().working_set_bytes,
+        complete - 1
+    );
+    drop(direct);
+
+    // With little free credit a proof read takes one ordinary working set, in its turn.
+    let held = pool
+        .try_acquire_parts([u64::try_from(complete - 1 - ordinary).unwrap()])
+        .unwrap();
+    assert!(try_acquire_native_finality_memory(&app).is_err());
+    let first = read().await.unwrap();
+    assert_eq!(admitted(&first), ordinary);
+    let mut proof = read();
+    assert!(futures::poll!(proof.as_mut()).is_pending());
+    let mut later = Box::pin(acquire_query_pool_credit(&app, ordinary));
+    assert!(futures::poll!(later.as_mut()).is_pending());
+    drop(first);
+    assert!(
+        futures::poll!(later.as_mut()).is_pending(),
+        "later reads do not overtake a waiting proof read"
+    );
+    let proof = proof.await.unwrap();
+    assert_eq!(admitted(&proof), ordinary);
+    drop(proof);
+    drop(later.await.unwrap());
+    assert!(start.elapsed() <= Duration::from_millis(101));
+    drop((held, kept));
+    assert_eq!(pool.available_permits(), available);
+
+    // A read that waited while the whole pool was busy gets all that is free in its turn.
+    let busy = pool.try_acquire_parts([pool.capacity_bytes()]).unwrap();
+    let mut proof = read();
+    assert!(futures::poll!(proof.as_mut()).is_pending());
+    drop(busy);
+    let proof = proof.await.unwrap();
+    assert_eq!(admitted(&proof), complete);
+    drop(proof);
+
+    // An empty pool still gives the complete set to the largest proof.
+    let largest = read().await.unwrap();
+    assert_eq!(admitted(&largest), complete);
+}
+
+/// A client that gives up just before a collection fails, and asks again, must not keep the free
+/// credit of the pool from all other reads.
+#[tokio::test(start_paused = true)]
+async fn finite_finality_cancelled_collections_do_not_follow_each_other() {
+    let app = mk_native_app_state_for_tests();
+    let pool = &app.query_fanout_inflight;
+    let free = pool.available_permits() - 1;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let read = || {
+        let admission = try_acquire_query_admission(&app, true).unwrap();
+        Box::pin(acquire_finite_finality_memory(&app, admission, deadline))
+    };
+    let kept = pool.try_acquire_parts([1]).unwrap();
+
+    let mut given_up = read();
+    assert!(futures::poll!(given_up.as_mut()).is_pending());
+    assert_eq!(pool.available_permits(), 0);
+    tokio::time::advance(NATIVE_WORKING_SET_DRAIN.saturating_sub(Duration::from_millis(10))).await;
+    assert!(futures::poll!(given_up.as_mut()).is_pending());
+    drop(given_up);
+    assert_eq!(pool.available_permits(), free);
+
+    // The next one takes what is free and holds nothing back while others wait.
+    let mut next = read();
+    let std::task::Poll::Ready(next) = futures::poll!(next.as_mut()) else {
+        panic!("a cancelled collection was followed by another one");
+    };
+    drop(next.unwrap());
+    assert_eq!(pool.available_permits(), free);
+
+    // Only for a while: the largest proofs need the complete set.
+    tokio::time::advance(NATIVE_WORKING_SET_DRAIN_PAUSE).await;
+    let mut later = read();
+    assert!(futures::poll!(later.as_mut()).is_pending());
+    drop(kept);
+    drop(later.await.unwrap());
+    assert_eq!(pool.available_permits(), free + 1);
+}
+
+/// A small read between the look at the free credit and its acquisition is no lack of memory.
+#[test]
+fn free_credit_is_taken_despite_a_racing_small_read() {
+    let pool = ByteWeightedMemoryPool::new(1_000).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let refused = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(pool.try_acquire_parts([1]));
+            }
+        });
+        let refused = (0..100_000)
+            .filter(|_| pool.try_acquire_free(500, 1_000).is_none())
+            .count();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        refused
+    });
+    assert_eq!(refused, 0);
+    assert_eq!(pool.available_bytes(), 1_000);
+}
+
 #[tokio::test(start_paused = true)]
 async fn finite_finality_pool_refusals_respect_route_queue_and_zero_timeouts() {
     for (queue_ms, route_ms) in [(0, 100), (100, 20), (20, 100)] {
@@ -454,6 +596,112 @@ async fn zk_tree_queries_require_heavy_admission_before_state_integrity_work() {
             "unexpected ZK tree-query admission error: {error}"
         );
     }
+}
+#[cfg(feature = "zk-verify-batch")]
+#[tokio::test]
+async fn diagnostic_openings_are_charged_by_number_and_domain_size() {
+    // Every size counts, whether or not the proof verifies: this one has no rounds.
+    let opening = |n: u32| {
+        let curve_id = iroha_zkp_halo2::ZkCurveId::Pallas.as_u16();
+        iroha_zkp_halo2::OpenVerifyEnvelope {
+            params: iroha_zkp_halo2::IpaParams {
+                version: 1,
+                curve_id,
+                n,
+            },
+            public: iroha_zkp_halo2::PolyOpenPublic {
+                version: 1,
+                curve_id,
+                n,
+                z: [0; 32],
+                t: [0; 32],
+                p_g: [0; 32],
+            },
+            proof: iroha_zkp_halo2::IpaProofData {
+                version: 1,
+                l: Vec::new(),
+                r: Vec::new(),
+                a_final: [0; 32],
+                b_final: [0; 32],
+            },
+            transcript_label: "rate".to_owned(),
+            vk_commitment: None,
+            public_inputs_schema_hash: None,
+            domain_tag: None,
+        }
+    };
+    let app_with_burst = |burst: u32| {
+        let mut app = mk_native_app_state_for_tests();
+        Arc::get_mut(&mut app)
+            .expect("unique Torii app fixture")
+            .proof_rate_limiter = limits::RateLimiter::new_per_minute(Some(1), Some(burst));
+        app
+    };
+    let verify = |app: &SharedAppState, content_type: &'static str, body: Vec<u8>| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static(content_type),
+        );
+        handler_zk_verify_batch(
+            State(app.clone()),
+            headers,
+            crate::loopback_connect_info(),
+            axum::body::Bytes::from(body),
+        )
+    };
+    for (sizes, cost) in [
+        (vec![8, 8, 8], 3),
+        (vec![512, 8], 3),
+        (vec![1 << 16], 256),
+        // Beyond the size limit, so refused before any group operation.
+        (vec![1 << 31], 1),
+    ] {
+        let envelopes = sizes.iter().copied().map(opening).collect::<Vec<_>>();
+        let native = norito::to_bytes(&envelopes).expect("native batch");
+        let literals = envelopes
+            .iter()
+            .map(|envelope| {
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    norito::to_bytes(envelope).expect("envelope"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let json = norito::json::to_vec(&literals).expect("JSON batch");
+        for (content_type, body) in [("application/x-norito", native), ("application/json", json)] {
+            // The bucket holds the first batch and all but one unit of the second.
+            let app = app_with_burst(2 * cost - 1);
+            let served = verify(&app, content_type, body.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{sizes:?} as {content_type}: {error}"));
+            assert_eq!(served.status(), StatusCode::OK);
+            let refused = verify(&app, content_type, body).await;
+            let Err(Error::ProofRateLimited {
+                retry_after_secs, ..
+            }) = refused
+            else {
+                panic!("{sizes:?} as {content_type}: the second batch exceeds the rate");
+            };
+            // At one unit per minute the bucket misses one unit, and the refused batch has spent
+            // another one. A batch of one unit is refused before it spends anything.
+            let configured = app.proof_limits.retry_after.as_secs().max(1);
+            let refill = if cost == 1 {
+                configured..=configured
+            } else {
+                61..=120
+            };
+            assert!(
+                refill.contains(&retry_after_secs),
+                "{sizes:?} as {content_type}: retry after {retry_after_secs} s"
+            );
+        }
+    }
+    // A burst below the cost still serves the batch from a full bucket.
+    let batch = norito::to_bytes(&vec![opening(1 << 16)]).expect("native batch");
+    let app = app_with_burst(2);
+    let served = verify(&app, "application/x-norito", batch).await;
+    assert!(served.is_ok_and(|response| response.status() == StatusCode::OK));
 }
 #[cfg(feature = "zk-verify-batch")]
 #[tokio::test]

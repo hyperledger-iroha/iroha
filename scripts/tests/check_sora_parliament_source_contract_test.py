@@ -3315,8 +3315,8 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
     # validate_pending_slot keeps uniqueness, count equality and the monotonic cursor.
     (guard.EPOCH_BEACON_PATH, "    if world.global_beacon_pulse_slots().get(&slot).is_some()\n",
      "    if false\n"),
-    (guard.EPOCH_BEACON_PATH, "            != world.global_beacon_pulses().iter().count()",
-     "            > world.global_beacon_pulses().iter().count()"),
+    (guard.EPOCH_BEACON_PATH, "!= world.global_beacon_pulses().len()",
+     "> world.global_beacon_pulses().len()"),
     (guard.EPOCH_BEACON_PATH, ") <= (previous.height, previous.round)",
      ") < (previous.height, previous.round)"),
     (guard.EPOCH_BEACON_PATH,
@@ -4279,8 +4279,6 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     for path in (
         SUMERAGI_ROOT, guard.EPOCH_BEACON_PATH, guard.BEACON_PRODUCER_PATH,
         guard.BEACON_READINESS_PATH, LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH,
-        guard.SUMERAGI_SCCP_SOURCE,
-        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
     ):
         assert path in modules
     for path in (
@@ -4300,8 +4298,6 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH, guard.BEACON_PRODUCER_PATH,
     guard.BEACON_READINESS_PATH, guard.EPOCH_BEACON_PATH, SUMERAGI_ROOT,
     "crates/iroha_core/src/sumeragi/epoch_beacon/control.rs",
-    guard.SUMERAGI_SCCP_SOURCE,
-    "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
 ))
 def test_sumeragi_driver_rejects_a_parliament_read_in_any_production_module(path: str) -> None:
     """A governance accessor, field or type in live driver code is refused wherever it is."""
@@ -4367,7 +4363,7 @@ def test_sumeragi_driver_scan_follows_declarations_not_file_names(
     '#[path = "../state/absent.rs"]',
     '#[path = "/outside.rs"]',
     '#[path = "other.rs"]\n#[path = "hidden.rs"]',
-    '#[cfg_attr(feature = "taira-cut", path = "hidden.rs")]',
+    '#[cfg_attr(feature = "telemetry", path = "hidden.rs")]',
     '#[path = "hi dden.rs"]',
 ))
 def test_sumeragi_driver_refuses_unresolved_or_ambiguous_paths(attribute: str) -> None:
@@ -5654,6 +5650,7 @@ def test_anonymous_ballot_public_route_baseline_and_entrypoint() -> None:
     ]
     assert [row[1:3] for row in guard.ANONYMOUS_BALLOT_PUBLIC_READS] == [
         ("governance.anonymous_ballot.board.read", "/v1/gov/anonymous-ballots/boards/{scope}"),
+        ("governance.application_poll.read", "/v1/gov/anonymous-ballots/polls/{session}"),
         ("governance.anonymous_ballot.attempt.read",
          "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}"),
     ]
@@ -5689,9 +5686,17 @@ _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
      "    let format = early_rejection_response_format(request.headers());\n"
      "    let _ = validate_api_token(app.as_ref(), request.headers());\n    let throttled = ||",
      "reads a caller credential or an ordinary permit: validate_api_token"),
-    (_BALLOT_TORII, "        .anonymous_ballot_ingress_inflight\n        .clone()\n        .try_acquire_owned()",
-     "        .transaction_ingress_compute_inflight\n        .clone()\n        .try_acquire_owned()",
+    (_BALLOT_TORII, "        app.anonymous_ballot_ingress_inflight\n            .clone()\n            .acquire_owned()",
+     "        app.transaction_ingress_compute_inflight\n            .clone()\n            .acquire_owned()",
      "reads a caller credential or an ordinary permit: transaction_ingress_compute_inflight"),
+    # The shared body reader gets an empty header map, so it learns no caller address.
+    (_BALLOT_TORII, "        &HeaderMap::new(),\n        request.into_body(),\n        app.anonymous_ballot_max_body_bytes,",
+     "        request.headers(),\n        request.into_body(),\n        app.anonymous_ballot_max_body_bytes,",
+     "must read its body once, without a caller address"),
+    (_BALLOT_TORII, "    let format = early_rejection_response_format(request.headers());\n    let throttled = || Error::ProofRateLimited",
+     "    let caller: &HeaderMap = request.headers();\n"
+     "    let format = early_rejection_response_format(caller);\n    let throttled = || Error::ProofRateLimited",
+     "reads a caller credential or an ordinary permit: HeaderMap"),
     # The account-authenticated entrypoint route stays closed, before any token is read.
     (_BALLOT_TORII, 'code: "anonymous_ballot_route_required",', 'code: "anonymous_ballot_accepted_here",',
      "must refuse a ballot before any token"),
@@ -5707,6 +5712,14 @@ _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
      '"/v1/gov/anonymous-ballots/boards/{scope}/{nullifier}",', "route path set changed"),
     (_BALLOT_TORII, "public_get(handler_gov_anonymous_ballot_board_read);",
      "public_post(handler_gov_anonymous_ballot_board_read);", "BOARD_READ mount changed"),
+    (_BALLOT_CATALOG, '"/v1/gov/anonymous-ballots/polls/{session}",',
+     '"/v1/gov/anonymous-ballots/polls/{session}/{account}",', "route path set changed"),
+    (_BALLOT_TORII, "public_get(handler_gov_application_poll_read);",
+     "public_post(handler_gov_application_poll_read);", "POLL_READ mount changed"),
+    (_BALLOT_TORII, "Arc::clone(&app.anonymous_ballot_ingress_inflight)",
+     "Arc::clone(&app.transaction_ingress_compute_inflight)", "application poll must read one committed session"),
+    ("crates/iroha_core/src/governance/application_poll.rs", "hex::encode(seat.1)",
+     "hex::encode(seat.0)", "application poll must project bounded public records"),
     (_BALLOT_GOV, "pub fn handle_gov_anonymous_ballot_board_read(\n    state: &iroha_core::state::State,\n    scope: &str,\n)",
      "pub fn handle_gov_anonymous_ballot_board_read(\n    state: &iroha_core::state::State,\n    scope: &str,\n    nullifier: &str,\n)",
      "takes more than its one public path parameter"),

@@ -30,8 +30,12 @@ ledger paths:
   the deterministic V1 generators and callers cannot submit another parameter
   set. The complete derived parameter fingerprint is absorbed into the opening
   transcript. The route applies the finite `zk.ipa_commitment` diagnostic
-  bounds and `zk.max_verify_batch`, then admits work through Torii's general
-  and heavy-query limits before moving
+  bounds and `zk.max_verify_batch`. Each request costs one unit of the proof
+  rate limit; the decoded batch costs one unit for each started 256 domain
+  elements of every proof, capped to the burst and charged before the first
+  verification. A batch that is refused then keeps its first unit spent, and
+  `Retry-After` names the time until the bucket can pay the whole batch. The
+  route admits work through Torii's general and heavy-query limits before moving
   decoding and verification to a blocking worker; owned permits remain with
   that physical worker if the HTTP request is cancelled. Requests must declare
   exactly one `Content-Type`: `application/json` (optionally with the single
@@ -115,7 +119,7 @@ Details:
 - Sanitizer admission: upload POST and compressed-origin export GET share the configured proof-work semaphore. The lease is acquired before handler work and remains owned by detached blocking work, the sandbox child, and its stdout reader after HTTP cancellation, so authenticated retries cannot create unbounded sanitizer tasks.
 - Size cap: enforced per item via `torii.attachments_max_bytes` (default 4 MiB, at most 8 MiB, the largest body the background prover reads) against both the submitted bytes and the canonical sanitized bytes. A compressed request whose sanitized body exceeds the cap receives `413 Payload Too Large` and is not retained.
 - Per-tenant quota: Torii enforces per-tenant attachment limits using `torii.attachments_per_tenant_max_count` (count) and `torii.attachments_per_tenant_max_bytes` (aggregate bytes). The tenant is the canonically authenticated `AccountId`; there is no anonymous or token-derived fallback. If an upload can fit after eviction, Torii first fsyncs a bounded, validated transaction intent, then durably commits the new body, metadata, and prover reference before removing the oldest attachments for that account. Recovery rolls back a partial incoming commit or completes victim deletion after a complete commit; deletion failure returns `500` and preserves the intent for a later retry. When the incoming body alone exceeds `torii.attachments_per_tenant_max_bytes`, Torii returns `413 Payload Too Large`.
-- Node-global quota: `torii.attachments_global_max_count` (range `1..=20000`) and `torii.attachments_global_max_bytes` bound retained attachment copies and sanitized body bytes across every tenant. Admission and tenant-local eviction run under the same mutation lock as explicit deletion and TTL collection. Torii may evict only the submitting tenant's oldest entries; if that cannot make the complete upload fit, it returns `413 Payload Too Large` before deleting anything and never evicts another tenant's data. Deleting the last attachment for a tenant removes its empty storage directory. Accounting examines at most 20000 root entries and 40000 aggregate tenant-child entries, charges malformed/raw entries against those bounds, and fails closed. The background prover starts only after quota recovery succeeds.
+- Node-global quota: `torii.attachments_global_max_count` (range `1..=20000`) and `torii.attachments_global_max_bytes` bound retained attachment copies and sanitized body bytes across every tenant. Admission and tenant-local eviction run under the same mutation lock as explicit deletion and TTL collection. Torii may evict only the submitting tenant's oldest entries; if that cannot make the complete upload fit, it returns `413 Payload Too Large` before deleting anything and never evicts another tenant's data. Deleting the last attachment for a tenant removes its empty storage directory. Accounting scans the store once, when the quota is first needed after startup, and then updates an in-memory index with every upload, eviction, deletion and TTL removal. A POST lists only its own tenant's directory. The scan examines at most 20000 root entries and 40000 aggregate tenant-child entries, charges malformed/raw entries against those bounds, and fails closed. The background prover starts only after quota recovery succeeds.
 - Retention (TTL): attachments older than `torii.attachments_ttl_secs` (default 7 days) are removed by a background GC that runs approximately every 60 seconds.
 - Storage layout:
   - Data: `storage/torii/zk_attachments/<tenant-key>/<id>.bin`
@@ -236,8 +240,8 @@ api_tokens = ["example-token-value-at-least-32-bytes"]
 proof_rate_per_minute = 120           # steady-state tokens/min (None to disable rate limiting)
 proof_burst = 60                      # burst tokens per endpoint key
 proof_max_body_bytes = 8_388_608      # maximum submission payload size (bytes)
-proof_body_max_inflight = 8           # aggregate pre-parse proof body admission
-proof_body_read_timeout_ms = 15000    # absolute deadline for each admitted proof body
+proof_body_max_inflight = 8           # authenticated proof bodies in work at once
+proof_body_read_timeout_ms = 15000    # absolute deadline for reading each proof body
 proof_max_list_limit = 200            # maximum allowed `limit` for proofs list
 proof_request_timeout_ms = 1000       # wall-clock timeout for list/count
 proof_cache_max_age_secs = 30         # Cache-Control max-age for proof fetches

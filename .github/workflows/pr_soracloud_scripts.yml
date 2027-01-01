@@ -46,6 +46,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   # Real guests need a dedicated root KVM host: inrou_guest_qualification.yml runs there on request.
   check:

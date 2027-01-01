@@ -674,9 +674,9 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
   - keep service-scoped material operations aligned with manifest workspaces
   - a write names no generation, so a concurrent write of the same entry is not
     detected. The status reports `config_generation` and `secret_generation`
-  - like every command that reads or changes a service or an app, take the Torii
-    token from `--api-token-file`. The token never appears in an error, also not
-    one given with `--api-token`
+  - like every Soracloud command that calls Torii, take the Torii token from
+    `--api-token-file` only: no option takes its value, because local accounts can
+    read process arguments. The token never appears in an error
   - with `--api-token-file` a failed `config-set` prints no detail, because the
     error could repeat the value. It still names a transaction that may commit
   - when driven by `--container` plus `--service`, attach the same local

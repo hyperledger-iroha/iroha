@@ -59,6 +59,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   sorafs_pin_register_swift_sdk_check:
     runs-on: macos-latest

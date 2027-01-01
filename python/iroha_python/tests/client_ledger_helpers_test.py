@@ -2349,7 +2349,7 @@ def account_address(seed: int, discriminant: int = 0x02F1) -> str:
 
 
 def test_submit_transaction_draft_result_wait_false_preserves_hash_after_submit_timeout() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
         signed_transaction_versioned, hash = signed_transaction_fixture()
@@ -2386,7 +2386,7 @@ def test_submit_transaction_draft_result_wait_false_preserves_hash_after_submit_
 
 
 def test_submit_transaction_draft_result_wait_true_raises_submit_timeout() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
         signed_transaction_versioned, hash = signed_transaction_fixture()
@@ -2411,7 +2411,7 @@ def test_submit_transaction_draft_result_wait_true_raises_submit_timeout() -> No
 
 
 def test_submit_transaction_draft_result_wait_false_does_not_hide_rejection() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     class FakeEnvelope:
         signed_transaction_versioned, hash = signed_transaction_fixture()
@@ -2445,7 +2445,7 @@ def test_account_exists_rejects_route_unavailable_without_listing_fallback() -> 
             ),
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(RuntimeError, match="unexpected status 503"):
         client.account_exists("adult@is")
@@ -2457,7 +2457,7 @@ def test_account_exists_rejects_route_unavailable_without_listing_fallback() -> 
 def test_asset_balance_rejects_wrong_network_prefix_without_retry() -> None:
     taira_account = account_address(0x6A, discriminant=369)
     session = FakeSession([response(400, text="ERR_UNEXPECTED_NETWORK_PREFIX")])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(RuntimeError, match="unexpected status 400"):
         client.asset_balance(taira_account, "ds#wonderland.is")
@@ -2529,7 +2529,7 @@ def test_asset_balance_sums_every_matching_bucket_across_pages(
             ),
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with localcontext() as context:
         context.prec = 3
@@ -2563,7 +2563,7 @@ def test_asset_balance_reads_one_scope_by_base58_definition() -> None:
             )
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     assert client.asset_balance(account, "5Ff9", scope="global") == Decimal("4")
     assert json.loads(session.calls[0]["data"]) == {
@@ -2759,7 +2759,7 @@ def test_asset_balance_rejects_noncanonical_or_untyped_quantities(quantity: obje
             )
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises((TypeError, ValueError)):
         client.asset_balance("adult@is", "ds#wonderland.is")
@@ -2767,7 +2767,7 @@ def test_asset_balance_rejects_noncanonical_or_untyped_quantities(quantity: obje
 
 def test_get_asset_definition_returns_none_for_missing_definition() -> None:
     session = FakeSession([response(404, text="missing")])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     assert client.get_asset_definition("ds#wonderland.is") is None
 
@@ -2839,7 +2839,7 @@ def test_accounts_list_returns_a_typed_cursor_page() -> None:
 
 def test_collection_controls_are_validated_before_any_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     for call, code in (
         (lambda: client.accounts.list(limit=0), "invalid_limit"),
@@ -2868,7 +2868,7 @@ def test_collection_page_envelope_is_strict() -> None:
             )
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(ValueError, match="next_cursor"):
         client.accounts.assets("x").list()
@@ -2881,7 +2881,7 @@ def test_domains_iter_follows_next_cursor_until_the_last_page() -> None:
             response(200, {"items": [{"id": "c"}], "next_cursor": None}),
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     assert [domain.id for domain in client.domains.iter(limit=2)] == ["a", "b", "c"]
     assert [json.loads(call["data"]) for call in session.calls] == [
@@ -2910,7 +2910,7 @@ def test_rwa_lots_decode_exact_quantities() -> None:
             )
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     lot = client.rwas.list(filter=F.quantity > Decimal("10")).items[0]
 
@@ -2996,7 +2996,7 @@ def test_global_transactions_are_a_history_collection() -> None:
 def test_typed_collection_calls_reject_projections_and_bad_select() -> None:
     account = account_address(0x32)
     transactions = ToriiClient(
-        "http://torii.example", session=FakeSession([]), max_retries=0,
+        "https://torii.example", session=FakeSession([]), max_retries=0,
         chain_discriminant=753,
     ).accounts.transactions(account)
 
@@ -3022,7 +3022,7 @@ def test_collection_query_errors_are_typed_and_text_filters_pass_through() -> No
             )
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     text_filter = 'owned_by == "x" && quantity > 1'
 
     with pytest.raises(ToriiQueryError) as raised:
@@ -3058,7 +3058,7 @@ def test_repo_agreements_collection_decodes_typed_records_anonymously() -> None:
     session = FakeSession(
         [response(200, {"items": [_REPO_ROW], "next_cursor": None, "total": 1})]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     page = client.repo_agreements.list(filter=F.status == "active", include_total=True)
 
@@ -3107,7 +3107,7 @@ def test_sns_helpers_read_policy_and_name() -> None:
             response(200, {"literal": "merchant@paynet"}),
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     assert client.get_sns_policy(2)["payment_asset_id"] == "fee"
     registration = client.get_sns_name("account-alias", "merchant@paynet")
@@ -3149,7 +3149,7 @@ def test_zk_verifying_key_helpers_detect_active_status_and_return_registration_d
         ]
     )
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=session,
         local_signing_context=VK_LOCAL_SIGNING_CONTEXT,
         max_retries=0,
@@ -3179,7 +3179,7 @@ def test_zk_verifying_key_helpers_detect_active_status_and_return_registration_d
 
 def test_zk_verifying_key_helpers_reject_labels_outside_exact_registry() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     for backend in ("stark/fri/latest", "stark/fri/attestation", "stark/fri/contest"):
         with pytest.raises(
@@ -3198,7 +3198,7 @@ def test_zk_verifying_key_helpers_reject_labels_outside_exact_registry() -> None
 
 def test_zk_verifying_key_registration_rejects_unsupported_backends_before_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     for backend in (
         "halo2/pasta/kaigi-authorization-v1",
         "halo2/pasta/kaigi-usage-v1",
@@ -3300,7 +3300,7 @@ def test_zk_verifying_key_registration_rejects_unsupported_backends_before_reque
 
 def test_zk_verifying_key_registration_rejects_bad_names_before_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     for bad_name in ("", "   ", "\t", " vk_transfer", "vk_transfer ", None, 7):
         with pytest.raises((TypeError, ValueError), match="register_zk_verifying_key.name"):
@@ -3313,7 +3313,7 @@ def test_zk_verifying_key_registration_rejects_bad_names_before_request() -> Non
 
 def test_zk_verifying_key_registration_rejects_padded_selector_metadata_before_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     base = {
         "authority": "alice",
         "backend": "pipa-r/pasta",
@@ -3344,7 +3344,7 @@ def test_zk_verifying_key_registration_rejects_padded_selector_metadata_before_r
 
 def test_zk_verifying_key_registration_rejects_missing_authority_and_private_keys() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     for authority in (None, "", "   ", 7):
         with pytest.raises((TypeError, ValueError), match="register_zk_verifying_key.authority"):
@@ -3382,7 +3382,7 @@ def test_zk_verifying_key_registration_rejects_missing_authority_and_private_key
 def test_zk_verifying_key_registration_rejects_mismatched_inline_commitment() -> None:
     session = FakeSession([response(200, zk_verifying_key_transaction_draft())])
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=session,
         local_signing_context=VK_LOCAL_SIGNING_CONTEXT,
         max_retries=0,
@@ -3427,7 +3427,7 @@ def test_zk_verifying_key_registration_rejects_mismatched_inline_commitment() ->
 
 def test_zk_verifying_key_registration_rejects_withdraw_height_before_activation_height() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(ValueError, match="withdraw_height"):
         client.request_zk_verifying_key_registration_draft(
@@ -3489,7 +3489,7 @@ def test_zk_verifying_key_update_helper_returns_unsigned_draft(
     )
     monkeypatch.setattr(client_module, "_require_crypto", lambda: native)
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=session,
         local_signing_context=VK_LOCAL_SIGNING_CONTEXT,
         max_retries=0,
@@ -3564,7 +3564,7 @@ def test_zk_verifying_key_mutation_helpers_enforce_unsigned_draft_contract() -> 
         ),
     ):
         client = ToriiClient(
-            "http://torii.example",
+            "https://torii.example",
             session=FakeSession([response(200, malformed)]),
             local_signing_context=VK_LOCAL_SIGNING_CONTEXT,
             max_retries=0,
@@ -3574,7 +3574,7 @@ def test_zk_verifying_key_mutation_helpers_enforce_unsigned_draft_contract() -> 
             client.register_zk_verifying_key(payload)
 
     legacy_status_client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=FakeSession([response(202, zk_verifying_key_transaction_draft())]),
         local_signing_context=VK_LOCAL_SIGNING_CONTEXT,
         max_retries=0,
@@ -3633,7 +3633,7 @@ def test_zk_verifying_key_drafts_reject_substitution_extra_wrong_context_and_non
         monkeypatch.setattr(client_module, "_require_crypto", lambda native=native: native)
         transaction_payload = f"vk-{label}".encode()
         client = ToriiClient(
-            "http://torii.example",
+            "https://torii.example",
             session=FakeSession(
                 [response(200, zk_verifying_key_draft_for_payload(transaction_payload))]
             ),
@@ -3673,7 +3673,7 @@ def test_zk_verifying_key_draft_rejects_any_record_field_mismatch(
     native = FakeVkDraftCrypto(decoded)
     monkeypatch.setattr(client_module, "_require_crypto", lambda: native)
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=FakeSession([response(200, zk_verifying_key_transaction_draft())]),
         local_signing_context=VK_LOCAL_SIGNING_CONTEXT,
         max_retries=0,
@@ -3688,7 +3688,7 @@ def test_zk_verifying_key_draft_rejects_any_record_field_mismatch(
 
 def test_zk_verifying_key_local_signing_fails_closed_without_network_context() -> None:
     session = FakeSession([response(200, zk_verifying_key_transaction_draft())])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     payload = {
         "authority": account_address(36),
         "backend": "pipa-r/pasta",
@@ -3744,13 +3744,13 @@ def test_zk_verifying_key_local_signing_fails_closed_without_network_context() -
             LocalSigningContext(**{retired_key: "vk-test"})  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="unexpected keyword argument 'signing_chain_id'"):
         ToriiClient(
-            "http://torii.example",
+            "https://torii.example",
             **{"signing_chain_id": "vk-test"},  # type: ignore[arg-type],
             chain_discriminant=753,
         )
 
     signing_client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=session,
         local_signing_context=VK_LOCAL_SIGNING_CONTEXT,
         max_retries=0,
@@ -3765,7 +3765,7 @@ def test_zk_verifying_key_local_signing_fails_closed_without_network_context() -
 
 def test_zk_verifying_key_update_rejects_bad_inputs_before_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     vk_bytes = b"abc"
     matching_commitment = zk_verifying_key_commitment("pipa-r/pasta", vk_bytes)
 
@@ -3858,7 +3858,7 @@ def test_zk_verifying_key_update_rejects_bad_inputs_before_request() -> None:
 
 def test_zk_verifying_key_read_helpers_reject_unsupported_backends_before_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     for backend in (
         " halo2/ipa",
         "halo2/ipa ",
@@ -3958,7 +3958,7 @@ def test_zk_verifying_key_read_helpers_reject_unsupported_backends_before_reques
 
 def test_zk_verifying_key_read_helpers_reject_padded_names_before_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     for name in (" vk_transfer", "vk_transfer "):
         with pytest.raises(ValueError, match="name.*surrounding whitespace"):
@@ -3970,7 +3970,7 @@ def test_zk_verifying_key_read_helpers_reject_padded_names_before_request() -> N
 
 
 def test_event_stream_filters_use_the_collection_text_grammar() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
     captured = []
 
     def capture_stream(path, **kwargs):
@@ -4004,7 +4004,7 @@ def test_event_stream_filters_use_the_collection_text_grammar() -> None:
 )
 def test_event_stream_rejects_retired_and_json_filter_shapes(retired: object) -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(TypeError):
         client.stream_events(filter=retired)  # type: ignore[arg-type]
@@ -4013,7 +4013,7 @@ def test_event_stream_rejects_retired_and_json_filter_shapes(retired: object) ->
 
 def test_event_stream_filters_reject_object_and_array_literals_before_request() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(FilterError, match="no text form"):
         client.stream_events(filter=F.metadata.tags == ["a"])
@@ -4038,7 +4038,7 @@ def test_account_has_permission_follows_effective_permission_collection() -> Non
             )
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     assert client.account_has_permission(
         "asset-owner@is",
@@ -4051,7 +4051,7 @@ def test_account_permission_listing_accepts_configured_chain_discriminant() -> N
     taira_account = account_address(5, 0x0171)
     session = FakeSession([response(200, {"items": [], "next_cursor": None})])
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=session,
         max_retries=0,
         chain_discriminant=0x0171,
@@ -4118,7 +4118,7 @@ def test_dataspace_visible_account_reads_remain_anonymous_without_signer() -> No
             response(200, {"items": [], "next_cursor": None}),
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     assert client.find_account(account) == {"id": account}
     assert client.accounts.assets(account).list().items == ()
@@ -4142,7 +4142,7 @@ def test_dataspace_visible_account_reads_remain_anonymous_without_signer() -> No
 def test_account_permission_listing_rejects_foreign_chain_discriminant() -> None:
     taira_account = account_address(6, 0x0171)
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(
         ValueError,
@@ -4156,7 +4156,7 @@ def test_account_permission_listing_rejects_foreign_chain_discriminant() -> None
 def test_call_contract_and_wait_delegates_to_caller_signed_batch() -> None:
     tx_hash = "d" * 64
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     captured: dict[str, object] = {}
 
     def call_batch(**kwargs: object) -> dict[str, object]:
@@ -4200,7 +4200,7 @@ def test_call_contract_and_wait_delegates_to_caller_signed_batch() -> None:
 
 def test_call_contract_and_wait_rejects_retired_chain_id_before_dispatch() -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     client.call_contract_batch_and_wait = (  # type: ignore[method-assign]
         lambda **_kwargs: pytest.fail("retired chain_id must fail before dispatch")
     )
@@ -4219,7 +4219,7 @@ def test_call_contract_and_wait_rejects_retired_chain_id_before_dispatch() -> No
 
 
 def test_mint_assets_quantity_and_wait_batches_records_in_one_transaction() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
     captured: dict[str, object] = {}
     asset_definition_id = "7MBRDd8cGFBZkFGdDMwV7S6FPwbw"
     adult = account_address(0x11)
@@ -4253,7 +4253,7 @@ def test_mint_assets_quantity_and_wait_batches_records_in_one_transaction() -> N
 
 
 def test_transaction_draft_rejects_retired_chain_and_padded_authority_before_signing() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
 
     with pytest.raises(
         TypeError,
@@ -4276,7 +4276,7 @@ def test_transaction_draft_rejects_retired_chain_and_padded_authority_before_sig
 
 
 def test_transfer_assets_quantity_and_wait_batches_records_in_one_transaction() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
     captured: dict[str, object] = {}
     asset_definition_id = "7MBRDd8cGFBZkFGdDMwV7S6FPwbw"
     source = account_address(0x11)
@@ -4318,7 +4318,7 @@ def test_transfer_assets_quantity_and_wait_batches_records_in_one_transaction() 
 
 
 def test_permission_grant_and_revoke_helpers_build_one_instruction() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
     captured: list[tuple[object, dict[str, object]]] = []
     account = account_address(0x44)
 
@@ -4363,7 +4363,7 @@ def test_permission_grant_and_revoke_helpers_build_one_instruction() -> None:
 
 def test_permission_grant_preserves_selected_chain_discriminant_for_transaction_draft() -> None:
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=FakeSession([]),
         max_retries=0,
         chain_discriminant=0x0171,
@@ -4398,7 +4398,7 @@ def test_permission_grant_preserves_selected_chain_discriminant_for_transaction_
 
 def test_transfer_helper_preserves_selected_chain_discriminant_for_transaction_draft() -> None:
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=FakeSession([]),
         max_retries=0,
         chain_discriminant=0x0171,
@@ -4435,7 +4435,7 @@ def test_transfer_helper_preserves_selected_chain_discriminant_for_transaction_d
 
 def test_transfer_helper_preserves_selected_scoped_asset_id_account_segment() -> None:
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=FakeSession([]),
         max_retries=0,
         chain_discriminant=0x0171,
@@ -4583,7 +4583,7 @@ def test_register_zk_asset_entry_surfaces_reject_transitional_keywords(
         else:
             assert entry_surface == "torii_client"
             ToriiClient(
-                "http://torii.example",
+                "https://torii.example",
                 session=FakeSession([]),
                 max_retries=0,
                 chain_discriminant=753,
@@ -4605,7 +4605,7 @@ def test_zk_registration_helper_rejects_adversarial_inputs() -> None:
 
 
 def test_zk_client_helpers_build_transaction_drafts() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
     captured: list[tuple[object, dict[str, object]]] = []
     asset_definition_id = "7MBRDd8cGFBZkFGdDMwV7S6FPwbw"
     source = account_address(0x63)
@@ -4641,7 +4641,7 @@ def test_zk_client_helpers_build_transaction_drafts() -> None:
 
 
 def test_verify_proof_client_helper_rejects_non_mapping_before_submission() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
     client._submit_transaction_draft_result = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: pytest.fail("invalid ZK helper should not submit")
     )
@@ -4727,7 +4727,7 @@ def test_batch_helpers_reject_invalid_records(
     error_type: type[Exception],
     match: str,
 ) -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
     client._submit_transaction_draft_result = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: pytest.fail("invalid batch should not submit")
     )
@@ -4770,7 +4770,7 @@ def test_permission_helpers_reject_invalid_inputs(
     kwargs: dict[str, object],
     match: str,
 ) -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT, chain_discriminant=753)
     client._submit_transaction_draft_result = (  # type: ignore[method-assign]
         lambda *_args, **_kwargs: pytest.fail("invalid permission should not submit")
     )

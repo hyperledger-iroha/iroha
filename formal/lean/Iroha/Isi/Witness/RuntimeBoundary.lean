@@ -19,9 +19,14 @@ def fresh : World State :=
   ⟨emptyLedger, emptyAuthz,
     ⟨7, 6, 1000, [10, 11, 12, 13, 14], [1, 2, 3, 4], true, true, some ⟨100, 50⟩, []⟩⟩
 
-def record : Record := ⟨7, 3, 12, 99⟩
+def record : Record := ⟨7, 3, 12, 6, 99⟩
 
 theorem ratify_succeeds : (ratify crypto ⟨1⟩ record statements).succeeds fresh = true := by
+  decide +kernel
+
+/-- A unanimous statement cannot omit authorization on an ordinary network. -/
+theorem zero_refused :
+    (ratify crypto ⟨1⟩ { record with authorization := 0 } statements).succeeds fresh = false := by
   decide +kernel
 
 witness "iroha.runtime.boundary.anchor.v1" := ratify_succeeds

@@ -3,13 +3,15 @@ use super::stream::stream_frames;
 use norito::core as norito_core;
 use norito::core::{DecodeFlagsGuard, WireLayout, header_flags};
 use norito::{
-    Compression, Error, NoritoSerialize, StreamMapIter, encode_canonical_with_layout,
+    Compression, DecodeLimits, Error, NoritoSerialize, StreamMapIter, encode_canonical_with_layout,
     serialize_into, stream_btreemap_collect_from_reader, stream_hashmap_collect_from_reader,
-    stream_seq_iter, stream_vec_collect_from_reader,
+    stream_seq_iter, stream_seq_iter_with_limits, stream_vec_collect_from_reader,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
-    io::Cursor,
+    io::{self, Cursor, Read},
+    rc::Rc,
 };
 #[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 #[derive(
@@ -450,4 +452,133 @@ fn stream_map_finish_skips_value_decoding() {
     ));
     let iter = StreamMapIter::<u8, bool>::new_hash(Cursor::new(frame)).unwrap();
     iter.finish().expect("valid framing and checksum");
+}
+
+// Force short reads and retain the position after the iterator consumes its reader.
+#[derive(Clone)]
+struct ShortReads(Rc<RefCell<Cursor<Vec<u8>>>>);
+
+impl ShortReads {
+    fn new(frame: Vec<u8>) -> Self {
+        Self(Rc::new(RefCell::new(Cursor::new(frame))))
+    }
+}
+
+impl Read for ShortReads {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = buf.len().min(113);
+        self.0.borrow_mut().read(&mut buf[..len])
+    }
+}
+
+#[test]
+fn stream_raw_vector_short_reads_check_output_budget_and_checksum() {
+    let data: Vec<u8> = (0..=255).cycle().take(64 * 1024 + 3).collect();
+    let n = data.len();
+    let collect = |frame, budget| {
+        norito::with_decode_limits(DecodeLimits::new(n, 0, n, budget, 0), || {
+            stream_vec_collect_from_reader::<_, u8>(ShortReads::new(frame))
+        })
+    };
+    for mut frame in stream_frames(&data) {
+        assert_eq!(collect(frame.clone(), 2 * n).unwrap(), data);
+        assert!(matches!(
+            collect(frame.clone(), 2 * n - 1),
+            Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == (2 * n) as u64
+        ));
+        frame[norito_core::Header::SIZE - 9] ^= 1;
+        assert!(matches!(
+            collect(frame, 2 * n),
+            Err(Error::ChecksumMismatch)
+        ));
+    }
+}
+
+#[test]
+fn finish_charges_only_count_and_skipped_fields_and_checks_crc() {
+    const LEN: usize = 64 * 1024 + 3;
+    fn check<T: NoritoSerialize>(
+        value: &T,
+        count: usize,
+        finish: impl Fn(ShortReads, DecodeLimits) -> Result<(), Error>,
+    ) {
+        for mut frame in stream_frames(value) {
+            let flags = norito_core::Header::read(frame.as_slice())
+                .unwrap()
+                .layout_code();
+            // Both shapes have two string fields. Each includes its own text length.
+            let field = LEN + norito_core::len_prefix_len_with_flags(LEN, flags);
+            let total = count + 2 * field;
+            let run = |frame, budget| {
+                let limits = DecodeLimits::new(count, field, count, budget, 0);
+                finish(ShortReads::new(frame), limits)
+            };
+            run(frame.clone(), total).unwrap();
+            let result = run(frame.clone(), total - 1);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::TotalAllocationExceeded { attempted, limit })
+                        if attempted == total as u64 && limit == (total - 1) as u64
+                ),
+                "layout {flags}, expected {total} bytes, got {result:?}"
+            );
+            frame[norito_core::Header::SIZE - 9] ^= 1;
+            assert!(matches!(run(frame, total), Err(Error::ChecksumMismatch)));
+        }
+    }
+
+    let words = vec!["a".repeat(LEN), "b".repeat(LEN)];
+    let map = BTreeMap::from([(words[0].clone(), words[1].clone())]);
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = norito_core::WireLayoutGuard::enter(layout);
+        check(&words, 2, |reader, limits| {
+            stream_seq_iter_with_limits::<_, String>(reader, limits)?.finish()
+        });
+        check(&map, 1, |reader, limits| {
+            StreamMapIter::<String, String>::new_btree_with_limits(reader, limits)?.finish()
+        });
+    }
+}
+
+#[test]
+fn finish_after_one_entry_never_reads_the_next_plain_frame() {
+    let next = norito::to_bytes(&vec![9_u8]).unwrap();
+    let check = |mut frame: Vec<u8>, len, finish: fn(ShortReads) -> Result<(), Error>| {
+        let end = frame.len();
+        frame.extend_from_slice(&next);
+        let reader = ShortReads::new(frame);
+        let result = finish(reader.clone());
+        let position = reader.0.borrow().position() as usize;
+        if len == 2 {
+            result.unwrap();
+            assert_eq!(position, end);
+        } else {
+            // Only two bytes remain. Reject the field before reading its body.
+            assert!(matches!(result, Err(Error::LengthMismatch)));
+            assert_eq!(position, end - 2);
+        }
+    };
+    for len in [2, 3] {
+        let seq = norito_core::frame_bare_with_header_flags::<Vec<u16>>(
+            &[2, 2, 7, 0, len, 8, 0],
+            WireLayout::Dense.code(),
+        )
+        .unwrap();
+        check(seq, len, |reader| {
+            let mut iter = stream_seq_iter::<_, u16>(reader)?;
+            assert_eq!(iter.next().unwrap()?, 7);
+            iter.finish()
+        });
+        let map = norito_core::frame_bare_with_header_flags::<HashMap<u8, u16>>(
+            &[2, 1, 1, 2, 7, 0, 1, 2, len, 8, 0],
+            WireLayout::Dense.code(),
+        )
+        .unwrap();
+        check(map, len, |reader| {
+            let mut iter = StreamMapIter::<u8, u16>::new_hash(reader)?;
+            assert_eq!(iter.next().unwrap()?, (1, 7));
+            iter.finish()
+        });
+    }
 }

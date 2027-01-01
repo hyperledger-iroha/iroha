@@ -231,7 +231,14 @@ mod app_api_integration_tests {
                 let state = state.clone();
                 move |path: axum::extract::Path<String>| {
                     let state = state.clone();
-                    async move { handle_v1_confidential_asset_transitions(state, path).await }
+                    async move {
+                        handle_v1_confidential_asset_transitions(
+                            state,
+                            DataspaceReadVisibility::all_for_tests(),
+                            path,
+                        )
+                        .await
+                    }
                 }
             }),
         );
@@ -277,6 +284,7 @@ mod app_api_integration_tests {
         let (state, _, _) = build_asset_holder_fixture_state();
         let result = handle_v1_confidential_asset_transitions(
             state,
+            DataspaceReadVisibility::all_for_tests(),
             axum::extract::Path("prefix:550e8400e29b41d4a7164466554400dd".to_string()),
         )
         .await;

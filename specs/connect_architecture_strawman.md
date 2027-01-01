@@ -107,6 +107,10 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   between the online peers (never fewer than three parts, and at least 16
   claims for one peer while the half has room), so sessions created on the node
   keep the other half.
+- One client address (one IPv6 `/64`) holds at most an eighth of
+  `torii.connect.ws_max_sessions` with the sessions it creates on a node, or
+  `torii.connect.ws_per_ip_max_sessions` if that is more. A creation above that
+  share gets `429`; the place returns when the session ends or expires.
 - WebSocket is the only Connect V1 client transport; WebRTC is unsupported.
 - Fresh-session retry strategy: exponential back-off with full jitter (base 5 s, max 60 s); shared constants across Swift, Android, and JS so retries remain predictable.
   Attempt zero starts at the base. Each later attempt doubles the cap up to

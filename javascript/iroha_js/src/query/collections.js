@@ -80,21 +80,27 @@ async function* paginate(execute, path, query, options) {
   for (;;) {
     throwIfAborted(signal);
     const page = await execute(path, current, options);
-    yield page;
-    if (page.nextCursor === null) return;
-    if (page.nextCursor === current.cursor) {
+    throwIfAborted(signal);
+    // The caller owns the yielded page. Keep the server's continuation separately.
+    const { nextCursor } = page;
+    if (nextCursor !== null && nextCursor === current.cursor) {
       throw new ToriiError(
         `${path} returned the cursor it was given; refusing to repeat the same page`,
         { code: "invalid_response", details: { field: "next_cursor" } },
       );
     }
-    current = current.withCursor(page.nextCursor);
+    yield page;
+    if (nextCursor === null) return;
+    current = current.withCursor(nextCursor);
   }
 }
 
-async function* pageItems(pages) {
+async function* pageItems(pages, signal) {
   for await (const page of pages) {
-    yield* page.items;
+    for (const item of page.items) {
+      throwIfAborted(signal);
+      yield item;
+    }
   }
 }
 
@@ -181,14 +187,16 @@ export class ToriiCollection {
   /**
    * Iterate pages until `nextCursor` is `null`. The query is validated before
    * the first request; abort with `options.signal` or by leaving the loop.
+   * A page that returns the cursor sent with its request fails before delivery.
+   * Editing a delivered page leaves the iterator's continuation unchanged.
    */
   pages(query, options) {
     return paginate(this.#execute, this.#path, this.#query(query), options);
   }
 
-  /** Iterate every matching item across all pages. */
+  /** Iterate matching items. Aborting stops delivery even within a buffered page. */
   iterate(query, options) {
-    return pageItems(this.pages(query, options));
+    return pageItems(this.pages(query, options), signalOf(options));
   }
 }
 

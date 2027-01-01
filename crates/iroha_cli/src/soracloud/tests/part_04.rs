@@ -40,7 +40,7 @@ macro_rules! manifest_pair_submission_service_name_case {
                 service: Some(dir.join("service_manifest.json")),
                 $($field: $value,)*
                 torii_url: Some(server.base_url.clone()),
-                api_token: None,
+                api_token_file: None,
                 timeout_secs: 5,
             }
             .run(&authority, &key_pair)
@@ -95,7 +95,7 @@ macro_rules! manifest_pair_status_service_name_case {
                 service: Some(dir.join("service_manifest.json")),
                 $($field: $value,)*
                 torii_url: Some(server.base_url.clone()),
-                api_token: None,
+                api_token_file: None,
                 timeout_secs: 5,
             }
             .run()
@@ -2723,7 +2723,6 @@ fn deploy_requires_torii_url_after_local_simulator_removal() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: None,
-        api_token: None,
         api_token_file: None,
         timeout_secs: 10,
     }
@@ -2733,6 +2732,7 @@ fn deploy_requires_torii_url_after_local_simulator_removal() {
 }
 #[test]
 fn deploy_returns_manifest_backed_service_projection() {
+    let token = token_file("token");
     let (dir, _) = service_fixture("deploy_service_projection", InitTemplate::HttpService);
     let bundle_file = prepare_http_service_bundle(&dir, "deploy");
     let key_pair = soracloud_fixture_key_pair(0x20);
@@ -2762,8 +2762,7 @@ fn deploy_returns_manifest_backed_service_projection() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: Some("token".to_owned()),
-        api_token_file: None,
+        api_token_file: Some(token.path.clone()),
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2866,7 +2865,6 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2951,7 +2949,6 @@ fn deploy_of_a_bundle_without_its_entrypoint_pins_nothing() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -3016,7 +3013,6 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -3069,7 +3065,6 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }

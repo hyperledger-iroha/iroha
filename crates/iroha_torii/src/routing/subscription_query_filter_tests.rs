@@ -588,10 +588,14 @@ async fn handle_v1_subscription_get_includes_invoice() {
             Some(invoice.clone()),
         )],
     );
-    let resp = handle_v1_subscription_get(state, subscription_id.clone())
-        .await
-        .expect("handler ok")
-        .into_response();
+    let resp = handle_v1_subscription_get(
+        state,
+        DataspaceReadVisibility::all(),
+        subscription_id.clone(),
+    )
+    .await
+    .expect("handler ok")
+    .into_response();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let json: Value = norito::json::from_slice(&body).unwrap();
     let sub_id = subscription_id.to_string();
@@ -746,9 +750,17 @@ async fn subscription_creation_checks_both_permissions_in_the_selected_domain() 
             subscription_id: "selected$unknown.universal".parse().unwrap(),
             ..request.clone()
         }).await,
-        Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            QueryExecutionFail::Conversion(reason)
-        ))) if reason == "subscription NFT domain not found"
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
+            if reason == "subscription creation requires CanRegisterNft for the NFT domain"
+    ));
+    // Without these permissions nothing tells whether a plan exists.
+    assert!(matches!(
+        create(SubscriptionCreateRequest {
+            plan_id: test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400aa"),
+            ..request.clone()
+        }).await,
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
+            if reason == "subscription creation requires CanRegisterNft for the NFT domain"
     ));
 
     // The role permits registration and changes to a different NFT only.
@@ -790,10 +802,10 @@ async fn subscription_owner_actions_recheck_direct_and_role_metadata_grants() {
         vec![(plan_id, sample_plan(ALICE_ID.clone()))],
         vec![(id.clone(), row, None)],
     );
-    let pause = |authority| {
+    let pause_id = |id, authority| {
         handle_post_v1_subscription_pause(
             state.clone(),
-            id.clone(),
+            id,
             NoritoJson(SubscriptionActionRequest {
                 authority,
                 charge_at_ms: None,
@@ -801,13 +813,17 @@ async fn subscription_owner_actions_recheck_direct_and_role_metadata_grants() {
             }),
         )
     };
-    // Alice owns the domain. Only Bob owns this subscription.
-    assert!(matches!(
-        pause(ALICE_ID.clone()).await,
-        Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            QueryExecutionFail::Conversion(reason)
-        ))) if reason == "subscription owner must match authority"
-    ));
+    let pause = |authority| pause_id(id.clone(), authority);
+    // Alice owns the domain. Only Bob owns this subscription. Alice gets the answer of a
+    // subscription that was never registered.
+    for id in [id.clone(), "missing$wonderland.universal".parse().unwrap()] {
+        assert!(matches!(
+            pause_id(id, ALICE_ID.clone()).await,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                QueryExecutionFail::Conversion(reason)
+            ))) if reason == "authority owns no subscription with this ID"
+        ));
+    }
     assert!(pause(BOB_ID.clone()).await.is_ok());
     let metadata = CanModifyNftMetadata { nft: id.clone() };
     change_subscription_grants(
@@ -1439,8 +1455,9 @@ async fn subscription_trigger_ids_must_be_distinct_and_unoccupied() {
         ),
         (other, taken, "subscription trigger ID already registered"),
     ] {
+        // The domain owner: trigger IDs are looked at only for an authority that may register.
         let req = SubscriptionCreateRequest {
-            authority: BOB_ID.clone(),
+            authority: ALICE_ID.clone(),
             subscription_id: "sub-new$wonderland.universal".parse().unwrap(),
             plan_id: plan_id.clone(),
             billing_trigger_id: Some(bill),

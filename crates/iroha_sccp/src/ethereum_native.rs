@@ -13,8 +13,15 @@
 //! Stored sets, freshness, fork bounds and checkpoints are applied by
 //! [`crate::light_client::ethereum`], which composes these checks.
 use core::fmt;
-use iroha_crypto::{ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_key};
+use iroha_crypto::{
+    EthereumBlsCommitteeKeys, ethereum_bls_pop_fast_aggregate_verify,
+    ethereum_bls_pop_validate_public_key,
+};
 use sha2::{Digest as _, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, PoisonError},
+};
 /// A 32-byte Ethereum SSZ root.
 pub type Root = [u8; 32];
 /// Ethereum mainnet sync-committee size.
@@ -700,12 +707,110 @@ impl SyncCommittee {
     ///
     /// Returns the first invalid position, or the aggregate-key error.
     pub fn validate(&self) -> Result<(), EthereumLightClientError> {
-        for (position, public_key) in self.pubkeys.iter().enumerate() {
-            ethereum_bls_pop_validate_public_key(&public_key.0)
-                .map_err(|_| EthereumLightClientError::InvalidCommitteePublicKey(position))?;
+        VALIDATED_COMMITTEES.validate(self)
+    }
+}
+/// One sync committee with its decoded keys (about 80 KiB).
+struct DecodedCommittee {
+    committee: SyncCommittee,
+    keys: EthereumBlsCommitteeKeys,
+}
+impl DecodedCommittee {
+    /// Decode all 512 keys, or return `None` when their memory cannot be reserved.
+    fn new(committee: &SyncCommittee) -> Option<Arc<Self>> {
+        #[cfg(test)]
+        COMMITTEE_DECODINGS.with(|count| count.set(count.get() + 1));
+        let keys = EthereumBlsCommitteeKeys::decode(committee.pubkeys.iter().map(|key| &key.0))?;
+        Some(Arc::new(Self {
+            committee: *committee,
+            keys,
+        }))
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static COMMITTEE_DECODINGS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+/// The most recently used decoded committees of this process.
+///
+/// Decoding 512 keys takes nearly all the time of one update's verification, and one committee
+/// signs every update of its 27-hour period. An entry answers only for the identical committee and
+/// decides as a fresh decoding does, so the cache never influences a verdict.
+struct CommitteeCache {
+    recent: Mutex<VecDeque<Arc<DecodedCommittee>>>,
+    capacity: usize,
+}
+/// Committees that verified a signature. They come from stored sets, so a submitter cannot insert
+/// one, and at most 14 periods are fresh under the 14-day weak-subjectivity bound.
+static SIGNING_COMMITTEES: CommitteeCache = CommitteeCache::new(16);
+/// Committees whose 513 keys are all valid, as updates announce them. The update is not verified
+/// at that point, so anyone can displace these; that costs one decoding.
+static VALIDATED_COMMITTEES: CommitteeCache = CommitteeCache::new(2);
+impl CommitteeCache {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            recent: Mutex::new(VecDeque::new()),
+            capacity,
         }
-        ethereum_bls_pop_validate_public_key(&self.aggregate_pubkey.0)
-            .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)
+    }
+    fn find(&self, committee: &SyncCommittee) -> Option<Arc<DecodedCommittee>> {
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        let position = recent
+            .iter()
+            .position(|entry| entry.committee == *committee)?;
+        let entry = recent.remove(position)?;
+        recent.push_back(Arc::clone(&entry));
+        Some(entry)
+    }
+    fn insert(&self, entry: &Arc<DecodedCommittee>) {
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another thread may have decoded the same committee meanwhile.
+        recent.retain(|other| other.committee != entry.committee);
+        while recent.len() >= self.capacity {
+            recent.pop_front();
+        }
+        recent.push_back(Arc::clone(entry));
+    }
+    /// Run `KeyValidate` over the keys of `committee`, decoding a committee known here once.
+    fn validate(&self, committee: &SyncCommittee) -> Result<(), EthereumLightClientError> {
+        if self.find(committee).is_some() {
+            return Ok(());
+        }
+        let decoded = DecodedCommittee::new(committee);
+        let invalid = match &decoded {
+            Some(entry) => entry.keys.first_invalid(),
+            None => committee
+                .pubkeys
+                .iter()
+                .position(|key| ethereum_bls_pop_validate_public_key(&key.0).is_err()),
+        };
+        if let Some(position) = invalid {
+            return Err(EthereumLightClientError::InvalidCommitteePublicKey(
+                position,
+            ));
+        }
+        ethereum_bls_pop_validate_public_key(&committee.aggregate_pubkey.0)
+            .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)?;
+        if let Some(entry) = &decoded {
+            self.insert(entry);
+        }
+        Ok(())
+    }
+    /// Return the decoded keys of the signing `committee`, taking them from `validated` when it
+    /// was just learned. `None` means that their memory cannot be reserved.
+    fn signing(
+        &self,
+        validated: &Self,
+        committee: &SyncCommittee,
+    ) -> Option<Arc<DecodedCommittee>> {
+        if let Some(entry) = self.find(committee) {
+            return Some(entry);
+        }
+        let entry = validated
+            .find(committee)
+            .or_else(|| DecodedCommittee::new(committee))?;
+        self.insert(&entry);
+        Some(entry)
     }
 }
 /// Official SSZ `SyncAggregate` (`Bitvector[512]` plus one BLS signature).
@@ -933,19 +1038,43 @@ impl LightClientUpdate {
         committee: &SyncCommittee,
         schedule: &ForkSchedule,
     ) -> Result<(), EthereumLightClientError> {
-        #[expect(
-            clippy::large_stack_arrays,
-            reason = "The protocol fixes 512 keys; bounded stack scratch avoids unadmitted verifier allocations"
-        )]
-        let mut selected = [[0; 48]; SYNC_COMMITTEE_SIZE];
-        let count =
-            selected_participant_public_keys(committee, self.sync_aggregate.bits(), &mut selected);
         let signing_root =
             sync_committee_signing_root(&self.attested_header, self.signature_slot, schedule)?;
-        let signature = self.sync_aggregate.signature().to_bytes();
-        ethereum_bls_pop_fast_aggregate_verify(&selected[..count], &signing_root, &signature)
-            .map_err(|_| EthereumLightClientError::InvalidSyncCommitteeSignature)
+        verify_sync_aggregate(
+            SIGNING_COMMITTEES
+                .signing(&VALIDATED_COMMITTEES, committee)
+                .as_deref(),
+            committee,
+            &self.sync_aggregate,
+            &signing_root,
+        )
+        .map_err(|_| EthereumLightClientError::InvalidSyncCommitteeSignature)
     }
+}
+/// Verify `aggregate` with the `decoded` keys of `committee`, or from its compressed keys when
+/// memory for the decoded ones was refused.
+fn verify_sync_aggregate(
+    decoded: Option<&DecodedCommittee>,
+    committee: &SyncCommittee,
+    aggregate: &SyncAggregate,
+    signing_root: &Root,
+) -> Result<(), iroha_crypto::Error> {
+    let signature = aggregate.signature().to_bytes();
+    if let Some(decoded) = decoded {
+        let bits = aggregate.bits();
+        let positions = (0..SYNC_COMMITTEE_SIZE)
+            .filter(|position| bits[position / 8] & (1_u8 << (position % 8)) != 0);
+        return decoded
+            .keys
+            .fast_aggregate_verify(positions, signing_root, &signature);
+    }
+    #[expect(
+        clippy::large_stack_arrays,
+        reason = "The protocol fixes 512 keys; stack scratch needs no memory from the allocator that refused it"
+    )]
+    let mut selected = [[0; 48]; SYNC_COMMITTEE_SIZE];
+    let count = selected_participant_public_keys(committee, aggregate.bits(), &mut selected);
+    ethereum_bls_pop_fast_aggregate_verify(&selected[..count], signing_root, &signature)
 }
 /// Compute the native Ethereum `DOMAIN_SYNC_COMMITTEE` signing root.
 ///
@@ -1661,6 +1790,144 @@ mod tests {
             bellatrix.verify_signature(&bootstrap.current_sync_committee, &wrong_fork_version),
             Err(EthereumLightClientError::InvalidSyncCommitteeSignature)
         );
+    }
+    fn decodings() -> usize {
+        COMMITTEE_DECODINGS.with(core::cell::Cell::get)
+    }
+    #[test]
+    fn one_committee_is_decoded_once_across_validation_and_signatures() {
+        let (signing, validated) = (CommitteeCache::new(2), CommitteeCache::new(1));
+        let known = committee(GENERATOR_PUBLIC_KEY);
+        let before = decodings();
+        validated.validate(&known).expect("valid keys");
+        validated.validate(&known).expect("still valid");
+        let entry = signing.signing(&validated, &known).expect("memory");
+        assert!(entry.committee == known);
+        signing.signing(&validated, &known).expect("memory");
+        assert_eq!(decodings() - before, 1, "learned, then signing");
+
+        // A committee with one invalid key is refused each time and never retained.
+        let mut broken = known;
+        broken.pubkeys[7] = BlsPublicKey::new([0xff; 48]);
+        let refused = Err(EthereumLightClientError::InvalidCommitteePublicKey(7));
+        assert_eq!(validated.validate(&broken), refused);
+        assert_eq!(validated.validate(&broken), refused);
+        broken = known;
+        broken.aggregate_pubkey = BlsPublicKey::new([0xff; 48]);
+        let refused = Err(EthereumLightClientError::InvalidCommitteeAggregatePublicKey);
+        assert_eq!(validated.validate(&broken), refused);
+        assert_eq!(validated.validate(&broken), refused);
+        assert_eq!(decodings() - before, 5);
+        validated.validate(&known).expect("the valid entry stayed");
+        assert_eq!(decodings() - before, 5);
+
+        // The bound holds and the least recently used committee leaves first.
+        for tag in [1, 2] {
+            let mut other = known;
+            other.aggregate_pubkey = BlsPublicKey::new([tag; 48]);
+            signing.signing(&validated, &other).expect("memory");
+            assert!(signing.find(&known).is_some());
+        }
+        assert_eq!(signing.recent.lock().expect("unpoisoned").len(), 2);
+        assert_eq!(decodings() - before, 7);
+    }
+    /// `SyncCommittee::validate` without retained committees: one key after the other.
+    fn validate_each_key(committee: &SyncCommittee) -> Result<(), EthereumLightClientError> {
+        for (position, public_key) in committee.pubkeys.iter().enumerate() {
+            ethereum_bls_pop_validate_public_key(&public_key.0)
+                .map_err(|_| EthereumLightClientError::InvalidCommitteePublicKey(position))?;
+        }
+        ethereum_bls_pop_validate_public_key(&committee.aggregate_pubkey.0)
+            .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)
+    }
+    #[test]
+    fn retained_committees_validate_like_separate_keys() {
+        let known = committee(GENERATOR_PUBLIC_KEY);
+        let mut negated = GENERATOR_PUBLIC_KEY;
+        negated[0] ^= 0x20;
+        let changed_flags = |flags: u8| {
+            let mut key = GENERATOR_PUBLIC_KEY;
+            key[0] = (key[0] & 0x1f) | flags;
+            key
+        };
+        let mut identity = [0; 48];
+        identity[0] = 0xc0;
+        // The point with x = 4 lies on the curve and outside the subgroup.
+        let mut outside_subgroup = [0; 48];
+        (outside_subgroup[0], outside_subgroup[47]) = (0x80, 4);
+        let mut cases = vec![known, committee(negated)];
+        for (key, first, later) in [
+            (identity, 0, 511),
+            (outside_subgroup, 511, 511),
+            (changed_flags(0x00), 17, 18),
+            (changed_flags(0xc0), 256, 400),
+            ([0xff; 48], 1, 2),
+        ] {
+            let key = BlsPublicKey::new(key);
+            let mut invalid = known;
+            invalid.pubkeys[first] = key;
+            invalid.pubkeys[later] = key;
+            cases.push(invalid);
+            // An invalid committee key is named before an invalid aggregate key.
+            invalid.aggregate_pubkey = key;
+            cases.push(invalid);
+            let mut invalid = known;
+            invalid.aggregate_pubkey = key;
+            cases.push(invalid);
+        }
+        let expected: Vec<_> = cases.iter().map(validate_each_key).collect();
+        assert_eq!(expected.iter().filter(|verdict| verdict.is_ok()).count(), 2);
+        // The second pass meets the retained committees; the smaller cache keeps replacing them.
+        for cache in [CommitteeCache::new(1), CommitteeCache::new(2)] {
+            for _ in 0..2 {
+                for (committee, expected) in cases.iter().zip(&expected) {
+                    assert_eq!(cache.validate(committee), *expected);
+                }
+            }
+        }
+    }
+    #[test]
+    fn decoded_and_compressed_committees_decide_alike() {
+        let schedule = altair_schedule();
+        let mut known = committee(GENERATOR_PUBLIC_KEY);
+        // Position 400 is outside the 342 participants, so its invalid key is never read.
+        known.pubkeys[400] = BlsPublicKey::new([0xff; 48]);
+        let update = unsigned_update(
+            2,
+            3,
+            4,
+            &committee(GENERATOR_PUBLIC_KEY),
+            FIXTURE_AGGREGATE_SIGNATURE,
+        );
+        let root = sync_committee_signing_root(&update.attested_header, 4, &schedule)
+            .expect("signing root");
+        let decoded = DecodedCommittee::new(&known).expect("memory");
+        let decide = |bits, signature, root: &Root| {
+            let aggregate = SyncAggregate::new(bits, BlsSignature::new(signature));
+            let cached = verify_sync_aggregate(Some(&decoded), &known, &aggregate, root).is_ok();
+            let direct = verify_sync_aggregate(None, &known, &aggregate, root).is_ok();
+            assert_eq!(cached, direct);
+            cached
+        };
+        let threshold = participant_bits(FINALITY_PARTICIPANT_THRESHOLD);
+        assert!(decide(threshold, FIXTURE_AGGREGATE_SIGNATURE, &root));
+        assert!(!decide(threshold, FIXTURE_AGGREGATE_SIGNATURE, &ZERO_ROOT));
+        assert!(!decide(threshold, [0xff; 96], &root));
+        assert!(!decide(
+            participant_bits(343),
+            FIXTURE_AGGREGATE_SIGNATURE,
+            &root
+        ));
+        assert!(!decide(
+            participant_bits(401),
+            FIXTURE_AGGREGATE_SIGNATURE,
+            &root
+        ));
+        assert!(!decide(
+            participant_bits(0),
+            FIXTURE_AGGREGATE_SIGNATURE,
+            &root
+        ));
     }
     #[test]
     fn signing_root_uses_previous_slot_fork_and_genesis_root() {

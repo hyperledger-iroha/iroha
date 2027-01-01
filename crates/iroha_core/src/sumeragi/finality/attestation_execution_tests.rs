@@ -123,6 +123,35 @@ fn check_joined_source(chain: &CertifiedTestChain) {
 }
 
 #[test]
+fn current_attestation_complete_walk_fits_a_bounded_stack() {
+    with_chain_at(3, check_bounded_stack);
+}
+
+// Callers reach this producer through several hundred KiB of their own frames on an ordinary
+// 2 MiB thread. The walk's certificate copies once stayed below the final proof decode, which
+// then needed 1.6 MiB by itself in an unoptimized build.
+#[inline(never)]
+fn check_bounded_stack(chain: &CertifiedTestChain) {
+    let height = chain.height();
+    let original = capture(&chain.state().view(), chain, [66; 32], status(chain)).unwrap();
+    let (state, current) = (chain.state(), status(chain));
+    let actual = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("bounded-attestation-stack".into())
+            // Fix the budget even when RUST_MIN_STACK is set.
+            .stack_size(3 * 512 * 1024)
+            .spawn_scoped(scope, move || {
+                capture_at(&state.view(), height, [66; 32], current)
+            })
+            .expect("spawn with the bounded attestation stack")
+            .join()
+            .expect("the complete walk and proof decode stay within the stack budget")
+    })
+    .unwrap();
+    same_body_except_fresh_clock(&actual, &original);
+}
+
+#[test]
 fn current_attestation_keeps_original_active_prefix_charges_and_refusals() {
     with_chain_at(10, check_active_prefix);
 }

@@ -211,8 +211,8 @@ final class KaigiInstructionsV1Tests: XCTestCase {
     let address = try AccountAddress.fromAccount(
       publicKey: Keypair(privateKeyBytes: Data(repeating: 0x41, count: 32)).publicKey, algorithm: "ed25519"
     )
-    let mainnet = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
-    let alternate = try address.toI105(networkPrefix: 42)
+    let mainnet = address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+    let alternate = address.toI105(networkPrefix: 42)
     XCTAssertNotEqual(mainnet, alternate)
     let duplicates = [
       try KaigiRelayHopV1(relayID: mainnet, hpkePublicKey: Data([1]), weight: 1),

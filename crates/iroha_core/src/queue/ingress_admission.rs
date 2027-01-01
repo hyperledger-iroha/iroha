@@ -9,13 +9,18 @@
 use super::{
     AdmissionReads, AdmissionResources, Failure, GossipAdmission, LocalRoutingPlan, Queue,
     QueuePrivacyRetirements, RoutingDecision, RoutingPlan, RoutingResolveError, SubmissionOrigin,
-    TeuBacklogPublication,
+    SubmissionSource, TeuBacklogPublication,
 };
 use crate::{
     execution_attempt::ExecutionDeferred,
-    state::{LaneAuthorityCommittee, LaneAuthorityError, LaneAuthorityRoute, State, StateView},
+    state::{
+        LaneAuthorityCommittee, LaneAuthorityError, LaneAuthorityRoute, State, StateView,
+        WorldReadOnly,
+    },
     tx::AcceptedTransaction,
 };
+use iroha_crypto::HashOf;
+use iroha_model_base::peer::PeerId;
 
 /// Why an ordered ingress admission did not start.
 ///
@@ -48,6 +53,8 @@ pub struct IngressAdmission<'op, 'state> {
         Result<LaneAuthorityCommittee, LaneAuthorityError>,
     )>,
     enqueued: bool,
+    /// Who sent the transactions that this admission takes from now on.
+    origin: SubmissionOrigin,
 }
 
 impl QueuePrivacyRetirements {
@@ -137,6 +144,7 @@ impl Queue {
                         operations,
                         authorities: Vec::new(),
                         enqueued: false,
+                        origin: SubmissionOrigin::Remote,
                     };
                     let value = admit(&mut admission);
                     Ok((value, admission.enqueued))
@@ -144,6 +152,18 @@ impl Queue {
                 .map_err(IngressAdmissionUnavailable::Routing)
             })
     }
+}
+
+/// The source that the gossip of `producer`, an authenticated peer, counts against.
+///
+/// A public network accepts sessions under any fresh identity. So only a peer that this State
+/// registers is a source of its own, and all others are the one remote source.
+pub(super) fn gossip_origin(view: &StateView<'_>, producer: Option<&PeerId>) -> SubmissionOrigin {
+    producer
+        .filter(|peer| view.world().peers().iter().any(|known| known == *peer))
+        .map_or(SubmissionOrigin::Remote, |peer| {
+            SubmissionOrigin::Peer(HashOf::new(peer))
+        })
 }
 
 impl<'state> IngressAdmission<'_, 'state> {
@@ -261,6 +281,7 @@ impl<'state> IngressAdmission<'_, 'state> {
         tx: AcceptedTransaction<'static>,
         routing_plan: RoutingPlan,
     ) -> Result<RoutingDecision, Failure> {
+        let origin = self.origin;
         let result = self.with_retirement(|queue, view, resources| {
             queue.push_in_fenced_view(
                 tx,
@@ -270,12 +291,24 @@ impl<'state> IngressAdmission<'_, 'state> {
                     view_router: None,
                 }),
                 resources,
-                SubmissionOrigin::Remote,
+                origin,
                 TeuBacklogPublication::AfterBatch,
             )
         });
         self.enqueued |= result.is_ok();
         result
+    }
+
+    /// Count what [`Self::push`] admits from now on against `source`, in the limits that apply
+    /// to each source.
+    pub fn attribute_submissions_to(&mut self, source: SubmissionSource) {
+        self.origin = source.0;
+    }
+
+    /// Count the gossip that this admission takes from now on against `peer`, the
+    /// authenticated peer that produced it, in the limits that apply to each source.
+    pub(crate) fn attribute_gossip_to(&mut self, peer: &PeerId) {
+        self.origin = gossip_origin(self.view, Some(peer));
     }
 
     /// [`Queue::admit_gossip_with_state`] for `tx` and its advertised plan.
@@ -295,6 +328,7 @@ impl<'state> IngressAdmission<'_, 'state> {
         if local.plan != *advertised {
             return GossipAdmission::PlanMismatch(local.plan);
         }
+        let origin = self.origin;
         let pushed = self.with_retirement(|queue, view, resources| {
             queue.push_in_fenced_view(
                 tx,
@@ -304,7 +338,7 @@ impl<'state> IngressAdmission<'_, 'state> {
                     gossip_frame,
                     ..resources
                 },
-                SubmissionOrigin::Remote,
+                origin,
                 TeuBacklogPublication::AfterBatch,
             )
         });

@@ -28,6 +28,9 @@ env:
   IROHA_RUST_BUILDER_IMAGE: ${{ vars.IROHA_RUST_BUILDER_IMAGE }}
   IROHA_RUNTIME_IMAGE: ${{ vars.IROHA_RUNTIME_IMAGE }}
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: [self-hosted, Linux, iroha2]

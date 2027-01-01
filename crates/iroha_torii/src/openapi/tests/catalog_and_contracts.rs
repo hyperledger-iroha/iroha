@@ -197,6 +197,63 @@ fn account_inspection_contract_is_public_bounded_and_syntax_only() {
     assert_eq!(statuses, ["recorded", "absent", "too_large"]);
 }
 
+#[cfg(feature = "app_api")]
+#[test]
+fn explorer_account_qr_contract_matches_the_rendered_json() {
+    use iroha_torii_shared::qr::ExplorerAccountQrSnapshot;
+
+    let route = route_catalog::application_api::EXPLORER_ACCOUNTS_BY_ACCOUNT_ID_QR_GET;
+    let preview = ExplorerAccountQrSnapshot::render(iroha_test_samples::ALICE_ID.id_bytes(), 0)
+        .expect("render a dev account");
+    let payload = norito::json::to_value(&preview).unwrap();
+    let fields = payload.as_object().unwrap();
+    let authored = canonical_document();
+    for document in [&authored, compiled_spec()] {
+        let operation = &document["paths"][route.path()]["get"];
+        let content = &operation["responses"]["200"]["content"];
+        assert_eq!(content.as_object().unwrap().len(), 1);
+        assert_eq!(
+            content["application/json"]["schema"]["$ref"].as_str(),
+            Some("#/components/schemas/ExplorerAccountQrSnapshot")
+        );
+        let schema = &document["components"]["schemas"]["ExplorerAccountQrSnapshot"];
+        assert_eq!(schema["additionalProperties"].as_bool(), Some(false));
+        let properties = &schema["properties"];
+        assert_eq!(properties.as_object().unwrap().len(), fields.len());
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), fields.len());
+        for (name, value) in fields {
+            let kind = if value.as_str().is_some() {
+                "string"
+            } else {
+                assert!(value.as_u64().is_some(), "{name}");
+                "integer"
+            };
+            assert_eq!(
+                properties[name.as_str()]["type"].as_str(),
+                Some(kind),
+                "{name}"
+            );
+            assert!(
+                required
+                    .iter()
+                    .any(|key| key.as_str() == Some(name.as_str()))
+            );
+        }
+        for name in ["modules", "error_correction"] {
+            assert_eq!(properties[name]["const"], payload[name]);
+        }
+        assert_eq!(properties["qr_version"]["minimum"].as_u64(), Some(5));
+        assert_eq!(properties["qr_version"]["maximum"].as_u64(), Some(10));
+        assert!((5..=10).contains(&preview.qr_version));
+        assert_eq!(properties["network_prefix"]["minimum"].as_u64(), Some(0));
+        assert_eq!(
+            properties["network_prefix"]["maximum"].as_u64(),
+            Some(u64::from(u16::MAX))
+        );
+    }
+}
+
 #[test]
 fn explorer_transaction_proof_contract_is_selective_and_dataspace_visible() {
     use iroha_torii_shared::route_catalog::{AdmissionPolicy, AuthenticationPolicy};

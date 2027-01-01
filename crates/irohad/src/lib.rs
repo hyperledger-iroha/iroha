@@ -4,7 +4,6 @@
 //! launchers can provide runtime-only adapters through [`IrohaRuntimeProviderRegistryV1`] without
 //! copying daemon startup logic or exposing provider credentials through `iroha_config`.
 mod mutation_guard;
-mod taira_cut_refusal;
 
 /// Authenticated external software signer service and broker adapters.
 #[cfg(feature = "daemon")]

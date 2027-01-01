@@ -2577,7 +2577,7 @@ pub mod torii {
     pub const TRANSACTION_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS: NonZeroUsize = nonzero!(4usize);
     /// Maximum signed transactions accepted by one HTTP batch submission.
     pub const TRANSACTION_INGRESS_MAX_BATCH_TRANSACTIONS: NonZeroUsize = nonzero!(512usize);
-    /// Maximum concurrent anonymous-ballot ingress jobs (body read, decode, admission, proof).
+    /// Maximum concurrent anonymous-ballot ingress jobs (decode, admission, proof).
     /// They never take a transaction-ingress compute permit.
     pub const ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS: NonZeroUsize = nonzero!(2usize);
     /// First-release upper bound of the configured body limit: the envelope cap `E_max`,
@@ -2796,7 +2796,7 @@ pub mod torii {
     pub const PROOF_BURST: Option<u32> = Some(DEFAULT_REQUEST_BURST);
     /// Maximum proof request payload size (bytes).
     pub const PROOF_MAX_BODY_BYTES: Bytes = Bytes(8 * 1024 * 1024); // 8 MiB
-    /// Maximum proof-bearing request bodies buffered concurrently before handler admission.
+    /// Maximum authenticated proof-bearing requests in work at once.
     pub const PROOF_BODY_MAX_INFLIGHT: NonZeroUsize = nonzero!(8usize);
     /// Absolute deadline for reading one admitted proof-bearing request body.
     pub const PROOF_BODY_READ_TIMEOUT_MS: u64 = 15_000;

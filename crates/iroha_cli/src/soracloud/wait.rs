@@ -190,13 +190,9 @@ pub struct WaitArgs {
     /// Torii base URL for authenticated status reads.
     #[arg(long, value_name = "URL")]
     torii_url: String,
-    /// Optional API token sent as `x-api-token`. Prefer --api-token-file, because
-    /// local users can read command arguments.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// Read x-api-token from a private file of at most 65536 bytes.
+    /// Read the optional `x-api-token` value from a private file of at most 65536 bytes.
     /// Supply visible ASCII without spaces and at most one final LF.
-    #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
+    #[arg(long, value_name = "PATH")]
     api_token_file: Option<PathBuf>,
     /// Total polling deadline in seconds, including all status requests (1 to 3600).
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -408,18 +404,14 @@ impl WaitArgs {
     pub(super) fn execute(self) -> Result<WaitOutput> {
         let release = ReceiptOutput::open(&self.receipt)?.load()?;
         let base = reqwest::Url::parse(&self.torii_url).wrap_err("invalid --torii-url")?;
-        with_api_token(
-            self.api_token.as_deref(),
-            self.api_token_file.as_deref(),
-            |token| {
-                Self::poll(
-                    release,
-                    &base,
-                    token,
-                    Duration::from_secs(self.timeout_secs),
-                )
-            },
-        )
+        with_api_token(self.api_token_file.as_deref(), |token| {
+            Self::poll(
+                release,
+                &base,
+                token,
+                Duration::from_secs(self.timeout_secs),
+            )
+        })
     }
 
     fn poll(

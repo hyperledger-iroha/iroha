@@ -1049,6 +1049,47 @@ fn selection_schema_folds_its_profile_and_installed_storage() {
 }
 
 #[test]
+fn unchanged_installation_preserves_both_metered_selection_encodings() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let world = World::default();
+    let mut block = world.block();
+    // Exercise equal selections with distinct backing storage.
+    *block.runtime_selection.get_mut() = baseline_selection();
+    let index = field_index().as_ref().unwrap();
+    let expected = installation(index, &block, Direction::Capture).unwrap();
+    let measure = |direction| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: usize::MAX,
+        };
+        with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits, || {
+                assert_eq!(installation(index, &block, direction).unwrap(), expected);
+                Ok(())
+            })
+        })
+        .unwrap()
+        .unwrap();
+        (
+            usize::MAX - budget.remaining_byte_visits(),
+            usize::MAX - budget.remaining_operations(),
+        )
+    };
+    let (bytes, operations) = measure(Direction::Capture);
+    assert!(bytes > 0 && operations > 0);
+    for direction in [Direction::Forward, Direction::Reverse] {
+        assert_eq!(installation(index, &block, direction).unwrap(), expected);
+        assert_eq!(measure(direction), (2 * bytes, 2 * operations));
+    }
+}
+
+#[test]
 fn ironwood_accumulator_uses_process_wide_storage_validation_cache() {
     let catalog = crate::runtime::release_catalog().unwrap();
     let mut selection = catalog.ironwood.as_ref().unwrap().selection.clone();

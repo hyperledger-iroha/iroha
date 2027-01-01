@@ -66,11 +66,7 @@ use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{
-        Arc, Barrier, LazyLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Barrier, LazyLock},
     time::Duration,
 };
 use tempfile::tempdir;
@@ -96,104 +92,6 @@ fn checked_random_keypair() -> KeyPair {
 fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
     KeyPair::try_random_with_algorithm(algorithm)
         .expect("test fixture algorithm-specific random key generation should succeed")
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn da_ingest_compute_jobs_respect_configured_parallelism() {
-    const LIMIT: usize = 2;
-    let limiter = Arc::new(tokio::sync::Semaphore::new(LIMIT));
-    let active = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let (started_tx, started_rx) = mpsc::channel();
-    let mut release_senders = Vec::with_capacity(LIMIT);
-    let mut tasks = Vec::with_capacity(LIMIT);
-    for id in 0..LIMIT {
-        let (release_tx, release_rx) = mpsc::channel();
-        release_senders.push(Some(release_tx));
-        let limiter = Arc::clone(&limiter);
-        let active = Arc::clone(&active);
-        let peak = Arc::clone(&peak);
-        let started_tx = started_tx.clone();
-        tasks.push(tokio::spawn(run_da_ingest_compute_job(
-            limiter,
-            move || {
-                let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(active_now, Ordering::SeqCst);
-                started_tx.send(id).expect("report started compute job");
-                release_rx.recv().expect("release compute job");
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok::<_, (StatusCode, String)>(id)
-            },
-        )));
-    }
-    drop(started_tx);
-    let first = started_rx
-        .recv_timeout(crate::test_utils::HANG_LIMIT)
-        .expect("first compute job should start");
-    let second = started_rx
-        .recv_timeout(crate::test_utils::HANG_LIMIT)
-        .expect("second compute job should start");
-    assert_ne!(first, second);
-    assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
-    let rejected_job_ran = Arc::new(AtomicBool::new(false));
-    let rejected_job_ran_in_worker = Arc::clone(&rejected_job_ran);
-    let err = tokio::time::timeout(
-        crate::test_utils::HANG_LIMIT,
-        run_da_ingest_compute_job(Arc::clone(&limiter), move || {
-            rejected_job_ran_in_worker.store(true, Ordering::SeqCst);
-            Ok::<_, (StatusCode, String)>(())
-        }),
-    )
-    .await
-    .expect("saturated compute admission must return promptly")
-    .expect_err("saturated compute admission must fail fast");
-    assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(err.1.contains("capacity is saturated"));
-    assert!(
-        !rejected_job_ran.load(Ordering::SeqCst),
-        "a rejected compute job must never reach a physical worker"
-    );
-    for sender in release_senders.into_iter().flatten() {
-        let _ = sender.send(());
-    }
-    for task in tasks {
-        task.await
-            .expect("compute task should join")
-            .expect("compute job should succeed");
-    }
-    assert_eq!(active.load(Ordering::SeqCst), 0);
-    assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() {
-    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
-    let (started_tx, started_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let task = tokio::spawn(run_da_ingest_compute_job(Arc::clone(&limiter), move || {
-        started_tx.send(()).expect("report started compute job");
-        release_rx.recv().expect("release physical compute job");
-        Ok::<_, (StatusCode, String)>(())
-    }));
-    started_rx
-        .recv_timeout(crate::test_utils::HANG_LIMIT)
-        .expect("physical compute job should start");
-    task.abort();
-    let join_error = task
-        .await
-        .expect_err("aborted request task should not complete normally");
-    assert!(join_error.is_cancelled());
-    assert!(
-        limiter.clone().try_acquire_owned().is_err(),
-        "request cancellation must not release capacity while physical work continues"
-    );
-    release_tx.send(()).expect("release physical compute job");
-    let permit = tokio::time::timeout(
-        crate::test_utils::HANG_LIMIT,
-        limiter.clone().acquire_owned(),
-    )
-    .await
-    .expect("physical worker should release capacity")
-    .expect("compute limiter should remain open");
-    drop(permit);
 }
 #[test]
 fn checked_fixture_ed25519_keypair_uses_fallible_seed_derivation() {
@@ -1105,6 +1003,15 @@ fn manifest_response_rejects_corrupt_pdp_commitment_sidecar() {
     .expect_err("corrupt PDP commitment should fail manifest response");
     let response = axum::response::IntoResponse::into_response(err);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+#[test]
+fn da_manifest_response_reports_a_ticket_without_a_manifest() {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x5A; 32]);
+    let error = da_manifest_response(dir.path(), &ticket, ResponseFormat::Json)
+        .expect_err("an unknown ticket has no manifest");
+    let response = axum::response::IntoResponse::into_response(error);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 #[test]
 fn manifest_response_rejects_pdp_commitment_manifest_digest_mismatch() {

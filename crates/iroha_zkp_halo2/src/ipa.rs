@@ -705,6 +705,81 @@ pub fn derive_ipa_verifier_witness<B: IpaBackend>(
         proof_b_final: proof.b_final,
     })
 }
+/// Check one IPA proof without folding the generator vectors round by round.
+///
+/// Round `j` replaces `g` by `g_L^{x_j^{-1}} * g_R^{x_j}` and `h` by the same
+/// fold with the exponents exchanged. The last generators are therefore
+/// `g_f = prod_i g_i^{s_i}` and `h_f = prod_i h_i^{1/s_i}`, where `s_i` takes
+/// `x_j` for a set index bit and `x_j^{-1}` for a clear one, the first round
+/// being the most significant bit. Collecting every fixed generator turns the
+/// final equality of [`derive_ipa_verifier_accumulation`] into one public MSM
+/// over `g`, one over `h` and `2 log2(n) + 1` scalar multiplications, where the
+/// folds take `4 (n - 1)`. Both forms state the same group equation, so they
+/// accept exactly the same proofs.
+///
+/// The caller must have already absorbed the polynomial-opening statement into
+/// `transcript`, which advances exactly as in [`derive_ipa_verifier_witness`].
+///
+/// # Errors
+///
+/// Returns an error if the dimensions or the proof shape are invalid, a round
+/// challenge is zero, or the proof does not satisfy the verifier equation.
+pub(crate) fn verify_ipa_equation<B: IpaBackend>(
+    params: &Params<B>,
+    transcript: &mut Transcript,
+    b: &[B::Scalar],
+    p_g: B::Group,
+    t: B::Scalar,
+    proof: &IpaProof<B>,
+) -> Result<(), Error> {
+    let n = params.n();
+    if b.len() != n {
+        return Err(Error::DimensionMismatch {
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    let rounds = derive_ipa_verifier_transcript_projection::<B>(n, transcript, proof)?.rounds;
+    let mut weights = Vec::with_capacity(n);
+    weights.push(B::Scalar::one());
+    for round in rounds.iter().rev() {
+        for index in 0..weights.len() {
+            let weight = weights[index];
+            weights[index] = weight.mul(round.challenge_inverse);
+            weights.push(weight.mul(round.challenge));
+        }
+    }
+    // Field work only: refuse a wrong folded evaluation vector before any group operation.
+    if inner_product::<B>(b, &weights) != proof.b_final {
+        return Err(Error::VerificationFailed);
+    }
+    let g_scalars: Vec<_> = weights
+        .iter()
+        .map(|weight| proof.a_final.mul(*weight))
+        .collect();
+    // Complementing every index bit inverts the weight.
+    let h_scalars: Vec<_> = weights
+        .iter()
+        .rev()
+        .zip(b)
+        .map(|(inverse, value)| proof.b_final.mul(*inverse).sub(*value))
+        .collect();
+    let fixed = commit_vec::<B>(params.g(), &g_scalars)?
+        .mul(commit_vec::<B>(params.h(), &h_scalars)?)
+        .mul(params.u().pow(proof.a_final.mul(proof.b_final).sub(t)));
+    // The prover chooses these points, including the identity, so they stay outside the MSMs.
+    let mut submitted = p_g;
+    for ((&l, &r), round) in proof.l_vec.iter().zip(&proof.r_vec).zip(&rounds) {
+        let square = round.challenge.mul(round.challenge);
+        let inverse_square = round.challenge_inverse.mul(round.challenge_inverse);
+        submitted = submitted.mul(l.pow(square)).mul(r.pow(inverse_square));
+    }
+    if submitted == fixed {
+        Ok(())
+    } else {
+        Err(Error::VerificationFailed)
+    }
+}
 /// Validate a supplied recursive-verifier IPA witness against the native verifier.
 ///
 /// The caller must have already absorbed the polynomial-opening statement into `transcript`. This
@@ -889,11 +964,6 @@ impl<B: IpaBackend> IpaVerifier<B> {
                 actual: proof.rounds(),
             });
         }
-        let witness = derive_ipa_verifier_witness::<B>(params, transcript, b, p_g, t, proof)?;
-        if witness.accumulation.final_q == witness.accumulation.expected_term {
-            Ok(())
-        } else {
-            Err(Error::VerificationFailed)
-        }
+        verify_ipa_equation::<B>(params, transcript, b, p_g, t, proof)
     }
 }

@@ -333,11 +333,11 @@ fn bounded_outcome_cumulative_decoder_refusal_can_succeed_on_identical_retry() {
     // Measure the exact target and one authenticated successor. This budget can
     // advance each retry by at least one height without funding the entire cold walk.
     chain.kura().history_checkpoints().clear();
-    // The full carrier can authenticate this empty successor without asserting an outcome
-    // for our target identity. Its checkpoint seeds the measured two-frame descent.
+    // Reading height four also retains its authenticated parent identity at
+    // three. Seed that identity for the measured two-frame descent to two.
     state
         .read_executed_carrier_from_checkpoints(
-            NonZeroUsize::new(3).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
             WORK,
             BYTES,
             &generous(),

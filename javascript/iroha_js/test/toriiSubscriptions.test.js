@@ -385,3 +385,29 @@ test("getSubscription returns null on 404", async () => {
   const result = await client.getSubscription("sub-404$subscriptions");
   assert.equal(result, null);
 });
+
+test("getSubscription is signed only with canonicalAuth", async () => {
+  const requests = [];
+  const fetchImpl = async (input, init) => {
+    requests.push({ path: asUrl(input).pathname, headers: init.headers });
+    return createResponse({ status: 404 });
+  };
+  const anonymous = new ToriiClient(BASE_URL, { fetchImpl });
+  await anonymous.getSubscription("sub-1$subscriptions");
+  await anonymous.getSubscription("sub-1$subscriptions", MUTATION_OPTIONS);
+  const configured = new ToriiClient(BASE_URL, {
+    fetchImpl,
+    canonicalRequestAuth: CANONICAL_AUTH,
+  });
+  await configured.getSubscription("sub-1$subscriptions");
+  await configured.getSubscription("sub-1$subscriptions", { canonicalAuth: null });
+  assert.deepEqual(
+    requests.map(({ headers }) => typeof headers["X-Iroha-Signature"]),
+    ["undefined", "string", "string", "undefined"],
+  );
+  assert.ok(requests.every(({ path }) => path === "/v1/subscriptions/sub-1%24subscriptions"));
+  await assert.rejects(
+    () => anonymous.getSubscription("sub-1$subscriptions", { authority: SAMPLE_ACCOUNT_ID }),
+    /getSubscription options/,
+  );
+});

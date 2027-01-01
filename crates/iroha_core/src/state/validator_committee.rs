@@ -625,14 +625,6 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         }
         let schedule = &commitment.schedule;
         let current = &schedule.current;
-        // A test can name the committee that it signed A with. No release contains this.
-        #[cfg(any(test, feature = "iroha-core-tests"))]
-        {
-            use iroha_data_model::sumeragi_finality::taira_history::TairaHistoryV1;
-            let held = self.graph.take();
-            self.graph =
-                held.map(|held| TairaHistoryV1::test_window_before_archived(held, commitment));
-        }
         self.graph = Some(
             self.graph
                 .take()

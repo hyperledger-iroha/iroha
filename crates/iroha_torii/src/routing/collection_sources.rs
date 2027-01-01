@@ -15,6 +15,9 @@ mod account_permissions_tests;
 #[cfg(test)]
 mod adopted_history_tests;
 
+#[cfg(test)]
+mod indexed_events_tests;
+
 mod account_aliases;
 #[cfg(test)]
 mod account_aliases_tests;
@@ -826,7 +829,7 @@ fn read_prepared_collection_source(
                 after.as_ref().filter(|_| !query.include_total),
                 scan.is_some_and(|scan| scan.descending),
             )
-            .map(|(id, _)| {
+            .map(|(id, stored)| {
                 let after_cursor = entry_after_cursor(
                     id,
                     after.as_ref(),
@@ -835,17 +838,23 @@ fn read_prepared_collection_source(
                 if !visibility.allows_asset_definition(world_ref, id) {
                     return Ok((after_cursor, None));
                 }
-                let Some(definition) = world_ref.asset_definition(id).ok() else {
-                    return Ok((after_cursor, None));
-                };
-                let binding =
-                    asset_definition_alias_binding_for(world_ref, definition.id(), now_ms);
-                asset_definition_to_json_value(
-                    &definition,
-                    binding.as_ref(),
-                    asset_definition_dataspace_for_read(world_ref, definition.id())?,
+                source_filtered_row(
+                    prepared,
+                    || asset_definition_row_prefix(stored, limits.bytes),
+                    || {
+                        let definition = world_ref.asset_definition(id).map_err(|error| {
+                            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                                error.into(),
+                            ))
+                        })?;
+                        asset_definition_to_json_value(
+                            &definition,
+                            asset_definition_alias_binding_for(world_ref, id, now_ms).as_ref(),
+                            asset_definition_dataspace_for_read(world_ref, id)?,
+                        )
+                        .and_then(object_row_from_value)
+                    },
                 )
-                .and_then(object_row_from_value)
                 .map(|row| (after_cursor, Some(row)))
             });
             let mut failure = None;
@@ -920,24 +929,37 @@ fn read_prepared_collection_source(
                 scan.is_some_and(|scan| scan.descending),
             )
             .map(|(id, value)| {
-                (
+                Ok((
                     entry_after_cursor(
                         id,
                         after.as_ref(),
                         scan.is_some_and(|scan| scan.descending),
                     ),
-                    visibility.allows_rwa(&world, id).then(|| {
-                        dto_row(&crate::explorer::ExplorerRwaDto::from_entry(
-                            &(iroha_data_model::rwa::RwaEntry::new(id, value)),
-                        ))
-                    }),
-                )
+                    visibility
+                        .allows_rwa(&world, id)
+                        .then(|| {
+                            let entry = iroha_data_model::rwa::RwaEntry::new(id, value);
+                            let dto = crate::explorer::ExplorerRwaDto::from_entry(&entry);
+                            source_filtered_row(
+                                prepared,
+                                || rwa_row_prefix(&dto, limits.bytes),
+                                || Ok(dto_row(&dto)),
+                            )
+                        })
+                        .transpose()?,
+                ))
             });
-            if scan.is_some() {
+            let mut failure = None;
+            let rows = until_error(rows, &mut failure);
+            let page = if scan.is_some() {
                 prepared.execute_ordered(rows, limits)
             } else {
                 prepared.execute_entries(rows.map(|(_, row)| row), limits)
+            };
+            if let Some(error) = failure {
+                return Err(error);
             }
+            page
         }
         CollectionTarget::AccountAssets(account_literal) => {
             let (account, _) = parse_account_path_segment_with_state(
@@ -1073,7 +1095,9 @@ fn read_prepared_collection_source(
                 Some(&account),
                 allowed.as_ref(),
                 visibility,
-                |tx, position, block| Some(transaction_row(tx, position, block)),
+                |tx, position, block_hash| {
+                    Some(filtered_transaction_row(prepared, tx, position, block_hash))
+                },
             );
         }
         CollectionTarget::Transactions => {
@@ -1090,7 +1114,9 @@ fn read_prepared_collection_source(
                 None,
                 allowed.as_ref(),
                 visibility,
-                |tx, position, block| Some(transaction_row(tx, position, block)),
+                |tx, position, block_hash| {
+                    Some(filtered_transaction_row(prepared, tx, position, block_hash))
+                },
             );
         }
         CollectionTarget::Roles | CollectionTarget::AccountRoles(_) => {
@@ -1185,7 +1211,14 @@ fn read_prepared_collection_source(
             )
             .map_while(|(id, nft)| {
                 let row = if visibility.allows_nft(&world, id) {
-                    subscription_collection_row(&world, id, &nft.owned_by, &nft.content)
+                    subscription_collection_row(
+                        prepared,
+                        &world,
+                        visibility,
+                        id,
+                        &nft.owned_by,
+                        &nft.content,
+                    )
                 } else {
                     Ok(None)
                 };
@@ -1275,7 +1308,7 @@ fn read_prepared_collection_source(
                 None,
                 None,
                 visibility,
-                |tx, position, _| contract_activity_row(tx, position),
+                |tx, position, _| contract_activity_row(prepared, tx, position),
             );
         }
         CollectionTarget::ContractEvents => {
@@ -1301,12 +1334,11 @@ fn read_prepared_collection_source(
                     descending,
                 )
                 .map(|(id, record)| {
-                    bond_record_row(record).map(|row| {
-                        (
-                            entry_after_cursor(id, after.as_ref(), descending),
-                            Some(row),
-                        )
-                    })
+                    let row = visibility
+                        .allows_asset_definition(&world, id)
+                        .then(|| bond_record_row(record))
+                        .transpose()?;
+                    Ok((entry_after_cursor(id, after.as_ref(), descending), row))
                 }),
                 &mut failure,
             );
@@ -1329,6 +1361,8 @@ fn read_prepared_collection_source(
                 ))
             })?;
             let world = state.world_view();
+            // An entitlement names a holder of the bond, so the rule of `AssetHolders` applies.
+            let readable = visibility.in_world(&world);
             let scan = prepared.ordered_scan();
             let after = cursor_key(scan.and_then(|scan| scan.after), |id| {
                 parse_bond_entitlement_id(&bond, id)
@@ -1347,7 +1381,9 @@ fn read_prepared_collection_source(
             let rows = entries.map(|(id, entitlement)| {
                 (
                     entry_after_cursor(id, after.as_ref(), descending),
-                    Some(bond_entitlement_row(entitlement)),
+                    readable
+                        .allows_account(&id.holder)
+                        .then(|| bond_entitlement_row(entitlement)),
                 )
             });
             if scan.is_some() {
@@ -1375,9 +1411,13 @@ fn read_prepared_collection_source(
                         after.as_ref(),
                         scan.is_some_and(|scan| scan.descending),
                     ),
-                    Some(repo_agreement_projection_to_query_row(
-                        &RepoAgreementProjection::from_agreement(agreement),
-                    )),
+                    visibility
+                        .allows_repo_agreement(&world, agreement)
+                        .then(|| {
+                            repo_agreement_projection_to_query_row(
+                                &RepoAgreementProjection::from_agreement(agreement),
+                            )
+                        }),
                 )
             });
             if scan.is_some() {
@@ -1540,11 +1580,7 @@ fn account_subrow_page(
         transaction_history_byte_limit(work),
         |height| completed_block = Some(height),
         |entrypoint, result, position, block| {
-            let transaction = BorrowedNetworkTransaction {
-                entrypoint,
-                entrypoint_hash: entrypoint.hash(),
-                result,
-            };
+            let transaction = BorrowedNetworkTransaction::new(entrypoint, result);
             if scanned >= work {
                 scan_budget_spent = true;
                 return ControlFlow::Break(());
@@ -1733,6 +1769,56 @@ pub fn account_history_rows_between(
     Ok(rows)
 }
 
+/// A complete index contains at most the admitted event scan limit. Each entry
+/// is one emission, in ascending (block, output, emission) order. Seek the
+/// exclusive cursor before evaluating the current reader's visibility.
+fn indexed_contract_emission_page(
+    prepared: &collections::Prepared<'_>,
+    projections: &[ContractEventProjection],
+    lowest: u64,
+    first: u64,
+    mut visible: impl FnMut(&ContractEventProjection) -> bool,
+) -> Result<RowPage> {
+    let coordinate =
+        |row: &ContractEventProjection| (row.block_height, row.output_index, row.emission_index);
+    let after = prepared.resume_subrow_position();
+    let end = projections.partition_point(|row| {
+        row.block_height <= first && after.is_none_or(|cursor| coordinate(row) < cursor)
+    });
+    let mut items = Vec::new();
+    let mut last_visible = None;
+    for projection in projections[..end].iter().rev() {
+        if projection.block_height < lowest {
+            break;
+        }
+        if !visible(projection) {
+            continue;
+        }
+        if let Some(row) = matching_contract_emission(prepared, projection) {
+            if items.len() == prepared.limit() {
+                // Keep the lookahead row for the next page. Never put an
+                // unauthorized coordinate in a public continuation.
+                return prepared
+                    .subrow_page(items, last_visible)
+                    .map_err(Into::into);
+            }
+            items.push(row);
+        }
+        last_visible = Some(coordinate(projection));
+    }
+    prepared.subrow_page(items, None).map_err(Into::into)
+}
+
+fn matching_contract_emission(
+    prepared: &collections::Prepared<'_>,
+    projection: &ContractEventProjection,
+) -> Option<Map> {
+    let Value::Object(row) = contract_event_projection_to_json_value(projection) else {
+        unreachable!("native event projection is an object")
+    };
+    prepared.matches(&row).then_some(row)
+}
+
 /// Page the canonical emission coordinates, including Pipeline and Time roots.
 /// The exclusive cursor retains the tail of every multi-emission output. All
 /// examined output/event coordinates spend the page's work budget, including
@@ -1744,7 +1830,8 @@ fn contract_emission_page(
 ) -> Result<RowPage> {
     let after = prepared.resume_subrow_position();
     let (lowest, highest) = prepared.height_range();
-    let tip = u64::try_from(state.committed_height()).map_err(|_| history_capacity_error())?;
+    let committed = state.committed_height();
+    let tip = u64::try_from(committed).map_err(|_| history_capacity_error())?;
     let Some(anchor) = state.committed_block_hash_at_height(tip) else {
         if tip == 0 {
             return prepared.subrow_page(Vec::new(), None).map_err(Into::into);
@@ -1756,11 +1843,33 @@ fn contract_emission_page(
     let first = highest
         .min(tip)
         .min(after.map_or(u64::MAX, |position| position.0));
-    let lowest = lowest.max(history_start_height(state));
+    let floor = history_start_height(state);
+    let lowest = lowest.max(floor);
     if first < lowest {
         return prepared.subrow_page(Vec::new(), None).map_err(Into::into);
     }
     require_history_anchor(state, tip, anchor)?;
+    // An events page must never trigger a full index build. Without a matching
+    // published snapshot the bounded, newest-first carrier walk remains available.
+    if let Some(index) = cached_contract_event_index(state)?
+        && index.cache_key.committed_height == committed
+        && u64::try_from(index.cache_key.first_readable) == Ok(floor)
+        && index.cache_key.tip_block_hash.as_deref() == Some(anchor.to_string().as_str())
+    {
+        let _owner = HistoryProducerOwner::current()?;
+        let reads = HistoryVisibilityReads::new(Arc::clone(state));
+        let page = indexed_contract_emission_page(prepared, &index.items, lowest, first, |row| {
+            reads.allows_contract_event(visibility, row)
+        });
+        reads.finish()?;
+        require_history_anchor(state, tip, anchor)?;
+        if index.cache_key.first_readable != state.kura().first_readable_height().get() {
+            return Err(conversion_error(
+                "native event history boundary changed".into(),
+            ));
+        }
+        return page;
+    }
     let mut budget = HistoryReadBudget::new();
     let work = app_query_limits().max_fetch_size;
     let mut examined = 0u64;
@@ -1825,11 +1934,7 @@ fn contract_emission_page(
                     emission,
                     fee_payment.clone(),
                 )?;
-                let Value::Object(row) = contract_event_projection_to_json_value(&projection)
-                else {
-                    unreachable!("native event projection is an object")
-                };
-                if prepared.matches(&row) {
+                if let Some(row) = matching_contract_emission(prepared, &projection) {
                     if items.len() == prepared.limit() {
                         stopped = true;
                         break 'history;
@@ -1869,8 +1974,8 @@ fn transaction_page(
     project: impl Fn(
         &BorrowedNetworkTransaction<'_>,
         iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition,
-        &iroha_data_model::block::SignedBlock,
-    ) -> Option<Map>,
+        &str,
+    ) -> Option<SourceRow>,
 ) -> Result<CollectionSourcePage> {
     let resume = prepared
         .resume_position()
@@ -1910,6 +2015,8 @@ fn transaction_page(
     let mut last_visible = None;
     let work = app_query_limits().max_fetch_size;
     let mut completed_block = None;
+    // Every row of one block carries the same hash text.
+    let mut block_hash: Option<(u64, String)> = None;
     // Account, transaction and activity rows need only the authenticated input,
     // output and block hash. Building proofs for every discarded row can exhaust
     // the request before even a single matching row is reached.
@@ -1927,11 +2034,7 @@ fn transaction_page(
             {
                 return ControlFlow::Continue(());
             }
-            let transaction = BorrowedNetworkTransaction {
-                entrypoint,
-                entrypoint_hash: entrypoint.hash(),
-                result,
-            };
+            let transaction = BorrowedNetworkTransaction::new(entrypoint, result);
             if subject
                 .is_some_and(|account| !tx_matches_account_history_subject(&transaction, account))
                 || allowed
@@ -1940,17 +2043,27 @@ fn transaction_page(
             {
                 return ControlFlow::Continue(());
             }
-            let Some(row) = project(&transaction, position, block) else {
-                return ControlFlow::Continue(());
+            if block_hash
+                .as_ref()
+                .is_none_or(|(height, _)| *height != position.height())
+            {
+                block_hash = Some((position.height(), block.hash().to_string()));
+            }
+            let (_, block_hash) = block_hash.as_ref().expect("set for this block above");
+            let row = match project(&transaction, position, block_hash) {
+                None => return ControlFlow::Continue(()),
+                Some(SourceRow::Complete(row)) if prepared.matches(&row) => row,
+                Some(SourceRow::Complete(_) | SourceRow::Rejected) => {
+                    // A visible row that the filter refuses still moves the cursor.
+                    last_visible = Some(position);
+                    return ControlFlow::Continue(());
+                }
             };
-            let matches = prepared.matches(&row);
-            if matches && items.len() == limit {
+            if items.len() == limit {
                 return ControlFlow::Break(());
             }
             last_visible = Some(position);
-            if matches {
-                items.push(row);
-            }
+            items.push(row);
             ControlFlow::Continue(())
         },
     );
@@ -2001,37 +2114,78 @@ fn transaction_page(
 }
 
 /// Project one committed contract call without constructing a history-wide index.
+/// Its payload and fee are copied only if the call's cheap fields can pass the filter.
 fn contract_activity_row(
+    prepared: &collections::Prepared<'_>,
     transaction: &impl HistoryTransaction,
     position: iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition,
-) -> Option<Map> {
+) -> Option<SourceRow> {
+    let invocation = contract_invocation(transaction)?;
+    let base = project_tx(transaction);
+    let mut row = Map::new();
+    row.insert("block_height".into(), Value::from(position.height()));
+    row.insert("block_index".into(), Value::from(position.block_index()));
+    row.insert("result_ok".into(), Value::from(base.result_ok));
+    if let Some(timestamp_ms) = base.timestamp_ms {
+        row.insert("timestamp_ms".into(), Value::from(timestamp_ms));
+    }
+    if let Some(authority) = base.authority {
+        row.insert("authority".into(), Value::from(authority));
+    }
+    row.insert(
+        "contract_address".into(),
+        Value::from(invocation.contract_address.to_string()),
+    );
+    row.insert(
+        "contract_entrypoint".into(),
+        Value::from(invocation.entrypoint.clone()),
+    );
+    if prepared.rejects_prefix(&row) {
+        return Some(SourceRow::Rejected);
+    }
     let projection = contract_activity_projection_from_tx(transaction)?;
-    let Value::Object(mut row) = contract_activity_projections_to_json(&[projection]).pop()? else {
+    let Value::Object(complete) = contract_activity_projections_to_json(&[projection]).pop()?
+    else {
         return None;
     };
-    row.insert("block_height".into(), Value::from(position.height()));
-    row.insert("block_index".into(), Value::from(position.block_index()));
-    Some(row)
+    row.extend(complete);
+    Some(SourceRow::Complete(row))
 }
 
-/// The row of one committed transaction (`specs/torii/collection_queries.md`).
-fn transaction_row(
+/// One scanned source row.
+enum SourceRow {
+    /// Its cheap fields already fail the filter, so the rest was not built.
+    Rejected,
+    /// Every field is present; the filter still has to be applied.
+    Complete(Map),
+}
+
+/// The row of one committed transaction, or its refusal by the fields that cost little.
+fn filtered_transaction_row(
+    prepared: &collections::Prepared<'_>,
     transaction: &impl HistoryTransaction,
     position: iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition,
-    block: &iroha_data_model::block::SignedBlock,
+    block_hash: &str,
+) -> SourceRow {
+    let mut row = transaction_row_prefix(transaction, position, block_hash);
+    if prepared.rejects_prefix(&row) {
+        return SourceRow::Rejected;
+    }
+    complete_transaction_row(&mut row, transaction);
+    SourceRow::Complete(row)
+}
+
+/// The fields of a transaction row that need neither hashing nor its instructions.
+fn transaction_row_prefix(
+    transaction: &impl HistoryTransaction,
+    position: iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition,
+    block_hash: &str,
 ) -> Map {
     let projection = project_tx(transaction);
-    let assets = tx_collect_asset_ids(transaction);
-    let strings =
-        |values: BTreeSet<String>| Value::Array(values.into_iter().map(Value::from).collect());
     let mut row = Map::new();
-    row.insert(
-        "entrypoint_hash".into(),
-        Value::from(projection.entrypoint_hash),
-    );
     row.insert("block_height".into(), Value::from(position.height()));
     row.insert("block_index".into(), Value::from(position.block_index()));
-    row.insert("block_hash".into(), Value::from(block.hash().to_string()));
+    row.insert("block_hash".into(), Value::from(block_hash));
     row.insert(
         "authority".into(),
         projection.authority.map_or(Value::Null, Value::from),
@@ -2045,6 +2199,18 @@ fn transaction_row(
         Value::from(projection.entrypoint_kind),
     );
     row.insert("result_ok".into(), Value::from(projection.result_ok));
+    row
+}
+
+/// Add the remaining fields of a transaction row (`specs/torii/collection_queries.md`).
+fn complete_transaction_row(row: &mut Map, transaction: &impl HistoryTransaction) {
+    let assets = tx_collect_asset_ids(transaction);
+    let strings =
+        |values: BTreeSet<String>| Value::Array(values.into_iter().map(Value::from).collect());
+    row.insert(
+        "entrypoint_hash".into(),
+        Value::from(transaction.entrypoint_hash().to_string()),
+    );
     row.insert(
         "asset_ids".into(),
         strings(assets.iter().map(ToString::to_string).collect()),
@@ -2063,7 +2229,6 @@ fn transaction_row(
         _ => Value::Object(Map::new()),
     };
     row.insert("metadata".into(), metadata);
-    row
 }
 
 /// Execute locally and apply `select`, for collections served without fan-out.
@@ -2285,9 +2450,41 @@ fn nft_row(
         .map_err(Into::into)
 }
 
+/// The fields of an asset-definition row that need neither its metadata nor another table.
+fn asset_definition_row_prefix(
+    definition: &iroha_data_model::asset::definition::AssetDefinition,
+    bytes: collections::memory::BytePolicy,
+) -> std::result::Result<Map, CollectionError> {
+    bytes.row_fields([
+        ("id", definition.id()),
+        ("name", definition.name()),
+        ("owned_by", definition.owned_by()),
+        ("owning_domain", definition.owning_domain()),
+    ])
+}
+
+/// The fields of a real-world-asset row that need neither its metadata nor its parents.
+fn rwa_row_prefix(
+    dto: &crate::explorer::ExplorerRwaDto<'_>,
+    bytes: collections::memory::BytePolicy,
+) -> std::result::Result<Map, CollectionError> {
+    bytes.row_fields([
+        ("id", &dto.id),
+        ("owned_by", dto.owned_by),
+        ("quantity", dto.quantity),
+        ("primary_reference", &dto.primary_reference),
+        ("status", &dto.status),
+        ("is_frozen", &dto.is_frozen),
+    ])
+}
+
 /// Flatten subscription state into the common collection row contract.
+///
+/// The invoice and the plan are read only for a subscription whose own state can pass the filter.
 fn subscription_collection_row(
+    prepared: &collections::Prepared<'_>,
     world: &impl WorldReadOnly,
+    visibility: &DataspaceReadVisibility,
     id: &NftId,
     owner: &AccountId,
     metadata: &Metadata,
@@ -2295,13 +2492,6 @@ fn subscription_collection_row(
     let Some(subscription) = subscription_state_from_metadata(metadata)? else {
         return Ok(None);
     };
-    let invoice = subscription_invoice_from_metadata(metadata)?;
-    let plan = world
-        .asset_definitions()
-        .get(&subscription.plan_id)
-        .map(|definition| subscription_plan_from_metadata(definition.metadata()))
-        .transpose()?
-        .flatten();
     let mut row = dto_row(&subscription);
     row.insert("id".into(), Value::from(id.to_string()));
     row.insert("owned_by".into(), Value::from(owner.to_string()));
@@ -2315,6 +2505,11 @@ fn subscription_collection_row(
             SubscriptionStatus::Suspended => "suspended",
         }),
     );
+    if prepared.rejects_prefix(&row) {
+        return Ok(Some(row));
+    }
+    let invoice = subscription_invoice_from_metadata(metadata)?;
+    let plan = visible_subscription_plan(world, visibility, &subscription.plan_id)?;
     row.insert(
         "invoice".into(),
         norito::json::to_value(&invoice)
@@ -2623,6 +2818,247 @@ mod tests {
             actual.get("metadata"),
             Some(&crate::explorer::metadata_to_json(&nft.content))
         );
+    }
+
+    /// A prefix may refuse a row, so its fields must have the values of the complete row.
+    fn assert_is_prefix(prefix: &Map, complete: &Map) {
+        assert!(!prefix.is_empty() && prefix.len() < complete.len());
+        for (name, value) in prefix {
+            assert_eq!(complete.get(name), Some(value), "{name}");
+        }
+    }
+
+    #[test]
+    fn asset_and_rwa_prefixes_carry_the_values_of_the_complete_row() {
+        let owner = authority(0xC3);
+        let home = domain_id("vault");
+        let bytes = collections::memory::BytePolicy::canonical();
+        for domain in [None, Some(home.clone())] {
+            let definition = dm::AssetDefinition::numeric(
+                AssetDefinitionId::derive_from_components(home.clone(), "gold".parse().unwrap()),
+                "Gold",
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                domain,
+            )
+            .build(&owner);
+            let complete = asset_definition_to_json_value(&definition, None, None)
+                .and_then(object_row_from_value)
+                .unwrap();
+            let prefix = asset_definition_row_prefix(&definition, bytes).unwrap();
+            assert_is_prefix(&prefix, &complete);
+        }
+        let id = iroha_data_model::rwa::RwaId::generated(
+            home,
+            iroha_crypto::Hash::prehashed([0x31; 32]),
+        );
+        for status in [None, Some("pledged".parse().unwrap())] {
+            let value = iroha_data_model::common::Owned::new(iroha_data_model::rwa::RwaData {
+                quantity: Quantity::from(7_u32),
+                spec: iroha_primitives::numeric::NumericSpec::default(),
+                primary_reference: "certificate".to_owned(),
+                status,
+                metadata: Metadata::default(),
+                parents: Vec::new(),
+                controls: iroha_data_model::rwa::RwaControlPolicy::default(),
+                owned_by: owner.clone(),
+                is_frozen: true,
+                held_quantity: Quantity::from(2_u32),
+            });
+            let entry = iroha_data_model::rwa::RwaEntry::new(&id, &value);
+            let dto = crate::explorer::ExplorerRwaDto::from_entry(&entry);
+            assert_is_prefix(&rwa_row_prefix(&dto, bytes).unwrap(), &dto_row(&dto));
+        }
+    }
+
+    /// A committed transaction that counts how often its hash is requested.
+    struct CountedTransaction<'a> {
+        transaction: BorrowedNetworkTransaction<'a>,
+        hashed: std::cell::Cell<usize>,
+    }
+
+    impl HistoryTransaction for CountedTransaction<'_> {
+        fn entrypoint(&self) -> &TransactionEntrypoint {
+            self.transaction.entrypoint()
+        }
+        fn entrypoint_hash(&self) -> &HashOf<TransactionEntrypoint> {
+            self.hashed.set(self.hashed.get() + 1);
+            self.transaction.entrypoint_hash()
+        }
+        fn result(&self) -> iroha_data_model::block::execution_output::TransactionResultRef<'_> {
+            self.transaction.result()
+        }
+    }
+
+    #[test]
+    fn a_refused_transaction_row_is_neither_hashed_nor_completed() {
+        use iroha_data_model::{
+            smart_contract::ContractAddress,
+            transaction::{
+                FeePaymentIntent, TransactionBuilder, TransactionResult,
+                executable::ContractInvocation,
+            },
+        };
+        use iroha_torii_shared::list_query::FilterExpr;
+        let key = checked_routing_fixture_keypair(0xC4, Algorithm::Ed25519, "history signer");
+        let signer = dm::AccountId::new(key.public_key().clone());
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"collection row fixture")),
+        );
+        let contract_address = ContractAddress::derive(
+            &network,
+            &signer,
+            1,
+            iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract address");
+        let entrypoint = TransactionEntrypoint::External(
+            TransactionBuilder::new(
+                network,
+                signer.clone(),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_executable(Executable::ContractCall(ContractInvocation {
+                contract_address,
+                expected_code_hash: iroha_crypto::Hash::new(b"contract code"),
+                entrypoint: "swap".to_owned(),
+                arguments: None,
+            }))
+            .sign(key.private_key()),
+        );
+        let result = TransactionResult::new(Ok(Vec::new()));
+        let transaction = CountedTransaction {
+            transaction: BorrowedNetworkTransaction::new(&entrypoint, (&result).into()),
+            hashed: std::cell::Cell::new(0),
+        };
+        let position =
+            iroha_core::smartcontracts::isi::tx::TransactionHistoryPosition::new(9, 2).unwrap();
+        let limits = collection_limits();
+        // Run `row` for a filter and count the hashes that it takes.
+        let run = |target: &CollectionTarget,
+                   filter: Option<FilterExpr>,
+                   row: &dyn Fn(&collections::Prepared<'_>) -> SourceRow| {
+            let query = ListQuery {
+                filter,
+                ..ListQuery::default()
+            };
+            let prepared =
+                collections::prepare(target.spec(), target.scope(), &query, &limits).unwrap();
+            transaction.hashed.set(0);
+            let row = row(&prepared);
+            (row, transaction.hashed.get())
+        };
+
+        let transactions = CollectionTarget::Transactions;
+        let build = |prepared: &collections::Prepared<'_>| {
+            filtered_transaction_row(prepared, &transaction, position, "block")
+        };
+        let authority = |account: &dm::AccountId| field("authority").eq(account.to_string());
+        let (row, hashed) = run(
+            &transactions,
+            Some(authority(&self::authority(0xC5))),
+            &build,
+        );
+        assert!(matches!(row, SourceRow::Rejected));
+        assert_eq!(hashed, 0);
+        let (row, hashed) = run(&transactions, Some(authority(&signer)), &build);
+        let SourceRow::Complete(row) = row else {
+            panic!("the signer's own transaction passes the filter");
+        };
+        assert_eq!(hashed, 1);
+        assert_eq!(
+            row.get("entrypoint_hash"),
+            Some(&Value::from(entrypoint.hash().to_string()))
+        );
+        assert_is_prefix(
+            &transaction_row_prefix(&transaction, position, "block"),
+            &row,
+        );
+
+        let activity = CollectionTarget::ContractActivity;
+        let build = |prepared: &collections::Prepared<'_>| {
+            contract_activity_row(prepared, &transaction, position).expect("a contract call")
+        };
+        let entrypoint_is = |name: &str| field("contract_entrypoint").eq(name);
+        let (row, hashed) = run(&activity, Some(entrypoint_is("stake")), &build);
+        assert!(matches!(row, SourceRow::Rejected));
+        assert_eq!(hashed, 0);
+        let (filtered, _) = run(&activity, Some(entrypoint_is("swap")), &build);
+        let (plain, _) = run(&activity, None, &build);
+        let (SourceRow::Complete(filtered), SourceRow::Complete(plain)) = (filtered, plain) else {
+            panic!("the call passes both queries");
+        };
+        assert_eq!(filtered, plain);
+        // The cheap fields must equal those of the projection that completes the row.
+        let projection = contract_activity_projection_from_tx(&transaction).unwrap();
+        let mut projected = object_row_from_value(
+            contract_activity_projections_to_json(&[projection])
+                .pop()
+                .unwrap(),
+        )
+        .unwrap();
+        projected.insert("block_height".into(), Value::from(9_u64));
+        projected.insert("block_index".into(), Value::from(2_u64));
+        assert_eq!(plain, projected);
+    }
+
+    #[test]
+    fn a_refused_subscription_row_reads_neither_invoice_nor_plan() {
+        let owner = authority(0xC6);
+        let subscription = SubscriptionState {
+            plan_id: AssetDefinitionId::derive_from_components(
+                domain_id("plans"),
+                "basic".parse().unwrap(),
+            ),
+            provider: owner.clone(),
+            subscriber: owner.clone(),
+            status: SubscriptionStatus::Active,
+            current_period_start_ms: 0,
+            current_period_end_ms: 1_000,
+            next_charge_ms: 1_000,
+            cancel_at_period_end: false,
+            cancel_at_ms: None,
+            failure_count: 0,
+            usage_accumulated: BTreeMap::new(),
+            billing_trigger_id: "billing_trigger".parse().unwrap(),
+        };
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            (*SUBSCRIPTION_KEY).clone(),
+            iroha_primitives::json::Json::new(subscription),
+        );
+        let id = NftId::new(domain_id("plans"), "sub".parse().unwrap());
+        let (state, _, _) = fixture();
+        let world = state.world_view();
+        let limits = collection_limits();
+        let target = CollectionTarget::Subscriptions;
+        let row = |metadata: &Metadata, status: &str| {
+            let query = ListQuery {
+                filter: Some(field("status").eq(status)),
+                ..ListQuery::default()
+            };
+            let prepared =
+                collections::prepare(target.spec(), target.scope(), &query, &limits).unwrap();
+            subscription_collection_row(
+                &prepared,
+                &world,
+                &DataspaceReadVisibility::all_for_tests(),
+                &id,
+                &owner,
+                metadata,
+            )
+        };
+        let accepted = row(&metadata, "active").unwrap().unwrap();
+        assert!(accepted.contains_key("invoice"));
+        let refused = row(&metadata, "paused").unwrap().unwrap();
+        assert!(!refused.contains_key("invoice"));
+        assert_is_prefix(&refused, &accepted);
+        // A malformed invoice is an error only where the row needs it.
+        metadata.insert(
+            (*SUBSCRIPTION_INVOICE_KEY).clone(),
+            iroha_primitives::json::Json::new("not an invoice"),
+        );
+        assert!(row(&metadata, "active").is_err());
+        assert_eq!(row(&metadata, "paused").unwrap(), Some(refused));
     }
 
     fn fixture() -> (Arc<CoreState>, dm::AccountId, dm::AccountId) {

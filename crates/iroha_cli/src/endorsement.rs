@@ -1,5 +1,5 @@
 //! Domain endorsement helpers (committees, policies, submissions).
-use crate::{Run, RunContext};
+use crate::{Run, RunContext, operator_key::load_account_signing_key_pair};
 use eyre::{Result, WrapErr, eyre};
 use iroha::data_model::{
     isi::{InstructionBox, endorsement as isi_endorsement},
@@ -11,7 +11,7 @@ use iroha::data_model::{
         FindDomainCommittee, FindDomainEndorsementPolicy, FindDomainEndorsements,
     },
 };
-use iroha_crypto::{Hash, KeyPair, PrivateKey, PublicKey, Signature};
+use iroha_crypto::{Hash, PublicKey, Signature};
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::topology::DataSpaceId;
@@ -63,9 +63,10 @@ pub struct PrepareArgs {
     /// Optional metadata payload (Norito JSON file) to embed.
     #[arg(long, value_name = "PATH")]
     pub metadata: Option<PathBuf>,
-    /// Private keys to sign the endorsement body (multiple allowed).
-    #[arg(long = "signer-key", value_name = "PRIVATE_KEY", num_args = 0..)]
-    pub signer_keys: Vec<String>,
+    /// Absolute path of an owner-only file (mode 0600 or 0400) with one private key that signs
+    /// the endorsement body. Repeat it for each signer.
+    #[arg(long = "signer-key-file", value_name = "PATH")]
+    pub signer_key_files: Vec<PathBuf>,
 }
 #[derive(clap::Args, Debug)]
 pub struct SubmitArgs {
@@ -167,13 +168,9 @@ fn build_endorsement(args: &PrepareArgs) -> Result<DomainEndorsement> {
         ));
     }
     let body_hash = endorsement.body_hash();
-    for signer in &args.signer_keys {
-        let private: PrivateKey = signer
-            .parse()
-            .map_err(|err| eyre!("failed to parse signer key: {err}"))?;
-        let kp = KeyPair::from_private_key(private.clone())
-            .wrap_err("failed to derive keypair from private key")?;
-        let signature = Signature::try_new(&private, body_hash.as_ref())
+    for signer in &args.signer_key_files {
+        let kp = load_account_signing_key_pair(signer)?;
+        let signature = Signature::try_new(kp.private_key(), body_hash.as_ref())
             .wrap_err("failed to sign endorsement body")?;
         endorsement
             .signatures
@@ -277,7 +274,8 @@ fn parse_public_keys(values: &[String]) -> Result<Vec<PublicKey>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{Algorithm, ExposedPrivateKey};
+    use crate::operator_key::{private_test_directory, write_private_test_file};
+    use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
     fn checked_endorsement_ed25519_key_fixture() -> KeyPair {
         KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .expect("generate checked endorsement Ed25519 signing key fixture")
@@ -291,10 +289,64 @@ mod tests {
             .expect("endorsement fixture signer key advertises a valid algorithm");
         assert_eq!(algorithm, Algorithm::Ed25519);
     }
+    fn exposed(key_pair: &KeyPair) -> String {
+        ExposedPrivateKey(key_pair.private_key().clone()).to_string()
+    }
+    /// Local accounts can read process arguments, so only a file may hold a signing key.
+    #[test]
+    fn prepare_takes_signer_keys_from_files_only() {
+        #[derive(clap::Parser, Debug)]
+        struct TestCli {
+            #[command(subcommand)]
+            command: Command,
+        }
+        let parse = |extra: &[&str]| {
+            <TestCli as clap::Parser>::try_parse_from(
+                [
+                    "endorsement",
+                    "prepare",
+                    "--domain",
+                    "wonderland.universal",
+                    "--issued-at-height",
+                    "5",
+                    "--expires-at-height",
+                    "10",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        let Command::Prepare(args) = parse(&[
+            "--signer-key-file",
+            "/keys/a",
+            "--signer-key-file",
+            "/keys/b",
+        ])
+        .expect("signer key files")
+        .command
+        else {
+            panic!("expected prepare");
+        };
+        assert_eq!(
+            args.signer_key_files,
+            [PathBuf::from("/keys/a"), PathBuf::from("/keys/b")]
+        );
+        let key = exposed(&checked_endorsement_ed25519_key_fixture());
+        assert_eq!(
+            parse(&["--signer-key", &key]).unwrap_err().kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+    }
     #[test]
     fn prepare_signs_payload_and_keeps_body_hash_stable() {
         let kp_a = checked_endorsement_ed25519_key_fixture();
         let kp_b = checked_endorsement_ed25519_key_fixture();
+        let (_directory, directory) = private_test_directory();
+        let signer_key_files = [("a.key", &kp_a), ("b.key", &kp_b)].map(|(name, key_pair)| {
+            let path = directory.join(name);
+            write_private_test_file(&path, exposed(key_pair).as_bytes());
+            path
+        });
         let args = PrepareArgs {
             domain: DomainId::try_new("wonderland", "universal").expect("domain id"),
             committee_id: "default".to_owned(),
@@ -304,13 +356,17 @@ mod tests {
             block_end: Some(12),
             dataspace: None,
             metadata: None,
-            signer_keys: vec![
-                ExposedPrivateKey(kp_a.private_key().clone()).to_string(),
-                ExposedPrivateKey(kp_b.private_key().clone()).to_string(),
-            ],
+            signer_key_files: signer_key_files.to_vec(),
         };
         let endorsement = build_endorsement(&args).expect("build endorsement");
-        assert_eq!(endorsement.signatures.len(), 2);
+        assert_eq!(
+            endorsement
+                .signatures
+                .iter()
+                .map(|signature| &signature.signer)
+                .collect::<Vec<_>>(),
+            [kp_a.public_key(), kp_b.public_key()]
+        );
         let body_hash = endorsement.body_hash();
         for signature in &endorsement.signatures {
             signature

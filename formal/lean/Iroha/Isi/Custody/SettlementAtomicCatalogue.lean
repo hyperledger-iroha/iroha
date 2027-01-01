@@ -71,6 +71,8 @@ isi "iroha.settlement" / "Atomic" where
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn create_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn remove_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_receipt(",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::pub(crate) fn prepare_conditional_escrow_opening(",
     "crates/iroha_core/src/smartcontracts/isi/escrow.rs::pub(crate) fn record_funded(",

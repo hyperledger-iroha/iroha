@@ -101,10 +101,10 @@ def make_client(kind: str, response: ElectionResponse):
 
     session = ElectionSession(response)
     if kind == "low":
-        return LowToriiClient("http://node.test", session=session), session
+        return LowToriiClient("https://node.test", session=session), session
     return (
         ToriiClient(
-            "http://node.test",
+            "https://node.test",
             session=session,
             local_signing_context=LocalSigningContext(NetworkId.parse(NETWORK_ID)),
             chain_discriminant=753,
@@ -129,7 +129,7 @@ def test_election_tally_exact_signed_post_and_u128_response(kind: str) -> None:
     request, options = session.calls[0]
     body = b'{"election_id":"election-1"}'
     assert (request.method, request.url, request.body) == (
-        "POST", "http://node.test/v1/zk/vote/tally", body
+        "POST", "https://node.test/v1/zk/vote/tally", body
     )
     assert signed == [
         canonical_network_request_signature_message(

@@ -15,12 +15,8 @@ use norito::codec::{decode_adaptive, encode_adaptive};
 
 #[test]
 fn taira_ton_v2_selects_only_the_recorded_version_and_rejects_expiry() {
-    let registration = include_bytes!(
-        "../../iroha_adoption_import/src/taira_parliament/effects/proposal-18071.bin"
-    );
-    let initialization = include_bytes!(
-        "../../iroha_adoption_import/src/taira_parliament/effects/proposal-21669.bin"
-    );
+    let registration = include_bytes!("fixtures/taira_ton_v2/proposal-18071.bin");
+    let initialization = include_bytes!("fixtures/taira_ton_v2/proposal-21669.bin");
     let decode = |bytes: &[u8]| {
         let proposal: ProposalKind = decode_adaptive(bytes).expect("archived decision");
         assert_eq!(encode_adaptive(&proposal), bytes);

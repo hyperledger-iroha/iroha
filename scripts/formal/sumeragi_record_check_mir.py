@@ -867,10 +867,9 @@ def decode_program(lib):
 # Inventory of record producers
 
 CALLEES = {
-    "SafetyRecord::decode": ["before_exclusion::give_back", "read_record"],
-    "SafetyRecord::check_consistency": ["record_round_certificates_verify", "before_exclusion::decode",
-                                       "predecessor::decode", "decode"],
-    "read_record": ["restore", "predecessor::give_back"],
+    "SafetyRecord::decode": "read_record",
+    "SafetyRecord::check_consistency": ["record_round_certificates_verify", "decode"],
+    "read_record": "restore",
     "recommit_candidate": "restore",
     "check_recommit": "restore",
     "round::<impl Core>::take_restore": "enter_height",

@@ -160,7 +160,7 @@ def test_live_stream_signatures_expose_no_replay_controls() -> None:
     assert forbidden.issubset(orderbook_parameters)
 
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=SequencedSession([]),
         max_retries=0,
         chain_discriminant=753,
@@ -358,7 +358,7 @@ def test_specialized_live_stream_filters_normally_and_surfaces_terminal_error() 
     )
     observed: list[tuple[Any, Any]] = []
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=session,
         default_headers={"lAsT-EvEnT-Id": "must-not-leak"},
         max_retries=0,
@@ -580,7 +580,7 @@ def test_malformed_terminal_stream_error_is_typed(data: str, reason: str) -> Non
     session = SequencedSession(
         [SseStubResponse(["event: stream_error", f"data: {data}", ""])]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(SseStreamError) as raised:
         next(client.stream_events(max_retries=0))
@@ -607,7 +607,7 @@ def test_stream_error_is_decoded_even_when_normal_payload_json_decode_is_disable
             )
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(SseStreamError) as raised:
         next(client.stream_events(max_retries=0, decode_json=False))
@@ -748,7 +748,7 @@ def test_event_stream_yields_typed_events_and_never_fails_on_unknown_kinds() -> 
     for payload, _ in _EVENT_CASES:
         lines += [f"data: {json.dumps(payload)}", ""]
     session = SequencedSession([SseStubResponse(lines)])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     events = list(client.stream_events(max_retries=0))
 
@@ -762,7 +762,7 @@ def test_event_stream_metadata_and_raw_text_modes() -> None:
             SseStubResponse([f"data: {json.dumps(_QUEUED)}", ""]),
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     seen: list[Any] = []
 
     frame = next(client.stream_events(max_retries=0, with_metadata=True, on_event=seen.append))
@@ -786,7 +786,7 @@ def test_event_stream_metadata_and_raw_text_modes() -> None:
 )
 def test_malformed_event_payloads_fail_the_stream(data: str, needle: str) -> None:
     session = SequencedSession([SseStubResponse([f"data: {data}", ""])])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(ValueError, match=needle):
         next(client.stream_events(max_retries=0))
@@ -801,7 +801,7 @@ def test_closing_the_event_iterator_releases_the_stream() -> None:
 
     response = TrackedResponse([f"data: {json.dumps(_QUEUED)}", "", f"data: {json.dumps(_QUEUED)}", ""])
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=SequencedSession([response]),
         max_retries=0,
         chain_discriminant=753,

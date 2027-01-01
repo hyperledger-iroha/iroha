@@ -25,12 +25,14 @@ async fn handler_trigger_lifecycle_witness(
     rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
     let mut admission = acquire_query_admission(&app, true).await?;
     history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)?;
-    if admission.fanout_memory.is_none() {
+    let inherited = admission.fanout_memory.is_some();
+    if !inherited {
         admission.fanout_memory = Some(match try_acquire_native_finality_memory(&app) {
             Ok(reservation) => reservation,
             Err(response) => return Ok(response),
         });
     }
+    let memory = admission.fanout_memory.clone().filter(|_| !inherited);
     let prepared = prepare_lifecycle_witness(
         Arc::clone(&app.state),
         query,
@@ -38,7 +40,8 @@ async fn handler_trigger_lifecycle_witness(
         app.torii_proxy_max_response_bytes,
         deadline,
     )
-    .await?;
+    .await?
+    .release_working_set(&app, memory);
     enforce_proof_egress(
         app.as_ref(),
         &headers,
@@ -282,7 +285,8 @@ mod lifecycle_witness_tests {
                 axum::routing::get(handler_trigger_lifecycle_witness),
             )
             .layer(axum::middleware::from_fn(enforce_route_timeout))
-            .with_state(app);
+            .with_state(Arc::clone(&app));
+        let pool = &app.query_fanout_inflight;
         for (suffix, expected) in [
             ("", StatusCode::OK),
             ("&selection=caller", StatusCode::BAD_REQUEST),
@@ -298,14 +302,21 @@ mod lifecycle_witness_tests {
                 .insert(crate::loopback_connect_info());
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected);
+            // The working set is the whole default pool. An unread witness keeps only its bytes.
+            let delivered = pool.capacity_bytes() - pool.available_bytes();
+            assert!(delivered < pool.capacity_bytes() / 2);
             let bytes = axum::body::to_bytes(response.into_body(), 32 * 1024 * 1024)
                 .await
                 .unwrap();
             if expected == StatusCode::OK {
+                assert!(delivered >= bytes.len() as u64);
+                assert_eq!(pool.capacity_bytes() - pool.available_bytes(), delivered);
                 let value: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
                 assert_eq!(value.as_object().unwrap().len(), 5);
                 assert_eq!(value["runtime_proof"]["height"].as_u64(), Some(3));
             }
+            drop(bytes);
+            assert_eq!(pool.available_bytes(), pool.capacity_bytes());
         }
     }
 

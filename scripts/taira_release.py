@@ -139,45 +139,9 @@ RESOLVED_FEATURES = "resolved-features.txt"
 # it. The linker drops an unused function and the compiler can inline one, so the feature lists
 # stay the main check. A test compares this list with the source of the data model.
 TEST_ONLY_SYMBOLS = (
-    b"test_window_before_archived",
-    b"use_test_committee_before_archived",
     b"use_test_committee_for_checkpoints",
     b"use_test_election_for_checkpoints",
     b"with_test_committee_for_tests",
-    b"with_test_schedule_for_tests",
-)
-# The module of the data model that holds the table of these committees. Its name stands in the
-# symbol of every function in it, also of a private one that the list above does not name, and in
-# the source path of its messages.
-TEST_ONLY_MODULE = b"test_before_archived"
-# Only a release that upgrades a network in place needs these programs, and it needs all of them.
-# They have their own Cargo runs, which keep the features of BINARIES as they are; one run would
-# unify them.
-SEAT_SIGNER = ("taira-seat-sign", "iroha_adoption_import")
-SEAT_SIGNER_FEATURE = "iroha_adoption_import/seat-sign"
-SEAT_SIGNER_RESOLVED_FEATURES = "resolved-features-taira-seat-sign.txt"
-CUT_RUN = ("taira-cut-run", "iroha_adoption_import")
-# This program converts the last old State and writes every request that the validators sign. It needs the
-# feature of CUT_RUN. So it comes from the same Cargo run and shares its feature list.
-VERIFY_HISTORY = ("taira-verify-history", "iroha_adoption_import")
-# This one makes the two transactions of the first new blocks, and it tells their owner what his key signs.
-CUT_TRANSACTIONS = ("taira-cut-transactions", "iroha_adoption_import")
-CUT_RUN_FEATURE = "iroha_adoption_import/cut-run"
-CUT_RUN_RESOLVED_FEATURES = "resolved-features-taira-cut-run.txt"
-# The publisher of a client checks its first checkpoint after the upgrade with this program.
-CHECKPOINT_CHECK = ("taira-checkpoint-check", "iroha_adoption_import")
-CHECKPOINT_CHECK_FEATURE = "iroha_adoption_import/adoption-tools"
-CHECKPOINT_CHECK_RESOLVED_FEATURES = "resolved-features-taira-checkpoint-check.txt"
-# The one-time source that makes the first two new blocks. Only the Cargo run of CUT_RUN may contain it.
-CUT_SOURCE_FEATURE = ("iroha_core", "taira-cut")
-# One row for each Cargo run: name in the build record, programs, feature, feature list, and the packages
-# that the programs always link.
-IN_PLACE_RUNS = (
-    ("seat_signer", (SEAT_SIGNER,), SEAT_SIGNER_FEATURE, SEAT_SIGNER_RESOLVED_FEATURES, ("iroha_data_model",)),
-    ("cut_run", (CUT_RUN, VERIFY_HISTORY, CUT_TRANSACTIONS), CUT_RUN_FEATURE, CUT_RUN_RESOLVED_FEATURES,
-     ("iroha_core", "iroha_data_model")),
-    ("checkpoint_check", (CHECKPOINT_CHECK,), CHECKPOINT_CHECK_FEATURE, CHECKPOINT_CHECK_RESOLVED_FEATURES,
-     ("iroha_data_model",)),
 )
 NATIVE_RUNTIME_BINARIES = (
     ("iroha", "iroha_cli", "crates/iroha_cli/bins/Cargo.toml", "crates/iroha_cli/bins/src/bin/iroha.rs"),
@@ -1268,17 +1232,16 @@ def verify_tool(path: Path, expected: str) -> dict[str, object]:
     return {"path": str(path), "sha256": info.sha256, "size": info.size}
 
 
-def build_command(root: Path, target_dir: Path, cargo: str, target: str, *,
-                  binaries: tuple = BINARIES, features: tuple = TAIRA_RELEASE_FEATURES) -> list[str]:
+def build_command(root: Path, target_dir: Path, cargo: str, target: str) -> list[str]:
     require(target in LINUX_GNU_TARGETS, "unsupported Linux artifact target")
     # cwd=/ plus this explicit config excludes the mutable checkout's ancestors.
     command = [cargo, "zigbuild", "--config", str(root / ".cargo/config.toml"),
                "--manifest-path", str(root / "Cargo.toml"), "--target-dir", str(target_dir), "--locked", "--offline",
                "--profile", "release", "--target", target, "--message-format=json-render-diagnostics"]
-    for package in dict.fromkeys(package for _, package in binaries):
+    for package in dict.fromkeys(package for _, package in BINARIES):
         command.extend(("-p", package))
-    command.extend(("--features", ",".join(features)))
-    for name, _ in binaries:
+    command.extend(("--features", ",".join(TAIRA_RELEASE_FEATURES)))
+    for name, _ in BINARIES:
         command.extend(("--bin", name))
     return command
 
@@ -1393,8 +1356,7 @@ def refuse_test_symbols(name: str, tail: bytes, block: bytes) -> bytes:
     window = tail + block
     for symbol in TEST_ONLY_SYMBOLS:
         require(symbol not in window, f"{name} contains the test-only function {symbol.decode()}")
-    require(TEST_ONLY_MODULE not in window, f"{name} contains the test-only module {TEST_ONLY_MODULE.decode()}")
-    return window[1 - max(map(len, (*TEST_ONLY_SYMBOLS, TEST_ONLY_MODULE))):]
+    return window[1 - max(map(len, TEST_ONLY_SYMBOLS)):]
 
 
 def capture_artifacts(target_dir: Path, output_dir: Path, target: str,
@@ -1458,16 +1420,12 @@ def refuse_test_features(value: dict[str, object]) -> None:
                     f"the release was compiled with the test-only feature {cargo_package(value)[0]}/{feature}")
 
 
-def compiled_features(log: Path, *executables: Path,
-                      owners: tuple = tuple(owner for owner, _ in TEST_ONLY_FEATURES)) -> list[str]:
+def compiled_features(log: Path, executable: Path) -> list[str]:
     """Return `PACKAGE VERSION FEATURES` for each package in one successful Cargo run.
 
     Cargo reports every artifact, cached ones included. Refuse a list that cannot be
-    complete, does not belong to all `executables` or contains test-only features. `owners`
-    are the packages that these executables always link. Only the run that builds CUT_RUN
-    may contain the one-time source of the cut, and it must.
+    complete, does not belong to `executable` or contains test-only features.
     """
-    names = [path.name for path in executables]
     rows, finished, produced, records = set(), [], [], []
     with log.open("rb") as stream:
         while raw := stream.readline(MAX_CARGO_RECORD_BYTES + 1):
@@ -1491,28 +1449,22 @@ def compiled_features(log: Path, *executables: Path,
                 rows.add(f"{name} {version} {','.join(sorted(set(features))) or '-'}")
                 produced.append(value.get("executable"))
                 records.append({key: value.get(key) for key in ("package_id", "features")})
-    require(bool(names) and finished == [True] and all(produced.count(str(path)) == 1 for path in executables),
-            "Cargo's record does not describe one successful build of " + " and ".join(names))
+    require(finished == [True] and produced.count(str(executable)) == 1,
+            "Cargo's record does not describe one successful build of " + executable.name)
     for owner, feature in TEST_ONLY_FEATURES:
         owned = [row for row in rows if row.startswith(owner + " ")]
-        require(bool(owned) or owner not in owners, "the compiled feature list is incomplete: no " + owner)
+        require(bool(owned), "the compiled feature list is incomplete: no " + owner)
         require(not any(feature in row.split(" ")[2].split(",") for row in owned),
                 f"the release was compiled with the test-only feature {owner}/{feature}")
     for record in records:
         refuse_test_features(record)
-    owner, feature = CUT_SOURCE_FEATURE
-    source = any(row.startswith(owner + " ") and feature in row.split(" ")[2].split(",") for row in rows)
-    require(source == (CUT_RUN[0] in names),
-            f"{names[0]} was compiled {'with' if source else 'without'} {owner}/{feature}, "
-            f"which belongs to the run of {CUT_RUN[0]} alone")
     return sorted(rows, key=str.encode)
 
 
-def feature_header(commit: str, target: str, artifacts: list[dict[str, object]],
-                   names: tuple[str, ...] = (BINARIES[0][0],)) -> str:
-    """Bind a feature list to one commit, target and each captured executable, by default the validator."""
-    digests = [next(row["sha256"] for row in artifacts if row["name"] == name) for name in names]
-    return f"commit {commit}\ntarget {target}\n" + "".join(f"executable {digest}\n" for digest in digests)
+def feature_header(commit: str, target: str, artifacts: list[dict[str, object]]) -> str:
+    """Bind the feature list to one commit, target and captured validator."""
+    digest = next(row["sha256"] for row in artifacts if row["name"] == BINARIES[0][0])
+    return f"commit {commit}\ntarget {target}\nexecutable {digest}\n"
 
 
 def capacity_preflight(requirements: list[tuple[Path, int, str]]) -> list[dict[str, object]]:
@@ -1603,51 +1555,19 @@ def preparation_lock(output: Path, *, purpose: str | None = None):
         os.close(fd)
 
 
-def in_place_commands(source: Path, target_dir: Path, cargo: str, target: str) -> dict[str, list[str]]:
-    """Return the Cargo commands for the programs that only an in-place upgrade needs."""
-    return {f"{key}_command": build_command(source, target_dir, cargo, target, binaries=binaries, features=(feature,))
-            for key, binaries, feature, _, _ in IN_PLACE_RUNS}
-
-
-def in_place_runs(base: dict[str, object]) -> tuple:
-    """Return the in-place runs of this build: all or none. Refuse a build with only some."""
-    built = tuple(row for row in IN_PLACE_RUNS if f"{row[0]}_command" in base)
-    require(built in ((), IN_PLACE_RUNS), "a release that upgrades a network in place needs all of "
-            + ", ".join(name for name, _ in in_place_binaries(IN_PLACE_RUNS)))
-    return built
-
-
-def in_place_binaries(runs: tuple) -> tuple:
-    """Return the programs of these runs in the order of the build record."""
-    return tuple(binary for row in runs for binary in row[1])
-
-
-def feature_lists(base: dict[str, object]) -> list[tuple[tuple[str, ...], str, str]]:
-    """Return executables, file name and result field of each feature list this build keeps."""
-    return [((BINARIES[0][0],), RESOLVED_FEATURES, "resolved_features_sha256"),
-            *((tuple(name for name, _ in binaries), file, f"{key}_features_sha256")
-              for key, binaries, _, file, _ in in_place_runs(base))]
-
-
-def write_feature_lists(attempt: Path, base: dict[str, object], artifacts: list[dict[str, object]],
-                        rows: list[list[str]]) -> dict[str, str]:
-    """Write one read-only list per Cargo run and return the digests for the result."""
-    digests = {}
-    for (names, file, field), listed in zip(feature_lists(base), rows, strict=True):
-        text = feature_header(base["commit"], base["target"], artifacts, names) + "\n".join(listed) + "\n"
-        exclusive_write_bytes(attempt / file, text.encode(), mode=0o600)
-        freeze(attempt / file)
-        digests[field] = hashlib.sha256(text.encode()).hexdigest()
-    return digests
+def write_feature_list(attempt: Path, base: dict[str, object], artifacts: list[dict[str, object]],
+                       listed: list[str]) -> str:
+    """Write the read-only feature list of this build and return its digest for the result."""
+    text = feature_header(base["commit"], base["target"], artifacts) + "\n".join(listed) + "\n"
+    exclusive_write_bytes(attempt / RESOLVED_FEATURES, text.encode(), mode=0o600)
+    freeze(attempt / RESOLVED_FEATURES)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def verify_capture(result: dict[str, object], base: dict[str, object], output: Path) -> None:
-    lists = feature_lists(base)
     require(all(result.get(key) == value for key, value in base.items())
-            and set(result) == set(base) | {"artifacts", "timings_seconds", "attempt",
-                                            *(field for _, _, field in lists)},
+            and set(result) == set(base) | {"artifacts", "timings_seconds", "attempt", "resolved_features_sha256"},
             "completed preparation identity differs from this command")
-    binaries = (*BINARIES, *in_place_binaries(in_place_runs(base)))
     target = base["target"]
     require(target in LINUX_GNU_TARGETS, "unsupported Linux artifact target")
     attempt = result["attempt"]
@@ -1656,8 +1576,8 @@ def verify_capture(result: dict[str, object], base: dict[str, object], output: P
     capture = real_path(output / attempt / "bin")
     require(stat.S_IMODE(capture.stat().st_mode) == 0o500, "capture directory is not read-only")
     rows = result["artifacts"]
-    require(isinstance(rows, list) and len(rows) == len(binaries), "incomplete captured binaries")
-    for row, (name, package) in zip(rows, binaries):
+    require(isinstance(rows, list) and len(rows) == len(BINARIES), "incomplete captured binaries")
+    for row, (name, package) in zip(rows, BINARIES):
         path = capture / name
         require(isinstance(row, dict) and set(row) == {"name", "package", "path", "sha256", "size"}
                 and row["name"] == name and row["package"] == package and row["path"] == str(path),
@@ -1669,12 +1589,11 @@ def verify_capture(result: dict[str, object], base: dict[str, object], output: P
         with stable_open_relative(capture, name, expected=actual) as opened:
             require(linux_gnu_elf_matches_target(os.pread(opened, 20, 0), target),
                     "captured artifact ELF differs from receipt target " + target + ": " + name)
-    for names, file, field in lists:
-        features = output / attempt / file
-        retained = stable_hash_path(features, max_size=MAX_CARGO_RECORD_BYTES)
-        require(retained.sha256 == result[field] and retained.mode == 0o400
-                and features.read_text().startswith(feature_header(base["commit"], target, rows, names)),
-                "the compiled feature list differs from this build: " + file)
+    features = output / attempt / RESOLVED_FEATURES
+    retained = stable_hash_path(features, max_size=MAX_CARGO_RECORD_BYTES)
+    require(retained.sha256 == result["resolved_features_sha256"] and retained.mode == 0o400
+            and features.read_text().startswith(feature_header(base["commit"], target, rows)),
+            "the compiled feature list differs from this build: " + RESOLVED_FEATURES)
 
 
 def routine_target(root: Path) -> Path:
@@ -2035,9 +1954,7 @@ def prepare_in_lane(args: argparse.Namespace, source: Path, lane_lock_fd: int, m
             "source_snapshot_sha256": hashlib.sha256(canonical_json_bytes(authority_before)).hexdigest(),
             # Source root names immutable authority; command binds the actual compiler root.
             "source_root": str(authority_source), "source_output_target": str(target_dir), "compiler_tools": compiler_tools,
-            "tools": tools, "command": command, "release_qualified": False, "deployed": False,
-            **(in_place_commands(source, target_dir, env["CARGO"], target)
-               if getattr(args, "with_seat_signer", False) else {})}
+            "tools": tools, "command": command, "release_qualified": False, "deployed": False}
     request = {"schema": SESSION_SCHEMA, "repo_root": str(root), "target_dir": str(target_dir), **base}
     if fresh:
         capacity_preflight([(target_dir, BUILD_FREE_FLOOR_BYTES, "Cargo working space floor"),
@@ -2156,24 +2073,15 @@ def prepare_in_lane(args: argparse.Namespace, source: Path, lane_lock_fd: int, m
         revalidate()
         stage("Linux release build", lambda: run_build(source, command, env, attempt / "cargo.log", lock_fd=lock_fd, lane_lock_fd=lane_lock_fd, mode_lock_fd=mode_lock_fd))
         # Refuse before any executable is captured. A capture always has its list.
-        rows = [compiled_features(attempt / "cargo.log", target_dir / target / "release" / BINARIES[0][0])]
-        logs, binaries = [attempt / "cargo.log"], BINARIES
-        for key, programs, _, _, owners in in_place_runs(base):
-            name = key.replace("_", " ")
-            logs.append(attempt / f"cargo-{name.replace(' ', '-')}.log")
-            stage(name + " build", lambda: run_build(source, base[f"{key}_command"], env, logs[-1], lock_fd=lock_fd, lane_lock_fd=lane_lock_fd, mode_lock_fd=mode_lock_fd))
-            rows.append(compiled_features(logs[-1], *(target_dir / target / "release" / program for program, _ in programs),
-                                          owners=owners))
-            binaries += programs
+        features = compiled_features(attempt / "cargo.log", target_dir / target / "release" / BINARIES[0][0])
         with source_fingerprints(source, target_dir, target, packages, repair=False, **fingerprint_options):
             revalidate()
-            artifacts = stage("read-only artifact capture", lambda: capture_artifacts(target_dir, attempt, target, binaries))
+            artifacts = stage("read-only artifact capture", lambda: capture_artifacts(target_dir, attempt, target))
             revalidate()
         result = {**base, "artifacts": artifacts, "timings_seconds": timings,
-                  **write_feature_lists(attempt, base, artifacts, rows),
+                  "resolved_features_sha256": write_feature_list(attempt, base, artifacts, features),
                   "attempt": "attempts/" + attempt.name}
-        for log in logs:
-            freeze(log)
+        freeze(attempt / "cargo.log")
         write_record(attempt / "capture.json", result)
         freeze(attempt, directory=True)
         write_record(output / "result.json", result)
@@ -2246,10 +2154,6 @@ def native_artifact_emissions(log: Path, source: Path, target: Path,
                 require(len(finished) == 1, "Cargo native build completion is duplicated")
             elif value.get("reason") == "compiler-artifact":
                 refuse_test_features(value)
-                owner, feature = CUT_SOURCE_FEATURE
-                require(cargo_package(value)[0] != owner or feature not in (value.get("features") or ()),
-                        f"a native build was compiled with {owner}/{feature}, "
-                        f"which belongs to the run of {CUT_RUN[0]} alone")
                 item = value.get("target")
                 require(isinstance(item, dict), "Cargo native target is malformed")
                 name = item.get("name")
@@ -2614,8 +2518,6 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--target", choices=LINUX_GNU_TARGETS, default=TARGET,
                                  help="exact Linux artifact target, retained through build/capture/resume; no host or deployment authority")
             command.set_defaults(native_check_scope="build-only")
-            command.add_argument("--with-seat-signer", action="store_true",
-                                 help="also build taira-seat-sign, taira-cut-run together with taira-verify-history and taira-cut-transactions, and taira-checkpoint-check, in three more Cargo runs; only for a release that upgrades a network in place, which needs all four")
             command.add_argument("--source-mode", choices=("captured", "canonical-checkout"), default="captured",
                                  help="compiler input: immutable capture (default), or the exact clean signed HEAD in repo-root; capture remains authority evidence")
             command.add_argument("--native-linker", choices=("system", "llvm"), default=default_development_linker(),

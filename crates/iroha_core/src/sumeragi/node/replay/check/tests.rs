@@ -750,7 +750,7 @@ fn rejection_and_start_describe_themselves() {
 fn authenticated_restart_replays_the_original_suffix_after_reclaiming_merged_lane_history() {
     let kept_without_restore = run(|| {
         use crate::{
-            runtime::checkpoint::{History as _, adoption_record, attest_anchor},
+            runtime::checkpoint::History as _,
             snapshot::CapturedStateSnapshot,
             state::{StateReadOnly as _, StateReadOnlyWithTransactions as _},
             sumeragi::{
@@ -810,20 +810,27 @@ fn authenticated_restart_replays_the_original_suffix_after_reclaiming_merged_lan
         let anchor = {
             let view = chain.state().view();
             let history = CertifiedChain::new(&view).unwrap();
-            let record = adoption_record(&history, &chain.network_id(), Some(&floor)).unwrap();
+            use iroha_data_model::runtime::lifecycle::{AdoptionRecordV1, committee_digest};
+            // This synthetic chain exercises ratification and replay. Each signer commits
+            // the certified roots and a distinct, nonzero fixture authorization.
             let committee = history.committee(height).unwrap();
+            let record = AdoptionRecordV1 {
+                network: chain.network_id(),
+                height,
+                block_hash: history.block_hash(height).unwrap(),
+                predecessor_world_root: history.world_root(height).unwrap(),
+                imported_state_root: history.parent_world_root(height + 1).unwrap(),
+                committee: committee_digest(&committee).unwrap(),
+                selection: crate::runtime::release_catalog().unwrap().baseline_id,
+                authorization: [6; 32],
+            };
             let attestations = fixture_keys()
                 .iter()
                 .map(|validator| {
-                    attest_anchor(
-                        &history,
-                        &chain.network_id(),
-                        Some(&floor),
-                        &committee,
-                        &record,
-                        validator,
-                    )
-                    .unwrap()
+                    RuntimeAdoptionAnchorV1::statement(&record, validator.public_key().clone())
+                        .unwrap()
+                        .sign(validator.private_key())
+                        .unwrap()
                 })
                 .collect();
             RuntimeAdoptionAnchorV1 {
