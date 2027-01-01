@@ -970,6 +970,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::SCCP_RISK.module
+                || addition.module == additions::SCCP_TOKEN_REGISTRATION.module
                 || addition.module == additions::PARLIAMENT_ECONOMICS.module
                 || addition.module == additions::KAIGI_SESSIONS.module
                 || addition.module == additions::NPOS_ELECTION.module

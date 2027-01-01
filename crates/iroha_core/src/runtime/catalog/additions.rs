@@ -128,7 +128,17 @@ pub const ADDITIONS: &[Addition] = &[
     PARLIAMENT_ECONOMICS,
     APPLICATION_POLLS,
     MLDSA_APPLICATION_POLLS,
+    SCCP_TOKEN_REGISTRATION,
 ];
+
+/// Paid registration of a Taira asset, independent of verifier and route upgrades.
+pub const SCCP_TOKEN_REGISTRATION: Addition = Addition {
+    module: "iroha.sccp.tokens.v1",
+    instructions: &[iroha_data_model::isi::sccp::RegisterSccpTokenV1::WIRE_ID],
+    rebinds: &[],
+    storage: &[StorageAddition::Table("world.sccp_tokens")],
+};
+
 
 /// Only this selected owner recognizes the self-enrollment metadata selector.
 /// Anonymous inputs still require the separately governed ballot entrypoint.

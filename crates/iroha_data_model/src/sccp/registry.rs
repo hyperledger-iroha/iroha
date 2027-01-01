@@ -15,6 +15,19 @@ use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 use std::collections::BTreeMap;
 
+/// Immutable SCCP registration receipt, keyed by the canonical asset definition.
+/// The payer is recorded for auditing only and receives no rights over the asset.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema, DeriveJsonSerialize,
+    DeriveJsonDeserialize, norito::NoritoSchema)]
+#[norito(no_fast_from_json, deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::sccp::registry::SccpTokenRegistrationV1")]
+pub struct SccpTokenRegistrationV1 {
+    /// Account funding the registration.
+    pub registered_by: AccountId,
+    /// First successful registration block.
+    pub registered_at_height: u64,
+}
+
 /// Route id of Taira XOR on Ethereum.
 pub const SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1: &str = "taira_eth_xor";
 /// Route id of Taira XOR on BSC.

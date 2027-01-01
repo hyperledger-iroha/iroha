@@ -287,6 +287,7 @@ capture_world_table_once!(
     kaigi_roster_pages,
     "world.kaigi_roster_pages"
 );
+capture_world_table_once!(capture_sccp_tokens_once, sccp_tokens, "world.sccp_tokens");
 capture_world_table_once!(capture_kaigi_seats_once, kaigi_seats, "world.kaigi_seats");
 capture_world_table_once!(
     capture_kaigi_deposits_once,
@@ -1071,6 +1072,7 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_economic_records_once::MATERIALIZER,
     capture_sccp_risk_once::MATERIALIZER,
     capture_sccp_release_at_once::MATERIALIZER,
+    capture_sccp_tokens_once::MATERIALIZER,
     capture_priced_settlement_bundles_once::MATERIALIZER,
     capture_private_swap_head_locks_once::MATERIALIZER,
     capture_private_settlement_padding_once::MATERIALIZER,
@@ -1574,6 +1576,7 @@ mod tests {
             "world.economic_records",
             "world.sccp_risk",
             "world.sccp_release_at",
+            "world.sccp_tokens",
             "world.priced_settlement_bundles",
             "world.private_swap_head_locks",
             "world.private_settlement_padding",

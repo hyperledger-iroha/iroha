@@ -781,6 +781,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.sccp.fund_reconciliation.v1",
             r"iroha.sccp.prove_rotation.v1",
             r"iroha.sccp.risk.v1",
+            r"iroha.sccp.register_token.v1",
+            r"iroha.sccp.tokens.v1",
         ],
     },
     OtherDomains {

@@ -128,6 +128,7 @@ fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
             "replay_game_sessions",
             "sccp_release_at",
             "sccp_risk",
+            "sccp_tokens",
         ],
         "the World members added after the base"
     );

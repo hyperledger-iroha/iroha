@@ -7,6 +7,10 @@
 //! assigned at execution) and prints it. `status` shows the status union of any message id and
 //! `recent` the newest records.
 //!
+//! `register-token --asset <ID>` registers an existing asset definition with SCCP. Use
+//! `--emit-instructions` to inspect the unsigned instruction. `token --asset <ID>` reads its
+//! registration. The separate `routes` command shows which deployments are active.
+//!
 //! `finalize`, `committee-sync` and `deploy` act on every destination: the Solidity deployments
 //! (Ethereum and BSC over JSON-RPC, signed with an owner-only secp256k1 key file) and the TON
 //! minter (over ADNL liteservers, sent from the user's `v5r1` wallet with an owner-only Ed25519
@@ -58,8 +62,12 @@ use iroha::{
     blocking::Client as BlockingClient,
     client::sccp::{SccpDirection, SccpFinalityAt, SccpProofHeightV1},
     data_model::{
+        asset::AssetDefinitionId,
         bridge::SccpNetworkV1,
-        isi::{InstructionBox, sccp::RecordSccpMessage},
+        isi::{
+            InstructionBox,
+            sccp::{RecordSccpMessage, RegisterSccpTokenV1},
+        },
         parameter::Parameters,
         prelude::FindParameters,
         sccp::{
@@ -93,6 +101,15 @@ pub enum Command {
     Info,
     /// List the routes with their revisions, escrows and liabilities.
     Routes,
+    /// Register an existing asset definition with SCCP for 10 XOR plus the transaction fee.
+    ///
+    /// Any account may register it. Check `iroha sccp token --asset <ID>` first.
+    /// Registration leaves bridge routes unchanged.
+    /// Use `iroha --emit-instructions sccp register-token --asset <ID>` to inspect the instruction
+    /// or `iroha --fee-payer authority sccp register-token --asset <ID>` to submit it.
+    RegisterToken(TokenArgs),
+    /// Show who registered an asset with SCCP and at which block.
+    Token(TokenArgs),
     /// Inspect holds, prove a forged mint or prepare a rotation proof or voluntary contribution.
     #[command(subcommand)]
     Reconcile(reconcile::Command),
@@ -156,6 +173,22 @@ pub enum Command {
     /// Build the Parliament `ActivateLightClientProfile` action of a profile version compiled
     /// into this release.
     LcProfile(LcProfileArgs),
+}
+
+/// The same canonical asset ID identifies both a registration and its public record.
+#[derive(clap::Args, Debug)]
+pub struct TokenArgs {
+    /// Base58 asset definition ID on Taira. Symbols and aliases are invalid.
+    #[arg(long, value_name = "ID")]
+    asset: AssetDefinitionId,
+}
+
+impl TokenArgs {
+    fn registration(self) -> InstructionBox {
+        InstructionBox::from(RegisterSccpTokenV1 {
+            asset_definition: self.asset,
+        })
+    }
 }
 
 /// Arguments of `iroha sccp claim`.
@@ -614,6 +647,11 @@ impl Run for Command {
             Self::Routes => {
                 let routes = blocking(context)?.sccp().registry()?;
                 context.print_data(&routes)
+            }
+            Self::RegisterToken(args) => context.finish(vec![args.registration()]),
+            Self::Token(args) => {
+                let registration = blocking(context)?.sccp().token(&args.asset)?;
+                context.print_data(&registration)
             }
             Self::Reconcile(command) => command.run(context),
             Self::FastPause(command) => command.run(context),
@@ -1802,6 +1840,60 @@ fn locate_sent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_commands_bind_the_canonical_definition_and_use_root_fee_options() {
+        use clap::Parser as _;
+        use iroha::data_model::sccp::escrow::sccp_taira_kusd_asset_definition_id;
+
+        let asset = sccp_taira_kusd_asset_definition_id();
+        let id = asset.to_string();
+        let register = ["sccp", "register-token", "--asset", id.as_str()];
+        let paid = crate::Args::try_parse_from(
+            ["iroha", "--fee-payer", "authority"]
+                .into_iter()
+                .chain(register),
+        )
+        .expect("account-funded registration");
+        assert!(paid.fee_payment.sponsor_literal().unwrap().is_none());
+        let crate::Command::Sccp(Command::RegisterToken(args)) = paid.command else {
+            panic!("expected a token registration");
+        };
+        let instruction = args.registration();
+        let payload = instruction
+            .as_any()
+            .downcast_ref::<RegisterSccpTokenV1>()
+            .unwrap();
+        assert_eq!(payload.asset_definition, asset);
+        let unsigned = crate::Args::try_parse_from(
+            ["iroha", "--emit-instructions"].into_iter().chain(register),
+        )
+        .expect("unsigned instruction");
+        assert!(unsigned.emit_instructions);
+        let lookup = crate::Args::try_parse_from(["iroha", "sccp", "token", "--asset", &id])
+            .expect("public lookup");
+        assert!(matches!(
+            lookup.command,
+            crate::Command::Sccp(Command::Token(args)) if args.asset == asset
+        ));
+    }
+
+    #[test]
+    fn token_commands_require_a_single_asset_definition_id() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: Command,
+        }
+        for action in ["register-token", "token"] {
+            assert!(Cli::try_parse_from(["sccp", action]).is_err());
+            for invalid in ["KUSD", "kusd#sora", ""] {
+                assert!(Cli::try_parse_from(["sccp", action, "--asset", invalid]).is_err());
+            }
+        }
+    }
 
     #[test]
     fn a_burn_is_claimable_from_every_revision_that_still_settles() {

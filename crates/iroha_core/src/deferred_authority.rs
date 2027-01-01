@@ -2,7 +2,7 @@
 //! opaque execution boundaries.
 //!
 //! Validator committee preparation commands, monetary staking plans and SCCP debits
-//! (`RecordSccpMessage` and `FundSccpReconciliationV1`, `specs/sccp.md` §§4.4, 4.10)
+//! (outbound, reconciliation and registration fees)
 //! must be signed instructions. An opaque deferred
 //! executable (a trigger body, an IVM or contract output, an IVM-proved overlay, or a multisig
 //! approval that such an executable derives) may not derive them. A multisig proposal is not
@@ -28,7 +28,7 @@ use iroha_data_model::{
     isi::{
         InstructionBox, RegisterBox, SetParameter,
         runtime_deferred::{ProposeCurrentBindingMultisigV1, RegisterCurrentBindingTriggerV1},
-        sccp::{FundSccpReconciliationV1, RecordSccpMessage},
+        sccp::{FundSccpReconciliationV1, RecordSccpMessage, RegisterSccpTokenV1},
     },
     parameter::Parameter,
     transaction::{Executable, ExecutableBatchItem},
@@ -46,6 +46,9 @@ enum OpaqueDeferredAuthorityError {
     StakingOperation {
         instruction_index: usize,
         instruction_wire_id: &'static str,
+    },
+    SccpTokenRegistration {
+        instruction_index: usize,
     },
     SccpFunding {
         instruction_index: usize,
@@ -80,6 +83,10 @@ impl fmt::Display for OpaqueDeferredAuthorityError {
             } => write!(
                 f,
                 "opaque deferred executable derived monetary staking operation `{instruction_wire_id}` at instruction {instruction_index}; the exact monetary plan must be a signed instruction"
+            ),
+            Self::SccpTokenRegistration { instruction_index } => write!(
+                f,
+                "SCCP token registration at instruction {instruction_index} requires a signed instruction to charge the registration fee"
             ),
             Self::SccpFunding { instruction_index } => write!(
                 f,
@@ -223,6 +230,9 @@ fn reject_opaque_committee_operation(
             instruction_wire_id,
         });
     }
+    if instruction.as_any().is::<RegisterSccpTokenV1>() {
+        return Err(OpaqueDeferredAuthorityError::SccpTokenRegistration { instruction_index });
+    }
     if instruction.as_any().is::<FundSccpReconciliationV1>() {
         return Err(OpaqueDeferredAuthorityError::SccpFunding { instruction_index });
     }
@@ -232,10 +242,10 @@ fn reject_opaque_committee_operation(
     Ok(())
 }
 
-/// Both SCCP operations that can debit a signer require signed instructions.
+/// All SCCP operations that can debit a signer require signed instructions.
 fn is_sccp_signed_debit(instruction: &InstructionBox) -> bool {
     let any = instruction.as_any();
-    any.is::<RecordSccpMessage>() || any.is::<FundSccpReconciliationV1>()
+    any.is::<RecordSccpMessage>() || any.is::<FundSccpReconciliationV1>() || any.is::<RegisterSccpTokenV1>()
 }
 
 /// Explicit consent to current runtime bindings leaves the trigger's authority unchanged.
@@ -910,7 +920,7 @@ mod tests {
         assert_eq!(
             others.len(),
             11,
-            "every current SCCP instruction except the two signed debits"
+            "every current SCCP instruction except the three signed debits"
         );
         assert!(matches!(check(&others, None), Ok(())));
         assert!(
@@ -984,6 +994,17 @@ mod tests {
             deferred > 0,
             "the sweep never reached the parse (first complete at {first_complete})"
         );
+    }
+
+    #[test]
+    fn registration_charge_requires_a_signed_instruction() {
+        let register = || InstructionBox::from(crate::smartcontracts::isi::sccp::test_support::SampleInstructions::register_token());
+        for instruction in [register(), propose(vec![register()])] {
+            assert_eq!(
+                check(&[instruction], None).map_err(crate::execution_attempt::expect_completed_rejection),
+                Err(OpaqueDeferredAuthorityError::SccpTokenRegistration { instruction_index: 0 })
+            );
+        }
     }
 
     #[test]

@@ -168,6 +168,7 @@ world_tables! {
         economic_records: (String, Vec<u8>),
         sccp_risk: (u64, iroha_data_model::sccp::risk::SccpRiskV1),
         sccp_release_at: (String, u64),
+        sccp_tokens: (AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1),
         priced_settlement_bundles: (PricedBundleIdV1, PricedBundleStateV1),
         private_swap_head_locks: (SwapPoolIdV1, SwapHeadLockV1),
         private_settlement_padding: (PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1),

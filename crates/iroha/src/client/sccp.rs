@@ -12,14 +12,15 @@ use crate::{
     http::{Method, RequestBuilder as _},
 };
 use iroha_data_model::{
-    account::address::ChainDiscriminantGuard, bridge::SccpNetworkV1, sccp::registry::SccpRouteV1,
+    account::address::ChainDiscriminantGuard, asset::AssetDefinitionId, bridge::SccpNetworkV1,
+    sccp::registry::SccpRouteV1,
 };
 use iroha_sccp::api::{
     SccpAnchorWitnessBundleV1, SccpCapabilitiesV1, SccpCertificateV1, SccpControlPageV1,
     SccpControlProofBundleV1, SccpGenerationV1, SccpGovernanceProposalDetailV1,
     SccpHistoryPathViewV1, SccpLcCheckpointCoverV1, SccpLightClientDetailV1,
     SccpMessageProofBundleV1, SccpMessageStatusV1, SccpOutboundPageV1, SccpRecentMessagesV1,
-    SccpRotationV1,
+    SccpRotationV1, SccpTokenRegistrationV1,
 };
 use iroha_sccp::solana::request::{SolanaAttestationRequestV1, SolanaAttestedV1};
 use iroha_torii_shared::route_catalog::{RouteDescriptor, sccp};
@@ -286,6 +287,35 @@ impl Sccp<'_> {
     /// Returns structured transport, HTTP or decoding errors.
     pub async fn registry(&self) -> Result<Vec<SccpRouteV1>> {
         self.get(sccp::REGISTRY, sccp::REGISTRY.path()).await
+    }
+
+    /// Read a token registration. Check the route registry separately for active deployments.
+    ///
+    /// # Errors
+    /// Preserves HTTP 404 for an unregistered token and rejects a mismatched ID or zero height.
+    pub async fn token(
+        &self,
+        asset_definition: &AssetDefinitionId,
+    ) -> Result<SccpTokenRegistrationV1> {
+        let registration: SccpTokenRegistrationV1 = self
+            .get(
+                sccp::TOKEN,
+                &path(sccp::TOKEN, &[&asset_definition.to_string()]),
+            )
+            .await?;
+        if &registration.asset_definition != asset_definition {
+            return Err(Error::ResponseBinding {
+                operation: sccp::TOKEN.stable_route_id(),
+                field: "asset_definition",
+            });
+        }
+        if registration.registered_at_height == 0 {
+            return Err(Error::ResponseBinding {
+                operation: sccp::TOKEN.stable_route_id(),
+                field: "registered_at_height",
+            });
+        }
+        Ok(registration)
     }
 
     /// Read effective revision holds and scalar reconciliation accounting.
@@ -699,6 +729,89 @@ fn decode_body<R: JsonDeserialize>(operation: &'static str, body: &[u8]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_lookup_binds_the_definition_and_preserves_missing_records() {
+        use crate::{
+            client::{
+                capability_test_support::AsyncOnlyTransport,
+                evidence_http_tests::{base_url, client_with_base_url, json_response},
+            },
+            http::StatusCode,
+        };
+        use iroha_data_model::sccp::escrow::{
+            sccp_taira_kusd_asset_definition_id, sccp_taira_xor_asset_definition_id,
+        };
+        use std::{
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        let base = client_with_base_url(base_url());
+        let _format = ChainDiscriminantGuard::enter(base.account_chain_discriminant);
+        let asset = sccp_taira_kusd_asset_definition_id();
+        let registration = SccpTokenRegistrationV1 {
+            asset_definition: asset.clone(),
+            registered_by: base.account.clone(),
+            registered_at_height: 42,
+        };
+        let wrong_asset = SccpTokenRegistrationV1 {
+            asset_definition: sccp_taira_xor_asset_definition_id(),
+            ..registration.clone()
+        };
+        let zero_height = SccpTokenRegistrationV1 {
+            registered_at_height: 0,
+            ..registration.clone()
+        };
+        let ok = |record| json_response(StatusCode::OK, &norito::json::to_json(record).unwrap());
+        let responses = Mutex::new(
+            [
+                ok(&registration),
+                ok(&wrong_asset),
+                ok(&zero_height),
+                json_response(StatusCode::NOT_FOUND, "{}"),
+            ]
+            .into_iter(),
+        );
+        let path = format!("/v1/sccp/tokens/{asset}");
+        let transport = AsyncOnlyTransport {
+            responder: Box::new(move |request| {
+                assert_eq!(request.method, Method::GET);
+                assert_eq!(&request.url[url::Position::BeforePath..], path);
+                assert_eq!(request.max_response_bytes, MAX_RESPONSE_BYTES);
+                Ok(responses
+                    .lock()
+                    .unwrap()
+                    .next()
+                    .expect("unexpected request"))
+            }),
+            requests: Arc::default(),
+            completed: Arc::default(),
+            delay: Duration::ZERO,
+        };
+        let client = base
+            .to_builder()
+            .http_transport(Arc::new(transport))
+            .build()
+            .unwrap();
+        let blocking = crate::blocking::Client::from_client(client).unwrap();
+        let lookup = || blocking.sccp().token(&asset);
+        assert_eq!(lookup().unwrap(), registration);
+        for expected in ["asset_definition", "registered_at_height"] {
+            assert!(matches!(
+                lookup(),
+                Err(Error::ResponseBinding { operation: "sccp.token.read", field }) if field == expected
+            ));
+        }
+        assert!(matches!(
+            lookup(),
+            Err(Error::Http {
+                operation: "sccp.token.read",
+                status: 404,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn anchor_response_matches_both_height_and_chunk_across_rollover() {

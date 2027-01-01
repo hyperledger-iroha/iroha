@@ -595,7 +595,7 @@ fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
     if any.is::<sccp::AcceptSccpPausePanelSeatV1>() || any.is::<sccp::EndorseSccpFastPauseV1>() {
         return Some(BASE_SCCP);
     }
-    if any.is::<sccp::FundSccpReconciliationV1>() {
+    if any.is::<sccp::FundSccpReconciliationV1>() || any.is::<sccp::RegisterSccpTokenV1>() {
         return Some(BASE_SCCP.saturating_add(BASE_TRANSFER));
     }
     if let Some(rotation) = any.downcast_ref::<sccp::ProveSccpRotationV1>() {

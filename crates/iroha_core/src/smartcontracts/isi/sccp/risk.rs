@@ -22,7 +22,7 @@ use iroha_model_base::topology::LaneId;
 use iroha_primitives::numeric::QuantityAccumulator;
 use mv::storage::StorageReadOnly as _;
 
-mod continuity;
+pub(super) mod continuity;
 pub(super) use continuity::{executable, permits_reconciliation};
 
 type Key = (SccpNetworkV1, u32);

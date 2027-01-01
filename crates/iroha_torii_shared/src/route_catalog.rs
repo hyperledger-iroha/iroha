@@ -5100,6 +5100,9 @@ pub mod sccp {
         public_get("sccp.committee.read", "/v1/sccp/committees/{generation}");
     /// Read every route with its escrow, stranded balance and revisions.
     pub const REGISTRY: RouteDescriptor = public_get("sccp.registry.read", "/v1/sccp/registry");
+    /// Read one paid SCCP token registration by asset definition ID.
+    pub const TOKEN: RouteDescriptor =
+        public_get("sccp.token.read", "/v1/sccp/tokens/{definition_id}");
     /// Have the committee sign a Solana record or clock. The request changes no State.
     pub const SOLANA_ATTESTATIONS: RouteDescriptor = RouteDescriptor::new(
         "sccp.solana.attestations",
@@ -5201,6 +5204,7 @@ pub mod sccp {
         LIGHT_CLIENT_SETS,
         LIGHT_CLIENT_CHECKPOINTS,
         REGISTRY,
+        TOKEN,
         SOLANA_ATTESTATIONS,
         FORGERY_HOLD,
         FAST_PAUSE,

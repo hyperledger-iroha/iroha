@@ -1677,6 +1677,7 @@ macro_rules! with_world_overlay_fields {
             economic_records,
             sccp_risk,
             sccp_release_at,
+            sccp_tokens,
             priced_settlement_bundles,
             private_swap_head_locks,
             private_settlement_padding,
@@ -4882,6 +4883,8 @@ pub struct WorldData {
     pub(crate) sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: Storage<String, u64>,
+    /// Permissionless SCCP registrations by asset definition.
+    pub(crate) sccp_tokens: Storage<AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
     /// Priced private-settlement bundles: the live registration with its recorded Commit
     /// certificates, or the terminal receipt or release.
     pub(crate) priced_settlement_bundles: Storage<PricedBundleIdV1, PricedBundleStateV1>,
@@ -6072,6 +6075,8 @@ pub struct WorldBlockFields<'world> {
     pub(crate) sccp_risk: StorageField<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: StorageField<'world, String, u64>,
+    /// Permissionless SCCP registrations by asset definition.
+    pub(crate) sccp_tokens: StorageField<'world, AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageField<'world, PricedBundleIdV1, PricedBundleStateV1>,
@@ -7451,6 +7456,7 @@ impl WorldBlock<'_> {
             economic_records,
             sccp_risk,
             sccp_release_at,
+            sccp_tokens,
             priced_settlement_bundles,
             private_swap_head_locks,
             private_settlement_padding,
@@ -8073,6 +8079,8 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) sccp_risk: WorldMap<'block, 'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: WorldMap<'block, 'world, String, u64>,
+    /// Permissionless SCCP registrations by asset definition.
+    pub(crate) sccp_tokens: WorldMap<'block, 'world, AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         WorldMap<'block, 'world, PricedBundleIdV1, PricedBundleStateV1>,
@@ -9527,6 +9535,11 @@ impl<'block> WorldTransaction<'block, '_> {
         let removed = self.remove_quantity_definition(definition_id);
         if let Some(definition) = removed.as_ref() {
             self.axt_asset_incarnations.remove(definition_id.clone());
+            // Registration pays for this incarnation only. A third party must never
+            // be able to prevent the issuer retiring its definition.
+            if self.sccp_tokens.get(definition_id).is_some() {
+                self.sccp_tokens.remove(definition_id.clone());
+            }
             // A direct home exists only while its incarnation is live.
             self.asset_definition_direct_homes
                 .remove(definition_id.clone());
@@ -10566,6 +10579,8 @@ pub struct WorldView<'world> {
     pub(crate) sccp_risk: StorageView<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
     pub(crate) sccp_release_at: StorageView<'world, String, u64>,
+    /// Permissionless SCCP registrations by asset definition.
+    pub(crate) sccp_tokens: StorageView<'world, AssetDefinitionId, iroha_data_model::sccp::registry::SccpTokenRegistrationV1>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageView<'world, PricedBundleIdV1, PricedBundleStateV1>,
@@ -23584,6 +23599,8 @@ macro_rules! world_ro_accessors {
             storage sccp_risk: u64 => iroha_data_model::sccp::risk::SccpRiskV1;
             /// Liability-clock release time for each registered burn.
             storage sccp_release_at: String => u64;
+            /// Permissionless SCCP registrations by asset definition.
+            storage sccp_tokens: AssetDefinitionId => iroha_data_model::sccp::registry::SccpTokenRegistrationV1;
             /// Priced private-settlement bundles.
             storage priced_settlement_bundles: PricedBundleIdV1 => PricedBundleStateV1;
             /// The live priced registration that holds each swap pool.
@@ -27638,6 +27655,7 @@ impl WorldTransaction<'_, '_> {
             economic_records: _,
             sccp_risk: _,
             sccp_release_at: _,
+            sccp_tokens: _,
             priced_settlement_bundles: _,
             private_swap_head_locks: _,
             private_settlement_padding: _,
@@ -28142,6 +28160,7 @@ impl WorldTransaction<'_, '_> {
             self.economic_records.apply_in_place();
             self.sccp_risk.apply_in_place();
             self.sccp_release_at.apply_in_place();
+            self.sccp_tokens.apply_in_place();
             self.priced_settlement_bundles.apply_in_place();
             self.private_swap_head_locks.apply_in_place();
             self.private_settlement_padding.apply_in_place();
