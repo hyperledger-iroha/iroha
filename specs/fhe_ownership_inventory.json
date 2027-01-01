@@ -16197,6 +16197,18 @@
    ]
   },
   {
+   "id": "deploy.taira_ram_lfe_settings",
+   "role": "consumer",
+   "summary": "Routine Taira updater step that installs the operator's root-private RAM-LFE program table in every validator config. It moves the table and evaluates nothing.",
+   "component": "iroha_cli",
+   "tasks": ["R.6"],
+   "files": [
+    {"path": "crates/iroha_cli/src/taira_validator_config_retirement.rs", "patterns": ["ram_lfe"], "cfg": ["unix"]},
+    {"path": "crates/iroha_cli/src/taira_validator_config_retirement_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test", "unix"], "test_only": true},
+    {"path": "scripts/taira_update_guest.py", "patterns": ["ram_lfe"]}
+   ]
+  },
+  {
    "id": "bridge.identifier_receipts",
    "component": "connect_norito_bridge",
    "role": "consumer",

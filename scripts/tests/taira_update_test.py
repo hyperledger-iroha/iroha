@@ -2704,8 +2704,8 @@ class ConfigRetirementReceiptTests(unittest.TestCase):
         rows = admission_for(plan, 'apply')['guest_plan']['allocations']
         config = next(row for row in rows if row['label'] == 'native config retirement and rollback')
         self.assertEqual(config['path'], plan['deployment']['config_root'])
-        self.assertGreaterEqual(config['bytes'], 12 * 1024**2)
-        self.assertGreaterEqual(config['inodes'], 12)
+        self.assertGreaterEqual(config['bytes'], 16 * 1024**2)
+        self.assertGreaterEqual(config['inodes'], 16)
 
     def test_exact_prepared_installed_restored_and_noop_receipts_bind_native_stamps(self):
         for changed in (False, True):

@@ -61,7 +61,7 @@ fn retirement_expands_only_retained_kura_and_preserves_explicit_caps() {
         ),
         format!("{previous}extra = 0\n"),
     ] {
-        let (out, changed) = project(drift.as_bytes()).unwrap();
+        let (out, changed) = project(drift.as_bytes(), None).unwrap();
         assert!(!changed);
         assert_eq!(out.as_slice(), drift.as_bytes());
     }
@@ -74,13 +74,13 @@ fn retirement_expands_only_retained_kura_and_preserves_explicit_caps() {
             ),
         ] {
             let input = format!("{source}{keep}{retire}");
-            let (output, changed) = project(input.as_bytes()).unwrap();
+            let (output, changed) = project(input.as_bytes(), None).unwrap();
             assert!(changed);
             let actual: toml::Table =
                 toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
             let expected: toml::Table = toml::from_str(&format!("{retained}{keep}")).unwrap();
             assert_eq!(actual, expected);
-            let (again, changed) = project(&output).unwrap();
+            let (again, changed) = project(&output, None).unwrap();
             assert!(!changed);
             assert_eq!(again.as_slice(), output.as_slice());
         }
@@ -90,7 +90,7 @@ fn retirement_expands_only_retained_kura_and_preserves_explicit_caps() {
 #[test]
 fn retirement_expands_the_shipped_taira_profile_without_changing_other_fields() {
     let original = include_bytes!("../../../configs/soranexus/taira/config.toml");
-    let (output, changed) = project(original).unwrap();
+    let (output, changed) = project(original, None).unwrap();
     assert!(changed);
     let mut expected: toml::Table = toml::from_str(std::str::from_utf8(original).unwrap()).unwrap();
     let storage = expected["nexus"]["storage"].as_table_mut().unwrap();
@@ -108,7 +108,7 @@ fn retirement_expands_the_shipped_taira_profile_without_changing_other_fields() 
     );
     let actual: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
     assert_eq!(actual, expected);
-    let (again, changed) = project(&output).unwrap();
+    let (again, changed) = project(&output, None).unwrap();
     assert!(!changed);
     assert_eq!(again.as_slice(), output.as_slice());
 }
@@ -143,7 +143,7 @@ fn retirement_leaves_other_networks_providers_and_custom_storage_untouched() {
             "disk_budget_weights = 1",
         ),
     ] {
-        let (output, changed) = project(input.as_bytes()).unwrap();
+        let (output, changed) = project(input.as_bytes(), None).unwrap();
         assert!(!changed);
         assert_eq!(output.as_slice(), input.as_bytes());
     }
@@ -155,11 +155,11 @@ fn retirement_removes_shipped_egress_with_or_without_halo2() {
     let expected: toml::Table = toml::from_str(keep).unwrap();
     for extra in ["", "[zk.halo2]\nk = 16\n"] {
         let input = format!("{keep}{extra}{SHIPPED_EGRESS}");
-        let (output, changed) = project(input.as_bytes()).unwrap();
+        let (output, changed) = project(input.as_bytes(), None).unwrap();
         assert!(changed);
         let actual: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
         assert_eq!(actual, expected);
-        let (again, changed) = project(&output).unwrap();
+        let (again, changed) = project(&output, None).unwrap();
         assert!(!changed);
         assert_eq!(again.as_slice(), output.as_slice());
     }
@@ -177,14 +177,14 @@ fn retirement_refuses_changed_or_ambiguous_egress_policy() {
         "[soracloud_runtime]\negress = false".into(),
         "soracloud_runtime = 0".into(),
     ] {
-        assert!(project(input.as_bytes()).is_err());
+        assert!(project(input.as_bytes(), None).is_err());
     }
 }
 
 #[test]
 fn retirement_preserves_every_other_toml_value() {
     let original = b"private_key = 'untouched'\n[genesis]\nfile = '/private/genesis.signed'\n[sumeragi]\nrecords_dir = '/state/records'\n[zk]\nenable_verifiers = true\n[zk.halo2]\nk = 16\n[zk.stark]\nlimit = 7\n";
-    let (projected, changed) = project(original).unwrap();
+    let (projected, changed) = project(original, None).unwrap();
     assert!(changed);
     let mut expected: toml::Table = toml::from_str(std::str::from_utf8(original).unwrap()).unwrap();
     expected
@@ -195,7 +195,7 @@ fn retirement_preserves_every_other_toml_value() {
         .remove("halo2");
     let actual: toml::Table = toml::from_str(std::str::from_utf8(&projected).unwrap()).unwrap();
     assert_eq!(actual, expected);
-    let (again, changed) = project(&projected).unwrap();
+    let (again, changed) = project(&projected, None).unwrap();
     assert!(!changed);
     assert_eq!(again.as_slice(), projected.as_slice());
 }
@@ -206,11 +206,11 @@ fn retirement_noop_preserves_exact_original_bytes() {
         b"# comment\n[zk]\nenable_verifiers = true\n".as_slice(),
         b"[sumeragi]\nrecords_dir = 'state'\n",
     ] {
-        let (output, changed) = project(original).unwrap();
+        let (output, changed) = project(original, None).unwrap();
         assert!(!changed);
         assert_eq!(output.as_slice(), original);
     }
-    let (output, changed) = project(b"[zk.halo2]\n").unwrap();
+    let (output, changed) = project(b"[zk.halo2]\n", None).unwrap();
     assert!(changed);
     let table: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
     assert!(table["zk"].as_table().unwrap().is_empty());
@@ -227,15 +227,13 @@ fn retirement_rejects_inherited_malformed_or_non_table_inputs() {
         b"",
         &[255u8],
     ] {
-        assert!(project(bytes).is_err());
+        assert!(project(bytes, None).is_err());
     }
     assert!(
-        project(&vec![
-            b' ';
-            usize::try_from(LIMIT)
-                .expect("bounded input limit fits usize")
-                + 1
-        ])
+        project(
+            &vec![b' '; usize::try_from(LIMIT).expect("bounded input limit fits usize") + 1],
+            None,
+        )
         .is_err()
     );
 }
@@ -249,7 +247,7 @@ fn retirement_checks_each_projected_runtime_before_staging() {
     let source = toml::to_string(&table).unwrap();
     let path = Path::new("/retirement-test/validator.toml");
     assert!(validate_config(source.as_bytes(), path).is_err());
-    let (candidate, changed) = project(source.as_bytes()).unwrap();
+    let (candidate, changed) = project(source.as_bytes(), None).unwrap();
     assert!(changed);
     validate_config(&candidate, path).unwrap();
     let staged = std::str::from_utf8(&candidate).unwrap();
@@ -264,4 +262,109 @@ fn retirement_checks_each_projected_runtime_before_staging() {
     ] {
         assert!(validate_config(drift.as_bytes(), path).is_err());
     }
+}
+
+const VALIDATOR: &[u8] = b"private_key = 'untouched'\n[torii]\naddress = '127.0.0.1:1'\n[torii.faucet]\namount = 7\n[zk]\nenable_verifiers = true\n";
+const PROGRAMS: &[u8] =
+    b"[[programs]]\nprogram_id = 'one'\nsecret_hex = 'aa'\n[[programs]]\nprogram_id = 'two'\n";
+
+fn table(bytes: &[u8]) -> toml::Table {
+    toml::from_str(std::str::from_utf8(bytes).unwrap()).unwrap()
+}
+
+#[test]
+fn ram_lfe_selection_adds_replaces_and_removes_only_its_table() {
+    let (added, changed) = project(VALIDATOR, Some(PROGRAMS)).unwrap();
+    assert!(changed);
+    let mut expected = table(VALIDATOR);
+    expected["torii"]
+        .as_table_mut()
+        .unwrap()
+        .insert("ram_lfe".into(), toml::Value::Table(table(PROGRAMS)));
+    assert_eq!(table(&added), expected);
+
+    // The same provisioned file leaves an updated config byte-exact.
+    let (again, changed) = project(&added, Some(PROGRAMS)).unwrap();
+    assert!(!changed);
+    assert_eq!(again.as_slice(), added.as_slice());
+    // Without a provisioned file an existing selection is retained.
+    let (kept, changed) = project(&added, None).unwrap();
+    assert!(!changed);
+    assert_eq!(kept.as_slice(), added.as_slice());
+
+    let next = b"[[programs]]\nprogram_id = 'three'\n";
+    let (replaced, changed) = project(&added, Some(next)).unwrap();
+    assert!(changed);
+    assert_eq!(
+        table(&replaced)["torii"]["ram_lfe"].as_table().unwrap(),
+        &table(next)
+    );
+
+    let (removed, changed) = project(&added, Some(b"programs = []\n")).unwrap();
+    assert!(changed);
+    assert_eq!(table(&removed), table(VALIDATOR));
+    let (vacant, changed) = project(VALIDATOR, Some(b"programs = []\n")).unwrap();
+    assert!(!changed);
+    assert_eq!(vacant.as_slice(), VALIDATOR);
+}
+
+#[test]
+fn ram_lfe_selection_combines_with_the_retired_table() {
+    let mut keep = VALIDATOR.to_vec();
+    keep.extend_from_slice(b"[soracloud_runtime]\nproduction_mode = true\n");
+    let mut original = keep.clone();
+    original.extend_from_slice(SHIPPED_EGRESS.as_bytes());
+    original.extend_from_slice(b"[zk.halo2]\nk = 16\n");
+    let (projected, changed) = project(&original, Some(PROGRAMS)).unwrap();
+    assert!(changed);
+    let (expected, _) = project(&keep, Some(PROGRAMS)).unwrap();
+    assert_eq!(table(&projected), table(&expected));
+}
+
+#[test]
+fn ram_lfe_selection_rejects_other_shapes() {
+    for input in [
+        b"".as_slice(),
+        b"bad = [",
+        &[255u8],
+        b"programs = 'one'\n",
+        b"programs = ['one']\n",
+        b"[programs]\nprogram_id = 'one'\n",
+        b"address = '0.0.0.0:1'\n[[programs]]\nprogram_id = 'one'\n",
+        b"[torii.ram_lfe]\nprograms = []\n",
+    ] {
+        assert!(project(VALIDATOR, Some(input)).is_err());
+    }
+    assert!(project(b"[zk]\nenable_verifiers = true\n", Some(PROGRAMS)).is_err());
+    let oversized = vec![b' '; usize::try_from(LIMIT).expect("bounded input limit fits usize") + 1];
+    assert!(project(VALIDATOR, Some(&oversized)).is_err());
+}
+
+#[test]
+fn retained_ram_lfe_input_is_an_operation_sibling() {
+    let parent = Path::new("/srv/taira/taira-validator-1/releases/c/config");
+    assert_eq!(
+        retained_ram_lfe(&parent.join(".config.toml.update-1.retirement-original")).unwrap(),
+        parent.join(".config.toml.update-1.retirement-ram-lfe")
+    );
+    assert!(retained_ram_lfe(&parent.join("config.toml")).is_err());
+}
+
+#[test]
+fn ram_lfe_selection_combines_with_the_storage_expansion() {
+    let mut input = BASE_STORAGE.to_owned();
+    input.push_str("[torii]\naddress = '127.0.0.1:1'\n");
+    let (expanded, changed) = project(input.as_bytes(), None).unwrap();
+    assert!(changed);
+    let (both, changed) = project(input.as_bytes(), Some(PROGRAMS)).unwrap();
+    assert!(changed);
+    let mut expected = table(&expanded);
+    expected["torii"]
+        .as_table_mut()
+        .unwrap()
+        .insert("ram_lfe".into(), toml::Value::Table(table(PROGRAMS)));
+    assert_eq!(table(&both), expected);
+    let (again, changed) = project(&both, Some(PROGRAMS)).unwrap();
+    assert!(!changed);
+    assert_eq!(again.as_slice(), both.as_slice());
 }

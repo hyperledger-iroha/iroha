@@ -14800,6 +14800,12 @@
    },
    {
     "family": "rust",
+    "path": "crates/iroha_cli/src/taira_validator_config_retirement.rs",
+    "product": "ram_lfe",
+    "symbols": ["retained_ram_lfe", "select_ram_lfe"]
+   },
+   {
+    "family": "rust",
     "path": "crates/iroha_cli/src/zk.rs",
     "product": "confidential_assets",
     "symbols": ["encode_confidential_memo_envelope", "read_confidential_memo_envelope_json"]
