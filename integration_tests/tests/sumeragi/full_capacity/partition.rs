@@ -49,10 +49,8 @@ impl Partition {
         for peer in network.validators() {
             let target = peer.p2p_address().to_string().parse::<SocketAddr>()?;
             ensure!(target.ip().is_loopback(), "expected a local P2P endpoint");
-            let lease = AllocatedPort::new();
-            let advertised = SocketAddr::from((Ipv4Addr::LOCALHOST, *lease));
-            let socket = TcpSocket::new_v4()?;
-            socket.bind(advertised)?;
+            let (lease, socket) = reserve_forwarder(AllocatedPort::new())?;
+            let advertised = socket.local_addr()?;
             pending.push(socket);
             routes.push(Route {
                 id: peer.id(),
@@ -113,6 +111,28 @@ impl Partition {
     }
 }
 
+/// A file lease keeps other test peers away, but an unrelated socket can
+/// claim the port after the allocator closes its probe. Publish only a port
+/// whose actual forwarding socket is already bound.
+fn reserve_forwarder(mut lease: AllocatedPort) -> io::Result<(AllocatedPort, TcpSocket)> {
+    const MAX_BIND_RETRIES: usize = 8;
+    let mut busy = Vec::new();
+    loop {
+        let socket = TcpSocket::new_v4()?;
+        match socket.bind((Ipv4Addr::LOCALHOST, *lease).into()) {
+            Ok(()) => return Ok((lease, socket)),
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse && busy.len() < MAX_BIND_RETRIES =>
+            {
+                // Keep each rejected lease so the next probe must try a different port.
+                busy.push(lease);
+                lease = AllocatedPort::new();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn serve(listener: TcpListener, target: SocketAddr) {
     let mut connections: JoinSet<io::Result<()>> = JoinSet::new();
     loop {
@@ -145,6 +165,22 @@ async fn forward(mut client: TcpStream, target: SocketAddr) -> io::Result<()> {
     client.set_nodelay(true)?;
     upstream.set_nodelay(true)?;
     copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_route_recovers_when_another_socket_claims_the_leased_port() -> io::Result<()> {
+    // Reproduce a bind between the allocator's probe and the actual route.
+    let first = AllocatedPort::new();
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, *first)).await?;
+    let (lease, socket) = reserve_forwarder(first)?;
+    let address = socket.local_addr()?;
+    assert_ne!(address, occupied.local_addr()?);
+    assert_eq!(address, SocketAddr::from((Ipv4Addr::LOCALHOST, *lease)));
+    assert!(TcpStream::connect(address).await.is_err());
+    let listener = socket.listen(1)?;
+    let _client = TcpStream::connect(address).await?;
+    assert_eq!(listener.local_addr()?, address);
     Ok(())
 }
 
