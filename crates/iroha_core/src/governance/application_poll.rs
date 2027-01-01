@@ -426,6 +426,10 @@ pub fn project(
 }
 
 #[cfg(test)]
+#[cfg(all(feature = "xmss-finality", feature = "iroha-core-tests"))]
+mod interop;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
