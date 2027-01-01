@@ -15,6 +15,9 @@ mod account_permissions_tests;
 #[cfg(test)]
 mod adopted_history_tests;
 
+#[cfg(test)]
+mod indexed_events_tests;
+
 mod account_aliases;
 #[cfg(test)]
 mod account_aliases_tests;
@@ -1740,6 +1743,56 @@ pub fn account_history_rows_between(
     Ok(rows)
 }
 
+/// A complete index contains at most the admitted event scan limit. Each entry
+/// is one emission, in ascending (block, output, emission) order. Seek the
+/// exclusive cursor before evaluating the current reader's visibility.
+fn indexed_contract_emission_page(
+    prepared: &collections::Prepared<'_>,
+    projections: &[ContractEventProjection],
+    lowest: u64,
+    first: u64,
+    mut visible: impl FnMut(&ContractEventProjection) -> bool,
+) -> Result<RowPage> {
+    let coordinate =
+        |row: &ContractEventProjection| (row.block_height, row.output_index, row.emission_index);
+    let after = prepared.resume_subrow_position();
+    let end = projections.partition_point(|row| {
+        row.block_height <= first && after.is_none_or(|cursor| coordinate(row) < cursor)
+    });
+    let mut items = Vec::new();
+    let mut last_visible = None;
+    for projection in projections[..end].iter().rev() {
+        if projection.block_height < lowest {
+            break;
+        }
+        if !visible(projection) {
+            continue;
+        }
+        if let Some(row) = matching_contract_emission(prepared, projection) {
+            if items.len() == prepared.limit() {
+                // Keep the lookahead row for the next page. Never put an
+                // unauthorized coordinate in a public continuation.
+                return prepared
+                    .subrow_page(items, last_visible)
+                    .map_err(Into::into);
+            }
+            items.push(row);
+        }
+        last_visible = Some(coordinate(projection));
+    }
+    prepared.subrow_page(items, None).map_err(Into::into)
+}
+
+fn matching_contract_emission(
+    prepared: &collections::Prepared<'_>,
+    projection: &ContractEventProjection,
+) -> Option<Map> {
+    let Value::Object(row) = contract_event_projection_to_json_value(projection) else {
+        unreachable!("native event projection is an object")
+    };
+    prepared.matches(&row).then_some(row)
+}
+
 /// Page the canonical emission coordinates, including Pipeline and Time roots.
 /// The exclusive cursor retains the tail of every multi-emission output. All
 /// examined output/event coordinates spend the page's work budget, including
@@ -1751,7 +1804,8 @@ fn contract_emission_page(
 ) -> Result<RowPage> {
     let after = prepared.resume_subrow_position();
     let (lowest, highest) = prepared.height_range();
-    let tip = u64::try_from(state.committed_height()).map_err(|_| history_capacity_error())?;
+    let committed = state.committed_height();
+    let tip = u64::try_from(committed).map_err(|_| history_capacity_error())?;
     let Some(anchor) = state.committed_block_hash_at_height(tip) else {
         if tip == 0 {
             return prepared.subrow_page(Vec::new(), None).map_err(Into::into);
@@ -1763,11 +1817,33 @@ fn contract_emission_page(
     let first = highest
         .min(tip)
         .min(after.map_or(u64::MAX, |position| position.0));
-    let lowest = lowest.max(history_start_height(state));
+    let floor = history_start_height(state);
+    let lowest = lowest.max(floor);
     if first < lowest {
         return prepared.subrow_page(Vec::new(), None).map_err(Into::into);
     }
     require_history_anchor(state, tip, anchor)?;
+    // An events page must never trigger a full index build. Without a matching
+    // published snapshot the bounded, newest-first carrier walk remains available.
+    if let Some(index) = cached_contract_event_index(state)?
+        && index.cache_key.committed_height == committed
+        && u64::try_from(index.cache_key.first_readable) == Ok(floor)
+        && index.cache_key.tip_block_hash.as_deref() == Some(anchor.to_string().as_str())
+    {
+        let _owner = HistoryProducerOwner::current()?;
+        let reads = HistoryVisibilityReads::new(Arc::clone(state));
+        let page = indexed_contract_emission_page(prepared, &index.items, lowest, first, |row| {
+            reads.allows_contract_event(visibility, row)
+        });
+        reads.finish()?;
+        require_history_anchor(state, tip, anchor)?;
+        if index.cache_key.first_readable != state.kura().first_readable_height().get() {
+            return Err(conversion_error(
+                "native event history boundary changed".into(),
+            ));
+        }
+        return page;
+    }
     let mut budget = HistoryReadBudget::new();
     let work = app_query_limits().max_fetch_size;
     let mut examined = 0u64;
@@ -1832,11 +1908,7 @@ fn contract_emission_page(
                     emission,
                     fee_payment.clone(),
                 )?;
-                let Value::Object(row) = contract_event_projection_to_json_value(&projection)
-                else {
-                    unreachable!("native event projection is an object")
-                };
-                if prepared.matches(&row) {
+                if let Some(row) = matching_contract_emission(prepared, &projection) {
                     if items.len() == prepared.limit() {
                         stopped = true;
                         break 'history;

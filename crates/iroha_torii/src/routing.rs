@@ -18,7 +18,11 @@ pub mod asset_movements;
 #[cfg(feature = "app_api")]
 pub mod collection_sources;
 #[cfg(feature = "app_api")]
+mod contract_event_index;
+#[cfg(feature = "app_api")]
 mod contract_events_sse;
+#[cfg(feature = "app_api")]
+pub(crate) use contract_event_index::resume_event_index;
 #[cfg(feature = "app_api")]
 mod contract_return_attempt;
 #[cfg(feature = "app_api")]
@@ -34085,12 +34089,26 @@ struct ContractActivityProjection {
 }
 #[derive(Debug, Clone)]
 struct ContractEventProjection {
+    // Swap stitching takes ownership of this string. Keep the remaining fields shared
+    // across indexed snapshots, visibility checks and projected response pages.
+    execution_hash_hex: String,
+    record: Arc<ContractEventRecord>,
+    binding: Option<Arc<BoundContractEventScope>>,
+}
+impl std::ops::Deref for ContractEventProjection {
+    type Target = ContractEventRecord;
+
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
+}
+#[derive(Debug, Clone)]
+struct ContractEventRecord {
     event_id: String,
     schema_version: u64,
     provenance: String,
     authority: Option<String>,
     timestamp_ms: Option<u64>,
-    execution_hash_hex: String,
     output_index: u64,
     emission_index: u64,
     emission: Value,
@@ -34107,6 +34125,7 @@ struct ContractEventProjection {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ContractEventIndexCacheKey {
+    first_readable: usize,
     committed_height: usize,
     tip_block_hash: Option<String>,
 }
@@ -34123,10 +34142,6 @@ struct ContractEventIndex {
     ok_positions: Vec<usize>,
     error_positions: Vec<usize>,
 }
-/// Held while the index is rebuilt, so that concurrent readers share one block walk.
-static CONTRACT_EVENT_INDEX_BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static CONTRACT_EVENT_INDEX: LazyLock<RwLock<Option<Arc<ContractEventIndex>>>> =
-    LazyLock::new(|| RwLock::new(None));
 #[derive(Debug)]
 enum ContractEventCandidatePositions<'a> {
     All,
@@ -34137,6 +34152,7 @@ fn contract_event_index_cache_key(state: &CoreState) -> ContractEventIndexCacheK
     let committed_height = state.committed_height();
     let tip_block_hash = committed_block_hash_string_at_height(state, committed_height);
     ContractEventIndexCacheKey {
+        first_readable: state.kura().first_readable_height().get(),
         committed_height,
         tip_block_hash,
     }
@@ -34780,45 +34796,50 @@ fn contract_call_metadata_names_invocation(
 }
 /// Project one authenticated committed emission without resolving current code or aliases.
 fn contract_event_projection(
-(height, block_hash, timestamp_ms): (u64, HashOf<BlockHeader>, u64),
-output_index: u64,
-emission_index: u64,
-execution_hash: Hash,
-emission: &iroha_data_model::smart_contract::event::ContractEmissionV1,
-fee_payment: Option<iroha_data_model::transaction::FeePaymentIntent>,
+    (height, block_hash, timestamp_ms): (u64, HashOf<BlockHeader>, u64),
+    output_index: u64,
+    emission_index: u64,
+    execution_hash: Hash,
+    emission: &iroha_data_model::smart_contract::event::ContractEmissionV1,
+    fee_payment: Option<iroha_data_model::transaction::FeePaymentIntent>,
 ) -> Result<ContractEventProjection> {
-    let payload = ivm::value_record::render_entrypoint_return_record(&emission.definition.payload_type, &emission.payload)
-        .map_err(|error| conversion_error(format!("committed contract emission is malformed: {error}")))?;
-    let (mut participants, asset_ids, numeric_fields) = collect_contract_event_payload_fields(&payload);
+    let payload = ivm::value_record::render_entrypoint_return_record(
+        &emission.definition.payload_type,
+        &emission.payload,
+    )
+    .map_err(|error| {
+        conversion_error(format!("committed contract emission is malformed: {error}"))
+    })?;
+    let (mut participants, asset_ids, numeric_fields) =
+        collect_contract_event_payload_fields(&payload);
     participants.push(emission.caller.to_string());
     participants.sort();
     participants.dedup();
     Ok(ContractEventProjection {
-        event_id: format!("{block_hash}:{output_index}:{emission_index}"),
-        schema_version: CONTRACT_EVENT_SCHEMA_VERSION,
-        provenance: CONTRACT_EVENT_PROVENANCE.to_owned(),
-        authority: Some(emission.caller.to_string()),
-        timestamp_ms: Some(timestamp_ms),
         execution_hash_hex: execution_hash.to_string(),
-        output_index,
-        emission_index,
-        emission: norito::json::to_value(emission).map_err(|error| conversion_error(error.to_string()))?,
-        block_height: height,
-        block_hash_hex: block_hash.to_string(),
-        result_ok: true,
-        contract_address: emission.contract.to_string(),
-        event_kind: emission.definition.name.to_string(),
-        participants,
-        asset_ids,
-        numeric_fields,
-        payload: Some(payload),
-        fee_payment,
+        binding: None,
+        record: Arc::new(ContractEventRecord {
+            event_id: format!("{block_hash}:{output_index}:{emission_index}"),
+            schema_version: CONTRACT_EVENT_SCHEMA_VERSION,
+            provenance: CONTRACT_EVENT_PROVENANCE.to_owned(),
+            authority: Some(emission.caller.to_string()),
+            timestamp_ms: Some(timestamp_ms),
+            output_index,
+            emission_index,
+            emission: norito::json::to_value(emission)
+                .map_err(|error| conversion_error(error.to_string()))?,
+            block_height: height,
+            block_hash_hex: block_hash.to_string(),
+            result_ok: true,
+            contract_address: emission.contract.to_string(),
+            event_kind: emission.definition.name.to_string(),
+            participants,
+            asset_ids,
+            numeric_fields,
+            payload: Some(payload),
+            fee_payment,
+        }),
     })
-}
-fn contract_event_projections_for_height_range(
-    state: &CoreState, start_height: usize, end_height: usize, expected_end_hash: HashOf<BlockHeader>,
-) -> Result<Vec<ContractEventProjection>> {
-    project_contract_events(state, start_height, end_height, expected_end_hash, |_, _, _, projection| Ok(projection))
 }
 /// Project every contract event committed at `start_height..=end_height`, oldest first.
 fn project_contract_events<T>(
@@ -34838,113 +34859,53 @@ fn project_contract_events<T>(
     let mut rows = Vec::new();
     for height in start_height..=end_height {
         let block = budget.read(state, NonZeroUsize::new(height).ok_or_else(history_capacity_error)?)?;
-        let timestamp_ms = u64::try_from(block.header().creation_time().as_millis()).map_err(|_| history_capacity_error())?;
-        for (output_index, output) in block.execution_outputs().iter().enumerate() {
-            let emissions = output.result().contract_events();
-            if emissions.is_empty() { continue; }
-            if output.result().as_ref().is_err() { return Err(conversion_error("rejected output retains contract emissions".into())); }
-            let count = rows.len().checked_add(emissions.len()).ok_or_else(history_capacity_error)?;
-            check_history_retention(count, maximum)?;
-            let execution_hash = output.execution_call_hash(block.hash(), &*block).map_err(conversion_error)?;
-            let fee_payment = output_fee_projection(&block, output)?;
-            for (emission_index, emission) in emissions.iter().enumerate() {
-                let projection = contract_event_projection(
-                    (height as u64, block.hash(), timestamp_ms),
-                    output_index as u64,
-                    emission_index as u64,
-                    execution_hash,
-                    emission,
-                    fee_payment.clone(),
-                )?;
-                rows.push(project(&block, output, emission, projection)?);
-            }
-        }
+        project_contract_block(&block, height, maximum, &mut rows, &mut project)?;
     }
     require_history_anchor(state, end, expected_end_hash)?;
     Ok(rows)
 }
-fn build_contract_event_index(
-    state: &CoreState,
-    cache_key: &ContractEventIndexCacheKey,
-) -> Result<ContractEventIndex> {
-    let mut index = ContractEventIndex {
-        cache_key: cache_key.clone(),
-        ..ContractEventIndex::default()
-    };
-    let Some(expected_end_hash) = history_cache_anchor(index.cache_key.committed_height, index.cache_key.tip_block_hash.as_deref())? else { return Ok(index); };
-    for projection in
-        contract_event_projections_for_height_range(state, state.kura().first_readable_height().get(), cache_key.committed_height, expected_end_hash)?
-    {
-        append_contract_event_projection(&mut index, projection);
+fn project_contract_block<T>(
+    block: &SignedBlock, height: usize, maximum: u64, rows: &mut Vec<T>,
+    mut project: impl FnMut(
+        &SignedBlock,
+        &iroha_data_model::block::execution_output::ExecutionOutputV1,
+        &iroha_data_model::smart_contract::event::ContractEmissionV1,
+        ContractEventProjection,
+    ) -> Result<T>,
+) -> Result<()> {
+    let timestamp_ms = u64::try_from(block.header().creation_time().as_millis()).map_err(|_| history_capacity_error())?;
+    for (output_index, output) in block.execution_outputs().iter().enumerate() {
+        let emissions = output.result().contract_events();
+        if emissions.is_empty() { continue; }
+        if output.result().as_ref().is_err() { return Err(conversion_error("rejected output retains contract emissions".into())); }
+        let count = rows.len().checked_add(emissions.len()).ok_or_else(history_capacity_error)?;
+        check_history_retention(count, maximum)?;
+        let execution_hash = output.execution_call_hash(block.hash(), block).map_err(conversion_error)?;
+        let fee_payment = output_fee_projection(block, output)?;
+        for (emission_index, emission) in emissions.iter().enumerate() {
+            let projection = contract_event_projection(
+                (height as u64, block.hash(), timestamp_ms),
+                output_index as u64,
+                emission_index as u64,
+                execution_hash,
+                emission,
+                fee_payment.clone(),
+            )?;
+            rows.push(project(block, output, emission, projection)?);
+        }
     }
-    check_history_retention(index.items.len(), app_query_limits().max_fetch_size)?;
-    Ok(index)
+    Ok(())
 }
-fn contract_event_cache_extends_append_only(
-    existing: &ContractEventIndex,
-    state: &CoreState,
-    next_key: &ContractEventIndexCacheKey,
-) -> bool {
-    if next_key.committed_height < existing.cache_key.committed_height {
-        return false;
-    }
-    if next_key.committed_height == existing.cache_key.committed_height {
-        return existing.cache_key == *next_key;
-    }
-    if existing.cache_key.committed_height == 0 {
-        return true;
-    }
-    committed_block_hash_string_at_height(state, existing.cache_key.committed_height)
-        == existing.cache_key.tip_block_hash
-}
-fn extend_contract_event_index(
-    existing: &ContractEventIndex,
-    state: &CoreState,
-    next_key: ContractEventIndexCacheKey,
-) -> Result<ContractEventIndex> {
-    let expected_end_hash = history_cache_anchor(next_key.committed_height, next_key.tip_block_hash.as_deref())?
-        .ok_or_else(|| conversion_error("nonempty history extension has no tip".into()))?;
-    let mut index = existing.clone();
-    let start_height = existing.cache_key.committed_height.saturating_add(1);
-    for projection in
-        contract_event_projections_for_height_range(state, start_height, next_key.committed_height, expected_end_hash)?
-    {
-        append_contract_event_projection(&mut index, projection);
-    }
-    index.cache_key = next_key;
-    check_history_retention(index.items.len(), app_query_limits().max_fetch_size)?;
-    Ok(index)
-}
-fn contract_event_index_snapshot(state: &CoreState) -> Result<Arc<ContractEventIndex>> {
+fn contract_event_index_snapshot(state: &Arc<CoreState>) -> Result<Arc<ContractEventIndex>> {
     reject_emergency_fast_history_index(state)?;
     let cache_key = contract_event_index_cache_key(state);
-    let cached = || {
-        CONTRACT_EVENT_INDEX
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-    };
-    let current = |index: &Arc<ContractEventIndex>| index.cache_key == cache_key;
-    if let Some(existing) = cached().filter(current) {
-        return Ok(existing);
+    contract_event_index::INDEX.snapshot(state, cache_key)
+}
+fn cached_contract_event_index(state: &Arc<CoreState>) -> Result<Option<Arc<ContractEventIndex>>> {
+    if state.emergency_fast_startup_enabled() {
+        return Ok(None);
     }
-    let _build = CONTRACT_EVENT_INDEX_BUILD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let existing = cached();
-    if let Some(existing) = existing.as_ref().filter(|index| current(index)) {
-        return Ok(Arc::clone(existing));
-    }
-    let rebuilt = Arc::new(match existing {
-        Some(existing) if contract_event_cache_extends_append_only(&existing, state, &cache_key) => {
-            extend_contract_event_index(&existing, state, cache_key.clone())?
-        }
-        _ => build_contract_event_index(state, &cache_key)?,
-    });
-    if let Ok(mut guard) = CONTRACT_EVENT_INDEX.write() {
-        *guard = Some(Arc::clone(&rebuilt));
-    }
-    Ok(rebuilt)
+    contract_event_index::INDEX.cached(state, &contract_event_index_cache_key(state))
 }
 #[cfg(all(test, feature = "app_api"))]
 routing_test! { sync emergency_fast_history_guard_precedes_every_lazy_full_index_build {
@@ -36146,47 +36107,91 @@ pub fn committed_transactions_snapshot(
 app_api_items! {
 struct HistoryVisibilityReads {
     state: Arc<CoreState>,
+    first_readable: usize,
     height: u64,
     anchor: Option<HashOf<BlockHeader>>,
     reads: std::sync::Mutex<HistoryVisibilityReadState>,
 }
 struct HistoryVisibilityReadState {
-    budget: HistoryReadBudget,
-    block: Option<(usize, SharedSignedBlock)>,
+    block: Option<(u64, HashOf<BlockHeader>)>,
     error: Option<Error>,
 }
 impl HistoryVisibilityReads {
+    // A caller may have waited for the builder while commits continued.
+    // Pin the exact snapshot consumed by both selection and visibility.
+    fn for_index(state: &Arc<CoreState>, index: &ContractEventIndex) -> Result<Self> {
+        let key = &index.cache_key;
+        let anchor = history_cache_anchor(key.committed_height, key.tip_block_hash.as_deref())?;
+        let height = u64::try_from(key.committed_height).map_err(|_| history_capacity_error())?;
+        Ok(Self {
+            state: Arc::clone(state),
+            first_readable: key.first_readable,
+            height,
+            anchor,
+            reads: std::sync::Mutex::new(HistoryVisibilityReadState { block: None, error: None }),
+        })
+    }
+
     fn new(state: Arc<CoreState>) -> Self {
         let height = u64::try_from(state.committed_height()).unwrap_or(u64::MAX);
         let anchor = state.committed_block_hash_at_height(height);
         Self {
+            first_readable: state.kura().first_readable_height().get(),
             state,
             height,
             anchor,
             reads: std::sync::Mutex::new(HistoryVisibilityReadState {
-                budget: HistoryReadBudget::new(),
                 block: None,
                 error: None,
             }),
         }
     }
-    fn allows_contract_event(&self, visibility: &DataspaceReadVisibility, projection: &ContractEventProjection) -> bool {
-        let mut reads = self.reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if reads.error.is_some() { return false; }
+    fn allows_contract_event(
+        &self,
+        visibility: &DataspaceReadVisibility,
+        projection: &ContractEventProjection,
+    ) -> bool {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reads.error.is_some() {
+            return false;
+        }
         let result = (|| -> Result<bool> {
-            if projection.block_height == 0 || projection.block_height > self.height {
-                return Err(conversion_error("event visibility source exceeds its captured prefix".into()));
+            let height = projection.block_height;
+            if height == 0 || height > self.height {
+                return Err(conversion_error(
+                    "event visibility source exceeds its captured prefix".into(),
+                ));
             }
-            let height = usize::try_from(projection.block_height).ok().and_then(NonZeroUsize::new)
-                .ok_or_else(|| conversion_error("event visibility height exceeds host range".into()))?;
-            if reads.block.as_ref().is_none_or(|(cached_height, _)| *cached_height != height.get()) {
-                let block = reads.budget.read(&self.state, height)?;
-                reads.block = Some((height.get(), block));
+            let binding = projection.bound_scope()?;
+            // Only the index builder opens authenticated carriers. Recheck the committed
+            // journal for each distinct source, even when two rows claim the same height.
+            let source = (height, binding.block_hash);
+            if reads.block != Some(source) {
+                let nonzero = usize::try_from(height)
+                    .ok()
+                    .and_then(NonZeroUsize::new)
+                    .ok_or_else(|| {
+                        conversion_error("event visibility height exceeds host range".into())
+                    })?;
+                self.state
+                    .kura()
+                    .require_readable(nonzero)
+                    .map_err(history_query_error)?;
+                require_history_anchor(&self.state, height, binding.block_hash)?;
+                reads.block = Some(source);
             }
-            let (_, block) = reads.block.as_ref().expect("retained authenticated carrier");
-            native_contract_emission_is_visible_in_block(visibility, projection, block)
+            Ok(binding.scope.allows(visibility))
         })();
-        match result { Ok(allowed) => allowed, Err(error) => { reads.error = Some(error); false } }
+        match result {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                reads.error = Some(error);
+                false
+            }
+        }
     }
     // Consuming finish is mandatory on every successful or early-return response;
     // bool filter callbacks cannot turn a read refusal into a partial successful page.
@@ -36198,19 +36203,21 @@ impl HistoryVisibilityReads {
         if let Some(error) = reads.error {
             return Err(error);
         }
-        if (self.height != 0 && self.anchor.is_none())
+        if self.first_readable != self.state.kura().first_readable_height().get()
+            || (self.height != 0 && self.anchor.is_none())
             || self.state.committed_block_hash_at_height(self.height) != self.anchor
         {
             return Err(conversion_error(
                 "visibility history prefix changed during projection".into(),
             ));
         }
-        if let Some((height, block)) = reads.block
-            && self.state.committed_block_hash_at_height(height as u64) != Some(block.hash()) {
-                return Err(conversion_error(
-                    "visibility carrier changed during projection".into(),
-                ));
-            }
+        if let Some((height, hash)) = reads.block
+            && self.state.committed_block_hash_at_height(height) != Some(hash)
+        {
+            return Err(conversion_error(
+                "visibility carrier changed during projection".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -41872,11 +41879,13 @@ fn contract_event_projection_is_visible(
 /// Emitting contracts preserve the authenticated private root scope. Network-sourced callbacks
 /// additionally retain their immutable input route; Time and BlockApproved events are public
 /// source facts. No current trigger or alias lookup belongs here.
+#[derive(Debug)]
 struct ContractEmissionScope {
     /// The emitter's data space, or `None` when its address names none and nobody may read it.
     emitter: Option<DataSpaceId>,
     source: ContractEmissionSource,
 }
+#[derive(Debug)]
 enum ContractEmissionSource {
     Public,
     /// The complete committed route of the calling input, or `None` if it is not attributable.
@@ -41929,26 +41938,89 @@ fn native_contract_emission_source_is_visible(
 ) -> bool {
     ContractEmissionScope::of(block, output, emission).allows(visibility)
 }
+/// Source facts retained by the event index. The shared record pins the exact emission,
+/// coordinates and projected fields validated at insertion, without retaining the block.
+#[derive(Debug)]
+struct BoundContractEventScope {
+    block_hash: HashOf<BlockHeader>,
+    record: Arc<ContractEventRecord>,
+    execution_hash_hex: String,
+    scope: ContractEmissionScope,
+}
+impl ContractEventProjection {
+    fn bound_scope(&self) -> Result<&BoundContractEventScope> {
+        self.binding
+            .as_deref()
+            .filter(|binding| {
+                Arc::ptr_eq(&binding.record, &self.record)
+                    && binding.execution_hash_hex == self.execution_hash_hex
+            })
+            .ok_or_else(|| {
+                conversion_error("event projection lost its authenticated source".into())
+            })
+    }
+}
+
+/// Called only with a freshly authenticated carrier, before publishing its index rows.
+fn bind_contract_event_scope(
+    projection: &mut ContractEventProjection,
+    block: &SignedBlock,
+) -> Result<()> {
+    projection.binding = None;
+    let scope = authenticated_contract_emission_scope(projection, block)?;
+    projection.binding = Some(Arc::new(BoundContractEventScope {
+        block_hash: block.hash(),
+        record: Arc::clone(&projection.record),
+        execution_hash_hex: projection.execution_hash_hex.clone(),
+        scope,
+    }));
+    Ok(())
+}
+
+#[cfg(test)]
 fn native_contract_emission_is_visible_in_block(
     visibility: &DataspaceReadVisibility,
     projection: &ContractEventProjection,
     block: &SignedBlock,
 ) -> Result<bool> {
-    if block.header().height().get() != projection.block_height || block.hash().to_string() != projection.block_hash_hex {
-        return Err(conversion_error("event carrier differs from the projected source".into()));
+    Ok(authenticated_contract_emission_scope(projection, block)?.allows(visibility))
+}
+
+fn authenticated_contract_emission_scope(
+    projection: &ContractEventProjection,
+    block: &SignedBlock,
+) -> Result<ContractEmissionScope> {
+    if block.header().height().get() != projection.block_height
+        || block.hash().to_string() != projection.block_hash_hex
+    {
+        return Err(conversion_error(
+            "event carrier differs from the projected source".into(),
+        ));
     }
-    let output = usize::try_from(projection.output_index).ok().and_then(|index| block.execution_outputs().get(index))
+    let output = usize::try_from(projection.output_index)
+        .ok()
+        .and_then(|index| block.execution_outputs().get(index))
         .ok_or_else(|| conversion_error("event output coordinate is absent".into()))?;
-    let emission = usize::try_from(projection.emission_index).ok().and_then(|index| output.result().contract_events().as_slice().get(index))
+    let emission = usize::try_from(projection.emission_index)
+        .ok()
+        .and_then(|index| output.result().contract_events().as_slice().get(index))
         .ok_or_else(|| conversion_error("event emission coordinate is absent".into()))?;
-    let hash = output.execution_call_hash(block.hash(), block).map_err(conversion_error)?;
-    if output.result().as_ref().is_err() || hash.to_string() != projection.execution_hash_hex
+    let hash = output
+        .execution_call_hash(block.hash(), block)
+        .map_err(conversion_error)?;
+    if output.result().as_ref().is_err()
+        || !projection.result_ok
+        || hash.to_string() != projection.execution_hash_hex
         || emission.contract.to_string() != projection.contract_address
         || emission.definition.name.as_ref() != projection.event_kind
-        || norito::json::to_value(emission).map_err(|error| conversion_error(error.to_string()))? != projection.emission {
-        return Err(conversion_error("event projection differs from its authenticated output".into()));
+        || norito::json::to_value(emission).map_err(|error| conversion_error(error.to_string()))?
+            != projection.emission
+    {
+        return Err(conversion_error(
+            "event projection differs from its authenticated output".into(),
+        ));
     }
-    Ok(native_contract_emission_source_is_visible(visibility, block, output, emission))
+    Ok(ContractEmissionScope::of(block, output, emission))
 }
 #[cfg(test)]
 mod native_contract_emission_source_visibility_tests {
@@ -48078,15 +48150,37 @@ fn validate_swap_rollup_count_mode(raw: Option<&str>, endpoint: &'static str) ->
         }),
     }
 }
+/// Authority positions follow insertion order. They narrow the scan but grant no visibility.
+fn collect_visible_swap_events(
+    index: &ContractEventIndex,
+    authority: &str,
+    contract_address: &str,
+    mut is_visible: impl FnMut(&ContractEventProjection) -> bool,
+) -> Vec<ContractEventProjection> {
+    index
+        .by_authority
+        .get(authority)
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|&position| index.items.get(position))
+        .filter(|projection| {
+            is_visible(projection)
+                && projection.result_ok
+                && projection.authority.as_deref() == Some(authority)
+                && projection.contract_address == contract_address
+                && projection.event_kind == "swap_executed"
+        })
+        .cloned()
+        .collect()
+}
+/// Return the event snapshot with the fills so account activity sees the same committed prefix.
 fn load_swap_fill_rollup(
     endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     visibility: &DataspaceReadVisibility,
     params: &ContractRollupSwapsFillsParams,
-) -> Result<SwapFillRollup> {
-    let visibility_owner = HistoryVisibilityReads::new(Arc::clone(state));
-    let visibility_reads = &visibility_owner;
-    let response = (|| {
+) -> Result<(SwapFillRollup, Arc<ContractEventIndex>)> {
     let telemetry = MaybeTelemetry::disabled();
     let (authority_id, authority) = parse_account_literal_with_state(
         state.as_ref(),
@@ -48111,29 +48205,16 @@ fn load_swap_fill_rollup(
     let contract_address = prepared.contract_address.clone();
     let contract_alias = prepared.contract_alias.clone();
     let contract_address_literal = contract_address.to_string();
-    let index = contract_event_index_snapshot(state.as_ref())?;
-    let swap_events: Vec<ContractEventProjection> = index
-        .items
-        .iter()
-        .rev()
-        // Scope the source sequence before applying the caller's authority,
-        // contract, module, and event-kind selectors.
-        .filter(|projection| {
+    let index = contract_event_index_snapshot(state)?;
+    let visibility_owner = HistoryVisibilityReads::for_index(state, &index)?;
+    let visibility_reads = &visibility_owner;
+    let response = (|| {
+    let swap_events =
+        collect_visible_swap_events(&index, &authority, &contract_address_literal, |projection| {
             contract_event_projection_is_visible(visibility_reads, visibility, projection)
-        })
-        .filter(|projection| {
-            projection.result_ok
-                && projection.authority.as_deref() == Some(authority.as_str())
-                && projection.contract_address == contract_address_literal
-                && matches!(
-                    projection.event_kind.as_str(),
-                    "swap_executed"
-                )
-        })
-        .cloned()
-        .collect();
+        });
     if swap_events.is_empty() {
-        return Ok(SwapFillRollup {
+        let empty = SwapFillRollup {
             authority,
             contract_address: String::new(),
             contract_alias: None,
@@ -48142,7 +48223,8 @@ fn load_swap_fill_rollup(
             history_head: 0,
             scanned: 0,
             items: Vec::new(),
-        });
+        };
+        return Ok((empty, index));
     }
     let (assets_value, _) = call_contract_view_value(
         endpoint,
@@ -48198,7 +48280,7 @@ fn load_swap_fill_rollup(
         .max()
         .unwrap_or_default();
     let scanned = stitched.len();
-    Ok(SwapFillRollup {
+    let fills = SwapFillRollup {
         authority,
         contract_address: contract_address_literal,
         contract_alias: contract_alias.map(|value| value.to_string()),
@@ -48207,7 +48289,8 @@ fn load_swap_fill_rollup(
         history_head,
         scanned,
         items: stitched,
-    })
+    };
+    Ok((fills, index))
 
     })();
     visibility_owner.finish()?;
@@ -48485,7 +48568,17 @@ fn collect_trader_activity_page(
             items.push(projection.clone());
         }
     };
-    match contract_event_candidate_positions(index, params) {
+    // Intersecting even a short authority list with all successful positions
+    // can walk the entire history. Recheck every selector on visible rows.
+    let candidates = if let Some(authority) = params.authority.as_deref() {
+        let Some(positions) = index.by_authority.get(authority) else {
+            return (items, matched);
+        };
+        ContractEventCandidatePositions::Indexed(std::borrow::Cow::Borrowed(positions))
+    } else {
+        contract_event_candidate_positions(index, params)
+    };
+    match candidates {
         ContractEventCandidatePositions::All => {
             for projection in index.items.iter().rev() {
                 visit(projection);
@@ -48512,7 +48605,7 @@ pub async fn handle_v1_contracts_rollups_swaps_fills_get(
     validate_swap_rollup_count_mode(params.count_mode.as_deref(), ENDPOINT_CONTRACTS_ROLLUPS_SWAPS_FILLS)?;
     let endpoint = endpoint.clone();
     run_history_rollup(move || {
-    let rollup = load_swap_fill_rollup(&endpoint, &state, &visibility, &params)?;
+    let (rollup, _) = load_swap_fill_rollup(&endpoint, &state, &visibility, &params)?;
     Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(
         &swap_fill_rollup_to_json_value(&rollup, params.limit, params.offset),
         "{}",
@@ -48530,7 +48623,7 @@ pub async fn handle_v1_contracts_rollups_swaps_candles_get(
     validate_swap_rollup_count_mode(params.count_mode.as_deref(), ENDPOINT_CONTRACTS_ROLLUPS_SWAPS_CANDLES)?;
     let endpoint = endpoint.clone();
     run_history_rollup(move || {
-    let fills = load_swap_fill_rollup(
+    let (fills, _) = load_swap_fill_rollup(
         &endpoint,
         &state,
         &visibility,
@@ -48651,9 +48744,6 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
 ) -> Result<Response> {
     let endpoint = endpoint.clone();
     run_history_rollup(move || {
-    let visibility_owner = HistoryVisibilityReads::new(Arc::clone(&state));
-    let visibility_reads = &visibility_owner;
-    let response = (|| {
     if params.market_id.trim().is_empty() {
         return Err(Error::AppQueryValidation {
             code: "invalid_market_id",
@@ -48674,7 +48764,10 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
         params.count_mode.as_deref(),
         ENDPOINT_CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY,
     );
-    let index = contract_event_index_snapshot(state.as_ref())?;
+    let index = contract_event_index_snapshot(&state)?;
+    let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
+    let visibility_reads = &visibility_owner;
+    let response = (|| {
     Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(
         &uranai_market_history_rollup_to_json_value(
             index.as_ref(),
@@ -48705,9 +48798,6 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
     _telemetry: MaybeTelemetry,
 ) -> Result<Response> {
     run_history_rollup(move || {
-    let visibility_owner = HistoryVisibilityReads::new(Arc::clone(&state));
-    let visibility_reads = &visibility_owner;
-    let response = (|| {
     let cap = app_query_page_cap(&state);
     let pagination = enforce_app_pagination(
         params.limit,
@@ -48719,7 +48809,10 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
         params.count_mode.as_deref(),
         ENDPOINT_CONTRACTS_ROLLUPS_TRADER_ACTIVITY,
     );
-    let index = contract_event_index_snapshot(state.as_ref())?;
+    let index = contract_event_index_snapshot(&state)?;
+    let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
+    let visibility_reads = &visibility_owner;
+    let response = (|| {
     let (items, total) = collect_trader_activity_page(
         index.as_ref(),
         &params,
@@ -48729,13 +48822,11 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
         },
     );
     let page = page_result_from_counted_items(items, total, params.offset, count_mode);
-    let activity_items = page
-        .items.clone();
     let mut top = Map::new();
     top.insert("ok".into(), Value::Bool(true));
     top.insert(
         "items".into(),
-        Value::Array(contract_event_projections_to_json(&activity_items)),
+        Value::Array(contract_event_projections_to_json(&page.items)),
     );
     insert_page_metadata(&mut top, &page, count_mode);
     Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}")))
@@ -48755,10 +48846,7 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
 ) -> Result<Response> {
     let endpoint = endpoint.clone();
     run_history_rollup(move || {
-    let visibility_owner = HistoryVisibilityReads::new(Arc::clone(&state));
-    let visibility_reads = &visibility_owner;
-    let response = (|| {
-    let fills = load_swap_fill_rollup(
+    let (fills, index) = load_swap_fill_rollup(
         &endpoint,
         &state,
         &visibility,
@@ -48773,6 +48861,9 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
         },
     )?;
     let analytics = compute_swap_analytics(&fills.items);
+    let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
+    let visibility_reads = &visibility_owner;
+    let response = (|| {
     let activity_params = ContractEventGetParams {
         limit: Some(64),
         offset: 0,
@@ -48794,7 +48885,6 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
         cap,
         ENDPOINT_CONTRACTS_ROLLUPS_TRADER_ACCOUNT,
     )?;
-    let index = contract_event_index_snapshot(state.as_ref())?;
     let (activity_projections, _) = collect_trader_activity_page(
         index.as_ref(),
         &activity_params,
@@ -48803,7 +48893,6 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
             contract_event_projection_is_visible(visibility_reads, &visibility, projection)
         },
     );
-    let activity_items = activity_projections.clone();
     let mut top = Map::new();
     top.insert("ok".into(), Value::Bool(true));
     top.insert("authority".into(), Value::from(fills.authority.clone()));
@@ -48821,7 +48910,7 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
     top.insert("metrics".into(), swap_analytics_to_json_value(&analytics));
     top.insert(
         "activity".into(),
-        Value::Array(contract_event_projections_to_json(&activity_items)),
+        Value::Array(contract_event_projections_to_json(&activity_projections)),
     );
     Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}")))
 
@@ -49126,40 +49215,42 @@ mod tx_projection_display_tests {
     routing_test! { sync contract_event_projection_json_preserves_generic_fields
         let account: AccountId = ALICE_ID.clone();
         let projection = ContractEventProjection {
-            output_index: 0,
-            emission_index: 0,
-            emission: Value::Null,
-            event_id: "feedface:0".into(),
-            schema_version: 1,
-            provenance: "emitted".into(),
-            authority: Some(account.to_string()),
-            timestamp_ms: Some(456),
             execution_hash_hex: "feedface".into(),
-            block_height: 9,
-            block_hash_hex: "block-feedface".into(),
-            result_ok: true,
-            contract_address: "irohac1router".into(),
-
-            event_kind: "route_swap".into(),
-            participants: vec![account.to_string()],
-            asset_ids: vec!["xor#universal".into()],
-            numeric_fields: norito::json!({ "amount_in": 10 })
-                .as_object()
-                .cloned()
-                .expect("object"),
-            payload: Some(norito::json!({
-                "amount_in": 10,
-                "min_out": 9
-            })),
-            fee_payment: Some(iroha_data_model::transaction::FeePaymentIntent::sponsor(
-                iroha_data_model::nexus::FeeSponsorProgramId::new(
-                    account.clone(),
-                    "projection".parse().expect("program name"),
-                ),
-                1,
-                Vec::new(),
-                std::num::NonZeroU64::new(100_000),
-            )),
+            binding: None,
+            record: Arc::new(ContractEventRecord {
+                output_index: 0,
+                emission_index: 0,
+                emission: Value::Null,
+                event_id: "feedface:0".into(),
+                schema_version: 1,
+                provenance: "emitted".into(),
+                authority: Some(account.to_string()),
+                timestamp_ms: Some(456),
+                block_height: 9,
+                block_hash_hex: "block-feedface".into(),
+                result_ok: true,
+                contract_address: "irohac1router".into(),
+                event_kind: "route_swap".into(),
+                participants: vec![account.to_string()],
+                asset_ids: vec!["xor#universal".into()],
+                numeric_fields: norito::json!({ "amount_in": 10 })
+                    .as_object()
+                    .cloned()
+                    .expect("object"),
+                payload: Some(norito::json!({
+                    "amount_in": 10,
+                    "min_out": 9
+                })),
+                fee_payment: Some(iroha_data_model::transaction::FeePaymentIntent::sponsor(
+                    iroha_data_model::nexus::FeeSponsorProgramId::new(
+                        account.clone(),
+                        "projection".parse().expect("program name"),
+                    ),
+                    1,
+                    Vec::new(),
+                    std::num::NonZeroU64::new(100_000),
+                )),
+            }),
         };
         let items = contract_event_projections_to_json(&[projection]);
         assert_eq!(items[0]["event_kind"].as_str(), Some("route_swap"));
@@ -49173,92 +49264,100 @@ mod tx_projection_display_tests {
         let bob: AccountId = BOB_ID.clone();
         let items = vec![
             ContractEventProjection {
-            output_index: 0,
-            emission_index: 0,
-            emission: Value::Null,
-                event_id: "hash-1:0".into(),
-                schema_version: 1,
-                provenance: "emitted".into(),
-                authority: Some(alice.to_string()),
-                timestamp_ms: Some(100),
                 execution_hash_hex: "hash-1".into(),
-                block_height: 1,
-                block_hash_hex: "block-1".into(),
-                result_ok: true,
-                contract_address: "router-a".into(),
-
-                event_kind: "route_swap".into(),
-                participants: vec![alice.to_string()],
-                asset_ids: vec!["xor#universal".into()],
-                numeric_fields: Map::new(),
-                payload: None,
-                fee_payment: None,
+                binding: None,
+                record: Arc::new(ContractEventRecord {
+                    output_index: 0,
+                    emission_index: 0,
+                    emission: Value::Null,
+                    event_id: "hash-1:0".into(),
+                    schema_version: 1,
+                    provenance: "emitted".into(),
+                    authority: Some(alice.to_string()),
+                    timestamp_ms: Some(100),
+                    block_height: 1,
+                    block_hash_hex: "block-1".into(),
+                    result_ok: true,
+                    contract_address: "router-a".into(),
+                    event_kind: "route_swap".into(),
+                    participants: vec![alice.to_string()],
+                    asset_ids: vec!["xor#universal".into()],
+                    numeric_fields: Map::new(),
+                    payload: None,
+                    fee_payment: None,
+                }),
             },
             ContractEventProjection {
-            output_index: 0,
-            emission_index: 0,
-            emission: Value::Null,
-                event_id: "hash-2:0".into(),
-                schema_version: 1,
-                provenance: "emitted".into(),
-                authority: Some(alice.to_string()),
-                timestamp_ms: Some(200),
                 execution_hash_hex: "hash-2".into(),
-                block_height: 2,
-                block_hash_hex: "block-2".into(),
-                result_ok: false,
-                contract_address: "router-a".into(),
-
-                event_kind: "cancel_swap".into(),
-                participants: vec![alice.to_string()],
-                asset_ids: vec!["xor#universal".into()],
-                numeric_fields: Map::new(),
-                payload: None,
-                fee_payment: None,
+                binding: None,
+                record: Arc::new(ContractEventRecord {
+                    output_index: 0,
+                    emission_index: 0,
+                    emission: Value::Null,
+                    event_id: "hash-2:0".into(),
+                    schema_version: 1,
+                    provenance: "emitted".into(),
+                    authority: Some(alice.to_string()),
+                    timestamp_ms: Some(200),
+                    block_height: 2,
+                    block_hash_hex: "block-2".into(),
+                    result_ok: false,
+                    contract_address: "router-a".into(),
+                    event_kind: "cancel_swap".into(),
+                    participants: vec![alice.to_string()],
+                    asset_ids: vec!["xor#universal".into()],
+                    numeric_fields: Map::new(),
+                    payload: None,
+                    fee_payment: None,
+                }),
             },
             ContractEventProjection {
-            output_index: 0,
-            emission_index: 0,
-            emission: Value::Null,
-                event_id: "hash-3:0".into(),
-                schema_version: 1,
-                provenance: "emitted".into(),
-                authority: Some(bob.to_string()),
-                timestamp_ms: Some(300),
                 execution_hash_hex: "hash-3".into(),
-                block_height: 3,
-                block_hash_hex: "block-3".into(),
-                result_ok: true,
-                contract_address: "router-b".into(),
-
-                event_kind: "open_position".into(),
-                participants: vec![bob.to_string(), alice.to_string()],
-                asset_ids: vec!["usdt#soraswap.universal".into()],
-                numeric_fields: Map::new(),
-                payload: None,
-                fee_payment: None,
+                binding: None,
+                record: Arc::new(ContractEventRecord {
+                    output_index: 0,
+                    emission_index: 0,
+                    emission: Value::Null,
+                    event_id: "hash-3:0".into(),
+                    schema_version: 1,
+                    provenance: "emitted".into(),
+                    authority: Some(bob.to_string()),
+                    timestamp_ms: Some(300),
+                    block_height: 3,
+                    block_hash_hex: "block-3".into(),
+                    result_ok: true,
+                    contract_address: "router-b".into(),
+                    event_kind: "open_position".into(),
+                    participants: vec![bob.to_string(), alice.to_string()],
+                    asset_ids: vec!["usdt#soraswap.universal".into()],
+                    numeric_fields: Map::new(),
+                    payload: None,
+                    fee_payment: None,
+                }),
             },
             ContractEventProjection {
-            output_index: 0,
-            emission_index: 0,
-            emission: Value::Null,
-                event_id: "hash-4:0".into(),
-                schema_version: 1,
-                provenance: "emitted".into(),
-                authority: Some(alice.to_string()),
-                timestamp_ms: Some(400),
                 execution_hash_hex: "hash-4".into(),
-                block_height: 4,
-                block_hash_hex: "block-4".into(),
-                result_ok: true,
-                contract_address: "router-a".into(),
-
-                event_kind: "route_swap".into(),
-                participants: vec![alice.to_string(), "i105sponsor@universal".into()],
-                asset_ids: vec!["xor#universal".into(), "usdt#soraswap.universal".into()],
-                numeric_fields: Map::new(),
-                payload: None,
-                fee_payment: None,
+                binding: None,
+                record: Arc::new(ContractEventRecord {
+                    output_index: 0,
+                    emission_index: 0,
+                    emission: Value::Null,
+                    event_id: "hash-4:0".into(),
+                    schema_version: 1,
+                    provenance: "emitted".into(),
+                    authority: Some(alice.to_string()),
+                    timestamp_ms: Some(400),
+                    block_height: 4,
+                    block_hash_hex: "block-4".into(),
+                    result_ok: true,
+                    contract_address: "router-a".into(),
+                    event_kind: "route_swap".into(),
+                    participants: vec![alice.to_string(), "i105sponsor@universal".into()],
+                    asset_ids: vec!["xor#universal".into(), "usdt#soraswap.universal".into()],
+                    numeric_fields: Map::new(),
+                    payload: None,
+                    fee_payment: None,
+                }),
             },
         ];
         let mut index = ContractEventIndex::default();
@@ -49339,25 +49438,28 @@ mod tx_projection_display_tests {
         payload: Value,
     ) -> ContractEventProjection {
         ContractEventProjection {
-            output_index: 0,
-            emission_index: 0,
-            emission: Value::Null,
-            event_id: format!("uranai-{block_height}:0"),
-            schema_version: CONTRACT_EVENT_SCHEMA_VERSION,
-            provenance: CONTRACT_EVENT_PROVENANCE.into(),
-            authority: Some(ALICE_ID.to_string()),
-            timestamp_ms: Some(timestamp_ms),
             execution_hash_hex: format!("hash-{block_height}"),
-            block_height,
-            block_hash_hex: format!("block-{block_height}"),
-            result_ok: true,
-            contract_address: "irohac1uranai".into(),
-            event_kind: event_kind.into(),
-            participants: vec![ALICE_ID.to_string()],
-            asset_ids: Vec::new(),
-            numeric_fields: Map::new(),
-            payload: Some(payload),
-            fee_payment: None,
+            binding: None,
+            record: Arc::new(ContractEventRecord {
+                output_index: 0,
+                emission_index: 0,
+                emission: Value::Null,
+                event_id: format!("uranai-{block_height}:0"),
+                schema_version: CONTRACT_EVENT_SCHEMA_VERSION,
+                provenance: CONTRACT_EVENT_PROVENANCE.into(),
+                authority: Some(ALICE_ID.to_string()),
+                timestamp_ms: Some(timestamp_ms),
+                block_height,
+                block_hash_hex: format!("block-{block_height}"),
+                result_ok: true,
+                contract_address: "irohac1uranai".into(),
+                event_kind: event_kind.into(),
+                participants: vec![ALICE_ID.to_string()],
+                asset_ids: Vec::new(),
+                numeric_fields: Map::new(),
+                payload: Some(payload),
+                fee_payment: None,
+            }),
         }
     }
     fn sample_uranai_history_index() -> ContractEventIndex {
@@ -49613,7 +49715,7 @@ mod tx_projection_display_tests {
                 "collateral_in": 70
             }),
         );
-        missing_payload.payload = None;
+        Arc::make_mut(&mut missing_payload.record).payload = None;
         append_contract_event_projection(&mut index, missing_payload);
         append_contract_event_projection(
             &mut index,
@@ -49827,6 +49929,41 @@ mod tx_projection_display_tests {
         assert_eq!(json["count_mode"].as_str(), Some("bounded"));
         assert_eq!(json["has_more"].as_bool(), Some(false));
     }
+    routing_test! { sync indexed_swaps_check_visibility_and_keep_newest_emissions_first
+        let sample = sample_contract_event_index();
+        let mut index = ContractEventIndex::default();
+        // All emissions share a height, so order must follow their committed positions.
+        for (number, source, ok, address, kind) in [
+            (0, 0, true, "router-a", "swap_executed"),
+            (1, 2, true, "router-a", "swap_executed"), // another authority
+            (2, 0, false, "router-a", "swap_executed"),
+            (3, 0, true, "router-b", "swap_executed"),
+            (4, 0, true, "router-a", "route_swap"),
+            (5, 0, true, "router-a", "swap_executed"),
+            (6, 0, true, "router-a", "swap_executed"), // hidden
+        ] {
+            let mut projection = sample.items[source].clone();
+            let record = Arc::make_mut(&mut projection.record);
+            record.emission_index = number;
+            record.block_height = 1;
+            record.result_ok = ok;
+            record.contract_address = address.into();
+            record.event_kind = kind.into();
+            append_contract_event_projection(&mut index, projection);
+        }
+        let authority = ALICE_ID.to_string();
+        let mut visited = Vec::new();
+        let visible = collect_visible_swap_events(&index, &authority, "router-a", |event| {
+            visited.push(event.emission_index);
+            event.emission_index != 6
+        });
+        assert_eq!(visited, [6, 5, 4, 3, 2, 0]);
+        assert_eq!(visible.iter().map(|row| row.emission_index).collect::<Vec<_>>(), [5, 0]);
+        assert!(collect_visible_swap_events(&index, &authority, "router-a", |_| false).is_empty());
+        assert!(collect_visible_swap_events(&index, "absent", "router-a", |_| {
+            panic!("an absent authority has no candidates")
+        }).is_empty());
+    }
     routing_test! { sync swap_fill_stitching_omits_records_without_a_visible_committed_event
         use iroha_data_model::smart_contract::{entrypoint::*, event::*};
         let rollup = sample_swap_fill_rollup();
@@ -49940,26 +50077,28 @@ None,
         append_contract_event_projection(
             &mut index,
             ContractEventProjection {
-            output_index: 0,
-            emission_index: 0,
-            emission: Value::Null,
-                event_id: "hash-5:0".into(),
-                schema_version: 1,
-                provenance: "emitted".into(),
-                authority: Some(ALICE_ID.to_string()),
-                timestamp_ms: Some(500),
                 execution_hash_hex: "hash-5".into(),
-                block_height: 5,
-                block_hash_hex: "block-5".into(),
-                result_ok: true,
-                contract_address: "router-c".into(),
-
-                event_kind: "custom_event".into(),
-                participants: vec![ALICE_ID.to_string()],
-                asset_ids: Vec::new(),
-                numeric_fields: Map::new(),
-                payload: None,
-                fee_payment: None,
+                binding: None,
+                record: Arc::new(ContractEventRecord {
+                    output_index: 0,
+                    emission_index: 0,
+                    emission: Value::Null,
+                    event_id: "hash-5:0".into(),
+                    schema_version: 1,
+                    provenance: "emitted".into(),
+                    authority: Some(ALICE_ID.to_string()),
+                    timestamp_ms: Some(500),
+                    block_height: 5,
+                    block_hash_hex: "block-5".into(),
+                    result_ok: true,
+                    contract_address: "router-c".into(),
+                    event_kind: "custom_event".into(),
+                    participants: vec![ALICE_ID.to_string()],
+                    asset_ids: Vec::new(),
+                    numeric_fields: Map::new(),
+                    payload: None,
+                    fee_payment: None,
+                }),
             },
         );
         let params = ContractEventGetParams {
@@ -49980,6 +50119,30 @@ None,
         assert_eq!(total, 3);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].execution_hash_hex, "hash-5");
+    }
+    routing_test! { sync trader_authority_page_filters_before_offset_and_exact_count
+        let mut index = sample_contract_event_index();
+        let mut newer = index.items[3].clone();
+        newer.execution_hash_hex = "hash-5".into();
+        append_contract_event_projection(&mut index, newer);
+        let params = ContractEventGetParams {
+            authority: Some(ALICE_ID.to_string()),
+            result_ok: Some(true),
+            contract_address: Some("router-a".into()),
+            ..Default::default()
+        };
+        let (items, total) = collect_trader_activity_page(
+            &index,
+            &params,
+            EffectivePagination { limit: Some(1), offset: 1, cap: 100 },
+            |event| {
+                assert_eq!(event.authority, params.authority);
+                event.execution_hash_hex != "hash-4"
+            },
+        );
+        assert_eq!(total, 2);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].execution_hash_hex, "hash-1");
     }
     routing_test! { sync trader_rollup_visibility_precedes_filters_offsets_and_counts
         let index = sample_contract_event_index();

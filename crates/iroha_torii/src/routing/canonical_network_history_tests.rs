@@ -485,9 +485,9 @@ fn native_emission_projection_binds_full_historical_record_and_coordinates() {
         )
         .unwrap()
     );
-    projection.emission_index = 1;
+    Arc::make_mut(&mut projection.record).emission_index = 1;
     assert!(native_contract_emission_is_visible_in_block(&reader, &projection, &block).is_err());
-    projection.emission_index = 0;
+    Arc::make_mut(&mut projection.record).emission_index = 0;
     projection.execution_hash_hex = Hash::new(b"forged root").to_string();
     assert!(
         native_contract_emission_is_visible_in_block(
@@ -498,8 +498,229 @@ fn native_emission_projection_binds_full_historical_record_and_coordinates() {
         .is_err()
     );
     projection.execution_hash_hex = hash.to_string();
-    projection.emission = Value::Null;
+    Arc::make_mut(&mut projection.record).emission = Value::Null;
     assert!(native_contract_emission_is_visible_in_block(&reader, &projection, &block).is_err());
+}
+
+/// Structural source fixture. The Kura store stays empty so even a single attempted
+/// carrier read cannot produce a successful warm response.
+fn warm_event_fixture(
+    participant_id: u64,
+) -> (Arc<CoreState>, SignedBlock, ContractEventProjection) {
+    use iroha_data_model::{
+        block::{
+            BlockExecutionContextBundle, ExternalExecutionContext, ExternalExecutionRouteLeg,
+            ExternalExecutionRouteRole,
+        },
+        smart_contract::event::ContractEmissionsV1,
+    };
+    let entrypoint = carrier().network_entrypoint_at(0).unwrap().hash();
+    let coordinator = DataSpaceId::new(7);
+    let participant = DataSpaceId::new(participant_id);
+    let mut block = carrier_with_context(Some(BlockExecutionContextBundle::new(vec![
+        ExternalExecutionContext::with_routing_plan(
+            entrypoint,
+            LaneId::new(7),
+            coordinator,
+            Hash::new(b"indexed emission route"),
+            vec![
+                ExternalExecutionRouteLeg::new(
+                    LaneId::new(7),
+                    coordinator,
+                    ExternalExecutionRouteRole::Coordinator,
+                ),
+                ExternalExecutionRouteLeg::new(
+                    LaneId::new(8),
+                    participant,
+                    ExternalExecutionRouteRole::Participant,
+                ),
+            ],
+        ),
+    ])));
+    let emission = emission_fixture(DataSpaceId::new(9));
+    let mut rows = block.execution_outputs().to_vec();
+    let ExecutionOutputV1::Network(network) = &mut rows[0] else {
+        unreachable!()
+    };
+    network.result = TransactionResult::new(Ok(vec![]));
+    network
+        .result
+        .set_contract_events(ContractEmissionsV1::from_untrusted(vec![emission.clone()]));
+    block
+        .set_execution_outputs(
+            rows,
+            1,
+            BTreeMap::default(),
+            vec![],
+            AxtPolicySnapshot::default(),
+            BTreeSet::default(),
+            &ExecutionOutputLimits {
+                max_outputs: 4,
+                max_output_bytes: 65536,
+                max_total_output_bytes: 262_144,
+                max_executed_wire_bytes: 1_048_576,
+            },
+        )
+        .unwrap();
+    let output = &block.execution_outputs()[0];
+    let execution = output.execution_call_hash(block.hash(), &block).unwrap();
+    let projection = contract_event_projection(
+        (2, block.hash(), 1000),
+        0,
+        0,
+        execution,
+        &emission,
+        output_fee_projection(&block, output).unwrap(),
+    )
+    .unwrap();
+    let state = Arc::new(CoreState::new_for_testing(
+        iroha_core::state::World::default(),
+        Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    ));
+    {
+        let mut journal = state.block_hashes.block();
+        journal.push_for_tests(HashOf::from_untyped_unchecked(Hash::new(b"routing parent")));
+        journal.push_for_tests(block.hash());
+        journal.commit_for_tests();
+    }
+    (state, block, projection)
+}
+
+#[test]
+fn warm_event_scope_rechecks_emitter_and_every_route_leg_without_carrier_reads() {
+    let (state, block, mut projection) = warm_event_fixture(8);
+    let json = contract_event_projection_to_json_value(&projection);
+    bind_contract_event_scope(&mut projection, &block).unwrap();
+    assert_eq!(json, contract_event_projection_to_json_value(&projection));
+    state.kura().reset_canonical_query_reads_for_test();
+    for ids in [&[7, 8, 9][..], &[7, 9], &[7, 8], &[8, 9], &[7, 8, 9]] {
+        let visibility = DataspaceReadVisibility::new(
+            ids.iter().copied().map(DataSpaceId::new).collect(),
+            false,
+        );
+        let owner = HistoryVisibilityReads::new(Arc::clone(&state));
+        let expected = ids.len() == 3;
+        assert_eq!(
+            owner.allows_contract_event(&visibility, &projection.clone()),
+            expected
+        );
+        assert_eq!(
+            owner.allows_contract_event(&visibility, &projection),
+            expected
+        );
+        owner.finish().unwrap();
+    }
+    assert_eq!(state.kura().canonical_query_reads_for_test(), (0, 0));
+}
+
+#[test]
+fn warm_event_scope_rejects_unbound_substituted_and_tampered_rows() {
+    let (state, block, mut projection) = warm_event_fixture(8);
+    let all = DataspaceReadVisibility::all_for_tests();
+    let unbound = projection.clone();
+    bind_contract_event_scope(&mut projection, &block).unwrap();
+    let refuse = |bad: &ContractEventProjection| {
+        let owner = HistoryVisibilityReads::new(Arc::clone(&state));
+        assert!(owner.allows_contract_event(&all, &projection));
+        assert!(!owner.allows_contract_event(&all, bad));
+        assert!(!owner.allows_contract_event(&all, &projection));
+        assert!(owner.finish().is_err());
+    };
+    refuse(&unbound);
+    let mut forged = projection.clone();
+    forged.execution_hash_hex = Hash::new(b"wrong execution").to_string();
+    refuse(&forged);
+    assert!(bind_contract_event_scope(&mut forged, &block).is_err());
+    assert!(forged.binding.is_none());
+    let mutations: [fn(&mut ContractEventRecord); 8] = [
+        |row| row.block_hash_hex.clear(),
+        |row| row.block_height = 1,
+        |row| row.output_index = 1,
+        |row| row.emission_index = 1,
+        |row| row.emission = Value::Null,
+        |row| row.contract_address.clear(),
+        |row| row.event_kind.clear(),
+        |row| row.result_ok = false,
+    ];
+    for tamper in mutations {
+        let mut forged = projection.clone();
+        tamper(Arc::make_mut(&mut forged.record));
+        refuse(&forged);
+        assert!(bind_contract_event_scope(&mut forged, &block).is_err());
+        assert!(forged.binding.is_none());
+    }
+    let mut detached = projection.clone();
+    Arc::make_mut(&mut detached.record).payload = None;
+    refuse(&detached);
+}
+
+#[test]
+fn warm_event_scope_never_reuses_a_different_source_at_the_same_height() {
+    let (state, block, mut first) = warm_event_fixture(8);
+    let (_, other, mut second) = warm_event_fixture(10);
+    assert_eq!(first.block_height, second.block_height);
+    assert_ne!(block.hash(), other.hash());
+    bind_contract_event_scope(&mut first, &block).unwrap();
+    bind_contract_event_scope(&mut second, &other).unwrap();
+    let all = DataspaceReadVisibility::all_for_tests();
+    let owner = HistoryVisibilityReads::new(Arc::clone(&state));
+    assert!(owner.allows_contract_event(&all, &first));
+    assert!(!owner.allows_contract_event(&all, &second));
+    assert!(owner.finish().is_err());
+
+    // A route from another verified block must not be usable with the first record.
+    first.binding = second.binding;
+    let owner = HistoryVisibilityReads::new(state);
+    assert!(!owner.allows_contract_event(&all, &first));
+    assert!(owner.finish().is_err());
+}
+
+#[test]
+fn warm_event_scope_rejects_replaced_canonical_source_and_prefix() {
+    let (state, block, mut projection) = warm_event_fixture(8);
+    bind_contract_event_scope(&mut projection, &block).unwrap();
+    let all = DataspaceReadVisibility::all_for_tests();
+    let owner = HistoryVisibilityReads::new(Arc::clone(&state));
+    assert!(owner.allows_contract_event(&all, &projection));
+    state.block_hashes.block_and_revert().commit_for_tests();
+    let mut journal = state.block_hashes.block();
+    journal.push_for_tests(HashOf::from_untyped_unchecked(Hash::new(b"replacement")));
+    journal.commit_for_tests();
+    assert!(owner.finish().is_err());
+    let next = HistoryVisibilityReads::new(state);
+    assert!(!next.allows_contract_event(&all, &projection));
+    assert!(next.finish().is_err());
+}
+
+#[test]
+#[ignore = "manual timing of in-memory validation versus indexed visibility"]
+fn warm_event_scope_timing() {
+    use std::{hint::black_box, time::Instant};
+    let (state, block, mut projection) = warm_event_fixture(8);
+    let all = DataspaceReadVisibility::all_for_tests();
+    let iterations = 1_000;
+    let started = Instant::now();
+    for _ in 0..iterations {
+        assert!(
+            native_contract_emission_is_visible_in_block(&all, black_box(&projection), &block)
+                .unwrap()
+        );
+    }
+    let validate = started.elapsed();
+    bind_contract_event_scope(&mut projection, &block).unwrap();
+    state.kura().reset_canonical_query_reads_for_test();
+    let started = Instant::now();
+    for _ in 0..iterations {
+        let owner = HistoryVisibilityReads::new(Arc::clone(&state));
+        assert!(owner.allows_contract_event(&all, black_box(&projection)));
+        owner.finish().unwrap();
+    }
+    let warm = started.elapsed();
+    assert_eq!(state.kura().canonical_query_reads_for_test(), (0, 0));
+    eprintln!(
+        "{iterations} events, in-memory source validation {validate:?}, warm requests {warm:?}, warm Kura body reads 0"
+    );
 }
 
 #[test]

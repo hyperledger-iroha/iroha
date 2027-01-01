@@ -727,13 +727,12 @@ pub(crate) fn read_finalized_event_carrier(
 
 /// Read one complete native execution for an off-chain reader.
 ///
-/// The carrier is authenticated by a descending walk that starts at the
-/// nearest verified history checkpoint at or above `height` (or the tip), so
-/// any height costs at most
-/// [`HISTORY_CHECKPOINT_INTERVAL`](crate::kura::history_checkpoints::HISTORY_CHECKPOINT_INTERVAL)
-/// `+ 1` source blocks, unlike [`read_finalized_execution_carrier`], which
-/// verifies the whole prefix from signed genesis. Its source work depends on
-/// node-local checkpoints, so on-chain readers must use the prefix reader.
+/// Start at the nearest retained checkpoint at or above `height` or at the tip.
+/// Treat a single height as a one-block page so the next descending read or
+/// retry can resume at the parent of the last authenticated child. The parent
+/// frame still requires full admission and verification. Source work depends
+/// on node-local checkpoints, so on-chain readers must use
+/// [`read_finalized_execution_carrier`].
 /// # Errors
 /// Rejects zero/exceeded bounds, unavailable or contradicted history, retired
 /// carriers and inconsistent outputs.
@@ -758,7 +757,7 @@ pub(crate) fn read_executed_carrier_from_checkpoints(
     read_budget.with(|| {
         source
             .with_read_budget(read_budget)
-            .visit_executed_backwards_from_checkpoints(
+            .visit_transaction_page_from_checkpoints(
                 height,
                 height,
                 |blocks, bytes| {
