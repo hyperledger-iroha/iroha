@@ -44,6 +44,54 @@ fn name(network: NetworkId, height: u64) -> io::Result<String> {
     ))
 }
 
+// A scheduling hint only. It cannot grant authority to a cursor or a signer.
+// Native replay still starts from signed genesis and validates every decision.
+const PROGRESS: &str = "published-prefix.norito";
+const MAX_PROGRESS: usize = 1024 * 1024;
+
+#[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::sumeragi::finality::xmss::ProgressV1")]
+struct Progress {
+    network: NetworkId,
+    public: [u8; 40],
+    first: u64,
+    last: u64,
+    proof: iroha_crypto::Hash,
+    deadlines: Vec<u64>,
+}
+
+impl Progress {
+    fn resume(
+        root: &Path,
+        network: NetworkId,
+        signer: &ValidatorV1,
+    ) -> io::Result<(u64, BTreeSet<u64>)> {
+        let Some(bytes) = signer.directory.read_optional(PROGRESS, MAX_PROGRESS)? else {
+            return Ok((2, BTreeSet::new()));
+        };
+        let saved: Self = norito::decode_canonical_for_admission(
+            &bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .map_err(|_| invalid())?;
+        if saved.network != network
+            || signer.state.network != Some(network)
+            || saved.public != signer.credential()
+            || !valid_range(saved.first, saved.last)
+            || saved.last > signer.state.last
+            || (saved.last == signer.state.last && signer.state.signature.is_empty())
+            || saved.deadlines.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid());
+        }
+        let proof = super::super::read_proof(root, network, saved.first, saved.last)?;
+        if iroha_crypto::Hash::new(&proof) != saved.proof {
+            return Err(invalid());
+        }
+        Ok((saved.last + 1, saved.deadlines.into_iter().collect()))
+    }
+}
+
 pub(crate) struct Collector {
     pub(crate) network: NetworkId,
     pub(crate) seat: usize,
@@ -82,7 +130,7 @@ impl Collector {
         {
             return Err(invalid());
         }
-        let archive = PrivateDirectory::open_or_create(root.join("xmss-shares-v1"))?;
+        let archive = PrivateDirectory::open_or_create(root.join(super::super::SHARES))?;
         // A reserved leaf can be completed only through authenticated replay,
         // and only if no publication escaped from that incomplete operation.
         if signer.state.last > 0
@@ -101,6 +149,7 @@ impl Collector {
         {
             return Err(invalid());
         }
+        let (first, deadlines) = Progress::resume(root, network, &signer)?;
         Ok(Self {
             network,
             seat,
@@ -110,10 +159,10 @@ impl Collector {
             archive,
             batch: Batch::new(&keys).ok_or_else(invalid)?,
             keys,
-            first: 2,
-            next: 2,
+            first,
+            next: first,
             received: BTreeMap::new(),
-            deadlines: BTreeSet::new(),
+            deadlines,
             publish: false,
             end: false,
         })
@@ -156,7 +205,11 @@ impl Collector {
 
     // Durable signature first, then cache it before any wire send. A restart can
     // project the final completed signer record even if publication was interrupted.
-    pub(crate) fn advance(&mut self, tip: &VerifiedSumeragiBlock) -> io::Result<AttestationV1> {
+    pub(crate) fn advance(
+        &mut self,
+        tip: &VerifiedSumeragiBlock,
+        owner: Option<&crate::kura::Kura>,
+    ) -> io::Result<AttestationV1> {
         let h = tip.height();
         if self.wanted() != Some(h) {
             return Err(invalid());
@@ -168,9 +221,7 @@ impl Collector {
         } else {
             let share = self.signer.attest(&self.roster, &self.chain, tip)?;
             let wire = Message::Share(share.clone()).encode()?;
-            self.archive
-                .write_atomic(name(self.network, h)?, &wire, PublishMode::CreateNew)?;
-            self.archive.sync()?;
+            append_archive(owner, &self.archive, &name(self.network, h)?, &wire)?;
             share
         };
         if !one.verify_share(self.seat, h, &decode_signature(&local.signature)?) {
@@ -227,7 +278,11 @@ impl Collector {
         })
     }
 
-    pub(crate) fn flush(&mut self, root: &Path) -> io::Result<bool> {
+    pub(crate) fn flush(
+        &mut self,
+        root: &Path,
+        owner: Option<&crate::kura::Kura>,
+    ) -> io::Result<bool> {
         if !self.publish {
             return Ok(false);
         }
@@ -240,9 +295,37 @@ impl Collector {
                 return Ok(false);
             }
             let signed: Vec<_> = self.received.values().cloned().collect();
-            publish_verified(root, self.network, self.first, last, &self.batch, &signed)?;
+            publish_verified(
+                root,
+                self.network,
+                self.first,
+                last,
+                &self.batch,
+                &signed,
+                owner,
+            )?;
         }
         if self.end {
+            let proof = super::super::read_proof(root, self.network, self.first, last)?;
+            let saved = Progress {
+                network: self.network,
+                public: self.signer.credential(),
+                first: self.first,
+                last,
+                proof: iroha_crypto::Hash::new(&proof),
+                deadlines: self.deadlines.iter().copied().collect(),
+            };
+            let bytes = norito::encode_canonical(&saved).map_err(|_| invalid())?;
+            if bytes.len() > MAX_PROGRESS {
+                return Err(invalid());
+            }
+            self.signer
+                .directory
+                .require_same_lock(LOCK, &self.signer.owner)?;
+            self.signer
+                .directory
+                .write_atomic(PROGRESS, &bytes, PublishMode::Replace)?;
+            self.signer.directory.sync()?;
             self.first = self.next;
             self.batch = Batch::new(&self.keys).ok_or_else(invalid)?;
             self.received.clear();
@@ -351,15 +434,15 @@ mod tests {
         let tip = verifier.verify(&proof).unwrap();
         let mut active = open(0);
         active.deadlines.insert(2);
-        let local = active.advance(&tip).unwrap();
+        let local = active.advance(&tip, None).unwrap();
         assert!(active.wanted().is_none());
-        assert!(!active.flush(&stores[0]).unwrap());
+        assert!(!active.flush(&stores[0], None).unwrap());
         assert!(!active.accept(0, local));
         let required: Vec<_> = active.missing().collect();
         assert!(!required.is_empty());
         for (seat, height) in required.into_iter().rev() {
             let mut peer = open(seat);
-            let sent = peer.advance(&tip).unwrap();
+            let sent = peer.advance(&tip, None).unwrap();
             drop(peer);
             let peer = open(seat);
             let retry = peer
@@ -379,10 +462,29 @@ mod tests {
             assert!(active.accept(seat, valid.clone()));
             assert!(!active.accept(seat, valid));
         }
-        assert!(active.flush(&stores[0]).unwrap());
+        assert!(active.flush(&stores[0], None).unwrap());
         let proof = super::super::super::read_proof(&stores[0], roster.network_id(), 2, 2).unwrap();
         assert!(active.batch.verify(&proof));
         assert_eq!(active.wanted(), Some(3));
         assert!(active.missing().next().is_none());
+        // A published prefix is not a completed window. The first successor
+        // must remain available as part of a later, longer prefix.
+        drop(active);
+        let mut resumed = open(0);
+        assert_eq!(resumed.wanted(), Some(2));
+        resumed.advance(&tip, None).unwrap();
+        resumed.deadlines.insert(u64::MAX);
+        resumed.end = true;
+        assert!(resumed.flush(&stores[0], None).unwrap());
+        drop(resumed);
+        let restarted = open(0);
+        assert_eq!(restarted.wanted(), Some(3));
+        assert!(restarted.deadlines.contains(&u64::MAX));
+        assert!(
+            restarted
+                .published(roster.network_id(), 2)
+                .unwrap()
+                .is_some()
+        );
     }
 }

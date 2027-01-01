@@ -55,6 +55,7 @@ struct Worker {
     cursor: NativeFinalityCursorV1,
     collector: Collector,
     retry: Instant,
+    retry_offset: usize,
 }
 
 impl Worker {
@@ -116,6 +117,7 @@ impl Worker {
             collector,
             cursor: NativeFinalityCursorV1::new(scope),
             retry: Instant::now(),
+            retry_offset: 0,
         }))
     }
 
@@ -155,16 +157,22 @@ impl Worker {
         }
         if self.retry <= Instant::now() {
             self.retry = Instant::now() + Duration::from_secs(1);
-            for (seat, height) in self.collector.missing().take(64) {
+            // Do not let a permanently silent first peer starve later requests.
+            let count = self.collector.missing().count();
+            if self.retry_offset >= count {
+                self.retry_offset = 0;
+            }
+            for (seat, height) in self.collector.missing().skip(self.retry_offset).take(64) {
                 let packet = Message::Request(self.collector.network, height).encode()?;
                 post(net, &self.peers[seat], Arc::new(packet));
             }
+            self.retry_offset += 64;
         }
         if !ready() {
             return Ok(());
         }
         if self.collector.pending_proof() {
-            prove_isolated(|| self.collector.flush(&self.root))?;
+            prove_isolated(|| self.collector.flush(&self.root, Some(state.kura())))?;
         }
         let Some(height) = self.collector.wanted() else {
             return Ok(());
@@ -182,7 +190,7 @@ impl Worker {
                     NonZeroU64::new(height).ok_or_else(invalid)?,
                     &view.execution_budget(),
                     Instant::now() + Duration::from_secs(5),
-                    NonZeroU16::new(16).expect("nonzero"),
+                    NonZeroU16::new(64).expect("nonzero"),
                 )
                 .map_err(|_| io::ErrorKind::WouldBlock)?
         };
@@ -192,7 +200,9 @@ impl Worker {
         if !ready() {
             return Ok(());
         }
-        let share = self.collector.advance(receipt.block())?;
+        let share = self
+            .collector
+            .advance(receipt.block(), Some(state.kura()))?;
         drop(receipt);
         let bytes = Arc::new(Message::Share(share).encode()?);
         for (seat, peer) in self.peers.iter().enumerate() {

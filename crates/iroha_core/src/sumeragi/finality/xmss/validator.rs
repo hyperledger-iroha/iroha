@@ -363,7 +363,21 @@ pub fn publish_batch(
     let network = roster.network_id();
     let first = tips[0].height();
     let last = tips.last().ok_or_else(invalid)?.height();
-    publish_verified(root, network, first, last, &batch, shares)
+    publish_verified(root, network, first, last, &batch, shares, None)
+}
+
+fn append_archive(
+    owner: Option<&crate::kura::Kura>,
+    directory: &PrivateDirectory,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if let Some(kura) = owner {
+        return kura.write_xmss_entry(directory, name, bytes);
+    }
+    // Standalone fixture publishers have no serving Kura instance.
+    directory.write_atomic(name, bytes, PublishMode::CreateNew)?;
+    directory.sync()
 }
 
 fn publish_verified(
@@ -373,6 +387,7 @@ fn publish_verified(
     last: u64,
     batch: &Batch,
     shares: &[AttestationV1],
+    owner: Option<&crate::kura::Kura>,
 ) -> io::Result<()> {
     let name = super::proof_name(network, first, last)?;
     if shares.len() != batch.attestations().count() {
@@ -398,7 +413,7 @@ fn publish_verified(
         return Err(invalid());
     }
     let archive = PrivateDirectory::open_or_create(&root.join(super::DIRECTORY))?;
-    match archive.write_atomic(name, &bytes, PublishMode::CreateNew) {
+    match append_archive(owner, &archive, &name, &bytes) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let existing = super::read_proof(root, network, first, last)?;
             if !batch.verify(&existing) {
