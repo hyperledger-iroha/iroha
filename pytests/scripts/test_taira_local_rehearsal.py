@@ -114,6 +114,18 @@ class ProbeTests(unittest.TestCase):
         row = rehearsal.check_probes(self.CONFIG, self.REPLAY, self.SAFETY, 7)
         self.assertEqual((row["tip_height"], row["root_height"], row["records"]), (7, 7, 2))
 
+    def test_early_replay_needs_a_certified_suffix_or_the_native_genesis_reason(self):
+        reason = (b"check-replay: no usable snapshot (A snapshot without certified complete-State authority "
+                  b"requires original signed-genesis and certified-history execution); replaying from signed genesis")
+        genesis = {**self.REPLAY, "start": {"source": "genesis", "height": 0}}
+        earlier = {**self.REPLAY, "start": {"source": "snapshot", "height": 2}}
+        self.assertEqual(rehearsal.early_replay_start(earlier, 7, b""), earlier["start"])
+        self.assertEqual(rehearsal.early_replay_start(genesis, 7, reason), genesis["start"])
+        for replay, message in ((self.REPLAY, reason), (genesis, b""), (genesis, b"snapshot missing"),
+                                ({**genesis, "replayed_to": 6}, reason), ({**earlier, "missing_height": 4}, b"")):
+            with self.subTest(replay=replay, message=message), self.assertRaises(Refusal):
+                rehearsal.early_replay_start(replay, 7, message)
+
     def test_each_incomplete_report_is_refused(self):
         for config, replay, safety in (
                 ({**self.CONFIG, "status": "pending"}, self.REPLAY, self.SAFETY),
