@@ -1135,7 +1135,9 @@ fn issuance_sweep_tracks_reordered_starts_and_retained_subjects() {
     let reserve =
         |subject, offset: Duration| issuer.reserve_issuance_budget(subject, start + offset, 2);
     let delay = Duration::from_secs(10);
-    let before = ISSUANCE_QUOTA_WINDOW - Duration::from_nanos(1);
+    let before = ISSUANCE_QUOTA_WINDOW
+        .checked_sub(Duration::from_nanos(1))
+        .expect("issuance quota window is nonzero");
 
     // The earlier timestamp reaches the lock second. Spending again must not move its start.
     assert_eq!(reserve(a, delay).unwrap(), 1);

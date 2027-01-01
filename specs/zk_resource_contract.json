@@ -36089,6 +36089,17 @@
           ]
         },
         {
+          "reason": "The local contract event index retries a busy background page up to five times. Progress resets the retry count. Stopping leaves the completed index visible and does not change transaction validity or increase any request's read budget.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/routing/contract_event_index.rs",
+              "sites": {
+                "busy < 5": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The resource-names proof partitions its original request budget into eight units and allocates two units to journal bytes, clamped to the separately pinned native-finality journal ceiling. This is local response-accounting arithmetic; exhaustion returns the original capacity refusal and does not relax proof, authentication or consensus validity.",
           "files": [
             {

@@ -34,6 +34,7 @@ NO_BARE_BLOCKING = (
     "crates/iroha_torii/src/routing.rs",
     "crates/iroha_torii/src/routing/signed_query_execution.rs",
     "crates/iroha_torii/src/routing/asset_movements.rs",
+    "crates/iroha_torii/src/routing/contract_event_index.rs",
     "crates/iroha_torii/src/multisig_approval_landings.rs",
     "crates/iroha_torii/src/privacy_issuance_api.rs",
     "crates/iroha_torii/src/da/ingest.rs",
@@ -75,6 +76,7 @@ NO_BARE_STD_THREAD = (
     ),
     # A background index pass on a raw thread escapes suppression the same way.
     "crates/iroha_torii/src/routing/asset_movements.rs",
+    "crates/iroha_torii/src/routing/contract_event_index.rs",
     "crates/iroha_torii/src/multisig_approval_landings.rs",
 )
 

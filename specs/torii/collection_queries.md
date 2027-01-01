@@ -531,6 +531,25 @@ a rejected output retaining emissions is invalid.
   visibility of that committed input's route legs. Block-approved and Time
   callbacks use their public source event and the emitting contract's scope.
 
+Contract rollups build a node-local index of authenticated emissions. A cold
+read works down from a captured tip under the request's existing history
+limits. On temporary exhaustion it can return HTTP 429. The node retains
+progress through complete blocks only. One background worker can continue
+the walk in separately admitted pages. If the worker stalls, later requests
+can resume it. No reader receives a partial index. A later tip extends the
+completed prefix. A changed chain anchor, readable boundary or State
+invalidates the corresponding cached data.
+
+The index retains at most `torii.app_api_max_fetch_size` emissions. A rollup
+that needs more returns HTTP 413 with `history_read_exceeds_request_budget`
+and field `retained contract events`. It discloses only the first count above
+the limit. Ordinary event pages can still use their bounded carrier walk.
+
+A page of native events can reuse an exact, complete index without initiating
+a build. The cursor and height bounds still apply. Cached records retain
+authenticated source scopes, never the decision to allow a particular reader.
+Each read checks current permissions and revalidates the committed prefix.
+
 ### Trigger completions
 
 `GET /v1/triggers/completed` lists the trigger completions persisted in committed execution

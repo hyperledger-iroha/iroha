@@ -525,8 +525,11 @@ mod tests {
             }
             // An earlier sample reaches the lock after both later samples.
             acquire(TOKEN_B, Duration::ZERO).unwrap();
+            let before = QUOTA_WINDOW
+                .checked_sub(Duration::from_nanos(1))
+                .expect("quota window is nonzero");
             assert_eq!(
-                acquire(TOKEN_C, QUOTA_WINDOW - Duration::from_nanos(1)),
+                acquire(TOKEN_C, before),
                 Err(StreamTokenQuotaError::CapacityExceeded { capacity: 2 })
             );
             acquire(TOKEN_C, QUOTA_WINDOW).unwrap();

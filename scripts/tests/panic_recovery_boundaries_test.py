@@ -126,39 +126,43 @@ def test_paid_push_replay_seals_only_the_two_shared_driver_files(tmp_path: Path)
     assert all("escapes the audited source roots" in error for error in failures)
 
 
+# Each index has a background pass. Only the first two also fold a tail on read.
 READ_INDEX_FOLDS = (
-    "crates/iroha_torii/src/multisig_approval_landings.rs",
-    "crates/iroha_torii/src/routing/asset_movements.rs",
+    ("crates/iroha_torii/src/multisig_approval_landings.rs", 2),
+    ("crates/iroha_torii/src/routing/asset_movements.rs", 2),
+    ("crates/iroha_torii/src/routing/contract_event_index.rs", 1),
 )
 READ_INDEX_RECOVERABLE_WORKER = (
     "crate::panic_recovery::spawn_blocking_recoverable(move ||"
 )
 
 
-@pytest.mark.parametrize("relative", READ_INDEX_FOLDS)
+@pytest.mark.parametrize("relative,expected_workers", READ_INDEX_FOLDS)
 @pytest.mark.parametrize(
     "raw_spawn", ("tokio::task::spawn_blocking", "handle.spawn_blocking")
 )
 def test_read_index_folds_reject_bare_blocking_workers(
-    relative: str, raw_spawn: str
+    relative: str, expected_workers: int, raw_spawn: str
 ) -> None:
     module = load_guard_module()
     assert relative in module.NO_BARE_BLOCKING
     source = (module.ROOT / relative).read_text(encoding="utf-8")
     workers = source.count(READ_INDEX_RECOVERABLE_WORKER)
-    assert workers == 2, "the read's tail fold and the background pass"
+    assert workers == expected_workers
     assert module._bare_blocking_lines(source) == []
     tampered = source.replace(READ_INDEX_RECOVERABLE_WORKER, f"{raw_spawn}(move ||")
     assert len(module._bare_blocking_lines(tampered)) == workers
 
 
-@pytest.mark.parametrize("relative", READ_INDEX_FOLDS)
-def test_read_index_folds_reject_raw_thread_workers(relative: str) -> None:
+@pytest.mark.parametrize("relative,expected_workers", READ_INDEX_FOLDS)
+def test_read_index_folds_reject_raw_thread_workers(
+    relative: str, expected_workers: int
+) -> None:
     module = load_guard_module()
     assert relative in module.NO_BARE_STD_THREAD
     source = (module.ROOT / relative).read_text(encoding="utf-8")
     workers = source.count(READ_INDEX_RECOVERABLE_WORKER)
-    assert workers == 2, "the read's tail fold and the background pass"
+    assert workers == expected_workers
     assert module._bare_std_thread_lines(source) == []
     tampered = source.replace(
         READ_INDEX_RECOVERABLE_WORKER,

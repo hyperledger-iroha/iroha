@@ -306,7 +306,7 @@ async fn a_contract_event_after_the_cut_is_found_and_the_page_names_its_first_he
     assert!(body.get("next_cursor").is_none_or(Value::is_null));
 
     let index = crate::history_producer::HistoryProducerOwner::for_test()
-        .scope(|| build_contract_event_index(state, &contract_event_index_cache_key(state)))
+        .scope(|| contract_event_index_snapshot(state))
         .expect("the index starts at the first block after the cut");
     assert_eq!(index.items.len(), 1);
     assert_eq!(index.items[0].block_height, 5);

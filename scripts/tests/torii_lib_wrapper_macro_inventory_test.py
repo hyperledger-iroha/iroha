@@ -227,10 +227,14 @@ ROUTE_MACRO_DEFINITION_SHA256 = {
     "mount_catalog_route_rows": "3e8928222d7cc7586d5d380b04183132188cc9e4b74f70816a51816d637da23e",
     "mount_local_catalog_route_rows": "74c42676d5766d5d942f9d3dc2d4e7ebbda33330ab1e25be73b355771c57b25d",
 }
-ROUTE_POLICY_DECLARATIONS_SHA256 = "45e338dd13463fe9205339f9a4dca306c027781911adc469443fa2245276c3d2"
+ROUTE_POLICY_DECLARATIONS_SHA256 = "a2218dcf585187b9204d7ae96730ad979c0534892bc549ab5d1966830fc39238"
 ROUTE_POLICY_NAMES = ('canonical_account_delete', 'canonical_account_get', 'canonical_account_proof_get', 'canonical_account_post', 'canonical_account_proof_post', 'canonical_signature_delete', 'canonical_signature_get', 'optional_canonical_signature_get', 'canonical_signature_post', 'canonical_signed_post', 'layered_canonical_account_post', 'layered_canonical_signature_get', 'layered_canonical_signature_post', 'layered_canonical_signed_post', 'layered_public_get', 'limited_canonical_account_get', 'limited_canonical_account_post', 'limited_canonical_signature_post', 'limited_optional_canonical_signature_post', 'limited_canonical_signed_post', 'limited_hardened_canonical_signature_get', 'limited_operator_get', 'limited_operator_post', 'limited_protocol_handshake_get', 'limited_protocol_handshake_post', 'limited_public_get', 'limited_unauthenticated_get', 'limited_public_post', 'limited_unauthenticated_post', 'private_root_owner_get', 'onboarding_get', 'onboarding_post', 'operator_credential_post', 'operator_delete', 'operator_get', 'operator_post', 'protocol_handshake_post', 'public_get', 'public_post', 'unauthenticated_any', 'unauthenticated_get')
-ROUTE_ROW_COUNT = 659
-ROUTE_TUPLE_SHA256 = "e5848e53bffa16d64fc7e2866171185b812c8aaff24177096f802eee2c3a2abe"
+ROUTE_ROW_COUNT = 660
+ROUTE_TUPLE_SHA256 = "fa500e4115e865382083d7cb6c4e9d4685638b36d9c7fa86c41ed4ca86535508"
+SUBSCRIPTION_QUERY_MOUNTS = (
+    ("mount_subscription_plans_query", "SUBSCRIPTIONS_PLANS_QUERY_POST", "handler_subscription_plans_query"),
+    ("mount_subscriptions_query", "SUBSCRIPTIONS_QUERY_POST", "handler_subscriptions_query"),
+)
 
 
 def _normalized_tokens(source: str) -> bytes:
@@ -929,6 +933,27 @@ def _route_semantics(policy: str, arguments: list[str]) -> tuple[str, str, str]:
     return method, limit, auth
 
 
+@lru_cache(maxsize=1)
+def _validate_subscription_query_helpers(auth: str) -> None:
+    """Keep both query POSTs bound to their optional account and body-limit middleware."""
+    generator = "define_optional_dataspace_application_query_mount"
+    for name, digest in (
+        (generator, "0e352ff38a9976418ec27a1b143341b56e592cfd3240b9343a07d0875a358e2a"),
+        ("optional_dataspace_application_query", "e480e88f77e5502581c185a18f0b1507bb072bce493d5013b9410297fbea705a"),
+    ):
+        if _sha256(_normalized_tokens(_route_macro_definition(auth, name))) != digest:
+            raise GuardError(f"{name} definition drifted")
+    calls = [
+        _normalized_tokens(auth[start:_matching_delimiter(auth, opening) + 1])
+        for name, start, opening, qualified in _macro_source_positions(auth)[1]
+        if name == generator and not qualified
+    ]
+    for mount, descriptor, handler in SUBSCRIPTION_QUERY_MOUNTS:
+        expected = f"{generator}!({mount},{descriptor},{handler})".encode()
+        if calls.count(expected) != 1:
+            raise GuardError(f"{mount} binding drifted")
+
+
 def _route_table_rows(source: str) -> list[tuple[str, str, str, str, str, str]]:
     try:
         corridor_start = source.index(
@@ -990,6 +1015,37 @@ def _route_table_rows(source: str) -> list[tuple[str, str, str, str, str, str]]:
                         ),
                     )
                 )
+    # The query mounts are generated in the included account-auth file. Check
+    # their actual ordered calls between the plans GET and the mutation macro.
+    _, invocations = _macro_source_positions(source)
+    includes = [
+        start for name, start, _, qualified in invocations
+        if name == "include" and not qualified
+        and source.startswith('include!("application_account_auth.rs");', start)
+    ]
+    if len(includes) != 1:
+        raise GuardError("subscription query helper include drifted")
+    auth = SOURCE_PATH.with_name("application_account_auth.rs").read_text(encoding="utf-8")
+    _validate_subscription_query_helpers(auth)
+    end = _unique_macro_start(source, "mount_subscription_mutation")
+    openings = [
+        pos for name, _, pos, _ in invocations
+        if name == "mount_catalog_route_rows" and corridor_start <= pos < end
+    ]
+    if not openings:
+        raise GuardError("subscription query route table is missing")
+    start = _matching_delimiter(source, openings[-1]) + 1
+    expected = ";"
+    for mount, descriptor, handler in SUBSCRIPTION_QUERY_MOUNTS:
+        if len(re.findall(rf"\b{mount}\s*\(", source, re.MULTILINE)) != 1:
+            raise GuardError(f"{mount} call count drifted")
+        expected += f"{mount}(builder,app_state.clone(),transaction_max_content_len);"
+        positioned_rows.append((start, (
+            _route_cfg_at(start, cfg_ranges), "POST", f"route_catalog::application_api::{descriptor}",
+            handler, "auth(transaction_max_content_len)", "optional-canonical-account-body(app_state.clone())",
+        )))
+    if _normalized_tokens(source[start:end]) != expected.encode():
+        raise GuardError("subscription query call order or arguments drifted")
     # This local macro applies both an HTTP body limit and canonical account
     # authentication. Its exact definition is checked independently above.
     for position, invocation in _macro_invocations(source, "mount_subscription_mutation"):
@@ -1162,6 +1218,23 @@ class ToriiWrapperMacroInventoryTest(unittest.TestCase):
         changed = changed.replace(anchor, check_line + anchor, 1)
         with self.assertRaises(GuardError):
             validate_source(self.source.replace(definition, changed, 1))
+
+    def test_subscription_queries_bind_the_generated_handlers_and_limits(self) -> None:
+        auth = SOURCE_PATH.with_name("application_account_auth.rs").read_text(encoding="utf-8")
+        for original, replacement in (
+            ("handler_subscriptions_query", "handler_subscription_plans_query"),
+            ("SUBSCRIPTIONS_PLANS_QUERY_POST", "SUBSCRIPTIONS_QUERY_POST"),
+            ("optionally_authenticated_canonical_account_body", "authenticated_canonical_account_body"),
+            ("optional_dataspace_application_query!($handler, app_state, max_body_bytes)",
+             "optional_dataspace_application_query!($handler, app_state, 0)"),
+        ):
+            with self.subTest(original=original), self.assertRaises(GuardError):
+                _validate_subscription_query_helpers(auth.replace(original, replacement, 1))
+        for mount, _, _ in SUBSCRIPTION_QUERY_MOUNTS:
+            call = f"{mount}(builder, app_state.clone(), transaction_max_content_len);"
+            for changed in ("// " + call, call + call, call.replace("transaction_max_content_len", "0")):
+                with self.subTest(changed=changed), self.assertRaises(GuardError):
+                    _route_table_rows(self.source.replace(call, changed, 1))
 
     def test_subscription_mount_auth_method_and_limits_are_inventoried(self) -> None:
         definition = _route_macro_definition(self.source, "mount_subscription_mutation")
