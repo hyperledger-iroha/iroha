@@ -63,16 +63,16 @@ across restarts and retries, and a bounded canonical certificate encoding.
    comes from seven chain bits, two step bits, a digest and a prefix weight.
    The verifier computes the weight in one pass over the count bits. After
    binding the terminal projections, 11 fresh challenges mix them for a
-   [quadratic sumcheck](src/stark/wiring/slots.rs) over the physical trace
+   [quadratic sumcheck](src/stark/wiring/slots.rs) over the virtual trace
    coordinates. This yields weighted evaluations of the input and output
    bits at a common Keccak instance point.
-6. Batched Keccak GKR and a joint ring-switched WHIR opening at log
-   inverse rate 2 check the claims against the same commitment. The
-   [standalone kernel](kernel/src/lib.rs) calls the wiring verifier,
-   projects input weights onto the 25 raw state lanes and checks the
-   transcript to exhaustion. [Its build script](kernel/prepare.py)
-   extracts and adapts the pinned verifier arithmetic.
-   The vendored notices are in `kernel/`.
+6. One WHIR opening at log inverse rate 2 binds both Keccak reductions.
+   The prover commits to the joint stack before sampling its out-of-domain
+   point and proving the common wiring. The [standalone kernel](kernel/src/lib.rs)
+   checks the reductions in domain order, verifies the joint opening and
+   requires exact transcript exhaustion. [Its build script](kernel/prepare.py)
+   extracts and adapts pinned verifier arithmetic. The vendored notices are
+   in `kernel/`.
 
 ### Sharing authentication paths across CommitQCs
 
@@ -142,46 +142,88 @@ permutation is allocated for it.
 | 149–159 | Unused | Zero |
 
 For `N` votes and `P` distinct parents the trace writes exactly
-`N × (104 + ceil(log2 N)) + P` states. Only the final written block
-can contain padding. The GKR prover reuses one padding block for the
-remaining complete blocks. The full power-of-two domain still enters
-the commitment, including the actual permutation of each zero input.
+`N × (104 + ceil(log2 N)) + P` states. Each written block holds 512 states.
+The [trace counts](trace.csv) distinguish written blocks from the total
+capacity of the Keccak domains.
 
-The [opening sumcheck](src/stark/wiring/slots.rs) first binds positions
-within each of 512 columns, then the nine column coordinates. A row may
-cross columns or share a column with other rows. At each intersection
-the rank selector is zero outside the overlap, while the projection of
-the state bits covers the whole column. The prover uses [byte lookups](src/stark/wiring/byte_dot.rs)
-and the pinned SIMD bit transpose with a portable fallback.
+### Splitting the dense trace
+
+The [domain planner](src/stark/domains.rs) derives the sizes from the
+trusted statement. Let `V` be the next power of two covering the trace,
+with a minimum of 1,024 states. The first domain can hold `V/2` states.
+The second covers the remainder, rounded up to a power of two with a
+floor of `max(1024, V/512)`. The prover uses a single domain of size `V`
+whenever the split would save no space. It never splits an individual
+CommitQC into separate proofs.
+
+| CommitQCs | Active states | Written blocks | Dense domain | Split domains | Dense padding | Split padding |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,961 | 6 | 4,096 | 2,048 + 1,024 | 1,135 | 111 |
+| 16 | 39,500 | 78 | 65,536 | 32,768 + 8,192 | 26,036 | 1,460 |
+| 64 | 158,208 | 309 | 262,144 | 131,072 + 32,768 | 103,936 | 5,632 |
+| 256 | 641,290 | 1,253 | 1,048,576 | 524,288 + 131,072 | 407,286 | 14,070 |
+
+At 256 CommitQCs this removes 393,216 committed states, or 96.5% of the
+padding and 37.5% of the capacity. The 12,298 XMSS parents and 1,253
+written blocks are unchanged. The last written block contains 246 unused
+slots. Every padded Keccak instance has a zero input and the actual
+Keccak permutation of zero as output. In the uncommitted suffix of the
+virtual domain both projections are zero.
+
+The [opening sumcheck](src/stark/wiring/slots.rs) uses up to 512 columns.
+It binds the offsets within each column, then folds adjacent columns
+until each aligned domain has reduced to one pair of input and output
+vectors. The prover saves these pairs as it goes. A logical row can cross
+a domain boundary. Its rank selector is zero outside the row, and its
+state projection covers each intersected column. The prover uses
+[byte lookups](src/stark/wiring/byte_dot.rs) and the pinned SIMD bit
+transpose with a portable fallback.
 
 For a row starting at `s` with width `w`, the verifier evaluates
 `sum(v < w, eq(vote_point, v) × eq(instance_point, s + v))`.
 [Four accumulators](src/stark/wiring/offset.rs) track the carry in
-`s + v` and the borrow in `v - w` one bit at a time. This takes
-logarithmic work per logical row and constant scratch space. The number
-of logical rows is fixed. The verifier never enumerates the votes.
+`s + v` and the borrow in `v - w` one bit at a time. Each domain opens
+on the low coordinates of the same instance point. The verifier weights
+each local evaluation by the multilinear indicator of its fixed high
+bits and checks their sum against the global wiring claim. The row count
+is fixed, the offset calculation costs logarithmic work per row and
+there are at most two Keccak reductions. The prepared verifier never
+scans votes.
 
-[Trace counts](trace.csv) compare the previous shared layout and the
-dense layout. Each written block holds 512 states. The previous counts
-follow from the last occupied column in the old layout. The new counts
-are reported by the benchmark and checked against the public fixture.
+### One WHIR opening for both Keccak domains
 
-| CommitQCs | XMSS parents | Active states | Previous blocks | Dense blocks | Padding in dense blocks | Domain states |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 672 | 2,961 | 7 | 6 | 111 | 4,096 |
-| 16 | 1,532 | 39,500 | 112 | 78 | 436 | 65,536 |
-| 64 | 3,648 | 158,208 | 394 | 309 | 0 | 262,144 |
-| 256 | 12,298 | 641,290 | 1,590 | 1,253 | 246 | 1,048,576 |
+The [stack layout](kernel/src/stack.rs) follows from the same trusted
+domain sizes as the wiring. A depth-12 reduction needs 50 slots per
+instance for two 25-lane states. Its multilinear evaluation spans 64
+slots, including 14 spare slots. Let `H` and `T` be the larger and smaller
+domain sizes. The larger block starts at word zero.
 
-At 256 CommitQCs the layout eliminates 337 written blocks, or 21.2%.
-The number of padding states inside written blocks falls from 172,790
-to 246. None of the four batches crosses a power-of-two domain boundary.
+* When `T = H/2`, both blocks occupy separate aligned windows of a
+  `128H`-word stack. The commitment omits trailing empty WHIR lanes.
+* When `T = H/4`, the smaller block fits in the final quarter of the
+  `64H`-word stack. Its window begins at slot 48 of the larger block.
+  Reversing its 64 slots puts eight spare slots over the two occupied
+  slots of the larger block. The two reductions read the same words
+  there. Their active states never overlap. The smaller point complements
+  its six slot coordinates and selects the final quarter with two high
+  bits set to one. Instance coordinates keep their original order.
+* Smaller tails fit in an aligned window after the 50 populated slots.
+  A single domain uses its original slot order and stack size.
 
-[Tests](src/stark/tests.rs) cover the exact order and capacity of the
-trace, changes to the trusted widths, altered merge digests and targets,
-and non-power-of-two batches. Opening tests compare the four-state
-calculation with explicit sums and exercise adjacent short rows sharing
-a column.
+Both GKR reductions fold their complete local windows, including any
+words in spare slots belonging to the other domain. Once all points
+and bit slices are bound, the prover and verifier sample one ring map.
+The [prover](src/stark.rs) passes the lifted points to the upstream
+stacked WHIR opener. Distinct powers of one fresh challenge combine
+the ring claims in order, followed by the out-of-domain evaluation.
+The kernel checks that same weighted sum against one commitment.
+The number of Keccak instances and the 104-byte statement are unchanged.
+
+[Tests](src/stark/tests.rs) cover both sides of a crossing parent row,
+damaged and truncated joint proofs, trailing bytes, both ways of placing
+a smaller block inside the larger one, altered merge targets and changed
+trusted widths. Layout tests check all supported pairs of sizes and
+compare local and joint evaluations at non-Boolean points.
 
 ## Reproduce the proof benchmark
 
@@ -228,19 +270,21 @@ regenerates this fixture in memory. All seeds are public test data.
 
 ## STARK versus direct verification and leanVM
 
-[Dense FASTPQ](stark.csv), [the previous shared-path prover](stark-shared.csv)
+[Batched FASTPQ](stark.csv), [two-opening FASTPQ](stark-split.csv)
 and [upstream leanVM](leanvm-release.csv) use identical prefixes of one
-5,376-signature corpus. Both FASTPQ versions share XMSS parents and
-pack active WOTS+C steps. Earlier measurements in [stark-packed.csv](stark-packed.csv),
-[stark-fixed.csv](stark-fixed.csv) and [stark-headers.csv](stark-headers.csv)
-use other layouts and are outside this comparison.
+5,376-signature corpus. Both FASTPQ versions share XMSS parents, pack
+active WOTS+C steps and split the dense trace into the same Keccak
+domains. Earlier measurements of the [dense](stark-dense.csv),
+[shared](stark-shared.csv), [packed](stark-packed.csv),
+[fixed](stark-fixed.csv) and [header](stark-headers.csv) layouts are
+outside this comparison.
 
 The benchmark used Rust 1.99.1 on a shared Apple M2 Ultra with default CPU
 flags, 16 codegen units, no LTO and 23 native prover workers. Both FASTPQ
-drivers used `rustc -C opt-level=3` with their standalone development
-relation source and cached release libraries for Sumeragi, leanXMSS, the
-proof kernel, arithmetic and instrumentation. The Cargo recipe builds
-the same relation through the full FASTPQ development interface.
+drivers used `rustc -C opt-level=3` with the standalone development
+relation, the corresponding proof kernel and cached release libraries.
+A separate Cargo release run through the full development interface
+checked all four trace and proof sizes. It is excluded from the timings.
 
 The external leanVM control uses upstream aggregation with `OutputClaims::All`,
 log inverse rate 2 and no child proofs. The verifier receives independently
@@ -253,60 +297,64 @@ message reconstruction and reserved-index checks, statement preparation alone,
 proof verification from a prepared statement and the complete FASTPQ
 receiver operation. Compare prepared verification with the leanVM verifier.
 Use full verification when starting from a fresh batch. The benchmark
-warms up verification and preparation, then takes nine samples of each. Each prover
-runs once per batch size per process. Input loading, fixture generation and preflight are outside the
-timers. Each proof is also checked against changed inputs and corrupted bytes.
+warms up verification and preparation, then takes nine samples of each.
+Each prover runs once per batch size per process. Input loading, fixture
+generation and preflight are outside the timers. The driver also checks
+each proof against changed inputs and corrupted bytes.
 
-Each series contains three processes. The shared and leanVM controls
-ran first, followed by the dense prover. Each column reports the median
-of its three results. Verification uses the median of three nine-sample
-medians. Process CPU sums all threads. Measurements are independent,
-so a full verification can time below a prepared one under load. Wall
-times on this busy host are especially sensitive to scheduling. The CSVs
-record both clocks in nanoseconds.
-
-### Proving time per batch
-
-| CommitQCs | Previous CPU (s) | Dense CPU (s) | CPU change | leanVM CPU (s) | Previous elapsed (s) | Dense elapsed (s) | leanVM elapsed (s) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.448 | 0.353 | -21.2% | 0.991 | 0.412 | 0.227 | 0.467 |
-| 16 | 3.460 | 3.135 | -9.4% | 5.861 | 1.499 | 1.499 | 2.069 |
-| 64 | 11.369 | 9.462 | -16.8% | 19.882 | 3.895 | 2.846 | 5.043 |
-| 256 | 42.911 | 36.423 | -15.1% | 73.557 | 11.975 | 10.871 | 19.549 |
-
-At 256 CommitQCs, the three dense runs took 35.16–38.12 CPU seconds.
-The median was 15.1% below the previous shared layout and
-50.5% below leanVM. Peak resident memory for a full process
-was 9.00 GB for dense FASTPQ, 9.64 GB for the previous layout
-and 19.30 GB for leanVM.
+The three runs rotated the order of the implementations. Each ran
+first, second and last once. Each column reports the median of three
+processes. Verification uses the median of three nine-sample medians.
+Direct timings come from the batched driver. CPU time sums all threads.
+The CSVs include both CPU and elapsed time in nanoseconds. Shared host
+load varied substantially during the runs. Some builds ran concurrently.
+Treat small differences and elapsed times with caution. We measured the
+prepared and full checks independently. Noise can push the full median
+below the prepared one.
 
 ### Verification CPU milliseconds per batch
 
-| CommitQCs | Direct | Prepare | Dense prepared | Dense full | Previous prepared | Previous full | leanVM |
+| CommitQCs | Direct | Prepare | Two openings, prepared | Batched prepared | Two openings, full | Batched full | leanVM |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.579 | 0.069 | 5.478 | 6.263 | 4.831 | 5.253 | 14.210 |
-| 16 | 10.493 | 0.298 | 6.372 | 6.192 | 7.546 | 6.479 | 12.039 |
-| 64 | 33.947 | 0.586 | 7.062 | 7.876 | 7.947 | 7.678 | 13.981 |
-| 256 | 136.722 | 2.382 | 7.684 | 10.561 | 5.406 | 10.227 | 17.394 |
+| 1 | 0.886 | 0.094 | 12.444 | 9.203 | 12.670 | 10.325 | 15.238 |
+| 16 | 9.016 | 0.261 | 10.636 | 9.652 | 12.012 | 10.945 | 14.736 |
+| 64 | 35.050 | 0.637 | 13.528 | 11.267 | 11.633 | 12.599 | 13.780 |
+| 256 | 133.858 | 2.429 | 14.198 | 12.534 | 13.772 | 13.931 | 16.367 |
 
-Direct verification wins at one QC. At 256 QCs, dense full verification
-uses 7.7% of direct verification CPU. Prepared verification increased from
-5.406 to 7.684 ms. Only the prepared check is sublinear. Rebuilding the
-statement for a new batch takes linear work. Proving is a separate cost.
+Prepared verification took less CPU at all four sizes. At 256 CommitQCs
+it fell by 11.7%. The full check took 1.2% more CPU than the two-opening
+version at that size, and 10.4% of the direct verification CPU time.
+Direct verification was cheaper at 1 and 16 CommitQCs. Only the
+prepared check is sublinear. Preparing a fresh statement takes linear
+work. Proving is a separate cost.
 
 ### Cryptographic payload bytes
 
-| CommitQCs | Signatures | Direct | Dense | Previous | leanVM |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 21 | 47,544 | 186,376 | 184,968 | 191,912 |
-| 16 | 336 | 760,704 | 228,056 | 228,840 | 239,472 |
-| 64 | 1,344 | 3,042,816 | 255,832 | 255,976 | 257,472 |
-| 256 | 5,376 | 12,171,264 | 273,800 | 269,944 | 282,976 |
+| CommitQCs | Signatures | Direct | Two openings | Batched | Reduction | leanVM |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 21 | 47,544 | 307,552 | 212,704 | 30.8% | 191,912 |
+| 16 | 336 | 760,704 | 371,856 | 264,592 | 28.8% | 239,472 |
+| 64 | 1,344 | 3,042,816 | 414,640 | 283,264 | 31.7% | 257,472 |
+| 256 | 5,376 | 12,171,264 | 459,344 | 310,976 | 32.3% | 282,976 |
 
-The dense layout adds low-coordinate rounds to the opening sumcheck.
-The 256-QC proof grew by 3,856 bytes. Sizes exclude framing and locally
-derived statements. The dense verifier retains an extra 64 bytes of
-level counts. Sending leanVM claims adds 430,105 bytes at 256 QCs.
+At 256 CommitQCs, batching saves 148,368 bytes. The resulting proof
+is 28,000 bytes larger than leanVM's. Sizes exclude framing and
+locally derived statements. Sending leanVM claims adds
+430,105 bytes at 256 CommitQCs.
+
+### Proving time per batch
+
+| CommitQCs | Two openings CPU (s) | Batched CPU (s) | CPU change | leanVM CPU (s) | Two openings elapsed (s) | Batched elapsed (s) | leanVM elapsed (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.409 | 0.416 | +1.7% | 0.920 | 0.501 | 0.670 | 0.736 |
+| 16 | 3.729 | 3.060 | -17.9% | 6.387 | 4.626 | 2.378 | 3.618 |
+| 64 | 9.625 | 9.757 | +1.4% | 23.983 | 6.560 | 6.151 | 12.741 |
+| 256 | 34.454 | 35.196 | +2.2% | 80.279 | 19.510 | 17.779 | 38.291 |
+
+At 256 CommitQCs the three batched runs took 33.67–35.54 CPU seconds.
+The median was 2.2% higher than the two-opening prover's and 56.2%
+lower than leanVM's. Peak resident memory across the full processes was
+6.50 GB for batched FASTPQ, 6.96 GB for two openings and 19.34 GB for leanVM.
 
 ## Earlier shared-path experiment
 

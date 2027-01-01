@@ -29,7 +29,7 @@ use super::{
 
 /// The baseline wire ID whose binding names a family's native bundle. No independent addition
 /// rebinds it, and every family binds it to its main bundle.
-const BUNDLE_WIRE_ID: &str = "iroha.set_parameter";
+pub(super) const BUNDLE_WIRE_ID: &str = "iroha.set_parameter";
 
 fn failure(reason: impl Into<String>) -> CatalogError {
     CatalogError::Addition {

@@ -10983,8 +10983,9 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// those tables, as rows of `world.smart_contract_state`. They may, because they are no
 /// Parliament State: that canonical table is bound row by row into the certified World state
 /// root, the poll module writes only under its own prefix, which no contract can own
-/// (`no_contract_reaches_an_application_poll_row`), it reads and writes no other table, and
-/// every ballot asks Parliament's board table first. [`assert_application_poll_custody`]
+/// (`no_contract_reaches_an_application_poll_row`), and every ballot asks Parliament's board
+/// table first. The ML-DSA owner also reads the consensus schedule and consumes a one-use
+/// enrollment flag held only by the transaction. [`assert_application_poll_custody`]
 /// checks these reasons. Ballot State outside the three tables and the poll prefix, another
 /// node use of a ballot crate, a State write in the custody or another consumer requires this
 /// review again.
@@ -11271,6 +11272,8 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
 /// literal contents).
 fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     const POLL: &str = "crates/iroha_core/src/governance/application_poll.rs";
+    const MLDSA: &str = "crates/iroha_core/src/governance/application_poll/mldsa.rs";
+    const EXECUTOR: &str = "crates/iroha_core/src/executor.rs";
     const INPUT: &str = "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs";
     const QUEUE: &str = "crates/iroha_core/src/queue/anonymous_ballots.rs";
     const PREFIX: &str = "sc/application_poll_v1/";
@@ -11316,7 +11319,12 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         .expect("the poll module keeps its tests last");
     assert_eq!(
         members(module, "tx."),
-        names(&["block_unix_timestamp_ms", "network_id", "world"]),
+        names(&[
+            "block_unix_timestamp_ms",
+            "direct_mldsa_poll_enrollment",
+            "network_id",
+            "world",
+        ]),
         "{REVIEW}"
     );
     assert_eq!(
@@ -11376,6 +11384,41 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         );
     }
 
+    // The ML-DSA helper only reads the selected owner and the schedule at this height.
+    // Its direct enrollment check gives the executor no access to poll rows.
+    let mldsa = compact(MLDSA);
+    let (mldsa, _) = mldsa
+        .split_once("#[cfg(test)]")
+        .expect("the ML-DSA helper keeps its tests last");
+    assert_eq!(
+        members(mldsa, "tx."),
+        names(&["block_height", "network_id", "world"]),
+        "{REVIEW}"
+    );
+    assert_eq!(
+        members(mldsa, "world."),
+        names(&["consensus_schedule", "runtime_selection"]),
+        "{REVIEW}"
+    );
+    assert!(
+        mldsa.contains("tx.world.consensus_schedule().ready(tx.block_height())"),
+        "{REVIEW}"
+    );
+    let executor = compact(EXECUTOR);
+    assert_eq!(
+        executor.matches("application_poll::").count(),
+        1,
+        "{REVIEW}"
+    );
+    assert!(
+        executor.contains(
+            "state_transaction.direct_mldsa_poll_enrollment=\
+             crate::governance::application_poll::mldsa::direct_enrollment("
+        ) && executor.contains("state_transaction.direct_mldsa_poll_enrollment=false;")
+            && module.contains("std::mem::take(&muttx.direct_mldsa_poll_enrollment)"),
+        "{REVIEW}"
+    );
+
     // A ballot reaches a poll only when Parliament's board table does not hold its scope.
     let consumers: Vec<&str> = node_sources
         .iter()
@@ -11386,6 +11429,7 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         consumers,
         [
             "crates/iroha_core/src/block.rs",
+            EXECUTOR,
             INPUT,
             "crates/iroha_core/src/pipeline/access.rs",
             QUEUE,
