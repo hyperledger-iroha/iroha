@@ -328,6 +328,25 @@ Direct verification was cheaper at 1 and 16 CommitQCs. Only the
 prepared check is sublinear. Preparing a fresh statement takes linear
 work. Proving is a separate cost.
 
+### Paired FASTPQ verification
+
+The [paired run](stark-paired.csv) links both FASTPQ receivers in
+one process. Each size uses the same fixture and one verified proof
+per implementation. After four warmups, 64 pairs alternate which
+receiver runs first, with equal counts in each order. Each mode has its
+own pairs. The table gives median process CPU milliseconds for each
+receiver. These measurements are separate from the three-run comparison.
+
+| CommitQCs | Two openings, prepared | Batched prepared | Change | Two openings, full | Batched full | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 11.721 | 10.383 | -11.4% | 11.716 | 10.405 | -11.2% |
+| 16 | 13.477 | 11.772 | -12.7% | 12.373 | 12.680 | +2.5% |
+| 64 | 12.194 | 11.656 | -4.4% | 12.761 | 12.441 | -2.5% |
+| 256 | 13.043 | 9.853 | -24.5% | 14.128 | 13.239 | -6.3% |
+
+At 256 CommitQCs, the batched verifier used less CPU in
+50 of 64 prepared pairs and 43 of 64 full pairs.
+
 ### Cryptographic payload bytes
 
 | CommitQCs | Signatures | Direct | Two openings | Batched | Reduction | leanVM |

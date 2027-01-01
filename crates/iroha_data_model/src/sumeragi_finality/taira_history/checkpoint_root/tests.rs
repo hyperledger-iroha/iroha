@@ -97,6 +97,40 @@ fn an_audited_archive_and_its_decoded_root_start_the_same_verifier_at_a() {
     }
 }
 
+// Callers reach this phase through several hundred KiB of their own frames on an ordinary 2 MiB
+// thread. Copies of the archived decisions once stayed below the decode of block 1, which then
+// needed 1.4 MiB by itself in an unoptimized build.
+#[test]
+fn both_ways_to_start_at_a_fit_a_bounded_stack() {
+    let (_, anchor) = walked(A);
+    let (boundary, genesis, archived) = (cut(), proof(1), proof(A));
+    let root = root();
+    let frame = norito::encode_canonical(&root).unwrap();
+    let on_bounded_stack = |start: &(dyn Fn() -> SumeragiFinalityVerifier + Sync)| {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("bounded-checkpoint-root-stack".into())
+                // Fix the budget even when RUST_MIN_STACK is set.
+                .stack_size(5 * 256 * 1024)
+                .spawn_scoped(scope, || start().authenticated_height())
+                .expect("spawn with the bounded checkpoint root stack")
+                .join()
+                .expect("every carried proof is authenticated within the stack budget")
+        })
+    };
+    let started = on_bounded_stack(&|| {
+        anchor
+            .start_current(&boundary, &genesis, &archived, None)
+            .unwrap()
+    });
+    let loaded = on_bounded_stack(&|| {
+        root.clone()
+            .into_verifier(&boundary, frame.clone())
+            .unwrap()
+    });
+    assert_eq!((started, loaded), (Some(A), Some(A)));
+}
+
 #[test]
 fn a_started_verifier_never_reads_or_exports_an_archived_block() {
     let mut verifier = load(&root()).unwrap();

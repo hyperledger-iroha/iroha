@@ -1,32 +1,7 @@
 //! One-pass native prefix verification and actual successor-bound genesis execution.
 
 use super::*;
-
-// The opt-in flag is thread-local, but the newest verified cursors belong to
-// the process. Keep another fixture from reordering them between reads.
-static PREFIX_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
-struct SharedPrefixTest {
-    _guard: parking_lot::MutexGuard<'static, ()>,
-}
-
-impl SharedPrefixTest {
-    fn enter() -> Self {
-        let guard = PREFIX_TEST.lock();
-        SHARE_PREFIXES_IN_TEST.set(true);
-        Self { _guard: guard }
-    }
-}
-
-impl Drop for SharedPrefixTest {
-    fn drop(&mut self) {
-        SHARE_PREFIXES_IN_TEST.set(false);
-        SHARED_PREFIXES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-}
+use crate::sumeragi::certified_chain::shared_prefix_test::{PREFIX_TEST, SharedPrefixTest};
 
 #[test]
 fn shared_prefix_test_owns_cache_order_for_the_entire_opt_in() {

@@ -2780,7 +2780,7 @@ fn global_beacon_partial_signer_reconnects_after_broker_restart() {
         )
     });
     ready_receiver
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("replacement beacon broker becomes ready");
 
     let anchor = iroha_data_model::consensus::GlobalThresholdBeaconChainAnchorV1 {

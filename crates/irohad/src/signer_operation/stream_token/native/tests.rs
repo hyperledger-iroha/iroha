@@ -3,7 +3,7 @@ use super::*;
 use iroha_config::parameters::actual;
 use iroha_core::{
     query::stream_token_authority::test_fixture::StreamTokenRuntimeTestFixtureV1 as Fixture,
-    queue::Queue,
+    queue::Queue, sumeragi::certified_chain::shared_prefix_test::SharedPrefixTest,
 };
 use iroha_crypto::ExposedPrivateKey;
 use sorafs_manifest::signer::stream_token_evidence::{
@@ -721,6 +721,9 @@ fn long_lived_token_uses_one_execution_bounded_reservation() {
 }
 
 fn issue_and_recover(token_lifetime_secs: u64) {
+    // Each phase opens readers of the growing chain. Like the readers of a node, they resume
+    // from a verified prefix; from genesis every time, the phases outlast the operation limit.
+    let _prefixes = SharedPrefixTest::enter();
     let mut fixture = Fixture::new_at(now_ms() - 5_000);
     let (_directory, storage) = config(&fixture);
     let state = fixture.state.clone();
@@ -809,6 +812,7 @@ fn native_production_issuer_releases_verifiable_cid_token_and_rechecks_revocatio
     // This is the production factory, issuer and private producer over actual signed queue
     // operations and durable 3-of-4 validator finality. It does not qualify the separate HTTP
     // operator authentication or deployment-owned gateway quota/sequencer/reputation services.
+    let _prefixes = SharedPrefixTest::enter();
     let mut fixture = Fixture::new_at(now_ms() - 5_000);
     // The worker executes each signed phase through real consensus. Use the
     // configured lifetime so a loaded host can complete all checks before expiry.

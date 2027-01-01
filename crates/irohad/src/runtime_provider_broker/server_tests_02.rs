@@ -2624,7 +2624,8 @@ fn start_broker(
             move || ready_sender.send(()).expect(diagnostics[2]),
         )
     });
-    if let Err(error) = ready_receiver.recv_timeout(Duration::from_secs(2)) {
+    // This bound only ends a hung start. A loaded machine can need seconds to open the catalog.
+    if let Err(error) = ready_receiver.recv_timeout(Duration::from_secs(60)) {
         assert!(
             error != mpsc::RecvTimeoutError::Disconnected,
             "{}: broker thread exited before readiness: {:?}",

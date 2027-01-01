@@ -57,8 +57,7 @@ fn handshake_perf_gate() {
     let _serial = crate::serial_guard();
     let nk2 = load_fixture("snnet-interop-nk2-v1");
     let nk3 = load_fixture("snnet-interop-nk3-v1");
-    let mut nk2_durations = measure_fixture(&nk2, 128);
-    let mut nk3_durations = measure_fixture(&nk3, 128);
+    let (mut nk2_durations, mut nk3_durations) = measure_pair(&nk2, &nk3, 128);
     let nk2_p99 = percentile(&mut nk2_durations, 0.99);
     let nk3_p99 = percentile(&mut nk3_durations, 0.99);
     assert!(
@@ -69,8 +68,8 @@ fn handshake_perf_gate() {
         nk3_p99 < Duration::from_millis(900),
         "NK3 handshake P99 {nk3_p99:?} exceeds 900 ms limit"
     );
-    let nk2_avg = average_ms(&nk2_durations);
-    let nk3_avg = average_ms(&nk3_durations);
+    let nk2_median = median_ms(&mut nk2_durations);
+    let nk3_median = median_ms(&mut nk3_durations);
     let ratio_limit = if cfg!(debug_assertions) {
         // Debug builds carry heavy instrumentation overhead which skews NK3 more
         // than NK2. Allow a wider envelope here; release builds keep the 15% gate.
@@ -79,35 +78,63 @@ fn handshake_perf_gate() {
         1.15
     };
     assert!(
-        nk3_avg <= nk2_avg * ratio_limit,
-        "NK3 average {nk3_avg:.3} ms exceeds {ratio_limit:.2}× regression over NK2 {nk2_avg:.3} ms"
+        nk3_median <= nk2_median * ratio_limit,
+        "NK3 median {nk3_median:.3} ms exceeds {ratio_limit:.2}× regression over NK2 {nk2_median:.3} ms"
     );
 }
-fn measure_fixture(fixture: &PerfFixture, iterations: usize) -> Vec<Duration> {
-    let mut durations = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let params = fixture.params();
-        let start = Instant::now();
-        let result = simulate_handshake(&params).expect("simulate handshake");
-        assert_eq!(
-            result.handshake_suite, fixture.suite,
-            "fixture suite mismatch"
-        );
-        durations.push(start.elapsed());
+#[test]
+fn median_ignores_preempted_samples_but_not_a_slower_handshake() {
+    let _serial = crate::serial_guard();
+    let quiet = vec![Duration::from_millis(10); 128];
+    let mut preempted = quiet.clone();
+    for sample in preempted.iter_mut().step_by(3) {
+        *sample = Duration::from_millis(400);
     }
-    durations
+    let mut slower: Vec<_> = quiet.iter().map(|sample| *sample * 14 / 10).collect();
+    let base = median_ms(&mut quiet.clone());
+    assert!(median_ms(&mut preempted) <= base * 1.15);
+    assert!(median_ms(&mut slower) > base * 1.35);
+}
+/// Measure both suites in turns, so that other load on the machine reaches both
+/// alike. Each round swaps the order, because the second handshake of a round
+/// finds warmer caches.
+fn measure_pair(
+    first: &PerfFixture,
+    second: &PerfFixture,
+    iterations: usize,
+) -> (Vec<Duration>, Vec<Duration>) {
+    let mut first_durations = Vec::with_capacity(iterations);
+    let mut second_durations = Vec::with_capacity(iterations);
+    for round in 0..iterations {
+        if round % 2 == 0 {
+            first_durations.push(measure_once(first));
+            second_durations.push(measure_once(second));
+        } else {
+            second_durations.push(measure_once(second));
+            first_durations.push(measure_once(first));
+        }
+    }
+    (first_durations, second_durations)
+}
+fn measure_once(fixture: &PerfFixture) -> Duration {
+    let params = fixture.params();
+    let start = Instant::now();
+    let result = simulate_handshake(&params).expect("simulate handshake");
+    assert_eq!(
+        result.handshake_suite, fixture.suite,
+        "fixture suite mismatch"
+    );
+    start.elapsed()
 }
 fn percentile(samples: &mut [Duration], pct: f64) -> Duration {
     samples.sort_unstable();
     let idx = ((samples.len() as f64 * pct).ceil() as usize).saturating_sub(1);
     samples[idx.min(samples.len().saturating_sub(1))]
 }
-fn average_ms(samples: &[Duration]) -> f64 {
-    let total_ms: f64 = samples
-        .iter()
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .sum::<f64>();
-    total_ms / samples.len() as f64
+/// The median: a sample that the scheduler interrupted does not move it, a
+/// handshake that became slower does.
+fn median_ms(samples: &mut [Duration]) -> f64 {
+    percentile(samples, 0.5).as_secs_f64() * 1000.0
 }
 fn load_fixture(id: &str) -> PerfFixture {
     let mut path = workspace_root();

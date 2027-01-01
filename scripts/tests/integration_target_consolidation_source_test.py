@@ -520,7 +520,7 @@ def validate_wave_two(sources: dict[str, str] | None = None) -> None:
             first_statement = f"fn {name}() {{\n{SERIAL_CALL}"
             if source.count(first_statement) != 1:
                 raise AssertionError(f"{path}: {name} is not directly serialized")
-    if serial_test_count != 16:
+    if serial_test_count != 17:
         raise AssertionError("serialized test count drifted")
 
     for path in sorted(WAVE_TWO_SOURCE_PATHS):

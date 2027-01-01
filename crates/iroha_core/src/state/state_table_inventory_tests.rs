@@ -10983,8 +10983,10 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// those tables, as rows of `world.smart_contract_state`. They may, because they are no
 /// Parliament State: that canonical table is bound row by row into the certified World state
 /// root, the poll module writes only under its own prefix, which no contract can own
-/// (`no_contract_reaches_an_application_poll_row`), it reads and writes no other table, and
-/// every ballot asks Parliament's board table first. [`assert_application_poll_custody`]
+/// (`no_contract_reaches_an_application_poll_row`), it writes no other table, and every
+/// ballot asks Parliament's board table first. Its ML-DSA owner also reads the consensus
+/// schedule and takes a one-use permission that the executor keeps in the transaction and
+/// never in State. [`assert_application_poll_custody`]
 /// checks these reasons. Ballot State outside the three tables and the poll prefix, another
 /// node use of a ballot crate, a State write in the custody or another consumer requires this
 /// review again.
@@ -11261,6 +11263,8 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
 /// literal contents).
 fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     const POLL: &str = "crates/iroha_core/src/governance/application_poll.rs";
+    const MLDSA: &str = "crates/iroha_core/src/governance/application_poll/mldsa.rs";
+    const EXECUTOR: &str = "crates/iroha_core/src/executor.rs";
     const INPUT: &str = "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs";
     const QUEUE: &str = "crates/iroha_core/src/queue/anonymous_ballots.rs";
     const PREFIX: &str = "sc/application_poll_v1/";
@@ -11306,12 +11310,57 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         .expect("the poll module keeps its tests last");
     assert_eq!(
         members(module, "tx."),
-        names(&["block_unix_timestamp_ms", "network_id", "world"]),
+        names(&[
+            "block_unix_timestamp_ms",
+            "direct_mldsa_poll_enrollment",
+            "network_id",
+            "world",
+        ]),
+        "{REVIEW}"
+    );
+    // The permission is a flag of the running transaction. Enrollment takes it, so one signed
+    // instruction registers once; no row records it.
+    assert_eq!(module.matches("direct_mldsa_poll_enrollment").count(), 1);
+    assert!(
+        module.contains("!std::mem::take(&muttx.direct_mldsa_poll_enrollment)"),
         "{REVIEW}"
     );
     assert_eq!(
         members(module, "world."),
         names(&["runtime_selection", "smart_contract_state"]),
+        "{REVIEW}"
+    );
+    // The rules of the ML-DSA owner only read: the selected owner and the schedule of this height.
+    let rules = compact(MLDSA);
+    let (rules, _) = rules
+        .split_once("#[cfg(test)]")
+        .expect("the ML-DSA rules keep their tests last");
+    assert_eq!(
+        members(rules, "tx."),
+        names(&["block_height", "network_id", "world"]),
+        "{REVIEW}"
+    );
+    assert_eq!(
+        members(rules, "world."),
+        names(&["consensus_schedule", "runtime_selection"]),
+        "{REVIEW}"
+    );
+    assert!(!rules.contains("&mut"), "{REVIEW}");
+    for write in [".insert(", ".remove(", ".get_mut(", ".set("] {
+        assert!(!rules.contains(write), "{write}: {REVIEW}");
+    }
+    // The executor gives the permission to one directly signed instruction and withdraws it.
+    let executor = compact(EXECUTOR);
+    assert_eq!(executor.matches("application_poll::").count(), 1);
+    assert_eq!(executor.matches("direct_mldsa_poll_enrollment").count(), 2);
+    let (_, armed) = executor
+        .split_once(
+            "state_transaction.direct_mldsa_poll_enrollment=\
+             crate::governance::application_poll::mldsa::direct_enrollment(",
+        )
+        .expect("the executor decides the permission from the signed transaction");
+    assert!(
+        armed.contains("state_transaction.direct_mldsa_poll_enrollment=false;result?;"),
         "{REVIEW}"
     );
     let table_uses = module.replace("smart_contract_state()", "smart_contract_state");
@@ -11376,6 +11425,7 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         consumers,
         [
             "crates/iroha_core/src/block.rs",
+            EXECUTOR,
             INPUT,
             "crates/iroha_core/src/pipeline/access.rs",
             QUEUE,
