@@ -246,6 +246,13 @@ fn lifecycle_transition_and_partial_manifest_unwind_defer_original_indexes() {
 #[test]
 fn actual_privacy_graph_refunds_after_state_and_index_guards_on_replace_and_unwind() {
     use iroha_crypto::privacy::{LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment};
+    // The global EBR collector can refund this State's retired setup from any other test
+    // thread, which wakes the probe while this thread still holds the original fences.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "state::tests::lifecycle_index_release_tests::actual_privacy_graph_refunds_after_state_and_index_guards_on_replace_and_unwind",
+    ) {
+        return;
+    }
     for unwind in [false, true] {
         let state = Arc::new(blank_test_state());
         let nexus = state.nexus_snapshot();

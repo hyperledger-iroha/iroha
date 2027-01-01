@@ -34,13 +34,17 @@ fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
-/// Every `Cargo.toml` of the workspace, skipping build output and vendored trees.
+/// Every `Cargo.toml` of the workspace, skipping build output, vendored trees
+/// and `.codex`, where local tools keep copies of other source revisions.
+/// Links are not followed: they lead out of the workspace, back into it or to
+/// nothing.
 fn manifests(root: &Path) -> Vec<PathBuf> {
-    const SKIPPED: [&str; 8] = [
+    const SKIPPED: [&str; 9] = [
         "target",
         "dist",
         "vendor",
         "node_modules",
+        ".codex",
         ".git",
         ".gradle",
         "build",
@@ -53,20 +57,84 @@ fn manifests(root: &Path) -> Vec<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if path.is_dir() {
+            if kind.is_dir() {
                 if depth < 5 && !SKIPPED.contains(&name.as_ref()) {
                     pending.push((path, depth + 1));
                 }
-            } else if name == "Cargo.toml" {
+            } else if kind.is_file() && name == "Cargo.toml" {
                 found.push(path);
             }
         }
     }
     found.sort();
     found
+}
+
+#[test]
+fn manifest_inventory_covers_every_workspace_member() {
+    let root = workspace_root();
+    let found = manifests(&root);
+    let workspace = read(&root.join("Cargo.toml"));
+    let members = workspace
+        .split_once("\nmembers = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .expect("workspace members")
+        .0;
+    let mut checked = 0;
+    for member in members.split('"').skip(1).step_by(2) {
+        // Vendored trees are third-party source and stay outside the scan.
+        if member.starts_with("vendor/") {
+            continue;
+        }
+        let directories = member.strip_suffix("/*").map_or_else(
+            || vec![root.join(member)],
+            |parent| {
+                fs::read_dir(root.join(parent))
+                    .expect("member directory")
+                    .map(|entry| entry.expect("member entry").path())
+                    .filter(|path| path.join("Cargo.toml").is_file())
+                    .collect()
+            },
+        );
+        for directory in directories {
+            let manifest = directory.join("Cargo.toml");
+            assert!(
+                found.contains(&manifest),
+                "{} is not scanned",
+                manifest.display()
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "workspace members were not read: {checked}");
+    assert!(
+        found
+            .iter()
+            .all(|path| !path.starts_with(root.join(".codex"))),
+        "a local tool's source copy is not part of the workspace"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_inventory_does_not_follow_links() {
+    let root = std::env::temp_dir().join(format!("iroha-fhe-manifests-{}", std::process::id()));
+    fs::create_dir_all(root.join("member")).expect("member directory");
+    fs::create_dir_all(root.join("links")).expect("link directory");
+    fs::write(root.join("member/Cargo.toml"), "[package]\n").expect("member manifest");
+    std::os::unix::fs::symlink(root.join("missing"), root.join("links/Cargo.toml"))
+        .expect("dangling link");
+    std::os::unix::fs::symlink(root.join("member"), root.join("links/member"))
+        .expect("directory link");
+    let found = manifests(&root);
+    fs::remove_dir_all(&root).expect("remove the test directory");
+    assert_eq!(found, [root.join("member/Cargo.toml")]);
 }
 
 /// The body of one TOML table of a manifest, up to the next table header.

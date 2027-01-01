@@ -508,11 +508,13 @@ Changes on the original network require governed successors for affected definit
 
 The workspace uses a single 50-byte commitment
 for all account classes, separate controller witnesses and native bridge ABI 34.
-Local four-validator networks finalized transfers and returned independently
-decoded level-M QR codes for Ed25519, ML-DSA-65, ML-DSA-87 and ML-DSA multisig
+On 2027-01-01, local four-validator networks built from `542378a121` plus
+uncommitted edits finalized transfers and returned independently decoded
+level-M QR codes for Ed25519, ML-DSA-65, ML-DSA-87 and ML-DSA multisig
 accounts under both named prefixes and the numeric prefix 65535. Local Taira
-genesis generation, signing and all four configuration checks passed. The candidate cannot restart the original
-Taira history.
+genesis generation, signing and all four configuration checks passed. The
+current source has not repeated these runs and is not qualified. The candidate
+cannot restart the original Taira history.
 
 Minamoto uses a separate governed checkpoint. The import that converted its
 holdings, signing access and SORA 2 claims was deleted on 2026-12-31, so this

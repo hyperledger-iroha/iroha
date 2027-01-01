@@ -10983,9 +10983,10 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// those tables, as rows of `world.smart_contract_state`. They may, because they are no
 /// Parliament State: that canonical table is bound row by row into the certified World state
 /// root, the poll module writes only under its own prefix, which no contract can own
-/// (`no_contract_reaches_an_application_poll_row`), and every ballot asks Parliament's board
-/// table first. The ML-DSA owner also reads the consensus schedule and consumes a one-use
-/// enrollment flag held only by the transaction. [`assert_application_poll_custody`]
+/// (`no_contract_reaches_an_application_poll_row`), it writes no other table, and every
+/// ballot asks Parliament's board table first. Its ML-DSA owner also reads the consensus
+/// schedule and takes a one-use permission that the executor keeps in the transaction and
+/// never in State. [`assert_application_poll_custody`]
 /// checks these reasons. Ballot State outside the three tables and the poll prefix, another
 /// node use of a ballot crate, a State write in the custody or another consumer requires this
 /// review again.
@@ -11327,9 +11328,53 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         ]),
         "{REVIEW}"
     );
+    // The permission is a flag of the running transaction. Enrollment takes it, so one signed
+    // instruction registers once; no row records it.
+    assert_eq!(module.matches("direct_mldsa_poll_enrollment").count(), 1);
+    assert!(
+        module.contains("!std::mem::take(&muttx.direct_mldsa_poll_enrollment)"),
+        "{REVIEW}"
+    );
     assert_eq!(
         members(module, "world."),
         names(&["runtime_selection", "smart_contract_state"]),
+        "{REVIEW}"
+    );
+    // The rules of the ML-DSA owner only read: the selected owner and the schedule of this height.
+    let rules = compact(MLDSA);
+    let (rules, _) = rules
+        .split_once("#[cfg(test)]")
+        .expect("the ML-DSA rules keep their tests last");
+    assert_eq!(
+        members(rules, "tx."),
+        names(&["block_height", "network_id", "world"]),
+        "{REVIEW}"
+    );
+    assert_eq!(
+        members(rules, "world."),
+        names(&["consensus_schedule", "runtime_selection"]),
+        "{REVIEW}"
+    );
+    assert!(
+        rules.contains("tx.world.consensus_schedule().ready(tx.block_height())"),
+        "{REVIEW}"
+    );
+    assert!(!rules.contains("&mut"), "{REVIEW}");
+    for write in [".insert(", ".remove(", ".get_mut(", ".set("] {
+        assert!(!rules.contains(write), "{write}: {REVIEW}");
+    }
+    // The executor gives the permission to one directly signed instruction and withdraws it.
+    let executor = compact(EXECUTOR);
+    assert_eq!(executor.matches("application_poll::").count(), 1);
+    assert_eq!(executor.matches("direct_mldsa_poll_enrollment").count(), 2);
+    let (_, armed) = executor
+        .split_once(
+            "state_transaction.direct_mldsa_poll_enrollment=\
+             crate::governance::application_poll::mldsa::direct_enrollment(",
+        )
+        .expect("the executor decides the permission from the signed transaction");
+    assert!(
+        armed.contains("state_transaction.direct_mldsa_poll_enrollment=false;result?;"),
         "{REVIEW}"
     );
     let table_uses = module.replace("smart_contract_state()", "smart_contract_state");
@@ -11383,41 +11428,6 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
             "{tag}"
         );
     }
-
-    // The ML-DSA helper only reads the selected owner and the schedule at this height.
-    // Its direct enrollment check gives the executor no access to poll rows.
-    let mldsa = compact(MLDSA);
-    let (mldsa, _) = mldsa
-        .split_once("#[cfg(test)]")
-        .expect("the ML-DSA helper keeps its tests last");
-    assert_eq!(
-        members(mldsa, "tx."),
-        names(&["block_height", "network_id", "world"]),
-        "{REVIEW}"
-    );
-    assert_eq!(
-        members(mldsa, "world."),
-        names(&["consensus_schedule", "runtime_selection"]),
-        "{REVIEW}"
-    );
-    assert!(
-        mldsa.contains("tx.world.consensus_schedule().ready(tx.block_height())"),
-        "{REVIEW}"
-    );
-    let executor = compact(EXECUTOR);
-    assert_eq!(
-        executor.matches("application_poll::").count(),
-        1,
-        "{REVIEW}"
-    );
-    assert!(
-        executor.contains(
-            "state_transaction.direct_mldsa_poll_enrollment=\
-             crate::governance::application_poll::mldsa::direct_enrollment("
-        ) && executor.contains("state_transaction.direct_mldsa_poll_enrollment=false;")
-            && module.contains("std::mem::take(&muttx.direct_mldsa_poll_enrollment)"),
-        "{REVIEW}"
-    );
 
     // A ballot reaches a poll only when Parliament's board table does not hold its scope.
     let consumers: Vec<&str> = node_sources

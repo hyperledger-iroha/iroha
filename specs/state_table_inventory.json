@@ -2431,8 +2431,8 @@
       {"use":"name","reason":"SCCP catalog modules and wire identifiers for reconciliation funding, authenticated committee rotation and paid token registration.","literals":[
         "iroha.sccp.fund_reconciliation.v1",
         "iroha.sccp.prove_rotation.v1",
-        "iroha.sccp.risk.v1",
         "iroha.sccp.register_token.v1",
+        "iroha.sccp.risk.v1",
         "iroha.sccp.tokens.v1"
       ]},
       {"use":"local_artifact","reason":"Ordered local comparison seal of the pending slash-observability queue: lane, bonded/pending amounts and optional telemetry status transitions, consumed as status/telemetry effects only after block publication. It binds no canonical ledger rows, is never persisted or certified, and grants no finality or slashing authority","literals":[

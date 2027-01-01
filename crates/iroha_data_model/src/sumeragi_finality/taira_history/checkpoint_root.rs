@@ -49,10 +49,13 @@ pub(in crate::sumeragi_finality) struct ArchivedSlotV1 {
 }
 
 impl ArchivedSlotV1 {
+    // A slot owns a complete certified result, so it stays boxed. By value, every owner on the
+    // way to a started verifier kept several copies on the stack below the next proof decode.
+    #[inline(never)]
     pub(in crate::sumeragi_finality) fn authenticate(
         proof: &SumeragiFinalityProof,
         instance: Hash32,
-    ) -> Result<Self, FinalityReadError> {
+    ) -> Result<Box<Self>, FinalityReadError> {
         let (decision, checked, _) = Image::read(proof)?.check(proof)?;
         let core_header = checked
             .header
@@ -61,11 +64,11 @@ impl ArchivedSlotV1 {
             core_header.instance == instance,
             "archived Taira slot names another consensus instance",
         )?;
-        Ok(Self {
+        Ok(Box::new(Self {
             core_header,
             certified_result: checked.certified_result,
             decision,
-        })
+        }))
     }
 
     pub(in crate::sumeragi_finality) fn height(&self) -> u64 {
@@ -83,9 +86,17 @@ pub(in crate::sumeragi_finality) struct TairaCurrentRootV1 {
     genesis_hash: HashOf<BlockHeader>,
     boundary: TairaEncodingBoundaryV1,
     frame: Vec<u8>,
-    archived: ArchivedSlotV1,
+    archived: Box<ArchivedSlotV1>,
     // The frozen election that the epoch of A still has to settle, if there is one.
-    selection: Option<ArchivedSlotV1>,
+    selection: Option<Box<ArchivedSlotV1>>,
+}
+
+// Its own phase: the origin's working copies leave the stack before the archived proofs are read.
+#[inline(never)]
+fn authenticate_origin(
+    genesis: &SumeragiFinalityProof,
+) -> Result<Box<TairaOriginV1>, FinalityReadError> {
+    TairaOriginV1::authenticate(genesis).map(Box::new)
 }
 
 // Height of the boundary block before the current epoch. The genesis epoch has none.
@@ -189,9 +200,9 @@ impl TairaCheckpointRootV1 {
         &self,
         expected: &TairaEncodingBoundaryV1,
         frame: Vec<u8>,
-    ) -> Result<(TairaOriginV1, TairaCurrentRootV1), FinalityReadError> {
+    ) -> Result<(Box<TairaOriginV1>, TairaCurrentRootV1), FinalityReadError> {
         self.expect_boundary(expected)?;
-        let origin = TairaOriginV1::authenticate(&self.genesis)?;
+        let origin = authenticate_origin(&self.genesis)?;
         let genesis_epoch = origin.initial_epoch();
         let genesis_hash = origin.header().hash();
         let boundary = *expected;
@@ -284,7 +295,7 @@ fn foundation(boundary: &TairaEncodingBoundaryV1) -> (u64, HashOf<BlockHeader>) 
     )
 }
 
-fn start(origin: TairaOriginV1, root: TairaCurrentRootV1) -> SumeragiFinalityVerifier {
+fn start(origin: Box<TairaOriginV1>, root: TairaCurrentRootV1) -> SumeragiFinalityVerifier {
     #[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
     let root = test_committee::expect(root);
     let mut native = origin.native;
@@ -309,13 +320,13 @@ impl TairaCurrentRootV1 {
     }
 
     /// The last archived decision, A.
-    pub(in crate::sumeragi_finality) const fn archived(&self) -> &ArchivedSlotV1 {
+    pub(in crate::sumeragi_finality) fn archived(&self) -> &ArchivedSlotV1 {
         &self.archived
     }
 
     /// The archived decision that froze an election still open at A.
-    pub(in crate::sumeragi_finality) const fn selection(&self) -> Option<&ArchivedSlotV1> {
-        self.selection.as_ref()
+    pub(in crate::sumeragi_finality) fn selection(&self) -> Option<&ArchivedSlotV1> {
+        self.selection.as_deref()
     }
 
     /// The archived decision that froze an election for the end of `epoch`, if there is one.
@@ -325,8 +336,8 @@ impl TairaCurrentRootV1 {
         &self,
         epoch: &ValidatorEpochContextV1,
     ) -> Option<&ArchivedSlotV1> {
-        core::iter::once(&self.archived)
-            .chain(&self.selection)
+        core::iter::once(self.archived())
+            .chain(self.selection())
             .find(|slot| {
                 slot.decision
                     .schedule
@@ -367,8 +378,8 @@ impl TairaCurrentRootV1 {
 
     /// An archived decision that a checkpoint may repeat.
     pub(in crate::sumeragi_finality) fn archived_decision(&self, height: u64) -> Option<&Decision> {
-        core::iter::once(&self.archived)
-            .chain(&self.selection)
+        core::iter::once(self.archived())
+            .chain(self.selection())
             .find(|slot| slot.height() == height)
             .map(|slot| &slot.decision)
     }
@@ -483,7 +494,7 @@ mod test_committee {
     #[derive(Clone)]
     struct Expected {
         schedule: ScheduleOutcome,
-        selection: Option<ArchivedSlotV1>,
+        selection: Option<Box<ArchivedSlotV1>>,
     }
 
     static SCHEDULES: Mutex<BTreeMap<[u8; 32], Expected>> = Mutex::new(BTreeMap::new());
@@ -504,7 +515,7 @@ mod test_committee {
         pub(in crate::sumeragi_finality) fn use_test_election_for_checkpoints(
             &self,
             schedule: ScheduleOutcome,
-            stand_in: ArchivedSlotV1,
+            stand_in: Box<ArchivedSlotV1>,
             selecting: ScheduleOutcome,
         ) {
             let mut stand_in = with_schedule(stand_in, selecting);
@@ -539,7 +550,10 @@ mod test_committee {
         }
     }
 
-    fn with_schedule(mut slot: ArchivedSlotV1, schedule: ScheduleOutcome) -> ArchivedSlotV1 {
+    fn with_schedule(
+        mut slot: Box<ArchivedSlotV1>,
+        schedule: ScheduleOutcome,
+    ) -> Box<ArchivedSlotV1> {
         let (header, mut commitment) = slot.certified_result.into_parts();
         commitment.schedule = schedule.clone();
         slot.certified_result = CertifiedResultV1::from_parts_unvalidated(header, commitment);

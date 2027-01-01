@@ -1645,6 +1645,9 @@ const SHARED_PREFIXES_TOTAL: usize = 16;
 std::thread_local! {
     static SHARE_PREFIXES_IN_TEST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
+/// Opt-in reuse of verified prefixes in tests.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub mod shared_prefix_test;
 
 // This constant-size, ordered, certificate-inclusive local source fence is never
 // serialized, persisted or accepted as finality authority. The sole native verifier

@@ -644,6 +644,8 @@ fn native_amx_activation_retries_local_refusal_before_lapsing_an_actual_gap() {
         ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1, RestrictionKindV1, RootScopeV1,
         SelectionTransitionV1, SupportAttestationV1,
     };
+    // Keep retired constructor cells charged while we measure the pool.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let state = blank_state();
     activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
     let mut block = state.block(first_header());
@@ -746,6 +748,8 @@ fn native_amx_retirement_uses_borrowed_original_pins_and_defers_local_refusal() 
         change_set::PublishedDefinitions, execution::with_native_obligation, native_amx_capture,
     };
     use crate::sumeragi::amx::{NativeAmxAdmissionError, RetainedNativeAmx};
+    // Keep retired constructor cells charged while we measure the pool.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let state = blank_state();
     activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
     let mut block = state.block(first_header());
@@ -823,6 +827,8 @@ fn native_amx_creation_defers_on_a_refused_capture_and_publishes_it_on_retry() {
         activate_additions_for_testing, catalog::additions::NATIVE_AMX_CAPTURE, native_amx_capture,
     };
     use crate::sumeragi::amx::NativeAmxAdmissionError;
+    // Keep retired constructor cells charged while we measure the pool.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let state = blank_state();
     activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
     let source = native_participant(&[(3, None)]);
@@ -873,6 +879,8 @@ fn native_amx_restore_and_retirement_defer_on_a_refused_walk_and_then_succeed() 
     use crate::state::{StateStorageAdmissionError, deserialize::StateRestoreError};
     use crate::sumeragi::amx::{NativeAmxAdmissionError, RetainedNativeAmx};
     use iroha_allocation::AllocationRefusal::ExceedsLimit;
+    // Keep retired constructor cells charged while we measure the pool.
+    let _constructor_retirement = crossbeam_epoch::pin();
     let state = blank_state();
     activate_additions_for_testing(&state.world, NATIVE_AMX_CAPTURE.module).unwrap();
     let mut block = state.block(first_header());
