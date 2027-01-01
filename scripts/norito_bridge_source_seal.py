@@ -432,6 +432,9 @@ _REVIEWED_PUBLIC_FIXTURE_INPUTS = frozenset({
     # Public immutable library embedded by fastpq_prover/src/metal_artifact.rs.
     # Its full bytes remain sealed; this does not admit other Metal libraries.
     "crates/fastpq_prover/metal/compiled/aarch64-apple-darwin/fastpq.metallib",
+    # Public table of compiled native implementation IDs, embedded and checked against
+    # its SHA-256 by iroha_core/src/runtime/catalog/build_memo/compiled.rs.
+    "crates/iroha_core/src/runtime/catalog/build_memo/native_ids.nrt.zst",
     "crates/iroha_core/tests/fixtures/repo_lifecycle_proof.digest",
     "crates/iroha_core_privacy/src/privacy_engines/fcmp_plus_plus/test_vectors/SHA256SUMS",
     "crates/iroha_core_privacy/tests/fixtures/stock/harbor.controls",

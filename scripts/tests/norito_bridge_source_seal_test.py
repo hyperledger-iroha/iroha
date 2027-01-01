@@ -924,15 +924,15 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
                     self.assertTrue(self.public_role_original(source))
 
     def test_public_required_roles_are_exact_without_suffix_widening(self) -> None:
-        self.assertEqual(len(self.public_role_inputs()), 112)
+        self.assertEqual(len(self.public_role_inputs()), 113)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_SOURCE_FOLDER_INPUTS), 10)
-        self.assertEqual(len(seal._REVIEWED_PUBLIC_FIXTURE_INPUTS), 52)
+        self.assertEqual(len(seal._REVIEWED_PUBLIC_FIXTURE_INPUTS), 53)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_NONOPERATIONAL_FIXTURE_PINS), 6)
         for relative in self.public_role_inputs():
             self.assertEqual(seal._public_source_relative(relative).as_posix(), relative)
         for suffix in (".to", ".env", ".digest", ".tape", ".metallib", ".lex", ".m",
                        ".norito", ".message", ".proof", ".xz", ".vk", ".descriptor",
-                       ".record", ".signature"):
+                       ".record", ".signature", ".zst"):
             self.assertNotIn(suffix, seal._PUBLIC_SOURCE_SUFFIXES)
         for relative in (
             "crates/ivm/docs/examples/unowned.to",
@@ -941,6 +941,7 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             "crates/fastpq_prover/metal/compiled/x86_64-apple-darwin/fastpq.metallib",
             "crates/fastpq_prover/metal/compiled/aarch64-apple-darwin/fastpq.metallib.bak",
             "crates/ivm/fuzz/corpus/numeric_v1/unowned_seed",
+            "crates/iroha_core/src/runtime/catalog/build_memo/unowned.nrt.zst",
             "crates/iroha_sumeragi/src/unowned.record",
             "crates/iroha_sumeragi/src/unowned.signature",
             "crates/norito/tests/data/unowned.tape",
