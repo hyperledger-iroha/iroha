@@ -20,6 +20,7 @@ build = "build.rs"
 workspace = true
 
 [features]
+xmss-finality = ["irohad_lib/xmss-finality"]
 default = ["daemon", "irohad_lib/default"]
 daemon = ["irohad_lib/daemon", "telemetry", "schema-endpoint", "gost", "sm", "dag-recovery-verify", "expensive-telemetry"]
 external-software-signer-bin = ["daemon"]

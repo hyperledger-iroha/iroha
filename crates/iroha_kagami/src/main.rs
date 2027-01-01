@@ -38,6 +38,8 @@ mod terminal_style;
 mod tui;
 mod verify;
 mod wizard;
+#[cfg(feature = "xmss-finality")]
+mod xmss;
 /// Norito JSON derive macros available to Kagami modules.
 pub mod json_macros {
     pub use norito::derive::{FastJson, FastJsonWrite, JsonDeserialize, JsonSerialize};
@@ -168,6 +170,10 @@ enum Command {
     /// Generate Sora network bundles: Nexus, the public Taira chain and private dataspace presets
     #[command(subcommand)]
     SoraNetwork(sora_network::Command),
+    /// Enroll a local XMSS validator before signing genesis.
+    #[cfg(feature = "xmss-finality")]
+    #[clap(subcommand)]
+    Xmss(xmss::Command),
     /// Generate cryptographic key pairs and optional validator Proofs-of-Possession
     Keys(Box<crypto::Args>),
     /// Commands related to genesis
@@ -221,6 +227,8 @@ impl<T: Write> RunArgs<T> for Command {
             ManagedWorker(args) => args.run(writer),
             Docker(args) => args.run(writer),
             SoraNetwork(args) => args.run(writer),
+            #[cfg(feature = "xmss-finality")]
+            Xmss(args) => args.run(writer),
             Keys(args) => args.run(writer),
             Genesis(args) => args.run(writer),
             PrivacyBootstrap(args) => args.run(writer),

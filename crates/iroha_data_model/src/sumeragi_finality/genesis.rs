@@ -845,7 +845,7 @@ mod pq_policy_tests {
 
     #[test]
     fn xmss_binds_only_once_to_the_original_pq_committee() {
-        let fixture = NativeFinalityFixture::start_pq_beacon("signed-xmss-policy");
+        let fixture = NativeFinalityFixture::start_mldsa_npos("signed-xmss-policy");
         let n = authenticated_genesis(fixture.genesis())
             .unwrap()
             .into_parts()
@@ -867,11 +867,11 @@ mod pq_policy_tests {
             add(body);
         });
         assert!(authenticated_genesis(&duplicate).is_err());
-        let no_beacon = resign(&fixture, Algorithm::MlDsa, |body| {
-            body.retain(|i| !is_parameter(i, pq_beacon_parameter_v1().id()));
+        let other_policy = resign(&fixture, Algorithm::MlDsa, |body| {
+            body.push(set_parameter(pq_beacon_parameter_v1()));
             add(body);
         });
-        assert!(authenticated_genesis(&no_beacon).is_err());
+        assert!(authenticated_genesis(&other_policy).is_err());
     }
 
     #[test]

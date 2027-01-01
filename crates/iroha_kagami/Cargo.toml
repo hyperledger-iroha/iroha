@@ -73,6 +73,7 @@ iroha_core = { workspace = true, default-features = false, features = [
 ] }
 
 [features]
+xmss-finality = ["iroha_core/xmss-finality"]
 default = ["gost", "sm"]
 dev-tools = []
 gost = ["iroha_config/gost", "iroha_crypto/gost", "iroha_data_model/gost"]
