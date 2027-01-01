@@ -232,7 +232,7 @@ fn offline_sign_assemble_and_relay_preserve_the_exact_certificate_without_key_ou
             .try_to_multihash_string()
             .unwrap();
         let key_file = dir.path().join(format!("key-{index}"));
-        std::fs::write(&key_file, &key_text).unwrap();
+        crate::tests::write_private_signing_fixture(&key_file, key_text.as_bytes());
         let mut context = Captured::default();
         SignArgs {
             state: StateArgs {
@@ -338,13 +338,10 @@ fn signing_refuses_each_foreign_or_stale_binding_and_nonmember_keys() {
     }
     let outsider = KeyPair::from_seed(vec![99; 32], Algorithm::Ed25519);
     let key_file = dir.path().join("outsider");
-    std::fs::write(
-        &key_file,
-        iroha::crypto::ExposedPrivateKey(outsider.private_key().clone())
-            .try_to_multihash_string()
-            .unwrap(),
-    )
-    .unwrap();
+    let key_text = iroha::crypto::ExposedPrivateKey(outsider.private_key().clone())
+        .try_to_multihash_string()
+        .unwrap();
+    crate::tests::write_private_signing_fixture(&key_file, key_text.as_bytes());
     let mut context = Captured::default();
     assert!(
         SignArgs {
