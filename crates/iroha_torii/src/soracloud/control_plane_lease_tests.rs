@@ -265,7 +265,7 @@ fn service_config_needs_a_manager_or_a_grant_for_that_service() {
     let account = AccountId::new(checked_test_keypair(0x31).public_key().clone());
     let service: Name = "web_portal".parse().expect("service name");
     let other: Name = "other_service".parse().expect("service name");
-    let manager = Permission::new("CanManageSoracloud".into(), Json::new(()));
+    let manager = soracloud_manager_permission();
     for (permission, with_delegation, without_delegation) in [
         (None, false, false),
         (Some(Operation::Config.token(&other)), false, false),
@@ -293,6 +293,109 @@ fn service_config_needs_a_manager_or_a_grant_for_that_service() {
             may_read_service_config(&world.view(), &account, &service),
             with_delegation,
             "{permission:?}"
+        );
+    }
+}
+
+#[test]
+fn service_secrets_need_a_manager_or_a_grant_for_that_service() {
+    use iroha_core::runtime::soracloud_service_permission::{Operation, activate_for_testing};
+    use iroha_data_model::Registrable as _;
+
+    let account = AccountId::new(checked_test_keypair(0x31).public_key().clone());
+    let service: Name = "web_portal".parse().expect("service name");
+    let other: Name = "other_service".parse().expect("service name");
+    for (permission, with_delegation, without_delegation) in [
+        (None, false, false),
+        (Some(Operation::Secret.token(&other)), false, false),
+        (Some(Operation::Config.token(&service)), false, false),
+        (Some(Operation::State.token(&service)), false, false),
+        (Some(Operation::Secret.token(&service)), true, false),
+        (Some(Operation::Release.token(&service)), true, false),
+        (Some(soracloud_manager_permission()), true, true),
+    ] {
+        let mut world =
+            iroha_core::state::World::with([], [Account::new(account.clone()).build(&account)], []);
+        if let Some(permission) = permission.clone() {
+            world.account_permissions_mut_for_testing().insert(
+                account.clone(),
+                std::collections::BTreeSet::from([permission]),
+            );
+        }
+        // Governance installs the delegated permission. Until then a token has no meaning.
+        assert_eq!(
+            may_read_service_secrets(&world.view(), &account, &service),
+            without_delegation,
+            "{permission:?}"
+        );
+        activate_for_testing(&world).expect("activate the delegated permission");
+        assert_eq!(
+            may_read_service_secrets(&world.view(), &account, &service),
+            with_delegation,
+            "{permission:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_soracloud_manager_reads_mailboxes_apartments_health_and_secrets() {
+    let remote = axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 20], 0)));
+    // Nothing is deployed. A manager learns that a named resource is absent, and any other
+    // signed account gets the same refusal as for one that exists.
+    for (manages, expected) in [
+        (false, [StatusCode::FORBIDDEN; 4]),
+        (
+            true,
+            [
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+            ],
+        ),
+    ] {
+        let (app, caller) = app_with_soracloud_reader(manages);
+        let apartments = handle_agent_status(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(AgentStatusQuery::default()),
+        )
+        .await;
+        let mailbox = handle_agent_mailbox_status(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(AgentMailboxStatusQuery {
+                apartment_name: "ops_agent".to_owned(),
+            }),
+        )
+        .await;
+        let health = handle_health_compliance_report(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(HealthComplianceReportQuery::default()),
+        )
+        .await;
+        let secrets = handle_service_secret_status(
+            State(app),
+            HeaderMap::new(),
+            remote,
+            caller,
+            NoritoQuery(ServiceSecretStatusQuery {
+                service_name: "web_portal".to_owned(),
+                secret_name: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            [&apartments, &mailbox, &health, &secrets].map(|response| response.status()),
+            expected,
+            "manages Soracloud: {manages}"
         );
     }
 }

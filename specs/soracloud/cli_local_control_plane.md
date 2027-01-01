@@ -44,6 +44,20 @@ ambiguous transport failure, and fails before network I/O when that signer is
 unavailable. A listener API token may be sent in addition, but never replaces
 the account proof.
 
+Soracloud records no owner account for a service or an agent apartment. These
+reads therefore answer only an account that may also change the resource. Any
+other signed account receives 403 before the lookup, so the refusal does not
+tell whether the resource exists:
+
+| Read | Accounts |
+|---|---|
+| `service/config/status` | `CanManageSoracloud`, or a `config` or `release` grant for the service |
+| `service/secret/status` | `CanManageSoracloud`, or a `secret` or `release` grant for the service |
+| `agent/status`, `agent/mailbox/status`, `health/compliance/report` | `CanManageSoracloud` |
+
+This limits the HTTP reads only. The same records are committed State, which
+every node operator holds.
+
 Only the exact service discovery and service-revision discovery objects remain
 public. Each is a single-object read with a 64 KiB encoded-JSON response cap;
 aggregate or sensitive Soracloud state is not part of the public discovery
