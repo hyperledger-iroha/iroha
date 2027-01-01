@@ -43,6 +43,12 @@ placement and a zero omitted suffix, `complete` establishes the
 reconstruction and the transpose for arbitrary weights. The starting
 class count comes from the Rust layout.
 
+[Ranges](Ranges.lean) proves the inverse rank map under that layout,
+identifies the actual scatter plus offsets and pads with the prefix
+and seven fixed runs, and inverts the two anchor corrections. The
+Rust builder also checks the equality of the two sets at every
+physical index for the converged plan.
+
 [MiddleFold](MiddleFold.lean) proves the division-free merge of two
 halves and the support bounds. At length m the low polynomial has
 support below m and the high polynomial below m − 1. The induction
@@ -283,7 +289,7 @@ the original query on the source and private offsets. The bridge
 assumes that one source and one offset vector are used throughout.
 
 [ArityBound](ArityBound.lean) counts a specific sumcheck encoding on
-this 458,948-word input. On an axis of size a the product of two
+this 467,560-word input. On an axis of size a the product of two
 interpolants reserves slots through degree 2(a−1). Omit one slot
 using the previous claim. Since a ≤ 2^(a−1), a product of axis
 sizes above 2¹⁸ requires a sum of at least 19 for a−1. Nineteen
@@ -300,6 +306,38 @@ the three widths. This exceeds 306 bytes even at the smallest width.
 For the combined stack, even the 3 × 2²⁰ live positions exceed 2²¹.
 This encoding takes at least 44 elements, or 352, 704 and 1,408 bytes,
 without the final opening. These counts include no security estimate.
+
+### Removing factors from the public weights
+
+Consider a fixed transcript that groups the 22 bits in any order.
+For g bits use k = 2^g interpolation nodes and strip a public factor
+of degree d from every suffix polynomial in that round. After omitting
+one coefficient, reserve 2(k−1)−d elements. Even a factor of degree
+k−1 is allowed if all remaining public polynomials are scalar multiples
+of the same polynomial. This gives a test on the original table. Fix
+all earlier variables at interpolation nodes. Every two-by-two face
+crossing the current and later bits then has determinant zero.
+
+[AxisFaces](AxisFaces.lean) checks all 190 pairs of physical index
+bits at the measured cutoff. For each pair a face of the early block
+has exactly one nonzero diagonal product of the layout **slopes**
+(the coefficients of η). This uses t ≠ 0 and includes the low pad
+correction. [FaceRank](FaceRank.lean) proves that for arbitrary fixed
+original weights the determinant in η has degree two with nonzero
+leading coefficient. At most two distinct η can annul this face.
+Thus no identity valid across all η and earlier interpolation nodes
+can remove the whole public degree while an index bit remains on
+each side of the cut.
+
+[FactorCost](FactorCost.lean) formalizes that specialization requirement
+for a full discount. Every earlier index round costs at least k ≥ 2g
+elements. The last index round can save one. Even with selector-only
+rounds free this costs at least 39 elements. With both selectors counted
+it costs at least 41. The eight-byte versions take 312 and 328 bytes
+before a terminal proof. The result is specific to the fixed message
+layout, measured cutoff and the stated specialization rule. It does
+not cover adaptive lengths, another basis that mixes axes, other
+transcripts, or proofs using different commitments.
 
 ## From a sealed table to a weighted claim
 
@@ -349,6 +387,26 @@ a uniform pair in the incorrect slot. These lemmas do not infer a
 uniform pair from a hash transcript or authenticate a private vector.
 Three evaluations do not by themselves determine a long polynomial.
 
+[Interval](Interval.lean) proves the ascending prefix recurrence, the
+equivalent descending reader and the complement of the eight allowed
+regions. It derives the extra multilinear weight and the corresponding
+inner product, including the two endpoints. [LayoutTest](LayoutTest.lean)
+identifies the coefficients of the layout polynomial with the forbidden
+source words, the last V entry and the difference between the first U
+entry and the first pad word. [Scoped](Scoped.lean) relates the physical
+mask to these equations.
+
+For fixed inputs, the combined equality adds η Z(t) to the earlier
+residual. If the layout is wrong, R is nonzero of degree at most n+1.
+At each of at most n+1 roots any η may pass. Else at most one η passes.
+For independent uniform draws within a slot the fraction is at most
+(n+2)/p⁴, below 2⁻²³⁵ for n = 2²⁰. When the layout is correct the earlier
+7/p⁴ bound applies to incorrect component claims. Joint acceptance
+implies passage in each slot. It suffices to have the stated four-scalar
+marginal in one fixed incorrect slot. These counts assume a genuine
+check of the private sum over the same inputs. No theorem here turns
+the public weight computation into that check.
+
 [Compose](Compose.lean) connects component agreement to the full
 product residual. With the source, pivot, multilinear weights, pads
 and late vectors fixed across all sites, a coefficient mismatch
@@ -359,6 +417,14 @@ as a fraction of the explicit pair denominator above. It requires
 distinct admissible endpoints and the same residual across the
 counted choices. This does not assign that probability to a hash
 transcript or a prover choosing its own inputs adaptively.
+
+[DegreeEnds](DegreeEnds.lean) sharpens that degree calculation when
+the layout check holds. The constant and degree-2n coefficients of the
+residual are L₀−U₀ and −Vₙ₋₁. Both vanish. Removing the leading zero
+and dividing by the indeterminate leaves degree at most 2n−2. A fixed
+nonzero residual therefore has at most 2,097,150 distinct nonzero
+roots. This conclusion requires the endpoints themselves, not just a
+single passing sample of the combined equation.
 
 ## Masked packet
 

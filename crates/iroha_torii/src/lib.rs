@@ -26,6 +26,7 @@ mod error_display_tests;
 mod finality_interval;
 mod game;
 mod game_partitions;
+mod xmss_finality;
 mod history_producer;
 #[cfg(feature = "app_api")]
 mod identifier_resolution;
@@ -39787,6 +39788,7 @@ impl Torii {
             EVIDENCE_LIST => operator_get(handler_sumeragi_evidence, app_state);
             BRIDGE_FINALITY => public_get(handler_bridge_finality_proof);
             BRIDGE_FINALITY_INTERVAL => public_get(handler_bridge_finality_interval);
+            XMSS_PROOF => public_get(xmss_finality::proof);
             PRIVATE_DATASPACE_RECORD_PROOF => public_get(private_dataspaces::record_proof);
             GAME_PARTITION_STATE => public_get(game_partitions::snapshot);
             GAME_PARTITION_EXPORT_PROOF => public_get(game_partitions::export_proof);

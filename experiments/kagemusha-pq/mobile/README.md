@@ -40,9 +40,10 @@ the original FRI proofs authorize payments.
 The [routing study](route/README.md) rebuilds both parents from
 diagnostic bytes, expected statements and the fixed wiring table.
 The sender seals an early table including the offsets and pads, then
-seals both late vectors. Each parent derives two scalars after the
-192-byte packet, checks the target in two ways and evaluates the
-public weights of a single linear claim over all three vectors.
+seals both late vectors. Each parent derives four scalars after the
+192-byte packet and checks the target in two ways. The public weights
+now include the required zeros of the early table and two endpoints
+of the late product in the same linear claim over all three vectors.
 Only the sender checks the private sum. The 306 bytes left in the
 monetary model still need to authenticate that sum against both seals.
 Only the pinned FRI proof authorizes the wallet.

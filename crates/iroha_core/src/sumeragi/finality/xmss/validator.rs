@@ -1,0 +1,406 @@
+//! One validator's private XMSS signing state. No API here signs supplied
+//! message bytes. Only a verified native decision can select a leaf.
+//! Storage is exclusive to one installation and must never be rolled back.
+
+use std::{fs::File, io, path::Path};
+
+use fastpq_xmss_receiver::{
+    AttestationSignature, Batch, SIG_SIZE, ValidatorKey, sign_at_index, verify_at_index,
+};
+use iroha_crypto::PublicKey;
+use iroha_data_model::{
+    NetworkId,
+    sumeragi_finality::{GenesisXmssRosterV1, VerifiedSumeragiBlock},
+};
+use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_sumeragi::message::{Qc, VoteKind};
+use zeroize::Zeroizing;
+
+const LOCK: &str = "issuer.lock";
+const RECORD: &str = "issuer.norito";
+const SEED: &str = "issuer.seed";
+const RECORD_LIMIT: usize = 16 * 1024;
+const _: () = assert!(super::MAX_BATCH == fastpq_xmss_receiver::MAX_QCS);
+const _: () = assert!(super::MAX_PROOF_BYTES == fastpq_xmss_receiver::MAX_PROOF_BYTES);
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid XMSS identity, history or signing state",
+    )
+}
+
+/// Public share. The verifier recomputes its message, key and leaf independently.
+#[derive(Clone, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::sumeragi::finality::xmss::AttestationV1")]
+pub struct AttestationV1 {
+    /// Signed-genesis identity.
+    pub network: NetworkId,
+    /// Height of the committed native decision.
+    pub height: u64,
+    /// Native committee index. The share has no independent ordering authority.
+    pub seat: u8,
+    /// Exact upstream signature bytes, including the leaf index.
+    pub signature: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::sumeragi::finality::xmss::SigningStateV1")]
+struct SigningStateV1 {
+    validator: PublicKey,
+    public: [u8; 40],
+    depth: u32,
+    network: Option<NetworkId>,
+    last: u64,
+    message: [u8; 40],
+    // Empty with a nonzero height means interrupted after reserving that leaf.
+    signature: Vec<u8>,
+}
+
+impl SigningStateV1 {
+    fn read(dir: &PrivateDirectory) -> io::Result<Self> {
+        let bytes = dir.read(RECORD, RECORD_LIMIT)?;
+        let record: Self = norito::decode_canonical(&bytes).map_err(|_| invalid())?;
+        if !(2..=32).contains(&record.depth)
+            || record.last == 1
+            || record.last > (1u64 << (record.depth - 1))
+            || (record.last == 0) != record.network.is_none()
+            || (record.last == 0 && (!record.signature.is_empty() || record.message != [0; 40]))
+            || (!record.signature.is_empty() && record.signature.len() != SIG_SIZE)
+        {
+            return Err(invalid());
+        }
+        Ok(record)
+    }
+
+    fn store(&self, dir: &PrivateDirectory, mode: PublishMode) -> io::Result<()> {
+        let bytes = norito::encode_canonical(self).map_err(|_| invalid())?;
+        if bytes.len() > RECORD_LIMIT {
+            return Err(invalid());
+        }
+        dir.write_atomic(RECORD, &bytes, mode)?;
+        dir.sync()
+    }
+}
+
+/// Exclusive local signer. Do not copy a used enrollment or restore an older
+/// directory. Retire the key if continuity of its private record is lost.
+pub struct ValidatorV1 {
+    directory: PrivateDirectory,
+    owner: File,
+    key: ValidatorKey,
+    state: SigningStateV1,
+}
+
+impl ValidatorV1 {
+    /// Allocate a fresh key before genesis. Only the returned public bytes
+    /// belong in the signed registration. Never import an externally used seed.
+    ///
+    /// # Errors
+    /// Requires a new private directory, an ML-DSA identity and a supported tree.
+    pub fn enroll(path: &Path, validator: &PublicKey, depth: u32) -> io::Result<[u8; 40]> {
+        if !(2..=32).contains(&depth)
+            || validator.try_algorithm().ok() != Some(iroha_crypto::Algorithm::MlDsa)
+        {
+            return Err(invalid());
+        }
+        let dir = PrivateDirectory::open_or_create(path)?;
+        if !dir.entries(1)?.is_empty() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let owner = dir.create_lock(LOCK)?;
+        owner.try_lock().map_err(io::Error::from)?;
+        dir.require_same_lock(LOCK, &owner)?;
+        let seed = Zeroizing::new(rand::random::<[u8; 32]>());
+        let key = ValidatorKey::pruned(&seed, depth).ok_or_else(invalid)?;
+        let public = key.public_key().to_bytes();
+        dir.write_atomic(SEED, seed.as_slice(), PublishMode::CreateNew)?;
+        SigningStateV1 {
+            validator: validator.clone(),
+            public,
+            depth,
+            network: None,
+            last: 0,
+            message: [0; 40],
+            signature: Vec::new(),
+        }
+        .store(&dir, PublishMode::CreateNew)?;
+        dir.require_same_lock(LOCK, &owner)?;
+        Ok(public)
+    }
+
+    /// Reopen existing custody. Missing state is never repaired implicitly.
+    ///
+    /// # Errors
+    /// Refuses concurrent writers, a changed validator, or mismatched key material.
+    pub fn open(path: &Path, validator: &PublicKey) -> io::Result<Self> {
+        let directory = PrivateDirectory::open(path)?;
+        let owner = directory.open_existing_lock(LOCK)?;
+        owner.try_lock().map_err(io::Error::from)?;
+        directory.require_same_lock(LOCK, &owner)?;
+        let state = SigningStateV1::read(&directory)?;
+        if &state.validator != validator {
+            return Err(invalid());
+        }
+        let seed = directory.read(SEED, 32)?;
+        let key = ValidatorKey::pruned(
+            seed.as_slice().try_into().map_err(|_| invalid())?,
+            state.depth,
+        )
+        .ok_or_else(invalid)?;
+        if key.public_key().to_bytes() != state.public {
+            return Err(invalid());
+        }
+        directory.require_same_lock(LOCK, &owner)?;
+        Ok(Self {
+            directory,
+            owner,
+            key,
+            state,
+        })
+    }
+
+    /// Sign one finalized Commit for this exact registered seat. Retrying the
+    /// last complete operation returns its persisted bytes without signing again.
+    ///
+    /// # Errors
+    /// Refuses another network, a missing seat, changed committee, exhausted key,
+    /// a stale or ambiguous reservation and all incomplete persistence attempts.
+    pub fn attest(
+        &mut self,
+        roster: &GenesisXmssRosterV1,
+        chain: &str,
+        tip: &VerifiedSumeragiBlock,
+    ) -> io::Result<AttestationV1> {
+        let network = roster.network_id();
+        let height = tip.height();
+        let epoch = &tip.commitment().schedule.current;
+        let keys = roster.for_epoch(epoch).ok_or_else(invalid)?;
+        let seat = epoch
+            .committee
+            .iter()
+            .position(|m| m.validator.public_key() == &self.state.validator)
+            .ok_or_else(invalid)?;
+        if keys.get(seat) != Some(&self.state.public)
+            || self.state.network.is_some_and(|n| n != network)
+            || height < self.state.last
+        {
+            return Err(invalid());
+        }
+        let batch = prepare(roster, chain, std::slice::from_ref(tip))?;
+        let (_, index, message) = batch
+            .attestations()
+            .find(|(i, _, _)| *i == seat)
+            .ok_or_else(invalid)?;
+        if !self.key.leaf_indices().contains(&index) {
+            return Err(invalid());
+        }
+        self.directory.require_same_lock(LOCK, &self.owner)?;
+        if SigningStateV1::read(&self.directory)? != self.state {
+            return Err(invalid());
+        }
+        let public = self.key.public_key();
+        if height == self.state.last {
+            if self.state.message != message || self.state.signature.len() != SIG_SIZE {
+                return Err(invalid());
+            }
+        } else {
+            let mut next = self.state.clone();
+            next.network = Some(network);
+            next.last = height;
+            next.message = message;
+            next.signature.clear();
+            // If either write fails, an uncertain leaf can never be retried.
+            next.store(&self.directory, PublishMode::Replace)?;
+            self.directory.require_same_lock(LOCK, &self.owner)?;
+            self.state = next;
+            let signature = sign_at_index(&self.key, &message, index);
+            if signature.leaf_index() != index || !verify_at_index(&public, &message, &signature) {
+                return Err(invalid());
+            }
+            let mut complete = self.state.clone();
+            complete.signature = signature.to_bytes().to_vec();
+            complete.store(&self.directory, PublishMode::Replace)?;
+            self.state = complete;
+        }
+        let checked = decode_signature(&self.state.signature)?;
+        if checked.leaf_index() != index || !verify_at_index(&public, &message, &checked) {
+            return Err(invalid());
+        }
+        self.directory.require_same_lock(LOCK, &self.owner)?;
+        Ok(AttestationV1 {
+            network,
+            height,
+            seat: u8::try_from(seat).map_err(|_| invalid())?,
+            signature: self.state.signature.clone(),
+        })
+    }
+}
+
+fn decode_signature(bytes: &[u8]) -> io::Result<AttestationSignature> {
+    Ok(AttestationSignature::from_bytes(
+        bytes.try_into().map_err(|_| invalid())?,
+    ))
+}
+
+fn prepare(
+    roster: &GenesisXmssRosterV1,
+    chain: &str,
+    tips: &[VerifiedSumeragiBlock],
+) -> io::Result<Batch> {
+    if tips.is_empty() || tips.len() > super::MAX_BATCH {
+        return Err(invalid());
+    }
+    let network = roster.network_id();
+    let keys = roster
+        .for_epoch(&tips[0].commitment().schedule.current)
+        .ok_or_else(invalid)?;
+    let mut batch = Batch::new(keys).ok_or_else(invalid)?;
+    for (i, tip) in tips.iter().enumerate() {
+        if i == 0 {
+            tip.verify_global_scope(network, chain)
+                .map_err(|_| invalid())?;
+        } else {
+            tip.verify_immediate_global_successor_of(&tips[i - 1], network, chain)
+                .map_err(|_| invalid())?;
+        }
+        roster
+            .for_epoch(&tip.commitment().schedule.current)
+            .ok_or_else(invalid)?;
+        let bytes = tip
+            .block()
+            .commit_certificate()
+            .ok_or_else(invalid)?
+            .commit_qc();
+        let qc: Qc = norito::decode_canonical_for_admission(
+            bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .map_err(|_| invalid())?;
+        if qc.kind != VoteKind::Commit
+            || qc.height != tip.height()
+            || qc.block_hash != tip.core_hash()
+            || qc.result != tip.result()
+            || !qc.signers.is_well_formed(keys.len())
+        {
+            return Err(invalid());
+        }
+        let mask = qc.signers.ones().fold(0u32, |m, i| m | (1u32 << i));
+        let preimage = qc.preimage();
+        batch
+            .push(preimage.as_slice().try_into().map_err(|_| invalid())?, mask)
+            .ok_or_else(invalid)?;
+    }
+    Ok(batch)
+}
+
+/// Verify every share against the native history, prove the exact statement and
+/// publish only a locally reverified transcript. Call from the background owner,
+/// never from a public request handler. The root is the local Kura store root.
+///
+/// # Errors
+/// Refuses a gap, changed epoch, repeated or missing seat, invalid share or
+/// different cached proof for the same requested native decision interval.
+pub fn publish_batch(
+    root: &Path,
+    roster: &GenesisXmssRosterV1,
+    chain: &str,
+    tips: &[VerifiedSumeragiBlock],
+    shares: &[AttestationV1],
+) -> io::Result<()> {
+    let batch = prepare(roster, chain, tips)?;
+    let network = roster.network_id();
+    let first = tips[0].height();
+    let last = tips.last().ok_or_else(invalid)?.height();
+    let name = super::proof_name(network, first, last)?;
+    if shares.len() != batch.attestations().count() {
+        return Err(invalid());
+    }
+    let mut ordered: Vec<_> = shares.iter().collect();
+    ordered.sort_unstable_by_key(|s| (s.height, s.seat));
+    let mut signatures = Vec::with_capacity(shares.len());
+    for (share, (seat, index, _)) in ordered.into_iter().zip(batch.attestations()) {
+        if share.network != network
+            || usize::from(share.seat) != seat
+            || share.height != (u64::from(index) + 1) / 2
+        {
+            return Err(invalid());
+        }
+        signatures.push(decode_signature(&share.signature)?);
+    }
+    let bytes = batch.prove(&signatures).ok_or_else(invalid)?;
+    let archive = PrivateDirectory::open_or_create(&root.join(super::DIRECTORY))?;
+    match archive.write_atomic(name, &bytes, PublishMode::CreateNew) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = super::read_proof(root, network, first, last)?;
+            if !batch.verify(&existing) {
+                return Err(invalid());
+            }
+            archive.sync()
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_data_model::sumeragi_finality::{
+        authenticated_genesis, test_fixtures::NativeFinalityFixture,
+    };
+
+    #[test]
+    fn signed_seats_survive_restart_and_only_the_exact_quorum_can_publish() {
+        const CHAIN: &str = "xmss-issuer-test";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let initial = NativeFinalityFixture::start_pq_beacon(CHAIN);
+        let (epoch, _) = authenticated_genesis(initial.genesis())
+            .unwrap()
+            .into_parts();
+        let seats: Vec<_> = epoch
+            .committee
+            .iter()
+            .enumerate()
+            .map(|(i, seat)| (root.join(format!("seat-{i}")), seat.validator.public_key()))
+            .collect();
+        let keys: Vec<_> = seats
+            .iter()
+            .map(|(path, pk)| {
+                let key = ValidatorV1::enroll(path, pk, 3).unwrap();
+                assert!(ValidatorV1::enroll(path, pk, 3).is_err());
+                key
+            })
+            .collect();
+        let mut chain = NativeFinalityFixture::start_pq_xmss_at(CHAIN, 1, &keys);
+        let genesis = authenticated_genesis(chain.genesis()).unwrap();
+        let roster = genesis.xmss_roster().unwrap();
+        let mut reader = chain.verifier();
+        let proof = chain.certify(chain.block_with_submitted_work(chain.next_header()));
+        let tip = reader.verify(&proof).unwrap();
+        let tips = [tip];
+        let batch = prepare(roster, CHAIN, &tips).unwrap();
+        let mut shares = Vec::new();
+        for (i, _, _) in batch.attestations() {
+            let (path, pk) = &seats[i];
+            let mut signer = ValidatorV1::open(path, pk).unwrap();
+            assert!(ValidatorV1::open(path, pk).is_err());
+            assert!(signer.attest(roster, "wrong", &tips[0]).is_err());
+            let share = signer.attest(roster, CHAIN, &tips[0]).unwrap();
+            drop(signer);
+            let mut restarted = ValidatorV1::open(path, pk).unwrap();
+            assert!(share == restarted.attest(roster, CHAIN, &tips[0]).unwrap());
+            shares.push(share);
+        }
+        shares.reverse();
+        assert!(publish_batch(root, roster, CHAIN, &tips, &shares[1..]).is_err());
+        let mut invalid = shares.clone();
+        invalid[0] = shares[1].clone();
+        assert!(publish_batch(root, roster, CHAIN, &tips, &invalid).is_err());
+        assert!(super::super::read_proof(root, roster.network_id(), 2, 2).is_err());
+        publish_batch(root, roster, CHAIN, &tips, &shares).unwrap();
+        let proof = super::super::read_proof(root, roster.network_id(), 2, 2).unwrap();
+        assert!(batch.verify(&proof));
+        assert!(super::super::read_proof(root, roster.network_id(), 2, 3).is_err());
+    }
+}

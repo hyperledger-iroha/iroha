@@ -2,6 +2,7 @@
 //! and eight authenticated base pads. All three vectors have exactly n entries.
 //! TODO: authenticate the vector evaluations privately against both digests.
 use super::*;
+pub(in crate::recursive::whole) use orbit::scalar::functional::span::verify_layout;
 use plonky2::iop::{
     challenger::RecursiveChallenger, ext_target::ExtensionTarget, target::BoolTarget,
 };
@@ -9,7 +10,7 @@ type X = ExtensionTarget<2>;
 pub(in crate::recursive::whole) const START: usize =
     136 + orbit::WIDTH + orbit::scalar::functional::WORDS;
 pub(in crate::recursive::whole) const REGISTERS: usize = START + orbit::image::WIDTH;
-const TAG: &[u8] = b"KP/ROUTE/BOUND-STACK/1";
+const TAG: &[u8] = b"KP/ROUTE/BOUND-SCOPE/1";
 const _: () = assert!(MIDDLE == LEN + 3 && LEN == 1 << BITS && BITS == 20);
 
 // A row specifies the powers of t, two nonconstant stream multipliers,
@@ -96,14 +97,14 @@ impl Query {
         shifts: &shift::Public,
     ) -> Result<String> {
         let mut h = Sha384::new();
-        h.update(b"KP/ROUTE/PUBLIC-STACK/1");
+        h.update(b"KP/ROUTE/PUBLIC-SCOPE/1");
         ensure!(
             shifts.digest() == s.source && shift::Public::derive(public, shifts.inner) == *shifts
         );
         for x in shifts.inner.iter().chain(&shifts.pads).chain(&shifts.coins) {
             h.update(x.to_canonical_u64().to_le_bytes());
         }
-        let eval = orbit::scalar::functional::derive(self, s, image, &shifts.coins);
+        let eval = orbit::scalar::functional::derive(self, s, image, &shifts.coins, occupied);
         for v in eval.words() {
             h.update(v.to_canonical_u64().to_le_bytes());
         }
@@ -254,6 +255,7 @@ impl Frame {
         query: Query,
         image: orbit::image::Cubics,
         shifts: shift::Public,
+        occupied: usize,
     ) -> Result<Self> {
         ensure!(s.source == shifts.digest());
         query.verify_image(s, &image)?;
@@ -265,7 +267,13 @@ impl Frame {
         )?);
         ensure!(query.make_image(s, &translated, &shifts.pads, &shifts.coins)? == image);
         Ok(Self {
-            functional: orbit::scalar::functional::derive(&query, s, &image, &shifts.coins),
+            functional: orbit::scalar::functional::derive(
+                &query,
+                s,
+                &image,
+                &shifts.coins,
+                occupied,
+            ),
             query,
             image,
             shifts,
@@ -435,7 +443,7 @@ impl Frame {
             expected[1][j] += E::from(l);
             expected[2][j] += E::from(r);
         }
-        let frame = Self::restore(&s, query, image, shifts)?;
+        let frame = Self::restore(&s, query, image, shifts, occupied)?;
         ensure!(frame.functional == func, "functional restoration");
         ensure!(frame.translated.0 == expected, "public shift composition");
         Ok(frame)
@@ -454,6 +462,7 @@ pub(in crate::recursive::whole) fn layout(
     coins: &[Target; 29],
     seed: [Target; 28],
     active: BoolTarget,
+    occupied: usize,
 ) -> (Vec<Target>, orbit::Rows) {
     assert_eq!(public.len(), P + 28);
     let mut fs = RecursiveChallenger::<F, H, 2>::new(b);
@@ -517,7 +526,7 @@ pub(in crate::recursive::whole) fn layout(
         }
     }
     let (extra, rows) = orbit::constrain(
-        b, &mut fs, z, point, y, pads, weights, lanes, active, packet, &mut out,
+        b, &mut fs, z, point, y, pads, weights, lanes, active, packet, occupied, &mut out,
     );
     guard = b.mul_extension(guard, extra);
     let inv = b.inverse_extension(guard);

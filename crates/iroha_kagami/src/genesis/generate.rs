@@ -171,13 +171,29 @@ impl RuntimeFoundationArg {
 }
 #[derive(ClapArgs, Debug, Clone)]
 struct CryptoArgs {
-    /// Explicit ordinary signing/controller algorithms in ascending canonical tag order.
-    /// Repeat this flag for every selected member; duplicates and omissions are not filled in.
-    #[clap(long = "allowed-signing", value_name = "ALGO", required = true)]
+    /// Public Nexus and Taira select all signing algorithms. Other chains require an
+    /// explicit list in ascending canonical tag order, one flag per member.
+    #[clap(long = "allowed-signing", value_name = "ALGO", required_unless_present_any = ["profile", "chain_id"])]
     allowed_signing: Vec<Algorithm>,
 }
 impl CryptoArgs {
-    fn into_crypto_admission_policy(self) -> color_eyre::Result<CryptoAdmissionPolicyV1> {
+    fn into_crypto_admission_policy(
+        self,
+        chain: &ChainId,
+    ) -> color_eyre::Result<CryptoAdmissionPolicyV1> {
+        if crate::genesis::profile::public_xor_profile_for_chain_id(chain.as_str()).is_some() {
+            let public = iroha_deploy::sora_network::public_nexus_crypto_policy();
+            color_eyre::eyre::ensure!(
+                self.allowed_signing.is_empty()
+                    || self.allowed_signing == public.allowed_algorithms(),
+                "public Nexus requires every signing algorithm in canonical order. Omit --allowed-signing"
+            );
+            return Ok(public);
+        }
+        color_eyre::eyre::ensure!(
+            !self.allowed_signing.is_empty(),
+            "explicit --allowed-signing is required for a custom or development chain"
+        );
         Ok(CryptoAdmissionPolicyV1::new(self.allowed_signing)?)
     }
 }
@@ -600,7 +616,6 @@ impl<T: Write> RunArgs<T> for Args {
             SumeragiConsensusMode::Permissioned,
             SumeragiConsensusMode::from,
         );
-        let crypto = crypto.into_crypto_admission_policy()?;
         let resolved = resolve_profile_settings(
             profile,
             chain_id.as_ref(),
@@ -611,6 +626,7 @@ impl<T: Write> RunArgs<T> for Args {
             ivm_gas_limit_per_block,
         )?;
         let chain = resolved.chain;
+        let crypto = crypto.into_crypto_admission_policy(&chain)?;
         let consensus_mode = resolved.consensus_mode;
         let profile_vrf_seed = resolved.profile_vrf_seed;
         let public_xor_asset_definition_id = resolved.public_xor_asset_definition_id;
@@ -1520,7 +1536,7 @@ mod explicit_crypto_policy_tests {
         let parsed = Args::try_parse_from(args).expect("explicit canonical algorithm option");
         let policy = parsed
             .crypto
-            .into_crypto_admission_policy()
+            .into_crypto_admission_policy(&ChainId::from("custom"))
             .expect("explicit singleton policy");
         assert_eq!(policy.allowed_algorithms(), &[Algorithm::Secp256k1]);
         assert!(!policy.allows(Algorithm::Ed25519));
@@ -1536,15 +1552,50 @@ mod explicit_crypto_policy_tests {
         ] {
             assert!(
                 CryptoArgs { allowed_signing }
-                    .into_crypto_admission_policy()
+                    .into_crypto_admission_policy(&ChainId::from("custom"))
                     .is_err()
             );
         }
         let policy = CryptoArgs {
             allowed_signing: Algorithm::ALL.to_vec(),
         }
-        .into_crypto_admission_policy()
+        .into_crypto_admission_policy(&ChainId::from("custom"))
         .expect("canonical registry independent of local backend");
         assert_eq!(policy.allowed_algorithms(), Algorithm::ALL);
+    }
+
+    #[test]
+    fn public_profiles_cannot_omit_algorithms_even_with_an_explicit_chain_id() {
+        for profile in [GenesisProfile::Iroha3Taira, GenesisProfile::Iroha3Nexus] {
+            let chain = profile_defaults(profile).chain_id;
+            let key = iroha_crypto::KeyPair::from_seed(vec![0x75; 32], Algorithm::Ed25519);
+            let args = Args::try_parse_from([
+                "generate",
+                "--ivm-dir",
+                ".",
+                "--genesis-public-key",
+                &key.public_key().to_string(),
+                "--chain-id",
+                chain.as_str(),
+            ])
+            .unwrap();
+            assert_eq!(
+                args.crypto
+                    .into_crypto_admission_policy(&chain)
+                    .unwrap()
+                    .allowed_algorithms(),
+                Algorithm::ALL
+            );
+            for allowed_signing in [
+                vec![Algorithm::BlsNormal],
+                Algorithm::ALL.iter().rev().copied().collect(),
+            ] {
+                assert!(
+                    CryptoArgs { allowed_signing }
+                        .into_crypto_admission_policy(&chain)
+                        .is_err()
+                );
+            }
+        }
     }
 }

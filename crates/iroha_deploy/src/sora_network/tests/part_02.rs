@@ -2140,6 +2140,7 @@ fn localnet_genesis_signing_rejects_incomplete_duplicate_and_invalid_pop_rosters
     let (public, private) = generate_genesis_key_pair(Some(seed), GENESIS_SEED).unwrap();
     let key_pair = KeyPair::from_private_key(private.0).unwrap();
     let raw = generate_raw_genesis(
+        None,
         &public,
         SumeragiConsensusMode::Permissioned,
         "roster-refusal",

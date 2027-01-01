@@ -30282,6 +30282,18 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/routing/contract_event_index.rs",
+        "reason": "Retention of the node-local contract-event index that one Torii process builds from committed blocks: at most 65,536 events and 256 MiB of conservatively charged projection bytes. A history beyond either limit ends the event read with the typed permanent refusal (HTTP 413) and publishes no partial index; each page of the walk has its own read budget. The limits bound this HTTP projection and decide no transaction admission, committed content or block validity.",
+        "symbols": [
+          "MAX_INDEX_ROWS",
+          "INDEX_BYTES"
+        ],
+        "exprs": {
+          "MAX_INDEX_ROWS": "65_536",
+          "INDEX_BYTES": "256 * 1024 * 1024"
+        }
+      },
+      {
         "path": "crates/iroha_torii/src/routing/collection_sources.rs",
         "reason": "Response room that a history read holds back from its source decoder, so that a short page still has space for its continuation. The reserve is the smaller of this value and the source frame. It comes out of the original producer's allocation limit and adds none. Larger responses pay their actual encoding charges and obey the collection response cap. The value is no transaction or block limit.",
         "symbols": [
@@ -36390,17 +36402,6 @@
               "path": "crates/iroha_torii/src/routing/asset_movements.rs",
               "sites": {
                 "busy_retries < 50": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Retries of the node-local background walk that extends the contract-event index while its builder lock or the shared history pool is busy. Five busy pages in a row are retried, with a wait that doubles from 25 to 800 milliseconds; the next one ends the walk, and a later request resumes the kept build. A page with progress resets the count. No transaction, block or query is rejected by this count.",
-          "files": [
-            {
-              "path": "crates/iroha_torii/src/routing/contract_event_index.rs",
-              "sites": {
-                "busy < 5": 1
               }
             }
           ]

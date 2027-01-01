@@ -32,6 +32,14 @@ GOVERNOR = "ed0120" + "C"*64
 PROOF = dict(commit=OLD, receipt_sha256="c"*64, network_id=NETWORK)
 
 
+def verified(commit, network):
+    return dict(commit=commit, network_id=network, verified=True, algorithms=["ed25519", "secp256k1"],
+                public_nexus=dict(network_id=network, account="new-wallet",
+                    token=dict(definition="token", create="tx1", mint="tx2", registration_height=540,
+                               transfers=dict(ed25519="tx3", secp256k1="tx4"), sccp="tx5"),
+                    contract=dict(address="contract", deploy="tx6", call="tx7", read=27)))
+
+
 def installation(network=NETWORK):
     return dict(schema="taira.runtime-deployment.v2", provider="ovh", network_id=network,
                 public_origin=host.guest.public_origin(network), config_root=str(host.CONFIG), config_release=OLD,
@@ -192,7 +200,9 @@ class Controller(unittest.TestCase):
             successor = deploy.update.successor_deployment(plan, b"plan", path)
             deploy.retry.write_public(path / "next-deployment.json", successor)
         self.local.side_effect = child
+        self.remote.side_effect = [self.remote.return_value, verified(REV, NETWORK)]
         deploy.deploy(self.args)
+        self.assertEqual(self.remote.call_args.args[3], "verify_running")
         self.assertEqual(phases, ["observe", "update"])
         self.build.assert_called_once()
         self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
@@ -214,7 +224,7 @@ class Controller(unittest.TestCase):
                         commissioning=dict(PROOF, network_id=NEXT))
         self.head.return_value = (OLD, self.profile["signer"])
         self.build.return_value = deploy.build.Release(OLD, self.candidate.result, {}, DIGESTS)
-        self.remote.side_effect = [observed, dict(commit=OLD, network_id=NEXT, verified=True)]
+        self.remote.side_effect = [observed, verified(OLD, NEXT)]
         deploy.deploy(self.args)
         self.assertEqual([call.args[4] for call in self.remote.call_args_list], [None, NEXT])
         self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
@@ -238,7 +248,7 @@ class Controller(unittest.TestCase):
         self.profile["base_port"] = 28880
         new_network = deploy.constants.network_id_from_genesis_hash("1"*64)
         self.remote.side_effect = [{"action": "initialize"}, dict(completed=True, commit=REV,
-                                   network_id=new_network, qualification_scope="full_inrou")]
+                                   network_id=new_network, qualification_scope="full_inrou"), verified(REV, new_network)]
         deploy.deploy(self.args)
         path = next(self.state.glob("attempt-*/transfer-plan.json"))
         plan = deploy.read(path)
@@ -246,7 +256,8 @@ class Controller(unittest.TestCase):
         self.assertEqual(plan["preparation"]["sha256"], deploy.update.sha(self.candidate.result.read_bytes()))
         self.assertEqual(self.local.call_args.args[0], "taira_release_transfer.py")
         self.assertEqual(self.remote.call_args_list[0].args[5], [28880, 28881, 28882, 28883])
-        self.assertEqual(self.remote.call_args.args[-3:], (DIGESTS, None, 28880))
+        self.assertEqual(self.remote.call_args_list[-2].args[-3:], (DIGESTS, None, 28880))
+        self.assertEqual(self.remote.call_args.args[3], "verify_running")
         self.assertEqual(deploy.read(self.state / "network.json")["network_id"], new_network)
         self.assertTrue(deploy.read(path.parent / "completed.json")["fresh_genesis"])
 
@@ -387,7 +398,7 @@ class Controller(unittest.TestCase):
                 # The new anchor comes first, so a failed check can be repeated.
                 self.assertEqual((function, args[0], args[3:]), ("verify_running", NEXT, (REV, DIGESTS)))
                 self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
-                return dict(commit=REV, network_id=NEXT, verified=True)
+                return verified(REV, NEXT)
             self.assertEqual((name, function), ("replacement", "initialize"))
             self.assertEqual(args[-3:], (None, 28880, dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=REV)))
             self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
@@ -409,7 +420,7 @@ class Controller(unittest.TestCase):
             if name == "verify":
                 if unconfined:
                     raise RuntimeError("taira-validator-2 runs under AppArmor label 'unconfined'")
-                return dict(commit=REV, network_id=NEXT, verified=True)
+                return verified(REV, NEXT)
             return self.replaced(args)
         self.remote.side_effect = remote
         with self.assertRaisesRegex(RuntimeError, "unconfined"):
@@ -521,7 +532,7 @@ class Controller(unittest.TestCase):
                 return result
             if function == "verify_running":
                 self.assertEqual(args[0], NEXT)
-                return dict(commit=REV, network_id=NEXT, verified=True)
+                return verified(REV, NEXT)
             if self.lost is None:
                 return dict(action="adopt", deployment=installation(), commissioning=PROOF)
             if args[0] != NEXT:
@@ -595,10 +606,44 @@ class Controller(unittest.TestCase):
             deploy.deploy(self.args)
         self.assertFalse((self.state / "network.json").exists())
 
+    def test_readiness_alone_and_incomplete_ordinary_transactions_never_finish(self):
+        self.head.return_value = (OLD, self.profile["signer"])
+        self.build.return_value = deploy.build.Release(OLD, self.candidate.result, {}, DIGESTS)
+        for change in (lambda r: r.pop("public_nexus"),
+                       lambda r: r.update(public_nexus=verified(OLD, NEXT)["public_nexus"]),
+                       lambda r: r["public_nexus"]["token"]["transfers"].pop("secp256k1"),
+                       lambda r: r["public_nexus"]["token"].pop("sccp"),
+                       lambda r: r["public_nexus"]["contract"].update(read=0),
+                       lambda r: r["public_nexus"]["contract"].update(call="tx6")):
+            reply = verified(OLD, NETWORK)
+            change(reply)
+            self.remote.side_effect = [self.remote.return_value, reply]
+            with self.assertRaises(RuntimeError):
+                deploy.deploy(self.args)
+            self.assertFalse(list(self.state.glob("attempt-*/completed.json")))
+        self.local.assert_not_called()
+
+    def test_public_check_pins_the_network_and_rejects_one_disagreeing_validator(self):
+        receipt = verified(REV, NETWORK)
+        caps = dict(network_id=NETWORK, network_prefix=369, allowed_signing=receipt["algorithms"])
+        with patch.object(host.guest, "public_get", return_value=caps) as get, patch.object(host.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(receipt["public_nexus"]).encode()
+            self.assertEqual(host.verify_public(Path("/installed/iroha"), NETWORK)["public_nexus"],
+                             receipt["public_nexus"])
+            self.assertEqual(get.call_count, 4)
+            self.assertEqual(run.call_args.args[0], ["/installed/iroha", "taira", "verify-public",
+                             "--network-id", NETWORK, "--public-root", host.guest.public_origin(NETWORK)])
+            self.assertEqual(run.call_args.kwargs["env"], host.guest.ENV)
+            self.assertTrue(run.call_args.kwargs["check"])
+            get.side_effect = [caps] * 3 + [dict(caps, allowed_signing=["ed25519"])]
+            with self.assertRaisesRegex(RuntimeError, "policy differs"):
+                host.verify_public(Path("/installed/iroha"), NETWORK)
+            run.assert_called_once()
+
     def test_same_release_proves_readiness_and_all_binary_digests_without_restart(self):
         self.head.return_value = (OLD, self.profile["signer"])
         self.build.return_value = deploy.build.Release(OLD, self.candidate.result, {}, DIGESTS)
-        self.remote.side_effect = [self.remote.return_value, dict(commit=OLD, network_id=NETWORK, verified=True)]
+        self.remote.side_effect = [self.remote.return_value, verified(OLD, NETWORK)]
         deploy.deploy(self.args)
         self.assertEqual(self.remote.call_args.args[3], "verify_running")
         self.assertEqual(self.remote.call_args.args[-1], DIGESTS)
@@ -1323,7 +1368,9 @@ class Host(unittest.TestCase):
              patch.object(host.guest, "public_probe", return_value=b"Ready") as probe, \
              patch.object(host.guest, "require_inrou_label") as label, \
              patch.object(host.guest, "systemd", side_effect=state):
-            self.assertTrue(host.verify_running(NETWORK, PORTS, RENDERER, OLD, DIGESTS)["verified"])
+            with patch.object(host, "verify_public", return_value={}) as exercise:
+                self.assertTrue(host.verify_running(NETWORK, PORTS, RENDERER, OLD, DIGESTS)["verified"])
+                exercise.assert_called_once_with(host.CONFIG / host.ROLES[0] / "releases" / OLD / "bin/iroha", NETWORK)
             self.assertEqual(probe.call_count, 4)
             self.assertEqual([call.args for call in label.call_args_list],
                              [(role, i + 1, OLD, None) for i, role in enumerate(host.ROLES)])

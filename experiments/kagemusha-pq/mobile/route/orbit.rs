@@ -234,6 +234,7 @@ pub(super) fn constrain(
     lanes: [[X; 3]; 2],
     active: BoolTarget,
     packet: image::Targets,
+    occupied: usize,
     out: &mut Vec<Target>,
 ) -> (X, Rows) {
     for &c in DOMAIN {
@@ -280,6 +281,7 @@ pub(super) fn constrain(
     );
     let binding = from_fn(|_| fs.get_challenge(b));
     let function = scalar::functional::Inputs {
+        occupied,
         binding,
         ends: z,
         tower: t,
@@ -371,7 +373,7 @@ mod tests {
         let mask = b.add_virtual_target_arr::<29>();
         let seed_vars = b.add_virtual_target_arr::<28>();
         let (out, rows) = narrow::layout(
-            &mut b, &public, &source, &point, y, &pads, &mask, seed_vars, active,
+            &mut b, &public, &source, &point, y, &pads, &mask, seed_vars, active, 467_075,
         );
         let data = b.build::<Config>();
         let pad: [F; 8] = from_fn(|i| F::from_canonical_usize(3 * i + 11));
@@ -391,7 +393,7 @@ mod tests {
         let query = narrow::Query::derive(&[F::ZERO; P + 28], &s, [F::TWO; 8], seed)?;
         let image = query.make_image(&s, &Residues(expected), &pad, &coins)?;
         let native = narrow::Frame {
-            functional: scalar::functional::derive(&query, &s, &image, &coins),
+            functional: scalar::functional::derive(&query, &s, &image, &coins, 467_075),
             query,
             shifts: shift::Public {
                 inner: [F::ZERO; 8],

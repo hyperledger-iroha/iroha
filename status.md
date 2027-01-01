@@ -742,6 +742,12 @@ finalized-source lane are now integrated for compiler/native validation. The
 ordinary profile and canonical artifact layout changed; preceding transfer-only
 maximum results do not qualify this candidate. Durable completion publication,
 recovery and automatic dispatch remain unfinished.
+The [public Taira producer](docs/source/taira_release.md#local-fastpq-storage-on-taira)
+now budgets 32 tree updates for up to 16 changes per ordinary source entry.
+Production preflight and independent recovery preparation cover the 6-, 14-
+and 16-change bootstrap workloads. Historical reads authenticate the applied
+prefix while a newer block awaits publication. Full genesis proof persistence
+and progress after restart still need qualification on the release candidate.
 
 Recorded script, Kotlin/Android, Swift, JavaScript and native fixture controls
 provide component coverage. Fresh canonical generation, complete SDK consumers,

@@ -61,7 +61,7 @@ asset pair has a distinct fixture account in this network. -/
 def origin : EscrowContext where
   network := 100
   selection := 0
-  foundations := [some 2, some 5, some 10, some 11]
+  foundations := [some 2, some 5, some 10, some 11, some 12]
   deriveAccount := fun root route asset =>
     ⟨root + (if route = "taira_eth_xor" ∧ asset = "xor" then 1
       else if route = "taira_bsc_xor" ∧ asset = "xor" then 2
@@ -108,6 +108,7 @@ theorem sccp_foundations_initialize :
     initializes { origin with selection := 5 } allRoutes = true ∧
     initializes { origin with selection := 10 } allRoutes = true ∧
     initializes { origin with selection := 11 } allRoutes = true ∧
+    initializes { origin with selection := 12 } allRoutes = true ∧
     initializes { origin with selection := 2, foundations := [some 2, none] } allRoutes = true := by
   decide +kernel
 
@@ -117,7 +118,9 @@ theorem unresolved_catalog_refused :
     initializeProg.succeeds
       (genesisWorld { origin with selection := 5, foundations := [none, some 5] }) = false ∧
     initializeProg.succeeds
-      (genesisWorld { origin with foundations := [some 2, some 5, some 10, none] }) = false := by
+      (genesisWorld { origin with foundations := [some 2, some 5, some 10, none] }) = false ∧
+    initializeProg.succeeds
+      (genesisWorld { origin with foundations := [some 2, some 5, some 10, some 11, none] }) = false := by
   decide +kernel
 
 /-- Both staking recipes and AXT receipts use the baseline inventory. Partial, reordered

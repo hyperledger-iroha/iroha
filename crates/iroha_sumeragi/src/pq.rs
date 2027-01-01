@@ -35,12 +35,11 @@
 //! per-height configuration under the hybrid suite. Until then no `Core` path calls it.
 
 mod hybrid;
-// First-signature experiments must not add calls to the production
-// reducer’s closed inventory of signing sites.
-#[cfg(any(test, feature = "sim"))]
+// The paired signer consumes the existing reducer's own signed Commit.
 pub use hybrid::HybridSigner;
 pub use hybrid::{
     HybridCrypto, HybridError, HybridProposalAuthority, HybridProposalEvidence, HybridVerifier,
+    VerifiedHybridCommit,
 };
 
 use core::fmt;

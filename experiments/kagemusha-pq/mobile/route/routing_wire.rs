@@ -14,7 +14,7 @@ const MAX: usize = SIZE + 80;
 const _: () = assert!(SIZE == 4984 && TRANSCRIPT + 64 + PACKET == 3744);
 
 #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
-#[norito_schema(name = "iroha::kagemusha_pq::PanelQueryRequestV1")]
+#[norito_schema(name = "iroha::kagemusha_pq::ScopedQueryRequestV1")]
 struct Request {
     version: u8,
     body: Vec<u8>,
@@ -101,6 +101,7 @@ pub(in crate::recursive::whole) struct Decoded {
 
 pub(in crate::recursive::whole) fn restore(
     plan: &Plan,
+    occupied: usize,
     child: &[F],
     bytes: &[u8],
     read: impl Fn([E; 6]) -> E,
@@ -132,7 +133,7 @@ pub(in crate::recursive::whole) fn restore(
         y: v.value,
     };
     let query = narrow::Query::derive(&p, &s, split, narrow::prefix(&tape.rounds))?;
-    let frame = narrow::Frame::restore(&s, query, image.rows, shifts)?;
+    let frame = narrow::Frame::restore(&s, query, image.rows, shifts, occupied)?;
     ensure!(
         encode_query(&p, &tape, &messages, &frame)? == bytes,
         "canonical parent restoration"
@@ -158,7 +159,7 @@ pub(in crate::recursive::whole) fn replay_route(
 ) -> Result<Vec<u8>> {
     let b = &gap.query;
     let bytes = encode_query(p, t, m, gap)?;
-    let rebuilt = restore(plan, &p[..P], &bytes, &read)?;
+    let rebuilt = restore(plan, occupied, &p[..P], &bytes, &read)?;
     let s = rebuilt.statement;
     let image = rebuilt.frame.image;
     ensure!(
@@ -219,7 +220,7 @@ pub(in crate::recursive::whole) fn replay_route(
         malformed.body[P * 8 + 6 * j] ^= 1;
         let changed = to_bytes_bounded(&malformed, MAX)?;
         ensure!(
-            restore(plan, &p[..P], &changed, &read).is_err(),
+            restore(plan, occupied, &p[..P], &changed, &read).is_err(),
             "shifted seal accepted"
         );
     }
@@ -310,7 +311,7 @@ pub(in crate::recursive::whole) fn replay_public(
     bytes: &[u8],
     read: impl Fn([E; 6]) -> E,
 ) -> Result<String> {
-    let d = restore(plan, public, bytes, read)?;
+    let d = restore(plan, occupied, public, bytes, read)?;
     d.frame.query.trace(
         &d.public,
         &d.statement,

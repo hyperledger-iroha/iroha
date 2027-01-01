@@ -1088,6 +1088,7 @@ mod tests {
         for route in [
             sumeragi::BRIDGE_FINALITY,
             sumeragi::BRIDGE_FINALITY_INTERVAL,
+            sumeragi::XMSS_PROOF,
             sumeragi::BRIDGE_FINALITY_ATTESTATION,
             sumeragi::BRIDGE_FINALITY_ATTESTATION_LATEST,
             sumeragi::BRIDGE_FINALITY_BUNDLE,

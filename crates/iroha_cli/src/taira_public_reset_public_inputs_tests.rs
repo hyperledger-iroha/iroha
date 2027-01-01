@@ -45,7 +45,7 @@ impl Fixture {
             ("genesis.public_key", line(self.genesis.public_key())),
             (
                 "peer0.toml",
-                crate::taira::parliament_seating::canonical_seating_config_toml().into_bytes(),
+                crate::taira::parliament_seating::referendum_seating_config_toml().into_bytes(),
             ),
         ] {
             fs::write(localnet.join(name), bytes).unwrap();
@@ -735,7 +735,8 @@ fn public_bundle_refuses_a_network_that_cannot_seat_the_parliament() {
     // A seated profile whose escrow is the published default governance account is refused:
     // anyone holding that key could drain every bond.
     let mut published: toml::Table =
-        toml::from_str(&crate::taira::parliament_seating::canonical_seating_config_toml()).unwrap();
+        toml::from_str(&crate::taira::parliament_seating::referendum_seating_config_toml())
+            .unwrap();
     crate::taira::parliament_seating::set_citizenship_escrow(
         &mut published,
         &iroha_config::parameters::defaults::governance::citizenship_escrow_account_id(),
@@ -752,11 +753,11 @@ fn public_bundle_refuses_a_network_that_cannot_seat_the_parliament() {
     assert!(!args.output_dir.exists());
 
     // Validators that disagree on the consensus seating profile are refused.
-    let mut disagreeing = crate::taira::parliament_seating::canonical_seating_config_toml();
+    let mut disagreeing = crate::taira::parliament_seating::referendum_seating_config_toml();
     disagreeing = disagreeing.replace("policy_jury_size = 9", "policy_jury_size = 7");
     fs::write(
         args.localnet_dir.join("peer0.toml"),
-        crate::taira::parliament_seating::canonical_seating_config_toml(),
+        crate::taira::parliament_seating::referendum_seating_config_toml(),
     )
     .unwrap();
     fs::write(args.localnet_dir.join("peer1.toml"), disagreeing).unwrap();
@@ -771,8 +772,13 @@ fn public_bundle_refuses_a_network_that_cannot_seat_the_parliament() {
 #[test]
 fn public_bundle_checks_the_ballot_custody_of_a_network_founded_with_referenda() {
     let directory = private_custody_test_dir("public-referenda-");
-    let args = Fixture::seated_with_referenda().write(directory.path());
-    // `write` names the seated profile, whose ballot stakes still go to a published key.
+    let args = Fixture::seated_with_offices().write(directory.path());
+    // Replacing the ballot custody with published defaults must prevent publication.
+    fs::write(
+        args.localnet_dir.join("peer0.toml"),
+        crate::taira::parliament_seating::canonical_seating_config_toml(),
+    )
+    .unwrap();
     let error = format!("{:#}", prepare(&args, &mut Vec::new()).unwrap_err());
     for requirement in ["ballot_escrow_is_custodial", "slash_receiver_is_custodial"] {
         assert!(error.contains(requirement), "{requirement}: {error}");

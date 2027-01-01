@@ -48782,8 +48782,7 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
     let index = contract_event_index_snapshot(&state)?;
     let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
     let visibility_reads = &visibility_owner;
-    let response = (|| {
-    Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(
+    let response = collection_sources::with_history_start(&state, infallible_pretty_json_response(
         &uranai_market_history_rollup_to_json_value(
             index.as_ref(),
             &params,
@@ -48798,11 +48797,9 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
             },
         ),
         "{}",
-    )))
-
-    })();
+    ));
     visibility_owner.finish()?;
-    response
+    Ok(response)
     })
     .await
 }
@@ -48827,7 +48824,7 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
     let index = contract_event_index_snapshot(&state)?;
     let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
     let visibility_reads = &visibility_owner;
-    let response = (|| {
+    let response = {
     let (items, total) = collect_trader_activity_page(
         index.as_ref(),
         &params,
@@ -48844,11 +48841,10 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
         Value::Array(contract_event_projections_to_json(&page.items)),
     );
     insert_page_metadata(&mut top, &page, count_mode);
-    Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}")))
-
-    })();
+    collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}"))
+    };
     visibility_owner.finish()?;
-    response
+    Ok(response)
     })
     .await
 }

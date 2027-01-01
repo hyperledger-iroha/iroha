@@ -101,7 +101,7 @@ Every path has to answer these points. Point 3 is about the court only.
    `defaults/client.toml`. On a network with the default, anyone can take the stakes of
    all voters. Read `bond_escrow_account` from the signed `GET /v1/gov/capabilities`. Do
    not activate referenda while it names a published key.
-   - A new network: `--citizen-referenda` gives it two fresh accounts whose keys are
+   - On a new network, `iroha taira seat-parliament` creates two fresh accounts whose keys are
      discarded, and the reset tooling refuses a referenda genesis without them.
    - On an existing network without citizen referenda, select the governed keyless
      implementation. Changing `[gov]` would change the execution policy digest.
@@ -119,7 +119,7 @@ Every path has to answer these points. Point 3 is about the court only.
 
 4. **The voting asset needs a fixed decimal scale.** Otherwise every attempt to create a
    referendum is refused, although the read says that creation is available. An asset gets
-   its scale when it is registered. `--citizen-referenda` refuses to seat such a network. On a
+   its scale when it is registered. The seating command refuses such a network. On a
    running network, verify the selected asset from signed capabilities. Before
    proposing keyless activation, verify the registered citizenship asset and scale.
 5. **Voting windows and ballot places.** See [the next section](#ballot-places).
@@ -177,8 +177,8 @@ Choices:
 | --- | --- | --- | --- |
 | Keeps the ledger | yes | yes | no |
 | Gives a court member | no | no | yes, with the seating option |
-| Fixes the ballot escrow | yes, for new citizen ballots with the keyless module | no | yes, with the seating option |
-| Missing today | qualified release, certified bootstrap and binding decision on 2536 | certificate, authorization, CLI, campaign | the deployment command cannot pass the seating options, amended owner exception |
+| Fixes the ballot escrow | yes, for new citizen ballots with the keyless module | no | yes, by default |
+| Missing today | qualified release, certified bootstrap and binding decision on 2536 | certificate, authorization, CLI, campaign | the deployment command cannot pass the court key, amended owner exception |
 | Main risk | opens binding ballots before their security review ends | a one-time power outside Parliament | all accounts, balances and citizens of the replaced network are lost |
 
 Only path C can deliver every feature of the first table with the rules that exist.
@@ -268,20 +268,11 @@ can be repeated depends on the authorization that the owner writes.
 
 ## Path C: a new genesis
 
-A genesis accepts one founding recipe. The seating command selects it:
-
-| `--sccp-operator-public-key` | `--citizen-referenda` | Recipe |
-| --- | --- | --- |
-| no | no | none |
-| yes | no | `runtime_sccp_solana_foundation_v1` |
-| no | yes | `runtime_citizen_referenda_foundation_v1` |
-| yes | yes | `runtime_sccp_solana_citizen_referenda_foundation_v1` |
-
-`--citizen-referenda` also registers the two fresh custody accounts of
-[point 2](#settle-first) and copies the voting rules of
-[the profile](../../configs/soranexus/taira/config.toml) to every validator: voting asset,
-minimum stake, window span, minimum turnout and plain voting. Without the option the
-output is the same as before.
+The seating command selects `runtime_taira_public_foundation_v1` with or
+without a bridge operator. It registers the two fresh custody accounts of
+[point 2](#settle-first) and copies the voting asset, minimum stake, window
+span, minimum turnout and plain voting settings from the
+[canonical profile](../../configs/soranexus/taira/config.toml) to every validator.
 `--escrow-court-public-key` registers one court account without funds and grants it
 `CanResolveEscrowDispute`. A key that is published in this repository is refused.
 
@@ -295,8 +286,8 @@ output is the same as before.
 - Slashed stakes go to an account without a key, so they are locked for good. Decide
   whether a named receiver should get them instead. The option does not offer one.
 - Decide the [window length](#ballot-places).
-- Decide whether genesis commits `runtime_upgrade_policy_v1` and names a runtime
-  proposer. Without both, the new network can never adopt another governed addition.
+- Verify who can propose a governed runtime change. Seating commits
+  `runtime_upgrade_policy_v1` and grants no runtime proposer permission.
 - Decide when `https://taira.sora.org` moves. The replacement keeps that name on the
   original network and publishes the new one at `https://reset.sorafs.taira.sora.org`.
   Wallets that use the official name stay without signing until a separate move.
@@ -308,13 +299,13 @@ output is the same as before.
    ```sh
    iroha --config NETWORK/client.toml taira seat-parliament --localnet-dir NETWORK \
      --sccp-operator-public-key ed0120… \
-     --citizen-referenda --escrow-court-public-key ed0120…
+     --escrow-court-public-key ed0120…
    ```
 
    Then re-sign genesis as in the
    [seating example](../../configs/soranexus/taira/README.md#genesis-citizens).
 2. Check the command's report: `founding_recipe` is
-   `runtime_sccp_solana_citizen_referenda_foundation_v1`, `escrow_court` is the intended account,
+   `runtime_taira_public_foundation_v1`, `escrow_court` is the intended account,
    and `bond_escrow_account`, `slash_receiver_account` and `citizenship_escrow_account` are
    three different new accounts. `prepare-public-inputs` checks the signed network again.
 3. Prepare the host as described in
@@ -328,8 +319,8 @@ output is the same as before.
      --sccp-operator-public-key ed0120…
    ```
 
-   **This command cannot pass the new options yet.** Do not run it for this purpose before
-   it can. It would use up the exception on a network without referenda.
+   **This command cannot pass the court key yet.** Using it before that change
+   would consume the exception on a network without a court member.
 5. Run the [checks](#check-the-result). Hand the citizen keys to distinct participants.
 6. The operator and court accounts start without funds. Claim their fees from the faucet.
 
@@ -341,24 +332,19 @@ passed, the new network stays. The old ledger remains only as an archive.
 
 Described here, not made. Both need the owner first.
 
-**Deployment options.** Three scripts carry the operator key as one of three fields, with
-the FHE governor as an optional fourth. Each needs the two new values:
-
-| File | Change |
-| --- | --- |
-| `scripts/deploy_taira.py` | `parser` and `approved_replacement`: accept `--citizen-referenda` and `--escrow-court-public-key` only with `--replace-network`, check the key as the operator key is checked, add both to the replacement record, and name both in the `--plan-only` text |
-| `scripts/taira_deploy_host.py` | `initialize`: the field set also accepts both values, checked again on the host, and both go to `prepare_genesis`. The signed decision and the later comparison copy the whole record, so they follow |
-| `scripts/taira_deploy_genesis.py` | `prepare_genesis` and `_generate`: pass the options to `iroha … taira seat-parliament`, and compare the `founding_recipe` and `escrow_court` of its report with the request before signing |
-| `scripts/tests/deploy_taira_test.py`, `scripts/tests/taira_deploy_genesis_test.py` | the three-field records, and one refused combination for each new option |
-
-A replacement that an older controller recorded has three fields and must stay readable.
+**Court appointment.** The controller and host must validate an authorized
+`--escrow-court-public-key` for the named replacement and bind it to the signed
+decision. The generator must pass that key to the seating command and check the
+returned court account before signing. Test rejection of a wrong or missing
+court key for this request. Citizen referenda already form part of the public
+selection.
 
 **Owner exception.** Proposed addition to
 [section 9.2](../../specs/account_id_commitment.md#92-owner-decision-and-taira), to be
 written and dated by the owner:
 
 > The replacement also founds citizen referenda with
-> `runtime_sccp_solana_citizen_referenda_foundation_v1`, appoints ACCOUNT as the first member of
+> `runtime_taira_public_foundation_v1`, appoints ACCOUNT as the first member of
 > the escrow court, and gives ballot stakes and slashed stakes fresh accounts without a
 > key. The single use, the archive, the running original network and the separate
 > go-ahead for the cutover are unchanged.

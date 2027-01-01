@@ -414,7 +414,10 @@ impl fmt::Debug for FundedEvidenceFrame {
 // On Android ARMv7 and wasm32 borrows align to four bytes, while votes and QCs contain
 // eight-byte-aligned u64s. Match the native frame padding for this projection.
 #[cfg_attr(
-    any(all(target_os = "android", target_arch = "arm"), target_arch = "wasm32"),
+    any(
+        all(target_os = "android", target_arch = "arm"),
+        target_arch = "wasm32"
+    ),
     repr(align(8))
 )]
 #[derive(norito::SerializePayload)]
