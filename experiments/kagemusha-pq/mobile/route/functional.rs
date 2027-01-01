@@ -3,7 +3,9 @@
 //! TODO: authenticate the private dot product and layout against both seals.
 //! The private check here supplies no monetary authority.
 use super::*;
-const DOMAIN: &[u8] = b"KP/ROUTE/STACK/1";
+#[path = "span.rs"]
+pub(in crate::recursive::whole::gap) mod span;
+const DOMAIN: &[u8] = b"KP/ROUTE/SCOPE/1";
 pub(in crate::recursive::whole::gap) const WORDS: usize = 12;
 const _: () = assert!(BITS == 20 && shift::START == LEN - 128 && shift::END == LEN - 64);
 
@@ -20,18 +22,31 @@ impl Evaluation {
             .flat_map(|x| x.0)
     }
 }
-fn draw(binding: &[F; 8], coins: &[F; 29], image: &image::Cubics) -> (Q, Q, [Q; BITS], [Q; 2]) {
+fn draw(
+    occupied: usize,
+    binding: &[F; 8],
+    coins: &[F; 29],
+    image: &image::Cubics,
+) -> (Q, Q, [Q; BITS], [Q; 2], span::Rule) {
     let mut fs = Fs::new();
     for &x in DOMAIN {
         fs.observe_element(F::from_canonical_u8(x));
     }
+    fs.observe_element(F::from_canonical_usize(occupied));
     fs.observe_elements(binding);
     fs.observe_elements(coins);
     for row in image {
         fs.observe_extension_elements::<2>(row);
     }
     let mut next = || QuarticExtension(from_fn(|_| fs.get_challenge()));
-    (next(), next(), from_fn(|_| next()), from_fn(|_| next()))
+    let rho = next();
+    let sigma = next();
+    let rule = span::Rule {
+        occupied,
+        t: next(),
+        eta: next(),
+    };
+    (rho, sigma, from_fn(|_| next()), from_fn(|_| next()), rule)
 }
 fn basis(at: &[Q]) -> Vec<Q> {
     let mut a = vec![Q::ONE; 1 << at.len()];
@@ -191,13 +206,14 @@ pub(in crate::recursive::whole::gap) fn derive(
     s: &Statement,
     image: &image::Cubics,
     coins: &[F; 29],
+    occupied: usize,
 ) -> Evaluation {
-    let (rho, sigma, b, high) = draw(&query.binding, coins, image);
+    let (rho, sigma, b, high, rule) = draw(occupied, &query.binding, coins, image);
     let joint = Joint::new(query, s, image, coins, rho, sigma);
     Evaluation {
         rho,
         value: joint.target,
-        weight: joint.interpolate(&b, high),
+        weight: joint.interpolate(&b, high) + rule.project(&b, high),
     }
 }
 
@@ -217,14 +233,22 @@ pub(in crate::recursive::whole::gap) fn check(
     ensure!(shift::empty(&secret.encoded.0));
     let [u, v] = late;
     ensure!(u.len() == LEN && v.len() == LEN, "late coefficient bounds");
-    let (rho, sigma, b, high) = draw(&query.binding, shifts, image);
+    let (rho, sigma, b, high, rule) = draw(occupied, &query.binding, shifts, image);
     let joint = Joint::new(query, s, image, shifts, rho, sigma);
     let lo = basis(&b[..10]);
     let hi = basis(&b[10..]);
     let blocks = basis(&high);
-    let [early, early_weight, value, weight] = (0..SIDE)
+    let last = rule.eta * rule.t.exp_u64(LEN as u64);
+    ensure!(
+        u[0] == E::from(secret.pads[0]) && v[LEN - 1] == E::ZERO,
+        "late endpoints"
+    );
+    let [early, early_weight, value, weight, check, projected_check] = (0..SIDE)
         .into_par_iter()
         .map(|i| {
+            let mut power = rule.eta * rule.t.exp_u64((i * SIDE) as u64);
+            let mut check = Q::ZERO;
+            let mut projected_check = Q::ZERO;
             let mut early = Q::ZERO;
             let mut early_weight = Q::ZERO;
             let mut value = Q::ZERO;
@@ -238,6 +262,12 @@ pub(in crate::recursive::whole::gap) fn check(
                     _ => secret.encoded.0[j],
                 };
                 let coeff = from_fn::<_, 4, _>(|block| joint.at(block, j));
+                let mut added = [Q::ZERO; 4];
+                rule.adjust(j, power, last, &mut added);
+                power *= rule.t;
+                check += added[0] * Q::from(word) + added[2] * embed(u[j]) + added[3] * embed(v[j]);
+                let add: Q = added.into_iter().zip(&blocks).map(|(x, &w)| x * w).sum();
+                projected_check += add * a;
                 let y = coeff[0] * Q::from(word);
                 value += y + coeff[2] * embed(u[j]) + coeff[3] * embed(v[j]);
                 for (out, w) in projected.iter_mut().zip(coeff) {
@@ -257,9 +287,16 @@ pub(in crate::recursive::whole::gap) fn check(
                 .zip(&blocks)
                 .map(|(x, &w)| x * w)
                 .sum();
-            [early, early_weight * hi[i], value, weight * hi[i]]
+            [
+                early,
+                early_weight * hi[i],
+                value,
+                weight * hi[i],
+                check,
+                projected_check * hi[i],
+            ]
         })
-        .reduce(|| [Q::ZERO; 4], |x, y| from_fn(|i| x[i] + y[i]));
+        .reduce(|| [Q::ZERO; 6], |x, y| from_fn(|i| x[i] + y[i]));
     ensure!(
         early == joint.early.target
             && early == joint.early.evaluate(source, occupied, &secret.coins)?,
@@ -284,6 +321,21 @@ pub(in crate::recursive::whole::gap) fn check(
         3 * LEN,
         4 * LEN,
         2 * LEN,
+        start.elapsed().as_micros()
+    );
+    ensure!(
+        check == Q::ZERO && value + check == joint.target,
+        "combined support read"
+    );
+    ensure!(
+        projected_check == rule.project(&b, high),
+        "layout weight projection"
+    );
+    let weight = weight + projected_check;
+    let value = value + check;
+    eprintln!(
+        "support_read occupied={occupied} forbidden={} endpoints=2 checked_us={} full_match=true authenticated=false",
+        LEN - occupied - 456 - 37,
         start.elapsed().as_micros()
     );
     Ok(Evaluation { rho, value, weight })
@@ -456,6 +508,7 @@ fn offsets(
 }
 
 pub(in crate::recursive::whole::gap::orbit) struct Inputs<'a> {
+    pub(in crate::recursive::whole::gap::orbit) occupied: usize,
     pub(in crate::recursive::whole::gap::orbit) binding: [Target; 8],
     pub(in crate::recursive::whole::gap::orbit) ends: [X; 2],
     pub(in crate::recursive::whole::gap::orbit) tower: Wide,
@@ -477,6 +530,7 @@ impl Inputs<'_> {
         for &x in DOMAIN {
             fs.observe_element(b.constant(F::from_canonical_u8(x)));
         }
+        fs.observe_element(b.constant(F::from_canonical_usize(self.occupied)));
         fs.observe_elements(&self.binding);
         fs.observe_elements(&self.packet.coins);
         for row in self.packet.image {
@@ -488,6 +542,8 @@ impl Inputs<'_> {
         };
         let rho = next();
         let sigma = next();
+        let t = next();
+        let eta = next();
         let at = from_fn(|_| next());
         let high = from_fn(|_| next());
         let zero = b.zero_extension();
@@ -557,6 +613,14 @@ impl Inputs<'_> {
         b.connect_extension(direct.1, value.1);
         let mid = b.num_gates();
         let w = project(b, self.point, sites, &at, a, beta, panel, sigma, rho, high);
+        let before = b.num_gates();
+        let layout = span::constrain(b, self.occupied, t, eta, &at, high);
+        let w = w.plus(b, layout);
+        eprintln!(
+            "support_slot occupied={} gates={} added_bytes=0 authenticated=false",
+            self.occupied,
+            b.num_gates() - before
+        );
         for x in [rho, value, w] {
             x.push(out);
         }
@@ -583,7 +647,7 @@ fn panel_projection_preserves_every_reserved_coordinate() -> Result<()> {
     let coins = from_fn(|j| F::from_canonical_usize(29 + j));
     let image =
         from_fn(|i| from_fn(|j| QuadraticExtension([F::from_canonical_usize(7 * i + j), F::TWO])));
-    let (rho, sigma, probe, high) = draw(&q.binding, &coins, &image);
+    let (rho, sigma, probe, high, _) = draw(467_075, &q.binding, &coins, &image);
     let f = Joint::new(&q, &s, &image, &coins, rho, sigma);
     let mut b = crate::recursive::builder(2);
     let mut constant = |v: Q| {
@@ -659,7 +723,11 @@ fn panel_scalar_is_drawn_after_the_entire_packet() -> Result<()> {
     let binding = [F::TWO; 8];
     let coins = [F::ONE; 29];
     let image = [[E::TWO; 4]; 3];
-    let expected = draw(&binding, &coins, &image);
+    let expected = draw(467_075, &binding, &coins, &image);
+    let changed = draw(467_076, &binding, &coins, &image);
+    ensure!(
+        changed.0 != expected.0 && changed.4.t != expected.4.t && changed.4.eta != expected.4.eta
+    );
     for j in 0..61 {
         let (mut prefix, mut shift, mut rows) = (binding, coins, image);
         match j {
@@ -670,8 +738,15 @@ fn panel_scalar_is_drawn_after_the_entire_packet() -> Result<()> {
                 rows[i / 8][i / 2 % 4].0[i % 2] += F::ONE;
             }
         }
-        let (rho, sigma, at, high) = draw(&prefix, &shift, &rows);
-        ensure!(rho != expected.0 && sigma != expected.1 && at != expected.2 && high != expected.3);
+        let (rho, sigma, at, high, rule) = draw(467_075, &prefix, &shift, &rows);
+        ensure!(
+            rho != expected.0
+                && sigma != expected.1
+                && at != expected.2
+                && high != expected.3
+                && rule.t != expected.4.t
+                && rule.eta != expected.4.eta
+        );
     }
     Ok(())
 }
@@ -689,7 +764,7 @@ fn stack_transpose_matches_individual_channels() -> Result<()> {
     let coins = from_fn(|j| F::from_canonical_usize(j * j + 27));
     let image =
         from_fn(|i| from_fn(|j| QuadraticExtension([F::from_canonical_usize(7 * i + j), F::TWO])));
-    let (rho, sigma, _, _) = draw(&q.binding, &coins, &image);
+    let (rho, sigma, _, _, _) = draw(467_075, &q.binding, &coins, &image);
     let [u, v] = q.endpoints();
     let sites = [embed(u), embed(v), q.extra.powers[0]];
     for (r, t) in [

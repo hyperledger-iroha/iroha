@@ -51,7 +51,13 @@ struct Slot {
     translated: gap::orbit::Rows,
 }
 impl Slot {
-    fn build(b: &mut B, kinds: &[GateRef<F, 2>], active: BoolTarget, public: [Target; P]) -> Self {
+    fn build(
+        b: &mut B,
+        occupied: usize,
+        kinds: &[GateRef<F, 2>],
+        active: BoolTarget,
+        public: [Target; P],
+    ) -> Self {
         let vars = Input::allocate(b);
         for (a, p) in vars.public.into_iter().zip(public) {
             b.connect(a, p);
@@ -100,6 +106,7 @@ impl Slot {
                 vars.rounds[j][k].0[l]
             }),
             active,
+            occupied,
         );
         route_domain(b, &incoming, active);
         // Unused ports contain the neutral assignment. There is no
@@ -291,7 +298,7 @@ struct Shape {
     output: [X; 2],
 }
 impl Shape {
-    fn new(kinds: &[GateRef<F, 2>]) -> Result<Self> {
+    fn new(kinds: &[GateRef<F, 2>], occupied: usize) -> Result<Self> {
         let mut b = route_builder();
         let parents: [[Target; P]; 2] = from_fn(|_| b.add_virtual_target_arr());
         let inputs = Inputs::new(&mut b);
@@ -307,8 +314,8 @@ impl Shape {
         ensure!(child.len() == P);
         let before = b.num_gates();
         let slots = [
-            Slot::build(&mut b, kinds, own, parents[0]),
-            Slot::build(&mut b, kinds, peer, parents[1]),
+            Slot::build(&mut b, occupied, kinds, own, parents[0]),
+            Slot::build(&mut b, occupied, kinds, peer, parents[1]),
         ];
         let after = b.num_gates();
         let salt = from_fn(|_| b.add_virtual_target_arr());
@@ -422,7 +429,10 @@ fn stable() -> Result<(Shape, Plan, usize)> {
     let mut kinds = Vec::new();
     let mut previous: Option<(Plan, usize)> = None;
     for pass in 1..=6 {
-        let mut shape = Shape::new(&kinds)?;
+        // Only a stable plan can supply the cutoff. The first value
+        // is a shape-discovery seed and never enters an accepted proof.
+        let occupied = previous.as_ref().map_or(7 * SIZE / 16, |(_, n)| *n);
+        let mut shape = Shape::new(&kinds, occupied)?;
         let zero = shape.b.zero();
         let mut plan = Plan::routed(&shape.b)?;
         let private = plan.private.len();
@@ -456,7 +466,8 @@ fn stable() -> Result<(Shape, Plan, usize)> {
             plan.aliases.len()
         );
         if stable {
-            ensure!(plan.kinds == kinds);
+            ensure!(plan.kinds == kinds && private == occupied);
+            gap::narrow::verify_layout(private)?;
             return Ok((shape, plan, private));
         }
         kinds = plan.kinds.clone();
@@ -530,7 +541,9 @@ impl Circuit {
     }
 
     pub(super) fn restore(&self, expected: &[F], bytes: &[u8]) -> Result<Routed> {
-        let d = gap::public_reader::restore(&self.plan, expected, bytes, |x| self.table.read(x))?;
+        let d = gap::public_reader::restore(&self.plan, self.occupied, expected, bytes, |x| {
+            self.table.read(x)
+        })?;
         eprintln!(
             "parent_restored bytes={} supplied_private_words=0 source_opening=false",
             bytes.len()
