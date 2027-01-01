@@ -117,8 +117,13 @@ mod tests {
         },
         state::{State, StateReadOnly},
     };
+    use iroha_crypto::Hash;
     use iroha_data_model::{
-        account::Account, asset::AssetDefinition, isi::Register, parameter::Parameter,
+        account::Account,
+        asset::AssetDefinition,
+        isi::{Register, error::MathError},
+        parameter::Parameter,
+        query::error::FindError,
         sccp::params::SccpParametersV1,
     };
 
@@ -180,11 +185,15 @@ mod tests {
     fn unrelated_payer_pays_ten_xor_once_and_never_acquires_the_asset() {
         let state = setup(25 * XOR, true);
         let mut block = state.block(header(2));
-        let mut tx = block.transaction();
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"register global asset"));
         let id = asset();
         let original = tx.world.asset_definition(&id).unwrap();
         register(&mut tx, id.clone()).unwrap();
-        assert_eq!(tx.world.asset_definition(&id).unwrap(), original);
+        assert_eq!(original.owned_by(), &authority(3));
+        assert_eq!(
+            tx.world.asset_definition(&id).unwrap().owned_by(),
+            original.owned_by()
+        );
         assert_eq!(
             registration(tx.world(), &id),
             Some(&SccpTokenRegistrationV1 {
@@ -218,7 +227,7 @@ mod tests {
         let network = SccpNetworkV1::TonTestnetKusd;
         let id = sccp_taira_kusd_asset_definition_id();
         {
-            let mut tx = block.transaction();
+            let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"reverted registration"));
             register(&mut tx, id.clone()).unwrap();
             let route = store::routes::get(tx.world(), &network).unwrap();
             assert!(route.revisions.is_empty());
@@ -229,7 +238,7 @@ mod tests {
             assert_eq!(xor_balance(tx.world(), &authority(2)), 10 * XOR);
             // Simulate failure of a later instruction by dropping the transaction.
         }
-        let mut tx = block.transaction();
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"committed registration"));
         assert!(registration(tx.world(), &id).is_none());
         assert!(!store::routes::contains(tx.world(), &network));
         assert_eq!(xor_balance(tx.world(), &authority(1)), 10 * XOR);
@@ -237,6 +246,30 @@ mod tests {
         register(&mut tx, id).unwrap();
         tx.apply();
         block.commit_world_overlay_for_testing().unwrap();
+    }
+
+    #[test]
+    fn existing_kusd_route_is_preserved_and_fee_sink_cannot_pay_itself() {
+        let state = setup(20 * XOR, true);
+        let mut block = state.block(header(2));
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"existing route"));
+        let network = SccpNetworkV1::TonTestnetKusd;
+        escrow::open_empty_route(&mut tx, network).unwrap();
+        let prior = store::routes::get(tx.world(), &network).unwrap().clone();
+        register(&mut tx, sccp_taira_kusd_asset_definition_id()).unwrap();
+        assert_eq!(store::routes::get(tx.world(), &network), Some(&prior));
+        let instruction = RegisterSccpTokenV1 {
+            asset_definition: asset(),
+        };
+        assert!(
+            instruction
+                .execute(&authority(2), &mut tx)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be paid to the signer")
+        );
+        assert!(registration(tx.world(), &asset()).is_none());
+        assert_eq!(xor_balance(tx.world(), &authority(2)), 10 * XOR);
     }
 
     #[test]
@@ -249,7 +282,7 @@ mod tests {
         ] {
             let state = setup(balance, selected);
             let mut block = state.block(header(2));
-            let mut tx = block.transaction();
+            let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"refused registration"));
             if !enabled {
                 store::parameters::set(&mut tx, None);
             }
@@ -258,7 +291,13 @@ mod tests {
                 tx.world.remove_asset_definition_entry(&id);
             }
             let err = register(&mut tx, id.clone()).unwrap_err();
-            assert!(err.to_string().contains(why), "{err}");
+            if missing {
+                assert_eq!(err, Error::Find(FindError::AssetDefinition(id.clone())));
+            } else if balance < 10 * XOR {
+                assert_eq!(err, Error::Math(MathError::NotEnoughQuantity));
+            } else {
+                assert!(err.to_string().contains(why), "{err}");
+            }
             assert!(registration(tx.world(), &id).is_none());
             assert_eq!(xor_balance(tx.world(), &authority(1)), balance);
             assert_eq!(xor_balance(tx.world(), &authority(2)), 0);

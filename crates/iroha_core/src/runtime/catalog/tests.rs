@@ -662,7 +662,7 @@ mod addition_tests {
         for composition in catalog.sorafs_reliability_compositions.values() {
             expected.extend(composition.definitions());
         }
-        for composition in catalog.sccp_risk_compositions.values() {
+        for composition in catalog.sccp_compositions.values() {
             expected.extend(composition.definitions());
         }
         for composition in catalog.kaigi_session_compositions.values() {

@@ -1000,12 +1000,9 @@ mod tests {
 
     #[test]
     fn registration_charge_requires_a_signed_instruction() {
-        let register = || {
-            InstructionBox::from(
-                crate::smartcontracts::isi::sccp::test_support::SampleInstructions::register_token(
-                ),
-            )
-        };
+        use crate::smartcontracts::isi::sccp::test_support::SampleInstructions;
+
+        let register = || InstructionBox::from(SampleInstructions::register_token());
         for instruction in [register(), propose(vec![register()])] {
             assert_eq!(
                 check(&[instruction], None)
@@ -1041,14 +1038,14 @@ mod tests {
     }
 
     #[test]
-    fn current_binding_consent_cannot_delegate_either_sccp_debit() {
+    fn current_binding_consent_cannot_delegate_any_sccp_debit() {
         use crate::{
-            runtime::catalog::additions::{DEFERRED_CONSENT, SCCP_RISK},
+            runtime::catalog::additions::{DEFERRED_CONSENT, SCCP_RISK, SCCP_TOKEN_REGISTRATION},
             smartcontracts::isi::sccp::test_support::SampleInstructions,
             state::{World, WorldReadOnly},
         };
         let world = World::new();
-        for addition in [DEFERRED_CONSENT, SCCP_RISK] {
+        for addition in [DEFERRED_CONSENT, SCCP_RISK, SCCP_TOKEN_REGISTRATION] {
             crate::runtime::activate_additions_for_testing(&world, addition.module).unwrap();
         }
         let selection = world.view().runtime_selection().clone();
@@ -1075,6 +1072,12 @@ mod tests {
             (
                 SampleInstructions::fund().into(),
                 Err(OpaqueDeferredAuthorityError::SccpFunding {
+                    instruction_index: 0,
+                }),
+            ),
+            (
+                SampleInstructions::register_token().into(),
+                Err(OpaqueDeferredAuthorityError::SccpTokenRegistration {
                     instruction_index: 0,
                 }),
             ),

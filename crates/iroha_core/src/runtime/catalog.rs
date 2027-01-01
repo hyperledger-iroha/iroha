@@ -209,8 +209,8 @@ pub struct ReleaseCatalog {
     pub(super) multisig_registration_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Compiled predecessor bundles with all SoraFS reliability entrypoints.
     pub(super) sorafs_reliability_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
-    /// Compiled SCCP accounting owners keyed by the exact monetary predecessor bundle.
-    sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// SCCP owners keyed by module and the exact native predecessor bundle.
+    sccp_compositions: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
     /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Single-owner successors by native module and predecessor bundle.
@@ -745,7 +745,7 @@ impl ReleaseCatalog {
             restricted_read_compositions: BTreeMap::new(),
             multisig_registration_compositions: BTreeMap::new(),
             sorafs_reliability_compositions: BTreeMap::new(),
-            sccp_risk_compositions: BTreeMap::new(),
+            sccp_compositions: BTreeMap::new(),
             kaigi_session_compositions: BTreeMap::new(),
             single_rebinds: BTreeMap::new(),
             citizen_referendum_compositions: BTreeMap::new(),
@@ -1073,7 +1073,7 @@ impl ReleaseCatalog {
         // Before the services additions, which compose every native implementation of a family.
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;
-        catalog.compile_sccp_risk()?;
+        catalog.compile_sccp_addition(additions::SCCP_RISK)?;
         catalog.compile_kaigi_sessions()?;
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
@@ -1086,6 +1086,7 @@ impl ReleaseCatalog {
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
+        catalog.compile_sccp_addition(additions::SCCP_TOKEN_REGISTRATION)?;
         let mut state_fields = Vec::new();
         flatten(
             crate::state::authority_registry::STATE_FIELDS,
@@ -1140,7 +1141,7 @@ impl ReleaseCatalog {
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;
-        catalog.compile_sccp_risk()?;
+        catalog.compile_sccp_addition(additions::SCCP_RISK)?;
         catalog.compile_kaigi_sessions()?;
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
@@ -1160,6 +1161,7 @@ impl ReleaseCatalog {
         // before the Stock and SCCP owners index the resulting profiles.
         catalog.compile_axt_source_receipts()?;
         catalog.compile_stock_replay()?;
+        catalog.compile_sccp_addition(additions::SCCP_TOKEN_REGISTRATION)?;
         catalog.publish_migrations(migrations)?;
         catalog.publish_sccp_profiles(
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
@@ -1837,6 +1839,18 @@ impl ReleaseCatalog {
             self.spartan_for_selection(current)?
         } else if module == additions::SCCP_RISK.module {
             self.sccp_risk_for(current)?
+        } else if module == additions::SCCP_TOKEN_REGISTRATION.module {
+            let bundle = current
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == kernel_lifecycle::BUNDLE_WIRE_ID)
+                .ok_or_else(|| fail("missing native bundle for SCCP registration".into()))?;
+            self.sccp_compositions
+                .get(&(
+                    additions::SCCP_TOKEN_REGISTRATION.module,
+                    bundle.implementation,
+                ))
+                .ok_or_else(|| fail("unsupported SCCP registration predecessor".into()))?
         } else if module == additions::KAIGI_SESSIONS.module {
             self.kaigi_sessions_for(current)?
         } else if module == additions::NPOS_ELECTION.module {

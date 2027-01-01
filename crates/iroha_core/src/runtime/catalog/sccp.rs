@@ -1,4 +1,4 @@
-//! Immutable native SCCP accounting and light-client verifier definitions.
+//! Immutable native SCCP accounting, token registration and light-client verifier definitions.
 //!
 //! An SCCP action selects policy only after an ordinary governed runtime change selected
 //! this verifier under the current services. That change requires the usual notice and
@@ -24,14 +24,18 @@ fn risk_error(reason: &'static str) -> CatalogError {
 }
 
 impl ReleaseCatalog {
-    /// Preserve the exact predecessor's interface, services and access declarations, adding
-    /// the two new storage dependencies. Compile before and after service composition so
-    /// the two activation orders reach the same native implementation.
-    pub(super) fn compile_sccp_risk(&mut self) -> Result<(), CatalogError> {
+    /// Preserve the predecessor's services, events and access declarations while adding
+    /// the module's own storage. Compile before and after services so both activation
+    /// orders reach the same owner. Only accounting rebinds existing instructions.
+    pub(super) fn compile_sccp_addition(&mut self, rule: Addition) -> Result<(), CatalogError> {
+        let fail = |reason: &str| CatalogError::Addition {
+            module: rule.module.into(),
+            reason: reason.into(),
+        };
         let Some(base) = self
             .additions
             .iter()
-            .find(|addition| addition.module == SCCP_RISK.module)
+            .find(|addition| addition.module == rule.module)
             .cloned()
         else {
             return Ok(());
@@ -39,29 +43,20 @@ impl ReleaseCatalog {
         let Some(DefinitionDescriptorV1::Implementation(declared)) =
             self.definitions.get(&base.implementation)
         else {
-            return Err(risk_error("the SCCP accounting implementation is absent"));
+            return Err(fail("the SCCP implementation is absent"));
         };
         let mut projection = single_rebind::BundleProjection::new(&base, &declared.code);
         let predecessors: Vec<_> = self
             .native_bundles()
-            .filter(|id| !self.sccp_risk_compositions.contains_key(id))
+            .filter(|id| !self.sccp_compositions.contains_key(&(rule.module, *id)))
             .collect();
         for id in predecessors {
             let addition = projection.publish(self, id, |catalog, interfaces, events| {
                 let mut addition = base.clone();
-                addition.rebinds.clear();
-                for interface in interfaces {
-                    if let Some(DefinitionDescriptorV1::Interface(value)) =
-                        catalog.definitions.get(interface)
-                        && let Some(&wire) = SCCP_RISK
-                            .rebinds
-                            .iter()
-                            .find(|wire| **wire == value.wire_id)
-                    {
-                        addition.rebinds.insert(wire, *interface);
-                    }
-                }
-                if addition.rebinds.len() != SCCP_RISK.rebinds.len() {
+                if !rule.rebinds.is_empty()
+                    && single_rebind::bind_first(&catalog.definitions, interfaces, &mut addition)
+                        .is_none()
+                {
                     return Ok(None);
                 }
                 // Ironwood has its own DataEvent descriptor. Keep each new wire's payload
@@ -70,7 +65,7 @@ impl ReleaseCatalog {
                     let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
                         catalog.definitions.get(interface).cloned()
                     else {
-                        return Err(risk_error("missing SCCP recovery interface"));
+                        return Err(fail("missing SCCP interface"));
                     };
                     if &descriptor.events != events {
                         descriptor.events.clone_from(events);
@@ -81,7 +76,7 @@ impl ReleaseCatalog {
                 Ok(Some(addition))
             })?;
             if let Some(addition) = addition {
-                self.sccp_risk_compositions.insert(id, addition);
+                self.sccp_compositions.insert((rule.module, id), addition);
             }
         }
         Ok(())
@@ -100,8 +95,8 @@ impl ReleaseCatalog {
             .ok_or_else(|| risk_error("missing SCCP accounting predecessor"))?
             .implementation;
         let addition = self
-            .sccp_risk_compositions
-            .get(&owner)
+            .sccp_compositions
+            .get(&(SCCP_RISK.module, owner))
             .ok_or_else(|| risk_error("unsupported or already selected SCCP accounting owner"))?;
         if !addition.rebinds.iter().all(|(wire, interface)| {
             current.bindings.iter().any(|binding| {
@@ -451,6 +446,42 @@ mod tests {
             assert_eq!(accounting_first, accounting_last);
             assert!(risk::selected(&accounting_last));
             assert_eq!(catalog.unsupported(&accounting_last), None);
+
+            // Registering tokens is independent of accounting. Keep every original
+            // binding and use this family's native services in both activation orders.
+            let tokens = additions::SCCP_TOKEN_REGISTRATION;
+            let registered = select(&accounting, tokens.module);
+            assert_eq!(registered.bindings.len(), accounting.bindings.len() + 1);
+            assert!(
+                accounting
+                    .bindings
+                    .iter()
+                    .all(|b| registered.bindings.contains(b))
+            );
+            let binding = registered
+                .bindings
+                .iter()
+                .find(|b| b.wire_id == tokens.instructions[0])
+                .unwrap();
+            assert_eq!(
+                catalog.native_module(&binding.implementation),
+                Some(tokens.module)
+            );
+            assert_eq!(
+                registered.installed_storage.len(),
+                accounting.installed_storage.len() + 1
+            );
+            assert_eq!(catalog.unsupported(&registered), None);
+            let consent_first = select(&accounting_first, tokens.module);
+            assert_eq!(
+                consent_first,
+                select(&registered, additions::DEFERRED_CONSENT.module)
+            );
+            assert_eq!(catalog.unsupported(&consent_first), None);
+            assert_eq!(
+                registered,
+                select(&select(before, tokens.module), SCCP_RISK.module)
+            );
         }
     }
 
