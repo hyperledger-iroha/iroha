@@ -401,6 +401,13 @@
       {
         "class": "refused",
         "details_repeat_reject_code": true,
+        "envelope_code": "address_bound_execution_required",
+        "reject_code": "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED",
+        "status": 400
+      },
+      {
+        "class": "refused",
+        "details_repeat_reject_code": true,
         "envelope_code": "queue_unresolved_route",
         "reject_code": "PRTRY:ROUTE_UNRESOLVED",
         "status": 400

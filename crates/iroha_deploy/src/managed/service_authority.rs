@@ -191,14 +191,7 @@ impl RuntimeOriginalRead<'_> {
         {
             return authority.validate_profile();
         }
-        authority.validate_operation_custody()?;
-        self.require_image(&authority.profile, &authority.prepared, &authority.manifest)?;
-        if let Scope::Provider { provider, slot } = authority.scope
-            && authority.manifest.provider(provider)?.slot != slot
-        {
-            return Err(invalid("original provider operation scope changed"));
-        }
-        authority.validate_operation_custody()
+        authority.validate_operation_pair(Some(self))
     }
 }
 
@@ -270,7 +263,17 @@ impl OriginalServiceIntent<'_> {
         provider: ProviderId,
         role: StreamTokenAuthorityRole,
     ) -> Result<iroha_crypto::PublicKey> {
-        self.authority.provider_role_key(provider, role)
+        if !self.authority.shares_original_for_read() {
+            return self.authority.provider_role_key(provider, role);
+        }
+        // Only policy projection borrows the directory chain. The native credential
+        // reader rechecks the chain around each read and after decoding the key.
+        self.authority.profile.fresh_provider_role_key(
+            &self.authority.prepared,
+            &self.authority.manifest,
+            provider,
+            role,
+        )
     }
 
     pub(super) fn gateway_compliance_plan(
@@ -895,30 +898,55 @@ impl ServiceAuthority {
         Ok(config)
     }
 
-    fn validate_operation_custody(&self) -> Result<()> {
+    fn require_operation_lock(&self, reader: &iroha_fs::PrivateReadScope<'_>) -> Result<()> {
         #[cfg(test)]
         profile_validation_test_support::record_operation_custody();
         #[cfg(test)]
         profile_validation_test_support::record_operation_path(self.directory.path());
-        // A single native entry and unconditional exit bracket this identity comparison.
-        // The lock is freshly opened on every observation, including the post-profile one.
+        reader.require_same_file("operation.lock", &self.lock, || {
+            invalid("managed native operation lock was replaced")
+        })
+    }
+
+    fn validate_operation_custody(&self) -> Result<()> {
+        self.directory
+            .read_scope(|reader| self.require_operation_lock(reader))
+    }
+
+    fn require_provider_slot(&self) -> Result<()> {
+        if let Scope::Provider { provider, slot } = self.scope
+            && self.manifest.provider(provider)?.slot != slot
+        {
+            return Err(invalid("original provider operation scope changed"));
+        }
+        Ok(())
+    }
+
+    // Only immutable comparisons lie between the two native opens. Directory custody
+    // is checked before the first and unconditionally after the pair. Full profile
+    // reads still own two separate directory scopes.
+    fn validate_operation_pair(&self, image: Option<&RuntimeOriginalRead<'_>>) -> Result<()> {
         self.directory.read_scope(|reader| {
-            reader.require_same_file("operation.lock", &self.lock, || {
-                invalid("managed native operation lock was replaced")
-            })
+            self.require_operation_lock(reader)?;
+            #[cfg(all(test, unix))]
+            tests::after_pair_entry(&self.directory);
+            if let Some(read) = image {
+                read.require_image(&self.profile, &self.prepared, &self.manifest)?;
+            }
+            self.require_provider_slot()?;
+            self.require_operation_lock(reader)
         })
     }
 
     /// Reopen the operation lock on both sides of the original provider-slot check.
     /// The caller owns the associated full profile validation.
     pub(super) fn validate_scoped_operation_custody(&self) -> Result<()> {
-        self.validate_operation_custody()?;
-        if let Scope::Provider { provider, slot } = self.scope
-            && self.manifest.provider(provider)?.slot != slot
-        {
-            return Err(invalid("original provider operation scope changed"));
+        if !self.shares_original_for_read() {
+            self.validate_operation_custody()?;
+            self.require_provider_slot()?;
+            return self.validate_operation_custody();
         }
-        self.validate_operation_custody()
+        self.validate_operation_pair(None)
     }
 
     pub(super) fn validate_profile_with_runtime(
@@ -955,11 +983,7 @@ impl ServiceAuthority {
         profile_validation_test_support::record();
         self.validate_operation_custody()?;
         self.profile.revalidate(&self.prepared, &self.manifest)?;
-        if let Scope::Provider { provider, slot } = self.scope
-            && self.manifest.provider(provider)?.slot != slot
-        {
-            return Err(invalid("original provider operation scope changed"));
-        }
+        self.require_provider_slot()?;
         self.validate_operation_custody()?;
         Ok(())
     }

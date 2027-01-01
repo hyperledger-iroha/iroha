@@ -1311,6 +1311,10 @@ pub enum Error {
     // execution relation")` after its binding checks. Honest proposers never carry it.
     /// No profile of this release admits proved IVM execution
     ProvedExecutionUnavailable,
+    // `Executable::Ivm` on a private root: consensus gives it no route, so it would hold its
+    // place in the queue until it expires, and no block would ever say why.
+    /// private roots require address-bound contract execution
+    AddressBoundExecutionRequired,
     /// Transaction routing could not be resolved: {reason}
     UnresolvedRoute {
         /// Deterministic route-resolution failure reason.
@@ -1519,6 +1523,15 @@ trait QueueAdmissionStateAccess {
     /// Verification gas schedule of the committed ZK validity policy the admission view holds.
     /// It prices the proposal gas of proof-bearing native instructions.
     fn verification_gas(&mut self) -> ConfidentialGas;
+    /// Whether the committed root executes contracts only through their exact address and
+    /// `transaction` carries code without one (`executor::root_scope`).
+    ///
+    /// # Errors
+    /// Returns the original local refusal when the committed root scope cannot be read.
+    fn requires_address_bound_execution(
+        &mut self,
+        transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred>;
     /// Whether a proposer of the committed chain can include `transaction` on its route
     /// (`sumeragi::payload::check_includable_transaction`).
     fn check_includable_transaction(
@@ -1707,6 +1720,23 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
     }
     fn verification_gas(&mut self) -> ConfidentialGas {
         self.view.zk.gas
+    }
+    fn requires_address_bound_execution(
+        &mut self,
+        transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+        // Only code without an address asks for the scope. Every other input skips the read.
+        let Some(executable @ (Executable::Ivm(_) | Executable::IvmProved(_))) =
+            transaction.executable()
+        else {
+            return Ok(false);
+        };
+        Ok(
+            crate::sumeragi::lanes::routing::read_routing_root_scope(self.view.world())?
+                .is_some_and(|scope| {
+                    crate::executor::root_scope::requires_address_bound_execution(scope, executable)
+                }),
+        )
     }
     fn check_includable_transaction(
         &mut self,
@@ -5320,6 +5350,15 @@ impl Queue {
         }
         if let Err(err) = validate_current_admission_route(&routing_plan) {
             return Err(Self::refused(err, checked));
+        }
+        // Consensus gives raw IVM no route on a private root (`RoutingInputs::route`), so no
+        // proposer ever takes it. Its immutable genesis scope decides, so every node agrees.
+        match state_access.requires_address_bound_execution(checked.as_accepted()) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(Self::refused(Error::AddressBoundExecutionRequired, checked));
+            }
+            Err(unread) => return Err(Self::refused(Error::Deferred(unread), checked)),
         }
         // A transaction larger than the selection budget of every proposer on its route would
         // only wait for its expiry. The bound comes from committed parameters and the committed
@@ -10997,6 +11036,7 @@ pub mod tests {
     include!("queue/current_admission_tests.rs");
     include!("queue/runtime_envelope_admission_tests.rs");
     include!("queue/proved_execution_admission_tests.rs");
+    include!("queue/raw_execution_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
 

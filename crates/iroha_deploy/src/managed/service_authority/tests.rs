@@ -291,6 +291,96 @@ fn issuer_operator_revalidates_every_role_before_returning_any_config() {
 }
 
 #[test]
+fn shared_lock_pair_preserves_native_reopens_and_closes_one_ancestry_scope() {
+    use iroha_fs::CustodyWorkV1;
+    use profile_validation_test_support::operation_paths;
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, authority) = fixture();
+    let intent = authority.original_intent().unwrap();
+    let read = intent.runtime_read().unwrap();
+    let prior = CustodyWorkV1::current_thread();
+    let ((), original) = operation_paths(|| {
+        authority.validate_operation_custody().unwrap();
+        authority.require_provider_slot().unwrap();
+        authority.validate_operation_custody().unwrap();
+    });
+    let work = CustodyWorkV1::current_thread().since(prior);
+    assert_eq!(work.ancestry_walks, 4);
+    assert_eq!(original, vec![authority.directory.path().to_owned(); 2]);
+    for with_image in [false, true] {
+        let prior = CustodyWorkV1::current_thread();
+        let ((), paths) = operation_paths(|| {
+            if with_image {
+                read.validate_profile(&authority).unwrap();
+            } else {
+                authority.validate_scoped_operation_custody().unwrap();
+            }
+        });
+        let paired = CustodyWorkV1::current_thread().since(prior);
+        assert_eq!(paths, original);
+        assert_eq!(paired.ancestry_walks, 2);
+        assert_eq!(paired.ancestry_opens * 2, work.ancestry_opens);
+    }
+    intent.finish().unwrap();
+    let mut wrong = authority;
+    let Scope::Provider { slot, .. } = &mut wrong.scope else {
+        panic!("expected a custody provider");
+    };
+    *slot = u8::MAX;
+    let prior = CustodyWorkV1::current_thread();
+    let (result, paths) = operation_paths(|| wrong.validate_scoped_operation_custody());
+    assert_eq!(
+        CustodyWorkV1::current_thread().since(prior).ancestry_walks,
+        2
+    );
+    assert!(
+        matches!(result, Err(crate::managed::Error::Invalid(message))
+        if message == "original provider operation scope changed")
+    );
+    assert_eq!(paths.len(), 1);
+}
+
+// Unix permits replacing the name while the original descriptor stays locked.
+#[cfg(unix)]
+thread_local! {
+    static REPLACE_LOCK_AFTER_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(unix)]
+pub(super) fn after_pair_entry(directory: &PrivateDirectory) {
+    if REPLACE_LOCK_AFTER_ENTRY.replace(false) {
+        directory
+            .write_atomic("operation.lock", b"", PublishMode::Replace)
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_lock_pair_refuses_replacement_between_native_checks() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REPLACE_LOCK_AFTER_ENTRY.set(false);
+        }
+    }
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, authority) = fixture();
+    let _reset = Reset;
+    assert!(!REPLACE_LOCK_AFTER_ENTRY.replace(true));
+    let (result, paths) = profile_validation_test_support::operation_paths(|| {
+        authority.validate_scoped_operation_custody()
+    });
+    assert!(!REPLACE_LOCK_AFTER_ENTRY.get());
+    assert_eq!(paths, vec![authority.directory.path().to_owned(); 2]);
+    assert!(matches!(
+        result,
+        Err(crate::managed::Error::Invalid(message))
+            if message == "managed native operation lock was replaced"
+    ));
+}
+
+#[test]
 fn issuer_operator_refuses_replaced_operation_lock_before_credential_use() {
     let _resources = crate::managed::native_test_guard();
     let (_temporary, authority) = fixture();
@@ -323,6 +413,11 @@ fn issuer_operator_refuses_replaced_operation_lock_before_credential_use() {
     };
     assert!(matches!(
         authority.validate_operation_custody(),
+        Err(crate::managed::Error::Invalid(message))
+            if message == "managed native operation lock was replaced"
+    ));
+    assert!(matches!(
+        authority.validate_scoped_operation_custody(),
         Err(crate::managed::Error::Invalid(message))
             if message == "managed native operation lock was replaced"
     ));

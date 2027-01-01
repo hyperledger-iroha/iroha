@@ -6206,9 +6206,10 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
     # alone cannot prove rejection: Err can be shadowed or recovered with
     # or_else. Pin the complete reviewed prefix instead of interpreting it.
     quote = re.search(r"\blet\s+zk_gas\s*=", admission)
-    # The queue refuses IvmProved before the first State read. Private carrier
+    # The queue refuses IvmProved before the first State read, and raw code of a private root
+    # from its committed scope before the inclusion check. Private carrier
     # failures return the original input before fee reservation or gas pricing.
-    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "d81879a8d0f518738ef2f1c30fba22a1ab92fff2dc6e4c792c51d215e499d82c":
+    if quote is None or rust_token_digest(original_admission[:quote.start()]) != "023387c954a553b1e70edcb8afcdf5853af1b0195a5da5312b456d96d4684729":
         raise RuntimeError(f"{queue_path}: signed proposal gas admission prefix changed")
     literal_admission = re.sub(r"\s+", "", strip_rust_comments(original_admission))
     if not literal_admission.endswith(re.sub(r"\s+", "", tail)):

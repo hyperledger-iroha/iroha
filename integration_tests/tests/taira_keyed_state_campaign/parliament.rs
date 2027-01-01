@@ -82,6 +82,51 @@ pub(super) struct Fixture {
     _dkg: DisposableGenesisDkgOutput,
 }
 
+/// Finish shutdown on the fixture runtime before a synchronous campaign exits.
+/// Network's detached fallback can lose the race with the test process exiting.
+struct CampaignShutdown<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> CampaignShutdown<F> {
+    fn hand_off(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for CampaignShutdown<F> {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop();
+        }
+    }
+}
+
+#[test]
+fn campaign_shutdown_waits_on_error_and_hands_off_once() {
+    let stopped = std::cell::Cell::new(0);
+    let stop = || stopped.set(stopped.get() + 1);
+    let run = |start: Result<()>, campaign: Result<()>| -> Result<()> {
+        let startup = CampaignShutdown(Some(stop));
+        start?;
+        startup.hand_off();
+        let shutdown = CampaignShutdown(Some(stop));
+        campaign?;
+        drop(shutdown);
+        Ok(())
+    };
+    assert_eq!(
+        run(Err(eyre!("startup")), Ok(())).unwrap_err().to_string(),
+        "startup"
+    );
+    assert_eq!(stopped.get(), 1);
+    assert_eq!(
+        run(Ok(()), Err(eyre!("campaign"))).unwrap_err().to_string(),
+        "campaign"
+    );
+    assert_eq!(stopped.get(), 2);
+    run(Ok(()), Ok(())).unwrap();
+    assert_eq!(stopped.get(), 3);
+}
+
 fn requested_epoch() -> Result<u64> {
     match std::env::var("TAIRA_PARLIAMENT_CAMPAIGN_PROFILE").as_deref() {
         Ok("t2") | Err(std::env::VarError::NotPresent) => Ok(8),
@@ -647,6 +692,9 @@ fn campaign_with<const N: usize>(
     eprintln!("N14_GENESIS citizens={N} validators=4");
     let (release, daemon, source_manifest) = deployment::build(&network)?;
     eprintln!("N14_DAEMONS ordinary_and_fixture=true");
+    let startup = CampaignShutdown(Some(|| {
+        runtime.block_on(network.shutdown());
+    }));
     let dkg = seat_electorate(
         &network,
         &runtime,
@@ -656,6 +704,7 @@ fn campaign_with<const N: usize>(
         &escrow,
     )?;
     let predecessor = advance_from_genesis(&network, &daemon, &source_manifest, cut)?;
+    startup.hand_off();
     Ok(Fixture {
         predecessor,
         network,

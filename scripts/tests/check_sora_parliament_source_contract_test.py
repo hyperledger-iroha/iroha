@@ -318,6 +318,8 @@ def test_queue_signed_proposal_gas_admission_prefix_preserves_literal_spaces() -
 @pytest.mark.parametrize("original,replacement,message", (
     ("Self::refused(Error::ProvedExecutionUnavailable, checked)", "Self::refused(Error::Full, checked)",
      "signed proposal gas admission prefix changed"),
+    ("Self::refused(Error::AddressBoundExecutionRequired, checked)", "Self::refused(Error::Full, checked)",
+     "signed proposal gas admission prefix changed"),
     ("Self::refused(Error::RuntimeRejected(rejection), checked)", "Self::refused(Error::Full, checked)",
      "signed proposal gas admission prefix changed"),
     ("state_access.check_private_settlement_carrier(transaction)", "Ok::<(), Error>(())",
