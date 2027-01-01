@@ -147468,11 +147468,11 @@
     },
     "/v1/sumeragi/xmss/{first}/{last}": {
       "get": {
-        "description": "Select an inclusive range of 1 to 256 committed heights with 2 <= first <= last <= 2147483648. The node returns a precomputed proof for this exact range. A read never starts proof generation. Clients must reconstruct the statement from authenticated finality data and verify the proof independently.",
+        "description": "Returns the completed FASTPQ-XMSS proof for the exact inclusive interval of committed block heights. The interval must contain between 1 and 256 heights. A request never triggers proof generation.",
         "operationId": "sumeragiXmssProof",
         "parameters": [
           {
-            "description": "First block height, inclusive. Genesis has no proof.",
+            "description": "First block height, inclusive.",
             "in": "path",
             "name": "first",
             "required": true,
@@ -147484,7 +147484,7 @@
             }
           },
           {
-            "description": "Last block height, inclusive. At most 255 greater than first.",
+            "description": "Final block height, from first through first + 255 inclusive.",
             "in": "path",
             "name": "last",
             "required": true,
@@ -147508,10 +147508,10 @@
                 }
               }
             },
-            "description": "The complete stored proof for the requested interval.",
+            "description": "Archived proof bytes for the requested interval.",
             "headers": {
               "Cache-Control": {
-                "description": "Responses must not be stored.",
+                "description": "Prevents storage of the response.",
                 "required": true,
                 "schema": {
                   "const": "no-store",
@@ -147533,9 +147533,14 @@
                   "format": "binary",
                   "type": "string"
                 }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
-            "description": "The height selectors do not form a valid interval of at most 256 commits."
+            "description": "A height is invalid or the requested interval is reversed or too long."
           },
           "403": {
             "content": {
@@ -147552,7 +147557,7 @@
                 }
               }
             },
-            "description": "The configured Torii API token policy rejected the request."
+            "description": "Torii requires an API token and could not authenticate the request."
           },
           "404": {
             "content": {
@@ -147569,10 +147574,11 @@
                 }
               }
             },
-            "description": "No completed proof is available for this exact interval on the local node.",
+            "description": "No completed proof is available for this interval, or the last height exceeds the committed tip (xmss_proof_unavailable).",
             "headers": {
-              "x-iroha-reject-code": {
-                "description": "The requested proof is unavailable.",
+              "X-Iroha-Reject-Code": {
+                "description": "The requested interval has no available proof.",
+                "required": true,
                 "schema": {
                   "const": "xmss_proof_unavailable",
                   "type": "string"
@@ -147595,7 +147601,7 @@
                 }
               }
             },
-            "description": "The node refused rate, query or proof egress admission."
+            "description": "The request exceeds query admission, rate or proof egress limits."
           },
           "500": {
             "content": {
@@ -147612,7 +147618,24 @@
                 }
               }
             },
-            "description": "The archive reader failed."
+            "description": "The archive reader failed or the proof exceeds the configured response limit."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The authenticated root scope is unavailable."
           }
         },
         "security": [
@@ -147621,7 +147644,7 @@
             "IrohaApiToken": []
           }
         ],
-        "summary": "Read an archived FASTPQ-XMSS proof for an interval of committed votes.",
+        "summary": "Fetch a precomputed XMSS proof for a committed block interval.",
         "tags": [
           "Sumeragi"
         ],

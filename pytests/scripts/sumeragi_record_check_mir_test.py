@@ -47,6 +47,14 @@ def test_regenerates_checked_program(gate, mir):
     assert gate.generate(mir) == gate.OUTPUT.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("count", [0, 2])
+def test_pair_commit_must_check_the_saved_record_exactly_once(gate, mir, count):
+    header = r"^fn signing::<impl at crates/iroha_sumeragi/src/pq/hybrid/signing\.rs:[^\n>]+>::pair_commit\("
+    call = "        _23 = SafetyRecord::check_consistency(copy _2) -> [return: bb12, unwind continue];\n"
+    with pytest.raises(gate.Unsupported, match="callers of SafetyRecord::check_consistency"):
+        gate.callers(change(mir, header, call, call * count))
+
+
 def test_check_flag_accepts_and_rejects(gate, mir, tmp_path, monkeypatch):
     source = tmp_path / "reducer.mir"
     source.write_text(mir, encoding="utf-8")

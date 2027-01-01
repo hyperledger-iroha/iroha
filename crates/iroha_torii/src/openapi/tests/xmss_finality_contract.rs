@@ -38,7 +38,7 @@ fn xmss_archive_documents_exact_selectors_and_binary_response() {
     let binary = &content["application/octet-stream"]["schema"];
     let responses = operation_responses(operation);
     let cache = &responses["200"]["headers"]["Cache-Control"];
-    let missing = &responses["404"]["headers"]["x-iroha-reject-code"];
+    let missing = &responses["404"]["headers"]["X-Iroha-Reject-Code"];
     scalar_contracts! {
         binary.get("type") => Text("string");
         binary.get("format") => Text("binary");
@@ -46,9 +46,10 @@ fn xmss_archive_documents_exact_selectors_and_binary_response() {
         binary.get("maxLength") => Unsigned(u64::try_from(xmss::MAX_PROOF_BYTES).unwrap());
         cache.get("required") => Flag(true);
         cache["schema"].get("const") => Text("no-store");
+        missing.get("required") => Flag(true);
         missing["schema"].get("const") => Text("xmss_proof_unavailable");
     }
-    for status in ["400", "403", "404", "429", "500"] {
+    for status in ["400", "403", "404", "429", "500", "503"] {
         assert_eq!(
             operation_response_schema_ref(operation, status, route.path()),
             "#/components/schemas/ErrorEnvelope"
