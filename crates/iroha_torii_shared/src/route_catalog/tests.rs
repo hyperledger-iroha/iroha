@@ -2756,8 +2756,12 @@ mod tests {
         }
     }
     #[test]
-    fn anonymous_ballot_proof_admission_is_one_unauthenticated_http_post_mutation() {
-        // The ballot route is the admitted shape, and the only route that claims it.
+    fn anonymous_ballot_proof_admission_is_limited_to_ballot_posts() {
+        let poll = runtime_governance::GOV_APPLICATION_POLL_SUBMIT;
+        assert_eq!(poll.path(), "/v1/gov/anonymous-ballots/polls");
+        assert_eq!(poll.authentication(), AuthenticationPolicy::Unauthenticated);
+        assert_eq!(poll.method(), HttpMethod::Post);
+        validate_catalog(&[poll]).expect("application ballot submission");
         let submit = runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT;
         assert_eq!(
             submit.stable_route_id(),
@@ -2780,10 +2784,18 @@ mod tests {
                 .filter(|route| route.admission() == AdmissionPolicy::AnonymousBallotProof)
                 .map(|route| route.stable_route_id())
                 .collect::<Vec<_>>(),
-            ["governance.anonymous_ballot.submit"]
+            [
+                "governance.anonymous_ballot.submit",
+                "governance.application_poll.submit"
+            ]
         );
-        // The family's two reads are ordinary public read-only projections of whole records.
+        // Poll evidence has no single-receipt query.
         for (read, id, path) in [
+            (
+                runtime_governance::GOV_APPLICATION_POLL_PAGE,
+                "governance.application_poll.page",
+                "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
+            ),
             (
                 runtime_governance::GOV_ANONYMOUS_BALLOT_BOARD_READ,
                 "governance.anonymous_ballot.board.read",

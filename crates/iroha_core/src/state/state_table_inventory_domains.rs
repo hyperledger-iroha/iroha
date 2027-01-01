@@ -63,7 +63,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Record,
         reason: "Application poll session and ballot scope identifiers bind a single descriptor and its sealed public roster.",
-        literals: &[r"iroha.app.poll.v1", r"uranai.taira.sealed.v1"],
+        literals: &[
+            r"iroha.app.poll.result.v1",
+            r"iroha.app.poll.v1",
+            r"uranai.taira.sealed.v1",
+        ],
     },
     OtherDomains {
         usage: Use::Name,

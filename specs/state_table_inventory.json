@@ -650,6 +650,7 @@
       {"literal":"iroha-zk-x509-stark-p256-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}},
       {"literal":"iroha.account.signing_key.set.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_core/src/runtime/ironwood/parliament.rs":1,"crates/iroha_data_model/src/isi/account_signing_key.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.account.signing_key.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
+      {"literal":"iroha.app.poll.result.v1","owner":"use:record","sources":{"crates/iroha_core/src/governance/application_poll/history.rs":1}},
       {"literal":"iroha.app.poll.v1","owner":"use:record","sources":{"crates/iroha_core/src/governance/application_poll.rs":1}},
       {"literal":"iroha.asset.escrow.read_scope.initialize.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/asset_escrow_scope.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.asset.fi.context.assert.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/asset_fi_context.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
@@ -724,6 +725,7 @@
       {"literal":"iroha.global-threshold-beacon.runtime-share-import.v1\\0","owner":"use:seed","sources":{"crates/iroha_core/src/beacon.rs":1}},
       {"literal":"iroha.governance.application_polls.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.governance.application_polls_mldsa.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
+      {"literal":"iroha.governance.application_polls_mldsa_threshold.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.governance.attempt.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.certificate.id.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.citizen_referendum.create.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/ironwood/parliament.rs":1,"crates/iroha_data_model/src/isi/citizen_referendum.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
@@ -1983,6 +1985,7 @@
         "sc/application_poll_v1/"
       ]},
       {"use":"record","reason":"Application poll session and ballot scope identifiers bind a single descriptor and its sealed public roster.","literals":[
+        "iroha.app.poll.result.v1",
         "iroha.app.poll.v1",
         "uranai.taira.sealed.v1"
       ]},
@@ -1996,6 +1999,7 @@
       {"use":"name","reason":"Native module names for the NPoS election, Inrou watermark, application poll and staking commission additions.","literals":[
         "iroha.governance.application_polls.v1",
         "iroha.governance.application_polls_mldsa.v1",
+        "iroha.governance.application_polls_mldsa_threshold.v1",
         "iroha.npos.election.v1",
         "iroha.soracloud.inrou_watermarks.v1",
         "iroha.staking.commission.v1"
