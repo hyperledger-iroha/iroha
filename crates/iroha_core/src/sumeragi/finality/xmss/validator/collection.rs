@@ -79,11 +79,20 @@ impl Collector {
         let network = roster.network_id();
         if keys.get(seat) != Some(&signer.credential())
             || signer.state.network.is_some_and(|n| n != network)
-            || (signer.state.last > 0 && signer.state.signature.is_empty())
         {
             return Err(invalid());
         }
         let archive = PrivateDirectory::open_or_create(root.join("xmss-shares-v1"))?;
+        // A reserved leaf can be completed only through authenticated replay,
+        // and only if no publication escaped from that incomplete operation.
+        if signer.state.last > 0
+            && signer.state.signature.is_empty()
+            && archive
+                .read_optional(name(network, signer.state.last)?, PACKET_LIMIT)?
+                .is_some()
+        {
+            return Err(invalid());
+        }
         // A rolled-back record beside a newer durable share must never sign.
         if valid_range(signer.state.last.max(1) + 1, signer.state.last.max(1) + 1)
             && archive
@@ -108,6 +117,10 @@ impl Collector {
             publish: false,
             end: false,
         })
+    }
+
+    pub(crate) fn pending_proof(&self) -> bool {
+        self.publish
     }
 
     pub(crate) fn wanted(&self) -> Option<u64> {

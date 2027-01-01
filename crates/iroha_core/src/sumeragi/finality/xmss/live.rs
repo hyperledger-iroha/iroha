@@ -28,6 +28,19 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+// A prover panic is a provider error. Never suppress consensus supervision.
+// Restrict Rayon to one physical worker so nested parallel sections run inside
+// the same thread-local panic boundary, independent of the global Rayon pool.
+fn prove_isolated<T: Send>(operation: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .thread_name(|_| "xmss-prover".into())
+        .build()
+        .map_err(io::Error::other)?;
+    pool.install(|| iroha_panic_hook::catch_unwind_suppressed(operation))
+        .map_err(|_| io::Error::other("XMSS provider stopped"))?
+}
+
 fn post(net: &IrohaNetwork, peer: &PeerId, bytes: Arc<Vec<u8>>) {
     net.post(iroha_p2p::Post {
         peer_id: peer.clone(),
@@ -150,7 +163,9 @@ impl Worker {
         if !ready() {
             return Ok(());
         }
-        self.collector.flush(&self.root)?;
+        if self.collector.pending_proof() {
+            prove_isolated(|| self.collector.flush(&self.root))?;
+        }
         let Some(height) = self.collector.wanted() else {
             return Ok(());
         };
@@ -223,16 +238,19 @@ pub fn start(
                 if state.committed_height() == 0 {
                     continue;
                 }
-                let result = tokio::task::block_in_place(|| -> io::Result<()> {
-                    if active.is_none() {
-                        active = Worker::open(&state, &identity, issuer_dir.as_deref())?;
-                    }
-                    if let Some(worker) = &mut active {
-                        worker.tick(&state, &network, &mut rx, &ready)?;
-                    } else {
-                        disabled = true;
-                    }
-                    Ok(())
+                let result = tokio::task::block_in_place(|| {
+                    iroha_panic_hook::catch_unwind_suppressed(|| -> io::Result<()> {
+                        if active.is_none() {
+                            active = Worker::open(&state, &identity, issuer_dir.as_deref())?;
+                        }
+                        if let Some(worker) = &mut active {
+                            worker.tick(&state, &network, &mut rx, &ready)?;
+                        } else {
+                            disabled = true;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|_| io::Error::other("XMSS service stopped"))?
                 });
                 if let Err(err) = result {
                     if err.kind() == io::ErrorKind::WouldBlock {
@@ -251,4 +269,22 @@ pub fn start(
         OnShutdown::Wait(Duration::from_secs(30)),
     );
     (tx, child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_panic_does_not_reach_validator_shutdown() {
+        assert!(!iroha_panic_hook::is_suppressed());
+        let result = prove_isolated(|| -> io::Result<()> {
+            assert!(iroha_panic_hook::is_suppressed());
+            assert_eq!(rayon::current_num_threads(), 1);
+            panic!("injected prover failure");
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+        assert!(!iroha_panic_hook::is_suppressed());
+        assert!(prove_isolated(|| Ok(iroha_panic_hook::is_suppressed())).unwrap());
+    }
 }
