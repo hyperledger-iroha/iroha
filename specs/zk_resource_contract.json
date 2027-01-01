@@ -18888,6 +18888,16 @@
         ]
       },
       {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "reason": "The offline safety record inspector in crates/iroha_core/src/sumeragi/records.rs checks file lengths against iroha_sumeragi::safety::MAX_RECORD_BYTES. The import scan also finds the identically named configuration constant for the largest canonical ILS1 issuer record. The configuration parser uses it to size the issuer’s local store. It sets no limit on safety records, transactions or blocks.",
+        "symbols": [
+          "MAX_RECORD_BYTES"
+        ],
+        "exprs": {
+          "MAX_RECORD_BYTES": "3_310"
+        }
+      },
+      {
         "path": "crates/iroha_sumeragi/src/pq.rs",
         "reason": "A hybrid consensus roster admits at most 31 validators and bounds each ML-DSA public key at 1,952 bytes. These checks constrain authority construction. The transport committee limit is recorded separately as transport.max_committee_size. Section 11 of specs/sumeragi_pq_finality.md describes the frame capacity required for signatures from a hybrid roster.",
         "symbols": [
@@ -31988,6 +31998,28 @@
         ],
         "exprs": {
           "SAMPLES": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_sccp/src/solana/record.rs",
+        "reason": "Fixed layout of the Solana program's event records: HEAD is the shared magic, route and time, BURN adds the message id, and MAX_RECORD_BYTES is that head plus the longest transfer payload, whose limit MAX_PAYLOAD_BYTES is listed separately. Every other record has one exact length. These widths describe accounts written on another chain; proof bytes and verifier work keep their own admission limits. The import scan follows MAX_RECORD_BYTES by name from the offline Sumeragi safety record inspector.",
+        "symbols": [
+          "HEAD",
+          "BURN",
+          "MAX_RECORD_BYTES"
+        ],
+        "exprs": {
+          "HEAD": "8 + 32 + 8",
+          "BURN": "HEAD + 32",
+          "MAX_RECORD_BYTES": "BURN + crate::v1::constants::MAX_PAYLOAD_BYTES"
+        },
+        "term_of": {
+          "HEAD": [
+            "crates/iroha_sccp/src/solana/record.rs: BURN"
+          ],
+          "BURN": [
+            "crates/iroha_sccp/src/solana/record.rs: MAX_RECORD_BYTES"
+          ]
         }
       },
       {

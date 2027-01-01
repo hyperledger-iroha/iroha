@@ -129,12 +129,31 @@ def agreed_history(journals: list[list[str]]) -> list[str]:
     return longest
 
 
-def check_probes(config: dict, replay: dict, safety: dict, tip: int) -> dict:
-    """Accept one validator only on the three candidate reports the qualification demands."""
-    require(config.get("status") == "ready", "the configuration check has no signed genesis")
+def check_replay(replay: dict, tip: int):
+    """Require every block of the stopped store to reproduce its certified result."""
     require(replay.get("outcome") == "matched" and replay.get("tip_height") == tip
             and replay.get("replayed_to") == tip and replay.get("divergence") is None
             and replay.get("missing_height") is None, "the replay did not match through the tip")
+
+
+def early_replay_start(replay: dict, tip: int, stderr: bytes) -> dict:
+    """Sumeragi §16.6 requires signed-genesis replay without certified complete State."""
+    check_replay(replay, tip)
+    start = replay["start"]
+    if start["source"] == "snapshot":
+        require(0 < start["height"] < tip, "the earlier image did not exercise suffix replay")
+    else:
+        reason = (b"check-replay: no usable snapshot (A snapshot without certified complete-State authority "
+                  b"requires original signed-genesis and certified-history execution); replaying from signed genesis")
+        require(start == {"source": "genesis", "height": 0} and reason in stderr.splitlines(),
+                "the earlier snapshot was skipped without the native complete-State refusal")
+    return start
+
+
+def check_probes(config: dict, replay: dict, safety: dict, tip: int) -> dict:
+    """Accept one validator only on the three candidate reports the qualification demands."""
+    require(config.get("status") == "ready", "the configuration check has no signed genesis")
+    check_replay(replay, tip)
     height, records = safety.get("root_height"), safety.get("records")
     require(type(height) is int and height > 0 and type(records) is int and records > 0,
             "the global safety record is not readable")
@@ -635,19 +654,21 @@ class Network:
                 self.report(release, peer, ["--check-config", "--json"], name=name),
                 self.report(release, peer, ["--check-replay"], name=name),
                 self.report(release, peer, ["--check-safety-record", "--check-config"], name=name), len(journal)))
-        # A graceful stop leaves a snapshot at the tip, which would hide the older blocks. So also
-        # replay from the former release's earlier snapshots, and once from genesis.
+        # Exercise the earlier image even when the tip snapshot required original execution.
         for peer in PEERS:
-            early = self.report(release, peer, ["--check-replay"], name=f"{name}-early",
-                                snapshots=self.run / "early" / f"peer{peer}")
-            require(early["outcome"] == "matched" and early["start"]["source"] == "snapshot"
-                    and early["start"]["height"] < early["tip_height"],
-                    "the candidate did not continue from the earlier snapshot of the former release")
-            rows[peer]["early_start"] = early["start"]
+            snapshots = self.run / "early" / f"peer{peer}"
+            require((snapshots / "current").is_file(), f"peer {peer} lost its earlier snapshot")
+            result = self.probe(release, peer, ["--check-replay"], name=f"{name}-early", snapshots=snapshots)
+            require(result.returncode == 0, f"earlier image replay refused peer {peer}, see logs")
+            rows[peer]["early_start"] = early_replay_start(json.loads(result.stdout), rows[peer]["tip_height"],
+                                                          result.stderr)
+        require(len({row["early_start"]["source"] for row in rows}) == 1,
+                "validators disagreed on the earlier snapshot's authority")
         empty = self.run / "tmp" / f"no-snapshot-{name}"
         empty.mkdir()
         full = self.report(release, 0, ["--check-replay"], snapshots=empty, name=name + "-genesis")
-        require(full["outcome"] == "matched" and full["start"]["source"] == "genesis",
+        check_replay(full, rows[0]["tip_height"])
+        require(full["start"] == {"source": "genesis", "height": 0},
                 "the candidate did not replay the history from genesis")
         require(changes(before, manifest(self.root)) == [], "an offline check changed a store")
         require(len({row["network_id"] for row in rows}) == 1, "the validators name different networks")
@@ -733,6 +754,9 @@ def update(args, net: Network, evidence: Evidence, former: Release, candidate: R
         before = agreed_history(net.journals())
         with evidence.step(f"{name}: three candidate checks on the copies") as row:
             row["validators"] = net.three_checks(candidate, name)
+            if row["validators"][0]["early_start"]["source"] == "genesis":
+                evidence.leave_open(f"The {name} image required signed-genesis replay on all four validators. "
+                                    "Restoration from a certified keyed State was not exercised.")
             row["lane_record"] = any(v["records"] > 1 for v in row["validators"])
             if not row["lane_record"]:
                 evidence.leave_open(f"The {name} image holds no lane record, so only global records were read.")

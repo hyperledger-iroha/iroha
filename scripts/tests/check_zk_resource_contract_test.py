@@ -5373,29 +5373,30 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert holders[key][0]["exprs"][key[1]] == expr, key
         assert excluded_terms[key] == part_of, key
         assert holders[key][1].startswith(reason), key
-    # Retiring the safety-record conversion removed the name-only import of
-    # MAX_RECORD_BYTES. Check the Solana layout in its own scope instead.
+    # The safety record inspector compares the Sumeragi limit. The conservative
+    # import scan also reaches the same name in configuration and Solana.
+    for path, expr in (
+        ("crates/iroha_sumeragi/src/safety.rs", "1 << 20"),
+        ("crates/iroha_config/src/parameters/defaults.rs", "3_310"),
+        ("crates/iroha_sccp/src/solana/record.rs", "BURN + crate::v1::constants::MAX_PAYLOAD_BYTES"),
+    ):
+        assert "MAX_RECORD_BYTES" in imported[path]
+        assert holders[path, "MAX_RECORD_BYTES"][0]["exprs"]["MAX_RECORD_BYTES"] == expr
+    # A Solana event record has a fixed layout: a burn extends the shared head, and the
+    # largest record extends the burn.
     solana = "crates/iroha_sccp/src/solana/record.rs"
-    assert solana not in imported
-    assert solana not in terms
-    source = CHECKER["_read"](ROOT, solana, "test")
-    for symbol, expected in {
-        "HEAD": "8 + 32 + 8",
-        "BURN": "HEAD + 32",
-        "MAX_RECORD_BYTES": "BURN + crate::v1::constants::MAX_PAYLOAD_BYTES",
-    }.items():
-        owner = {"path": solana, "kind": "const", "symbol": symbol}
-        assert CHECKER["extract_expression"](source, owner, "test") == expected, symbol
-    event_scope = {"path": solana, "kind": "const", "comparisons": True}
-    event_terms = CHECKER["limit_terms"](ROOT, [event_scope])
-    assert event_terms[solana]["HEAD"] == [f"{solana}: BURN"]
-    # The decoder also compares the length directly against BURN.
-    assert "BURN" in CHECKER["compared_symbols"](ROOT, [event_scope])[solana]
-    assert "BURN" not in event_terms[solana]
+    events = {
+        (solana, "HEAD"): ("8 + 32 + 8", "BURN"),
+        (solana, "BURN"): ("HEAD + 32", "MAX_RECORD_BYTES"),
+    }
+    for key, (expr, user) in events.items():
+        assert holders[key][0]["exprs"][key[1]] == expr, key
+        assert excluded_terms[key] == [f"{solana}: {user}"], key
+        assert holders[key][1].startswith("Fixed layout of the Solana program's event records"), key
     # Every other term retains the general term classification.
     dedicated = {
         geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload,
-        *por_terms, *signatures, *geometry,
+        *por_terms, *signatures, *geometry, *events,
     }
     for key in excluded_terms:
         if key[0] == keys:
