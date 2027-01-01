@@ -4,7 +4,9 @@ use guidance::{
     ClearingPolicyV1, CostPurposeV1, PaidApplicationV1, PaidBatchV1, PaidCostV1, PriorityV1,
 };
 
-fn batch(m: &mut MandateV1) -> (CommitmentV1, PaidBatchV1) {
+mod availability;
+
+pub(super) fn batch(m: &mut MandateV1) -> (CommitmentV1, PaidBatchV1) {
     let policy = ClearingPolicyV1 {
         deadline: 10,
         expires_at: 30,

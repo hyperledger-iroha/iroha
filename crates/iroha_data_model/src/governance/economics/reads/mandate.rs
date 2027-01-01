@@ -1,5 +1,6 @@
 //! One origination mandate, including servicing performed after a handoff.
 use super::*;
+use crate::governance::economics::guidance::MAX_PAID_APPLICATIONS;
 
 /// Application outcomes. Each filed order is either live or in exactly one
 /// final category. A failed transaction never counts as a filed application.
@@ -30,6 +31,21 @@ pub struct ApplicationOutcomesV1 {
     pub recovered: u64,
 }
 
+/// One certified paid-cost intake. Each application receives exactly one
+/// zero or positive fill. A partial award counts as one positive fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::ClearingOutcomesV1")]
+pub struct ClearingOutcomesV1 {
+    /// Committed height of the auditor's seal.
+    pub sealed_at: u64,
+    /// Exclusive expiry height of awards under the original terms.
+    pub expires_at: u64,
+    /// Excluded or unfunded applications in the certified intake.
+    pub zero_fill: u64,
+    /// Applications with a positive award, including any since filed.
+    pub positive: u64,
+}
+
 /// Public amounts for orders originating under a single set of immutable terms.
 /// Shared administration, reserved payouts and civic funds are excluded. A successor never
 /// inherits another mandate's reported originations or replenishes its limits.
@@ -52,6 +68,9 @@ pub struct MandateSummaryV1 {
     pub totals: TotalsV1,
     /// Counts without participants, business identities, offers or explanations.
     pub outcomes: ApplicationOutcomesV1,
+    /// Present only after a paid-cost seal. Each filed order uses one positive
+    /// award even if the order later lapses or the producer declines.
+    pub clearing: Option<ClearingOutcomesV1>,
 }
 
 impl MandateSummaryV1 {
@@ -69,6 +88,7 @@ impl MandateSummaryV1 {
             currency: m.currency.clone(),
             totals: TotalsV1::default(),
             outcomes: ApplicationOutcomesV1::default(),
+            clearing: None,
         };
         row.validate()?;
         Ok(row)
@@ -83,6 +103,22 @@ impl MandateSummaryV1 {
         let a = self.outcomes;
         let t = self.totals;
         let n = u128::from;
+        if let Some(c) = self.clearing {
+            // Even a fully excluded intake has at least one application.
+            // A positive award must leave time to close quotes and select.
+            let applications = n(c.zero_fill) + n(c.positive);
+            if c.sealed_at <= 1
+                || c.expires_at <= c.sealed_at
+                || (c.positive > 0 && c.expires_at - c.sealed_at <= 2)
+                || !(1..=MAX_PAID_APPLICATIONS as u128).contains(&applications)
+                || a.filed > c.positive
+                || a.upfront_only != 0
+                || t.junior_undrawn != 0
+                || t.junior_released != 0
+            {
+                return Err(RefusalV1::Evidence);
+            }
+        }
         let accounted = [
             a.live,
             a.refused,
@@ -159,6 +195,19 @@ pub struct MandateReadV1 {
 }
 
 impl MandateReadV1 {
+    /// Count positive awards that expired without a filed order. Absent until
+    /// the observed height reaches the exclusive expiry, or without a seal.
+    /// No timer transaction or successor mandate can rewrite this count.
+    #[must_use]
+    pub fn unfiled_at_expiry(&self) -> Option<u64> {
+        let row = self.summary.as_ref()?;
+        let clearing = row.clearing?;
+        if self.height < clearing.expires_at {
+            return None;
+        }
+        clearing.positive.checked_sub(row.outcomes.filed)
+    }
+
     /// Bind the observed balances to the requested terms.
     ///
     /// # Errors
@@ -170,7 +219,7 @@ impl MandateReadV1 {
         summary: Option<MandateSummaryV1>,
     ) -> Result<Self, RefusalV1> {
         if let Some(row) = &summary {
-            if row.mandate != mandate {
+            if row.mandate != mandate || row.clearing.is_some_and(|c| c.sealed_at > height) {
                 return Err(RefusalV1::Evidence);
             }
             row.validate()?;
@@ -189,6 +238,59 @@ mod tests {
     use super::*;
     use crate::governance::economics::{frame, sample_mandate};
     use iroha_crypto::{Hash, HashOf};
+
+    #[test]
+    fn g03_sealed_intake_counts_only_committed_filings_at_exclusive_expiry() {
+        let network =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([72; 32])));
+        let mut m = sample_mandate();
+        m.rules.priority = [45; 32];
+        let id = m.id().unwrap();
+        let mut row = MandateSummaryV1::new(&m).unwrap();
+        let project = |height, summary| MandateReadV1::project(network, height, id, Some(summary));
+        assert_eq!(project(40, row.clone()).unwrap().unfiled_at_expiry(), None);
+        let seal = ClearingOutcomesV1 {
+            sealed_at: 11,
+            expires_at: 30,
+            zero_fill: 1,
+            positive: 2,
+        };
+        row.clearing = Some(seal);
+        row.outcomes.filed = 1;
+        row.outcomes.withdrawn = 1;
+        assert_eq!(project(10, row.clone()), Err(RefusalV1::Evidence));
+        for (height, expected) in [(11, None), (29, None), (30, Some(1)), (31, Some(1))] {
+            let view = project(height, row.clone()).unwrap();
+            let decoded = read_frame::<MandateReadV1>(&frame(&view).unwrap()).unwrap();
+            assert_eq!(decoded, view);
+            assert_eq!(decoded.unfiled_at_expiry(), expected);
+        }
+        for (sealed_at, expires_at, zero_fill, positive) in [
+            (1, 30, 1, 2),         // no earlier application cutoff
+            (11, 11, 1, 2),        // expired at seal
+            (11, 13, 1, 2),        // no selection window
+            (11, 30, 0, 0),        // empty intake
+            (11, 30, 1, 0),        // no award for the filed order
+            (11, 30, u64::MAX, 2), // wrapped count
+            (11, 30, MAX_PAID_APPLICATIONS as u64, 1),
+        ] {
+            row.clearing = Some(ClearingOutcomesV1 {
+                sealed_at,
+                expires_at,
+                zero_fill,
+                positive,
+            });
+            assert_eq!(project(30, row.clone()), Err(RefusalV1::Evidence));
+        }
+        row.outcomes = ApplicationOutcomesV1::default();
+        row.clearing = Some(ClearingOutcomesV1 {
+            sealed_at: 29,
+            expires_at: 30,
+            zero_fill: MAX_PAID_APPLICATIONS as u64,
+            positive: 0,
+        });
+        assert_eq!(project(30, row).unwrap().unfiled_at_expiry(), Some(0));
+    }
 
     #[test]
     fn original_orders_exclude_facility_payout_reserves() {

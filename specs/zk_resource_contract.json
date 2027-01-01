@@ -37480,6 +37480,50 @@
           ]
         },
         {
+          "reason": "A positive plant award needs at least three heights from quote close to maturity. The earliest draw deadline is one height after quote close, and expiry and commissioning need two more heights. This tests the financing calendar independently of transaction and proof limits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs",
+              "sites": {
+                "mandate.limits.term_blocks < 3": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A positive award allows filing at the seal height, quote close one height later and reservation at the second height after sealing. The batch expires exclusively, so it must remain open beyond that second height. This checks the reported award calendar and sets no processing budget.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads/mandate.rs",
+              "sites": {
+                "c.expires_at - c.sealed_at <= 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The original mandate permits reservation through its inclusive review height. A positive award needs that height to reach at least the second height after sealing so a producer can file, close quotations and reserve. This binds the award to the mandate calendar independently of block or proof capacity.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs",
+              "sites": {
+                "m.review.saturating_sub(c.sealed_at) < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The appeal reviewer may certify plant service or attest external cancellation after a wait measured from the last claim deadline. The wait is half the interval to maturity, rounded up to at least one height. This calendar rule sets no transaction or proof limit.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
+              "sites": {
+                "remaining.div_ceil(2).max(1)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
           "files": [
             {

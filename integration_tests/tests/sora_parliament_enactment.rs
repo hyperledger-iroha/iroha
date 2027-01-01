@@ -288,7 +288,9 @@ pub async fn assert_economic_release_refused(
     operation: &iroha_data_model::governance::economics::OperationV1,
     prior: u64,
 ) -> Result<u64> {
-    use iroha_data_model::isi::producer_finance::ExecuteEconomicOperationV1;
+    use iroha_data_model::{
+        governance::economics::RefusalV1, isi::producer_finance::ExecuteEconomicOperationV1,
+    };
     let client = network.client();
     let height = prior
         .checked_add(EXECUTION_CARRIER_BLOCKS)
@@ -352,26 +354,59 @@ pub async fn assert_economic_release_refused(
         assert_eq!(current_height(&peer_client).await?, height);
         let (_, tip) = finality::certified_block(network, &peer_client, height).await?;
         assert_eq!(tip.context_id(), control.context_id());
+        // Use one signed viewer for all seven routes at this control height.
+        // The business ID also probes the empty petition docket at a known key.
         let facility = operation.facility;
+        let business = operation.business;
+        let mandate = operation.mandate;
         let id = operation.operation;
         let observer = peer_client.client().clone();
-        let head =
-            read_on_dedicated_thread(move || observer.get_economic_facility(facility)).await?;
+        let reads = read_on_dedicated_thread(move || {
+            Ok((
+                observer.get_economic_facility(facility)?,
+                observer.get_economic_mandate(mandate)?,
+                observer.get_economic_receipt(id)?,
+                observer.get_economic_order(business)?,
+                observer.get_economic_petition(facility, business)?,
+                observer.get_economic_participation(facility)?,
+                observer.get_own_economic_participation(facility)?,
+            ))
+        });
+        let (head, origin, receipt, order, petition, participation, own) =
+            tokio::time::timeout(OPERATION_TIMEOUT, reads).await??;
+        assert_eq!(head.network, network.network_id());
+        assert_eq!(head.height, height);
+        assert_eq!(head.facility, facility);
         assert_eq!(&head.account, peer_client.client().account());
+        assert_eq!(&head.account, transaction.authority());
         assert_eq!(head.claimable, 0);
-        let observer = peer_client.client().clone();
-        let mandate = operation.mandate;
-        let origin =
-            read_on_dedicated_thread(move || observer.get_economic_mandate(mandate)).await?;
         assert_eq!(origin.network, head.network);
         assert_eq!(origin.height, height);
+        assert_eq!(origin.mandate, mandate);
         assert!(origin.summary.is_none());
-        let observer = peer_client.client().clone();
-        let receipt = read_on_dedicated_thread(move || observer.get_economic_receipt(id)).await?;
-        assert_eq!(head.height, height);
+        assert_eq!(receipt.network, head.network);
         assert_eq!(receipt.height, height);
-        assert_eq!(head.network, receipt.network);
+        assert_eq!(receipt.operation, id);
         assert!(head.head.is_none() && receipt.receipt.is_none());
+        assert_eq!(order.network, head.network);
+        assert_eq!(order.height, height);
+        assert_eq!(order.order, business);
+        assert!(order.status.is_none());
+        assert_eq!(petition.network, head.network);
+        assert_eq!(petition.height, height);
+        assert_eq!(petition.facility, facility);
+        assert_eq!(petition.case, business);
+        assert!(petition.docket.is_none());
+        assert_eq!(participation.network, head.network);
+        assert_eq!(participation.height, height);
+        assert_eq!(participation.facility, facility);
+        assert!(participation.report.is_none());
+        assert_eq!(participation.refusal, Some(RefusalV1::Closed));
+        assert_eq!(own.network, head.network);
+        assert_eq!(own.height, height);
+        assert_eq!(own.facility, facility);
+        assert_eq!(own.account, head.account);
+        assert!(own.assignment.is_none());
         std::fs::write(evidence.join(format!("refusal-{index}.nrt")), body)?;
     }
     Ok(height)

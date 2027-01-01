@@ -210,6 +210,17 @@ impl PaidBatchV1 {
             if fill > row.requested {
                 return Err(RefusalV1::Limit);
             }
+            // At the earliest, quotes close at height + 1 and the draw
+            // deadline is height + 2. A plant also needs two more heights
+            // before maturity. Zero allocations create no such obligation.
+            if fill > 0 && row.priority == PriorityV1::Plant {
+                if mandate.limits.term_blocks < 3 {
+                    return Err(RefusalV1::InvalidTerms);
+                }
+                if height.checked_add(4).is_none_or(|due| due == u64::MAX) {
+                    return Err(RefusalV1::Expired);
+                }
+            }
             remaining = remaining.checked_sub(fill).ok_or(RefusalV1::Limit)?;
             fills.insert(row.order, fill);
         }

@@ -28,10 +28,16 @@ fn amounts(g: &Value, key: &str) -> Vec<u64> {
     norito::json::from_value(g[key].clone()).unwrap()
 }
 
+enum LedgerRecord {
+    Step(Vec<u8>, Vec<u8>),
+    Advance(Vec<u8>),
+}
+
 struct Ledger {
     world: crate::state::World,
     replay: journal::Replay,
     mandates: BTreeMap<Id, MandateV1>,
+    records: Vec<LedgerRecord>,
     balances: BTreeMap<AccountId, u64>,
     initial: u64,
     held: u64,
@@ -47,6 +53,7 @@ impl Ledger {
             world: crate::state::World::default(),
             replay: journal::Replay::new(m, m.starts - 1).unwrap(),
             mandates: BTreeMap::from([(m.id().unwrap(), m.clone())]),
+            records: Vec::new(),
             initial: balances.values().sum(),
             balances,
             held: 0,
@@ -65,6 +72,46 @@ impl Ledger {
     fn advance(&mut self, next: &MandateV1, auth: &AuthorizationV1) -> Result<()> {
         self.replay.advance(next, auth)?;
         assert!(self.mandates.insert(next.id()?, next.clone()).is_none());
+        self.records.push(LedgerRecord::Advance(frame(auth)?));
+        self.check();
+        Ok(())
+    }
+
+    // Replay from the grant without borrowing any live loan or book. A hostile
+    // restart changes just the signer on the last entry and retains the receipt.
+    fn restart(&mut self, last_signer: Option<u8>) -> Result<()> {
+        let first = self.mandates.values().find(|m| m.sequence == 1).unwrap();
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(first.root)),
+        );
+        let mut replay = journal::Replay::new(first, first.starts - 1)?;
+        for (index, record) in self.records.iter().enumerate() {
+            match record {
+                LedgerRecord::Advance(bytes) => {
+                    let auth: AuthorizationV1 = read_frame(bytes)?;
+                    replay.advance(&self.mandates[&auth.mandate], &auth)?;
+                }
+                LedgerRecord::Step(bytes, result) => {
+                    let mut entry: Entry = read_frame(bytes)?;
+                    if index + 1 == self.records.len()
+                        && let Some(who) = last_signer
+                    {
+                        entry.signer = actor(who);
+                    }
+                    replay.verify(
+                        &self.world.view(),
+                        &network,
+                        &self.mandates[&entry.request.mandate],
+                        &entry,
+                        &read_frame(result)?,
+                    )?;
+                }
+            }
+        }
+        assert_eq!(replay.loans, self.replay.loans);
+        assert_eq!(replay.origins, self.replay.origins);
+        assert_eq!(replay.book, self.replay.book);
+        self.replay = replay;
         self.check();
         Ok(())
     }
@@ -148,11 +195,21 @@ impl Ledger {
             cash,
             observation: None,
         };
-        let entry: Entry = read_frame(&frame(&entry)?)?;
+        let bytes = frame(&entry)?;
+        let entry: Entry = read_frame(&bytes)?;
         self.replay
             .verify(&self.world.view(), &network, &m, &entry, &receipt)?;
+        self.records
+            .push(LedgerRecord::Step(bytes, frame(&receipt)?));
         assert_eq!(next, self.replay.book);
         assert_eq!(order.as_ref(), self.replay.loans.get(&id));
+        // Keep signed reads available at every successful commissioning
+        // revision, including partially cancelled and overdue orders.
+        if let Some(loan) = order.as_ref().filter(|l| l.stage == StageV1::Commissioning) {
+            let stored = Some(loan.status(m.facility, height).unwrap());
+            let observed = reads::OrderReadV1::project(network, height, id, stored).unwrap();
+            assert_eq!(observed.status, stored);
+        }
         for leg in entry.cash {
             match leg {
                 Cash::Lock(n) => {

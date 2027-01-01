@@ -66,6 +66,30 @@ GUIDANCE = (
 )
 
 
+# Enum tags are raw u32s under CURRENT. The stage carries no fields.
+# The offset agreement has no foreign party. Each consent covers the
+# original reviewer and last exclusive custodian height.
+OFFSET = codec.tuple_adapter(U32, fields(U64, U64))
+REVIEW_TERMS = fields(
+    ID, ID, ID, U64, ID, ID, ID, U64, ID, ID, ID, codec.option(ID), U32, OFFSET,
+)
+PLANT = (
+    ("commission", "ActionV1", codec.tuple_adapter(U32, fields(ID)), (31, (bytes([79]) * 32,))),
+    ("commissioning", "StageV1", U32, 9),
+    ("review_terms", "guidance::SettlementTermsV1", REVIEW_TERMS, (
+        bytes([230])*32, bytes([231])*32, bytes([232])*32, 20,
+        bytes([246])*32, bytes([244])*32, bytes([233])*32, 24,
+        bytes([245])*32, bytes([242])*32, bytes([243])*32, None, 0, (2, (12_000, 200)),
+    )),
+)
+
+
+def wire_flags(name):
+    # CURRENT advertises compact lengths only if a prefix was emitted.
+    # StageV1 is a bare u32. The other examples all have framed fields.
+    return 0 if name == "StageV1" else header.COMPACT_LEN
+
+
 def digest(frame):
     value = bytearray(hashlib.blake2b(frame, digest_size=32).digest())
     value[-1] |= 1
@@ -77,9 +101,9 @@ class ParliamentWire(unittest.TestCase):
         data = (FIXTURES / f"parliament_{case}_v1.nrt").read_bytes()
         schema = SchemaDescriptor.type_name(SCHEMA + name)
         frame, _ = header.NoritoHeader.decode(data, expected_schema_hash=schema.hash_bytes())
-        self.assertEqual(frame.flags, header.COMPACT_LEN)
+        self.assertEqual(frame.flags, wire_flags(name))
         decoded = codec.decode(data, adapter, schema=schema, layout=header.WireLayout.CURRENT)
-        self.assertEqual(codec.encode(decoded, schema, adapter, flags=header.COMPACT_LEN), data)
+        self.assertEqual(codec.encode(decoded, schema, adapter, flags=wire_flags(name)), data)
         for position in (6, 28, 39, len(data) - 1):
             corrupted = bytearray(data)
             corrupted[position] ^= 1
@@ -89,6 +113,12 @@ class ParliamentWire(unittest.TestCase):
 
     def test_guidance_terms_and_close(self):
         for case, name, adapter, expected in GUIDANCE:
+            with self.subTest(case=case):
+                actual, _ = self.read(case, name, adapter)
+                self.assertEqual(actual, expected)
+
+    def test_plant_action_and_waiting_stage(self):
+        for case, name, adapter, expected in PLANT:
             with self.subTest(case=case):
                 actual, _ = self.read(case, name, adapter)
                 self.assertEqual(actual, expected)
@@ -144,10 +174,11 @@ class ParliamentWire(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--write-guidance"]:
-        for case, name, adapter, values in GUIDANCE:
+    if sys.argv[1:] in (["--write-guidance"], ["--write-plant"]):
+        examples = PLANT if sys.argv[1] == "--write-plant" else GUIDANCE
+        for case, name, adapter, values in examples:
             wire = codec.encode(values, SchemaDescriptor.type_name(SCHEMA + name),
-                                adapter, flags=header.COMPACT_LEN)
+                                adapter, flags=wire_flags(name))
             (FIXTURES / f"parliament_{case}_v1.nrt").write_bytes(wire)
     else:
         unittest.main()

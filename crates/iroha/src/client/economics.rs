@@ -1,6 +1,7 @@
 //! Signed economic reads and unsigned application and civic drafts for SORA Parliament.
 
 mod attempt;
+mod commissioning;
 mod materials;
 mod reconciliation;
 
@@ -489,8 +490,8 @@ impl Client {
         Ok(view)
     }
 
-    /// Read only orders originating under the exact mandate digest. Later
-    /// servicing and recoveries remain attributed to that original mandate.
+    /// Read the sealed intake and orders originating under the exact mandate
+    /// digest. Later servicing and recoveries stay with the original mandate.
     ///
     /// # Errors
     /// Refuses failed transport, noncanonical records, inconsistent balances
@@ -1412,7 +1413,9 @@ mod tests {
 
     #[test]
     fn mandate_read_requires_the_original_source_and_conserved_applications() {
-        use iroha_data_model::governance::economics::reads::MandateSummaryV1;
+        use iroha_data_model::governance::economics::reads::{
+            ClearingOutcomesV1, MandateSummaryV1,
+        };
         let client = client_with_base_url(base_url());
         let terms: MandateV1 = read_frame(include_bytes!(
             "../../../../fixtures/governance/parliament_funded_v1.nrt"
@@ -1458,6 +1461,20 @@ mod tests {
         });
         result.unwrap();
         assert_eq!(read(&view).unwrap(), view);
+        let mut sealed = view.clone();
+        sealed.summary.as_mut().unwrap().clearing = Some(ClearingOutcomesV1 {
+            sealed_at: 11,
+            expires_at: 50,
+            zero_fill: 2,
+            positive: 4,
+        });
+        assert_eq!(read(&sealed).unwrap().unfiled_at_expiry(), Some(1));
+        sealed.height = 10;
+        assert!(read(&sealed).is_err());
+        sealed.height = 50;
+        let intake = sealed.summary.as_mut().unwrap().clearing.as_mut().unwrap();
+        intake.positive = 2;
+        assert!(read(&sealed).is_err());
         for i in 0..4 {
             let mut changed = view.clone();
             let row = changed.summary.as_mut().unwrap();

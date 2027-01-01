@@ -278,7 +278,7 @@ pub fn order_status(
         return Err(R::Evidence);
     }
     let terms = mandate(world, loan.c.mandate)?.ok_or(R::Evidence)?;
-    loan.validate(&terms)?;
+    loan.validate_at(&terms, height)?;
     loan.status(terms.facility, height).map(Some)
 }
 
@@ -465,6 +465,7 @@ fn completion(action: &ActionV1) -> bool {
         | Repay(_)
         | PayFee
         | WaiveFee(_)
+        | Commission(_)
         | ClaimReserved(_)
         | Workout(_)
         | WriteOff(_)
@@ -768,6 +769,12 @@ fn prepare(
             },
             |id| world.economic_records.get(&key("title", id)).is_some(),
         )?;
+        let ledger = read_transaction(world, "origin", op.mandate)?.ok_or(R::Evidence)?;
+        let updated = origin::seal(ledger, &m, op.mandate, b.clearing_outcomes(height)?)?;
+        writes.push((
+            key("origin", op.mandate),
+            encode_transaction(world, &updated)?,
+        ));
         writes.push((k, encode_transaction(world, &op.operation)?));
     }
     if let Observe(x) = &op.action {
@@ -821,6 +828,7 @@ fn prepare(
         }
         writes.push((key("order", op.business), encode_transaction(world, &loan)?));
     }
+    journal::stage_availability(world, op, b.entries, &mut writes)?;
     let entry = Entry {
         active,
         signer: signer.clone(),
