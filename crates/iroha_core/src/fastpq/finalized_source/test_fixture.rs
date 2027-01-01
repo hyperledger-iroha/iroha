@@ -12,6 +12,15 @@ pub fn original_source(
     balance: Quantity,
     amounts: &[u32],
 ) -> (CertifiedTestChain, FinalizedFastpqSource) {
+    original_source_with_batch_size(balance, amounts, 1)
+}
+
+/// Sign each chunk as one complete entry in the certified native source.
+pub(crate) fn original_source_with_batch_size(
+    balance: Quantity,
+    amounts: &[u32],
+    batch_size: usize,
+) -> (CertifiedTestChain, FinalizedFastpqSource) {
     let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
     let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
     let definition_id =
@@ -41,15 +50,14 @@ pub fn original_source(
     );
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
     let created_ms = chain.committed(1).block_time_ms();
-    let transactions = amounts
-        .iter()
-        .copied()
-        .map(|amount| {
-            chain.sign(
-                &ALICE_KEYPAIR,
-                [Transfer::asset_quantity(source.clone(), amount, BOB_ID.clone()).into()],
-                created_ms,
-            )
+    let batches = amounts.chunks(batch_size);
+    let count = batches.len();
+    let transactions = batches
+        .map(|batch| {
+            let transfers = batch.iter().map(|&amount| {
+                Transfer::asset_quantity(source.clone(), amount, BOB_ID.clone()).into()
+            });
+            chain.sign(&ALICE_KEYPAIR, transfers, created_ms)
         })
         .collect();
     let proposal = chain.proposal(None, transactions);
@@ -60,7 +68,6 @@ pub fn original_source(
     // Only observation escapes before publication; the protected wire never clones
     // into a job and both unpublished and prepared states refuse the real handoff.
     assert!(pending.take_finalized_fastpq_source().is_err());
-    let count = amounts.len();
     pending
         .inspect(move |execution| {
             assert!(execution.block.as_ref().failed_outputs().next().is_none());

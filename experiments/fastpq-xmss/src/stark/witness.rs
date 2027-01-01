@@ -15,7 +15,7 @@ use super::{
     ADDERS, CARRIES, LOCAL,
     public::{Statement, Tree, Vote},
 };
-use crate::fixture::Batch;
+use crate::schedule::Batch;
 
 type State = [u64; STATE_LANES];
 const LEAF: usize = 1 + V * (CHAIN_LEN - 1) - TARGET_SUM;

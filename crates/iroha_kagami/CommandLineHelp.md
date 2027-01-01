@@ -845,7 +845,7 @@ Generate a Sora network bundle without starting validators
   Default value: `1337`
 * `-o`, `--out-dir <DIR>` — Output directory for configs/genesis/scripts
 * `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Leave unset to use the one-second default cadence
-* `--runtime-foundation <FOUNDATION>` — Found the network on one compiled runtime addition instead of the plain baseline. Inrou guests run on the plain baseline
+* `--runtime-foundation <FOUNDATION>` — Select a compiled runtime foundation for a custom network. Taira selects its public foundation automatically. Inrou guests run on the plain baseline
 
   Possible values:
   - `private-swap`:
@@ -960,7 +960,7 @@ Sign the genesis block
 
 Generate a genesis configuration and standard-output in JSON format
 
-**Usage:** `kagami genesis generate [OPTIONS] --ivm-dir <PATH> --genesis-public-key <MULTI_HASH> --allowed-signing <ALGO> [COMMAND]`
+**Usage:** `kagami genesis generate [OPTIONS] --ivm-dir <PATH> --genesis-public-key <MULTI_HASH> [COMMAND]`
 
 ###### **Subcommands:**
 
@@ -993,7 +993,7 @@ Generate a genesis configuration and standard-output in JSON format
   - `citizen-referenda`:
     The baseline and public referenda that citizens create
 
-* `--allowed-signing <ALGO>` — Explicit ordinary signing/controller algorithms in ascending canonical tag order. Repeat this flag for every selected member; duplicates and omissions are not filled in
+* `--allowed-signing <ALGO>` — Public Nexus and Taira select all signing algorithms. Other chains require an explicit list in ascending canonical tag order, one flag per member
 
 
 

@@ -575,6 +575,30 @@ fn hybrid_qc_requires_both_halves_at_the_authenticated_height() {
         let qc = world.commit_qc(&seats);
         let list = world.qc_list(&qc, &seats);
         let digest = verifier.verify_qc(&qc, &list).unwrap();
+        let checked = verifier.verify_commit(&qc, &list).unwrap();
+        assert_eq!(checked.native_digest(), digest);
+        assert!(std::ptr::eq(checked.sccp_qc(), &qc));
+        let (message, mask) = checked.attestation_input();
+        assert_eq!(message, qc.preimage());
+        assert_eq!(message.len(), 165);
+        assert_eq!(mask, seats.iter().fold(0, |m, i| m | (1u32 << i)));
+        assert!(
+            verifier
+                .verify_commit(&qc, &PqSignatures::default())
+                .is_err()
+        );
+        let mut wrong_bls = qc.clone();
+        wrong_bls.agg_sig.0[0] ^= 1;
+        assert!(verifier.verify_commit(&wrong_bls, &list).is_err());
+        let prepare = world
+            .validators
+            .qc(VoteKind::Prepare, &I, 5, 1, &h(2), &h(3), &seats);
+        let prepare_list = world.qc_list(&prepare, &seats);
+        assert!(verifier.verify_qc(&prepare, &prepare_list).is_ok());
+        assert!(matches!(
+            verifier.verify_commit(&prepare, &prepare_list),
+            Err(HybridError::NotCommit)
+        ));
         let mut frame = preimage::qc_digest_preimage(&qc);
         list.put_digest_suffix(&mut frame);
         assert_eq!(digest, crate::crypto::Crypto::hash(&crypto, &frame));

@@ -472,6 +472,7 @@ fn compose_network_genesis(
     let genesis_account_id = AccountId::new(genesis_public_key.clone());
     let gas_account_id = localnet_gas_account_id(genesis_public_key);
     let mut genesis = generate_raw_genesis(
+        None,
         genesis_public_key,
         consensus_mode,
         chain_id,

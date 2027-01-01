@@ -41,6 +41,7 @@ mod hybrid;
 pub use hybrid::HybridSigner;
 pub use hybrid::{
     HybridCrypto, HybridError, HybridProposalAuthority, HybridProposalEvidence, HybridVerifier,
+    VerifiedHybridCommit,
 };
 
 use core::fmt;

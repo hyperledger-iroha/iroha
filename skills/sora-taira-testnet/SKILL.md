@@ -37,7 +37,11 @@ files or committed documentation.
 
 For an explicitly authorized rollout use [`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira)
 on the provisioned controller. It retains a compatible ledger and stops on
-incompatibility. New genesis for an occupied network requires the separate
+incompatibility. Every invocation, including a repeat, runs the installed
+`iroha taira verify-public` over the pinned origin and creates new on-chain
+test activity. Use `iroha taira doctor` for read-only diagnostics.
+The reset coordinator still owns its own signed write canary. New genesis
+for an occupied network requires the separate
 [full-state cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
 Keep prior transactions under their original identity. Never treat an
 incompatibility report as authority to reset.
@@ -300,8 +304,8 @@ target/release/iroha \
 ```
 
 The `mcp_discovery` check validates native stateless `server/discover`. The
-doctor is an independently invoked diagnostic; deployment completion uses the
-actual validator cohort, retained state and readiness.
+doctor is an independently invoked diagnostic. Deployment completion checks the
+validator cohort, retained state, readiness and paid ordinary-user transactions.
 
 Both doctor scopes also require the exact operator-signature challenge from
 `/v1/runtime/release` and `/v1/runtime/upgrades`. These are protected operator

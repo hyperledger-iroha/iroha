@@ -545,8 +545,50 @@ def installation(network_id, ports, renderer_sha256):
     return {"action": "adopt", "deployment": base, **evidence}
 
 
+def validate_public_receipt(report, network_id, algorithms):
+    """Bind the native Applied receipts to every algorithm the validators admit."""
+    guest.need(isinstance(algorithms, list) and algorithms and all(isinstance(a, str) and a for a in algorithms)
+               and len(set(algorithms)) == len(algorithms), "missing or repeated public signing algorithms")
+    guest.need(isinstance(report, dict) and report.get("network_id") == network_id and report.get("account"),
+               "public verification used the wrong network or omitted its account")
+    token, contract = report.get("token"), report.get("contract")
+    guest.need(isinstance(token, dict) and token.get("definition")
+               and type(token.get("registration_height")) is int and token["registration_height"] > 0
+               and isinstance(token.get("transfers"), dict) and set(token["transfers"]) == set(algorithms),
+               "incomplete token, SCCP or signing evidence")
+    guest.need(isinstance(contract, dict) and contract.get("address") and type(contract.get("read")) is int
+               and contract["read"] > 0, "missing contract state readback")
+    hashes = [*token["transfers"].values(), token.get("create"), token.get("mint"), token.get("sccp"),
+              contract.get("deploy"), contract.get("call")]
+    guest.need(all(isinstance(h, str) and h.strip() for h in hashes) and len(set(hashes)) == len(hashes),
+               "missing or reused public transaction hash")
+
+
+def verify_public(cli, network_id):
+    """Use the verified Linux CLI without a client file, signing key, or inherited credentials."""
+    algorithms = None
+    for i, role in enumerate(ROLES):
+        caps = guest.public_get(i, "/v1/accounts/capabilities")
+        names = caps.get("allowed_signing")
+        guest.need(caps.get("network_id") == network_id and caps.get("network_prefix") == 369
+                   and isinstance(names, list) and names and all(isinstance(a, str) and a for a in names)
+                   and (algorithms is None or sorted(algorithms) == sorted(names)),
+                   f"public account policy differs on {role}")
+        algorithms = names
+    # stderr goes to the controller's private verify.stderr, including the failed operation.
+    # Never retry a write after an ambiguous reply. A new run uses entirely new accounts.
+    child = subprocess.run([str(cli), "taira", "verify-public", "--network-id", network_id,
+                            "--public-root", guest.public_origin(network_id)],
+                           cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           env=guest.ENV, timeout=900, check=True)
+    guest.need(len(child.stdout) <= 65_536, "public verification receipt exceeds bound")
+    report = json.loads(child.stdout)
+    validate_public_receipt(report, network_id, algorithms)
+    return {"algorithms": algorithms, "public_nexus": report}
+
+
 def verify_running(network_id, ports, renderer_sha256, commit, digests):
-    """Prove a repeat deployment is already current, including its companion programs."""
+    """Verify every installed program, the running cohort and the public user experience."""
     request = {"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}
     with guest.deployment_locks(request):
         observed = installation(network_id, ports, renderer_sha256)
@@ -581,7 +623,8 @@ def verify_running(network_id, ports, renderer_sha256, commit, digests):
             guest.public_identity(i, expected_commit=commit, minimum_height=deployment["replay_floor"])
             guest.public_probe(i, "/readyz")
             guest.need(state == guest.systemd(unit), f"{role} changed during verification")
-        return {"commit": commit, "network_id": network_id, "verified": True}
+        public = verify_public(directories[0] / "iroha", network_id)
+        return {"commit": commit, "network_id": network_id, "verified": True, **public}
 
 
 def inspect_host(network_id, ports, renderer_sha256, commit):

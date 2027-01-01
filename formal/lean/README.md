@@ -5830,16 +5830,17 @@ The projection omits events, permission epochs, cache invalidations and the per-
 counters of account admission. The lifecycle cases explicitly identify the indexes they observe.
 
 The account metadata vectors use a root with application polls inactive. In
-`MetadataAccountSet`, an active root routes `app_poll_register_v1` to self-enrollment and
+`MetadataPoll`, an active root routes `app_poll_register_v1` to self-enrollment and
 rejects it if the anonymous ballot service is missing or the poll owner cannot be resolved.
 The ML-DSA owner requires a single, directly signed self-write and an eligible consensus
-schedule. The `application_owner` theorem proves that a successful registration under this
+schedule. The `mark_used_once` theorem proves that a successful registration under this
 owner consumes the transaction-local authorization. A refusal returns no successor state.
 The model checks the registration window, capacity and seat uniqueness. Only the selected
 poll changes in persistent storage. Runtime selection, the executor's authorization for this
 exact instruction, schedule eligibility, typed decoding, digests and encoding are inputs.
-The `poll_registration_once` and `poll_registration_owner` theorems in
-`Witness/RegistryAccountSet.lean` exercise replay and both owners' admission rules.
+The `one_seat` theorem rules out repeat enrollment for the same session. The witnesses
+in `Witness/RegistryAccountSet.lean` exercise both owners' admission rules, including
+refusals for an unresolved owner, a missing executor mark or an ineligible schedule.
 
 The Lean witnesses and focused Rust tests also exercise two cases outside these vector worlds.
 

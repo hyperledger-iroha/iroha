@@ -11,6 +11,11 @@ default-run = "fastpq-xmss"
 [[bin]]
 name = "xmss-stark"
 path = "src/prove.rs"
+required-features = ["prover"]
+
+[features]
+default = ["prover"]
+prover = []
 
 [workspace]
 

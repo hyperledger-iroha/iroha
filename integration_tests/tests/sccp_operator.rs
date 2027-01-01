@@ -1,6 +1,6 @@
 //! SCCP test-network operator on four production validator processes (`specs/sccp.md` §4.14.8).
 //!
-//! Signed genesis seats the operator with the SCCP founding selection, exactly as
+//! Signed genesis seats the operator with the public Taira founding selection, exactly as
 //! `iroha taira seat-parliament --sccp-operator-public-key` does. The operator then brings a TON
 //! testnet route as far as it can go without a light client while both launch gates stay closed,
 //! and an ordinary authorized proposer still cannot pass them. Two control networks omit one
@@ -125,7 +125,7 @@ fn builder(operator: &AccountId, genesis: Genesis) -> Result<NetworkBuilder> {
         });
     if genesis != Genesis::WithoutFoundation {
         network = network.with_genesis_instruction(SetParameter::new(Parameter::Custom(
-            iroha_core::runtime::catalog::sccp_solana_genesis_parameter_v1()?,
+            iroha_core::runtime::catalog::taira_genesis_parameter_v1()?,
         )));
     }
     if genesis == Genesis::WithoutOperator {

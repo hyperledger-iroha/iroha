@@ -1,8 +1,9 @@
 import Iroha.Isi.Witness.RegistryBase
-import Iroha.Isi.Registry.MetadataAccountSet
+import Iroha.Isi.Registry.MetadataPoll
 
-/-! An ordinary account metadata write and a governed poll registration. Both use the
-account itself as authority and leave the retail tables untouched. -/
+/-! Success witnesses of account metadata setting through the complete handler: an ordinary key
+written by the account itself, and the first enrollment of an application poll. The retail tables
+are inert on both paths and are given neutral values. -/
 
 namespace Iroha.Isi.Witness.Registry
 open Iroha Iroha.Isi.Registry.Metadata Iroha.Isi.Registry.Metadata.Retail
@@ -19,40 +20,50 @@ def retailTables : Tables :=
    fun _ => .absent, fun _ => .absent, fun _ => .absent, ⟨.absent, fun _ => .absent⟩,
    ⟨none, fun _ => false, fun _ => 0⟩⟩
 
-def retailAcctWorld : World Retail.State :=
-  ⟨aliceLedger, emptyAuthz, ⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables, ApplicationPoll.inactive⟩⟩
+/-- One session (7) that opens at 10 and closes at 20, requested with commitment 3. -/
+def pollCodec : Poll.Codec :=
+  ⟨some, fun v => if v == "ballot" then some ⟨7, 10, 20, 3⟩ else none, fun a => a.id, fun _ => true⟩
+
+def pollTables (enabled : Bool) : Poll.Tables :=
+  ⟨enabled, true, some false, false, false, 5, pollCodec, fun _ => .absent⟩
+
+def accountSetWorld (polls : Bool) : World Poll.State :=
+  ⟨aliceLedger, emptyAuthz, ⟨⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables⟩, pollTables polls⟩⟩
 
 theorem set_account_key_succeeds :
-    (Retail.exec alice alice "memo" "\"new\"").succeeds retailAcctWorld = true := by decide +kernel
+    (Poll.exec alice alice "memo" "\"new\"").succeeds (accountSetWorld true) = true := by decide +kernel
+
+theorem poll_enrollment_succeeds :
+    (Poll.exec alice alice Poll.enrollKey "ballot").succeeds (accountSetWorld true) = true := by
+  decide +kernel
+
+/-- The ML-DSA owner on an ML-DSA schedule, with or without the executor's mark. -/
+def strictPollWorld (direct : Bool) : World Poll.State :=
+  let w := accountSetWorld true
+  {w with fam := {w.fam with polls := {w.fam.polls with strict := some true, schedule := true, direct}}}
+
+theorem strict_poll_enrollment_succeeds :
+    (Poll.exec alice alice Poll.enrollKey "ballot").succeeds (strictPollWorld true) = true := by
+  decide +kernel
+
+/-- A nested call has no mark, so the strict owner refuses what the ordinary owner accepts. -/
+theorem strict_poll_refuses_without_mark :
+    (Poll.exec alice alice Poll.enrollKey "ballot").succeeds (strictPollWorld false) = false := by
+  decide +kernel
+
+/-- Neither an unresolved owner nor an ineligible schedule accepts even a marked enrollment. -/
+theorem poll_owner_and_schedule_required :
+    let w := strictPollWorld true
+    let register := Poll.exec alice alice Poll.enrollKey "ballot"
+    register.succeeds {w with fam := {w.fam with polls := {w.fam.polls with strict := none}}} = false ∧
+    register.succeeds {w with fam := {w.fam with polls := {w.fam.polls with schedule := false}}} = false := by
+  decide +kernel
+
+/-- Without the poll addition the same key is ordinary metadata, for any value. -/
+theorem poll_key_is_metadata_without_addition :
+    (Poll.exec alice alice Poll.enrollKey "\"new\"").succeeds (accountSetWorld false) = true := by
+  decide +kernel
 
 witness "iroha.set_key_value" / "Account" := set_account_key_succeeds
-
-/-- One decoded registration with opening time 1, closing time 2 and commitment 1.
-The codec projects its session digest to 7. -/
-private def registration : String :=
-  "\"" ++ String.ofList (List.replicate 128 '0') ++ "00000000000000010000000000000002" ++
-    String.ofList (List.replicate 255 '0') ++ "1\""
-
-private def pollWorld (owner : Option Bool) (direct eligible : Bool) : World Retail.State :=
-  {retailAcctWorld with fam := {retailAcctWorld.fam with polls :=
-    ⟨true, true, owner, direct, eligible, fun v => if v == registration then some ⟨7, 1, 2, 1⟩ else none,
-     (·.id), fun _ => true, fun _ => .absent⟩}}
-
-/-- A first registration succeeds and replay of the same registration fails. -/
-theorem poll_registration_once :
-    let register := Retail.exec alice alice ApplicationPoll.enrollment registration
-    let ordinary := pollWorld (some false) false false
-    register.succeeds ordinary = true ∧ (register *> register).succeeds ordinary = false := by
-  decide +kernel
-
-/-- With the same valid registration, only a direct write under an eligible schedule
-passes the ML-DSA policy. A failed owner lookup never falls back to the ordinary owner. -/
-theorem poll_registration_owner :
-    let register := Retail.exec alice alice ApplicationPoll.enrollment registration
-    register.succeeds (pollWorld none true true) = false ∧
-    register.succeeds (pollWorld (some true) false true) = false ∧
-    register.succeeds (pollWorld (some true) true false) = false ∧
-    register.succeeds (pollWorld (some true) true true) = true := by
-  decide +kernel
 
 end Iroha.Isi.Witness.Registry

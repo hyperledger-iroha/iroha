@@ -58,6 +58,7 @@ def Distinct (release : List Recipe) : Prop :=
 reliability and 4 for citizen referenda. The combined recipe reuses symbols 2 and 4.
 Symbol 10 represents Solana's verifier, a hook that no instruction binds. The two recipes with it
 contain the owners of the recipe without it.
+Symbol 11 denotes paid SCCP token registration on the public Taira foundation.
 Symbol 5 represents the candidate registration binding for nomination-weighted elections.
 Symbol 6 represents the validator registration binding for commission-only terms.
 Symbols 7 and 8 are the lifecycle and native AMX implementations after projection onto
@@ -73,6 +74,7 @@ def recipes : List Recipe :=
    ⟨"runtime_citizen_referenda_foundation_v1", 4, [4]⟩,
    ⟨"runtime_sccp_citizen_referenda_foundation_v1", 5, [2, 4]⟩,
    ⟨"runtime_sccp_solana_citizen_referenda_foundation_v1", 11, [2, 10, 4]⟩,
+   ⟨"runtime_taira_public_foundation_v1", 12, [2, 10, 4, 11]⟩,
    ⟨"runtime_npos_election_foundation_v1", 6, [5]⟩,
    ⟨"runtime_commission_only_foundation_v1", 7, [6]⟩,
    ⟨"runtime_axt_source_receipts_foundation_v1", 8, [7, 8]⟩,
@@ -267,6 +269,16 @@ theorem solana_root :
         ["runtime_sccp_solana_foundation_v1"] ∧
       (recipes.filter (owns recipes 0 later)).map Recipe.name =
         ["runtime_sccp_foundation_v1"] := by decide
+
+/-- A public Taira genesis owns the combined marker. Activating the same token
+registration instruction on an older root preserves that root's original marker. -/
+theorem public_taira_root :
+    let signed : Root := ⟨false, fun i => [2, 10, 4, 11].contains i, []⟩
+    let adopted := adopt ⟨false, fun i => [2, 10, 4].contains i, []⟩ ⟨11, 12, [11]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_taira_public_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 adopted)).map Recipe.name =
+        ["runtime_sccp_solana_citizen_referenda_foundation_v1"] := by decide
 
 /-- Why `Founded.lineage` is needed. After a change set that returns the root to its founding
 selection, the rule finds no signed recipe any more, although no parameter changed. `apply` does not

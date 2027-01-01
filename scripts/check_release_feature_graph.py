@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "2edef856e7b8368d9f565aadb0c2311b79b335384f3c34075a344201fb766c5c"
+    "afcb6bfdadaecc7c11a0ddb99a1a28aed610486cb2f30a72cdb6db1780434386"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {

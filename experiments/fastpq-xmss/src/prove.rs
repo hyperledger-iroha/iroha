@@ -2,13 +2,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod fixture;
+use fixture as schedule;
+use iroha_sumeragi::types::quorum;
 mod stark;
 
 use std::{collections::BTreeSet, hint::black_box, time::Instant};
 
 use fixture::{Batch, MAX_QCS};
 use iroha_measurement::probe::ProcessSnapshot;
-use iroha_sumeragi::types::quorum;
 use lean_xmss::{LeanXmssSignature as Signature, SIG_SIZE};
 
 const SAMPLES: usize = 9;
