@@ -38,6 +38,7 @@ const RESUBSCRIBE_DELAY: Duration = Duration::from_millis(50);
 pub struct NetworkRelay {
     pub(crate) state: Arc<iroha_core::state::State>,
     pub(crate) pq_beacon: Option<live::Sender>,
+    pub(crate) xmss: Option<iroha_core::sumeragi::finality::xmss::Sender>,
     pub(crate) local_peer: PeerId,
     pub(crate) da_relay_period: Duration,
     pub(crate) tx_gossiper: TransactionGossiperHandle,
@@ -54,6 +55,7 @@ type IncomingDa = (Arc<Vec<u8>>, PeerMessageRetentionGuard);
 struct Shared {
     da_inbox: Option<mpsc::Sender<IncomingDa>>,
     pq_beacon: Option<live::Sender>,
+    xmss: Option<iroha_core::sumeragi::finality::xmss::Sender>,
     managed_launch: bool,
     tx_gossiper: TransactionGossiperHandle,
     peers_gossiper: PeersGossiperHandle,
@@ -88,6 +90,7 @@ impl NetworkRelay {
         let shared = Arc::new(Shared {
             da_inbox,
             pq_beacon: self.pq_beacon,
+            xmss: self.xmss,
             managed_launch,
             tx_gossiper: self.tx_gossiper,
             peers_gossiper: self.peers_gossiper,
@@ -324,6 +327,16 @@ impl Shared {
                 if let Some(inbox) = &self.da_inbox {
                     // Original transport credit follows the body through signature and disk work.
                     let _ = inbox.try_send((data, retention));
+                }
+            }
+            Xmss(bytes) => {
+                if !self.emergency_fast
+                    && let Some(inbox) = &self.xmss
+                    && peer.id() == retention.authenticated_via()
+                    && (1..=iroha_core::sumeragi::finality::xmss::MAX_PACKET_BYTES)
+                        .contains(&bytes.len())
+                {
+                    let _ = inbox.try_send((peer.id().clone(), bytes, retention));
                 }
             }
             PqBeacon(bytes) => {

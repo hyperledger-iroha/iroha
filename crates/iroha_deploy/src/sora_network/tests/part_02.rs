@@ -144,7 +144,7 @@ fn nexus_localnet_alias_lanes_bind_dataspaces_and_seed_validators() {
             registration.id == expected_id
                 && registration.record.id == expected_id
                 && registration.record.public_key == peer.public_key
-                && registration.record.pop.as_deref() == Some(peer.bls_pop.as_slice())
+                && registration.record.pop.as_deref() == Some(peer.consensus_pop.as_slice())
                 && registration.record.activation_height == 1
                 && registration.record.expiry_height.is_none()
                 && registration.record.status == ConsensusKeyStatus::Active
@@ -2125,8 +2125,8 @@ fn validator_bls_keys_use_private_entropy_unless_development_seed_is_explicit() 
     for (peer, repeated) in development.iter().zip(&repeat) {
         assert_eq!(peer.public_key, repeated.public_key);
         assert_eq!(peer.private_key, repeated.private_key);
-        assert_eq!(peer.bls_pop, repeated.bls_pop);
-        iroha_crypto::bls_normal_pop_verify(&peer.public_key, &peer.bls_pop).unwrap();
+        assert_eq!(peer.consensus_pop, repeated.consensus_pop);
+        iroha_crypto::bls_normal_pop_verify(&peer.public_key, &peer.consensus_pop).unwrap();
     }
     assert_ne!(development[0].public_key, development[1].public_key);
     let another = build_peers(4, Some(b"another-development-seed"), 8080, 1337).unwrap();
@@ -2152,7 +2152,7 @@ fn localnet_genesis_signing_rejects_incomplete_duplicate_and_invalid_pop_rosters
     let mut duplicate = peers
         .iter()
         .map(|peer| {
-            GenesisTopologyEntry::new(PeerId::new(peer.public_key.clone()), peer.bls_pop.clone())
+            GenesisTopologyEntry::new(PeerId::new(peer.public_key.clone()), peer.consensus_pop.clone())
         })
         .collect::<Vec<_>>();
     duplicate[1] = duplicate[0].clone();
@@ -2164,7 +2164,7 @@ fn localnet_genesis_signing_rejects_incomplete_duplicate_and_invalid_pop_rosters
         .build_raw()
         .unwrap();
     assert!(duplicate.build_and_sign(&key_pair).is_err());
-    peers[0].bls_pop[0] ^= 1;
+    peers[0].consensus_pop[0] ^= 1;
     let invalid_pop = append_peer_pop(raw, &peers).unwrap();
     assert!(invalid_pop.build_and_sign(&key_pair).is_err());
 }

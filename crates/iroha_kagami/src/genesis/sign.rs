@@ -1,4 +1,5 @@
 mod amx;
+mod xmss;
 use super::require_native_wire_protocol;
 use crate::{Outcome, RunArgs, genesis::reject_retired_public_chain_id, tui};
 use clap::Parser;
@@ -82,6 +83,9 @@ pub struct Args {
     /// Requires the durable history; use when reseating a previously signed network.
     #[clap(long, requires = "sccp_reset_history")]
     fresh_sccp_reset_nonce: bool,
+    /// Compact public JSON array of four {validator,xmss_key_hex} enrollment rows.
+    #[clap(long, value_name = "JSON")]
+    xmss_roster: Option<String>,
     /// Replace the expected-hash file only if it still contains this exact prior NetworkId.
     /// Requires all four output paths. The identity is published last as the bundle's commit
     /// marker; interrupted publication must be retried with the same prior identity.
@@ -1153,6 +1157,36 @@ impl<T: Write> RunArgs<T> for Args {
             topology_override.as_deref(),
             &self.peer_pops,
         )?;
+        let registration = if let Some(raw) = self.xmss_roster.as_deref() {
+            if !matches!(consensus_mode, SumeragiConsensusMode::Npos)
+                || genesis_key_pair.public_key().algorithm() != iroha_crypto::Algorithm::MlDsa
+            {
+                return Err(eyre!(
+                    "--xmss-roster requires NPoS and an ML-DSA-65 genesis key"
+                ));
+            }
+            let roster = xmss::Registration::parse(raw, collect_topology_peers(&prepared_genesis))
+                .map_err(|error| eyre!(error))?;
+            let parameter = roster.parameter().map_err(|error| eyre!(error))?;
+            if prepared_genesis
+                .effective_parameters()?
+                .custom()
+                .contains_key(parameter.id())
+            {
+                return Err(eyre!("genesis already contains an XMSS registration"));
+            }
+            let discriminant = prepared_genesis.chain_discriminant();
+            prepared_genesis = prepared_genesis
+                .into_builder()
+                .append_parameter(iroha_data_model::parameter::Parameter::Custom(parameter))
+                .build_raw()?
+                .with_chain_discriminant(discriminant)
+                .with_consensus_mode(consensus_mode)
+                .with_consensus_meta()?;
+            Some(roster)
+        } else {
+            None
+        };
         if self.fresh_sccp_reset_nonce {
             let history = self
                 .sccp_reset_history
@@ -1178,6 +1212,11 @@ impl<T: Write> RunArgs<T> for Args {
                 confidential_policy_hash,
                 self.creation_time_ms,
             )?;
+        if let Some(roster) = registration {
+            roster
+                .verify(&genesis_block.0)
+                .map_err(|error| eyre!(error))?;
+        }
         let bound_manifest_json = self
             .bound_manifest_out
             .as_ref()
@@ -2936,6 +2975,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 nexus_context_output: None,
                 sccp_reset_history: None,
                 fresh_sccp_reset_nonce: false,
+                xmss_roster: None,
                 replace_expected_hash: None,
                 topology: None,
                 peer_pops: Vec::new(),
@@ -2966,6 +3006,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -2992,6 +3033,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 nexus_context_output: None,
                 sccp_reset_history: None,
                 fresh_sccp_reset_nonce: false,
+                xmss_roster: None,
                 replace_expected_hash: None,
                 topology: None,
                 peer_pops: Vec::new(),
@@ -3025,6 +3067,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 nexus_context_output: None,
                 sccp_reset_history: None,
                 fresh_sccp_reset_nonce: false,
+                xmss_roster: None,
                 replace_expected_hash: None,
                 topology: None,
                 peer_pops: Vec::new(),
@@ -3065,6 +3108,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: vec!["pk=00".to_string()],
@@ -3097,6 +3141,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -3190,6 +3235,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(norito::json::to_json(&topology).expect("serialize topology override")),
             peer_pops,
@@ -3267,6 +3313,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some("not valid json".to_owned()),
             peer_pops: Vec::new(),
@@ -3299,6 +3346,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -3331,6 +3379,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -3365,6 +3414,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -3401,6 +3451,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -3428,6 +3479,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -3474,6 +3526,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -3526,6 +3579,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: Some(directory.join("nexus-amx-context.v1.bin")),
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: Some(prior),
             topology: None,
             peer_pops: Vec::new(),
@@ -3942,6 +3996,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -4114,6 +4169,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some("not valid json".to_owned()),
             peer_pops: Vec::new(),
@@ -4137,6 +4193,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -4169,6 +4226,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops: vec![peer_pops[0].clone()],
@@ -4228,6 +4286,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -4310,6 +4369,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: vec![],
@@ -4430,6 +4490,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: vec![],
@@ -4735,6 +4796,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -4962,6 +5024,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -5079,6 +5142,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -5230,6 +5294,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -5277,6 +5342,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -5308,6 +5374,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -5341,6 +5408,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -5384,6 +5452,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: Some(topology_json),
             peer_pops,
@@ -5450,6 +5519,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -5478,6 +5548,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -5613,6 +5684,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -5647,6 +5719,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             nexus_context_output: None,
             sccp_reset_history: None,
             fresh_sccp_reset_nonce: false,
+            xmss_roster: None,
             replace_expected_hash: None,
             topology: None,
             peer_pops: Vec::new(),

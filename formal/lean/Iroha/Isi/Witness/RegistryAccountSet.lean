@@ -25,7 +25,7 @@ def pollCodec : Poll.Codec :=
   ⟨some, fun v => if v == "ballot" then some ⟨7, 10, 20, 3⟩ else none, fun a => a.id, fun _ => true⟩
 
 def pollTables (enabled : Bool) : Poll.Tables :=
-  ⟨enabled, true, some false, false, false, 5, pollCodec, fun _ => .absent⟩
+  ⟨enabled, true, some false, false, none, none, 5, pollCodec, fun _ => .absent⟩
 
 def accountSetWorld (polls : Bool) : World Poll.State :=
   ⟨aliceLedger, emptyAuthz, ⟨⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables⟩, pollTables polls⟩⟩
@@ -37,10 +37,13 @@ theorem poll_enrollment_succeeds :
     (Poll.exec alice alice Poll.enrollKey "ballot").succeeds (accountSetWorld true) = true := by
   decide +kernel
 
-/-- The ML-DSA owner on an ML-DSA schedule, with or without the executor's mark. -/
+def pollEpoch : Poll.Epoch := ⟨true, true, .pqV1, [true, true, true, true]⟩
+
+/-- The standard ML-DSA owner on a PQ schedule, with or without the executor's mark. -/
 def strictPollWorld (direct : Bool) : World Poll.State :=
   let w := accountSetWorld true
-  {w with fam := {w.fam with polls := {w.fam.polls with strict := some true, schedule := true, direct}}}
+  {w with fam := {w.fam with polls := {w.fam.polls with
+    strict := some true, direct, threshold := some false, epoch := some pollEpoch}}}
 
 theorem strict_poll_enrollment_succeeds :
     (Poll.exec alice alice Poll.enrollKey "ballot").succeeds (strictPollWorld true) = true := by
@@ -56,7 +59,28 @@ theorem poll_owner_and_schedule_required :
     let w := strictPollWorld true
     let register := Poll.exec alice alice Poll.enrollKey "ballot"
     register.succeeds {w with fam := {w.fam with polls := {w.fam.polls with strict := none}}} = false ∧
-    register.succeeds {w with fam := {w.fam with polls := {w.fam.polls with schedule := false}}} = false := by
+    register.succeeds {w with fam := {w.fam with polls := {w.fam.polls with threshold := none}}} = false ∧
+    register.succeeds {w with fam := {w.fam with polls := {w.fam.polls with epoch := none}}} = false := by
+  decide +kernel
+
+/-- The threshold branch admits both threshold bindings and rejects a foreign epoch,
+permissioned mode, the PQ beacon, an empty committee or even one non-ML-DSA seat. -/
+theorem threshold_poll_admission :
+    let w := strictPollWorld true
+    let admits := fun (threshold : Bool) (epoch : Poll.Epoch) =>
+      (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
+        {w with fam := {w.fam with polls := {w.fam.polls with
+          threshold := some threshold, epoch := some epoch}}}
+    let boot := {pollEpoch with beacon := .bootstrap}
+    admits true boot = true ∧
+    admits true {boot with beacon := .installed} = true ∧
+    admits true {boot with sameNetwork := false} = false ∧
+    admits true {boot with npos := false} = false ∧
+    admits true pollEpoch = false ∧
+    admits true {boot with mldsa := []} = false ∧
+    admits true {boot with mldsa := [true, false, true, true]} = false ∧
+    admits false boot = false ∧
+    admits false {boot with npos := false} = true := by
   decide +kernel
 
 /-- Without the poll addition the same key is ordinary metadata, for any value. -/

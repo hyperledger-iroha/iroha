@@ -272,10 +272,7 @@ impl NativeFinalityFixture {
             parameters,
             keys.len(),
             None,
-            vec![
-                SetParameter::new(Parameter::Custom(pq_beacon_parameter_v1())).into(),
-                SetParameter::new(Parameter::Custom(xmss)).into(),
-            ],
+            vec![SetParameter::new(Parameter::Custom(xmss)).into()],
             genesis_time_ms,
             Algorithm::MlDsa,
             Algorithm::MlDsa,

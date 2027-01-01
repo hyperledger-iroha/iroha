@@ -40,6 +40,21 @@ pub fn append_profile(
     manifest: RawGenesisTransaction,
     reset_nonce: [u8; 32],
 ) -> Result<RawGenesisTransaction> {
+    ensure!(reset_nonce != [0; 32], "SCCP reset nonce must be nonzero");
+    with_profile_timing(manifest)?
+        .next_transaction()
+        .append_instruction(InitializeSccpV1 {
+            parameters: SccpParametersV1::taira_default(),
+            reset_nonce,
+        })
+        .build_raw()?
+        .with_consensus_meta()
+}
+
+/// Prepare the epoch schedule before the external SCCP keys are seated.
+pub(crate) fn with_profile_timing(
+    manifest: RawGenesisTransaction,
+) -> Result<iroha_genesis::GenesisBuilder> {
     ensure!(
         manifest.consensus_mode() == SumeragiConsensusMode::Npos,
         "SCCP genesis requires NPoS consensus"
@@ -52,7 +67,6 @@ pub fn append_profile(
         !is_enabled(&manifest),
         "SCCP genesis is already initialized"
     );
-    ensure!(reset_nonce != [0; 32], "SCCP reset nonce must be nonzero");
     let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
         manifest.chain_discriminant(),
     );
@@ -89,19 +103,12 @@ pub fn append_profile(
     );
     npos.epoch_length_blocks = NonZeroU64::new(epoch).expect("positive epoch floor");
     npos.validate().map_err(|error| eyre!(error))?;
-    manifest
+    Ok(manifest
         .into_builder()
         .append_parameter(Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
             npos.epoch_length_blocks,
         )))
-        .append_parameter(Parameter::Custom(npos.into_custom_parameter()))
-        .next_transaction()
-        .append_instruction(InitializeSccpV1 {
-            parameters: SccpParametersV1::taira_default(),
-            reset_nonce,
-        })
-        .build_raw()?
-        .with_consensus_meta()
+        .append_parameter(Parameter::Custom(npos.into_custom_parameter())))
 }
 
 /// Persist a reset nonce before returning it; the history must survive network resets.

@@ -84,11 +84,11 @@ impl GenesisXmssRosterV1 {
         keys: Vec<Key>,
     ) -> Result<Self, &'static str> {
         if epoch.mode != ConsensusMode::Npos
-            || epoch.authorization.beacon != BeaconEpochBindingV1::PqV1
+            || epoch.authorization.beacon != BeaconEpochBindingV1::Bootstrap
             || epoch.validator_algorithm().ok() != Some(Algorithm::MlDsa)
             || keys.len() != epoch.committee.len()
         {
-            return Err("XMSS requires the complete signed ML-DSA PqV1 committee");
+            return Err("XMSS requires the complete signed ML-DSA threshold committee");
         }
         Ok(Self {
             network: epoch.network_id,
@@ -113,7 +113,10 @@ impl GenesisXmssRosterV1 {
     pub fn for_epoch(&self, epoch: &ValidatorEpochContextV1) -> Option<&[Key]> {
         (epoch.network_id == self.network
             && epoch.mode == ConsensusMode::Npos
-            && epoch.authorization.beacon == BeaconEpochBindingV1::PqV1
+            && matches!(
+                epoch.authorization.beacon,
+                BeaconEpochBindingV1::Bootstrap | BeaconEpochBindingV1::Installed(_)
+            )
             && epoch
                 .committee
                 .iter()

@@ -17401,13 +17401,47 @@
         }
       },
       {
+        "reason": "XMSS share collection runs on committed history. The 8192-byte packet ceiling is shared by the collector, its local packet files and network admission. The outer frame allows an additional 1024 bytes for framing. These bounds affect auxiliary proof delivery only.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/lib.rs",
+            "symbols": [
+              "XMSS_MAX_FRAME"
+            ],
+            "exprs": {
+              "XMSS_MAX_FRAME": "sumeragi::finality::xmss::MAX_PACKET_BYTES + 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/xmss.rs",
+            "symbols": [
+              "MAX_PACKET_BYTES"
+            ],
+            "exprs": {
+              "MAX_PACKET_BYTES": "8192"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator/collection.rs",
+            "symbols": [
+              "PACKET_LIMIT"
+            ],
+            "exprs": {
+              "PACKET_LIMIT": "super::super::MAX_PACKET_BYTES"
+            }
+          }
+        ]
+      },
+      {
         "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator.rs",
-        "reason": "The local XMSS issuer reads one bounded custody record when opening a key. This size applies to the validator’s private file and does not govern ledger admission.",
+        "reason": "Opening an XMSS key bounds the private custody record and the optional key cache separately. These local files have no role in ledger admission.",
         "symbols": [
-          "RECORD_LIMIT"
+          "RECORD_LIMIT",
+          "MAX_CACHE"
         ],
         "exprs": {
-          "RECORD_LIMIT": "16 * 1024"
+          "RECORD_LIMIT": "16 * 1024",
+          "MAX_CACHE": "8 + (1 << 22) * 20"
         }
       },
       {
@@ -37021,6 +37055,17 @@
               "sites": {
                 "(2..=32).contains(&record.depth)": 1,
                 "(2..=32).contains(&depth)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local collector requests at most 64 missing validator shares per retry round. Later rounds can fetch the remaining shares. This bounds network work after a block has committed.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/xmss/live.rs",
+              "sites": {
+                "self.collector.missing().take(64)": 1
               }
             }
           ]

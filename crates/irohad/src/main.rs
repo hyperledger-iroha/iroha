@@ -2465,6 +2465,30 @@ fn quarantine_sumeragi_records(
     Ok(quarantined)
 }
 
+// Replay may run beside a live validator. Do not even acquire the issuer
+// lock during validation of an exported ledger or a candidate binary.
+fn retire_restored_xmss(
+    check_replay: bool,
+    store: &std::path::Path,
+    explicit: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    if check_replay {
+        return Ok(());
+    }
+    iroha_core::sumeragi::finality::xmss::retire_on_restore(store, explicit)
+}
+
+#[cfg(test)]
+#[test]
+fn replay_does_not_open_or_retire_xmss_issuer() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("storage");
+    let issuer = root.path().join("issuer");
+    std::fs::write(&issuer, b"fixture, not a directory").unwrap();
+    assert!(retire_restored_xmss(true, &store, Some(&issuer)).is_ok());
+    assert!(retire_restored_xmss(false, &store, Some(&issuer)).is_err());
+}
+
 /// Resolve the writer's signing identity against the same startup verification key.
 fn snapshot_signing_key(config: &Config) -> Result<KeyPair, String> {
     let signing = config.snapshot.signing_private_key.as_ref().map_or_else(
@@ -3892,10 +3916,28 @@ impl Iroha {
         } else {
             None
         };
+        #[cfg(feature = "xmss-finality")]
+        let xmss = if let Some(handle) = sumeragi.as_ref().filter(|_| !emergency_fast) {
+            let (sender, child) = iroha_core::sumeragi::finality::xmss::live::start(
+                Arc::clone(&state),
+                handle.clone(),
+                config.common.key_pair.public_key().clone(),
+                config.sumeragi.xmss_issuer_dir.clone(),
+                network.clone(),
+                supervisor.shutdown_signal(),
+            );
+            supervisor.monitor(child);
+            Some(sender)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "xmss-finality"))]
+        let xmss = None;
         // Native service commissioning can itself need a transaction committed by the peers.
         let (torii_started, relay_task) = network_relay::NetworkRelay {
             state: Arc::clone(&state),
             pq_beacon,
+            xmss,
             local_peer: config.common.trusted_peers.value().myself.id().clone(),
             da_relay_period,
             tx_gossiper,
@@ -9215,6 +9257,14 @@ fn run_main_with_config_guard(
         .change_context(MainError::IrohaStart)
         .attach("this start would go around the seat's signing records")?;
         if args.startup.sumeragi_storage_restored {
+            retire_restored_xmss(
+                args.startup.check_replay,
+                &config.kura.store_dir.resolve_relative_path(),
+                config.sumeragi.xmss_issuer_dir.as_deref(),
+            )
+            .map_err(Report::new)
+            .change_context(MainError::IrohaStart)
+            .attach("failed to retire restored XMSS signing custody")?;
             quarantine_sumeragi_records(
                 &config.sumeragi.records_dir,
                 &config.sumeragi.installation_log,

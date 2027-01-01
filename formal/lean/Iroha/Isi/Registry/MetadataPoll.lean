@@ -13,10 +13,10 @@ which `Board.Valid` restates, and the codec projections denote only typed decodi
 digest binds the network, the application, the subject and both times. Every native refusal of this
 branch is an invariant violation. Casting a ballot is not an instruction and has no model here.
 
-Governance can select a stricter owner of the same key. It accepts an enrollment only as the sole
-instruction of a transaction that an ML-DSA account signed itself, and only while the validator
-schedule of the block is an ML-DSA one. The executor marks such an instruction before it runs. An
-enrollment uses the mark up, so that no nested call can enroll with it. -/
+Both ML-DSA owners accept an enrollment only as the sole instruction of a transaction that an
+ML-DSA account signed itself, on an eligible schedule for this network. The threshold owner is
+fixed at genesis. The executor marks the signed instruction before it runs. An enrollment uses
+the mark up, so that no nested call can enroll with it. -/
 namespace Iroha.Isi.Registry.Metadata.Poll
 
 def enrollKey := "app_poll_register_v1"
@@ -60,23 +60,43 @@ structure Codec where
   holder : AccountId → Nat
   encodes : Board → Bool
 
+/-- Only the kind of the authenticated beacon binding enters enrollment. -/
+inductive Beacon | bootstrap | installed | pqV1 deriving DecidableEq
+
+structure Epoch where
+  sameNetwork : Bool
+  npos : Bool
+  beacon : Beacon
+  /-- One result per committee seat, true exactly for a readable ML-DSA public key. -/
+  mldsa : List Bool
+
 structure Tables where
   /-- The addition is selected, and no restriction other than deprecation covers it. -/
   enabled : Bool
   /-- The anonymous ballot entry point is installed. -/
   ballots : Bool
-  /-- Whether the selected owner is the ML-DSA one. An unresolved owner refuses enrollment. -/
+  /-- Whether the selected owner requires ML-DSA. An unresolved owner refuses enrollment. -/
   strict : Option Bool
   /-- The executor's mark: this is the sole instruction of a transaction on this network, signed by
   the enrolling account, whose single key is an ML-DSA key. -/
   direct : Bool
-  /-- The ready validator schedule of this block uses ML-DSA keys, and under NPoS the post-quantum
-  beacon. -/
-  schedule : Bool
+  /-- The separate threshold-owner lookup, absent on catalog error. -/
+  threshold : Option Bool
+  /-- The epoch at the current block height, absent if the schedule is not ready. -/
+  epoch : Option Epoch
   /-- Block time in milliseconds. -/
   now : UInt64
   codec : Codec
   boards : Nat → Retail.Cell Board
+
+/-- The standard ML-DSA owner reads the first key of the validated committee through
+`validator_algorithm`. The threshold owner explicitly checks every key and accepts only the
+bootstrap and installed threshold beacon bindings under NPoS. -/
+def Tables.schedule (t : Tables) : Bool :=
+  t.epoch.any fun e => e.sameNetwork &&
+    ((t.threshold == some false && e.mldsa.head? == some true && (!e.npos || e.beacon == .pqV1)) ||
+     (t.threshold == some true && e.npos && (e.beacon == .bootstrap || e.beacon == .installed) &&
+      !e.mldsa.isEmpty && e.mldsa.all id))
 
 structure State where
   base : Retail.State
@@ -258,9 +278,10 @@ theorem outside_error {w : World State} {k : String} (other : taken w k = false)
 
 /-! ### Authority -/
 
-/-- An enrollment is always the account's own instruction, and under the strict owner also a direct
-ML-DSA one on an ML-DSA schedule. Outside the poll branch a retail enrollment needs the issuer capability of the wallet's primary alias domain, and every other key
-needs ownership or the exact metadata permission. -/
+/-- An enrollment is always the account's own instruction. Both strict owners require a direct
+ML-DSA enrollment on an eligible schedule. Outside the poll branch a retail enrollment needs the
+issuer capability of the wallet's primary alias domain, and every other key needs ownership or
+the exact metadata permission. -/
 theorem authority (a d k v) {w w' : World State} (h : (exec a d k v).run w = .ok ((), w')) :
     (taken w k = true → a = d ∧ w.fam.polls.ballots = true ∧
       (w.fam.polls.strict = some false ∨ (w.fam.polls.strict = some true ∧
@@ -281,6 +302,21 @@ theorem authority (a d k v) {w w' : World State} (h : (exec a d k v).run w = .ok
     · simpa [ownerAllows] using g (ownerAllows w.fam.polls, .policy) (by simp [enrollGuards])
   · intro other
     exact Retail.authority a d k v ((outside other a d v w').1 h).1
+
+/-- A successful strict enrollment resolves the owner and uses the current network's ready
+epoch. The NPoS beacon bindings of the two strict owners are disjoint. -/
+theorem strict_schedule (a d v) {w w' : World State} (on : w.fam.polls.enabled = true)
+    (strict : w.fam.polls.strict = some true) (h : (exec a d enrollKey v).run w = .ok ((), w')) :
+    ∃ e, w.fam.polls.epoch = some e ∧ e.sameNetwork = true ∧
+      ((w.fam.polls.threshold = some false ∧ e.mldsa.head? = some true ∧
+        (e.npos = false ∨ e.beacon = .pqV1)) ∨
+       (w.fam.polls.threshold = some true ∧ e.npos = true ∧
+        (e.beacon = .bootstrap ∨ e.beacon = .installed) ∧
+        e.mldsa ≠ [] ∧ ∀ seat ∈ e.mldsa, seat = true)) := by
+  have branch : taken w enrollKey = true := by simp [taken, on]
+  have allowed := ((authority a d enrollKey v h).1 branch).2.2
+  simp [strict] at allowed
+  simpa [Tables.schedule, Option.any_eq_true, List.all_eq_true, and_assoc] using allowed.2
 
 /-! ### Enrollment -/
 
@@ -559,9 +595,14 @@ isi "iroha.set_key_value" / "Account" where
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(super) fn required(",
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(crate) fn direct_enrollment(",
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::fn eligible_epoch(",
+    "crates/iroha_core/src/governance/application_poll/mldsa.rs::fn eligible_threshold_epoch(",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::pub fn validator_algorithm(",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::fn committee_algorithm(",
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(super) fn eligible_schedule(",
     "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub fn application_polls_enabled(",
     "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn mldsa_poll_owner(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn threshold_poll_owner(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const MLDSA_THRESHOLD_POLLS: Addition",
     "crates/iroha_core/src/tx.rs::pub(crate) fn anonymous_ballot_entrypoint_installed(",
     "crates/iroha_core/src/runtime.rs::pub(crate) fn parliament_anonymous_installed(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
@@ -612,7 +653,7 @@ isi "iroha.set_key_value" / "Account" where
   effects := [within]
   authority := [authority]
   invariant := [boards_valid, preserves_board, preserves_record, already_enrolled]
-  property := [enrolls, fresh_seat, one_seat, mark_used_once, closed_at_opening, outside, first_enrollment,
-    wrong_issuer_refused, issuer_token_enrolls]
+  property := [enrolls, fresh_seat, one_seat, mark_used_once, strict_schedule, closed_at_opening,
+    outside, first_enrollment, wrong_issuer_refused, issuer_token_enrolls]
 
 end Iroha.Isi.Registry.Metadata.Poll

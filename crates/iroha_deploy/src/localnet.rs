@@ -859,7 +859,7 @@ fn build_peers(
         .wrap_err("failed to generate localnet peer keys")
 }
 
-fn generate_validator_key_pair(
+pub(crate) fn generate_validator_key_pair(
     algorithm: Algorithm,
     base_seed: Option<&[u8]>,
     extra_seed: &[u8],

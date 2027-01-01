@@ -261,6 +261,8 @@ const NETWORK_MESSAGE_TORII_PROXY_RESPONSE_TAG: u32 = 14;
 const NETWORK_MESSAGE_SUMERAGI_TAG: u32 = 18;
 const NETWORK_MESSAGE_DA_PROPOSAL_TAG: u32 = 20;
 const NETWORK_MESSAGE_PQ_BEACON_TAG: u32 = 21;
+const NETWORK_MESSAGE_XMSS_TAG: u32 = 23;
+const XMSS_MAX_FRAME: usize = sumeragi::finality::xmss::MAX_PACKET_BYTES + 1024;
 const PQ_BEACON_MAX_FRAME: usize = sumeragi::pq_beacon::live::MAX_PACKET_BYTES + 1024;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 fn inbound_enum_parts(payload: &[u8]) -> Result<(u32, &[u8]), norito::core::Error> {
@@ -298,11 +300,17 @@ fn inbound_owned_enum_field(remaining: &[u8], flags: u8) -> Result<&[u8], norito
 // Inspect the raw Vec<u8> count before allocating a packet or routing it. The
 // inner ceremony frame remains untrusted until the live worker authenticates it.
 fn check_beacon_packet(field: &[u8], flags: u8) -> Result<(), norito::core::Error> {
+    check_bounded_packet(field, flags, sumeragi::pq_beacon::live::MAX_PACKET_BYTES)
+}
+
+fn check_bounded_packet(
+    field: &[u8],
+    flags: u8,
+    maximum: usize,
+) -> Result<(), norito::core::Error> {
     let _layout = norito::core::DecodeFlagsGuard::enter(flags);
     let (count, prefix) = norito::core::inspect_seq_len_slice(field)?;
-    if !(1..=sumeragi::pq_beacon::live::MAX_PACKET_BYTES).contains(&count)
-        || prefix.checked_add(count) != Some(field.len())
-    {
+    if !(1..=maximum).contains(&count) || prefix.checked_add(count) != Some(field.len()) {
         return Err(norito::core::Error::LengthMismatch);
     }
     Ok(())
@@ -398,6 +406,9 @@ pub enum NetworkMessage {
     /// One bounded public beacon packet, outside the native consensus wire protocol.
     #[codec(index = 21)]
     PqBeacon(Arc<Vec<u8>>),
+    /// Bounded request or signed public share for one verified Global commit.
+    #[codec(index = 23)]
+    Xmss(Arc<Vec<u8>>),
 }
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 impl NetworkMessage {
@@ -426,7 +437,9 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
                 gossiper::GossipPlane::Public => T::TxGossip,
                 gossiper::GossipPlane::Restricted => T::TxGossipRestricted,
             },
-            NetworkMessage::DaProposal(_) | NetworkMessage::PqBeacon(_) => T::TxGossipRestricted,
+            NetworkMessage::DaProposal(_)
+            | NetworkMessage::PqBeacon(_)
+            | NetworkMessage::Xmss(_) => T::TxGossipRestricted,
             NetworkMessage::PeersGossiper(_) => T::PeerGossip,
             NetworkMessage::PeerTrustGossip(_) => T::TrustGossip,
             NetworkMessage::Health | NetworkMessage::TimePing(_) | NetworkMessage::TimePong(_) => {
@@ -465,6 +478,7 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
                 | NETWORK_MESSAGE_SUMERAGI_TAG
                 | NETWORK_MESSAGE_DA_PROPOSAL_TAG
                 | NETWORK_MESSAGE_PQ_BEACON_TAG
+                | NETWORK_MESSAGE_XMSS_TAG
         ) {
             return Err(norito::core::Error::Message(
                 "unknown core network-message discriminant".to_owned(),
@@ -481,6 +495,7 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
             6 | NETWORK_MESSAGE_SUMERAGI_TAG
                 | NETWORK_MESSAGE_DA_PROPOSAL_TAG
                 | NETWORK_MESSAGE_PQ_BEACON_TAG
+                | NETWORK_MESSAGE_XMSS_TAG
         ) {
             inbound_owned_enum_field(remaining, flags)?
         } else {
@@ -489,6 +504,10 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
         let topic = match tag {
             6 => inbound_transaction_gossip_topic(field, flags)?,
             NETWORK_MESSAGE_DA_PROPOSAL_TAG => Topic::TxGossipRestricted,
+            NETWORK_MESSAGE_XMSS_TAG => {
+                check_bounded_packet(field, flags, sumeragi::finality::xmss::MAX_PACKET_BYTES)?;
+                Topic::TxGossipRestricted
+            }
             NETWORK_MESSAGE_PQ_BEACON_TAG => {
                 check_beacon_packet(field, flags)?;
                 Topic::TxGossipRestricted
@@ -521,6 +540,24 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
             0..=5 | 16..=17 => Err(norito::core::Error::Message(
                 "unknown core network-message discriminant".to_owned(),
             )),
+            NETWORK_MESSAGE_XMSS_TAG => {
+                if framed_len > XMSS_MAX_FRAME {
+                    return Err(norito::core::Error::ArchiveLengthExceeded {
+                        length: u64::try_from(framed_len).unwrap_or(u64::MAX),
+                        limit: XMSS_MAX_FRAME as u64,
+                    });
+                }
+                let (_, remaining) = inbound_enum_parts(payload)?;
+                let maximum = sumeragi::finality::xmss::MAX_PACKET_BYTES;
+                check_bounded_packet(inbound_owned_enum_field(remaining, flags)?, flags, maximum)?;
+                Ok(Some(norito::DecodeLimits::new(
+                    maximum,
+                    XMSS_MAX_FRAME,
+                    XMSS_MAX_FRAME,
+                    2 * XMSS_MAX_FRAME,
+                    8,
+                )))
+            }
             NETWORK_MESSAGE_PQ_BEACON_TAG => {
                 if framed_len > PQ_BEACON_MAX_FRAME {
                     return Err(norito::core::Error::ArchiveLengthExceeded {
@@ -611,6 +648,9 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
             Self::Sumeragi(frame) => frame.class().is_some(),
             Self::DaProposal(bytes) => {
                 !bytes.is_empty() && bytes.len() <= da::proposal_queue::MAX_RELAY_BYTES
+            }
+            Self::Xmss(bytes) => {
+                (1..=sumeragi::finality::xmss::MAX_PACKET_BYTES).contains(&bytes.len())
             }
             Self::PqBeacon(bytes) => {
                 (1..=sumeragi::pq_beacon::live::MAX_PACKET_BYTES).contains(&bytes.len())

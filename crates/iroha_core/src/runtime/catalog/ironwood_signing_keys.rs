@@ -151,14 +151,17 @@ impl ReleaseCatalog {
             owners.citizen_referenda,
         ) && matches(
             self.single_rebinds.get(&(
-                if owners
+                match owners
                     .application_polls
                     .and_then(|id| self.native_module(&id))
-                    == Some(additions::MLDSA_APPLICATION_POLLS.module)
                 {
-                    additions::MLDSA_APPLICATION_POLLS.module
-                } else {
-                    additions::APPLICATION_POLLS.module
+                    Some(module) if module == additions::MLDSA_APPLICATION_POLLS.module => {
+                        additions::MLDSA_APPLICATION_POLLS.module
+                    }
+                    Some(module) if module == additions::MLDSA_THRESHOLD_POLLS.module => {
+                        additions::MLDSA_THRESHOLD_POLLS.module
+                    }
+                    _ => additions::APPLICATION_POLLS.module,
                 },
                 owners.lifecycle,
             )),

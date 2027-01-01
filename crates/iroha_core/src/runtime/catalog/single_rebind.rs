@@ -319,8 +319,9 @@ pub(crate) fn inrou_watermarks_enabled(selection: &RootSelectionV1) -> Result<bo
 pub fn application_polls_enabled(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
     let catalog = release_catalog()?;
     let binding = catalog.checked_binding(selection, APPLICATION_POLLS)?;
-    if catalog.native_module(&binding.implementation)
-        != Some(additions::MLDSA_APPLICATION_POLLS.module)
+    let owner = catalog.native_module(&binding.implementation);
+    if owner != Some(additions::MLDSA_APPLICATION_POLLS.module)
+        && owner != Some(additions::MLDSA_THRESHOLD_POLLS.module)
         && !selected(selection, APPLICATION_POLLS)?
     {
         return Ok(false);
@@ -337,8 +338,28 @@ pub fn application_polls_enabled(selection: &RootSelectionV1) -> Result<bool, Ca
 pub(crate) fn mldsa_poll_owner(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
     let catalog = release_catalog()?;
     let binding = catalog.checked_binding(selection, additions::MLDSA_APPLICATION_POLLS)?;
-    Ok(catalog.native_module(&binding.implementation)
-        == Some(additions::MLDSA_APPLICATION_POLLS.module))
+    let owner = catalog.native_module(&binding.implementation);
+    Ok(owner == Some(additions::MLDSA_APPLICATION_POLLS.module)
+        || owner == Some(additions::MLDSA_THRESHOLD_POLLS.module))
+}
+
+/// Determine the founding policy by the bound metadata implementation, even
+/// while a restriction temporarily prevents votes. Other roots can lack it.
+pub(crate) fn threshold_poll_owner(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
+    let catalog = release_catalog()?;
+    Ok(selection.bindings.iter().any(|binding| {
+        binding.wire_id == additions::MLDSA_THRESHOLD_POLLS.rebinds[0]
+            && catalog.native_module(&binding.implementation)
+                == Some(additions::MLDSA_THRESHOLD_POLLS.module)
+    }))
+}
+
+/// V1 has no transition witness for a new XMSS roster or a new genesis.
+pub(crate) fn preserves_poll_foundation(
+    previous: &RootSelectionV1,
+    next: &RootSelectionV1,
+) -> Result<bool, CatalogError> {
+    Ok(threshold_poll_owner(previous)? == threshold_poll_owner(next)?)
 }
 
 /// Whether the authenticated selection uses nomination-weighted sequential Phragmén.
@@ -594,6 +615,29 @@ mod tests {
         after.bindings[at] = before.bindings[at].clone();
         assert_eq!(after.bindings, before.bindings);
         assert!(!application_polls_enabled(&after).unwrap());
+    }
+
+    #[test]
+    fn threshold_polls_are_chosen_only_at_genesis() {
+        let catalog = release_catalog().unwrap();
+        let (selected, definitions) = catalog
+            .build_foundation(&[
+                additions::PARLIAMENT_ANONYMOUS.module,
+                additions::MLDSA_THRESHOLD_POLLS.module,
+            ])
+            .unwrap();
+        selected.check_closure(&definitions).unwrap();
+        assert!(application_polls_enabled(&selected).unwrap());
+        assert!(mldsa_poll_owner(&selected).unwrap());
+        assert!(threshold_poll_owner(&selected).unwrap());
+        assert!(preserves_poll_foundation(&selected, &selected).unwrap());
+        for owner in [APPLICATION_POLLS, additions::MLDSA_APPLICATION_POLLS] {
+            let (other, _) = catalog.build_foundation(&[owner.module]).unwrap();
+            assert!(!threshold_poll_owner(&other).unwrap());
+            assert!(!preserves_poll_foundation(&selected, &other).unwrap());
+            assert!(!preserves_poll_foundation(&other, &selected).unwrap());
+            assert!(preserves_poll_foundation(&catalog.baseline, &other).unwrap());
+        }
     }
 
     #[test]

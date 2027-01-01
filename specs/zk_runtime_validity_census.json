@@ -7857,7 +7857,8 @@
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "dev-tools": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 5},
-   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0}
+   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
+   "xmss-finality": {"class": "service_surface", "reason": "Adds the Kagami command for enrolling a local validator before genesis. Verification of the committed roster remains unconditional."}
   },
   "iroha_p2p": {
    "bench": {"class": "development_or_test", "reason": "Non-shipping Criterion adapters expose the existing authenticated record path through peer::benchmark and receive_credit::stream::benchmark; the bench target requires this feature. No alternate admission or validation branch."},

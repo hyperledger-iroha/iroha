@@ -6645,6 +6645,8 @@ pub struct Sumeragi {
     /// Resolved directory of the safety records and the record-store id (§7.4); outside the
     /// Kura store directory.
     pub records_dir: PathBuf,
+    /// Optional exclusive XMSS issuer directory, resolved from its configuration file.
+    pub xmss_issuer_dir: Option<PathBuf>,
     /// Resolved path of the key installation log (§7.4); outside `records_dir`.
     pub installation_log: PathBuf,
     /// Retired consensus keys: restored like the others, never used to sign (§7.4 Keys).
@@ -6659,6 +6661,7 @@ impl_default!(Sumeragi => {
             global_beacon_partial_signer_provider_policy_digest: None,
             keys: SumeragiKeys::default(),
             local: SumeragiLocalOverrides::default(),
+            xmss_issuer_dir: None,
             records_dir: Sumeragi::default_records_dir(&store_dir)
                 .expect("the default Kura store directory has a final component"),
             installation_log: Sumeragi::default_installation_log(&store_dir)

@@ -5855,6 +5855,9 @@ pub struct Sumeragi {
     /// excluded from backups. Default: a sibling of `kura.store_dir` named
     /// `<store dir name>-sumeragi-records`.
     pub records_dir: Option<WithOrigin<PathBuf>>,
+    /// One-time XMSS signing state, excluded from restores. Defaults to a
+    /// sibling of the Kura directory named xmss-issuer-v1.
+    pub xmss_issuer_dir: Option<WithOrigin<PathBuf>>,
     /// File holding the Sumeragi key installation log (§7.4); it must be outside
     /// `records_dir`. Default: a sibling of `kura.store_dir` named
     /// `<store dir name>-sumeragi-installation.log`.
@@ -6082,6 +6085,7 @@ impl Sumeragi {
             sync_max_bytes,
             max_observers,
             records_dir,
+            xmss_issuer_dir,
             installation_log,
             retired_keys,
         } = self;
@@ -6165,9 +6169,26 @@ impl Sumeragi {
             return None;
         }
         let (records_dir, installation_log) = record_paths?;
+        let xmss_issuer_dir = xmss_issuer_dir.map(|path| path.resolve_relative_path());
+        if let Some(dir) = &xmss_issuer_dir {
+            let store = kura_store_dir.resolve_relative_path();
+            if dir.as_os_str().is_empty()
+                || [&store, &records_dir, &installation_log]
+                    .iter()
+                    .any(|other| {
+                        actual::path_is_within(dir, other) || actual::path_is_within(other, dir)
+                    })
+            {
+                emitter.emit(Report::new(ParseError::InvalidSumeragiConfig).attach(
+                    "sumeragi.xmss_issuer_dir must be disjoint from Kura and native safety state",
+                ));
+                return None;
+            }
+        }
         Some(actual::Sumeragi {
             local,
             records_dir,
+            xmss_issuer_dir,
             installation_log,
             retired_keys,
             role: match role {

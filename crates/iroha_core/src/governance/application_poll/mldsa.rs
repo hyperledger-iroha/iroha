@@ -34,6 +34,20 @@ pub(crate) fn direct_enrollment(
             if matches!(items.as_ref(), [sole] if sole == instruction))
 }
 
+fn eligible_threshold_epoch(epoch: &ValidatorEpochContextV1, network: &NetworkId) -> bool {
+    &epoch.network_id == network
+        && epoch.mode == ConsensusMode::Npos
+        && matches!(
+            epoch.authorization.beacon,
+            BeaconEpochBindingV1::Bootstrap | BeaconEpochBindingV1::Installed(_)
+        )
+        && !epoch.committee.is_empty()
+        && epoch
+            .committee
+            .iter()
+            .all(|seat| seat.validator.public_key().try_algorithm().ok() == Some(Algorithm::MlDsa))
+}
+
 fn eligible_epoch(epoch: &ValidatorEpochContextV1, network: &NetworkId) -> bool {
     &epoch.network_id == network
         && epoch
@@ -49,7 +63,15 @@ pub(super) fn eligible_schedule(tx: &StateTransaction<'_, '_>) -> bool {
     tx.world
         .consensus_schedule()
         .ready(tx.block_height())
-        .is_ok_and(|slot| eligible_epoch(&slot.epoch, &tx.network_id))
+        .is_ok_and(|slot| {
+            match crate::runtime::catalog::single_rebind::threshold_poll_owner(
+                tx.world.runtime_selection(),
+            ) {
+                Ok(true) => eligible_threshold_epoch(&slot.epoch, &tx.network_id),
+                Ok(false) => eligible_epoch(&slot.epoch, &tx.network_id),
+                Err(_) => false,
+            }
+        })
 }
 
 #[cfg(test)]
@@ -62,6 +84,32 @@ mod tests {
         transaction::{FeePaymentIntent, TransactionBuilder},
     };
     use iroha_primitives::json::Json;
+
+    #[test]
+    fn threshold_polls_bind_the_network_beacon_and_every_native_seat() {
+        let fixture = NativeFinalityFixture::start_mldsa_npos("audit");
+        let network = fixture.network_id();
+        let (mut epoch, _) = authenticated_genesis(fixture.genesis())
+            .unwrap()
+            .into_parts();
+        assert!(eligible_threshold_epoch(&epoch, &network));
+        let foreign = NativeFinalityFixture::start("audit");
+        let (other, _) = authenticated_genesis(foreign.genesis())
+            .unwrap()
+            .into_parts();
+        assert!(!eligible_threshold_epoch(&epoch, &foreign.network_id()));
+        assert!(!eligible_threshold_epoch(&other, &foreign.network_id()));
+        epoch.mode = ConsensusMode::Permissioned;
+        assert!(!eligible_threshold_epoch(&epoch, &network));
+        epoch.mode = ConsensusMode::Npos;
+        epoch.authorization.beacon = BeaconEpochBindingV1::PqV1;
+        assert!(!eligible_threshold_epoch(&epoch, &network));
+        epoch.authorization.beacon = BeaconEpochBindingV1::Bootstrap;
+        epoch.committee[1] = other.committee[1].clone();
+        assert!(!eligible_threshold_epoch(&epoch, &network));
+        epoch.committee.clear();
+        assert!(!eligible_threshold_epoch(&epoch, &network));
+    }
 
     #[test]
     fn mldsa_poll_epoch_checks_signers_and_beacon() {

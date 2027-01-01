@@ -22,8 +22,9 @@ use primitives::hash::shake256;
 
 #[cfg(feature = "prover")]
 pub use lean_xmss::{
-    LeanXmssExpandedSecretKey as ValidatorKey, LeanXmssSignature as AttestationSignature, SIG_SIZE,
-    sign as sign_at_index, verify as verify_at_index,
+    LeanXmssExpandedSecretKey as ValidatorKey, LeanXmssPublicKey as ValidatorPublic,
+    LeanXmssSignature as AttestationSignature, SIG_SIZE, sign as sign_at_index,
+    verify as verify_at_index,
 };
 
 /// The development relation supports at most 21 signatures per QC.
@@ -145,6 +146,25 @@ impl Batch {
                 .filter(move |seat| c.signers >> seat & 1 == 1)
                 .map(move |seat| (seat, (2 * c.height - 1) as u32, c.message))
         })
+    }
+
+    /// Check one producer's signature before retaining a share for this batch.
+    /// The message is determined by the authenticated commit, independent of
+    /// which exact quorum the receiving validator retained for the same vote.
+    #[cfg(feature = "prover")]
+    pub fn verify_share(
+        &self,
+        seat: usize,
+        height: u64,
+        sig: &lean_xmss::LeanXmssSignature,
+    ) -> bool {
+        let Some(key) = self.keys.get(seat) else {
+            return false;
+        };
+        let Some(commit) = self.commits.iter().find(|c| c.height == height) else {
+            return false;
+        };
+        sig.leaf_index() == (2 * height - 1) as u32 && lean_xmss::verify(key, &commit.message, sig)
     }
 
     /// Aggregate already-issued signatures. Verify the full input before proving.

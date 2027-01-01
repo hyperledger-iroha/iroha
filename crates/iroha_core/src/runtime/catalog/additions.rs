@@ -129,6 +129,7 @@ pub const ADDITIONS: &[Addition] = &[
     APPLICATION_POLLS,
     MLDSA_APPLICATION_POLLS,
     SCCP_TOKEN_REGISTRATION,
+    MLDSA_THRESHOLD_POLLS,
 ];
 
 /// Paid registration of a Taira asset, independent of verifier and route upgrades.
@@ -152,6 +153,13 @@ pub const APPLICATION_POLLS: Addition = Addition {
 /// consensus schedule. No existing metadata owner acquires these semantics.
 pub const MLDSA_APPLICATION_POLLS: Addition = Addition {
     module: "iroha.governance.application_polls_mldsa.v1",
+    ..APPLICATION_POLLS
+};
+
+/// Direct ML-DSA-65 registration and an NPoS threshold beacon, with a
+/// signed XMSS roster. Selection is fixed by the original global foundation.
+pub const MLDSA_THRESHOLD_POLLS: Addition = Addition {
+    module: "iroha.governance.application_polls_mldsa_threshold.v1",
     ..APPLICATION_POLLS
 };
 

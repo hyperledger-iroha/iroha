@@ -824,6 +824,7 @@ Generate a Sora network bundle without starting validators
 
   Default value: `4`
 * `--taira-max-validators <COUNT>` — Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31). Taira still starts with four validators. Defaults to four
+* `--mldsa-validators` — Prepare Taira for ML-DSA-65 consensus and a separate SCCP signing roster
 * `--seed-file <PATH>` — Absolute path of an owner-only file holding the UTF-8 seed for deterministic keys.
 
    The file holds one line of text and only its owner may access it (mode 0600 or 0400). The seed is never accepted as an argument value. Omit this option to generate independent keys from operating-system entropy.
@@ -937,6 +938,7 @@ Sign the genesis block
 * `--nexus-context-output <PATH>` — Publish the exact Nexus/AMX context preimage whose hash the signed genesis commits (`nexus-amx-context.v1.bin`). Validators and public reset inputs consume these bytes
 * `--sccp-reset-history <PATH>` — Reserve the final SCCP network identity in the same history used during genesis generation. Rejects an unreserved nonce or any previously signed reset identity
 * `--fresh-sccp-reset-nonce` — Reserve a fresh SCCP reset nonce before signing a revised genesis. Requires the durable history; use when reseating a previously signed network
+* `--xmss-roster <JSON>` — Compact public JSON array of four {validator,xmss_key_hex} enrollment rows
 * `--replace-expected-hash <NETWORK_ID>` — Replace the expected-hash file only if it still contains this exact prior NetworkId. Requires all four output paths. The identity is published last as the bundle's commit marker; interrupted publication must be retried with the same prior identity
 * `-t`, `--topology <TOPOLOGY>` — Use this topology instead of specified in genesis.json. JSON-serialized vector of `PeerId`. For use in `iroha_swarm`.
 

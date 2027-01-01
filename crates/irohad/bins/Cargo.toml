@@ -20,16 +20,30 @@ build = "build.rs"
 workspace = true
 
 [features]
+xmss-finality = ["irohad_lib/xmss-finality"]
 default = ["daemon", "irohad_lib/default"]
-daemon = ["irohad_lib/daemon", "telemetry", "schema-endpoint", "gost", "sm", "dag-recovery-verify", "expensive-telemetry"]
+daemon = [
+  "irohad_lib/daemon",
+  "telemetry",
+  "schema-endpoint",
+  "gost",
+  "sm",
+  "dag-recovery-verify",
+  "expensive-telemetry",
+]
 external-software-signer-bin = ["daemon"]
 pq-launcher-bin = ["daemon"]
 dev-tools = ["daemon", "irohad_lib/dev-tools"]
 accel-metal = ["fastpq-gpu", "irohad_lib/accel-metal"]
 accel-cuda = ["fastpq-gpu", "irohad_lib/accel-cuda"]
-test-network-private-settlement-route-control = ["irohad_lib/test-network-private-settlement-route-control"]
+test-network-private-settlement-route-control = [
+  "irohad_lib/test-network-private-settlement-route-control",
+]
 test-network-parliament-signers = ["irohad_lib/test-network-parliament-signers"]
-test-network-disposable-broker = ["daemon", "irohad_lib/test-network-disposable-broker"]
+test-network-disposable-broker = [
+  "daemon",
+  "irohad_lib/test-network-disposable-broker",
+]
 fastpq-gpu = ["irohad_lib/fastpq-gpu"]
 sm = ["irohad_lib/sm"]
 gost = ["irohad_lib/gost"]
@@ -99,7 +113,13 @@ rand = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["event", "fs", "net", "pipe", "process"] }
+rustix = { version = "1.1.4", features = [
+  "event",
+  "fs",
+  "net",
+  "pipe",
+  "process",
+] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

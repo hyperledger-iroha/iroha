@@ -16,9 +16,13 @@ use iroha_fs::{PrivateDirectory, PublishMode};
 use iroha_sumeragi::message::{Qc, VoteKind};
 use zeroize::Zeroizing;
 
+pub(super) mod collection;
+
 const LOCK: &str = "issuer.lock";
 const RECORD: &str = "issuer.norito";
 const SEED: &str = "issuer.seed";
+const CACHE: &str = "public-cache.bin";
+const MAX_CACHE: usize = 8 + (1 << 22) * 20;
 const RECORD_LIMIT: usize = 16 * 1024;
 const _: () = assert!(super::MAX_BATCH == fastpq_xmss_receiver::MAX_QCS);
 const _: () = assert!(super::MAX_PROOF_BYTES == fastpq_xmss_receiver::MAX_PROOF_BYTES);
@@ -59,6 +63,9 @@ struct SigningStateV1 {
 
 impl SigningStateV1 {
     fn read(dir: &PrivateDirectory) -> io::Result<Self> {
+        if dir.read_optional(super::RETIRED, 1)?.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let bytes = dir.read(RECORD, RECORD_LIMIT)?;
         let record: Self = norito::decode_canonical(&bytes).map_err(|_| invalid())?;
         if !(2..=32).contains(&record.depth)
@@ -109,12 +116,14 @@ impl ValidatorV1 {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let owner = dir.create_lock(LOCK)?;
+        iroha_fs::sync_file(&owner)?;
         owner.try_lock().map_err(io::Error::from)?;
         dir.require_same_lock(LOCK, &owner)?;
         let seed = Zeroizing::new(rand::random::<[u8; 32]>());
         let key = ValidatorKey::pruned(&seed, depth).ok_or_else(invalid)?;
         let public = key.public_key().to_bytes();
         dir.write_atomic(SEED, seed.as_slice(), PublishMode::CreateNew)?;
+        dir.write_atomic(CACHE, &key.cache_to_bytes(), PublishMode::CreateNew)?;
         SigningStateV1 {
             validator: validator.clone(),
             public,
@@ -134,6 +143,16 @@ impl ValidatorV1 {
     /// # Errors
     /// Refuses concurrent writers, a changed validator, or mismatched key material.
     pub fn open(path: &Path, validator: &PublicKey) -> io::Result<Self> {
+        Self::open_checked(path, validator, None)
+    }
+
+    // The expected root is trusted only when obtained from authenticated genesis.
+    // Never use a public key stored next to the cache as its trust anchor.
+    pub(super) fn open_checked(
+        path: &Path,
+        validator: &PublicKey,
+        registered: Option<&[u8; 40]>,
+    ) -> io::Result<Self> {
         let directory = PrivateDirectory::open(path)?;
         let owner = directory.open_existing_lock(LOCK)?;
         owner.try_lock().map_err(io::Error::from)?;
@@ -143,11 +162,22 @@ impl ValidatorV1 {
             return Err(invalid());
         }
         let seed = directory.read(SEED, 32)?;
-        let key = ValidatorKey::pruned(
-            seed.as_slice().try_into().map_err(|_| invalid())?,
-            state.depth,
-        )
-        .ok_or_else(invalid)?;
+        let seed = seed.as_slice().try_into().map_err(|_| invalid())?;
+        let key = if let Some(registered) = registered {
+            if registered != &state.public {
+                return Err(invalid());
+            }
+            let public = fastpq_xmss_receiver::ValidatorPublic::from_bytes(registered);
+            let bytes = directory.read(CACHE, MAX_CACHE)?;
+            let restored =
+                ValidatorKey::from_cache_bytes(seed, &public, &bytes).ok_or_else(invalid)?;
+            if u64::from(*restored.leaf_indices().end()) + 1 != 1u64 << state.depth {
+                return Err(invalid());
+            }
+            restored
+        } else {
+            ValidatorKey::pruned(seed, state.depth).ok_or_else(invalid)?
+        };
         if key.public_key().to_bytes() != state.public {
             return Err(invalid());
         }
@@ -158,6 +188,12 @@ impl ValidatorV1 {
             key,
             state,
         })
+    }
+
+    /// The local public credential for comparison with the signed genesis roster.
+    #[must_use]
+    pub fn credential(&self) -> [u8; 40] {
+        self.state.public
     }
 
     /// Sign one finalized Commit for this exact registered seat. Retrying the
@@ -188,10 +224,10 @@ impl ValidatorV1 {
             return Err(invalid());
         }
         let batch = prepare(roster, chain, std::slice::from_ref(tip))?;
-        let (_, index, message) = batch
-            .attestations()
-            .find(|(i, _, _)| *i == seat)
-            .ok_or_else(invalid)?;
+        // Peers can retain different valid exact quorums for the same vote.
+        // All registered seats may attest the locally finalized message. The
+        // receiver still proves only the seats of its verified CommitQC.
+        let (_, index, message) = batch.attestations().next().ok_or_else(invalid)?;
         if !self.key.leaf_indices().contains(&index) {
             return Err(invalid());
         }
@@ -267,31 +303,31 @@ fn prepare(
         roster
             .for_epoch(&tip.commitment().schedule.current)
             .ok_or_else(invalid)?;
-        let bytes = tip
-            .block()
-            .commit_certificate()
-            .ok_or_else(invalid)?
-            .commit_qc();
-        let qc: Qc = norito::decode_canonical_for_admission(
-            bytes,
-            norito::canonical_decode_limits(bytes.len()),
-        )
-        .map_err(|_| invalid())?;
-        if qc.kind != VoteKind::Commit
-            || qc.height != tip.height()
-            || qc.block_hash != tip.core_hash()
-            || qc.result != tip.result()
-            || !qc.signers.is_well_formed(keys.len())
-        {
-            return Err(invalid());
-        }
-        let mask = qc.signers.ones().fold(0u32, |m, i| m | (1u32 << i));
-        let preimage = qc.preimage();
-        batch
-            .push(preimage.as_slice().try_into().map_err(|_| invalid())?, mask)
-            .ok_or_else(invalid)?;
+        let (vote, mask) = commit(tip, keys.len())?;
+        batch.push(&vote, mask).ok_or_else(invalid)?;
     }
     Ok(batch)
+}
+
+fn commit(tip: &VerifiedSumeragiBlock, seats: usize) -> io::Result<([u8; 165], u32)> {
+    let bytes = tip
+        .block()
+        .commit_certificate()
+        .ok_or_else(invalid)?
+        .commit_qc();
+    let qc: Qc =
+        norito::decode_canonical_for_admission(bytes, norito::canonical_decode_limits(bytes.len()))
+            .map_err(|_| invalid())?;
+    if qc.kind != VoteKind::Commit
+        || qc.height != tip.height()
+        || qc.block_hash != tip.core_hash()
+        || qc.result != tip.result()
+        || !qc.signers.is_well_formed(seats)
+    {
+        return Err(invalid());
+    }
+    let mask = qc.signers.ones().fold(0u32, |m, i| m | (1u32 << i));
+    Ok((qc.preimage().try_into().map_err(|_| invalid())?, mask))
 }
 
 /// Verify every share against the native history, prove the exact statement and
@@ -312,6 +348,17 @@ pub fn publish_batch(
     let network = roster.network_id();
     let first = tips[0].height();
     let last = tips.last().ok_or_else(invalid)?.height();
+    publish_verified(root, network, first, last, &batch, shares)
+}
+
+fn publish_verified(
+    root: &Path,
+    network: NetworkId,
+    first: u64,
+    last: u64,
+    batch: &Batch,
+    shares: &[AttestationV1],
+) -> io::Result<()> {
     let name = super::proof_name(network, first, last)?;
     if shares.len() != batch.attestations().count() {
         return Err(invalid());
@@ -328,7 +375,13 @@ pub fn publish_batch(
         }
         signatures.push(decode_signature(&share.signature)?);
     }
+    if let Ok(existing) = super::read_proof(root, network, first, last) {
+        return batch.verify(&existing).then_some(()).ok_or_else(invalid);
+    }
     let bytes = batch.prove(&signatures).ok_or_else(invalid)?;
+    if !batch.verify(&bytes) {
+        return Err(invalid());
+    }
     let archive = PrivateDirectory::open_or_create(&root.join(super::DIRECTORY))?;
     match archive.write_atomic(name, &bytes, PublishMode::CreateNew) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -350,11 +403,47 @@ mod tests {
     };
 
     #[test]
+    fn restart_uses_only_the_signed_credential_and_rejects_changed_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private");
+        let pair = iroha_crypto::KeyPair::from_seed(vec![77; 32], iroha_crypto::Algorithm::MlDsa);
+        let pk = pair.public_key();
+        let key = ValidatorV1::enroll(&path, pk, 4).unwrap();
+        let cached = ValidatorV1::open_checked(&path, pk, Some(&key)).unwrap();
+        assert_eq!(cached.credential(), key);
+        drop(cached);
+        let mut other = key;
+        other[0] ^= 1;
+        assert!(ValidatorV1::open_checked(&path, pk, Some(&other)).is_err());
+        let home = PrivateDirectory::open(&path).unwrap();
+        let mut data = home.read(CACHE, MAX_CACHE).unwrap();
+        *data.last_mut().unwrap() ^= 1;
+        home.write_atomic(CACHE, &data, PublishMode::Replace)
+            .unwrap();
+        assert!(ValidatorV1::open_checked(&path, pk, Some(&key)).is_err());
+    }
+
+    #[test]
+    fn restored_enrollment_is_never_implicitly_reactivated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("blocks");
+        let path = super::super::issuer_path(&store, None).unwrap();
+        let pair = iroha_crypto::KeyPair::from_seed(vec![52; 32], iroha_crypto::Algorithm::MlDsa);
+        let pk = pair.public_key();
+        let key = ValidatorV1::enroll(&path, pk, 3).unwrap();
+        assert_eq!(ValidatorV1::open(&path, pk).unwrap().credential(), key);
+        super::super::retire_on_restore(&store, None).unwrap();
+        super::super::retire_on_restore(&store, None).unwrap();
+        assert!(ValidatorV1::open(&path, pk).is_err());
+        assert!(ValidatorV1::enroll(&path, pk, 3).is_err());
+    }
+
+    #[test]
     fn signed_seats_survive_restart_and_only_the_exact_quorum_can_publish() {
         const CHAIN: &str = "xmss-issuer-test";
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let initial = NativeFinalityFixture::start_pq_beacon(CHAIN);
+        let initial = NativeFinalityFixture::start_mldsa_npos(CHAIN);
         let (epoch, _) = authenticated_genesis(initial.genesis())
             .unwrap()
             .into_parts();

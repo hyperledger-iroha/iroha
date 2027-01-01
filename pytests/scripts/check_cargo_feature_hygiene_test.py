@@ -1431,6 +1431,8 @@ def test_xmss_proof_production_requires_explicit_selection() -> None:
     for package, edge in (
         ("iroha_core", "dep:fastpq_xmss_receiver"),
         ("irohad_lib", "iroha_core/xmss-finality"),
+        ("irohad", "irohad_lib/xmss-finality"),
+        ("iroha_kagami", "iroha_core/xmss-finality"),
     ):
         manifest = _guarded_document(package)
         assert _guarded_errors(package, manifest) == []
