@@ -16143,13 +16143,14 @@
    "component": "iroha_torii",
    "role": "consumer",
    "tasks": ["C.6", "C.7", "C.9"],
-   "summary": "Torii SoraCloud FHE routes and OpenAPI contract tests.",
+   "summary": "Torii SoraCloud FHE routes, shared status responses and OpenAPI contract tests.",
    "files": [
     {"path": "crates/iroha_torii/src/openapi/tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_torii/src/openapi/tests/finality_app_contracts.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_torii/src/openapi/tests/soracloud_lease_contracts.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_torii/src/soracloud.rs", "patterns": ["fhe"], "cfg": ["feature = \"app_api\""]},
-    {"path": "crates/iroha_torii/src/sorafs/api.rs", "patterns": ["fhe"], "cfg": ["feature = \"app_api\""]}
+    {"path": "crates/iroha_torii/src/sorafs/api.rs", "patterns": ["fhe"], "cfg": ["feature = \"app_api\""]},
+    {"path": "crates/iroha_torii_shared/src/soracloud_status.rs", "patterns": ["fhe"]}
    ]
   },
   {

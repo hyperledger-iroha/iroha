@@ -6146,6 +6146,7 @@
    "crates/iroha_torii/tests/zk_roots_handler_integration.rs": ["pedersen", "poseidon"],
    "crates/iroha_torii/tests/zk_vk_post_integration.rs": ["iroha-hash"],
    "crates/iroha_torii_shared/src/ram_lfe.rs": ["hkdf", "iroha-hash", "sha3"],
+   "crates/iroha_torii_shared/src/soracloud_status.rs": ["iroha-hash"],
    "crates/iroha_world_tables/src/tables.rs": ["iroha-hash", "pedersen", "poseidon"],
    "crates/iroha_zkp_halo2/src/backend/bn254.rs": ["sha3"],
    "crates/iroha_zkp_halo2/src/backend/pallas.rs": ["sha3"],
