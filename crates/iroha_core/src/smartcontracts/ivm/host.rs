@@ -7,6 +7,8 @@
 //! uniformly and prevents direct world state mutations from the VM.
 //!
 //! Helper syscalls that do not touch WSV are forwarded to the IVM default host.
+use crate::executor::signed_vault_deposit::{self, SignedVaultDeposit};
+use crate::runtime::vault_deposit_query::{self, Access as DepositAccess};
 use ivm::error::{VmTrap, trap_unless_deferred};
 use ivm_abi::error::VmDeferral;
 /// Physical durable state writes staged by this host.
@@ -900,6 +902,9 @@ impl HostExecutionClass {
 /// Proof bytes never enter guest memory through the attachment API.
 pub struct CoreHostImpl<'run, 'tx, QS> {
     authority: AccountId,
+    // Consumed once by the root. Never part of the registry, nested-frame
+    // journal or execution artifacts.
+    signed_vault_deposit: Option<SignedVaultDeposit>,
     attachment_custody: Option<crate::executor::attachment_custody::ContractCustody<'run, 'tx>>,
     execution_class: HostExecutionClass,
     local_debug_artifacts: bool,
@@ -2733,28 +2738,17 @@ impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
         &self,
         definition_id: &AssetDefinitionId,
     ) -> Result<AssetBalancePolicy, ivm::VMError> {
+        // Balance policy lives on the stored definition. The display alias
+        // index is outside the query's declared reads.
+        use crate::state::stored_asset_definition;
         match *self {
-            QueryStateRef::View(view) => view
-                .world()
-                .asset_definition(definition_id)
-                .map(|definition| definition.balance_scope_policy())
-                .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError)),
-            QueryStateRef::QueryView(view) => view
-                .world()
-                .asset_definition(definition_id)
-                .map(|definition| definition.balance_scope_policy())
-                .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError)),
-            QueryStateRef::Block(block) => block
-                .world()
-                .asset_definition(definition_id)
-                .map(|definition| definition.balance_scope_policy())
-                .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError)),
-            QueryStateRef::Transaction(tx) => tx
-                .world()
-                .asset_definition(definition_id)
-                .map(|definition| definition.balance_scope_policy())
-                .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError)),
+            QueryStateRef::View(view) => stored_asset_definition(view.world(), definition_id),
+            QueryStateRef::QueryView(view) => stored_asset_definition(view.world(), definition_id),
+            QueryStateRef::Block(block) => stored_asset_definition(block.world(), definition_id),
+            QueryStateRef::Transaction(tx) => stored_asset_definition(tx.world(), definition_id),
         }
+        .map(|definition| definition.balance_scope_policy())
+        .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))
     }
     fn uid_holding_quote(
         &self,
@@ -4159,6 +4153,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_scope: std::sync::OnceLock::new(),
             current_entrypoint_authorization: None,
             attachment_custody: None,
+            signed_vault_deposit: None,
             nested_contract_call_depth: 0,
             nested_contract_ancestors: std::array::from_fn(|_| None),
             default,
@@ -4307,6 +4302,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_scope: std::sync::OnceLock::new(),
             current_entrypoint_authorization: None,
             attachment_custody: None,
+            signed_vault_deposit: None,
             nested_contract_call_depth: 0,
             nested_contract_ancestors: std::array::from_fn(|_| None),
             default: NativeOnly::present(default),
@@ -4399,6 +4395,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_scope: std::sync::OnceLock::new(),
             current_entrypoint_authorization: None,
             attachment_custody: None,
+            signed_vault_deposit: None,
             nested_contract_call_depth: 0,
             nested_contract_ancestors: std::array::from_fn(|_| None),
             default: NativeOnly::present(default),
@@ -4524,6 +4521,12 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.current_contract_runtime_context = contract_runtime_context;
         self.durable_state_scope = std::sync::OnceLock::new();
         self.current_entrypoint_authorization = None;
+        self.signed_vault_deposit = None;
+    }
+    /// Only the live mixed-batch executor owns a receipt. A bare call,
+    /// trigger, overlay or generic VM has no constructor for one.
+    pub(crate) fn bind_signed_vault_deposit(&mut self, deposit: Option<SignedVaultDeposit>) {
+        self.signed_vault_deposit = deposit;
     }
     /// Bind this host to an admitted contract-less program.
     ///
@@ -9785,7 +9788,41 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Err(ivm::VMError::Trap(VmTrap::OutOfGas));
         }
         let query_result = if syscall == ivm::syscalls::SYSCALL_GET_ACCOUNT_BALANCE {
-            state_ref.execute_account_balance_query(&self.authority, request, Some(budget))?
+            // The governed deposit implementation includes a self-balance
+            // read for bind (no payment) and for the post-transfer check.
+            // Keep the normal query validator and the caller's authority for
+            // every other account, generic query, trigger and nested call.
+            let reader = match (
+                &request,
+                self.current_contract_runtime_context.as_ref(),
+                self.current_entrypoint_authorization.as_ref(),
+                self.current_block_height,
+            ) {
+                (
+                    QueryRequest::Singular(SingularQueryBox::FindAssetById(query)),
+                    Some(context),
+                    Some(authorization),
+                    Some(height),
+                ) if matches!(self.execution_class, HostExecutionClass::Contract)
+                    && self.nested_contract_call_depth == 0
+                    && self.current_trigger_id.is_none()
+                    && authorization.is_root()
+                    && authorization.authority == self.authority
+                    && context.contract_address == authorization.contract_address
+                    && context.entrypoint == authorization.entrypoint
+                    && context.contract_subject == authorization.contract_address.subject_id()
+                    && query.asset_id().account() == &context.contract_subject
+                    && *query.asset_id().scope() == AssetBalanceScope::Global
+                    && vault_deposit_query::access(state_ref.runtime_selection(), height)
+                        == DepositAccess::Enabled
+                    && state_ref.asset_balance_policy(query.asset_id().definition())?
+                        == AssetBalancePolicy::Global =>
+                {
+                    &context.contract_subject
+                }
+                _ => &self.authority,
+            };
+            state_ref.execute_account_balance_query(reader, request, Some(budget))?
         } else {
             state_ref.execute_query_with_budget(&self.authority, request, Some(budget))?
         };
@@ -12253,13 +12290,48 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         vm.write_register(10, ptr)?;
                         return Ok(gas);
                     }
-                    if let Some(reason) = self.public_inputs_refusal {
-                        return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
-                            reason,
-                        )));
-                    }
-                    let Some(record) = self.public_inputs.get(&name) else {
-                        return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+                    // Historical selections retain the original registry lookup. Missing
+                    // State is not evidence of a pre-activation selection.
+                    let access = if name.as_ref() == signed_vault_deposit::INPUT {
+                        let state = self
+                            .query_state
+                            .get()
+                            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
+                        let height = self
+                            .current_block_height
+                            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
+                        vault_deposit_query::access(state.runtime_selection(), height)
+                    } else {
+                        DepositAccess::Legacy
+                    };
+                    let deposit;
+                    let record = if access == DepositAccess::Legacy {
+                        // Only the registry can be stale. A receipt never depends on it.
+                        if let Some(reason) = self.public_inputs_refusal {
+                            return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
+                                reason,
+                            )));
+                        }
+                        self.public_inputs
+                            .get(&name)
+                            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?
+                    } else {
+                        if access != DepositAccess::Enabled
+                            || !matches!(self.execution_class, HostExecutionClass::Contract)
+                            || self.current_contract_runtime_context.is_none()
+                            || !self
+                                .current_entrypoint_authorization
+                                .as_ref()
+                                .is_some_and(ContractEntrypointAuthorizationSnapshot::is_root)
+                            || self.current_trigger_id.is_some()
+                        {
+                            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+                        }
+                        deposit = PublicInputRecord::from_tlv_bytes(SignedVaultDeposit::consume(
+                            &mut self.signed_vault_deposit,
+                            self.nested_contract_call_depth,
+                        )?)?;
+                        &deposit
                     };
                     if !is_type_allowed_for_policy(vm.quote().syscall_policy(), record.type_id) {
                         return Err(ivm::VMError::Trap(VmTrap::AbiTypeNotAllowed {
@@ -13091,8 +13163,11 @@ mod pointer_abi_tests {
         host.set_local_contract_debug_execution();
         host
     }
-    #[test]
-    fn call_contract_rejects_at_deterministic_nesting_depth_before_frame_growth() {
+    fn bound_test_contract_host() -> CoreHost {
+        bound_test_host_with_state()
+    }
+    fn bound_test_host_with_state<QS: QueryStateAccess + Default>()
+    -> CoreHostImpl<'static, 'static, QS> {
         let authority = ALICE_ID.clone();
         let contract = ContractAddress::derive(
             &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
@@ -13115,8 +13190,110 @@ mod pointer_abi_tests {
                 code_hash: Hash::new(b"depth-guard caller contract"),
             },
         );
-        let mut host = CoreHost::new(authority);
+        let mut host = CoreHostImpl::new(authority);
         host.bind_contract_runtime_context(contract.subject_id(), authorization);
+        host
+    }
+    #[test]
+    fn signed_vault_deposit_cannot_fall_back_to_a_configured_public_input() {
+        let name: Name = signed_vault_deposit::INPUT.parse().unwrap();
+        let fake = make_tlv(PointerType::Blob as u16, b"configured blob");
+        let mut host =
+            bound_test_contract_host().with_public_inputs(BTreeMap::from([(name.clone(), fake)]));
+        assert!(host.public_inputs.contains_key(&name));
+        let mut vm = IVM::new(10_000);
+        let name_ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&name));
+        vm.set_register(10, name_ptr);
+        host.prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, vm.syscall_quote())
+            .expect("quote reserved input");
+        assert!(matches!(
+            host.syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut vm),
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+        ));
+    }
+    #[test]
+    fn signed_vault_deposit_registry_only_works_before_governed_activation() {
+        use crate::runtime::{change_set::PublishedDefinitions, release_catalog};
+        use iroha_crypto::HashOf;
+        use iroha_data_model::{
+            NetworkId,
+            runtime::definition::{RestrictionEntryV1, RestrictionV1},
+        };
+
+        let name: Name = signed_vault_deposit::INPUT.parse().unwrap();
+        let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+            b"deposit host fixture",
+        )));
+        let state = State::new_for_testing(
+            World::new(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        for access in [
+            DepositAccess::Legacy,
+            DepositAccess::Enabled,
+            DepositAccess::Restricted,
+        ] {
+            // Each disposable block starts at the original, pre-activation selection.
+            let header = BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0);
+            let mut block = state.block(header);
+            let mut tx = block.transaction();
+            if access != DepositAccess::Legacy {
+                let current = tx.world.runtime_selection().clone();
+                let published = PublishedDefinitions(&tx.world.runtime_definitions);
+                let change = release_catalog()
+                    .unwrap()
+                    .activation(
+                        vault_deposit_query::MODULE,
+                        &current,
+                        &published,
+                        network,
+                        1,
+                        [1; 32],
+                    )
+                    .unwrap();
+                let mut applied = change.apply(&current, &published).unwrap();
+                if access == DepositAccess::Restricted {
+                    applied.selection.restrictions.push(RestrictionEntryV1 {
+                        definition: change.publish[0].id().unwrap(),
+                        restriction: RestrictionV1::Disabled(1),
+                    });
+                }
+                for (id, descriptor) in applied.published {
+                    tx.world.runtime_definitions.insert(id, descriptor);
+                }
+                *tx.world.runtime_selection.get_mut() = applied.selection;
+            }
+            assert_eq!(
+                vault_deposit_query::access(tx.world.runtime_selection(), tx.block_height()),
+                access
+            );
+            let fake = make_tlv(PointerType::Blob as u16, b"configured blob");
+            let mut host = bound_test_host_with_state()
+                .with_public_inputs(BTreeMap::from([(name.clone(), fake)]));
+            host.set_query_state(&tx);
+            let mut vm = IVM::new(10_000);
+            let ptr = store_tlv(&mut vm, PointerType::Name, &norito_blob(&name));
+            vm.set_register(10, ptr);
+            host.prepare_syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, vm.syscall_quote())
+                .expect("quote input");
+            let result = host.syscall(ivm_sys::SYSCALL_GET_PUBLIC_INPUT, &mut vm);
+            if access == DepositAccess::Legacy {
+                result.unwrap();
+                let output = vm.memory.validate_tlv(vm.register(10)).unwrap();
+                assert_eq!(output.type_id, PointerType::Blob);
+                assert_eq!(output.payload, b"configured blob");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+                ));
+            }
+        }
+    }
+    #[test]
+    fn call_contract_rejects_at_deterministic_nesting_depth_before_frame_growth() {
+        let mut host = bound_test_contract_host();
         host.nested_contract_call_depth = MAX_NESTED_CONTRACT_CALL_DEPTH;
         let mut vm = IVM::new(1_000);
         let result = host.handle_call_contract(&mut vm);
@@ -17106,6 +17283,10 @@ mod output_measurement_tests;
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "host/signed_vault_deposit_tests.rs"]
+mod signed_vault_deposit_tests;
 
 #[cfg(test)]
 mod return_resource_tests;

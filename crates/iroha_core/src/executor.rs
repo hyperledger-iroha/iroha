@@ -114,6 +114,7 @@ mod settlement_replay;
 /// Test-only observations of the original signed executor input.
 #[cfg(test)]
 pub(crate) mod signed_source_observation;
+pub(crate) mod signed_vault_deposit;
 mod swap_output;
 pub(crate) use settlement_replay::reject_committed_direct_payment;
 pub(crate) use swap_output::SignedSwapDebit;
@@ -4161,6 +4162,7 @@ pub(crate) struct ResolvedContractInvocation {
     contract_subject: AccountId,
     summary: ProgramSummary,
     swap_debit: Option<SignedSwapDebit>,
+    signed_vault_deposit: Option<signed_vault_deposit::SignedVaultDeposit>,
 }
 /// Effects and metering information returned by one deployed-contract invocation.
 #[derive(Debug)]
@@ -8011,6 +8013,7 @@ impl Executor {
             contract_subject,
             summary,
             swap_debit: None,
+            signed_vault_deposit: None,
         })
     }
     /// Execute one deployed-contract invocation against the current transaction view.
@@ -8028,6 +8031,25 @@ impl Executor {
         swap_debit: Option<SignedSwapDebit>,
         attachment_frame: Option<attachment_custody::ContractCustody<'_, '_>>,
     ) -> Result<ContractInvocationOutcome, ValidationFail> {
+        let mut resolved =
+            Self::prepare_direct_contract_invocation(state_transaction, call, ivm_cache)?;
+        resolved.swap_debit = swap_debit;
+        Self::execute_resolved_contract_invocation(
+            state_transaction,
+            authority,
+            call,
+            resolved,
+            (effective_limit, logical_time_ms),
+            None,
+            attachment_frame,
+        )
+    }
+    /// Prepare one direct invocation without transferring any native instruction state.
+    fn prepare_direct_contract_invocation(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        call: &ContractInvocation,
+        ivm_cache: &mut IvmCache,
+    ) -> Result<ResolvedContractInvocation, ValidationFail> {
         // A contract frame cannot inherit a native instruction's signed ordinal.
         state_transaction.current_direct_privacy_instruction_index = None;
         state_transaction.clear_direct_parliament_candidate_testing();
@@ -8041,17 +8063,7 @@ impl Executor {
         state_transaction.current_direct_reputation_policy_origin = None;
         state_transaction.direct_orderbook_ack = None;
         state_transaction.current_direct_musubi_pin_outbox_origin = None;
-        let mut resolved = Self::resolve_contract_invocation(state_transaction, call, ivm_cache)?;
-        resolved.swap_debit = swap_debit;
-        Self::execute_resolved_contract_invocation(
-            state_transaction,
-            authority,
-            call,
-            resolved,
-            (effective_limit, logical_time_ms),
-            None,
-            attachment_frame,
-        )
+        Self::resolve_contract_invocation(state_transaction, call, ivm_cache)
     }
     /// Execute a previously resolved deployed-contract invocation without accessing `IvmCache`.
     #[allow(clippy::too_many_lines)]
@@ -8089,6 +8101,7 @@ impl Executor {
             contract_subject,
             summary,
             swap_debit,
+            signed_vault_deposit,
         } = resolved;
         crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
             state_transaction,
@@ -8212,6 +8225,7 @@ impl Executor {
         state_transaction.hydrate_zk_snapshots_for_execution(&mut host)?;
         host.set_contract_runtime_context(contract_runtime_context.clone());
         host.set_contract_entrypoint_authorization(Some(entrypoint_authorization));
+        host.bind_signed_vault_deposit(signed_vault_deposit);
         if let Some(frame) = attachment_frame {
             host.bind_attachment_custody(frame).map_err(|error| {
                 attachment_direct::custody_validation_error(state_transaction, error)
@@ -9230,11 +9244,47 @@ impl Executor {
                                         error,
                                     )
                                 })?;
-                            let outcome = Self::execute_contract_invocation(
+                            // Reaching item 1 means item 0 already applied successfully to
+                            // this transaction. Only the exact original two-item batch can
+                            // confer a receipt. Nothing persists past this invocation.
+                            let mut resolved = Self::prepare_direct_contract_invocation(
+                                state_transaction,
+                                call,
+                                ivm_cache,
+                            )?;
+                            if crate::runtime::vault_deposit_query::access(
+                                state_transaction.world.runtime_selection(),
+                                state_transaction.block_height(),
+                            ) == crate::runtime::vault_deposit_query::Access::Enabled
+                            {
+                                resolved.signed_vault_deposit =
+                                    signed_vault_deposit::SignedVaultDeposit::after_transfer(
+                                        signed_vault_deposit::NetworkEntry {
+                                            network_id: state_transaction.network_id(),
+                                            entrypoint_hash: state_transaction
+                                                .current_network_entrypoint_hash,
+                                            call_hash: state_transaction.tx_call_hash,
+                                            transaction_hash: state_transaction.current_tx_hash,
+                                            ordinal: state_transaction.current_entrypoint_index,
+                                        },
+                                        transaction,
+                                        authority,
+                                        index,
+                                        call,
+                                        &resolved.contract_subject,
+                                        |definition| {
+                                            state_transaction
+                                                .world
+                                                .resolve_asset_balance_scope(definition)
+                                                .ok()
+                                        },
+                                    );
+                            }
+                            let outcome = Self::execute_resolved_contract_invocation(
                                 state_transaction,
                                 authority,
                                 call,
-                                ivm_cache,
+                                resolved,
                                 (remaining, tx_creation_time_ms),
                                 None,
                                 attachment_frame,

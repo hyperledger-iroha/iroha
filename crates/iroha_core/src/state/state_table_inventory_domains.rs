@@ -147,6 +147,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Module name of the governed query that exposes a root's own signed vault deposit receipt and global balance.",
+        literals: &[r"iroha.runtime.signed_vault_deposit.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The signed vault deposit query's reference closure binds its read-only own-balance capability; it hashes no State content.",
+        literals: &[r"authenticated-root-own-global-balance-v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.",
         literals: &[
             r"carrier:compact-v1:",

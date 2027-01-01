@@ -218,6 +218,13 @@ fn successor_projection(
             reason: super::catalog::UNQUALIFIED_NATIVE_REASON,
         });
     }
+    super::vault_deposit_query::validate_transition(
+        release_catalog()?,
+        &record.change_set,
+        &projection.previous,
+        &projection.selection,
+    )
+    .map_err(|reason| NodeAttestationError::NoLongerApplies(reason.to_owned()))?;
     Ok((record, projection))
 }
 

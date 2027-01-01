@@ -688,6 +688,7 @@ mod addition_tests {
         }
         // The typed committed parameters are published, never part of a founded selection.
         expected.extend(catalog.parameter_definitions());
+        expected.extend(catalog.vault_deposit_queries.values().copied());
         expected.extend(catalog.sccp_verifiers().map(|(_, _, id)| id));
         // The keyed State profile publishes storage for the State-level owners it adopts, its
         // adoption kernel, its commitment profile and the State-row permission; a governed
