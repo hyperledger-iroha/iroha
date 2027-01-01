@@ -903,6 +903,10 @@ pub struct StartupArgs {
     /// `SoraNet` transport or streaming identity is created first.
     #[arg(long)]
     pub check_config: bool,
+    /// With `--check-config`, inspect a stopped validator's safety records against
+    /// its signed genesis and configured key. Print the root height and record count.
+    #[arg(long, requires = "check_config", conflicts_with = "json")]
+    pub check_safety_record: bool,
     /// With `--check-config`, print this build's and configuration's compatibility values as one
     /// Norito JSON object instead of the `Ready`/`Pending` line.
     #[arg(long, requires = "check_config")]
@@ -8996,6 +9000,16 @@ fn run_main_with_config_guard(
                 .require_genesis_inrou_deployment_authority
                 .as_deref(),
         )?;
+        if args.startup.check_safety_record {
+            let (block, _) = genesis
+                .as_ref()
+                .zip(validated_genesis.as_ref())
+                .ok_or_else(|| {
+                    Report::new(MainError::CheckStorage)
+                        .attach("checking safety records requires a validated signed genesis")
+                })?;
+            return compatibility_probe::run_check_safety_record(&config, &block.0);
+        }
         if args.startup.json {
             let compatibility = compatibility_probe::config_compatibility_v1(
                 &config,
@@ -13944,6 +13958,7 @@ mod tests {
                 genesis_manifest_json: Some(manifest_path),
                 startup: StartupArgs {
                     check_config: false,
+                    check_safety_record: false,
                     json: false,
                     managed_wait_for_generation: false,
                     check_storage: false,
@@ -14051,6 +14066,7 @@ mod tests {
                 genesis_manifest_json,
                 startup: StartupArgs {
                     check_config: false,
+                    check_safety_record: false,
                     json: false,
                     managed_wait_for_generation: false,
                     check_storage: false,
