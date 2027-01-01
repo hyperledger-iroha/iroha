@@ -485,6 +485,52 @@ impl WorldStateRootReferenceV1 {
 }
 
 impl VerifiedWorldStateSnapshotV1 {
+    const NOT_A_TABLE: &str = "Selected canonical native field is not a table";
+
+    // Both authentication paths run visit_checked_entries. Each field is a contiguous
+    // run of strictly increasing table keys or one cell. Match that cell for any key
+    // so a single search distinguishes an incompatible kind from an absent key.
+    fn table_contains_key(
+        &self,
+        field: &str,
+        key: Hash,
+        kind_error: &str,
+    ) -> Result<bool, FinalityError> {
+        let found = self.entries.binary_search_by(|entry| {
+            entry
+                .field_id
+                .as_str()
+                .cmp(field)
+                .then_with(|| match entry.kind {
+                    WorldStateElementKindV1::Table => entry.key_hash.cmp(&Some(key)),
+                    WorldStateElementKindV1::Cell => core::cmp::Ordering::Equal,
+                })
+        });
+        match found {
+            Ok(i) if self.entries[i].kind != WorldStateElementKindV1::Table => {
+                Err(fail(kind_error))
+            }
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    // Within the suffix starting at the lower bound, equality is a prefix predicate.
+    fn table_entries(&self, field: &str) -> Result<&[WorldStateSnapshotEntryV1], FinalityError> {
+        let start = self
+            .entries
+            .partition_point(|entry| entry.field_id.as_str() < field);
+        let tail = &self.entries[start..];
+        let rows = &tail[..tail.partition_point(|entry| entry.field_id == field)];
+        if rows
+            .first()
+            .is_some_and(|entry| entry.kind != WorldStateElementKindV1::Table)
+        {
+            return Err(fail(Self::NOT_A_TABLE));
+        }
+        Ok(rows)
+    }
+
     /// Height of the same certified applied-cut World root.
     #[must_use]
     pub fn height(&self) -> u64 {
@@ -533,24 +579,7 @@ impl VerifiedWorldStateSnapshotV1 {
     ) -> Result<(), FinalityError> {
         const FIELD: &str = "world.asset_definitions";
         let key = world_state_value_hash_v1(asset)?;
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.field_id == FIELD && entry.kind != WorldStateElementKindV1::Table)
-        {
-            return Err(fail("Asset definition field is not a native table"));
-        }
-        if self
-            .entries
-            .binary_search_by(|entry| {
-                (entry.field_id.as_str(), entry.kind, entry.key_hash).cmp(&(
-                    FIELD,
-                    WorldStateElementKindV1::Table,
-                    Some(key),
-                ))
-            })
-            .is_ok()
-        {
+        if self.table_contains_key(FIELD, key, "Asset definition field is not a native table")? {
             return Err(fail(
                 "Certified World snapshot contains the asset definition",
             ));
@@ -594,13 +623,8 @@ impl VerifiedWorldStateSnapshotV1 {
         key: &K,
     ) -> Result<(), FinalityError> {
         let key = world_state_value_hash_v1(key)?;
-        for entry in self.entries.iter().filter(|entry| entry.field_id == field) {
-            if entry.kind != WorldStateElementKindV1::Table {
-                return Err(fail("Selected canonical native field is not a table"));
-            }
-            if entry.key_hash == Some(key) {
-                return Ok(());
-            }
+        if self.table_contains_key(field, key, Self::NOT_A_TABLE)? {
+            return Ok(());
         }
         Err(fail("Certified canonical native table omits the exact key"))
     }
@@ -636,18 +660,19 @@ impl VerifiedWorldStateSnapshotV1 {
                 return Err(fail("Native table key originals repeat a canonical key"));
             }
         }
-        let mut expected = BTreeSet::new();
-        for entry in self.entries.iter().filter(|entry| entry.field_id == field) {
-            if entry.kind != WorldStateElementKindV1::Table {
-                return Err(fail("Selected canonical native field is not a table"));
-            }
-            expected.insert(
-                entry
-                    .key_hash
-                    .ok_or_else(|| fail("Native table key hash is absent"))?,
-            );
+        // The certified keys are already sorted and unique. Keep checking each
+        // hash before reporting a set mismatch, even if the lengths differ.
+        let rows = self.table_entries(field)?;
+        let mut exact = rows.len() == supplied.len();
+        let mut supplied = supplied.iter();
+        for entry in rows {
+            let key = entry
+                .key_hash
+                .as_ref()
+                .ok_or_else(|| fail("Native table key hash is absent"))?;
+            exact &= supplied.next() == Some(key);
         }
-        if supplied != expected {
+        if !exact {
             return Err(fail(
                 "Native table key originals omit or add a certified canonical key",
             ));
@@ -674,15 +699,10 @@ impl VerifiedWorldStateSnapshotV1 {
         key: &K,
     ) -> Result<(), FinalityError> {
         let key = world_state_value_hash_v1(key)?;
-        for entry in self.entries.iter().filter(|entry| entry.field_id == field) {
-            if entry.kind != WorldStateElementKindV1::Table {
-                return Err(fail("Selected canonical native field is not a table"));
-            }
-            if entry.key_hash == Some(key) {
-                return Err(fail(
-                    "Certified canonical native table contains the exact key",
-                ));
-            }
+        if self.table_contains_key(field, key, Self::NOT_A_TABLE)? {
+            return Err(fail(
+                "Certified canonical native table contains the exact key",
+            ));
         }
         Ok(())
     }
@@ -919,11 +939,13 @@ impl VerifiedWorldStateSnapshotV1 {
                 return Err(fail("Native table candidate domain repeats a key"));
             }
         }
-        for entry in self.entries.iter().filter(|entry| entry.field_id == field) {
-            if entry.kind != WorldStateElementKindV1::Table {
-                return Err(fail("Selected canonical native field is not a table"));
-            }
-            if !entry.key_hash.is_some_and(|key| allowed.contains(&key)) {
+        // Both sequences are strictly increasing, so each candidate is needed at most once.
+        let mut allowed = allowed.iter();
+        for entry in self.table_entries(field)? {
+            if !entry
+                .key_hash
+                .is_some_and(|key| allowed.any(|candidate| *candidate == key))
+            {
                 return Err(fail(
                     "Certified native table contains a key outside the candidate domain",
                 ));

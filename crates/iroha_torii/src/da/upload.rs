@@ -146,7 +146,8 @@ fn operate(
         })?;
     }
     root.require_same_lock("lock", &lock).map_err(storage)?;
-    let owner_name = blake3_hash(&to_bytes(owner).map_err(storage)?)
+    let owner_name = crate::da::source::producer_digest(owner)
+        .map_err(storage)?
         .to_hex()
         .to_string();
     let mut session = root.open_child_optional(&owner_name).map_err(storage)?;
@@ -282,6 +283,10 @@ pub async fn handler_post_da_parts(
             )));
         }
     }
+    let place = app
+        .da_compute_lane
+        .enter(&principal.account)
+        .map_err(fail)?;
     let stream = if let Some(hash) = envelope.upload.stream_transaction {
         Some((Arc::clone(&app), hash))
     } else {
@@ -295,22 +300,13 @@ pub async fn handler_post_da_parts(
         None
     };
     let finishing = matches!(&envelope.action, DaUploadAction::Finish(_));
-    // Bound restored request bodies through admission as well as during the disk read.
-    let finish_permit = if finishing {
-        Some(Arc::new(
-            Arc::clone(&app.da_upload_finishes)
-                .try_acquire_owned()
-                .map_err(|_| {
-                    fail((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "DA upload finalization capacity is saturated".into(),
-                    ))
-                })?,
-        ))
+    // The restored payload stays in memory until its ingest ends.
+    let restored = if finishing {
+        Some(Arc::new(place.restored_payload().await.map_err(fail)?))
     } else {
         None
     };
-    let worker_permit = finish_permit.clone();
+    let worker_restored = restored.clone();
     let release = finishing.then(|| DaUploadRequest {
         upload: envelope.upload,
         action: DaUploadAction::Release,
@@ -318,8 +314,8 @@ pub async fn handler_post_da_parts(
     let spool = app.da_ingest.manifest_store_dir.clone();
     let owner = principal.account.clone();
     let ttl = app.da_ingest.replay_cache_ttl;
-    let outcome =
-        run_da_ingest_compute_job(Arc::clone(&app.da_ingest_compute_inflight), move || {
+    let outcome = place
+        .run(move || {
             // Authenticate the opening in the same bounded worker before touching staging.
             if let Some((app, hash)) = stream {
                 taikai::stream::authenticate_upload(
@@ -334,7 +330,7 @@ pub async fn handler_post_da_parts(
                 .duration_since(UNIX_EPOCH)
                 .map_err(storage)?
                 .as_secs();
-            let _guard = worker_permit;
+            let _restored = worker_restored;
             operate(&spool, &owner, envelope, now, ttl)
         })
         .await
@@ -345,21 +341,22 @@ pub async fn handler_post_da_parts(
             format,
         )),
         Outcome::Ready(request) => {
-            let response = handler_post_da_ingest(
-                State(Arc::clone(&app)),
-                Extension(principal.clone()),
-                headers,
-                utils::extractors::JsonOnly(*request),
+            let response = ingest_in_place(
+                Arc::clone(&app),
+                principal.clone(),
+                *request,
+                place.clone(),
+                format,
             )
             .await?;
             if response.extensions().get::<AcceptedDaIngest>().is_some()
                 && let Some(release) = release
             {
                 let spool = app.da_ingest.manifest_store_dir.clone();
-                // Finishes already own bounded capacity. Carry it through physical cleanup
-                // so a saturated compute pool or a dropped HTTP future cannot leak a session.
+                // Run the cleanup outside the compute slots, in the place this request holds, so
+                // that a busy slot or a dropped HTTP future cannot leak a session.
                 let cleanup = panic_recovery::spawn_blocking_recoverable(move || {
-                    let _reservation = finish_permit;
+                    let _place = place;
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_err(storage)?

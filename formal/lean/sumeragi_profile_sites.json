@@ -1038,6 +1038,47 @@
     "const-eval overflow": 0
    }
   },
+  "fn before_exclusion::<impl at crates/iroha_sumeragi/src/safety/before_exclusion.rs>::from(_1: before_exclusion::Record) -> SafetyRecord": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "cache_writers_mir",
+    "cert_cache_mir",
+    "enter_mir",
+    "intake_mir",
+    "own_proposal_mir",
+    "record_check_mir",
+    "restore_view_mir",
+    "timeout_link_mir",
+    "timeout_pool_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
+  "fn before_exclusion::<impl at crates/iroha_sumeragi/src/safety/before_exclusion.rs>::from::{closure#0}(_1: {closure@crates/iroha_sumeragi/src/safety/before_exclusion.rs}, _2: before_exclusion::Proposal) -> RecordedProposal": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "build_state_mir",
+    "enter_mir",
+    "own_proposal_mir",
+    "record_check_mir",
+    "restore_view_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn bytes::<impl at crates/iroha_sumeragi/src/bytes.rs>::clone(_1: &ByteSequence<S>) -> ByteSequence<S>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -17488,7 +17529,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::abstain_below(_1: &RestartPlan) -> u64",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/safety.rs:490-495",
+   "line": "crates/iroha_sumeragi/src/safety.rs:492-497",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -17499,7 +17540,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::abstain_below(_1: &RestartPlan) -> u64",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/safety.rs:490-495",
+   "line": "crates/iroha_sumeragi/src/safety.rs:492-497",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -17510,7 +17551,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::local_fault(_1: &RestartPlan) -> std::option::Option<LocalFault>",
    "block": "bb3",
-   "line": "crates/iroha_sumeragi/src/safety.rs:511-519",
+   "line": "crates/iroha_sumeragi/src/safety.rs:513-521",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -17521,7 +17562,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::local_fault(_1: &RestartPlan) -> std::option::Option<LocalFault>",
    "block": "bb6",
-   "line": "crates/iroha_sumeragi/src/safety.rs:511-519",
+   "line": "crates/iroha_sumeragi/src/safety.rs:513-521",
    "op": "ub:null",
    "types": [],
    "detail": "box",
@@ -17532,7 +17573,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::record(_1: &RestartPlan) -> std::option::Option<&SafetyRecord>",
    "block": "bb5",
-   "line": "crates/iroha_sumeragi/src/safety.rs:503-508",
+   "line": "crates/iroha_sumeragi/src/safety.rs:505-510",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -17543,7 +17584,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn safety::<impl at crates/iroha_sumeragi/src/safety.rs>::record(_1: &RestartPlan) -> std::option::Option<&SafetyRecord>",
    "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/safety.rs:503-508",
+   "line": "crates/iroha_sumeragi/src/safety.rs:505-510",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",
@@ -17554,7 +17595,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
    "block": "bb1",
-   "line": "crates/iroha_sumeragi/src/safety.rs:605-625",
+   "line": "crates/iroha_sumeragi/src/safety.rs:607-627",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter (constructed): <std::slice::Iter<'_, (&types::PublicKey, u64, bool)> as Iterator>::enumerate",
@@ -17565,7 +17606,7 @@
    "crate": "iroha_sumeragi",
    "item": "fn select_signer(_1: &[(&types::PublicKey, u64, bool)], _2: &Committee, _3: u64) -> SignerChoice",
    "block": "bb4",
-   "line": "crates/iroha_sumeragi/src/safety.rs:605-625",
+   "line": "crates/iroha_sumeragi/src/safety.rs:607-627",
    "op": "callee",
    "types": [],
    "detail": "Enumerate counter: <Enumerate<std::slice::Iter<'_, (&types::PublicKey, u64, bool)>> as Iterator>::next",

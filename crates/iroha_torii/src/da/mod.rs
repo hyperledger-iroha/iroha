@@ -1,6 +1,8 @@
 //! Data availability ingest handlers and persistence helpers for Torii.
 pub mod commitments;
 #[cfg(feature = "app_api")]
+mod compute_lane;
+#[cfg(feature = "app_api")]
 mod ingest;
 mod persistence;
 pub mod pin_intents;
@@ -11,6 +13,8 @@ mod source;
 mod spool;
 #[cfg(feature = "app_api")]
 mod taikai;
+#[cfg(feature = "app_api")]
+pub use compute_lane::ComputeLane;
 #[cfg(feature = "app_api")]
 pub use ingest::upload::handler_post_da_parts;
 #[cfg(feature = "app_api")]

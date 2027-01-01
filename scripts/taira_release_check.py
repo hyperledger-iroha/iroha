@@ -1052,6 +1052,7 @@ DATA_MODEL_STAGES += (("fixed account commitments and multisig authority witness
 )),)
 
 DATA_MODEL_STAGES += (('native AMX fixed account decoding and borrowed validation', (
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_original_root_depth_field_and_source_context',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound',
@@ -2592,6 +2593,7 @@ CONCREAD_STAGES = (
         'internals::bptree::cursor::checkpoint::tests::nested_apply_transfers_original_buffers_and_outer_abort_restores_them',
         'internals::bptree::cursor::checkpoint::tests::applied_newest_tag_survives_and_sibling_reuse_follows_actual_child_reclamation',
         'internals::bptree::cursor::checkpoint::tests::prepaid_reserved_apply_keeps_only_untouched_generation_advances',
+        'internals::bptree::cursor::checkpoint::tests::prepaid_reserved_apply_consumes_the_final_generation_only_on_success',
         'internals::bptree::cursor::checkpoint::tests::prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership',
         'internals::bptree::cursor::checkpoint::tests::prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan',
         'internals::bptree::cursor::checkpoint::tests::exhausted_private_tag_refuses_without_allocating_or_changing_any_owner',
@@ -2736,6 +2738,8 @@ MODEL_SHARED_BLOCK_STAGES = (("original immutable shared block controls", (
     'block::shared::tests::shared_block_moves_original_graph_and_retains_credit_through_final_clone',
     'block::shared::tests::shared_block_refusal_returns_same_graph_and_prepaid_shortage_preserves_parent',
     'block::shared::tests::prepaid_shared_block_shell_can_be_cancelled_or_initialized_without_new_admission',
+    'block::shared::tests::amx_shared_wire_keeps_exact_table_storage_until_last_reader',
+    'block::shared::tests::amx_shared_wire_partial_refusal_preserves_original_source_and_retry',
 )),)
 DATA_MODEL_STAGES += MODEL_SHARED_BLOCK_STAGES
 DATA_MODEL_STAGES += (("original canonical block constructor custody", (

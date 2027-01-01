@@ -70,6 +70,14 @@ fn persisted_record_writer_fixtures() {
     let empty_id = "null_context";
     let (payload, context, intent) = native_journal_fixture();
     let settlement = persisted_record_native_settlement_fixture(&runtime, payload, &intent);
+    // The counterparty sends the returns, the originator every payment.
+    let key = |id: &str| {
+        if id == report_id || id == pending_report_id {
+            counterparty_message(id)
+        } else {
+            originator_message(id)
+        }
+    };
 
     for (id, family) in [
         (native_id, "pacs.008"),
@@ -91,12 +99,13 @@ fn persisted_record_writer_fixtures() {
                 .0
                 .to_string();
         }
-        runtime
-            .admit_authenticated_inbound(id, &metadata, parties)
-            .unwrap();
+        assert_eq!(
+            runtime.admit_authenticated_inbound(id, &metadata, parties),
+            Ok(key(id))
+        );
     }
-    assert!(runtime.update_message_context(native_id, context.clone()));
-    assert!(runtime.bind_transaction_hash(native_id, &settlement.transaction_hash));
+    assert!(runtime.update_message_context(&key(native_id), context.clone()));
+    assert!(runtime.bind_transaction_hash(&key(native_id), &settlement.transaction_hash));
     let request = runtime.native_payment_requests().unwrap().remove(0);
     runtime
         .publish_native_payment_projection(
@@ -111,12 +120,12 @@ fn persisted_record_writer_fixtures() {
         )
         .unwrap();
     // Attaching the intent changes the record while preserving its admission status.
-    assert!(runtime.update_message_context(pending_id, context));
+    assert!(runtime.update_message_context(&key(pending_id), context));
 
     for (original, report) in [(native_id, report_id), (pending_id, pending_report_id)] {
         let parsed = reported_return_message(original, report, "5.00", "USD");
         runtime
-            .apply_inbound_lifecycle_message_with_status(report, "pacs.004", &parsed)
+            .apply_inbound_lifecycle_message_with_status(&key(report), "pacs.004", &parsed)
             .unwrap();
     }
     let directory =
@@ -144,7 +153,7 @@ fn persisted_record_writer_fixtures() {
         pending_report_id,
         empty_id,
     ] {
-        let mut record = runtime.records.get(id).unwrap().clone();
+        let mut record = runtime.records.get(&key(id)).unwrap().clone();
         // The journal uses wall-clock admission times, which must be fixed for golden bytes.
         for (index, entry) in record.status_history.iter_mut().enumerate() {
             entry.updated_at = SystemTime::UNIX_EPOCH + Duration::from_millis(1000 + index as u64);
@@ -154,14 +163,19 @@ fn persisted_record_writer_fixtures() {
             record.updated_at += Duration::from_millis(30);
         }
         record.replay_expires_at = record.updated_at + Duration::from_secs(60);
-        assert!(runtime.persist_record_candidate(id, &record));
-        let json =
-            fs::read_to_string(store.path().join("messages").join(message_filename(id))).unwrap();
+        assert!(runtime.persist_record_candidate(&key(id), &record));
+        let json = fs::read_to_string(
+            store
+                .path()
+                .join("messages")
+                .join(message_filename(&key(id))),
+        )
+        .unwrap();
         let value: JsonValue = norito::json::from_str(&json).unwrap();
         let (restored_id, restored) =
             persisted_record_from_value(&value).expect("read writer output");
-        assert_eq!(restored_id, id);
-        assert_eq!(persisted_record_json(id, &restored).unwrap(), json);
+        assert_eq!(restored_id, key(id));
+        assert_eq!(persisted_record_json(&key(id), &restored).unwrap(), json);
         assert_eq!(
             value["context"]["native_payment"].is_object(),
             id == native_id || id == pending_id
@@ -195,7 +209,7 @@ fn persisted_record_writer_fixtures() {
             );
         }
         check_fixture(&format!("{id}.json"), &json);
-        runtime.records.insert(id.to_owned(), record);
+        runtime.records.insert(key(id), record);
     }
     runtime.try_persist_audit_index().unwrap();
     let index_json = fs::read_to_string(

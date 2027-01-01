@@ -31,6 +31,9 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   lifecycle messages durably for audit. Both payment routes use `GrpHdr/MsgId`
   as the primary lifecycle/replay key; `pacs.009` keeps the BAH `BizMsgIdr` as
   an independent secondary identity rather than collapsing the two fields.
+  Both identities are scoped to the sending participant, so one participant
+  cannot use up the ids of another. `UETR` and the exact payload hash stay
+  reserved across all senders.
 - The JavaScript SDK contains builders for `pacs.*` and `camt.*` payloads and
   client helpers for Torii ISO submissions and polling. Its `pacs.009` builder
   binds any custom `messageDefinitionId` to both `MsgDefIdr` and the `Document`
@@ -260,8 +263,9 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   monotonicity.
 - Either recorded party may read its own records; configured audit admins have
   global read-only access. Outbound ISO documents are signed. Prunable record
-  details are separated from durable replay tombstones, so message ID, payload
-  hash, business message ID, and UETR remain reserved for the full dedupe TTL.
+  details are separated from durable replay tombstones, so the sender's message
+  ID and business message ID, the payload hash, and UETR remain reserved for the
+  full dedupe TTL.
   Torii writes message records, replay tombstones, and lifecycle journals as
   compact Norito JSON. The digest covers the canonical body with its digest
   field omitted. Storage quotas count the actual bytes of each retained file,
@@ -280,9 +284,10 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   entries, links each entry to the message file's `record_sha256`, and carries
   its own `index_sha256` digest for external archival or notarization. Torii now
   serves the same deterministic manifest at
-  `GET /v1/iso20022/audit/messages` after the normal access checks. The local
-  V2 index is written atomically and capped at 32 MiB. On startup, an existing
-  index must be a direct regular file with the exact V2 root/row schema,
+  `GET /v1/iso20022/audit/messages` after the normal access checks. Entries are
+  sorted by sender and message id, and each names its `admitting_participant_id`.
+  The local V4 index is written atomically and capped at 32 MiB. On startup, an existing
+  index must be a direct regular file with the exact V4 root/row schema,
   canonical ordering, count, and self-digest. Because the index is derived and
   is not transactionally committed with each record rename, a missing or
   schema-valid stale index is recoverable and is regenerated only after every
@@ -2708,7 +2713,7 @@ verification.
 | Return/cancel lifecycle | Durable outbox helpers exist for `pacs.004`, `camt.029`, `sese.024`, and `sese.025`; known-original return and cancellation transitions have focused Torii coverage plus checked-in `pacs.004` and `camt.056` XML fixtures; full `pacs.004.001.09`, `pacs.004.001.10`, `camt.056.001.08`, and `camt.056.001.09` XSD fixtures now pin live-profile return/cancellation admission where the default rail profiles allow those versions | Add remaining official rail/profile return and cancellation fixture packs |
 | Securities crosswalks | Reference snapshots load locally and live securities profile admission validates instrument, active venue MIC, delivering/receiving BIC lookups, configured CSD venue domain, delivering/receiving settlement-account mappings, and securities cash-leg asset mapping before durable lifecycle recording | Keep operator snapshots current and add live-rail adapter coverage around production CSD/account/cash-leg sources |
 | Profile catalog | Static defaults plus config overrides; the embedded first-release defaults advertise only schema-backed concrete versions, and the XSD preflight reports `31` checked profile versions with `31` schema-backed | Add fixture coverage against official MDR/XSD releases before adding more concrete versions to default profiles |
-| Persistence | Versioned, digest-bound local V2 JSON records and replay tombstones plus a deterministic local V2 audit index; any malformed, legacy, tampered, schema-incomplete, filename-mismatched, conflicting, symlinked, or oversized stored identity stops startup without silently dropping records or regenerating over the evidence. Existing audit indexes are strictly shape/digest/order checked, locally written atomically with a 32 MiB cap, and a missing or valid-stale derived index is regenerated only after the complete record store validates. Oversized runtime records are not written as durable files or audit-index entries, symlinked durable-output directories are not followed, the current manifest is exposed through `GET /v1/iso20022/audit/messages`, configured age/count retention preserves live replay identities while compacting replay-expired details, `audit_export_dir` mirrors digest-bound manifest/notary preimages to an operator-managed external spool, and the operator verification/readiness scripts gate publication and archived evidence | Run provider-specific production canaries against the selected archival/notary vendors and archive evidence summaries that pass the production-readiness gate |
+| Persistence | Versioned, digest-bound local JSON records and replay tombstones plus a deterministic local audit index; any malformed, legacy, tampered, schema-incomplete, filename-mismatched, conflicting, symlinked, or oversized stored identity stops startup without silently dropping records or regenerating over the evidence. Existing audit indexes are strictly shape/digest/order checked, locally written atomically with a 32 MiB cap, and a missing or valid-stale derived index is regenerated only after the complete record store validates. Oversized runtime records are not written as durable files or audit-index entries, symlinked durable-output directories are not followed, the current manifest is exposed through `GET /v1/iso20022/audit/messages`, configured age/count retention preserves live replay identities while compacting replay-expired details, `audit_export_dir` mirrors digest-bound manifest/notary preimages to an operator-managed external spool, and the operator verification/readiness scripts gate publication and archived evidence | Run provider-specific production canaries against the selected archival/notary vendors and archive evidence summaries that pass the production-readiness gate |
 
 ## Public Interface Notes
 

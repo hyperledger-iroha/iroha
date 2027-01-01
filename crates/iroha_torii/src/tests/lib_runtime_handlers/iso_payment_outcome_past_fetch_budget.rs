@@ -56,7 +56,7 @@ impl IsoPaymentOutcomeFixture {
 async fn wait_for_iso_payment_code(runtime: &Iso20022BridgeRuntime, code: &str) {
     tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code()
             != code
@@ -88,7 +88,7 @@ async fn iso_projection_worker_reconciles_payment_past_fetch_budget_without_exit
     fixture.assert_full_prefix_refuses_payment();
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .status_label(),
         "Accepted"
@@ -98,7 +98,9 @@ async fn iso_projection_worker_reconciles_payment_past_fetch_budget_without_exit
         .send(fixture.applied_block_event(502))
         .expect("the worker is subscribed");
     wait_for_iso_payment_code(&runtime, "ACSC").await;
-    let payment = runtime.message_status("outcome-payment").unwrap();
+    let payment = runtime
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(payment.settled_at(), fixture.canonical_payment_time());
     let native = payment.native_payment_json();
     assert_eq!(native["carrier"]["height"].as_u64(), Some(501));
@@ -131,7 +133,7 @@ async fn iso_projection_worker_reconciles_payment_past_fetch_budget_without_exit
     );
     assert_eq!(
         restored
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "PDNG"
@@ -144,7 +146,9 @@ async fn iso_projection_worker_reconciles_payment_past_fetch_budget_without_exit
         shutdown.clone(),
     )
     .expect("startup reconciliation reads 501 through checkpoint ancestry");
-    let recovered = restored.message_status("outcome-payment").unwrap();
+    let recovered = restored
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(recovered.pacs002_code(), "ACSC");
     assert_eq!(recovered.settled_at(), fixture.canonical_payment_time());
     assert_eq!(recovered.native_payment_json(), native);
@@ -173,7 +177,7 @@ async fn iso_projection_worker_retries_a_busy_history_pool_instead_of_exiting() 
     );
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .status_label(),
         "Accepted"
@@ -192,7 +196,9 @@ async fn iso_projection_worker_retries_a_busy_history_pool_instead_of_exiting() 
         .expect("the worker is subscribed");
     tokio::time::sleep(ISO_BRIDGE_PROJECTION_RETRY_INTERVAL * 8).await;
     assert!(!worker.is_finished(), "a busy pool never stops the worker");
-    let pending = runtime.message_status("outcome-payment").unwrap();
+    let pending = runtime
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(pending.status_label(), "Accepted");
     assert!(pending.settled_at().is_none());
     // No later block or notification arrives: the worker's own retry completes it.
@@ -200,7 +206,7 @@ async fn iso_projection_worker_retries_a_busy_history_pool_instead_of_exiting() 
     wait_for_iso_payment_code(&runtime, "ACSC").await;
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .settled_at(),
         fixture.canonical_payment_time()
@@ -250,7 +256,7 @@ async fn iso_projection_worker_keeps_running_when_a_block_exceeds_the_whole_carr
     );
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .status_label(),
         "Accepted"
@@ -273,7 +279,9 @@ async fn iso_projection_worker_keeps_running_when_a_block_exceeds_the_whole_carr
         !worker.is_finished(),
         "one oversized block never stops the worker"
     );
-    let pending = runtime.message_status("outcome-payment").unwrap();
+    let pending = runtime
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(pending.status_label(), "Accepted");
     assert!(pending.settled_at().is_none());
     assert_eq!(

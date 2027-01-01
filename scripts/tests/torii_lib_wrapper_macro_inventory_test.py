@@ -168,8 +168,8 @@ FAMILIES = {
                 )
             ),
         ),
-        definition_sha256="91efa9712a978dd39f390c2e2a2beb09e8bb5682eb6e0e6beeca0d520308646b",
-        expanded_preimage_sha256="99c1e888d9679f3383324e394ea4973b6036f5bf13790c57116779a0801dad25",
+        definition_sha256="2416c4d2433bafc3a3ab01f80d1152b9c19c42e318cf99c2dbc244135e2a2f4a",
+        expanded_preimage_sha256="c4ab3fe438c8031ce669b78cbd74a23aae3c4974b05306e318f1ade48322c5b1",
     ),
     "iso_lifecycle_submission_handlers": WrapperFamily(
         parameters=("handler", "message_type", "access_context"),
@@ -229,8 +229,8 @@ ROUTE_MACRO_DEFINITION_SHA256 = {
 }
 ROUTE_POLICY_DECLARATIONS_SHA256 = "45e338dd13463fe9205339f9a4dca306c027781911adc469443fa2245276c3d2"
 ROUTE_POLICY_NAMES = ('canonical_account_delete', 'canonical_account_get', 'canonical_account_proof_get', 'canonical_account_post', 'canonical_account_proof_post', 'canonical_signature_delete', 'canonical_signature_get', 'optional_canonical_signature_get', 'canonical_signature_post', 'canonical_signed_post', 'layered_canonical_account_post', 'layered_canonical_signature_get', 'layered_canonical_signature_post', 'layered_canonical_signed_post', 'layered_public_get', 'limited_canonical_account_get', 'limited_canonical_account_post', 'limited_canonical_signature_post', 'limited_optional_canonical_signature_post', 'limited_canonical_signed_post', 'limited_hardened_canonical_signature_get', 'limited_operator_get', 'limited_operator_post', 'limited_protocol_handshake_get', 'limited_protocol_handshake_post', 'limited_public_get', 'limited_unauthenticated_get', 'limited_public_post', 'limited_unauthenticated_post', 'private_root_owner_get', 'onboarding_get', 'onboarding_post', 'operator_credential_post', 'operator_delete', 'operator_get', 'operator_post', 'protocol_handshake_post', 'public_get', 'public_post', 'unauthenticated_any', 'unauthenticated_get')
-ROUTE_ROW_COUNT = 644
-ROUTE_TUPLE_SHA256 = "3868108d596b7419793bbd9c5bd0c78d6d74cf0b65bb05e1f90e398896c3158c"
+ROUTE_ROW_COUNT = 659
+ROUTE_TUPLE_SHA256 = "e5848e53bffa16d64fc7e2866171185b812c8aaff24177096f802eee2c3a2abe"
 
 
 def _normalized_tokens(source: str) -> bytes:
@@ -1277,8 +1277,8 @@ class ToriiWrapperMacroInventoryTest(unittest.TestCase):
                 '"v1/accounts/recovery/finalize"',
             ),
             (
-                "runtime.mark_queued(&msg_id);",
-                "runtime.mark_queued(&msg_id); runtime.mark_queued(&msg_id);",
+                "runtime.mark_queued(&message);",
+                "runtime.mark_queued(&message); runtime.mark_queued(&message);",
             ),
             (
                 "(\n"

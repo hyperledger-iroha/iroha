@@ -218,14 +218,14 @@ Thirty synchronized streams produce 30 tickets per second. The example
 charges 1,925,120 and 1,286,144 bytes per ticket, including block rounding,
 directory and marker allowances, and space to stage the largest shard.
 The first command exits 1. With 4 GiB and a 4,096-ticket ceiling, the batch
-at 88 seconds already exceeds the byte limit. The default 14-day window
+at 66 seconds already exceeds the byte limit. The default 14-day window
 would require 36,288,000 tickets and 58,265,174,016,000 bytes in total.
 Even one continuous stream exceeds both limits. The planner returns zero
 for `max_whole_streams_per_spool` and `null` for `minimum_independent_spools`.
 
 The second command exits 0 for a shorter modeled policy. With four seconds of
 finality lag it needs 1,920 tickets and 3,082,813,440 bytes. One spool can
-hold up to 41 whole streams under these assumptions. The planner never
+hold up to 31 whole streams of one account under these assumptions. The planner never
 changes policy. To sign for those windows, the watcher's
 `--da-hot-retention-secs 20 --da-cold-retention-secs 60` must match Torii's
 enforced Taikai class and availability policies. For a dedicated live spool,
@@ -243,8 +243,8 @@ original signed retention settings and reuses its recorded rent rates even
 if restarted with different defaults. A new fragment uses the current flags.
 
 The third command models ten minutes at default retention. Each stream needs
-600 tickets and 963,379,200 bytes. Four whole streams fit per spool, so
-30 streams need at least eight independent spools. The exit code remains 1
+600 tickets and 963,379,200 bytes. Three whole streams fit per spool, so
+30 streams need at least ten independent spools. The exit code remains 1
 because the full workload exceeds one spool. This calculation keeps every
 rendition of a stream together and assumes independent capacity and identical
 reservations on each spool. Endpoints sharing storage count once. The planner
@@ -260,6 +260,12 @@ event then retains every ticket, and no continuous stream can fit indefinitely.
 Finalized expiry makes a ticket eligible for removal. Torii attempts to
 reclaim at most four expired tickets per submission. Busy or damaged entries
 can stay charged. Leave headroom for delayed cleanup and larger segments.
+
+One producer account cannot fill a spool. After its first ticket, Torii lets
+it hold at most three times what it leaves free. The planner assumes that one
+account publishes the whole workload and reports its share of the bytes and
+tickets as `producer_share`. Other producers' traffic belongs in the reserved
+values and shrinks that share.
 Budget separately for manifests, receipts, replay records and unacknowledged
 anchor evidence. These can remain on disk after local source expiry.
 

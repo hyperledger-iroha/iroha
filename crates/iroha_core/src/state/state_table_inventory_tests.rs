@@ -2226,7 +2226,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         uses: &[("MerkleTree", 8)],
         owner: UseOwner::Other(
             Use::BlockContent,
-            "The immutable block reader decodes the execution output tree carried in BlockResult.output_merkle",
+            "The immutable block reader decodes the execution output tree carried in BlockResult.output_merkle into charged backing",
         ),
     },
     ConstructionUse {
@@ -2858,6 +2858,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "TransactionsReadOnly",
     "TransactionsStorage",
     "TransactionsView",
+    "WalkCountedJournal",
     "World",
     "WorldBlock",
     "WorldBlockFields",

@@ -4584,7 +4584,7 @@ mod tests {
             .expect("viewer processes publisher KeyUpdate");
         // Wait for the file and for the writer to hand it back, so that the writer is not
         // still syncing the directory when the test removes it.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while !path.exists()
             || handle_viewer
                 .inner

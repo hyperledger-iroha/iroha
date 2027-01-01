@@ -12751,7 +12751,7 @@
    {"id": "rescue", "pattern": "[Rr]escue"},
    {"id": "sm3", "pattern": "\\bSm3\\b"}
   ],
-  "exclude": ["(^|/)tests?(/|\\.rs$)", "_tests?\\.rs$", "/tests/", "fixture"],
+  "exclude": ["(^|/)tests?(/|\\.rs$)", "_tests?\\.rs$", "_tests?/", "/tests/", "fixture"],
   "primitive_audit": {
    "what": "The primitive-level audit and its deterministic vectors are task H.1's artifact. This inventory records which product uses which digest and points at H.1's keys; it repeats no vector.",
    "owner_task": "H.1",

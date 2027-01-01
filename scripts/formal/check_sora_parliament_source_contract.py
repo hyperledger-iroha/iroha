@@ -4154,8 +4154,7 @@ def require_parliament_beacon_requirement(beacon: str, producer: str, readiness:
         ) -> Result<(), String> {
             let slot = (BeaconSessionId::for_network_v1(&current.network_id), height);
             if world.global_beacon_pulse_slots().get(&slot).is_some()
-                || world.global_beacon_pulse_slots().iter().count()
-                    != world.global_beacon_pulses().iter().count()
+                || world.global_beacon_pulse_slots().len() != world.global_beacon_pulses().len()
             {
                 return Err("native beacon witness repeats or contradicts committed pulse history".into());
             }

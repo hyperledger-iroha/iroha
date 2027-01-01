@@ -2107,7 +2107,7 @@ fn https_deliveries_to_one_host_each_connect_to_their_own_vetted_address() {
         let url = Url::parse("http://webhook.invalid/hook").expect("valid url");
         let (first_addrs, second_addrs) = ([first_addr], [second_addr]);
         let (first_status, second_status, (), ()) =
-            tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
                 tokio::join!(
                     super::http_post_https(&url, &first_addrs, &[], b"event"),
                     super::http_post_https(&url, &second_addrs, &[], b"event"),

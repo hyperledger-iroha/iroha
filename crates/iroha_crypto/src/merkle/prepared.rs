@@ -99,8 +99,9 @@ mod tests {
     use super::*;
     use crate::Hash;
     use norito::core::{
-        DecodeFromSlice, DecodeLimits, SequenceSpan, WireLayout, WireLayoutGuard,
-        active_decode_limits_remaining, serialize_to_buffer, with_decode_limits_scope,
+        DecodeFromSlice, DecodeLimits, SequenceSpan, WireLayout, WireLayoutGuard, len_prefix_len,
+        seq_len_prefix_len, serialize_to_buffer, with_decode_limits_measured,
+        with_decode_limits_scope,
     };
 
     #[test]
@@ -108,7 +109,7 @@ mod tests {
         for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
             let _layout = WireLayoutGuard::enter(layout);
             for scheme in [MerkleHashScheme::ApplicationV1, MerkleHashScheme::Sha256V1] {
-                for len in [0_u8, 1, 2, 3, 7, 16, 17, 127] {
+                for len in [0_u8, 1, 2, 3, 7, 16, 17, 127, 128] {
                     let leaves = (0..len)
                         .map(|b| HashOf::from_untyped_unchecked(Hash::prehashed([b; Hash::LENGTH])))
                         .collect();
@@ -116,55 +117,71 @@ mod tests {
                         MerkleTree::<()>::from_serialized_parts(scheme.wire_id(), leaves).unwrap();
                     let mut bytes = Vec::new();
                     serialize_to_buffer(&expected, &mut bytes).unwrap();
-                    let budget = AllocationBudget::new(usize::MAX);
+                    // The original pool holds the spans and the node cache together
+                    // only until decoding finishes. An empty tree needs neither.
+                    let count = usize::from(len);
+                    let spans = count * size_of::<SequenceSpan>();
+                    let nodes = std::mem::size_of_val(expected.nodes.as_slice());
+                    let peak = spans + nodes;
+                    let budget = AllocationBudget::new(peak);
                     let read = || ChargedMerkleTree::<()>::decode_payload(&bytes, &budget);
-                    let limits = |storage| {
-                        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, storage, 32)
-                    };
+                    // Norito charges both declared field bodies even for an empty tree.
+                    // Each element also costs one metadata byte, its declared hash
+                    // payload, a span and the nominal owned hash slot.
+                    let leaves_len = seq_len_prefix_len(count)
+                        + count * (len_prefix_len(Hash::LENGTH) + Hash::LENGTH);
+                    let storage = spans + count * size_of::<HashOf<()>>();
+                    let logical =
+                        size_of::<u8>() + leaves_len + count * (1 + Hash::LENGTH) + storage;
+                    let limits = |bytes| DecodeLimits::new(count, leaves_len, count, bytes, 32);
                     let owned = || MerkleTree::<()>::decode_from_slice(&bytes);
-                    // The declared field lengths are charged as well as the sequence
-                    // storage. Measure the owned walk; the charged walk must cost the same.
-                    let logical = with_decode_limits_scope(limits(usize::MAX), || {
-                        owned().unwrap();
-                        let left = active_decode_limits_remaining().unwrap();
-                        usize::MAX - left.max_total_allocated_bytes()
-                    });
-                    assert!(
-                        logical
-                            > usize::from(len)
-                                * (size_of::<SequenceSpan>() + size_of::<HashOf<()>>())
-                    );
-                    assert!(with_decode_limits_scope(limits(logical - 1), owned).is_err());
-                    assert!(matches!(
-                        with_decode_limits_scope(limits(logical - 1), read),
-                        Err(DecodeIntoError::Codec(_))
-                    ));
-                    assert_eq!(budget.reserved_bytes(), 0);
-                    let (ordinary, used) =
-                        with_decode_limits_scope(limits(logical), owned).unwrap();
+                    for allowed in [storage, logical - 1] {
+                        let refused = with_decode_limits_scope(limits(allowed), owned).unwrap_err();
+                        assert!(matches!(
+                            refused,
+                            Error::TotalAllocationExceeded { attempted, limit }
+                                if limit == allowed as u64 && limit < attempted && attempted <= logical as u64
+                        ));
+                        assert!(matches!(
+                            with_decode_limits_scope(limits(allowed), read),
+                            Err(DecodeIntoError::Codec(error))
+                                if error.decode_resource_error() == refused.decode_resource_error()
+                        ));
+                        assert_eq!(budget.reserved_bytes(), 0);
+                    }
+                    let exact = limits(logical);
+                    let (ordinary, usage) = with_decode_limits_measured(exact, owned);
+                    let (ordinary, used) = ordinary.unwrap();
                     assert_eq!(used, bytes.len());
                     assert_eq!(ordinary, expected);
-                    let tree = with_decode_limits_scope(limits(logical), read).unwrap();
+                    assert_eq!(usage.total_elements(), count);
+                    assert_eq!(usage.total_allocated_bytes(), logical);
+                    let (tree, charged_usage) = with_decode_limits_measured(exact, read);
+                    let tree = tree.unwrap();
+                    assert_eq!(charged_usage, usage);
                     assert_eq!(tree.scheme, scheme);
                     assert_eq!(tree.nodes.as_slice(), expected.nodes.as_slice());
-                    assert_eq!(
-                        budget.reserved_bytes(),
-                        std::mem::size_of_val(expected.nodes.as_slice())
-                    );
+                    assert_eq!(budget.peak_reserved_bytes(), peak);
+                    assert_eq!(budget.reserved_bytes(), nodes);
                     drop(tree);
                     assert_eq!(budget.reserved_bytes(), 0);
-                    let peak = budget.peak_reserved_bytes();
                     if peak != 0 {
                         budget.set_limit_bytes(peak - 1);
                         assert!(matches!(
-                            read(),
+                            with_decode_limits_scope(exact, read),
                             Err(DecodeIntoError::Destination(ChargedBufferError::Admission(
                                 _
                             )))
                         ));
                         assert_eq!(budget.reserved_bytes(), 0);
                         budget.set_limit_bytes(peak);
-                        assert_eq!(read().unwrap().nodes.as_slice(), expected.nodes.as_slice());
+                        assert_eq!(
+                            with_decode_limits_scope(exact, read)
+                                .unwrap()
+                                .nodes
+                                .as_slice(),
+                            expected.nodes.as_slice()
+                        );
                         assert_eq!(budget.reserved_bytes(), 0);
                     }
                 }

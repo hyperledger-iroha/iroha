@@ -44,8 +44,9 @@ signed receipt and exact pin scope. Clients select the response format with
 | 401 Unauthorized | Missing or invalid canonical account authentication. |
 | 409 Conflict | Duplicate `client_blob_id` with mismatched metadata. |
 | 413 Payload Too Large | Exceeds configured blob length limit. |
-| 429 Too Many Requests | Rate limit hit. |
-| 503 Service Unavailable | Bounded ingest compute capacity is saturated; retry later. |
+| 429 Too Many Requests | Rate limit hit, or the producer already holds its share of the compute lane. |
+| 503 Service Unavailable | Every place in the bounded compute lane is taken; retry later. |
+| 507 Insufficient Storage | The retained source budget is full, or the producer holds its share of it. |
 | 500 Internal Error | Unexpected failure (logged + alert). |
 
 ```
@@ -271,9 +272,14 @@ and checking any supplied manifest.
    `torii.da_ingest.max_concurrent_compute_jobs` (default `1`). The owned
    semaphore permit remains inside the physical worker, so cancelling an HTTP
    request cannot admit replacement work while its detached computation is
-   still running. Admission is fail-fast: a request that reaches a saturated
-   compute boundary receives `503` instead of retaining its decoded payload in
-   an unbounded semaphore wait queue.
+   still running. A request takes one place in the lane before any of this
+   work and keeps it until its last job has ended. Its jobs then wait for a
+   slot in arrival order. There are four places for each slot, and one producer
+   may hold as many places as there are slots. A producer above that share
+   receives `429` and a full lane answers `503`, both before any work, so
+   decoded payloads never collect in an unbounded wait queue. Resumable uploads
+   take the same place and keep at most one restored payload per slot in
+   memory.
 5. Compare `retention_policy.required_replicas` with the configured replication
    policy. The prepared receipt records the effective replica count.
 6. Require the exact genesis-derived `NetworkId`, bind `owner` to the
@@ -718,6 +724,13 @@ It freezes the signed server assignment under the quota and writer locks
 before charging the ticket. A capacity refusal leaves the sequence available
 and the publisher can retry identical bytes after the spool drains. An
 existing assignment always keeps its original deadline.
+
+One producer cannot use up the budget. The journal records the producer of each
+ticket. A producer's first ticket needs only free space. With each further
+ticket it may hold at most three times what it leaves free, in bytes and in
+tickets. A single producer therefore keeps at most three quarters of the budget
+and two keep at most three sevenths each. A producer above its share is refused
+with HTTP 507 while the others can still ingest.
 
 A new admission can reclaim up to
 four expired tickets using finalized block time. The deadline is the later of

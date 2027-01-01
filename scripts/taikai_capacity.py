@@ -2,8 +2,8 @@
 """Size independent Torii source spools for synchronized, indivisible Taikai streams.
 
 Each rendition contributes one distinct ticket per stream per segment starting at
-t=0. Every spool has the same budget and reservations. Exit 1 means the full
-workload exceeds one spool. The projection assumes repeated manifest geometry
+t=0. One producer account publishes all of them. Every spool has the same
+budget and reservations. Exit 1 means the full workload exceeds one spool. The projection assumes repeated manifest geometry
 and timely reclamation. It does not authenticate manifests, route streams or
 predict I/O throughput, lock contention, repairs or other traffic.
 """
@@ -18,6 +18,7 @@ from pathlib import Path
 # Checked against Torii, the DA geometry and the publisher in taikai_capacity_test.py.
 BLOCK = 4096
 MAX_TICKETS = 4096
+SHARE_OF_FREE = 3
 MAX_CHUNKS = 16 * 1024
 MAX_LENGTH = 2 * 1024 * 1024
 DEFAULT_BUDGET = 4_294_967_296
@@ -43,6 +44,15 @@ def ticket_charge(lengths: list[int]) -> int:
         extents.append(((length + BLOCK - 1) // BLOCK + 1) * BLOCK)
     # Source directory and completion marker, plus the Taikai publication marker.
     return 2 * BLOCK + 2 * BLOCK + sum(extents) + max(extents)
+
+
+def producer_share(free: int, tickets: int) -> int:
+    """Match source_quota::admit for a producer that would hold this many tickets.
+
+    A first ticket needs only free space. With more, the producer may hold
+    SHARE_OF_FREE times what it leaves free.
+    """
+    return free if tickets <= 1 else free * SHARE_OF_FREE // (SHARE_OF_FREE + 1)
 
 
 def _manifest(path: str) -> tuple[list[int], int, int]:
@@ -133,10 +143,17 @@ def plan(args: argparse.Namespace) -> dict:
         return {"tickets": tickets, "bytes": charge}
 
     def demand(batches: int) -> dict:
-        return {key: reserved[key] + streams * n for key, n in stream_demand(batches).items()}
+        return {key: streams * n for key, n in stream_demand(batches).items()}
 
-    def limits(load: dict) -> list[str]:
-        return [key for key, limit in ceilings.items() if load[key] > limit]
+    def share(tickets: int) -> dict:
+        """What one producer may hold of each resource with this many tickets."""
+        return {
+            key: producer_share(limit - reserved[key], tickets)
+            for key, limit in ceilings.items()
+        }
+
+    def limits(own: dict) -> list[str]:
+        return [key for key, limit in share(own["tickets"]).items() if own[key] > limit]
 
     # Until the last rung reaches steady state, each batch adds at least
     # one ticket. The ticket cap therefore bounds the binary search.
@@ -158,16 +175,21 @@ def plan(args: argparse.Namespace) -> dict:
     if args.duration_secs is not None:
         duration = _integer(args.duration_secs, "--duration-secs", 1)
         batches = (duration * US + period - 1) // period
-    peak = None if batches is None else demand(batches)
-    exceeded = ["bytes", "tickets"] if peak is None else limits(peak)
+    own = None if batches is None else demand(batches)
+    exceeded = ["bytes", "tickets"] if own is None else limits(own)
+    peak = None if own is None else {key: reserved[key] + n for key, n in own.items()}
     # Floor each resource independently before dividing the workload. Free
     # space on two spools cannot be combined to hold a single stream.
     per_stream = None if batches is None else stream_demand(batches)
     capacity = {
-        key: 0 if per_stream is None else (limit - reserved[key]) // per_stream[key]
-        for key, limit in ceilings.items()
+        key: 0 if per_stream is None else limit // per_stream[key]
+        for key, limit in share(2).items()
     }
     whole = min(capacity.values())
+    if not whole and per_stream is not None and not limits(per_stream):
+        # A stream that consists of one ticket is this producer's first in the spool.
+        whole = 1
+        capacity = {key: max(1, count) for key, count in capacity.items()}
     return {
         "fits": not exceeded,
         "duration_secs": args.duration_secs,
@@ -178,6 +200,7 @@ def plan(args: argparse.Namespace) -> dict:
         "issued_ahead_secs": args.issued_ahead_secs,
         "reserved": reserved,
         "budget": ceilings,
+        "producer_share": share(2 if own is None else own["tickets"]),
         "renditions": renditions,
         "required_peak": peak,
         "per_stream_peak": per_stream,
@@ -200,8 +223,9 @@ def main() -> int:
     parser.add_argument("--segment-duration-us", type=int, default=DEFAULT_SEGMENT_US)
     parser.add_argument("--duration-secs", type=int, help="event length, default continuous")
     parser.add_argument("--budget-bytes", type=int, default=DEFAULT_BUDGET)
-    parser.add_argument("--reserved-bytes", type=int, default=0, help="existing non-expiring charge")
-    parser.add_argument("--reserved-tickets", type=int, default=0, help="existing non-expiring tickets")
+    parser.add_argument("--reserved-bytes", type=int, default=0, help="existing non-expiring charge of other producers")
+    parser.add_argument("--reserved-tickets", type=int, default=0,
+                        help="existing non-expiring tickets of other producers")
     parser.add_argument("--hot-retention-secs", type=int, help="override all policies in this model")
     parser.add_argument("--cold-retention-secs", type=int, help="override all policies in this model")
     parser.add_argument("--issued-ahead-secs", type=int, default=0,

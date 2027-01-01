@@ -602,6 +602,50 @@ fn ironwood_compiled_owner_index_matches_archived_contract_classification() {
 }
 
 #[test]
+fn storage_cache_requires_the_exact_baseline_and_preserves_encode_refusals() {
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+
+    let catalog = super::super::release_catalog().unwrap();
+    let mut selection = catalog.baseline.clone();
+    let mut cache = StorageValidationCache::default();
+    cache.validate(&selection, || Ok(())).unwrap();
+    assert_eq!(cache.0[0].0, catalog.baseline_id);
+
+    let exhausted = EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations: 0,
+        max_depth: usize::MAX,
+    };
+    let result = with_bounded_encode_work(exhausted, || {
+        let error = cache.validate(&selection, || unreachable!()).unwrap_err();
+        assert!(error.starts_with("selection encoding failed"));
+        Ok(())
+    });
+    assert!(matches!(
+        result,
+        Err(BoundedEncodeWorkError::Refused(
+            EncodeWorkRefusal::Operations
+        ))
+    ));
+
+    // Same storage, different last field. The cached baseline cannot authorize it.
+    selection.completion_closures.push(
+        iroha_data_model::runtime::definition::CompletionClosureV1 {
+            obligation: [7; 32],
+            definitions: vec![selection.services_profile],
+        },
+    );
+    assert_eq!(
+        cache.validate(&selection, || Err("different selection".into())),
+        Err("different selection".into())
+    );
+    assert_eq!(cache.0[1].0, selection.id().unwrap());
+}
+
+#[test]
 fn ironwood_compiled_storage_validation_cache_hits_and_bounds_memory() {
     let catalog = super::super::release_catalog().unwrap();
     let mut cache = super::StorageValidationCache::default();

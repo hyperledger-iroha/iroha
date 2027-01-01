@@ -2,6 +2,7 @@
 
 Run after lake build Fastpq.Security.TransactionAuth. Point CARGO_TARGET_DIR
 at an existing debug build of the workspace's Norito for the framing test.
+The signed wire test builds the Lean module that it imports.
 The Rust probes stop at the hashing boundary. The compact transfer vector
 uses its public witness and signature for independent verification.
 """
@@ -429,6 +430,8 @@ def test_compact_transfer_wire_in_lean(decoded_transfer, tmp_path):
     wire, signature, payload, key, _, _ = decoded_transfer
     path = tmp_path / "transfer.bin"
     path.write_bytes(wire)
+    # The tool imports this module; "lake env" does not build it.
+    subprocess.run(["lake", "build", "Fastpq.Security.SignedWire"], cwd=LEAN, check=True)
     command = ["lake", "env", "lean", "--run", "tools/FastpqSignedWireReplay.lean", path]
     result = subprocess.run(command, cwd=LEAN, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

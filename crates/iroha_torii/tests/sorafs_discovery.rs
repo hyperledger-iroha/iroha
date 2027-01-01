@@ -3903,6 +3903,36 @@ async fn sorafs_pin_manifest_distinguishes_missing_record_and_unavailable_anchor
     );
     Box::pin(harness.shutdown()).await;
 }
+/// Alias cache windows so wide that the time one test takes on a loaded host cannot
+/// move its proof into the next cache state.
+fn use_day_long_alias_windows(cfg: &mut actual_cfg::Root) {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let policy = &mut cfg.torii.sorafs_alias_cache;
+    policy.refresh_window = DAY * 2;
+    policy.positive_ttl = DAY * 4;
+    policy.hard_expiry = DAY * 6;
+    policy.rotation_max_age = DAY * 8;
+}
+/// Fetch an alias entry and check that its age is the one at the time of the request.
+async fn fetch_alias_entry_of_age(
+    harness: &ToriiHarness,
+    setup: &ManifestSetup,
+    alias: &str,
+    generated_at: u64,
+) -> json::Value {
+    let asked_at = unix_now_secs();
+    let entry = fetch_current_alias_entry(harness, setup, alias).await;
+    let answered_at = unix_now_secs();
+    let age = entry
+        .get("cache_age_seconds")
+        .and_then(json::Value::as_u64)
+        .expect("proof age");
+    assert!(
+        (asked_at - generated_at..=answered_at - generated_at).contains(&age),
+        "age {age} of a proof from {generated_at}, read between {asked_at} and {answered_at}"
+    );
+    entry
+}
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn sorafs_pin_manifest_returns_finalized_record_and_fresh_alias_projection() {
@@ -3913,6 +3943,7 @@ async fn sorafs_pin_manifest_returns_finalized_record_and_fresh_alias_projection
     cfg.torii.sorafs_storage.max_parallel_fetches = 1;
     cfg.torii.sorafs_storage.max_pins = 8;
     cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
+    use_day_long_alias_windows(&mut cfg);
     let harness = build_certified_torii_harness(&cfg);
     let mut next_height = 1;
     let setup = create_manifest_readback_setup(&harness, &mut next_height);
@@ -3957,7 +3988,7 @@ async fn sorafs_pin_manifest_returns_finalized_record_and_fresh_alias_projection
         pin_readback_status(&harness, &wrong).await,
         StatusCode::CONFLICT
     );
-    let alias = fetch_current_alias_entry(&harness, &setup, "docs-fresh/sora").await;
+    let alias = fetch_alias_entry_of_age(&harness, &setup, "docs-fresh/sora", generated_at).await;
     assert_eq!(
         alias.get("cache_state").and_then(json::Value::as_str),
         Some("fresh")
@@ -3972,12 +4003,6 @@ async fn sorafs_pin_manifest_returns_finalized_record_and_fresh_alias_projection
             .and_then(json::Value::as_u64),
         Some(positive_ttl)
     );
-    let age = alias
-        .get("cache_age_seconds")
-        .and_then(json::Value::as_u64)
-        .expect("fresh proof age");
-    assert!(age >= fresh_age.saturating_sub(2));
-    assert!(age <= fresh_age.saturating_add(5));
     let cache = alias
         .get("cache_evaluation")
         .expect("alias cache evaluation");
@@ -4043,6 +4068,7 @@ async fn sorafs_pin_manifest_returns_finalized_record_with_refreshing_alias() {
     cfg.torii.sorafs_storage.max_parallel_fetches = 1;
     cfg.torii.sorafs_storage.max_pins = 8;
     cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
+    use_day_long_alias_windows(&mut cfg);
     let harness = build_certified_torii_harness(&cfg);
     let mut next_height = 1;
     let setup = create_manifest_readback_setup(&harness, &mut next_height);
@@ -4077,7 +4103,7 @@ async fn sorafs_pin_manifest_returns_finalized_record_with_refreshing_alias() {
     );
     commit_pin_readback_fixture(&harness);
     assert_finalized_pin_readback(&harness, &setup, None).await;
-    let alias = fetch_current_alias_entry(&harness, &setup, "docs-refresh/sora").await;
+    let alias = fetch_alias_entry_of_age(&harness, &setup, "docs-refresh/sora", generated_at).await;
     assert_eq!(
         alias.get("cache_state").and_then(json::Value::as_str),
         Some("refresh")
@@ -4092,12 +4118,6 @@ async fn sorafs_pin_manifest_returns_finalized_record_with_refreshing_alias() {
             .and_then(json::Value::as_u64),
         Some(refresh_window)
     );
-    let age = alias
-        .get("cache_age_seconds")
-        .and_then(json::Value::as_u64)
-        .expect("proof age");
-    assert!(age >= positive_ttl.saturating_sub(refresh_window));
-    assert!(age <= refresh_age.saturating_add(5));
     Box::pin(harness.shutdown()).await;
 }
 #[tokio::test]
@@ -4110,13 +4130,14 @@ async fn sorafs_pin_manifest_returns_finalized_record_with_stale_alias() {
     cfg.torii.sorafs_storage.max_parallel_fetches = 1;
     cfg.torii.sorafs_storage.max_pins = 8;
     cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
+    use_day_long_alias_windows(&mut cfg);
     let harness = build_certified_torii_harness(&cfg);
     let mut next_height = 1;
     let setup = create_manifest_readback_setup(&harness, &mut next_height);
     let positive_ttl = harness.alias_policy.positive_ttl_secs();
     let now = unix_now_secs();
     let generated_at = now.saturating_sub(positive_ttl + 45);
-    let expires_at = now + 300;
+    let expires_at = now + positive_ttl;
     bind_alias_with_proof(
         &harness,
         &setup,
@@ -4130,7 +4151,7 @@ async fn sorafs_pin_manifest_returns_finalized_record_with_stale_alias() {
     );
     commit_pin_readback_fixture(&harness);
     assert_finalized_pin_readback(&harness, &setup, None).await;
-    let alias = fetch_current_alias_entry(&harness, &setup, "docs-stale/sora").await;
+    let alias = fetch_alias_entry_of_age(&harness, &setup, "docs-stale/sora", generated_at).await;
     assert_eq!(
         alias.get("cache_state").and_then(json::Value::as_str),
         Some("expired")
@@ -4231,6 +4252,7 @@ async fn sorafs_pin_manifest_returns_finalized_record_with_revoked_alias_project
     cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
     cfg.torii.sorafs_alias_cache.successor_grace = Duration::from_secs(0);
     cfg.torii.sorafs_alias_cache.governance_grace = Duration::from_secs(0);
+    use_day_long_alias_windows(&mut cfg);
     let harness = build_certified_torii_harness(&cfg);
     let mut next_height = 1;
     let setup = create_manifest_readback_setup(&harness, &mut next_height);
@@ -4241,7 +4263,7 @@ async fn sorafs_pin_manifest_returns_finalized_record_with_revoked_alias_project
         "docs-revoked",
         "gamma",
         now.saturating_sub(60),
-        now + 900,
+        now + harness.alias_policy.positive_ttl_secs(),
         setup.approved_epoch,
         setup.retention_epoch,
         &mut next_height,
@@ -4303,6 +4325,7 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
     cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
     cfg.torii.sorafs_alias_cache.successor_grace = Duration::from_secs(0);
     cfg.torii.sorafs_alias_cache.governance_grace = Duration::from_secs(0);
+    use_day_long_alias_windows(&mut cfg);
     let harness = build_certified_torii_harness(&cfg);
     let mut next_height = 1;
     let base = create_manifest_readback_setup(&harness, &mut next_height);
@@ -4321,7 +4344,7 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
         "docs-successor",
         "alpha",
         now.saturating_sub(60),
-        now + 900,
+        now + harness.alias_policy.positive_ttl_secs(),
         base.approved_epoch,
         base.retention_epoch,
         &mut next_height,
@@ -4401,6 +4424,7 @@ async fn sorafs_alias_listing_reports_governance_revocation() {
     cfg.torii.sorafs_storage.max_capacity_bytes = Bytes(1_048_576);
     cfg.torii.sorafs_alias_cache.successor_grace = Duration::from_secs(0);
     cfg.torii.sorafs_alias_cache.governance_grace = Duration::from_secs(0);
+    use_day_long_alias_windows(&mut cfg);
     let harness = build_certified_torii_harness(&cfg);
     let mut next_height = 1;
     let manifest =
@@ -4412,7 +4436,7 @@ async fn sorafs_alias_listing_reports_governance_revocation() {
         "docs-governance",
         "beta",
         now.saturating_sub(60),
-        now + 900,
+        now + harness.alias_policy.positive_ttl_secs(),
         manifest.approved_epoch,
         manifest.retention_epoch,
         &mut next_height,

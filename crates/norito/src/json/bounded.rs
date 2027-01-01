@@ -160,6 +160,7 @@ impl<'a> UnboundedJsonSink<'a> {
     }
 }
 impl JsonWriteSink for UnboundedJsonSink<'_> {
+    #[inline]
     fn push(&mut self, value: char) -> Result<(), BoundedJsonError> {
         self.output.push(value);
         Ok(())
@@ -1382,6 +1383,130 @@ mod tests {
         collections::BTreeMap,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    type ByteWriter = fn(&[u8], &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>;
+
+    #[test]
+    fn byte_strings_preserve_each_refusal_prefix_and_custom_sink_call() {
+        use super::super::{write_base64_json_to, write_upper_hex_json_string_to};
+
+        struct RefuseAt {
+            text: String,
+            limit: usize,
+            reserve: Option<usize>,
+        }
+        impl JsonWriteSink for RefuseAt {
+            fn reserve(&mut self, additional: usize) -> Result<(), BoundedJsonError> {
+                assert!(self.reserve.replace(additional).is_none());
+                Ok(())
+            }
+            fn push(&mut self, c: char) -> Result<(), BoundedJsonError> {
+                if self.text.len() == self.limit {
+                    return Err(BoundedJsonError::AllocationFailed);
+                }
+                self.text.push(c);
+                Ok(())
+            }
+            fn push_str(&mut self, _: &str) -> Result<(), BoundedJsonError> {
+                panic!("custom sinks must receive individual digits")
+            }
+        }
+
+        let writers: [(ByteWriter, &str, Option<usize>); 2] = [
+            (
+                write_upper_hex_json_string_to,
+                r#""FBFF00FBFF00FBFF""#,
+                Some(18),
+            ),
+            (write_base64_json_to, r#""+/8A+/8A+/8=""#, None),
+        ];
+        let bytes = [0xfb, 0xff, 0, 0xfb, 0xff, 0, 0xfb, 0xff];
+        for (write, expected, reserve) in writers {
+            for limit in 0..=expected.len() + 1 {
+                let prefix = &expected[..limit.min(expected.len())];
+                let result = |error| {
+                    if limit < expected.len() {
+                        Err(error)
+                    } else {
+                        Ok(())
+                    }
+                };
+                let mut custom = RefuseAt {
+                    text: String::new(),
+                    limit,
+                    reserve: None,
+                };
+                assert_eq!(
+                    write(&bytes, &mut custom),
+                    result(BoundedJsonError::AllocationFailed)
+                );
+                assert_eq!(custom.text, prefix);
+                assert_eq!(custom.reserve, reserve);
+                let mut counter = CheckedJsonSink::new(Destination::Count { limit });
+                assert_eq!(
+                    write(&bytes, &mut counter),
+                    result(BoundedJsonError::BodyTooLarge)
+                );
+                assert_eq!(counter.length, prefix.len());
+                assert_exact_write(limit, prefix.as_bytes(), |exact| {
+                    assert_eq!(
+                        write(&bytes, exact),
+                        result(BoundedJsonError::LengthMismatch)
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_byte_strings_admit_only_the_exact_destination() {
+        use super::super::{write_base64_json_to, write_upper_hex_json_string_to};
+
+        struct Encoded<'a> {
+            bytes: &'a [u8],
+            write: ByteWriter,
+        }
+        impl JsonSerialize for Encoded<'_> {
+            fn json_serialize(&self, _: &mut String) {
+                unreachable!("checked serialization only")
+            }
+            fn json_serialize_to(
+                &self,
+                out: &mut dyn JsonWriteSink,
+            ) -> Result<(), BoundedJsonError> {
+                (self.write)(self.bytes, out)
+            }
+        }
+
+        for len in [0, 1, 2, 3, 4, 5, 32, 3309, 65536] {
+            let bytes = vec![0xff; len];
+            let padding = ["", "/w==", "//8="][len % 3];
+            for (write, digits) in [
+                (
+                    write_upper_hex_json_string_to as ByteWriter,
+                    "FF".repeat(len),
+                ),
+                (write_base64_json_to, "////".repeat(len / 3) + padding),
+            ] {
+                let value = Encoded {
+                    bytes: &bytes,
+                    write,
+                };
+                let expected = format!(r#""{digits}""#);
+                DESTINATION_ALLOCATION_ATTEMPTS.with(|n| n.set(0));
+                assert_eq!(
+                    to_json_bounded_boxed(&value, expected.len() - 1),
+                    Err(BoundedJsonError::BodyTooLarge)
+                );
+                DESTINATION_ALLOCATION_ATTEMPTS.with(|n| assert_eq!(n.get(), 0));
+                assert_eq!(
+                    &*to_json_bounded_boxed(&value, expected.len()).unwrap(),
+                    expected.as_bytes()
+                );
+                DESTINATION_ALLOCATION_ATTEMPTS.with(|n| assert_eq!(n.get(), 1));
+            }
+        }
+    }
 
     #[test]
     fn binary_strings_preserve_every_digit_and_refusal_prefix() {

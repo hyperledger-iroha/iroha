@@ -5562,7 +5562,7 @@ class IsoOperatorReceiptVerifyTest(unittest.TestCase):
             (
                 "duplicate_embedded_record",
                 duplicate_embedded_record,
-                "records[1].message_id duplicates",
+                "records[1].filename duplicates",
             ),
             (
                 "missing_anchor_store_dir",
