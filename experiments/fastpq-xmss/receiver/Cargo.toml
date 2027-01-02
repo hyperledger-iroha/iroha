@@ -16,11 +16,12 @@ doctest = false
 
 [features]
 prover = [
-    "dep:rayon", "dep:parallel", "dep:pcs", "dep:keccak_gkr",
+    "dep:keccak256", "dep:rayon", "dep:parallel", "dep:pcs", "dep:keccak_gkr",
     "dep:fiat_shamir_prover", "dep:verifier", "lean_xmss/std",
 ]
 
 [dependencies]
+keccak256 = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
 fastpq_xmss_kernel = { path = "../kernel" }
 rayon = { version = "1.11.0", optional = true }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", default-features = false }

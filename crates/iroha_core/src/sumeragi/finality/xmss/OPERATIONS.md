@@ -6,8 +6,14 @@ seat's service UID, umask 077. Complete enrollment before the final
 genesis signature. Keep standard output strictly public.
 
 ```text
-kagami xmss enroll --issuer-dir <attempt>/xmss/taira-validator-N/xmss-issuer-v1 --validator-public-key ML_DSA_PUBLIC_KEY --tree-depth 27
+kagami xmss enroll --issuer-dir <attempt>/xmss/taira-validator-N/xmss-issuer-v1 --validator-public-key ML_DSA_PUBLIC_KEY --tree-depth 27 --threads 4
 ```
+
+The optional `--threads` accepts 1 to 64 workers per seat. The default of
+one uses the serial generator. Increase this only when the host has spare
+cores across all seats enrolling concurrently. Each worker builds disjoint
+subtrees of the same key in memory. Only the enrolling process publishes the
+completed key and cache. A failed attempt cannot be resumed.
 
 Use an absolute attempt path and set `sumeragi.xmss_issuer_dir` to that
 exact value. The default sibling of Kura is unsuitable for installer resets.
