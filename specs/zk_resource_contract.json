@@ -17401,6 +17401,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/fastpq/lane.rs",
+        "reason": "The local producer must replay all 16 citizen mints and 16 bond transfers in Taira's signed genesis entry. This floor sizes the existing entry independently of the admission ceiling for new deltas.",
+        "symbols": [
+          "GENESIS_EFFECTS"
+        ],
+        "exprs": {
+          "GENESIS_EFFECTS": "16 * 2"
+        }
+      },
+      {
         "reason": "XMSS share collection runs on committed history. The 8192-byte packet ceiling is shared by the collector, its local packet files and network admission. The outer frame allows an additional 1024 bytes for framing. These bounds affect auxiliary proof delivery only.",
         "files": [
           {
