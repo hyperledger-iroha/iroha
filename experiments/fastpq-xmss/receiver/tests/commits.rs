@@ -111,7 +111,8 @@ fn poll_keys() -> Vec<lean_xmss::LeanXmssExpandedSecretKey> {
         .map(|seat| {
             let mut seed = [0; 32];
             primitives::hash::shake256(&[b"public-poll-test/", &[seat], run.as_bytes()], &mut seed);
-            lean_xmss::LeanXmssExpandedSecretKey::pruned(&seed, 4).unwrap()
+            // Exercise two actual enrollment subtrees before signing genesis.
+            fastpq_xmss_receiver::enrollment::enrollment_key(&seed, 11, 2).unwrap()
         })
         .collect()
 }
@@ -166,21 +167,23 @@ fn replay_export() {
     assert!(b.verify(&proof));
     std::fs::write(dir.join("poll-proof.bin"), proof).unwrap();
 
-    // The registration roster is certified at the opening block, two heights
-    // before close. Reuse the original signatures for this exact prefix.
-    let mut opening = Batch::new(&keys).unwrap();
-    for row in &rows[..2] {
-        opening
-            .push(
-                row[5..].try_into().unwrap(),
-                u32::from_be_bytes(row[1..5].try_into().unwrap()),
-            )
+    // The release check needs 2..=2 and the poll opens at 3. Prove each
+    // exact prefix with the original shares, without signing any leaf twice.
+    for (length, name) in [(1, "poll-startup.bin"), (2, "poll-opening.bin")] {
+        let mut prefix = Batch::new(&keys).unwrap();
+        for row in &rows[..length] {
+            prefix
+                .push(
+                    row[5..].try_into().unwrap(),
+                    u32::from_be_bytes(row[1..5].try_into().unwrap()),
+                )
+                .unwrap();
+        }
+        let bytes = prefix
+            .prove(&sigs[..prefix.attestations().count()])
             .unwrap();
+        assert!(prefix.verify(&bytes));
+        assert!(!b.verify(&bytes));
+        std::fs::write(dir.join(name), bytes).unwrap();
     }
-    let prefix = opening
-        .prove(&sigs[..opening.attestations().count()])
-        .unwrap();
-    assert!(opening.verify(&prefix));
-    assert!(!b.verify(&prefix));
-    std::fs::write(dir.join("poll-opening.bin"), prefix).unwrap();
 }
