@@ -110,6 +110,15 @@ theorem staking_custody_admission :
 def operatorGenesis : World State :=
   { world with fam := { state with height := 1, noHistory := true, authenticatedGlobalInput := true } }
 
+/-- The decoder accepts token 5. Authorization alone cannot install it at a later height. -/
+theorem xmss_roster_genesis_admission :
+    let write := setCustom { env with policyOk := fun _ p => p == 5 } ⟨1⟩
+    (write xmssId 5).succeeds operatorGenesis = true ∧
+    (write xmssId 6).succeeds operatorGenesis = false ∧
+    (write xmssId 5).succeeds world = false ∧
+    (write "demo_parameter" 6).succeeds world = true := by
+  decide +kernel
+
 theorem pq_beacon_genesis_admission :
     (setCustom env ⟨1⟩ pqBeaconId 1).succeeds operatorGenesis = true ∧
     (setCustom env ⟨1⟩ pqBeaconId 2).succeeds operatorGenesis = false ∧

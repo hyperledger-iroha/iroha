@@ -74,6 +74,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Name,
+        reason: "Node-local XMSS directory names: one seat's private issuer custody, its published signature shares and the archive of completed finality proofs.",
+        literals: &[r"xmss-issuer-v1", r"xmss-public-v1", r"xmss-shares-v1"],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "The Taira migration certificate signs the canonical preimage of one runtime migration authorization statement.",
         literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],

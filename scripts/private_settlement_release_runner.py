@@ -234,6 +234,7 @@ LEAKAGE_STORAGE_COMPONENTS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("da_replay_cursor_journal", "da_replay_cache", "replay_cursors.journal", "kura_artifact", "content", "present"),
     ("sumeragi_record_store_id", "sumeragi_records", "store_id", "kura_artifact", "content", "present"),
     ("sumeragi_safety_record", "sumeragi_records", "{hex64}/{hex64}.record", "kura_artifact", "content", "exported"),
+    ("sumeragi_previous_safety_record", "sumeragi_records", "{hex64}/{hex64}.record.tmp", "kura_artifact", "content", "optional"),
     ("sumeragi_installation_log", "sumeragi_installation_log", "@file", "kura_artifact", "content", "exported"),
     ("sumeragi_body_custody_lock", "sumeragi_bodies", "bodies/{hex64}/.custody.lock", "kura_artifact", "marker", "present"),
     ("sumeragi_body", "sumeragi_bodies", "bodies/{hex64}/{dec20}/{hex64}", "kura_artifact", "content", "optional"),

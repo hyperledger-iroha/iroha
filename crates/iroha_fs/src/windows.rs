@@ -510,6 +510,25 @@ pub(super) fn sync_file_ordered(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// A deferred sync is the durable `FlushFileBuffers` as well.
+pub(super) fn sync_file_deferred(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Every sync inside the scope is already durable on Windows.
+pub(super) fn defer_syncs<T>(work: impl FnOnce() -> T) -> T {
+    work()
+}
+
+/// Deferred syncs are already durable on Windows: nothing to flush.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "shares the fallible Unix durability fence interface"
+)]
+pub(super) fn fence_other_devices(_path: &Path) -> io::Result<u64> {
+    Ok(0)
+}
+
 /// Ordered syncs are already durable on Windows: nothing to flush.
 #[allow(
     clippy::unnecessary_wraps,

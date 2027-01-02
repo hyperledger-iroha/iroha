@@ -725,6 +725,62 @@ fn commit_marker_write_failure_rolls_back_unpublished_append() {
     assert_eq!(store.read_index_count().unwrap(), 0);
     assert_eq!(store.read_hashes_count().unwrap(), 0);
 }
+/// Only the marker's own barrier orders the journals before its name, so a power failure before
+/// that may keep nothing, a part, an unwritten extent or all of each journal's tail, in any
+/// combination, with or without the staged marker. The marked prefix survives unchanged and the
+/// same block can be appended again.
+#[test]
+fn any_unordered_journal_tail_recovers_to_the_durable_marker() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let blocks_dir = primary_blocks_dir(&temp_dir);
+    let open = || BlockStore::with_fsync(&blocks_dir, FsyncMode::Batched, Duration::from_secs(60));
+    let mut store = open();
+    store.create_files_if_they_do_not_exist().unwrap();
+    let mut blocks = NativeBlocks::new();
+    store.append_block_to_chain(&blocks.next()).unwrap();
+    store.flush_pending_fsync(true).unwrap();
+    let journals =
+        [DATA_FILE_NAME, HASHES_FILE_NAME, INDEX_FILE_NAME].map(|name| blocks_dir.join(name));
+    let read = || journals.each_ref().map(|path| fs::read(path).unwrap());
+    let marker_path = store.commit_marker_path();
+    let durable = read();
+    let durable_marker = fs::read(&marker_path).unwrap();
+    let next = blocks.next();
+    store.append_block_to_chain(&next).unwrap();
+    let appended = read();
+    let staged_marker =
+        norito::encode_canonical(&store.commit_marker_for_count(2).unwrap()).unwrap();
+    drop(store);
+    let kept = |journal: usize, choice: usize| {
+        let (before, after) = (&durable[journal], &appended[journal]);
+        assert!(after.starts_with(before) && after.len() > before.len());
+        let mut bytes = after.clone();
+        match choice {
+            0 => bytes.truncate(before.len()),
+            1 => bytes.truncate(before.len() + (after.len() - before.len()) / 2),
+            2 => bytes[before.len()..].fill(0),
+            _ => {}
+        }
+        bytes
+    };
+    for state in 0..64_usize {
+        for (journal, path) in journals.iter().enumerate() {
+            fs::write(path, kept(journal, state >> (2 * journal) & 3)).unwrap();
+        }
+        fs::write(&marker_path, &durable_marker).unwrap();
+        if state.count_ones() % 2 == 1 {
+            fs::write(marker_path.with_extension("norito.tmp"), &staged_marker).unwrap();
+        }
+        let mut recovered = open();
+        recovered.prepare_strict_journals(true).unwrap();
+        assert_eq!(read(), durable, "state {state}");
+        assert_eq!(fs::read(&marker_path).unwrap(), durable_marker);
+        recovered.append_block_to_chain(&next).unwrap();
+        recovered.flush_pending_fsync(true).unwrap();
+        assert_eq!(read(), appended, "state {state}");
+        assert_eq!(fs::read(&marker_path).unwrap(), staged_marker);
+    }
+}
 #[test]
 fn commit_marker_ack_failure_with_new_readback_commits_append() {
     let temp_dir = TempDir::new().expect("temp dir");
@@ -1267,6 +1323,7 @@ fn fast_init_keeps_history_sparse_and_rejects_canonical_mutation() {
 #[test]
 fn fresh_commit_marker_reuses_its_synced_temporary_and_a_retry_resyncs() {
     let file_syncs = || COMMIT_MARKER_FILE_SYNCS.with(std::cell::Cell::get);
+    let stage_syncs = || COMMIT_MARKER_STAGE_SYNCS.with(std::cell::Cell::get);
     let temp_dir = TempDir::new().unwrap();
     let blocks_dir = primary_blocks_dir(&temp_dir);
     let mut store = BlockStore::new(&blocks_dir);
@@ -1276,21 +1333,24 @@ fn fresh_commit_marker_reuses_its_synced_temporary_and_a_retry_resyncs() {
     store.append_block_to_chain(&blocks.next()).unwrap();
     // The temporary this writer created and synced is the published object: on Unix the
     // second file barrier is redundant; the directory barrier and readback still run.
-    let before = file_syncs();
+    let (before, staged) = (file_syncs(), stage_syncs());
     store.write_commit_marker(1).unwrap();
     assert_eq!(file_syncs() - before, usize::from(!cfg!(unix)));
+    assert_eq!(stage_syncs(), staged);
     assert_eq!(
         store.read_commit_marker().unwrap().expect("marker").count,
         1
     );
-    // A temporary left by an earlier attempt has unknown durability: the published file
-    // is synced again.
+    // A temporary left by an earlier attempt has unknown durability, and only its sync puts
+    // the block files on the device before its name: it is synced durably before the rename,
+    // and the published file again after it.
     let marker = store.commit_marker_for_count(2).unwrap();
     let temporary = store.commit_marker_path().with_extension("norito.tmp");
     fs::write(&temporary, norito::encode_canonical(&marker).unwrap()).unwrap();
-    let before = file_syncs();
+    let (before, staged) = (file_syncs(), stage_syncs());
     store.write_commit_marker_value(&marker).unwrap();
     assert_eq!(file_syncs() - before, 1);
+    assert_eq!(stage_syncs() - staged, 1);
     assert_eq!(store.read_commit_marker().unwrap(), Some(marker.clone()));
     assert!(!temporary.exists());
     // Confirming a visible marker (the restart path) always repeats the file barrier.

@@ -117,7 +117,8 @@ fn exact_quorum_adversary_commits_through_driver() {
 /// O2 on the driver: a replica killed at each of its first write completions — just before the
 /// write is durable, or right after it and before anything waiting for it — never exposed
 /// anything its durable record did not cover (O-PBS at every exposure), never signed twice
-/// (O-SIGN) and rejoins (O-AGR, O-LIVE).
+/// (O-SIGN) and rejoins (O-AGR, O-LIVE), whether the crash keeps or loses the body-store changes
+/// that no durable record covers.
 #[test]
 fn o2_kill_at_each_write_completion() {
     let base = || {
@@ -136,8 +137,9 @@ fn o2_kill_at_each_write_completion() {
         writes.min(120)
     };
     for nth in 1..=last {
-        for before_durable in [true, false] {
+        for (before_durable, keep) in [(true, false), (false, false), (false, true)] {
             let mut sc = base();
+            sc.keep_unfenced_bodies = keep;
             sc.io_kill = Some(IoKill {
                 machine: 0,
                 nth,

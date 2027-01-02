@@ -27,6 +27,7 @@ def childId : String := "runtime_child_foundation_v1"
 def candidateId : String := "parliament_candidate_testing_v1"
 def checkpointId : String := "runtime_checkpoint_policy_v1"
 def operatorId : String := "sccp_test_network_operator"
+def xmssId : String := "sumeragi_xmss_v1"
 def pqBeaconId : String := "sumeragi_pq_beacon"
 def votingId : String := "validator_voting_upgrade_v1"
 def protectedNamespacesId : String := "gov_protected_namespaces"
@@ -86,6 +87,7 @@ def feeGuards (e : Env) (p : Nat) (s : State) : Guards :=
 
 def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : Guards :=
   [(!reservedIds.contains id, .closed), (!commandIds.contains id, .malformed),
+   (id != xmssId || (s.height == 1 && e.policyOk xmssId p), .policy),
    (id != pqBeaconId || (s.height == 1 && p == e.voting.pqV1), .policy),
    (id != votingId || votingPublication e.voting p s, .policy),
    (customContinuity e s id p, .policy),
@@ -212,6 +214,17 @@ theorem setCustom_service {e a id p q} {w w' : World State}
   have g := ((setCustom_ok ..).1 h).2.1
   have keep := g (customContinuity e w.fam id p, .policy) (by simp [classGuards])
   simpa [customContinuity, active, relevant, SccpService.covered, and_assoc] using keep
+
+/-- Publication checks the genesis header and the roster decoder. For this ID, `policyOk`
+projects `decode_xmss_parameter_v1`, including canonical encoding, committee size and distinct
+nonzero credentials. The signed genesis reader separately binds them to the validator order. -/
+theorem setCustom_xmss_genesis {e a p} {w w' : World State}
+    (h : (setCustom e a xmssId p).run w = .ok ((), w')) :
+    w.fam.height = 1 ∧ e.policyOk xmssId p = true ∧ w'.fam.custom xmssId = some p := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have q := g (w.fam.height == 1 && e.policyOk xmssId p, .policy) (by simp [classGuards])
+  simp only [Bool.and_eq_true, beq_iff_eq] at q
+  exact ⟨q.1, q.2, by simp [withCustom, stored, xmssId, settlementId]⟩
 
 /-- Only the exact signed-genesis beacon policy can be installed. -/
 theorem setCustom_pq_genesis {e a p} {w w' : World State}

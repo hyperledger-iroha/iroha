@@ -166,3 +166,32 @@ fn replay_export() {
     assert!(b.verify(&proof));
     std::fs::write(dir.join("poll-proof.bin"), proof).unwrap();
 }
+
+#[cfg(feature = "prover")]
+#[test]
+fn receiver_checks_one_reduction_across_both_keccak_windows() {
+    use lean_xmss::{LeanXmssExpandedSecretKey as Secret, sign};
+
+    parallel::set_num_threads(1);
+    let secrets: Vec<_> = (11..=14)
+        .map(|seat| Secret::pruned(&[seat; 32], 5).unwrap())
+        .collect();
+    let keys: Vec<_> = secrets.iter().map(|s| s.public_key().to_bytes()).collect();
+    let mut batch = Batch::new(&keys).unwrap();
+    let mut receiver = Batch::new(&keys).unwrap();
+    // 39 votes place the tail inside the head's last quarter.
+    for height in 2..=14 {
+        let mask = 15 ^ (1 << (height % 4));
+        batch.push(&vote(height), mask).unwrap();
+        receiver.push(&vote(height), mask).unwrap();
+    }
+    let signatures: Vec<_> = batch
+        .attestations()
+        .map(|(seat, index, msg)| sign(&secrets[seat], &msg, index))
+        .collect();
+    let proof = batch.prove(&signatures).unwrap();
+    assert!(receiver.verify(&proof));
+    assert!(!receiver.verify(&proof[..proof.len() - 32]));
+    receiver.push(&vote(15), 7).unwrap();
+    assert!(!receiver.verify(&proof));
+}

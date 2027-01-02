@@ -621,7 +621,10 @@ mod tests {
     fn threshold_polls_are_chosen_only_at_genesis() {
         let catalog = release_catalog().unwrap();
         let (selected, definitions) = catalog
-            .build_foundation(&[additions::PARLIAMENT_ANONYMOUS.module, additions::MLDSA_THRESHOLD_POLLS.module])
+            .build_foundation(&[
+                additions::PARLIAMENT_ANONYMOUS.module,
+                additions::MLDSA_THRESHOLD_POLLS.module,
+            ])
             .unwrap();
         selected.check_closure(&definitions).unwrap();
         assert!(application_polls_enabled(&selected).unwrap());

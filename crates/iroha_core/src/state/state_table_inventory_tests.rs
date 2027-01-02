@@ -6328,6 +6328,10 @@ const CARRIERS: &[Carrier] = &[
                 "bounded PQ beacon availability packet checked against the locally authenticated committee and certified round",
             ),
             (
+                "NetworkMessage.Xmss",
+                "bounded request for, or public XMSS share of, one committed Global height: a share is verified against the genesis roster, and no packet orders or signs anything",
+            ),
+            (
                 "NetworkMessage.PeersGossiper",
                 "peer addresses and transport capabilities",
             ),
@@ -13076,8 +13080,8 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
     let envelope = carrier("node_network_envelope");
     let mut network = carrier_types(envelope);
     assert_eq!(network[0].0, "NetworkMessage");
-    assert_eq!(network[0].1.len(), 13);
-    for variant in ["DaProposal", "PqBeacon"] {
+    assert_eq!(network[0].1.len(), 14);
+    for variant in ["DaProposal", "PqBeacon", "Xmss"] {
         assert!(
             network[0]
                 .1

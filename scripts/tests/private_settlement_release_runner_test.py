@@ -3654,6 +3654,12 @@ class LeakageStoragePathSlotsTests(unittest.TestCase):
             slots("sumeragi_records", "sumeragi_safety_record", f"{first}/{second}.record"),
             ("{hex64}/{hex64}.record", (first, second)),
         )
+        previous = f"{first}/{second}.record.tmp"
+        self.assertEqual(
+            slots("sumeragi_records", "sumeragi_previous_safety_record", previous),
+            ("{hex64}/{hex64}.record.tmp", (first, second)),
+        )
+        self.assertIsNone(slots("sumeragi_records", "sumeragi_safety_record", previous))
         self.assertEqual(
             slots("kura", "native_context", f"native-contexts/{height}-{first}.nrt"),
             (f"native-contexts/{height}-{{hex64}}.nrt", (first,)),

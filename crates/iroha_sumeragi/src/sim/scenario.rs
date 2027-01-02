@@ -415,6 +415,10 @@ pub struct Scenario {
     pub churn: Option<Churn>,
     /// Kill a machine at one write completion (§13.5 O2).
     pub io_kill: Option<IoKill>,
+    /// Whether a crash keeps the body-store changes that completed after the replica's last
+    /// durable safety record. The store only orders them (§12.3 O2), so by default a crash
+    /// loses all of them.
+    pub keep_unfenced_bodies: bool,
     /// Workload (per instance), `None` = idle.
     pub workload: Option<Workload>,
     /// Optional toy AMX application over the same unmodified consensus instances.
@@ -468,6 +472,7 @@ impl Scenario {
             script: Vec::new(),
             churn: None,
             io_kill: None,
+            keep_unfenced_bodies: false,
             workload: Some(Workload::default()),
             amx: None,
             clock_guard: None,

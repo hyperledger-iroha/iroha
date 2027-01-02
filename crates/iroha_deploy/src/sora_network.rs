@@ -1450,7 +1450,9 @@ fn build_validator_peers(
         .map(|nth| {
             let (public_key, private_key, pop) =
                 crate::localnet::generate_validator_key_pair(algorithm, seed, &nth.to_be_bytes())
-                    .wrap_err_with(|| format!("failed to generate consensus key pair for peer {nth}"))?;
+                    .wrap_err_with(|| {
+                    format!("failed to generate consensus key pair for peer {nth}")
+                })?;
             let (soranet_transport_public_key, soranet_transport_private_key) =
                 generate_soranet_transport_key_pair(seed, &nth.to_be_bytes()).wrap_err_with(
                     || format!("failed to generate SoraNet transport key pair for peer {nth}"),
@@ -2181,7 +2183,10 @@ fn render_peer_config(
         .iter()
         .map(|entry| {
             let mut t = Table::new();
-            t.insert("public_key".into(), Value::String(entry.consensus_key.clone()));
+            t.insert(
+                "public_key".into(),
+                Value::String(entry.consensus_key.clone()),
+            );
             t.insert(
                 "pop_hex".into(),
                 Value::String(entry.pop_hex.trim_start_matches("0x").to_owned()),

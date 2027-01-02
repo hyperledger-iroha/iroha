@@ -161,3 +161,129 @@ fn private_directory_and_custody_file_ordered_syncs_reach_the_fence() {
         "a durable sync registers nothing for the fence"
     );
 }
+
+/// A pending device of another volume, in the process-wide registry until dropped.
+struct OtherDevice(u64);
+
+impl OtherDevice {
+    fn pending(file: File) -> Self {
+        // No volume of this host has this id.
+        let id = u64::MAX;
+        assert!(apple_sync::register(id, file));
+        Self(id)
+    }
+}
+
+impl Drop for OtherDevice {
+    fn drop(&mut self) {
+        apple_sync::forget(self.0);
+    }
+}
+
+#[test]
+fn deferred_work_reaches_the_fence_and_a_commit_inside_it_still_flushes() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap().join("store");
+    let directory = crate::PrivateDirectory::open_or_create(&root).unwrap();
+    durability_fence().unwrap();
+    crate::defer_syncs(|| directory.sync()).unwrap();
+    assert_eq!(
+        durability_fence().unwrap(),
+        1,
+        "deferred work must be recorded for the next fence"
+    );
+    directory.sync().unwrap();
+    assert_eq!(
+        durability_fence().unwrap(),
+        0,
+        "a sync after the scope is durable again"
+    );
+
+    // The scope of an unwound or a nested call ends with that call.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::defer_syncs(|| panic!("interrupted work"));
+    }));
+    assert!(unwound.is_err());
+    directory.sync().unwrap();
+    assert_eq!(durability_fence().unwrap(), 0);
+    crate::defer_syncs(|| {
+        crate::defer_syncs(|| ());
+        directory.sync()
+    })
+    .unwrap();
+    assert_eq!(durability_fence().unwrap(), 1);
+
+    // A durable commit inside the scope is durable when it returns. Inside a durable commit the
+    // scope leaves its syncs to that commit.
+    let commit = |work: &dyn Fn() -> io::Result<()>| crate::durable_commit(work, |error| error);
+    let (result, flushed) = flushes(|| crate::defer_syncs(|| commit(&|| directory.sync())));
+    result.unwrap();
+    assert_eq!(flushed, 1);
+    let (result, flushed) = flushes(|| commit(&|| crate::defer_syncs(|| directory.sync())));
+    result.unwrap();
+    assert_eq!(flushed, 1);
+    let file = written(&root, "deferred");
+    // A commit inside that scope still orders its steps, and leaves the flush to the outer one.
+    let before = apple_sync::COMMIT_BARRIERS.get();
+    let nested = || crate::defer_syncs(|| commit(&|| crate::sync_file(&file)));
+    let (result, flushed) = flushes(|| commit(&nested));
+    result.unwrap();
+    assert_eq!(flushed, 1);
+    assert_eq!(
+        apple_sync::COMMIT_BARRIERS.get() - before,
+        1,
+        "an inner commit must order its steps with barriers"
+    );
+    let (result, flushed) = flushes(|| commit(&|| crate::sync_file_deferred(&file)));
+    result.unwrap();
+    assert_eq!(flushed, 1);
+    assert_eq!(durability_fence().unwrap(), 0);
+    crate::sync_file_deferred(&file).unwrap();
+    assert_eq!(durability_fence().unwrap(), 1);
+}
+
+#[test]
+fn a_publication_first_persists_the_deferred_syncs_of_other_devices() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let temporary = tempfile::tempdir().unwrap();
+    let dir = temporary.path();
+    durability_fence().unwrap();
+    crate::defer_syncs(|| crate::sync_file(&written(dir, "body"))).unwrap();
+    assert_eq!(
+        crate::fence_other_devices(dir).unwrap(),
+        0,
+        "the publication's own durable sync covers its device"
+    );
+    let other = OtherDevice::pending(written(dir, "other"));
+    assert_eq!(crate::fence_other_devices(dir).unwrap(), 1);
+    assert_eq!(crate::fence_other_devices(dir).unwrap(), 0);
+    drop(other);
+    assert_eq!(
+        durability_fence().unwrap(),
+        1,
+        "its own device stays pending"
+    );
+
+    // A device that cannot be flushed refuses every publication until it can.
+    let (reader, _writer) = io::pipe().unwrap();
+    let other = OtherDevice::pending(File::from(std::os::fd::OwnedFd::from(reader)));
+    for _ in 0..2 {
+        assert!(crate::fence_other_devices(dir).is_err());
+        assert!(durability_fence().is_err());
+    }
+    drop(other);
+    assert!(crate::fence_other_devices(&dir.join("absent")).is_err());
+}
+
+#[test]
+fn a_fence_flushes_through_a_directory_that_was_removed() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let temporary = tempfile::tempdir().unwrap();
+    let height = temporary.path().join("height");
+    fs::create_dir(&height).unwrap();
+    let other = OtherDevice::pending(File::open(&height).unwrap());
+    fs::remove_dir(&height).unwrap();
+    assert_eq!(crate::fence_other_devices(temporary.path()).unwrap(), 1);
+    drop(other);
+}

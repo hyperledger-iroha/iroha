@@ -150,6 +150,59 @@ pub fn durable_commit<T, E>(
     platform::durable_commit(work, flush_error)
 }
 
+/// Hand one open file's data and metadata to its device, for a later sync there to order and
+/// persist.
+///
+/// On Apple this is fsync(2). Until the next barrier or flush on the same device, a power failure
+/// may keep any subset of the I/O handed over since the previous one. [`sync_file_before_rename`]
+/// and [`sync_file_ordered`] end with such a barrier: everything handed over before them persists
+/// before any I/O after them. A durable sync on the device, the end of the [`durable_commit`] this
+/// thread runs, or [`durability_fence`] persists it. Elsewhere this is the platform's durable
+/// sync.
+///
+/// Use it for a step that nothing has to follow yet, or that a barrier on the same device follows
+/// before the first step that relies on it.
+///
+/// # Errors
+/// Returns the native sync error; the state of this file's writes on the device is then unknown.
+pub fn sync_file_deferred(file: &File) -> io::Result<()> {
+    platform::sync_file_deferred(file)
+}
+
+/// Run `work` with every sync that this thread makes through [`sync_file`] or a directory owner
+/// replaced by [`sync_file_deferred`].
+///
+/// Atomic publications inside `work` still put a barrier between the staged contents and their
+/// name, so a power failure never leaves a name with partial contents, and an earlier publication
+/// or removal persists before a later publication's name. Removals after the last publication may
+/// persist in any order.
+///
+/// Whoever acknowledges the work must first persist it: with [`durability_fence`], or, before a
+/// publication of its own that ends with a durable sync, with [`fence_other_devices`]. Inside a
+/// [`durable_commit`] the end of that commit persists it. A [`durable_commit`] inside `work` keeps
+/// its own order, and its own flush unless an outer commit ends with one.
+pub fn defer_syncs<T>(work: impl FnOnce() -> T) -> T {
+    platform::defer_syncs(work)
+}
+
+/// Persist this process's ordered and deferred syncs on every device but the one that holds
+/// `path`, before an atomic publication there that must not outlive them.
+///
+/// On the device of `path` itself nothing is needed: the publication's [`sync_file_before_rename`]
+/// orders them before its name, and its final durable sync persists them with it. A caller that
+/// calls this first, then publishes at `path` and succeeds, has made every earlier such sync
+/// durable no later than its own publication, with one device flush if all share a device. The
+/// device of `path` stays pending for [`durability_fence`].
+///
+/// Returns how many devices it flushed; 0 where every sync is already durable.
+///
+/// # Errors
+/// Returns the native error. The durability of the earlier syncs is then unknown and the caller
+/// must not publish.
+pub fn fence_other_devices(path: &Path) -> io::Result<u64> {
+    platform::fence_other_devices(path)
+}
+
 /// Order an open file before the durable sync of a directory on the same device.
 ///
 /// This serves the contents of a staged file before its rename, and every directory but the last
@@ -170,14 +223,14 @@ pub fn sync_file_before_rename(file: &File) -> io::Result<()> {
     }
 }
 
-/// Persist every ordered sync of this process, as a commit point needs before anything that
-/// depends on it leaves the process.
+/// Persist every ordered or deferred sync of this process, as a commit point needs before anything
+/// that depends on it leaves the process.
 ///
-/// On Apple this issues one `F_FULLFSYNC` per device with ordered syncs since its last fence and
-/// returns how many devices it flushed. Elsewhere ordered syncs are already durable: it returns 0.
+/// On Apple this issues one `F_FULLFSYNC` per device with such syncs since its last fence and
+/// returns how many devices it flushed. Elsewhere they are already durable: it returns 0.
 ///
 /// # Errors
-/// Returns the native flush error; the durability of earlier ordered syncs is then unknown.
+/// Returns the native flush error; the durability of those syncs is then unknown.
 pub fn durability_fence() -> io::Result<u64> {
     platform::durability_fence()
 }

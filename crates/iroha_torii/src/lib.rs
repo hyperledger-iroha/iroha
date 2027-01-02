@@ -26,7 +26,6 @@ mod error_display_tests;
 mod finality_interval;
 mod game;
 mod game_partitions;
-mod xmss_finality;
 mod history_producer;
 #[cfg(feature = "app_api")]
 mod identifier_resolution;
@@ -55,6 +54,7 @@ mod private_dataspaces;
 mod private_root_export;
 #[doc(hidden)]
 pub mod profile_stats;
+mod xmss_finality;
 // The HTTP benchmark uses a custom harness, so run its sampling tests here.
 #[cfg(all(test, feature = "telemetry"))]
 #[path = "../benches/torii_http_stack/attribution.rs"]
@@ -14892,6 +14892,7 @@ async fn handler_metrics(
     )
         .into_response())
 }
+#[cfg(feature = "app_api")]
 fn soracloud_runtime_status_sections(
     app: &SharedAppState,
 ) -> (
@@ -15034,6 +15035,7 @@ fn soracloud_runtime_status_sections(
 ///
 /// The three replica counts differ on purpose: a slot can be wanted without a host, and can have
 /// a host that does not serve it.
+#[cfg(feature = "app_api")]
 fn soracloud_hosted_http_topology_section(
     control_plane: &soracloud::ControlPlaneSnapshot,
 ) -> norito::json::Value {

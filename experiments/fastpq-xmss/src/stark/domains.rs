@@ -1,6 +1,4 @@
-//! Canonical Keccak commitment sizes and their selectors in the virtual row domain.
-
-use primitives::field::F192 as F;
+//! Canonical Keccak commitment sizes in the virtual row domain.
 
 const MIN_ROWS: usize = 1024;
 // At most 256 certificates with 21 votes each and 149 populated rows per vote.
@@ -32,28 +30,9 @@ pub(super) fn plan(written: usize) -> Vec<usize> {
     }
 }
 
-/// Multilinear indicator for the aligned interval starting at `start` with
-/// `2^log` rows. The low coordinates vary freely within that interval.
-pub(super) fn selector(point: &[F], start: usize, log: usize) -> F {
-    assert!(log <= point.len() && point.len() < usize::BITS as usize);
-    assert!(start < 1usize << point.len() && start.is_multiple_of(1usize << log));
-    point[log..]
-        .iter()
-        .enumerate()
-        .map(|(i, &r)| {
-            if start >> (log + i) & 1 == 0 {
-                F::ONE + r
-            } else {
-                r
-            }
-        })
-        .product()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use primitives::multilinear::eq_table_serial;
 
     #[test]
     fn exact_boundaries_choose_the_smaller_tail_only_when_useful() {
@@ -100,36 +79,8 @@ mod tests {
     }
 
     #[test]
-    fn selectors_factor_every_aligned_interval_of_the_equality_table() {
-        for seed in [2, 7, 41] {
-            for bits in 0..=8 {
-                let point: Vec<_> = (0..bits)
-                    .map(|i| F::new(seed + i as u64, 3 * seed, 13 + i as u64))
-                    .collect();
-                let table = eq_table_serial(&point);
-                for log in 0..=bits {
-                    let local = eq_table_serial(&point[..log]);
-                    for (index, interval) in table.chunks_exact(local.len()).enumerate() {
-                        let scale = selector(&point, index << log, log);
-                        assert_eq!(scale, interval.iter().copied().sum::<F>());
-                        for (&full, &low) in interval.iter().zip(&local) {
-                            assert_eq!(full, scale * low);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     #[should_panic]
     fn too_many_rows_are_rejected_before_rounding() {
         let _ = plan(usize::MAX);
-    }
-
-    #[test]
-    #[should_panic]
-    fn misaligned_interval_is_rejected() {
-        let _ = selector(&[F::ONE; 4], 6, 2);
     }
 }

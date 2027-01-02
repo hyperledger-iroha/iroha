@@ -59,7 +59,7 @@ def keccak(text):
 
 
 def ring_switch(text):
-    # The kernel samples one map after every Keccak reduction has finished.
+    # The kernel samples one map after the virtual Keccak opening is split.
     # Keep the pinned arithmetic and its tests, dropping the single-point driver.
     text = once(text, "use crate::transcript::Transcript;\n", "")
     text = once(text, section(text, "/// The 64 claims", "#[cfg(test)]"), "")
@@ -74,6 +74,18 @@ def prepare(repo, output):
 
     files = {name: read(name) for name in
              ("field", "hash", "merkle", "multilinear", "ring_switch", "transcript", "whir")}
+    # Virtual padding uses the state after the first 12 rounds on zero.
+    # Share the pinned round body with the full transcript permutation.
+    files["hash"] = once(
+        files["hash"],
+        "pub fn keccak_f(a: &mut [u64; STATE_LANES]) {\n    for rc in KECCAK_RC {",
+        """pub fn keccak_f(a: &mut [u64; STATE_LANES]) {
+    keccak_prefix(a, ROUNDS);
+}
+
+pub(super) fn keccak_prefix(a: &mut [u64; STATE_LANES], rounds: usize) {
+    for &rc in &KECCAK_RC[..rounds] {""",
+    )
     # No unchecked replay entry point. The constructor is private to the kernel.
     files["transcript"] = once(files["transcript"], "pub fn new(proof:", "pub(crate) fn new(proof:")
     # Omit compiler placement helpers and the unneeded upstream target-security label.

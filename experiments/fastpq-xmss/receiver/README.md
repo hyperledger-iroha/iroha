@@ -3,7 +3,13 @@
 This crate shares the [existing proof relation](../../../crates/fastpq_prover/src/backend/xmss_stark.rs),
 [verification code](../src/stark.rs) and [kernel](../kernel/src/lib.rs).
 The default build excludes witness generation and the prover.
-It has its own workspace so that the experiment does not add leanVM to the node.
+The optional `iroha_core` feature `xmss-finality` enables the prover for
+the experimental node integration.
+
+The [batched Keccak reduction](../README.md#one-keccak-reduction-across-both-domains)
+uses transcript domain `iroha:fastpq:xmss-160:joint80-gkr12-whir4:v1`.
+Update both endpoints together and regenerate experimental proofs. The
+receiver rejects proofs produced with the earlier pair of reductions.
 
 ## Authority and inputs
 
