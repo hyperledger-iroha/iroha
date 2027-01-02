@@ -130,7 +130,7 @@ All 32-byte external identity commitments need separate analysis; `iroha_crypto:
 bits. Width, local algebra or an implementation cross-check is not an
 independent security argument.
 
-The [ZK first-release goals](zk_first_release_goals.md) coordinate wallet, Vega,
-X509 and FASTPQ completion. Full replay or an unmasked proof cannot satisfy the
+The [ZK first-release goals](zk_first_release_goals.md) coordinate wallet
+and FASTPQ completion. Full replay or an unmasked proof cannot satisfy the
 private succinct-proof goal, and increasing limits cannot substitute for the
 required construction.

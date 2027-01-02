@@ -3,19 +3,16 @@
 //! This module deliberately has no constructor from a local compiled-profile
 //! catalog. Public archive decoding is inspection-only. Only the native fetch
 //! boundary can bind an authenticated response from the configured Torii client
-//! to its immutable local network identity for transaction construction.
+//! to its immutable local network identity.
 use iroha_core_privacy::privacy_profiles::{CompiledPrivacyProfileV1, compiled_privacy_profile_v1};
 use iroha_data_model::id::NetworkId;
 use iroha_data_model::privacy::{
     PrivacyCapabilityReadinessV1, PrivacyCapabilityUnavailableReasonV1,
     PrivacyCompiledProfileResultV1, PrivacyCompiledProfileSnapshotV1,
-    PrivacyCompiledProfileUnavailableReasonV1, PrivacyConsensusLimitsV1, PrivacyEngineIdV1,
+    PrivacyCompiledProfileUnavailableReasonV1, PrivacyEngineIdV1,
     PrivacyExact12CapabilityManifestV1, PrivacyExact12CapabilityRowV1, PrivacyProofSystemIdV1,
-    PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1, PrivacyRuntimeStatementV1,
-    validate_privacy_capability_archive_v1,
+    PrivacyRuntimeProtocolIdV1, validate_privacy_capability_archive_v1,
 };
-#[cfg(test)]
-use iroha_data_model::privacy::{PrivacyProofEnvelopeV1, PrivacyRuntimeProofEnvelopeV1};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
@@ -149,54 +146,6 @@ impl PyPrivacyExact12CapabilityManifestV1 {
             })?;
         Ok(local_profile)
     }
-    pub(crate) fn require_governed_statement(
-        &self,
-        statement: &PrivacyRuntimeStatementV1,
-    ) -> PyResult<()> {
-        self.require_authenticated_network(statement.context().network_id)?;
-        let profile = self
-            .require_network_profile(statement.protocol_id())?
-            .snapshot();
-        let protocol_limits = self
-            .manifest
-            .protocols
-            .iter()
-            .find(|row| row.protocol_id == statement.protocol_id())
-            .and_then(|row| row.effective_protocol_limits_v1())
-            .ok_or_else(|| PyValueError::new_err("selected native profile is unavailable"))?;
-        require_governed_statement_v1(
-            statement,
-            &profile,
-            &protocol_limits,
-            &self.manifest.consensus_policy.current_limits,
-        )
-    }
-    /// Retain exact selected native admission and the original authenticated policy snapshot.
-    pub(crate) fn x509_policy(
-        &self,
-        expected: NetworkId,
-    ) -> PyResult<(
-        PrivacyCompiledProfileSnapshotV1,
-        PrivacyRuntimeProtocolLimitsV1,
-        PrivacyConsensusLimitsV1,
-    )> {
-        self.require_authenticated_network(expected)?;
-        let profile = self
-            .require_network_profile(PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)?
-            .snapshot();
-        let protocol_limits = self
-            .manifest
-            .protocols
-            .iter()
-            .find(|row| row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
-            .and_then(|row| row.effective_protocol_limits_v1())
-            .ok_or_else(|| PyValueError::new_err("selected native X509 profile is unavailable"))?;
-        Ok((
-            profile,
-            protocol_limits,
-            self.manifest.consensus_policy.current_limits,
-        ))
-    }
     #[cfg(test)]
     pub(crate) fn test_fetched_binding_for_protocol(
         protocol_id: PrivacyRuntimeProtocolIdV1,
@@ -249,61 +198,6 @@ impl PyPrivacyExact12CapabilityManifestV1 {
     }
 }
 
-fn require_governed_statement_v1(
-    statement: &PrivacyRuntimeStatementV1,
-    profile: &PrivacyCompiledProfileSnapshotV1,
-    protocol_limits: &PrivacyRuntimeProtocolLimitsV1,
-    limits: &PrivacyConsensusLimitsV1,
-) -> PyResult<()> {
-    profile
-        .validate()
-        .map_err(|error| PyValueError::new_err(format!("invalid native profile: {error}")))?;
-    let context = statement.context();
-    if profile.protocol_id != statement.protocol_id()
-        || profile.parameter_id != context.parameter_id
-        || profile.parameter_digest != context.parameter_digest
-        || profile.verifier_digest != context.verifier_digest
-        || profile.statement_schema_digest != context.statement_schema_digest
-        || profile.engine_manifest_digest != context.engine_manifest_digest
-    {
-        return Err(PyValueError::new_err(
-            "Exact12 statement differs from the selected native profile",
-        ));
-    }
-    protocol_limits
-        .validate_with_ceiling(&profile.protocol_limits)
-        .map_err(|error| {
-            PyValueError::new_err(format!("selected native protocol limits rejected: {error}"))
-        })?;
-    protocol_limits
-        .validate_statement(statement)
-        .map_err(|error| {
-            PyValueError::new_err(format!(
-                "Exact12 governed statement limits rejected: {error}"
-            ))
-        })?;
-    statement.validate(limits).map_err(|error| {
-        PyValueError::new_err(format!(
-            "Exact12 current consensus statement limits rejected: {error}"
-        ))
-    })
-}
-
-#[cfg(test)]
-fn require_governed_envelope_v1(
-    envelope: &PrivacyRuntimeProofEnvelopeV1,
-    profile: &PrivacyCompiledProfileSnapshotV1,
-    protocol_limits: &PrivacyRuntimeProtocolLimitsV1,
-    limits: &PrivacyConsensusLimitsV1,
-) -> PyResult<()> {
-    envelope
-        .validate_against_profile_v1(profile, protocol_limits, limits)
-        .map_err(|error| {
-            PyValueError::new_err(format!(
-                "Exact12 current governed envelope rejected: {error}"
-            ))
-        })
-}
 #[pymethods]
 impl PyPrivacyExact12CapabilityManifestV1 {
     #[getter]
@@ -562,136 +456,6 @@ mod tests {
     use super::*;
     use iroha_data_model::privacy::PrivacyCapabilityArchiveValidationStatusV1;
 
-    fn x509_governed_fixture() -> (
-        PrivacyRuntimeProofEnvelopeV1,
-        PrivacyCompiledProfileSnapshotV1,
-    ) {
-        use iroha_data_model::privacy::{
-            PrivacyRuntimeProtocolLimitsV1, privacy_exact12_fixture_bundle_v1,
-        };
-        let row = privacy_exact12_fixture_bundle_v1()
-            .expect("canonical model fixture")
-            .rows
-            .into_iter()
-            .find(|row| row.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1)
-            .expect("one X509 fixture row");
-        // The fixture owns frozen Exact12 wire; runtime dispatch uses an explicit
-        // typed conversion after authenticating that original schema.
-        let envelope: PrivacyProofEnvelopeV1 = norito::decode_canonical(&row.envelope_norito)
-            .expect("canonical X509 envelope fixture");
-        let envelope = PrivacyRuntimeProofEnvelopeV1::from(envelope);
-        let profile = PrivacyCompiledProfileSnapshotV1 {
-            protocol_id: envelope.protocol_id,
-            proof_system_id: envelope.proof_system_id,
-            engine_id: envelope.engine_id,
-            parameter_id: envelope.parameter_id,
-            parameter_digest: envelope.parameter_digest,
-            verifier_digest: envelope.verifier_digest,
-            statement_schema_digest: envelope.statement_schema_digest,
-            engine_manifest_digest: envelope.engine_manifest_digest,
-            protocol_limits: PrivacyRuntimeProtocolLimitsV1::IrohaZkX509StarkP256V1,
-        };
-        (envelope, profile)
-    }
-
-    #[test]
-    fn x509_preparation_checks_selected_profile_and_current_statement_limits() {
-        let (envelope, profile) = x509_governed_fixture();
-        let limits = PrivacyConsensusLimitsV1::taira_default();
-        assert!(
-            require_governed_statement_v1(
-                &envelope.statement,
-                &profile,
-                &profile.protocol_limits,
-                &limits
-            )
-            .is_ok()
-        );
-        assert!(
-            require_governed_statement_v1(
-                &envelope.statement,
-                &profile,
-                &PrivacyRuntimeProtocolLimitsV1::ZkAcePqAuthorizationV1,
-                &limits
-            )
-            .is_err()
-        );
-        let mut other_verifier = profile;
-        other_verifier.verifier_digest =
-            iroha_data_model::privacy::PrivacyVerifierDigestV1::new([0x73; 32]);
-        assert!(
-            require_governed_statement_v1(
-                &envelope.statement,
-                &other_verifier,
-                &profile.protocol_limits,
-                &limits
-            )
-            .is_err()
-        );
-        let mut tightened = limits;
-        tightened.max_statement_and_encrypted_output_bytes_per_transaction = 1;
-        assert!(tightened.validate().is_ok());
-        assert!(
-            require_governed_statement_v1(
-                &envelope.statement,
-                &profile,
-                &profile.protocol_limits,
-                &tightened
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn x509_signing_checks_current_proof_and_action_byte_limits() {
-        let (envelope, profile) = x509_governed_fixture();
-        let limits = PrivacyConsensusLimitsV1::taira_default();
-        // The fixture's model-valid proof bytes are not an engine proof or a release receipt.
-        assert!(
-            require_governed_envelope_v1(&envelope, &profile, &profile.protocol_limits, &limits)
-                .is_ok()
-        );
-        let mut proof_tightened = limits;
-        proof_tightened.max_proof_bytes_per_action = 2;
-        assert!(proof_tightened.validate().is_ok());
-        assert!(
-            require_governed_envelope_v1(
-                &envelope,
-                &profile,
-                &profile.protocol_limits,
-                &proof_tightened
-            )
-            .is_err()
-        );
-        let mut action_tightened = limits;
-        action_tightened.max_proof_bytes_per_action = 3;
-        action_tightened.max_statement_and_encrypted_output_bytes_per_transaction = u32::try_from(
-            envelope
-                .statement
-                .canonical_wire_bytes_v1()
-                .expect("statement bytes")
-                .len(),
-        )
-        .unwrap();
-        action_tightened.max_action_bytes = u32::try_from(
-            envelope
-                .canonical_wire_bytes_v1()
-                .expect("envelope bytes")
-                .len()
-                - 1,
-        )
-        .unwrap();
-        assert!(action_tightened.validate().is_ok());
-        assert!(
-            require_governed_envelope_v1(
-                &envelope,
-                &profile,
-                &profile.protocol_limits,
-                &action_tightened
-            )
-            .is_err()
-        );
-    }
     #[test]
     fn validation_status_codes_remain_the_data_model_contract() {
         assert_eq!(
@@ -800,7 +564,9 @@ mod tests {
     }
     #[test]
     fn optional_policy_preserves_native_defaults_and_exact_selected_tuple() {
-        use iroha_data_model::privacy::{PrivacyParameterDigestV1, PrivacyProtocolPolicyV1};
+        use iroha_data_model::privacy::{
+            PrivacyParameterDigestV1, PrivacyProtocolPolicyV1, PrivacyRuntimeProtocolLimitsV1,
+        };
         Python::initialize();
         let protocol = PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1;
         let network = crate::PyNetworkId::from_exact_bytes(&[0xA5; 32])
@@ -869,36 +635,33 @@ mod tests {
     }
 
     #[test]
-    fn x509_policy_retains_authenticated_network_and_exact_security_refusal() {
+    fn authenticated_manifest_refuses_protocols_without_an_engine() {
         Python::initialize();
         let network = crate::PyNetworkId::from_exact_bytes(&[0xA5; 32])
-            .unwrap()
-            .inner;
-        let other = crate::PyNetworkId::from_exact_bytes(&[0xA7; 32])
             .unwrap()
             .inner;
         let fetched = PyPrivacyExact12CapabilityManifestV1::test_fetched_binding_for_protocol(
             PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1,
             network,
         );
-        let error = fetched
-            .x509_policy(network)
-            .expect_err("incomplete X509 must not be prepared");
-        assert!(
-            error
-                .to_string()
-                .contains("joint-security-reduction-incomplete"),
-            "{error}"
-        );
-        let error = fetched
-            .x509_policy(other)
-            .expect_err("cross-network source must fail before selected admission");
-        assert!(error.to_string().contains("network"), "{error}");
-        let inspected =
-            PyPrivacyExact12CapabilityManifestV1::decode(&fetched.canonical_archive).unwrap();
-        let error = inspected
-            .x509_policy(network)
-            .expect_err("archive has no authenticated origin");
-        assert!(error.to_string().contains("inspection-only"), "{error}");
+        for (protocol, reason) in [
+            (
+                PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1,
+                "joint-security-reduction-incomplete",
+            ),
+            (
+                PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1,
+                "engine-unavailable",
+            ),
+            (
+                PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
+                "engine-unavailable",
+            ),
+        ] {
+            let error = fetched
+                .require_network_profile(protocol)
+                .expect_err("a protocol without an engine stays unavailable");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 }

@@ -113,7 +113,7 @@ new patches follow the same default gates.
   tests. The script checks `specs/fhe_ownership_inventory.json` against the
   source: every file that names FHE, RAM-LFE or the RAM-LFE HKDF backend, one
   owner per reusable ring-arithmetic primitive with its production callers, and
-  one owner for every function of the BFV, RAM-LFE and ZK-AMS owner files.
+  one owner for every function of the BFV and RAM-LFE owner files.
   Recorded validation evidence under `docs/validation/` is not scanned.
   After changing a listed file run `make refresh-fhe-ownership`; it recomputes
   the derived facts and leaves new files and functions for you to classify.
@@ -159,7 +159,7 @@ new patches follow the same default gates.
   primitive-owner file names (by algorithm name or by a listed wrapper symbol),
   the reviewed digest roles with their symbols, domain literals and compile
   status, the ledger of production functions that call a digest in the catalog,
-  Kaigi, spentness, MKHE and privacy-model owners, the carriers of each pinned
+  Kaigi, spentness and privacy-model owners, the carriers of each pinned
   commitment value in any byte form and the files that name a commitment type,
   the candidate native commitment frame and its vectors, the BN254 Poseidon
   tables against an independent regeneration, the post-quantum packages, call

@@ -56,9 +56,6 @@ pub struct X509Binding {
     _statement_allowance: AllocationReservation,
 }
 impl X509Binding {
-    pub(crate) fn statement(&self) -> &IrohaZkX509StarkP256StatementV1 {
-        &self.statement
-    }
     pub(crate) fn require_original_execution(
         &self,
         request: &SubmitPrivacyZkX509CertificateV1,
@@ -81,7 +78,6 @@ impl X509Binding {
                 ),
             ));
         }
-        // The model's request/materialized equality check follows before native verification.
         Ok(())
     }
 }

@@ -99,18 +99,13 @@ class TrackedSpecification(TreeFixture):
 
     def test_every_named_consumer_and_family_is_present(self) -> None:
         consumers = set(self.spec["consumers"])
-        for key in ("privacy-catalog", "kaigi", "confidential", "mkhe", "fastpq", "halo2-ipa", "bulletproofs", "vole-in-the-head", "parliament-ballot", "ivm"):
+        for key in ("privacy-catalog", "kaigi", "confidential", "fastpq", "halo2-ipa", "bulletproofs", "vole-in-the-head", "parliament-ballot", "ivm"):
             self.assertIn(key, consumers)
         roles = {role["key"]: role for role in self.spec["digest_roles"]}
         for key in (
             "catalog.exact12-commitment",
             "kaigi.authorization-identity",
             "confidential.spentness-tree",
-            "mkhe.proof-digest",
-            "mkhe.parameter-identity-keccak",
-            "mkhe.release-identity-keccak",
-            "mkhe.source-receipt-identity-keccak",
-            "mkhe.ceremony-identity-keccak",
             "privacy.statement-digest-blake3",
             "fastpq.transcript-shake256",
             "halo2.transcript-blake2b",
@@ -148,14 +143,10 @@ class TrackedSpecification(TreeFixture):
         self.assertIn("57 partial rounds", roles["halo2.pasta-poseidon"]["domain_separation"])
         self.assertIn("57 partial rounds", roles["confidential.note-poseidon"]["domain_separation"])
         self.assertIn("no production caller", roles["halo2.pasta-poseidon-rp56-candidate"]["role"])
-        # The X509 role is anchored on the word-oriented SHA-256 AIR.
-        self.assertTrue(roles["x509.certificate-sha2"]["sites"][0]["path"].endswith("zk_x509/sha256_word_air.rs"))
         # The execution catalog identity binds every frame of its fork.
         native = roles["execution.catalog-identity-sha384"]["canonical_native"]
         self.assertEqual(native["decision"], "changes-with-profile")
         self.assertTrue(native["transcript_seed_check"]["binds_proof_internals"])
-        # MKHE payload digests exist in test-only code only.
-        self.assertEqual(roles["mkhe.payload-blake3"]["sites"][0]["compiled"], "test-only")
 
 
 class ScanChecks(TreeFixture):
@@ -241,8 +232,8 @@ class ScanChecks(TreeFixture):
     def test_wrapper_uses_are_listed_and_classified(self) -> None:
         files = self.spec["scan"]["files"]
         # Files that reach SHA3-384 only through the typed outer hash.
-        self.assertIn("sha3", files["crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark.rs"])
-        for consumer in ("x509", "engine-ivm-private-note", "engine-private-settlement", "engine-zk-ace", "engine-pq-masp"):
+        self.assertIn("sha3", files["crates/iroha_core_privacy/src/privacy_engines/apz1_simulator.rs"])
+        for consumer in ("engine-ivm-private-note", "engine-private-settlement", "engine-zk-ace", "engine-pq-masp"):
             use = self.spec["consumers"][consumer]["uses"]["sha3"]
             self.assertEqual(use["class"], "proof-internal", consumer)
             self.assertIn("privacy-substrate.outer-sha3-384", use["roles"], consumer)
@@ -443,7 +434,6 @@ class ScannerUnits(unittest.TestCase):
             "roots: &[Sha3Digest256V1]": ["sha3"],
             "MyPrivacyOuterDigestV1x": [],
             "tape: RawTapeV1,": ["shake"],
-            "state: RnsNativeProofDigestV1,": ["digest384"],
             "hash_bytes_384_v1(domain, fields)": ["digest384"],
             "cell: WorldStateAccumulator,": ["lthash"],
             "shielded_leaf_from_commitment(cm)": ["iroha-hash"],
@@ -453,7 +443,7 @@ class ScannerUnits(unittest.TestCase):
 
     def test_path_scoped_wrappers(self) -> None:
         text = "transcript: &mut TransparentTranscriptV1,"
-        substrate = "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark.rs"
+        substrate = "crates/iroha_core_privacy/src/privacy_engines/transparent_stark.rs"
         fork = "crates/iroha_core_privacy/src/execution_proofs/stark/aggregate_stark.rs"
         self.assertEqual(self.scanner.primitives_in(text, substrate), ["sha3"])
         self.assertEqual(self.scanner.primitives_in(text, fork), ["digest384"])
@@ -499,7 +489,7 @@ class ScannerUnits(unittest.TestCase):
             ("crates/iroha_core/src/smartcontracts/ivm/host.rs", ("keccak",)): ("crates/iroha_core#zk", "file"),
             ("scripts/check_zk_delivery_plan.py", ("poseidon",)): ("scripts#other", "tree"),
             ("xtask/src/fastpq.rs", ()): ("xtask#other", "tree"),
-            ("integration_tests/tests/privacy_exact12_zk_ams_vega_network.rs", ()): ("integration_tests#zk", "file"),
+            ("integration_tests/tests/privacy_exact12_orchard_pq_masp_network.rs", ()): ("integration_tests#zk", "file"),
             ("kotlin/core-jvm/src/main/java/privacy/ConfidentialNote.kt", ()): ("kotlin#zk", "file"),
             ("scripts/release.py", ()): ("scripts#other", "tree"),
         }
@@ -510,8 +500,7 @@ class ScannerUnits(unittest.TestCase):
         cases = {
             "crates/soranet_pq/src/mlkem.rs": "pq",
             "crates/iroha_data_model/src/kaigi/authorization.rs": "kaigi",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/wire.rs": "mkhe",
-            "crates/iroha_zkp_halo2/src/vega/sponge.rs": "vega",
+            "crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs": "x509",
             "crates/iroha_data_model/src/confidential/spentness.rs": "confidential",
             "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs": "privacy-substrate",
             "crates/iroha_core_privacy/src/privacy_profiles.rs": "privacy-catalog",
@@ -562,7 +551,7 @@ class RoleChecks(TreeFixture):
         return self.errors(checker.check_roles, spec, ROOT)
 
     def test_already_blake3_cannot_relabel_another_native_hash(self) -> None:
-        for key in ("mkhe.ceremony-identity-keccak", "ram-lfe.public-commitment-sha3-384", "ram-lfe.private-commitment-sha3-384"):
+        for key in ("ram-lfe.public-commitment-sha3-384", "ram-lfe.private-commitment-sha3-384"):
             with self.subTest(role=key):
                 spec = self.mutated()
                 self.role(spec, key)["canonical_native"]["decision"] = "already-blake3"
@@ -632,7 +621,7 @@ class RoleChecks(TreeFixture):
         self.assertReported(self.role_errors(spec), "listed twice")
         # The output length is checked for every primitive, variable output or not.
         spec = self.mutated()
-        self.role(spec, "mkhe.payload-blake3")["output_bytes"] = 64
+        self.role(spec, "privacy.state-digest-blake3")["output_bytes"] = 64
         self.assertReported(self.role_errors(spec), "output of 64 bytes is not one of [32] for blake3")
         # A key derivation cannot serve a native commitment role.
         spec = self.mutated()
@@ -641,7 +630,7 @@ class RoleChecks(TreeFixture):
 
     def test_compile_status_is_read_from_the_source(self) -> None:
         spec = self.mutated()
-        self.role(spec, "mkhe.payload-blake3")["sites"][0]["compiled"] = "production"
+        self.role(spec, "kaigi.authorization-identity")["sites"][0]["symbol"] = "mod additional_frame_owner_identity_tests"
         self.assertReported(self.role_errors(spec), "is recorded as production but the source shows test-only")
         spec = self.mutated()
         self.role(spec, "kaigi.authorization-identity")["sites"][0]["compiled"] = "test-only"
@@ -800,19 +789,17 @@ class ProducerLedgerChecks(TreeFixture):
 
     def test_the_ledger_lists_the_named_outer_identities(self) -> None:
         production = self.spec["producer_ledger"]["production"]
-        manifest = production["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs"]
-        entry = manifest["release_manifest_digest_v1"]
+        entry = production["crates/iroha_data_model/src/privacy/exact12_wire.rs"]["privacy_wire_statement_digest"]
         self.assertEqual(entry["primitives"], ["blake3"])
-        self.assertEqual(entry["domains"], ["iroha.zk-ams.v1.mkhe.release-manifest"])
-        self.assertEqual(entry["returns"], "[u8; 32]")
-        self.assertEqual(entry["role"], "mkhe.release-identity-keccak")
+        self.assertEqual(entry["returns"], "Result<PrivacyStatementDigestV1, norito::Error>")
+        self.assertEqual(entry["role"], "privacy.statement-digest-blake3")
         kaigi = production["crates/iroha_data_model/src/kaigi/authorization.rs"]["hash_canonical_identity_v1"]
         self.assertEqual(kaigi["role"], "kaigi.authorization-identity")
         self.assertIn("iroha-kaigi-first-release-v1", kaigi["domains"])
-        # The ceremony digests are compiled for tests only, so they are counted, not listed.
-        active = "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs"
-        self.assertNotIn(active, production)
-        self.assertGreater(self.spec["producer_ledger"]["test_only_counts"][active], 0)
+        # A digest compiled for tests only is counted, not listed.
+        tests_only = "crates/iroha_data_model/src/kaigi/session/tests.rs"
+        self.assertNotIn(tests_only, production)
+        self.assertGreater(self.spec["producer_ledger"]["test_only_counts"][tests_only], 0)
 
     def test_bootle_issuer_domains_keep_typed_outputs_and_scoped_roles(self) -> None:
         path = "crates/iroha_data_model/src/privacy/statements.rs"
@@ -1395,10 +1382,9 @@ class CandidateChecks(TreeFixture):
         self.assertReported(self.candidate_errors(spec), "names what it changes with")
         listed = {entry["role"] for entry in self.spec["canonical_native_commitment"]["consumers_that_change"]}
         migrated = {entry["role"] for entry in self.spec["canonical_native_commitment"]["already_blake3"]}
-        for key in ("mkhe.parameter-identity-keccak", "mkhe.release-identity-keccak", "mkhe.source-receipt-identity-keccak"):
-            self.assertIn(key, migrated)
-            self.assertNotIn(key, listed)
-        self.assertIn("mkhe.ceremony-identity-keccak", listed)
+        self.assertIn("catalog.exact12-commitment", migrated)
+        self.assertNotIn("catalog.exact12-commitment", listed)
+        self.assertIn("execution.catalog-identity-sha384", listed)
 
     def test_a_retained_family_cannot_hold_a_changing_role(self) -> None:
         spec = self.mutated()
@@ -1412,15 +1398,15 @@ class CandidateChecks(TreeFixture):
         self.assertReported(self.candidate_errors(spec), "role ledger.identity-hash is in no retained family")
 
     def test_each_named_consumer_needs_a_moving_role_and_a_reading(self) -> None:
-        self.assertEqual(checker.REQUIRED_CONSUMERS, ("privacy-catalog", "kaigi", "confidential", "mkhe"))
+        self.assertEqual(checker.REQUIRED_CONSUMERS, ("privacy-catalog", "kaigi", "confidential"))
         # The list of named consumers is not read from the specification.
         spec = self.mutated()
         spec["canonical_native_commitment"]["required_consumers"] = ["privacy-catalog"]
-        del spec["canonical_native_commitment"]["consumer_readings"]["mkhe"]
-        self.assertReported(self.candidate_errors(spec), "consumer mkhe has no recorded reading")
+        del spec["canonical_native_commitment"]["consumer_readings"]["kaigi"]
+        self.assertReported(self.candidate_errors(spec), "consumer kaigi has no recorded reading")
         spec = self.mutated()
-        spec["canonical_native_commitment"]["consumer_readings"]["mkhe"]["roles"].remove("mkhe.release-identity-keccak")
-        self.assertReported(self.candidate_errors(spec), "reading of mkhe lists")
+        spec["canonical_native_commitment"]["consumer_readings"]["kaigi"]["roles"].remove("kaigi.authorization-identity")
+        self.assertReported(self.candidate_errors(spec), "reading of kaigi lists")
         spec = self.mutated()
         for role in spec["digest_roles"]:
             if role["consumer"] == "kaigi":
@@ -1996,9 +1982,9 @@ class WorkloadAndTranscriptChecks(TreeFixture):
         implementations.append(copy.deepcopy(implementations[0]))
         self.assertReported(self.transcript_errors(spec), "listed twice")
         spec = self.mutated()
-        driver = next(site for site in spec["shared_transcript_requirements"]["current_implementations"] if site["engine"] == "zk-x509-driver")
-        driver["own_transcript"] = True
-        self.assertReported(self.transcript_errors(spec), "own_transcript is True")
+        substrate = next(site for site in spec["shared_transcript_requirements"]["current_implementations"] if site["engine"] == "privacy-substrate")
+        substrate["own_transcript"] = False
+        self.assertReported(self.transcript_errors(spec), "own_transcript is False")
         spec = self.mutated()
         spec["shared_transcript_requirements"]["engine_inventory"] = "specs/missing.json"
         self.assertReported(self.transcript_errors(spec), "engine inventory")

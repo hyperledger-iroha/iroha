@@ -76,9 +76,9 @@ class IronwoodControllerTests(unittest.TestCase):
         return result
 
     def test_separate_capability_preserves_original_inventory_and_ordinals(self) -> None:
-        self.assertEqual(len(worker.PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1), 11)
-        self.assertNotIn("ironwood-halo2-actions-v1", worker.PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1)
-        self.assertEqual(worker.PRIVACY_WORKER_OPERATION_SCHEMAS_V1, {**worker.PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1, "ironwood-halo2-actions-v1": "ironwood_note_action_v1"})
+        self.assertEqual(len(worker.PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1), 9)
+        self.assertNotIn("ironwood-halo2-actions-v1", worker.PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1)
+        self.assertEqual(worker.PRIVACY_WORKER_OPERATION_SCHEMAS_V1, {**worker.PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1, "ironwood-halo2-actions-v1": "ironwood_note_action_v1"})
         self.assertEqual([int(command) for command in worker.PrivacyWalletWorkerCommandV1], [*range(1, 18), 19])
         with self.assertRaises(ValueError):
             worker.PrivacyWalletWorkerCommandV1(18)

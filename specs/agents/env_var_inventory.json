@@ -1,7 +1,7 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1482,
-  "unique_vars": 421,
+  "total_refs": 1460,
+  "unique_vars": 420,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
       "counts": {
@@ -836,7 +836,7 @@
         "build": 4,
         "example": 4,
         "prod": 56,
-        "test": 660,
+        "test": 640,
         "tool": 9
       },
       "paths": [
@@ -1961,11 +1961,6 @@
           "scope": "test"
         },
         {
-          "context": "let repository = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs",
-          "scope": "test"
-        },
-        {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../specs/state_table_inventory.json\");",
           "path": "crates/iroha_core_privacy/tests/state_commitment_candidates_measurement.rs",
           "scope": "test"
@@ -2656,6 +2651,11 @@
           "scope": "prod"
         },
         {
+          "context": "let root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
+          "path": "crates/iroha_deploy/src/sora_network/tests/part_01.rs",
+          "scope": "test"
+        },
+        {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\")",
           "path": "crates/iroha_deploy/tests/definition.rs",
           "scope": "test"
@@ -3343,101 +3343,6 @@
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_torii_shared/src/qr/payment.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/canonical_mc_exact.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/microsoft_mc.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/microsoft_mc.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/microsoft_mc/prover_key.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/microsoft_mc/verifier_key.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/microsoft_mc/verifier_key.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/microsoft_mc/verify.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/src/vega/microsoft_mc/verify.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let source_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"src/vega/zk_ams/mkhe\");",
-          "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"src/vega/zk_ams/mkhe\");",
-          "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link.rs",
-          "scope": "test"
-        },
-        {
-          "context": "include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/vega/engine.rs\"));",
-          "path": "crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs",
-          "scope": "test"
-        },
-        {
-          "context": "const FACADE_SOURCE: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/vega.rs\"));",
-          "path": "crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs",
-          "scope": "test"
-        },
-        {
-          "context": "const CRATE_MANIFEST: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/Cargo.toml\"));",
-          "path": "crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs",
-          "scope": "test"
-        },
-        {
-          "context": "const VEGA_FACADE: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/vega.rs\"));",
-          "path": "crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs",
           "scope": "test"
         },
         {
@@ -4178,11 +4083,6 @@
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "integration_tests/tests/norito_burn_fixture.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(RESOURCE_CERTIFICATE_RELATIVE_PATH);",
-          "path": "integration_tests/tests/privacy_exact12_zk_x509_network.rs",
           "scope": "test"
         },
         {
@@ -7097,30 +6997,6 @@
         }
       ]
     },
-    "IROHA_X509_PUBLIC_CANDIDATE": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "std::env::var_os(\"IROHA_X509_PUBLIC_CANDIDATE\")",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "IROHA_X509_PUBLIC_OUTPUT_ROOT": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "std::env::var_os(\"IROHA_X509_PUBLIC_OUTPUT_ROOT\").map(PathBuf::from),",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs",
-          "scope": "test"
-        }
-      ]
-    },
     "IVM_COMPILER_DEBUG": {
       "counts": {
         "prod": 1
@@ -8974,14 +8850,9 @@
     },
     "RAYON_NUM_THREADS": {
       "counts": {
-        "test": 8
+        "test": 7
       },
       "paths": [
-        {
-          "context": "std::env::var(\"RAYON_NUM_THREADS\").as_deref(),",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform_tests.rs",
-          "scope": "test"
-        },
         {
           "context": "let requested = parse_workers(std::env::var(\"RAYON_NUM_THREADS\").ok().as_deref())",
           "path": "crates/iroha_kagemusha_proof/tests/common/proof_fixtures/native_load_measurement.rs",
@@ -10260,6 +10131,30 @@
         }
       ]
     },
+    "URANAI_OPERATOR_UPGRADES": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let file = std::env::var_os(\"URANAI_OPERATOR_UPGRADES\").expect(\"operator upgrade list\");",
+          "path": "crates/iroha_core/src/runtime/vault_deposit_query.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "URANAI_PRINT_REHEARSAL_ROOTS": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if std::env::var_os(\"URANAI_PRINT_REHEARSAL_ROOTS\").is_some() {",
+          "path": "crates/iroha_core/src/runtime/vault_deposit_query.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "USERPROFILE": {
       "counts": {
         "prod": 1
@@ -10310,18 +10205,6 @@
           "context": ".or(option_env!(\"VERGEN_GIT_SHA\"))",
           "path": "crates/iroha_kagami/src/main.rs",
           "scope": "prod"
-        }
-      ]
-    },
-    "X509_FORWARD_AB_FIRST_MODE": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "let first = std::env::var(\"X509_FORWARD_AB_FIRST_MODE\")",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_forward_transform_tests.rs",
-          "scope": "test"
         }
       ]
     },

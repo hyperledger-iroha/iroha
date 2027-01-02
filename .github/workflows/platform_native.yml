@@ -123,8 +123,8 @@ jobs:
   native:
     name: Native ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    # Cold native builds exercise both default and feature-off DIF before the
-    # configuration, journal, source-delivery and supervision checks below.
+    # Cold native builds cover arithmetic, configuration, journal, source-delivery
+    # and supervision checks.
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -275,77 +275,6 @@ jobs:
 
           log = Path("target/platform-native/gas-bench-policy.log")
           verify_result(GAS_BENCH_POLICY, log.read_text(encoding="utf-8", errors="replace"))
-          PYTHON
-      - name: Require production DIF execution and feature-off refusal
-        # All three native x86-64 AVX2 runners execute CPU controls, not GPU work.
-        # Keep the warm test profile and dependency settings; optimize only this
-        # arithmetic owner. Missing AVX2 fails the default-feature qualifiers.
-        # These are correctness controls, not named-host performance evidence.
-        run: |
-          set -euo pipefail
-          cargo test --locked --config profile.test.package.iroha_core_privacy.opt-level=3 -p iroha_core_privacy --lib required_avx2_dif -- --ignored --nocapture --test-threads=1 \
-            2>&1 | tee target/platform-native/dif-default.log
-          cargo test --locked --config profile.test.package.iroha_core_privacy.opt-level=3 -p iroha_core_privacy --no-default-features --lib privacy_engines::zk_x509::stark::main_aggregate::main_transform::full_dispatch_tests::full_native_ -- --nocapture --test-threads=1 \
-            2>&1 | tee target/platform-native/dif-feature-off.log
-          set +e
-          cargo test --locked --config profile.test.package.iroha_core_privacy.opt-level=3 -p iroha_core_privacy --no-default-features --lib required_avx2_dif -- --ignored --nocapture --test-threads=1 \
-            2>&1 | tee target/platform-native/dif-feature-off-refusal.log
-          dif_pipeline_status=("${PIPESTATUS[@]}")
-          set -e
-          printf '%s\n' "${dif_pipeline_status[0]}" > target/platform-native/dif-feature-off-refusal-status.txt
-          test "${dif_pipeline_status[1]}" -eq 0
-          python - <<'PYTHON'
-          import json
-          from pathlib import Path
-          import re
-
-          root = Path("target/platform-native")
-          owner = "privacy_engines::zk_x509::stark::main_aggregate::main_transform::"
-          kernel = "privacy_engines::transparent_stark::avx2_test_kernel::dif::required_avx2_dif_windows_match_independent_modular_arithmetic"
-          required = [kernel] + [owner + "selected_coset::full_tests::avx2_dif::required_avx2_dif_" + suffix for suffix in (
-              "actual_full_batch_dispatch_keeps_original_outputs",
-              "keeps_allocation_erasure_and_original_fallback",
-              "owner_matches_scalar_dense_and_refusal_boundaries",
-              "registered_common22_outputs_fit_original_funding",
-          )]
-          ordinary = [owner + "full_dispatch_tests::full_native_" + suffix for suffix in (
-              "admission_is_feature_and_architecture_bound",
-              "feature_off_measured_batch_executes_scalar_and_clears",
-              "gate_requires_every_complete_registered_masked_length",
-          )]
-
-          def checked_log(filename, expected_names, expected_result):
-              text = (root / filename).read_text()
-              starts = list(re.finditer(r"(?m)^test (\S+) \.\.\.", text))
-              names = [match[1] for match in starts]
-              results = re.findall(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
-              if len(names) != len(expected_names) or set(names) != set(expected_names) or results != [expected_result]:
-                  raise ValueError(f"{filename}: require the exact named tests and terminal counts")
-              return {
-                  match[1]: text[match.end():starts[index + 1].start() if index + 1 < len(starts) else len(text)]
-                  for index, match in enumerate(starts)
-              }
-
-          receipt = {"status": "REFUSED", "expected_native_refusal_admitted": False}
-          try:
-              receipt["feature_off_native_exit_status"] = int((root / "dif-feature-off-refusal-status.txt").read_text())
-              checked_log("dif-default.log", required, ("ok", "5", "0", "0"))
-              checked_log("dif-feature-off.log", ordinary, ("ok", "3", "0", "0"))
-              failures = checked_log("dif-feature-off-refusal.log", required, ("FAILED", "0", "5", "0"))
-              if receipt["feature_off_native_exit_status"] != 101:
-                  raise ValueError("feature-off native invocation must retain exit 101")
-              for name, failure in failures.items():
-                  message = "simd and actual AVX2 are mandatory" if name == kernel else "simd and actual AVX2 required"
-                  if message not in failure.splitlines():
-                      raise ValueError(f"{name}: missing explicit native admission refusal")
-              receipt.update(status="PASS", default_native_passed=5, feature_off_scalar_passed=3,
-                             feature_off_native_underlying_result="FAILED", feature_off_native_failed=5,
-                             expected_native_refusal_admitted=True)
-          except Exception as error:
-              receipt["reason"] = str(error)
-              raise
-          finally:
-              (root / "dif-result.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
           PYTHON
       - name: Exercise native configuration identity and operation journals
         run: |

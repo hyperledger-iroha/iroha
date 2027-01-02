@@ -108,13 +108,12 @@ fn original_mixed_action_binds_privacy_ordinal_without_copying_or_accepting_proo
                 |binding, bytes| {
                     assert!(core::ptr::eq(bytes.as_ptr(), original.as_ptr()));
                     assert_eq!(
-                        binding.statement().context.action_index,
-                        0,
+                        binding.statement.context.action_index, 0,
                         "privacy ordinal is not executable index"
                     );
                     assert_eq!(
                         binding
-                            .statement()
+                            .statement
                             .context
                             .transaction_intent_digest
                             .as_bytes(),

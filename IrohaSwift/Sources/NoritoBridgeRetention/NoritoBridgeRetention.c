@@ -288,7 +288,6 @@ static NoritoBridgeExportReference volatile required_exports[] = {
     (NoritoBridgeExportReference)connect_norito_verify_fi_checkpoint_selection_v1,
     (NoritoBridgeExportReference)connect_norito_verify_fi_context_assertion_v1,
     (NoritoBridgeExportReference)connect_norito_verify_fi_context_continuation_v1,
-    (NoritoBridgeExportReference)connect_norito_zk_x509_prepare_ownership_signing_v1,
     (NoritoBridgeExportReference)iroha_privacy_compiled_profile_catalog_v1,
     (NoritoBridgeExportReference)iroha_privacy_exact12_fixture_bundle_v1,
     (NoritoBridgeExportReference)iroha_privacy_free_buffer,

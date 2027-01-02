@@ -12,7 +12,6 @@
 )]
 pub mod anonymous_ballot_wallet;
 mod authenticated_block_proofs;
-mod privacy_x509_transaction;
 mod transaction_attachment_context;
 mod transaction_codec;
 pub use transaction_attachment_context::{
@@ -2155,15 +2154,6 @@ const fn confidential_memo_suite_label_v1(suite: ConfidentialMemoSuiteV1) -> &'s
         ConfidentialMemoSuiteV1::MlKem768XChaCha20Poly1305 => "ml-kem-768-xchacha20-poly1305-v1",
         ConfidentialMemoSuiteV1::MlKem1024XChaCha20Poly1305 => "ml-kem-1024-xchacha20-poly1305-v1",
     }
-}
-fn sign_js_transaction(
-    builder: TransactionBuilder,
-    private_key: &PrivateKey,
-    context: &str,
-) -> napi::Result<SignedTransaction> {
-    builder
-        .try_sign(private_key)
-        .map_err(|err| norito_to_napi(format!("failed to sign {context} transaction: {err}")))
 }
 fn alias_policy_from_js(policy: Option<&JsAliasPolicy>) -> napi::Result<AliasCachePolicy> {
     let mut positive = SORAFS_ALIAS_POSITIVE_TTL_SECS;
@@ -9550,7 +9540,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                 test_network_id_bytes(b"privacy-exact12-network"),
             )
             .is_err(),
-            "incomplete native X509 security must not be authorized by a manifest"
+            "a manifest must not authorize the unavailable native X509 protocol"
         );
         assert!(
             privacy_require_exact12_capability_tuple_v1(

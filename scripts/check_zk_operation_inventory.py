@@ -192,7 +192,6 @@ DIGEST_ROLES = (
     "catalog_commitments",
     "kaigi_authorization",
     "confidential_spentness",
-    "mkhe_proof_hashes",
 )
 SKIP_DIRS = frozenset(
     {
@@ -2171,6 +2170,8 @@ class Checker:
             if state == "refused" and row.get("status", {}).get("verification") == "implemented":
                 self.error(f"{label}: a protocol whose compiled profile is refused cannot have verification `implemented`")
             name = verifier_name(row.get("verifier") or {})
+            if not name and (state != "refused" or row.get("ledger_effect")):
+                self.error(f"{label}: a protocol without a native verifier has a refused profile and no ledger effect")
             if name and not names(code_only(dispatch_body), name):
                 self.error(f"{label}: {dispatch.get('function')} does not call the recorded verifier `{name}`")
             entries = self.dispatch_entries()
@@ -2294,7 +2295,17 @@ class Checker:
                 for key in ("verification", "limitation", "effect_class"):
                     if code_row[key] != row.get(key):
                         self.error(f"{label}: the typed registry gives {key} `{code_row[key]}`, recorded `{row.get(key)}`")
-            expected_ledger = "None" if row.get("effect_class") == "VerifyOnly" else row.get("effect_class")
+            native = row.get("native_verifiers")
+            if not isinstance(native, list) or (not native and verification != "refused"):
+                self.error(f"{label}: native_verifiers is required")
+                native = []
+            if not native and verification == "refused":
+                refusal = (f"{dispatch.get('statement_enum')}::{protocol}(_) => {{ return Err(unsupported_operation_v1( role, "
+                           f"PrivacyRoleLimitationV1::{row.get('limitation')}, )); }}")
+                if not contains(dispatch_code, refusal):
+                    self.error(f"{label}: a role without a native verifier needs a dispatch arm that only returns "
+                               f"`{row.get('limitation')}`")
+            expected_ledger = None if not native else "None" if row.get("effect_class") == "VerifyOnly" else row.get("effect_class")
             if row.get("ledger_effect") != expected_ledger:
                 self.error(f"{label}: effect class `{row.get('effect_class')}` hands over ledger effect "
                            f"`{expected_ledger}`, recorded `{row.get('ledger_effect')}`")
@@ -2320,9 +2331,7 @@ class Checker:
                 self.error(f"{label}: missing must say what the delivery lacks")
             if not row.get("owner_tasks"):
                 self.error(f"{label}: owner_tasks is required")
-            if not row.get("native_verifiers"):
-                self.error(f"{label}: native_verifiers is required")
-            for verifier in row.get("native_verifiers", []):
+            for verifier in native:
                 if not names(dispatch_code, verifier.get("name", "")):
                     self.error(f"{label}: the dispatch `{dispatch.get('function')}` does not reach native verifier "
                                f"`{verifier.get('name')}`")
@@ -2342,31 +2351,31 @@ class Checker:
             if role_states != {protocol.get("status", {}).get("state_effects")}:
                 self.error(f"exact12.roles: protocol {variant} records state effects "
                            f"`{protocol.get('status', {}).get('state_effects')}`, its roles {sorted(role_states)}")
-            if sorted({row.get("ledger_effect") for row in own}) != sorted(protocol.get("ledger_effect", [])):
+            if sorted({row["ledger_effect"] for row in own if row.get("ledger_effect")}) != sorted(protocol.get("ledger_effect", [])):
                 self.error(f"exact12.roles: protocol {variant} records ledger effects {protocol.get('ledger_effect')}, "
                            f"its roles {sorted({str(row.get('ledger_effect')) for row in own})}")
 
-    def dedicated_effect_owners(self, route: dict, rows: list[dict]) -> list[str]:
-        """Check each request-only role's sole effect owner and generic refusal.
+    def check_dedicated_requests(self, route: dict, rows: list[dict]) -> None:
+        """Check each request-only role: one handler, which binds the original request and always refuses.
 
-        These are source invariants, not runtime custody or proof qualification.
-        A dedicated carrier may share the semantic native verifier, but it may
-        not retain a second generic route or accept an unbound attachment.
+        These are source invariants, not runtime custody qualification. The roles have no
+        native verifier, so neither the generic envelope path nor the handler may accept one.
         """
-        owners: list[str] = []
         roles = {row.get("role"): row for row in rows}
         seen: set[str] = set()
+        owners: set[str] = set()
         generic = code_only(self.production(route.get("handler", {}).get("path", "")))
         preparation = fn_body(generic, "prepare_original") or ""
         for record in route.get("dedicated_requests", []):
             role, owner = record.get("role"), record.get("path")
             label = f"exact12.single_route.dedicated_requests[{role}]"
             if role in seen or role not in roles or owner in owners:
-                self.error(f"{label}: role and effect owner must be unique and recorded")
+                self.error(f"{label}: role and handler must be unique and recorded")
             seen.add(role)
+            owners.add(owner)
             row = roles.get(role, {})
-            if row.get("executor_arm", {}).get("path") != owner:
-                self.error(f"{label}: effect owner differs from the role executor")
+            if row.get("native_verifiers"):
+                self.error(f"{label}: a dedicated request has no native verifier to dispatch")
             operation = next((op for op in self.inv.get("operations", []) if op.get("id") == record.get("operation")), None)
             if operation is None or operation.get("handler", {}).get("path") != owner:
                 self.error(f"{label}: dedicated instruction must name its actual owner")
@@ -2374,40 +2383,25 @@ class Checker:
             guard = f"if envelope.protocol_id == PrivacyRuntimeProtocolIdV1::{protocol} {{ return Err("
             if not contains(preparation, guard):
                 self.error(f"{label}: generic preparation must reject this protocol")
-            effect = row.get("ledger_effect", "")
-            executor = fn_body(generic, "execute_after_admission") or ""
-            if not contains(executor, f"VerifiedPrivacyLedgerEffectsV1::{effect}(_) => Err("):
-                self.error(f"{label}: generic executor must reject this effect in execute_after_admission")
-            source = code_only(self.production(owner or ""))
-            for function in ("execute_x509_submission", "execute_x509_after_admission"):
-                body = fn_body(source, function) or ""
-                if not contains(body, "binding.require_original_execution(request, proof, authority, state_transaction)?;"):
-                    self.error(f"{label}: {function} must reject a foreign original binding")
-            entry_body = fn_body(source, "execute_x509_submission") or ""
+            entry = verifier_name((operation or {}).get("invocation", {}).get("entry", {})) or ""
+            body = fn_body(code_only(self.production(owner or "")), entry) or ""
+            if not contains(body, "binding.require_original_execution(request, proof, authority, state_transaction)?;"):
+                self.error(f"{label}: {entry} must reject a foreign original binding")
             admission = (
-                "let admitted = resolve_admitted_privacy_protocol_v1( "
+                "resolve_admitted_privacy_protocol_v1( "
                 "&state_transaction.world.privacy_protocol_policies, "
                 f"PrivacyRuntimeProtocolIdV1::{protocol}, state_transaction.block_height(), "
                 ") .map_err(|error| invalid_privacy_parameter(error.to_string()))?;"
             )
-            if not contains(entry_body, admission):
+            if not contains(body, admission):
                 self.error(f"{label}: selected implementation and policy admission must reject")
-            body = fn_body(source, "execute_x509_after_admission") or ""
-            checks = (
-                f"if effects.role() != PrivacyActionRoleV1::{role}",
-                f"|| effects.protocol_id() != PrivacyRuntimeProtocolIdV1::{protocol}",
-                "|| effects.statement_digest() != statement_digest",
-                "|| effects.action_index() != expected_action_index",
-                "|| effects.encoded_action_bytes() != encoded_action_bytes { return Err(",
-                f"let VerifiedPrivacyLedgerEffectsV1::{effect}(effect) = effects.into_ledger() else {{ return Err(",
+            refusal = (
+                "Err( state_transaction.attempt_error_to_instruction_error(privacy_verification_error( "
+                "PrivacyVerificationErrorV1::UnsupportedOperation(Box::new( PrivacyUnsupportedOperationV1::new( "
+                f"PrivacyActionRoleV1::{role}, PrivacyRoleLimitationV1::{row.get('limitation')}, ), )), )), )"
             )
-            if not all(contains(body, check) for check in checks):
-                self.error(f"{label}: verified effect bindings and variant must reject substitution")
-            for call in ("verify_privacy_zk_x509_attached_v1", "apply_verified_effect"):
-                if len(re.findall(r"\b" + call + r"\s*\(", body)) != 1:
-                    self.error(f"{label}: selected verifier and effect application must each occur once")
-            owners.append(owner)
-        return owners
+            if not squash(body).rstrip("} ").endswith(squash(refusal)) or re.search(r"\bOk\s*\(|\breturn\b", body):
+                self.error(f"{label}: {entry} must end in its typed refusal and accept nothing")
 
     def check_exact12_single_route(self) -> None:
         section = self.inv.get("exact12", {})
@@ -2509,9 +2503,9 @@ class Checker:
             if item.get("use") not in EFFECT_USES:
                 self.error(f"{prefix}: ledger_consumers[{item.get('path')}].use must be one of {EFFECT_USES}")
         applying = [item.get("path") for item in consumers if item.get("use") == "ledger_application"]
-        dedicated = self.dedicated_effect_owners(route, rows)
-        if applying != [handler.get("path"), *dedicated]:
-            self.error(f"{prefix}: exactly the recorded role owners apply verified effects, recorded {applying}")
+        self.check_dedicated_requests(route, rows)
+        if applying != [handler.get("path")]:
+            self.error(f"{prefix}: only the generic handler applies verified effects, recorded {applying}")
         enum = effects.get("enum", {})
         variants = enum_variants(self.tree.read(enum.get("path", "")) or "", enum.get("enum", "")) or []
         variant_use = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(enum.get("enum", "")) + r"\s*::\s*(\w+)")

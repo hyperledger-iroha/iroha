@@ -4656,7 +4656,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
- "x509-parser",
  "zeroize",
 ]
 
@@ -4698,7 +4697,6 @@ dependencies = [
  "iroha_primitives",
  "iroha_sumeragi",
  "iroha_version",
- "iroha_zkp_halo2",
  "iroha_zkp_vole",
  "ivm_abi",
  "kaigi_zk",
@@ -5657,7 +5655,6 @@ dependencies = [
  "iroha_service_model",
  "iroha_torii_shared",
  "iroha_version",
- "iroha_zkp_halo2",
  "ivm",
  "ivm_abi",
  "kotodama_lang",
@@ -6107,12 +6104,9 @@ name = "iroha_zkp_halo2"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "criterion",
- "fastpq_isi",
  "halo2curves",
  "hex",
  "hex-literal",
- "iroha_crypto",
- "iroha_fhe",
  "iroha_schema",
  "iroha_zkp_poseidon",
  "norito",
@@ -6120,7 +6114,6 @@ dependencies = [
  "rayon",
  "thiserror 2.0.21",
  "tiny-keccak",
- "zeroize",
 ]
 
 [[package]]

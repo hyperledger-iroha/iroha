@@ -139,42 +139,15 @@ its issuance, exits and suspension switches.
 | ZK-ACE | Dedicated masked STARK; six identity lanes and six replay lanes, 8x LDE, Fp4 FRI and 136 distinct queries. Activation unavailable. | Complete qROM reduction, multi-target accounting, independent implementation review and final artifacts. |
 | Anonymous PGC | Native P-256 bootstrap and payment relations, including twisted-ElGamal legality. | Full maximum-shape, malicious-party, resource and release qualification. |
 | VeRange | Native P-256 range profile and typed component surface. | Same-candidate range, composition, resource and release qualification. |
-| ZK-AMS | Native40 qPCS/FRI roots and staged transcript use the shared six-lane owner and [sole three-section V1 wire](crypto/zk_ams_rns_native_wire_v1.md). Source packing retains both native48 anchors. One 72,386-entry inventory replaces disconnected commitment owners; original fallible entropy continues through source and authenticated D/S preparation. The repaired fixture-based direct-proof suite passes all 34 tests on ordinary stacks, including four actual 16,384-gate proofs. Actual source replay and composite MKHE admission remain unavailable, and full qPCS hashing exceeds the unchanged work cap. | Complete actual source/prover and composite admission, a reviewed qPCS commitment/evaluation design within whole-proof resource bounds, malicious-party, decryption-share, phase-2/3 and full-size release-KAT gates. Fixture proofs do not qualify a production source. |
-| Vega | Credential relation and Figure 9 key-install machinery exist; compiled profile unavailable. | Full-shape governed keys, independent proof vector and complete Figure 9 qualification. |
-| ZK-X509 | The joint original-polynomial MAIN/CA relation removes public intermediate terminal values and retains source-bound key/digest joins. The recorded source17 maximum proof and fresh verifier pass byte and enforced address-space limits; proving time and RSS-observer consistency fail. Activation is unavailable. | Qualify the complete relation, nonce-scoped transcript privacy, regenerated profiles and current maximum proof under the unchanged 9,437,184-byte and resource limits. Component acceptance does not establish soundness or zero knowledge. |
+| ZK-AMS | No native engine. The registry bootstrap, statement codecs and State rows are on chain; the compiled profile reports `EngineUnavailable` and both roles are refused with `ZkAmsCompositeVerifierIncomplete`. | None in this release: the refusal is the delivered behavior until governance retires the protocol or selects a definition with a verifier. |
+| Vega | No native engine. Governed issuer records and statement codecs are on chain; the compiled profile reports `EngineUnavailable` and the role is refused with `VegaFigure9RelationIncomplete`. | None in this release, as for ZK-AMS. |
+| ZK-X509 | No native engine. Trust-anchor, policy and CRL governance, their State rows and the signed-attachment submission are on chain; the compiled profile reports `JointSecurityReductionIncomplete`, and a submission is refused after its original attachment binding is checked. | None in this release, as for ZK-AMS. Governed CRL publication stays open under X.6. |
 | Jindo | Native Figures 2–7 implementation with 32 signed-monomial repetitions. | Reviewed qROM extractor certificate, exact adversarial/max-shape evidence and production qualification. |
 | Bootle/Lantern | Native lattice anonymous credential and Falcon issuer implementation. | Independent arithmetic/sampling/custody review, issuer lifecycle, maximum-shape and release qualification. |
 | Orchard | Sole Orchard/PostNu6_3 profile with two-pass preparation and authorization. | Audited parameter/proof provenance and full native/SDK/network qualification. |
 | FCMP++ | Native membership, generalized Bulletproofs, ranges, linkability, conservation and wallet paths. | Complete maximum-shape, cross-authority, resource and release qualification. |
 | IVM private note | Native profile and lifecycle integration exist. | Shared STARK soundness/qualification, program/authority adversaries, SDK and network evidence. |
 | PQ-MASP | Native note/AIR/profile and lifecycle integration exist. | Shared STARK soundness/qualification, unlinkable spend authorization (ZK-AUDIT-38), full action/asset conservation, SDK and network evidence. |
-
-The X509 candidate uses the shared 136-query, eightfold-LDE profile. MAIN
-retains six native groups under joined base and auxiliary roots with a log-22
-LDE. CA pads 104 active rows to 4,096 native rows with a log-16 LDE. The
-[joint relation contract](zk_x509_joint_private_relation.md) binds the original
-MAIN and CA polynomials without public intermediate terminal products; the
-required proof-instance nonce scopes dynamic commitments and transcripts.
-Both auxiliary roots precede active composition challenges, and both
-composition and FRI-mask roots precede the common DEEP point. All joint
-openings precede local mixing. Independent relation and transcript-hiding
-qualification remain required.
-
-The canonical descriptors bind the current 192 endpoint, 17 key/digest,
-20 SHA-union and 108 CA-link alpha phases after both original auxiliary roots.
-They retain the claim-free joint wire and the 39-relation RFC lookup inventory.
-The current profile pin and deterministic IO/Projection proof goldens bind this
-sole descriptor. Complete current-candidate qualification remains required;
-prior profile evidence does not qualify the merged descriptor.
-
-The source17 Linux maximum proof is 9,412,912 bytes and passes native and fresh
-verification, wrong-genesis rejection and tampering controls. Its proof and
-verifier children stay under the enforced 32 GiB address-space limit. Proving
-takes 2,275.987086 seconds against 300 seconds. Live and terminal RSS readings
-are below 12 GiB but disagree by 659,456 bytes, failing observer consistency.
-The changed nonce-scoped source, current native/SDK fixtures and full maximum
-proof still require fresh qualification under the unchanged limits. See the
-[current evidence and outstanding goals](zk_first_release_goals.md#zk05--zk-x509).
 
 BFV arithmetic diagnostics reconstruct artifact-bound traces and bounds through
 `bfv_full_bootstrap_diagnostic_execution_v1`. They share the witness relation and
@@ -215,7 +188,6 @@ implementation markers must not be substituted for the qualification record in
 | FASTPQ | Core ordinary and AXT wrappers select canonical masked DEEP artifacts with bounded verification, six-lane commitments and the complete typed statement. Current maximum ordinary and AXT component proofs and fresh retained-artifact verification pass unchanged byte/memory/work limits. Finish finalized-source admission/network behavior, independent AIR/FRI, witness-privacy and qROM review, and broader hardware evidence. Component proof acceptance does not qualify finalized authority. |
 | AXT | Both Core execution pipelines now commit exact ordered canonical transaction wires; missing block-owned commitments cannot be synthesized from transcript identities. Anchor-bound proof verification checks ordered wire membership, exact public roots and context, and mandatory expiry. Consensus witness roots and transfer-batch trees still commit subsets, which cannot substitute for full persisted WSV roots. Complete successful-execution/transfer binding, rooted state witnesses, immutable anchor resolution and durable spend nonces. |
 | BFV/Soracloud | Complete the full BFV-RNS relation, full-size/eight-party KAT, resource measurements and governed parameter/lattice/noise/qROM evidence. The artifact-aware native wrapper is a replay check, not production qualification. |
-| MKHE | Complete the separate atomic 40-limb source/materialization/packing/cross-field/padding verifier and production composite within the unchanged qPCS resource limits. Unavailable stages cannot issue receipts. |
 | Confidential assets and private settlement | Regenerated canonical proofs/keys, authority/amount/conservation adversaries, complete SDK routes and deployment evidence described by the owning settlement/asset specifications. |
 | SoraFS | Complete the V1 closure ledger, live four-voter/multi-provider/dual-gateway L1, all 17 summaries and ordered L2 promotion evidence. Resilience/load observations are optional diagnostics; no fixed-duration soak or full regression suite blocks deployment. |
 | Kaigi | Final 25-row authorization and 21-row usage proofs; retained original-account participation, exact keys/schema, suite-tagged HPKE, bounded accounting and authenticated relay recovery. |

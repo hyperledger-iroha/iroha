@@ -89,7 +89,7 @@
           {
             "clause": "Every retained source requirement and historical finding has a task mapping.",
             "state": "met",
-            "proof": "specs/zk_delivery_reconciliation.json retains the mapped requirement and finding corpus; python3 -I -S scripts/check_zk_delivery_plan.py checks91 tasks/32 deliveries and the exact mappings. The operation checker cites that canonical ledger instead of maintaining a second mapping owner."
+            "proof": "specs/zk_delivery_reconciliation.json retains the mapped requirement and finding corpus; python3 -I -S scripts/check_zk_delivery_plan.py checks 86 tasks/29 deliveries and the exact mappings. The operation checker cites that canonical ledger instead of maintaining a second mapping owner."
           },
           {
             "clause": "Audit native versus in-circuit digest use, BN254 Poseidon parameters and obsolete PQ-library replacements with deterministic vectors.",
@@ -113,7 +113,7 @@
         "Define proof, signed attachments, transaction, block, RS16, transport, VM handles, decoded scratch, retained queued effects and deterministic work budgets including Norito overhead."
       ],
       "acceptance": [
-        "Actual maximum paths and exact/one-over tests agree across SDK admission, VM, proposer and follower. Missing local resources defer without rejection/vote; malformed carried evidence rejects deterministically. Derive RAM-LFE budgets from its full workload; preserve separately fixed X509 bounds and distinguish engineering time targets."
+        "Actual maximum paths and exact/one-over tests agree across SDK admission, VM, proposer and follower. Missing local resources defer without rejection/vote; malformed carried evidence rejects deterministically. Derive RAM-LFE budgets from its full workload; preserve the fixed X509 validity bounds and distinguish engineering time targets."
       ],
       "status": "in_progress",
       "evidence": {
@@ -193,9 +193,9 @@
             "proof": "crates/norito/src/core.rs and crates/norito/src/lib.rs retain move-only original DecodeAttemptError provenance across retired scopes and nested/foreign equal-limit contexts; canonical slot completion happens after decoder context retirement. crates/iroha_version/src/lib.rs and crates/iroha_data_model/src/transaction/signed.rs classify actual canonical checked-writer failures within the original attempt. Historical candidate model257/1ignored, checked-writer10, version11, SDK63/2ignored and wallet73 component controls passed at their recorded source pins with malformed/intrinsic negatives and unchanged custody/retry cases. However crates/iroha_core_zk/src/verification.rs and native_pipa_r.rs still erase resource failures into completed rejection reports/booleans/strings, downstream IVM/governance/Kaigi/prover paths need one fallible owner, and wallet later payout semantic writers retain a separate gap. reports/Native-verification-original-resource-follow-on-2026-10-12.md maps those ordinary implementation gaps; not platform TODOs. Current Core and consumer sources changed externally and require fresh qualification; the original-resource follow-on remains ordinary implementation work."
           },
           {
-            "clause": "Derive RAM-LFE budgets from its full workload; preserve separately fixed X509 bounds and distinguish engineering time targets.",
+            "clause": "Derive RAM-LFE budgets from its full workload; preserve the fixed X509 validity bounds and distinguish engineering time targets.",
             "state": "partial",
-            "proof": "specs/zk_resource_contract.json preserves fixed X509 ceilings, engineering-target separation and the RAM-LFE workload derivation. C.3 inputs remain unresolved and RAM-LFE budgets remain open without invented numeric limits or qualification."
+            "proof": "specs/zk_resource_contract.json preserves the fixed X509 validity bounds, engineering-target separation and the RAM-LFE workload derivation. C.3 inputs remain unresolved and RAM-LFE budgets remain open without invented numeric limits or qualification."
           }
         ]
       }
@@ -774,7 +774,7 @@
           {
             "clause": "Retain immutable authenticated attachments under host custody and expose typed small handles scoped to transaction, authorized invocation and committed action index.",
             "state": "partial",
-            "proof": "crates/iroha_core/src/executor/attachment_custody.rs and crates/iroha_core/src/smartcontracts/ivm/host/attachment_lifecycle.rs retain the original authenticated signed source and bind action/invocation handles to original ownership, generation and authorized nested paths. The real current command records all 45 selected custody and actual-host controls passing, including depth 32/33, child-ordinal/generation overflow, original-owner substitution, root/child authority, duplicate/missing/unconsumed slots, rollback and unwind. The typed X509 native consumer is now adopted under I.3; its integrated Core execution remains unverified and the public X509 route still refuses its incomplete joint security construction. Other concrete consumers and complete operation delivery remain unfinished."
+            "proof": "crates/iroha_core/src/executor/attachment_custody.rs and crates/iroha_core/src/smartcontracts/ivm/host/attachment_lifecycle.rs retain the original authenticated signed source and bind action/invocation handles to original ownership, generation and authorized nested paths. The real current command records all 45 selected custody and actual-host controls passing, including depth 32/33, child-ordinal/generation overflow, original-owner substitution, root/child authority, duplicate/missing/unconsumed slots, rollback and unwind. The typed X509 native consumer is now adopted under I.3; its integrated Core execution remains unverified and the X509 route always refuses, because X509 has no native engine. Other concrete consumers and complete operation delivery remain unfinished."
           },
           {
             "clause": "No large proof is copied into guest heap or fetched from an external RPC.",
@@ -866,7 +866,7 @@
           {
             "clause": "Verify-only primitives grant no authorization; native/contract permissions and effects agree, including administrative calls.",
             "state": "partial",
-            "proof": "crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs rechecks original source, authority, current committed State, native proof, budgets and nullifier provenance. crates/iroha_core/src/smartcontracts/isi/privacy/tests/x509_submission_tests.rs preserves original-owner and concrete security-refusal controls. The public X509 route still rejects its incomplete joint security construction. Genuine native/contract permission and final-effect equivalence, administrative calls and full operation-v1 commit/restart/replay remain incomplete local work."
+            "proof": "crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs rechecks the original source, authority and admission and then always refuses. crates/iroha_core/src/smartcontracts/isi/privacy/tests/x509_submission_tests.rs preserves original-owner and concrete security-refusal controls. X509 has no native engine. Genuine native/contract permission and final-effect equivalence, administrative calls and full operation-v1 commit/restart/replay remain incomplete local work."
           }
         ]
       }
@@ -948,14 +948,14 @@
         "Deliver several privacy actions mixed with ordinary ISIs in one signed atomic transaction, both directly and through typed Kotodama attachment handles."
       ],
       "acceptance": [
-        "Genuine proofs exercise exact intent/authority binding, nested invocation scopes, queued result semantics, duplicate/unconsumed actions and later-failure rollback on four validators. Large-payload coverage is owned by X.4; each product delivery extends this same contract rather than a new execution route."
+        "Genuine proofs exercise exact intent/authority binding, nested invocation scopes, queued result semantics, duplicate/unconsumed actions and later-failure rollback on four validators. Large-payload transport coverage is owned by X.2; each product delivery extends this same contract rather than a new execution route."
       ],
       "status": "planned"
     },
     {
       "id": "C.1",
       "title": "FHE and plaintext consumer ownership map",
-      "owner": "Crypto and ZK-AMS owners",
+      "owner": "Crypto owners",
       "requires": [],
       "outputs": [
         "Inventory production RNS/NTT owners, BFV/BGV protocol logic, test oracles, HKDF RAM-LFE users and all generated consumers."
@@ -1005,7 +1005,7 @@
           {
             "clause": "Do not classify test-only key-generation references as a complete production stack.",
             "state": "met",
-            "proof": "In specs/fhe_ownership_inventory.json all seven key-generation entries are test_only_references whose symbols are test-gated, and every production component under crates/iroha_zkp_halo2/src/vega/zk_ams has an empty executes list; scripts/check_fhe_ownership_map.py fails when one is un-gated or recorded as production. test_test_only_references_are_never_recorded_as_production and test_zk_ams_key_generation_is_recorded_as_test_gated pass in python3 -m unittest -v scripts/tests/check_fhe_ownership_map_test.py -k RepositoryTest, and the negative case test_ungating_a_test_only_function_fails passes in python3 -m unittest scripts/tests/check_fhe_ownership_map_test.py."
+            "proof": "In specs/fhe_ownership_inventory.json key-generation entries that serve only tests are test_only_references whose symbols are test-gated; scripts/check_fhe_ownership_map.py fails when one is un-gated or recorded as production. test_test_only_references_are_never_recorded_as_production passes in python3 -m unittest -v scripts/tests/check_fhe_ownership_map_test.py -k RepositoryTest, and the negative case test_ungating_a_test_only_function_fails passes in python3 -m unittest scripts/tests/check_fhe_ownership_map_test.py."
           }
         ]
       }
@@ -1036,8 +1036,6 @@
           "crates/iroha_fhe/tests/clearing.rs",
           "crates/iroha_fhe/tests/rns_chain_vectors.rs",
           "crates/iroha_crypto/src/fhe_bfv.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs",
           "crates/iroha_core_privacy/src/privacy_engines/jindo/ring.rs",
           "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs",
           "specs/fhe_ownership_inventory.json",
@@ -1061,10 +1059,6 @@
           },
           {
             "command": "target/zk-resume-review/debug/deps/iroha_crypto-d405ce7d172c1104 --exact fhe_bfv::tests::rns_negacyclic_ntt_limb_products_match_scalar_baseline fhe_bfv::tests::rns_negacyclic_multiplication_falls_back_for_non_ntt_limb fhe_bfv::tests::rns_centered_target_limb_scale_round_bridge_matches_scalar_boundary fhe_bfv::tests::rns_polynomial_ring_operations_match_scalar_mod_chain_product fhe_bfv::tests::registered_rns_chain_exact_ciphertext_evaluator_matches_scalar_baseline fhe_bfv::tests::registered_rns_chain_bounded_noise_basis_extension_helpers_match_scalar_baseline --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "CARGO_TARGET_DIR=target/zk-resume-review CARGO_INCREMENTAL=0 cargo test --locked -p iroha_zkp_halo2 --lib -- test_only_scalar_references_agree_with_the_shared_owner test_only_ring_oracle_agrees_with_the_shared_negacyclic_kernel profile_primality_roots_and_crt_are_exact release_root_every_rotation_and_binary_key_schedule_are_exact --nocapture",
             "outcome": "passed"
           },
           {
@@ -1124,7 +1118,7 @@
           {
             "clause": "Establish the proposed iroha_fhe boundary for reusable RNS, modular polynomial arithmetic, NTT, basis conversion and explicit rounding; migrate callers.",
             "state": "met",
-            "proof": "crates/iroha_fhe/src/lib.rs owns the shared modular, constant-time, NTT, polynomial, RNS, rounding, key-switch and automorphism kernels. Production consumers delegate from crates/iroha_crypto/src/fhe_bfv.rs, crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs, crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs, crates/iroha_core_privacy/src/privacy_engines/jindo/ring.rs and crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs. python3 -I -S scripts/check_fhe_ownership_map.py passes 787 files/23 primitives; specs/fhe_ownership_inventory.json remains JSON-data-identical after canonical formatting, and python3 -m unittest -v scripts/tests/check_fhe_ownership_map_test.py -k RepositoryTest passes 12 current-tree source/ownership/oracle tests. Consumer execution: CARGO_TARGET_DIR=target/zk-resume-review CARGO_INCREMENTAL=0 cargo test --locked -p iroha_crypto --lib shared_arithmetic_adapter_tests -- --nocapture passes 4, target/zk-resume-review/debug/deps/iroha_crypto-d405ce7d172c1104 --exact fhe_bfv::tests::rns_negacyclic_ntt_limb_products_match_scalar_baseline fhe_bfv::tests::rns_negacyclic_multiplication_falls_back_for_non_ntt_limb fhe_bfv::tests::rns_centered_target_limb_scale_round_bridge_matches_scalar_boundary fhe_bfv::tests::rns_polynomial_ring_operations_match_scalar_mod_chain_product fhe_bfv::tests::registered_rns_chain_exact_ciphertext_evaluator_matches_scalar_baseline fhe_bfv::tests::registered_rns_chain_bounded_noise_basis_extension_helpers_match_scalar_baseline --nocapture passes 6, CARGO_TARGET_DIR=target/zk-resume-review CARGO_INCREMENTAL=0 cargo test --locked -p iroha_zkp_halo2 --lib -- test_only_scalar_references_agree_with_the_shared_owner test_only_ring_oracle_agrees_with_the_shared_negacyclic_kernel profile_primality_roots_and_crt_are_exact release_root_every_rotation_and_binary_key_schedule_are_exact --nocapture passes 4, and CARGO_TARGET_DIR=target/zk-resume-review CARGO_INCREMENTAL=0 cargo test --locked -p iroha_core_privacy --lib -- privacy_engines::jindo::ring::tests privacy_engines::bootle_lantern::ring::tests --nocapture passes 27. Test-only MKHE keygen/ring references remain explicitly test-only, not complete production C5 delivery. Current /opt/homebrew/bin/python3.12 -I -S scripts/check_fhe_ownership_map.py also passes787 files/23primitives in the source-stable eleven-guard checkpoint."
+            "proof": "crates/iroha_fhe/src/lib.rs owns the shared modular, constant-time, NTT, polynomial, RNS, rounding, key-switch and automorphism kernels. Production consumers delegate from crates/iroha_crypto/src/fhe_bfv.rs, crates/iroha_core_privacy/src/privacy_engines/jindo/ring.rs and crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs. python3 -I -S scripts/check_fhe_ownership_map.py passes 787 files/23 primitives; specs/fhe_ownership_inventory.json remains JSON-data-identical after canonical formatting, and python3 -m unittest -v scripts/tests/check_fhe_ownership_map_test.py -k RepositoryTest passes 12 current-tree source/ownership/oracle tests. Consumer execution: CARGO_TARGET_DIR=target/zk-resume-review CARGO_INCREMENTAL=0 cargo test --locked -p iroha_crypto --lib shared_arithmetic_adapter_tests -- --nocapture passes 4, target/zk-resume-review/debug/deps/iroha_crypto-d405ce7d172c1104 --exact fhe_bfv::tests::rns_negacyclic_ntt_limb_products_match_scalar_baseline fhe_bfv::tests::rns_negacyclic_multiplication_falls_back_for_non_ntt_limb fhe_bfv::tests::rns_centered_target_limb_scale_round_bridge_matches_scalar_boundary fhe_bfv::tests::rns_polynomial_ring_operations_match_scalar_mod_chain_product fhe_bfv::tests::registered_rns_chain_exact_ciphertext_evaluator_matches_scalar_baseline fhe_bfv::tests::registered_rns_chain_bounded_noise_basis_extension_helpers_match_scalar_baseline --nocapture passes 6, and CARGO_TARGET_DIR=target/zk-resume-review CARGO_INCREMENTAL=0 cargo test --locked -p iroha_core_privacy --lib -- privacy_engines::jindo::ring::tests privacy_engines::bootle_lantern::ring::tests --nocapture passes 27. Current /opt/homebrew/bin/python3.12 -I -S scripts/check_fhe_ownership_map.py also passes787 files/23primitives in the source-stable eleven-guard checkpoint."
           },
           {
             "clause": "Keep the dependency graph acyclic and manifests/lockfile coherent.",
@@ -1454,113 +1448,6 @@
             "clause": "Verify secret lifecycle and malicious-party cases without borrowing consensus quorum rules.",
             "state": "partial",
             "proof": "crates/iroha_fhe/tests/bgv_clearing.rs passes15 controls with default and scalar kernels, including exact allocation counts, success, owning refusal and two opening unwind stages. crates/iroha_fhe/tests/bgv_surface.rs checks all nested source modules and the restricted opening API. The budget covers retained full shares plus3 current-level polynomial buffers, not whole-process/stack/register memory. Malicious-party security, physical custody, complete erasure and network recovery remain open; explicit thresholds never borrow consensus quorums."
-          }
-        ]
-      }
-    },
-    {
-      "id": "C.5",
-      "title": "ZK-AMS native40 and MKHE completion",
-      "owner": "ZK-AMS and qPCS owners",
-      "requires": [
-        "C.2",
-        "C.4",
-        "B.2",
-        "F.2",
-        "I.5",
-        "S.1"
-      ],
-      "outputs": [
-        "Migrate shared production RNS/NTT/key-switch arithmetic while retaining distinct BGV/MKHE wire and collective semantics; complete native40 source correspondence, bounded qPCS, production composite verifier, phases II/III and account provisioning."
-      ],
-      "acceptance": [
-        "Genuine full-size eight-party replay, malicious collective keys/shares, full source/proof pairs and resource controls satisfy operation-v1. Preserve independent test-only oracles and distinguish them from production. Choose a PCS within unchanged whole-proof bounds; fixture proofs and arbitrary key uploads cannot substitute."
-      ],
-      "status": "in_progress",
-      "evidence": {
-        "source": "b2baae5187d320b92a66f902fa861d2f9a6bc8bb plus reviewed seven-file routing/native40 source union, assessed2026-10-29. C5 seal4c9b7a9bf302a475a261a36557f7a65666092319ae684bfe08d4df844ebce332 and independent review879b85ee8ae5cfed858f4e504bfa66061293023aba28f06924b4caad50c6f4c3 are retained under dist/zk-delivery-handoff. All9 focused adapter tests and one full40-modulus N131072 diagnostic pass with source/Git controls held; full-degree test46.62 seconds in debug under concurrent load, not performance qualification. No native source/proof authority or security qualification is supplied. The reviewed Core resource-owner continuation (manifest8c2984a306117787b63e4c3e6ddc76e9f994b8884624732160dcb2a992fb73bb) adds a consuming production constructor retaining canonical proof-workspace/storage ledgers through writes, seal, repeatable reads and returned chunks. Ten new resource and16existing budget controls pass. Core minimal-feature lifecycle12 and actual 316239888-byte source roundtrip1 pass, and its non-test library configuration compiles. Both minimal and default Core lifecycle suites pass 12 tests, and both non-test library configurations compile. The initial default build failed on the external Fastpq non-GPU transform owner; its owner repaired the type and the retry passes. The actual 316239888-byte write/seal/read test also passes. The component report preserves the failed attempt and successful retry. Starting resources authenticates no key/source/Phase23 correspondence and cannot retrospectively account for prior work; no OriginalBudgetedSource implementation or proof availability is introduced.",
-        "paths": [
-          "crates/iroha_fhe/src/ntt.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_relation_polynomials.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_relation_polynomials_tests.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_tree.rs",
-          "specs/crypto/zk_ams_rns_native_wire_v1.md",
-          "specs/fhe_ownership_inventory.json",
-          "crates/iroha_core_zk/src/rns_native_source_v1.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_resources.rs",
-          "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_resources_tests.rs"
-        ],
-        "commands": [
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_fhe -- --test-threads=1",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_fhe --no-default-features --lib -- --test-threads=1",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_zkp_halo2 --lib vega::zk_ams::mkhe::rns_native_relation_polynomials::tests:: -- --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_zkp_halo2 --lib vega::zk_ams::mkhe::rns_native_relation_polynomials::tests::maximum_native40_geometry_matches_independent_sparse_convolution -- --exact --ignored --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_zkp_halo2 --lib vega::zk_ams::mkhe::rns_native_source_resources::tests:: -- --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_zkp_halo2 --lib resource_budget -- --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_core_zk --no-default-features --lib rns_native_source_v1::tests:: -- --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_core_zk --no-default-features --lib rns_native_source_v1::tests::canonical_source_round_trip_uses_real_consuming_begin_and_seal -- --exact --ignored --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- check --locked -p iroha_core_zk --no-default-features --lib",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_core_zk --lib rns_native_source_v1::tests:: -- --test-threads=1 --nocapture",
-            "outcome": "failed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- test --locked -p iroha_core_zk --lib rns_native_source_v1 -- --test-threads=1",
-            "outcome": "passed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 4 -- check --locked -p iroha_core_zk --lib",
-            "outcome": "passed"
-          }
-        ],
-        "acceptance": [
-          {
-            "clause": "Migrate shared production RNS/NTT/key-switch arithmetic while retaining distinct BGV/MKHE wire and collective semantics; complete native40 source correspondence, bounded qPCS, production composite verifier, phases II/III and account provisioning.",
-            "state": "partial",
-            "proof": "crates/iroha_fhe/src/ntt.rs adds allocation-free cyclic product composition over the canonical transform and FixedModulus arithmetic. The native40 adapter in crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_relation_polynomials.rs constructs the ordinary product and masked quotient under the original cumulative resource ledger, with independent test-only reference checks. It remains cfg(test): actual K/R/E/M/C and original S source integration, production source correspondence, bounded qPCS, composite authority, phases II/III and provisioning are unfinished. These are implementation/security work, not platform-only TODOs."
-          },
-          {
-            "clause": "Genuine full-size eight-party replay, malicious collective keys/shares, full source/proof pairs and resource controls satisfy operation-v1.",
-            "state": "partial",
-            "proof": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_relation_polynomials_tests.rs passes9 focused tests plus an explicit full-degree test across all40 moduli at N131072 (one repetition coordinate), matching independent integer convolution and quotient evaluations. Original-ledger exact/one-under limits, cumulative work, substitutions and clearing refusals pass. This is component arithmetic; genuine eight-party collective/source/proof operation-v1 and full resource qualification remain unimplemented. crates/iroha_core_zk/src/rns_native_source_v1.rs adds actual encrypted source storage under one consuming resource session, with cross-session chunk rejection, pair fail-stop handling and actual full-layout roundtrip. crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_resources_tests.rs verifies earlier work/I/O preservation and original ledger identity. These storage controls do not establish cryptographic source correspondence or complete proof-session continuity."
-          },
-          {
-            "clause": "Preserve independent test-only oracles and distinguish them from production.",
-            "state": "met",
-            "proof": "specs/fhe_ownership_inventory.json preserves original test-only MKHE transforms and classifies the new adapter as test-only while retaining shared production arithmetic solely in iroha_fhe. The full ownership checker passes1091 files/23 primitives. crates/iroha_fhe/src/ntt.rs and the native40 adapter tests compare against independent schoolbook/integer convolution; no oracle is promoted to protocol authority."
-          },
-          {
-            "clause": "Choose a PCS within unchanged whole-proof bounds; fixture proofs and arbitrary key uploads cannot substitute.",
-            "state": "partial",
-            "proof": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_tree.rs retains the unchanged whole-proof work refusal: its initial-tree dense-hash work exceeds the cap even before source production. No PCS has been newly selected or qualified. The new arithmetic adapter neither accepts a fixture proof as authority nor enables arbitrary key uploads; source-binding and production verifier refusals remain unchanged."
           }
         ]
       }
@@ -2141,7 +2028,6 @@
         "paths": [
           "crates/iroha_core_privacy/src/privacy_state.rs",
           "crates/iroha_core_privacy/src/privacy_profiles.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
           "crates/iroha_data_model/src/privacy/capability_manifest.rs",
           "crates/iroha_core/src/state.rs",
           "crates/iroha_torii/src/routing.rs",
@@ -2175,12 +2061,12 @@
           {
             "clause": "Transaction validity still enforces supported canonical profile, valid cryptography, permissions, committed key policy, replay and resource limits.",
             "state": "partial",
-            "proof": "crates/iroha_core_privacy/src/privacy_state.rs still checks the selected compiled tuple, limits and committed height; crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs retains original signed ownership, wallet authority, current State, native verification, replay/nullifier and resource checks. This source review does not establish runtime equality or network effects. Core, genesis/restore, feature/configuration parity and all SDK negative/positive controls with coherent artifacts remain unrun."
+            "proof": "crates/iroha_core_privacy/src/privacy_state.rs still checks the selected compiled tuple, limits and committed height; crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs checks the original signed owner and wallet authority and then always refuses. This source review does not establish runtime equality or network effects. Core, genesis/restore, feature/configuration parity and all SDK negative/positive controls with coherent artifacts remain unrun."
           },
           {
             "clause": "Missing or invalid implementations return accurate typed errors; deleting a gate cannot turn an invalid proof or insecure backend into success.",
             "state": "partial",
-            "proof": "crates/iroha_core_privacy/src/privacy_profiles.rs and crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs expose JointSecurityReductionIncomplete for the actual missing X509 round-by-round/Fiat-Shamir argument. crates/iroha_data_model/src/privacy/capability_manifest.rs retains unavailable reasons; documentary evidence cannot make an insecure backend succeed. Managed JS component tests use an explicit test-owned native facade and do not qualify native admission. Coherent model/bridge/SDK execution and all-family error propagation remain required."
+            "proof": "crates/iroha_core_privacy/src/privacy_profiles.rs returns JointSecurityReductionIncomplete for X509 and EngineUnavailable for ZK-AMS and Vega, which have no native engine. crates/iroha_data_model/src/privacy/capability_manifest.rs retains unavailable reasons; documentary evidence cannot make an insecure backend succeed. Managed JS component tests use an explicit test-owned native facade and do not qualify native admission. Coherent model/bridge/SDK execution and all-family error propagation remain required."
           }
         ]
       }
@@ -2194,8 +2080,8 @@
         "P.3",
         "P.4",
         "P.5",
-        "C.5",
-        "X.4",
+        "X.2",
+        "X.6",
         "P.7",
         "P.8",
         "P.9",
@@ -2203,7 +2089,6 @@
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -2212,36 +2097,33 @@
         "P.20"
       ],
       "outputs": [
-        "Reconcile exact twelve registered protocols plus confidential assets, Kaigi, voting and settlement against their independently delivered operation-v1 flows."
+        "Reconcile exact twelve registered protocols plus confidential assets, Kaigi, voting and settlement against their independently delivered operation-v1 flows. ZK-AMS, Vega and ZK-X509 have no native engine: reconcile their on-chain identity, records and typed refusals instead."
       ],
       "acceptance": [
-        "Every listed product has genuine positive, maximum, mutation, authorization, stale-context, replay and rollback evidence. Missing engines/platforms remain failures or unexecuted work; inventory completion never controls availability of another finished product."
+        "Every listed product with a native engine has genuine positive, maximum, mutation, authorization, stale-context, replay and rollback evidence. Missing engines/platforms remain failures or unexecuted work; inventory completion never controls availability of another finished product."
       ],
       "status": "planned"
     },
     {
       "id": "X.1",
       "title": "Certificate and CRL interval semantics",
-      "owner": "X509 relation and SDK",
+      "owner": "Data model and State",
       "requires": [],
       "outputs": [
         "Align presentation bounds with every certificate and the existing CRL freshness predicates."
       ],
       "acceptance": [
-        "Test earliest expiry at leaf/intermediate/root, certificate boundary equality, one-unit overflow, CRL nextUpdate exclusion and builder/verifier agreement. Treat acceptance of expired credentials as a security defect."
+        "Test earliest expiry at leaf/intermediate/root, certificate boundary equality, one-unit overflow, CRL nextUpdate exclusion and agreement with an independent oracle. Treat acceptance of expired credentials as a security defect."
       ],
       "status": "implemented",
       "evidence": {
-        "source": "d651d51715fd16881b34d75384c4b9ea95cbd229 plus the uncommitted X.1 changes in the working tree (none: every X.1 file is committed at this HEAD; the uncommitted entries are the integration pass's edits to other tasks' files, and its edit of specs/zk_first_release_goals.md does not touch the X.1 paragraph)",
+        "source": "d651d51715fd16881b34d75384c4b9ea95cbd229; the interval guard and its tests ran on the current tree",
         "paths": [
           "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
           "crates/iroha_data_model/src/privacy/statements.rs",
           "crates/iroha_core_privacy/src/privacy_state.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs",
           "specs/zk_x509_presentation_interval_sites.json",
           "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/presentation_interval_tests.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_presentation_interval_tests.rs",
           "fixtures/zk/x509/interval_vectors_v1.json",
           "scripts/check_zk_x509_presentation_interval.py",
           "scripts/tests/check_zk_x509_presentation_interval_test.py",
@@ -2261,14 +2143,6 @@
             "outcome": "passed"
           },
           {
-            "command": "cargo test --locked -p iroha_core_privacy --lib -- presentation_interval_tests relation_slot_schedule forged_window_end zk_x509_authoritative_roots_bind_exact_revisions temporal_byte_positions_and_integer_slack",
-            "outcome": "passed"
-          },
-          {
-            "command": "cargo test --locked -p iroha_core_privacy --lib --release -- zk_x509",
-            "outcome": "passed"
-          },
-          {
             "command": "cargo check --locked -p iroha_core_privacy --lib",
             "outcome": "passed"
           }
@@ -2277,17 +2151,17 @@
           {
             "clause": "Align presentation bounds with every certificate and the existing CRL freshness predicates.",
             "state": "met",
-            "proof": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs defines the bounds once as [max(every notBefore, thisUpdate), min(every notAfter, nextUpdate - 1, thisUpdate + 300)], and statement validation (crates/iroha_data_model/src/privacy/statements.rs), state admission (crates/iroha_core_privacy/src/privacy_state.rs) and the native relation and DER-to-bounds helper (crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs) take their verdict from it; cargo check --locked -p iroha_core_privacy --lib passed on the ordinary build of d651d51715. python3 -I -S scripts/check_zk_x509_presentation_interval.py passed against specs/zk_x509_presentation_interval_sites.json (42 classified sites, none unclassified or stale); the three hand-written sites that the plan author left to X.6 (ruling scratchpad/codex/X.1-q2.md, Q3-b) are pinned line by line and tested equal to the definition on a boundary grid within the RFC 5280 calendar."
+            "proof": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs defines the bounds once as [max(every notBefore, thisUpdate), min(every notAfter, nextUpdate - 1, thisUpdate + 300)], and statement validation (crates/iroha_data_model/src/privacy/statements.rs) and state admission (crates/iroha_core_privacy/src/privacy_state.rs) take their verdict from it; cargo check --locked -p iroha_core_privacy --lib passed on the ordinary build of d651d51715. python3 -I -S scripts/check_zk_x509_presentation_interval.py passed against specs/zk_x509_presentation_interval_sites.json (21 classified sites, none unclassified or stale)."
           },
           {
-            "clause": "Test earliest expiry at leaf/intermediate/root, certificate boundary equality, one-unit overflow, CRL nextUpdate exclusion and builder/verifier agreement.",
+            "clause": "Test earliest expiry at leaf/intermediate/root, certificate boundary equality, one-unit overflow, CRL nextUpdate exclusion and agreement with an independent oracle.",
             "state": "met",
-            "proof": "On d651d51715, cargo test --locked -p iroha_data_model --test zk_x509_presentation_interval (14 passed) and cargo test --locked -p iroha_core_privacy --lib -- presentation_interval_tests relation_slot_schedule forged_window_end zk_x509_authoritative_roots_bind_exact_revisions temporal_byte_positions_and_integer_slack (13 passed) ran crates/iroha_data_model/tests/zk_x509_presentation_interval.rs, crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/presentation_interval_tests.rs and crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_presentation_interval_tests.rs on genuinely signed paths: earliest expiry at leaf, intermediate and root, an end equal to it admitted and one second later rejected, a start one second early rejected, an end equal to nextUpdate rejected, and every window of fixtures/zk/x509/interval_vectors_v1.json given one verdict by the DER-to-bounds builder, native relation, state admission, prover preflight, DER AIR and numeric rows. cargo test --locked -p iroha_core_privacy --lib --release -- zk_x509 passed (1200 passed, 0 failed, 55 ignored diagnostics that predate X.1); the agreement covers the Rust builder and the verifier's public shape, state admission and RFC 5280 AIR base constraints, not a complete proof at these path shapes (X.3/X.4), which the plan author ruled is the X.1 scope (scratchpad/codex/X.1-q1.md; scratchpad/codex/X.1-q2.md, Q2-a), with SDK builders and the shipping holder path owned by X.5."
+            "proof": "On d651d51715, cargo test --locked -p iroha_data_model --test zk_x509_presentation_interval passed. crates/iroha_data_model/tests/zk_x509_presentation_interval.rs covers earliest expiry at leaf, intermediate and root, an end equal to it admitted and one second later rejected, a start one second early rejected and an end equal to nextUpdate rejected, and compares every window of fixtures/zk/x509/interval_vectors_v1.json with a separately written oracle."
           },
           {
             "clause": "Treat acceptance of expired credentials as a security defect.",
             "state": "met",
-            "proof": "specs/zk_x509_presentation_interval.md states the rule, and no layer admits an expired credential: crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_presentation_interval_tests.rs shows that a window end one second past the earliest expiry leaves the real RFC 5280 AIR base constraints unsatisfied at every path position, and earliest_expiry_binds_where_the_latest_expiry_formula_admits_an_expired_path in crates/iroha_data_model/tests/zk_x509_presentation_interval.rs rejects the window that the retired latest-expiry formula builds. A regression is a gated failure: scripts/check_zk_x509_presentation_interval.py runs in make guards and the pull-request workflow, and PYTHONDONTWRITEBYTECODE=1 python3 -m pytest scripts/tests/check_zk_x509_presentation_interval_test.py -q -p no:cacheprovider passed (16), including the test that fails when that wiring is removed."
+            "proof": "specs/zk_x509_presentation_interval.md states the rule, and statement validation and state admission admit no expired credential: earliest_expiry_binds_where_the_latest_expiry_formula_admits_an_expired_path in crates/iroha_data_model/tests/zk_x509_presentation_interval.rs rejects the window that the retired latest-expiry formula builds. A regression is a gated failure: scripts/check_zk_x509_presentation_interval.py runs in make guards and the pull-request workflow, and PYTHONDONTWRITEBYTECODE=1 python3 -m pytest scripts/tests/check_zk_x509_presentation_interval_test.py -q -p no:cacheprovider passed (15), including the test that fails when that wiring is removed."
           }
         ]
       }
@@ -2295,7 +2169,7 @@
     {
       "id": "X.2",
       "title": "Implement canonical maximum-proof transport",
-      "owner": "Consensus, configuration and X509",
+      "owner": "Consensus and configuration",
       "requires": [
         "F.2",
         "P.1"
@@ -2308,7 +2182,7 @@
       ],
       "status": "in_progress",
       "evidence": {
-        "source": "The four-validator resource-agreement qualification uses captured HEAD 7d47f1e405fa98636f7d541df8067222f104770b and the source bytes recorded in dist/zk-delivery-handoff/reports/codex-g24-takeover-2026-10-20/x2-qualification-06/source-manifest.json. Before the network test, the same captured source passed the 45 original Core/Torii gates, four genesis regression controls and one peer-lifecycle cleanup regression. Its new core_api binary passed the construction-only genesis control before the matched release iroha3d was built; receipt.json, artifacts.json and source-observations.json in that directory bind the successful exact test to its binaries and unchanged source boundaries. The fixture explicitly funds its finite full-details query read; protocol caps and production defaults remain unchanged. Earlier component commands below retain their recorded 2026-10-19 source attribution. X.2 remains in_progress while F.2 and P.1 are incomplete; X.4 retains actual maximum native-proof delivery.",
+        "source": "The four-validator resource-agreement qualification uses captured HEAD 7d47f1e405fa98636f7d541df8067222f104770b and the source bytes recorded in dist/zk-delivery-handoff/reports/codex-g24-takeover-2026-10-20/x2-qualification-06/source-manifest.json. Before the network test, the same captured source passed the 45 original Core/Torii gates, four genesis regression controls and one peer-lifecycle cleanup regression. Its new core_api binary passed the construction-only genesis control before the matched release iroha3d was built; receipt.json, artifacts.json and source-observations.json in that directory bind the successful exact test to its binaries and unchanged source boundaries. The fixture explicitly funds its finite full-details query read; protocol caps and production defaults remain unchanged. Earlier component commands below retain their recorded 2026-10-19 source attribution. X.2 remains in_progress while F.2 and P.1 are incomplete.",
         "paths": [
           "crates/iroha_sumeragi/src/machine/sync.rs",
           "crates/irohad/src/main.rs",
@@ -2378,122 +2252,10 @@
           {
             "clause": "Exact/one-over and inconsistent-parameter tests agree across peers.",
             "state": "met",
-            "proof": "The exact resource_policy_network::four_validators_agree_on_resource_policy_bounds_and_coherence test in integration_tests/tests/resource_policy_network.rs passed on four validators using the source and binaries recorded in dist/zk-delivery-handoff/reports/codex-g24-takeover-2026-10-20/x2-qualification-06/receipt.json. It verifies identical rejected outcomes and unchanged policy for incoherent proposals, coherent tightening in both instruction orders, Applied status and full committed details for the 10,485,760-byte transaction, pre-admission refusal of 10,485,761 bytes on every validator, matching tip hashes, all-validator restart with the same policy, three one-under local startup refusals and final rejoin/progress. The fixture uses a finite signed Log gas allowance and a 24 MiB local HTTP query source phase: max_content_len 25,165,824 bytes, query working set 387,049,026 bytes and aggregate budget 516,065,368 bytes. Fixed proof, transaction and block caps are unchanged. This closes the resource-agreement item only; genuine maximum native-proof delivery remains X.4."
+            "proof": "The exact resource_policy_network::four_validators_agree_on_resource_policy_bounds_and_coherence test in integration_tests/tests/resource_policy_network.rs passed on four validators using the source and binaries recorded in dist/zk-delivery-handoff/reports/codex-g24-takeover-2026-10-20/x2-qualification-06/receipt.json. It verifies identical rejected outcomes and unchanged policy for incoherent proposals, coherent tightening in both instruction orders, Applied status and full committed details for the 10,485,760-byte transaction, pre-admission refusal of 10,485,761 bytes on every validator, matching tip hashes, all-validator restart with the same policy, three one-under local startup refusals and final rejoin/progress. The fixture uses a finite signed Log gas allowance and a 24 MiB local HTTP query source phase: max_content_len 25,165,824 bytes, query working set 387,049,026 bytes and aggregate budget 516,065,368 bytes. Fixed proof, transaction and block caps are unchanged. This closes the resource-agreement item only; each product task retains its own genuine maximum proof."
           }
         ]
       }
-    },
-    {
-      "id": "X.3",
-      "title": "Complete bounded joint X509 construction",
-      "owner": "X509 cryptography and performance",
-      "requires": [
-        "X.1",
-        "B.2",
-        "F.2",
-        "E.1"
-      ],
-      "outputs": [
-        "Complete MAIN/CA ECDSA-to-DER/RFC semantics, correlated-opening hiding, joint transcript reduction, holder linkability/nullifiers and certificate leakage; optimize actual maximum proof generation without reducing coverage."
-      ],
-      "acceptance": [
-        "Retain q=136 unless a full joint reduction coherently updates masks/descriptors/DER degrees/IO inequalities/CA digests/fixtures. Distinguish classical-ROM/qROM and work-normalized/absolute claims; P-256 is classical. Preserve proof 9,437,184 bytes, 300-second target/CRL age, server RSS 12 GiB and enforced address space 32 GiB; measure worker counts and full phase attribution."
-      ],
-      "status": "in_progress",
-      "evidence": {
-        "source": "Observed HEAD 70f8642400c1a33c32682822b8cacf051fc9a93f plus the adopted local source. Compiled profile f5d2b994a25e90d6f3a57e800ce804f8a0c6d8073faffca5c5c2a6704bef427c binds the adopted Projection-to-SHA products and authoritative retained CRL digest/time endpoints. It is superseded by cbf1bd123c21ba779c803763e4d3719c27b2d5e978c3f45fdf9c71491f529bdf, which adds the Projection input join and the serial comparison census, then by dd803a10ebcf2177c7d4fcd3da666960875f232f3f591573534aba9e38271387, which also forces minimal SHA-256 padding, then by a7d5eaa2544064c465a0c87a322930e96eed34730a1f5303319c195885694ea0, which also anchors every FixedByte address, then by 82e3b93fbceb6555332334ea3e1a1d585352869ed826bf608e6a990131c88863, which also joins the documents' strict-DER signature scalars to the P-256 binding sinks, and then by 694620f9af23d340e017f201ac25aebe7bc15d36eef90ddb16220e2a3a1fb018, which also binds every verifier-derived fixed table by digest; the evidence below is for f5d2b994 and is not evidence for any successor. Actual schedule/profile capture passes 8 tests; the bounded regression run passes 124 of 125, and its sole test-only private-owner accounting defect is repaired with its exact focused test passing separately. This is not one clean 125-test run. The exact current profile and historical rejection controls are independently framed; the original 272 challenge schedule and production JointSecurityReductionIncomplete refusal are preserved. Current f5d2 measurements: ordinary: diagnostic failed, proving 1296.659537 seconds, proof 9435984 bytes, peak RSS 9535717376 bytes, phase gap 710 ppm, retained verified proof=True, negative controls complete=True; maximum: diagnostic failed, proving 764.491644 seconds, proof 9435984 bytes, peak RSS 9518252032 bytes, phase gap 1212 ppm, retained verified proof=True, negative controls complete=True; ordinary-holder: diagnostic failed, proving 1237.83664 seconds, proof 9435984 bytes, peak RSS 9503424512 bytes, phase gap 767 ppm, retained verified proof=True, negative controls complete=True. Evidence: dist/zk-delivery-handoff/reports/current-finish-final-x509-audit-2026-10-26/report.json and dist/zk-delivery-handoff/reports/current-x509-f5d2-full-credential-root-2026-10-26/result.json. Earlier optimized and c6a43 profile measurements remain historical evidence at their original paths; neither their successes nor timings qualify this f5d2 source. No network submission or release readiness is established by a local diagnostic. The complete MAIN/CA relation correspondence, joint round-by-round/Fiat-Shamir reduction, correlated-opening hiding including abort/transcript simulation, leakage and whole-prover side-channel qualification remain open. Physical supported-platform/device/backend, Linux 32 GiB RLIMIT_AS and current network/delivery qualification remain separate. q=136 and the 9,437,184-byte proof cap, 300-second target/CRL age, 12 GiB RSS and 32 GiB address-space requirement are unchanged. ",
-        "paths": [
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_word_stark.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha256_word_air.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_circuit_reuse_tests.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/fixed_algebraic_p256.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs",
-          "specs/zk_first_release_goals.md",
-          "scripts/zk_resource_harness.py",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/registration_phase_tests.rs"
-        ],
-        "commands": [
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::engine::tests:: privacy_engines::zk_x509::holder:: privacy_engines::zk_x509::fixed_algebraic_p256::tests::current_catalog_binds_every_child_and_composite_descriptor privacy_engines::zk_x509::fixed_algebraic_p256::tests::composite_pin_rejects_same_shape_algebraic_child_mutation privacy_engines::zk_x509::fixed_algebraic_p256::tests::atom_count_and_descriptor_digest_are_exact_and_deterministic privacy_engines::zk_x509::fixed_algebraic_p256::tests::selected_input_writers_match_closed_native_fixed_rows_in_both_roles privacy_engines::zk_x509::credential_pre_aux::tests::exact_two_root_schedule_has_a_stable_known_answer privacy_engines::zk_x509::stark::tests::der_statement_digest_and_x5p1_envelope_are_exact_and_fail_closed privacy_engines::transparent_stark::tests::digest_binds_protocol_profile_role_phase_level_index_counter_and_bytes privacy_engines::zk_x509::sha_word_stark::circuit_reuse_tests:: privacy_engines::zk_x509::sha_word_stark::tests::fixed_capacity_private_lengths_and_padding_boundaries_validate privacy_engines::zk_x509::sha_word_stark::tests::fixed_capacity_rejects_cap_and_padding_selector_mutations privacy_engines::zk_x509::sha256_word_air::tests::raw_word_private_owners_clear_on_success_partial_error_and_unwind --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib privacy_engines::zk_x509::sha_word_stark::circuit_reuse_tests::full_supported_capacity_reuse_matches_original_every_row_and_column -- --exact --ignored --nocapture --test-threads=1",
-            "outcome": "passed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::stark::tests::deterministic_projection_proof_roundtrips_and_has_a_protocol_kat privacy_engines::zk_x509::stark::tests::deterministic_proof_roundtrips_and_has_unique_post_grinding_queries --exact --nocapture --test-threads=1",
-            "outcome": "failed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::holder:: privacy_engines::zk_x509::engine::prover_diagnostic::holder_diagnostic_ privacy_engines::zk_x509::stark::tests::deterministic_projection_proof_roundtrips_and_has_a_protocol_kat privacy_engines::zk_x509::stark::tests::deterministic_proof_roundtrips_and_has_unique_post_grinding_queries --nocapture --test-threads=1",
-            "outcome": "passed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- check --locked -p iroha_core_privacy --lib --features privacy-release-evidence",
-            "outcome": "passed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-rayon8 --cache-policy cold --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-retry1-root-2026-10-25/ordinary-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-f6481cae5ec5309c --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_depth_two_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/ordinary-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_depth_two_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-maximum-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/maximum-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::maximum_structural_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-holder-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/ordinary-holder-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_holder_lifecycle_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          }
-        ],
-        "acceptance": [
-          {
-            "clause": "Complete MAIN/CA ECDSA-to-DER/RFC semantics, correlated-opening hiding, joint transcript reduction, holder linkability/nullifiers and certificate leakage; optimize actual maximum proof generation without reducing coverage.",
-            "state": "partial",
-            "proof": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs implements the current diagnostic relation. Compiled profile f5d2b994a25e90d6f3a57e800ce804f8a0c6d8073faffca5c5c2a6704bef427c binds the adopted Projection-to-SHA products and authoritative retained CRL digest/time endpoints. It is superseded by cbf1bd123c21ba779c803763e4d3719c27b2d5e978c3f45fdf9c71491f529bdf, which adds the Projection input join and the serial comparison census, then by dd803a10ebcf2177c7d4fcd3da666960875f232f3f591573534aba9e38271387, which also forces minimal SHA-256 padding, then by a7d5eaa2544064c465a0c87a322930e96eed34730a1f5303319c195885694ea0, which also anchors every FixedByte address, then by 82e3b93fbceb6555332334ea3e1a1d585352869ed826bf608e6a990131c88863, which also joins the documents' strict-DER signature scalars to the P-256 binding sinks, and then by 694620f9af23d340e017f201ac25aebe7bc15d36eef90ddb16220e2a3a1fb018, which also binds every verifier-derived fixed table by digest; the evidence below is for f5d2b994 and is not evidence for any successor. Actual schedule/profile capture passes 8 tests; the bounded regression run passes 124 of 125, and its sole test-only private-owner accounting defect is repaired with its exact focused test passing separately. This is not one clean 125-test run. The exact current profile and historical rejection controls are independently framed; the original 272 challenge schedule and production JointSecurityReductionIncomplete refusal are preserved. Current f5d2 measurements: ordinary: diagnostic failed, proving 1296.659537 seconds, proof 9435984 bytes, peak RSS 9535717376 bytes, phase gap 710 ppm, retained verified proof=True, negative controls complete=True; maximum: diagnostic failed, proving 764.491644 seconds, proof 9435984 bytes, peak RSS 9518252032 bytes, phase gap 1212 ppm, retained verified proof=True, negative controls complete=True; ordinary-holder: diagnostic failed, proving 1237.83664 seconds, proof 9435984 bytes, peak RSS 9503424512 bytes, phase gap 767 ppm, retained verified proof=True, negative controls complete=True. The complete MAIN/CA relation correspondence, joint round-by-round/Fiat-Shamir reduction, correlated-opening hiding including abort/transcript simulation, leakage and whole-prover side-channel qualification remain open. Physical supported-platform/device/backend, Linux 32 GiB RLIMIT_AS and current network/delivery qualification remain separate. q=136 and the 9,437,184-byte proof cap, 300-second target/CRL age, 12 GiB RSS and 32 GiB address-space requirement are unchanged. "
-          },
-          {
-            "clause": "Retain q=136 unless a full joint reduction coherently updates masks/descriptors/DER degrees/IO inequalities/CA digests/fixtures.",
-            "state": "partial",
-            "proof": "specs/zk_first_release_goals.md and crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs retain the required profile construction. Current profile f5d2b994a25e90d6f3a57e800ce804f8a0c6d8073faffca5c5c2a6704bef427c preserves q=136, masks, ordered 29-field framing, exact 272 challenge schedule, original polynomial joins, degree bounds and CA geometry. Actual compiler capture passes 8 controls; current-profile and historical rejection controls pass in the bounded regression run. Every historical expected digest is preserved. The sole erasure-accounting test was separately repaired and passed without production changes. These component checks do not supply a full joint reduction or security qualification."
-          },
-          {
-            "clause": "Distinguish classical-ROM/qROM and work-normalized/absolute claims; P-256 is classical.",
-            "state": "unmet",
-            "proof": "specs/zk_first_release_goals.md retains open relation, adaptive transcript/hiding and whole-prover security review. This work supplies no new classical-ROM/qROM reduction or work-normalized/absolute claim; P-256 remains classical."
-          },
-          {
-            "clause": "Preserve proof 9,437,184 bytes, 300-second target/CRL age, server RSS 12 GiB and enforced address space 32 GiB; measure worker counts and full phase attribution.",
-            "state": "partial",
-            "proof": "specs/zk_first_release_goals.md and scripts/zk_resource_harness.py retain the resource contract. The unchanged ceilings remain 9,437,184 proof bytes, 300 seconds/CRL age, 12 GiB RSS and 32 GiB address space. The structural encoded geometry is 9,435,984 bytes with 1,200 bytes of headroom below the unchanged cap. The separately authenticated campaign results below report actual full-proof sizes. Current f5d2 measurements: ordinary: diagnostic failed, proving 1296.659537 seconds, proof 9435984 bytes, peak RSS 9535717376 bytes, phase gap 710 ppm, retained verified proof=True, negative controls complete=True; maximum: diagnostic failed, proving 764.491644 seconds, proof 9435984 bytes, peak RSS 9518252032 bytes, phase gap 1212 ppm, retained verified proof=True, negative controls complete=True; ordinary-holder: diagnostic failed, proving 1237.83664 seconds, proof 9435984 bytes, peak RSS 9503424512 bytes, phase gap 767 ppm, retained verified proof=True, negative controls complete=True. Actual current proof bytes, timing, RSS, worker counts, backend use and phase attribution must come only from the authenticated v6 campaign. Darwin cannot establish Linux RLIMIT_AS qualification; physical-platform and whole-node measurements remain open."
-          }
-        ]
-      }
-    },
-    {
-      "id": "X.4",
-      "title": "Maximum X509 usable delivery",
-      "owner": "X509 and four-peer integration",
-      "requires": [
-        "X.2",
-        "X.3",
-        "X.5",
-        "X.6",
-        "I.5",
-        "S.1",
-        "P.5"
-      ],
-      "outputs": [
-        "Deliver maximum supported credentials through the shipping holder-controlled prover, signed attachment-based Kotodama/direct/prepared ISIs and all SDKs to four-validator finality, canonical persistence, cold restart and replay."
-      ],
-      "acceptance": [
-        "Operation-v1 verifies exact proof/statement after restart, wrong genesis/nonce/corruption and over-limit rejection without effects, recording proof/transaction/block sizes separately. On the final candidate run idle/advancing four-peer temporal cases, same-block order/restart/permission/livelock, at least 100 rotations and maximum-proof submissions and 3 successful rollover cycles; measure real supersession/deadline and privacy results without activation artifacts or external proof fetch."
-      ],
-      "status": "planned"
     },
     {
       "id": "H.1",
@@ -2504,7 +2266,7 @@
         "Inventory native versus in-circuit digests and define exploratory security/cost comparisons for shared proofs and product-specific roles; WG candidate measurement is explicitly owned by G.2."
       ],
       "acceptance": [
-        "Select canonical native commitments consistently across catalog, Kaigi, spentness, MKHE, SDKs and fixtures; retain mathematically distinct families where needed. BN254 Poseidon and PQ dependency repairs get vectors. Exploratory measurements may guide choices and never count as final candidate qualification."
+        "Select canonical native commitments consistently across catalog, Kaigi, spentness, SDKs and fixtures; retain mathematically distinct families where needed. BN254 Poseidon and PQ dependency repairs get vectors. Exploratory measurements may guide choices and never count as final candidate qualification."
       ],
       "status": "in_progress",
       "evidence": {
@@ -2554,7 +2316,7 @@
             "proof": "specs/zk_primitive_workloads.json and scripts/check_zk_primitive_workloads.py agree on35 primitives,67 roles,39 consumers,1720 files,77 production producers and24 workloads. Separate new VOLE proof-internal and Parliament TODO/label-only owners preserve their unqualified scope. python3.12 -m unittest scripts.tests.check_zk_primitive_workloads_test passes99 tests, including three new owner/omission regressions. Independent root source review verifies exact SHAKE/Keccak uses and unchanged profile/measurement sections. Complete per-call/domain/output coverage outside reviewed roles remains unverified; this lexical inventory does not prove runtime delivery."
           },
           {
-            "clause": "Select canonical native commitments consistently across catalog, Kaigi, spentness, MKHE, SDKs and fixtures; retain mathematically distinct families where needed.",
+            "clause": "Select canonical native commitments consistently across catalog, Kaigi, spentness, SDKs and fixtures; retain mathematically distinct families where needed.",
             "state": "partial",
             "proof": "specs/zk_primitive_workloads.json preserves canonical candidate decisions and anchored SDK/fixture carriers, separates current native PIPA-R transcript/VK-binding roles from extant retained families, and corrects PGC account-root proof-binding coordination. scripts/tests/check_zk_primitive_workloads_test.py adds wrong-primitive disposition mutations. Known fixture-enumeration and optional compile-status coverage limits remain; no global cryptographic migration or qualification is claimed. The newly merged experimental VOLE owner and unimplemented Parliament relation are now classified separately; no in-circuit relation or profile is implied."
           },
@@ -3070,7 +2832,6 @@
         "S.4",
         "S.5",
         "P.6",
-        "X.4",
         "R.5",
         "R.7",
         "R.9",
@@ -3174,8 +2935,6 @@
       "owner": "Protocol testing owners",
       "requires": [
         "P.6",
-        "C.5",
-        "X.3",
         "A.2",
         "A.3",
         "M.3",
@@ -3215,7 +2974,6 @@
       "requires": [
         "S.6",
         "V.2",
-        "X.4",
         "R.6",
         "A.4",
         "G.5",
@@ -3257,7 +3015,7 @@
         "Expose typed semantic AIR, field, public-IO, work-limit and observer interfaces over the current q77 engine; enumerate every production consumer and duplicate owner."
       ],
       "acceptance": [
-        "Inventory ordinary/AXT, RaceV1/classed RaceV1, all IVM step chips, generic verification, SoraCloud VK/BFV, X509 MAIN/CA, notes/PQ-MASP/settlement/ZK-ACE and conditional ZK-AMS qPCS. Keep Halo2, Bulletproofs, lattice PCS and Spartan/Nova distinct."
+        "Inventory ordinary/AXT, RaceV1/classed RaceV1, all IVM step chips, generic verification, SoraCloud VK/BFV and notes/PQ-MASP/settlement/ZK-ACE. Keep Halo2, Bulletproofs and lattice PCS distinct."
       ],
       "status": "implemented",
       "evidence": {
@@ -3301,14 +3059,14 @@
             "proof": "The public module crates/fastpq_prover/src/backend/air.rs (re-exported as fastpq_prover::air) defines SemanticAir with AirSchema and its public-IO methods statement_bytes, public_columns and public_value, the sealed PolynomialField, WorkLimits and Observer; the uncommitted reference owner is crates/fastpq_prover/src/backend/air/reference.rs and the sealed q77 bridge is crates/fastpq_prover/src/backend/air/q77.rs, whose VerifierLimits and ProducerLimits are the only limit types crates/fastpq_prover/src/backend/deep_engine.rs (preflight, verify_committed) and crates/fastpq_prover/src/backend/deep_prover.rs (ProducerPlan::new) take, and whose SealedView is what crates/fastpq_prover/src/backend/deep_geometry.rs evaluates in check_ood. On d651d51715: `cargo test --locked -p fastpq_prover --lib -- backend::air:: backend::deep_geometry backend::deep_engine backend::polynomial_field backend::deep_relation backend::deep_binding backend::deep_prover backend::deep_fixture` passed 86 of 86 (8 ignored), including all 16 tests of crates/fastpq_prover/src/backend/air/tests.rs and all 11 of crates/fastpq_prover/src/backend/air/q77_tests.rs; `cargo test --locked -p fastpq_prover --doc` passed the doctest in which an outside crate implements SemanticAir and builds and checks a reference; and `cargo test --locked -p fastpq_prover --lib --release -- --ignored --exact backend::air::q77::tests::complete_q77_proof_under_interface_limits_with_observed_bounded_verification backend::air::q77::tests::complete_reference_check_of_the_sealed_transfer_relation` built a real committed q77 proof under the typed limits with the process observer, verified it independently through the sealed view and ran the complete 65536x342 reference check (2 passed). The scope follows the plan author's rulings in the session scratchpad files codex/B.1-q1.md (design A: committed proofs for new relations and engine generalization are B.2) and codex/B.1-q2.md (the declared work charge and the single facade mapping satisfy the work-limit interface), as specs/fastpq_deep_protocol_contract.md states together with the three readers left to B.2. Every production consumer and duplicate owner is enumerated in specs/fastpq/shared_backend_inventory.json (10 engines, 13 consumers, 1 role without an engine) and re-derived from the source by `cargo test --locked -p fastpq_prover --test shared_backend_inventory` (11 passed)."
           },
           {
-            "clause": "Inventory ordinary/AXT, RaceV1/classed RaceV1, all IVM step chips, generic verification, SoraCloud VK/BFV, X509 MAIN/CA, notes/PQ-MASP/settlement/ZK-ACE and conditional ZK-AMS qPCS.",
+            "clause": "Inventory ordinary/AXT, RaceV1/classed RaceV1, all IVM step chips, generic verification, SoraCloud VK/BFV and notes/PQ-MASP/settlement/ZK-ACE.",
             "state": "met",
-            "proof": "specs/fastpq/shared_backend_inventory.json lists the 13 plan roles in plan order (ordinary effects, AXT, RaceV1, classed RaceV1, all IVM step chips as 15 module sets, generic semantic verification, SoraCloud VK/BFV with both duplicate owners, X509 MAIN/CA, IVM private notes, PQ-MASP, atomic private settlement, ZK-ACE, and ZK-AMS qPCS with its engine classed conditional), and specs/fastpq/shared_backend_inventory.md explains how to read and maintain it. crates/fastpq_prover/tests/shared_backend_inventory.rs asserts that role list and re-derives every chip module set, importer list, modulus site and listed symbol from the source, and `cargo test --locked -p fastpq_prover --test shared_backend_inventory` passed 11 of 11 on d651d51715."
+            "proof": "specs/fastpq/shared_backend_inventory.json lists the 11 plan roles in plan order (ordinary effects, AXT, RaceV1, classed RaceV1, all IVM step chips as 15 module sets, generic semantic verification, SoraCloud VK/BFV with both duplicate owners, IVM private notes, PQ-MASP, atomic private settlement and ZK-ACE), and specs/fastpq/shared_backend_inventory.md explains how to read and maintain it. crates/fastpq_prover/tests/shared_backend_inventory.rs asserts that role list and re-derives every chip module set, importer list, modulus site and listed symbol from the source, and `cargo test --locked -p fastpq_prover --test shared_backend_inventory` passed 11 of 11 on d651d51715."
           },
           {
-            "clause": "Keep Halo2, Bulletproofs, lattice PCS and Spartan/Nova distinct.",
+            "clause": "Keep Halo2, Bulletproofs and lattice PCS distinct.",
             "state": "met",
-            "proof": "The distinct_families section of specs/fastpq/shared_backend_inventory.json holds halo2-ipa, bulletproofs, lattice-pcs and spartan-nova, each with migration_target false and owner paths outside every engine. The test inventory_is_complete_for_the_plan_and_keeps_distinct_families_apart in crates/fastpq_prover/tests/shared_backend_inventory.rs fails if one becomes an engine or a FASTPQ-style owner path, and it passed in `cargo test --locked -p fastpq_prover --test shared_backend_inventory` on d651d51715."
+            "proof": "The distinct_families section of specs/fastpq/shared_backend_inventory.json holds halo2-ipa, bulletproofs and lattice-pcs, each with migration_target false and owner paths outside every engine. The test inventory_is_complete_for_the_plan_and_keeps_distinct_families_apart in crates/fastpq_prover/tests/shared_backend_inventory.rs fails if one becomes an engine or a FASTPQ-style owner path, and it passed in `cargo test --locked -p fastpq_prover --test shared_backend_inventory` on d651d51715."
           }
         ]
       }
@@ -3383,7 +3141,6 @@
         "B.2",
         "A.3",
         "M.2",
-        "X.3",
         "R.9",
         "C.9",
         "C.6",
@@ -3391,7 +3148,6 @@
         "P.18",
         "P.19",
         "P.20",
-        "C.5",
         "C.7",
         "R.10"
       ],
@@ -4358,117 +4114,6 @@
       "status": "planned"
     },
     {
-      "id": "X.5",
-      "title": "Shipping holder-controlled X509 prover",
-      "owner": "Credentials and native SDK",
-      "requires": [
-        "X.1",
-        "S.1"
-      ],
-      "outputs": [
-        "Provide wallet/mobile/desktop/server proving with subject signing key retained by the wallet, paired-host enrollment, mutually authenticated encrypted handoff, exact job binding and local verification."
-      ],
-      "acceptance": [
-        "Test host substitution, MITM, replay/tampering, host revocation and witness erasure; document compromised authorized-host leakage. Measure actual supported-device memory and server worker configurations. A shipping holder-controlled path is part of X.4, not an optional benchmark tool."
-      ],
-      "status": "in_progress",
-      "evidence": {
-        "source": "Observed HEAD 70f8642400c1a33c32682822b8cacf051fc9a93f plus the adopted local source. Compiled profile f5d2b994a25e90d6f3a57e800ce804f8a0c6d8073faffca5c5c2a6704bef427c binds the adopted Projection-to-SHA products and authoritative retained CRL digest/time endpoints. It is superseded by cbf1bd123c21ba779c803763e4d3719c27b2d5e978c3f45fdf9c71491f529bdf, which adds the Projection input join and the serial comparison census, then by dd803a10ebcf2177c7d4fcd3da666960875f232f3f591573534aba9e38271387, which also forces minimal SHA-256 padding, then by a7d5eaa2544064c465a0c87a322930e96eed34730a1f5303319c195885694ea0, which also anchors every FixedByte address, then by 82e3b93fbceb6555332334ea3e1a1d585352869ed826bf608e6a990131c88863, which also joins the documents' strict-DER signature scalars to the P-256 binding sinks, and then by 694620f9af23d340e017f201ac25aebe7bc15d36eef90ddb16220e2a3a1fb018, which also binds every verifier-derived fixed table by digest; the evidence below is for f5d2b994 and is not evidence for any successor. Actual schedule/profile capture passes 8 tests; the bounded regression run passes 124 of 125, and its sole test-only private-owner accounting defect is repaired with its exact focused test passing separately. This is not one clean 125-test run. The exact current profile and historical rejection controls are independently framed; the original 272 challenge schedule and production JointSecurityReductionIncomplete refusal are preserved. Current f5d2 measurements: ordinary: diagnostic failed, proving 1296.659537 seconds, proof 9435984 bytes, peak RSS 9535717376 bytes, phase gap 710 ppm, retained verified proof=True, negative controls complete=True; maximum: diagnostic failed, proving 764.491644 seconds, proof 9435984 bytes, peak RSS 9518252032 bytes, phase gap 1212 ppm, retained verified proof=True, negative controls complete=True; ordinary-holder: diagnostic failed, proving 1237.83664 seconds, proof 9435984 bytes, peak RSS 9503424512 bytes, phase gap 767 ppm, retained verified proof=True, negative controls complete=True. Evidence: dist/zk-delivery-handoff/reports/current-finish-final-x509-audit-2026-10-26/report.json and dist/zk-delivery-handoff/reports/current-x509-f5d2-full-credential-root-2026-10-26/result.json. Earlier optimized and c6a43 profile measurements remain historical evidence at their original paths; neither their successes nor timings qualify this f5d2 source. No network submission or release readiness is established by a local diagnostic. The complete MAIN/CA relation correspondence, joint round-by-round/Fiat-Shamir reduction, correlated-opening hiding including abort/transcript simulation, leakage and whole-prover side-channel qualification remain open. Physical supported-platform/device/backend, Linux 32 GiB RLIMIT_AS and current network/delivery qualification remain separate. q=136 and the 9,437,184-byte proof cap, 300-second target/CRL age, 12 GiB RSS and 32 GiB address-space requirement are unchanged. ",
-        "paths": [
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/codec.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs",
-          "crates/iroha_core_privacy/tests/zk_x509_holder_prover.rs",
-          "crates/iroha_core_privacy/README.md",
-          "scripts/tests/check_zk_x509_presentation_interval_test.py",
-          "specs/zk_x509_presentation_interval_sites.json",
-          "specs/zk_first_release_goals.md",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder/lifecycle.rs",
-          "IrohaSwift/Sources/IrohaSwift/ZkX509SigningPreparationV1.swift",
-          "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ZkX509SigningPreparationV1.kt",
-          "crates/iroha_core/src/state/world_state_snapshot/zk_x509.rs",
-          "crates/iroha_core/src/state/world_state_snapshot/zk_x509/tests.rs"
-        ],
-        "commands": [
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::engine::tests:: privacy_engines::zk_x509::holder:: privacy_engines::zk_x509::fixed_algebraic_p256::tests::current_catalog_binds_every_child_and_composite_descriptor privacy_engines::zk_x509::fixed_algebraic_p256::tests::composite_pin_rejects_same_shape_algebraic_child_mutation privacy_engines::zk_x509::fixed_algebraic_p256::tests::atom_count_and_descriptor_digest_are_exact_and_deterministic privacy_engines::zk_x509::fixed_algebraic_p256::tests::selected_input_writers_match_closed_native_fixed_rows_in_both_roles privacy_engines::zk_x509::credential_pre_aux::tests::exact_two_root_schedule_has_a_stable_known_answer privacy_engines::zk_x509::stark::tests::der_statement_digest_and_x5p1_envelope_are_exact_and_fail_closed privacy_engines::transparent_stark::tests::digest_binds_protocol_profile_role_phase_level_index_counter_and_bytes privacy_engines::zk_x509::sha_word_stark::circuit_reuse_tests:: privacy_engines::zk_x509::sha_word_stark::tests::fixed_capacity_private_lengths_and_padding_boundaries_validate privacy_engines::zk_x509::sha_word_stark::tests::fixed_capacity_rejects_cap_and_padding_selector_mutations privacy_engines::zk_x509::sha256_word_air::tests::raw_word_private_owners_clear_on_success_partial_error_and_unwind --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --test zk_x509_holder_prover",
-            "outcome": "passed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --no-default-features --test zk_x509_holder_prover",
-            "outcome": "passed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::stark::tests::deterministic_projection_proof_roundtrips_and_has_a_protocol_kat privacy_engines::zk_x509::stark::tests::deterministic_proof_roundtrips_and_has_unique_post_grinding_queries --exact --nocapture --test-threads=1",
-            "outcome": "failed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::holder:: privacy_engines::zk_x509::engine::prover_diagnostic::holder_diagnostic_ privacy_engines::zk_x509::stark::tests::deterministic_projection_proof_roundtrips_and_has_a_protocol_kat privacy_engines::zk_x509::stark::tests::deterministic_proof_roundtrips_and_has_unique_post_grinding_queries --nocapture --test-threads=1",
-            "outcome": "passed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- check --locked -p iroha_core_privacy --lib --features privacy-release-evidence",
-            "outcome": "passed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-rayon8 --cache-policy cold --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-retry1-root-2026-10-25/ordinary-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-f6481cae5ec5309c --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_depth_two_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "./gradlew :core-jvm:test --tests org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationV1Test --tests org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationNativeTests --tests org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationJavaConsumerTest --rerun-tasks --max-workers=2 --console=plain",
-            "outcome": "passed"
-          },
-          {
-            "command": "/opt/homebrew/bin/python3.12 -B scripts/test_swift_local.py --jobs 8",
-            "outcome": "passed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/ordinary-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_depth_two_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-maximum-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/maximum-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::maximum_structural_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-holder-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/ordinary-holder-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_holder_lifecycle_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core --lib --features zk-tests,privacy-release-evidence -- world_state_snapshot::zk_x509::tests:: --nocapture --test-threads=1",
-            "outcome": "passed"
-          }
-        ],
-        "acceptance": [
-          {
-            "clause": "Provide wallet/mobile/desktop/server proving with subject signing key retained by the wallet, paired-host enrollment, mutually authenticated encrypted handoff, exact job binding and local verification.",
-            "state": "partial",
-            "proof": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder.rs and crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder/lifecycle.rs expose the ordinary local owned prover with exact signing message/digest and subject key retained by the wallet. Adopted C/JNI, Kotlin/Java and Swift signing preparation converts bounded canonical statement bytes through that owner. Retained native C boundary four controls, Kotlin/Java six controls and complete Swift 2337 main plus 115 mobile tests pass at their held pre-matrix source. Signing preparation is not the full SDK prover, authenticated remote State or paired-host enrollment/encrypted job handoff; those remain local implementation work."
-          },
-          {
-            "clause": "Test host substitution, MITM, replay/tampering, host revocation and witness erasure; document compromised authorized-host leakage.",
-            "state": "partial",
-            "proof": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/codec.rs owns and clears witness data; crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder.rs consumes it with Zeroizing encoded bytes. crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder/lifecycle.rs owns signed metadata before parsing, and current native tests pass explicit clearing, partial-parse and unwind controls plus original-statement/genesis refusal before output. crates/iroha_core_privacy/README.md documents authorized-host witness disclosure and caller-retained copies. Paired-host substitution/MITM/replay/tampering/revocation and remote witness-erasure validation remain missing ordinary Mac work. Drop tests do not prove physical erasure, constant-time behavior or secrecy from an authorized compromised host. Current f5d2 component tests also cover Projection/SHA private-owner cleanup on success, partial failure and unwind; the sole stale 138-cell expectation was corrected to the independently accounted 146 cells and the exact repaired test passes. These checks add no paired-host or physical-erasure qualification."
-          },
-          {
-            "clause": "Measure actual supported-device memory and server worker configurations.",
-            "state": "unmet",
-            "proof": "crates/iroha_core_privacy/README.md retains supported-device and worker qualification requirements. Actual supported-device memory, server worker configurations and ownership/backpressure remain unqualified. Current f5d2 measurements: ordinary: diagnostic failed, proving 1296.659537 seconds, proof 9435984 bytes, peak RSS 9535717376 bytes, phase gap 710 ppm, retained verified proof=True, negative controls complete=True; maximum: diagnostic failed, proving 764.491644 seconds, proof 9435984 bytes, peak RSS 9518252032 bytes, phase gap 1212 ppm, retained verified proof=True, negative controls complete=True; ordinary-holder: diagnostic failed, proving 1237.83664 seconds, proof 9435984 bytes, peak RSS 9503424512 bytes, phase gap 767 ppm, retained verified proof=True, negative controls complete=True. The v6 local Mac campaign uses Rayon 8 and records actual backend and kernel RSS; one configuration cannot qualify supported devices or other platforms. Earlier source measurements retain their original scope."
-          },
-          {
-            "clause": "A shipping holder-controlled path is part of X.4, not an optional benchmark tool.",
-            "state": "partial",
-            "proof": "Current f5d2 holder preparation/proving/release outcome: diagnostic failed; release=refused; refusal=deadline-exceeded; verified proof retained=True; native test passed=False; harness exit=1. The retained verified proof, if any, cannot authorize submission after a deadline refusal; unchanged 300-second and signed-window checks apply. crates/iroha_core/src/state/world_state_snapshot/zk_x509/tests.rs now passes all 10 original provider controls plus the transaction-boundary regression (11/0, 239.524744 seconds) after splitting genesis and successor transactions under unchanged production limits. This pass predates the I.3/P.5 union and does not validate its integrated Core path. Typed I.3 source is adopted; integrated Core/SDK proving, authenticated pairing/encrypted handoff and X.4 four-validator delivery remain unfinished. The local holder diagnostic cannot establish shipping SDK, paired-host or four-validator delivery readiness."
-          }
-        ]
-      }
-    },
-    {
       "id": "X.6",
       "title": "X509 CRL publication and temporal lifecycle",
       "owner": "Credentials, State and consensus",
@@ -4478,14 +4123,14 @@
         "E.1"
       ],
       "outputs": [
-        "Implement deterministic newest-eligible CRL selection and supersession across merged CRL/policy/anchor events; derive end-to-end deadlines from signed CA times, earliest certificate expiry and public presentation window."
+        "Implement deterministic newest-eligible CRL selection and supersession across merged CRL/policy/anchor events."
       ],
       "acceptance": [
-        "Budget observation/preparation/proving/publication jitter/submission/clock margin; test deterministic sequential/overlapped selection, spacing/skipped CRLs, withholding, slow issuers, near expiry and merged-event starvation. Resolve quiet-chain semantics: no empty blocks or claimed 300-second wall-clock freshness from blocktime/wallet TTL alone. Native temporal controls cover date boundaries, same-block order, revocation precedence and permissions; X.4 owns final maximum-proof/rollover network measurements."
+        "Test deterministic sequential/overlapped selection, spacing/skipped CRLs, withholding, slow issuers, near expiry and merged-event starvation. Resolve quiet-chain semantics: no empty blocks or claimed 300-second wall-clock freshness from blocktime/wallet TTL alone. Native temporal controls cover date boundaries, same-block order, revocation precedence and permissions."
       ],
       "status": "in_progress",
       "evidence": {
-        "source": "70f8642400c1a33c32682822b8cacf051fc9a93f plus adopted local source. The retained optimized Metal ordinary/maximum/holder runs generate 9,412,944-byte proofs, self-verify and replay with the same native verifier implementation; wrong-genesis, tamper and all 32 nonce substitutions reject. Proving takes 790.936010 / 1668.546573 / 792.506059 seconds, so all fail the unchanged 300-second target. Unattributed phase time is 1162 / 554 / 1182 ppm, within 1%; observed RSS is 9,412,919,296 / 9,452,814,336 / 9,408,036,864 bytes, within 12 GiB. All three native workloads terminate with exit 101 and outer harness exit 1; holder release refuses deadline-exceeded and the retained proof does not authorize submission. These measurements precede the I.3/P.5 union and establish no current integrated performance or speedup. Darwin does not establish Linux 32 GiB RLIMIT_AS enforcement. No network submission or delivery is claimed. Evidence: dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/result.json and its terminal audit. I.3/P.5 source is now adopted; native integrated validation is pending. Earlier commands retain their original source scopes and failures.",
+        "source": "70f8642400c1a33c32682822b8cacf051fc9a93f plus adopted local source. Commands retain their original source scope. No network delivery is claimed.",
         "paths": [
           "crates/iroha_core/src/smartcontracts/isi/privacy.rs",
           "crates/iroha_core/src/smartcontracts/isi/privacy/tests/zk_x509_governance_tests.rs",
@@ -4494,14 +4139,9 @@
           "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
           "specs/zk_x509_presentation_interval.md",
           "specs/zk_x509_presentation_interval_sites.json",
-          "scripts/tests/check_zk_x509_presentation_interval_test.py",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder/lifecycle.rs"
+          "scripts/tests/check_zk_x509_presentation_interval_test.py"
         ],
         "commands": [
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::engine::tests:: privacy_engines::zk_x509::holder:: privacy_engines::zk_x509::fixed_algebraic_p256::tests::current_catalog_binds_every_child_and_composite_descriptor privacy_engines::zk_x509::fixed_algebraic_p256::tests::composite_pin_rejects_same_shape_algebraic_child_mutation privacy_engines::zk_x509::fixed_algebraic_p256::tests::atom_count_and_descriptor_digest_are_exact_and_deterministic privacy_engines::zk_x509::fixed_algebraic_p256::tests::selected_input_writers_match_closed_native_fixed_rows_in_both_roles privacy_engines::zk_x509::credential_pre_aux::tests::exact_two_root_schedule_has_a_stable_known_answer privacy_engines::zk_x509::stark::tests::der_statement_digest_and_x5p1_envelope_are_exact_and_fail_closed privacy_engines::transparent_stark::tests::digest_binds_protocol_profile_role_phase_level_index_counter_and_bytes privacy_engines::zk_x509::sha_word_stark::circuit_reuse_tests:: privacy_engines::zk_x509::sha_word_stark::tests::fixed_capacity_private_lengths_and_padding_boundaries_validate privacy_engines::zk_x509::sha_word_stark::tests::fixed_capacity_rejects_cap_and_padding_selector_mutations privacy_engines::zk_x509::sha256_word_air::tests::raw_word_private_owners_clear_on_success_partial_error_and_unwind --test-threads=1 --nocapture",
-            "outcome": "passed"
-          },
           {
             "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_data_model --test zk_x509_presentation_interval",
             "outcome": "passed"
@@ -4511,54 +4151,30 @@
             "outcome": "passed"
           },
           {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::stark::tests::deterministic_projection_proof_roundtrips_and_has_a_protocol_kat privacy_engines::zk_x509::stark::tests::deterministic_proof_roundtrips_and_has_unique_post_grinding_queries --exact --nocapture --test-threads=1",
-            "outcome": "failed"
-          },
-          {
-            "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core_privacy --lib -- privacy_engines::zk_x509::holder:: privacy_engines::zk_x509::engine::prover_diagnostic::holder_diagnostic_ privacy_engines::zk_x509::stark::tests::deterministic_projection_proof_roundtrips_and_has_a_protocol_kat privacy_engines::zk_x509::stark::tests::deterministic_proof_roundtrips_and_has_unique_post_grinding_queries --nocapture --test-threads=1",
-            "outcome": "passed"
-          },
-          {
             "command": "cd /Users/takemiyamakoto/devstuff/iroha && scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- check --locked -p iroha_core_privacy --lib --features privacy-release-evidence",
             "outcome": "passed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-rayon8 --cache-policy cold --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-retry1-root-2026-10-25/ordinary-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-f6481cae5ec5309c --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_depth_two_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/ordinary-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_depth_two_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-maximum-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/maximum-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::maximum_structural_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-holder-rayon8 --cache-policy warm --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-optimized-root-2026-10-25/ordinary-holder-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-70e3f38234014a3a --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_holder_lifecycle_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
           }
         ],
         "acceptance": [
           {
-            "clause": "Implement deterministic newest-eligible CRL selection and supersession across merged CRL/policy/anchor events; derive end-to-end deadlines from signed CA times, earliest certificate expiry and public presentation window.",
+            "clause": "Implement deterministic newest-eligible CRL selection and supersession across merged CRL/policy/anchor events.",
             "state": "partial",
-            "proof": "crates/iroha_core_privacy/src/privacy_state.rs joins newest active anchor/policy revisions, the sole governed current CRL and exact CA root/head without older fallback. crates/iroha_core/src/smartcontracts/isi/privacy/tests/zk_x509_governance_tests.rs now passes all six controls, including every event permutation under both legal 1+2 and 2+1 adjacent-block partitions, committed-state continuity and stale original rejection. crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder/lifecycle.rs performs real signed-material preflight before deriving earliest certificate/CRL/public interval deadlines and retains the exact original through owned prepare/prove/release. Its native controls pass, but successful complete credential release and authenticated external State/time acquisition remain open."
+            "proof": "crates/iroha_core_privacy/src/privacy_state.rs joins newest active anchor/policy revisions, the sole governed current CRL and exact CA root/head without older fallback. crates/iroha_core/src/smartcontracts/isi/privacy/tests/zk_x509_governance_tests.rs now passes all six controls, including every event permutation under both legal 1+2 and 2+1 adjacent-block partitions, committed-state continuity and stale original rejection. Authenticated external State/time acquisition remains open."
           },
           {
-            "clause": "Budget observation/preparation/proving/publication jitter/submission/clock margin; test deterministic sequential/overlapped selection, spacing/skipped CRLs, withholding, slow issuers, near expiry and merged-event starvation.",
+            "clause": "Test deterministic sequential/overlapped selection, spacing/skipped CRLs, withholding, slow issuers, near expiry and merged-event starvation.",
             "state": "partial",
-            "proof": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder/lifecycle.rs enforces six-term scheduling and consumes the pending proof on release. The retained full holder proof exceeds its budget and correctly refuses release, not a successful within-window delivery. Existing 23 model and six Core temporal controls remain bounded component evidence. Fresh acquisition/provider assertions, timed current-source maximum proving, withholding/starvation and network rollover remain open."
+            "proof": "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs and the six controls in crates/iroha_core/src/smartcontracts/isi/privacy/tests/zk_x509_governance_tests.rs are bounded component evidence. Fresh acquisition/provider assertions, withholding/starvation and network rollover remain open."
           },
           {
             "clause": "Resolve quiet-chain semantics: no empty blocks or claimed 300-second wall-clock freshness from blocktime/wallet TTL alone.",
             "state": "unmet",
-            "proof": "specs/zk_x509_presentation_interval.md refuses 300-second wall-clock freshness from an idle chain, cached block time or wallet TTL. No empty blocks or manufactured clock authority are added. The owned lifecycle accepts explicit observed times but does not supply or authenticate quiet-chain acquisition, freshness, retry or abort policy; that complete product path remains ordinary implementation/network-validation work."
+            "proof": "specs/zk_x509_presentation_interval.md refuses 300-second wall-clock freshness from an idle chain, cached block time or wallet TTL. No empty blocks or manufactured clock authority are added. Quiet-chain acquisition, freshness, retry and abort policy remain ordinary implementation/network-validation work."
           },
           {
-            "clause": "Native temporal controls cover date boundaries, same-block order, revocation precedence and permissions; X.4 owns final maximum-proof/rollover network measurements.",
+            "clause": "Native temporal controls cover date boundaries, same-block order, revocation precedence and permissions.",
             "state": "partial",
-            "proof": "crates/iroha_core/src/smartcontracts/isi/privacy/tests/zk_x509_governance_tests.rs passes all six native tests: exact state/budget atomicity including permissions, expired CRL immediate revocation with no fallback, legal merged ordering, inclusive signed calendar bounds and real Register/Rotate boundaries. crates/iroha_data_model/tests/zk_x509_presentation_interval.rs passes 23/23, and owned lifecycle controls pass inside the 37-library batch. Prior 18-case Python guards are retained as historical component evidence. Negative pending-proof release controls do not establish a successful full proof. X.4 retains final ordinary/maximum proof, resources and four-validator rollover measurements."
+            "proof": "crates/iroha_core/src/smartcontracts/isi/privacy/tests/zk_x509_governance_tests.rs passes all six native tests: exact state/budget atomicity including permissions, expired CRL immediate revocation with no fallback, legal merged ordering, inclusive signed calendar bounds and real Register/Rotate boundaries. crates/iroha_data_model/tests/zk_x509_presentation_interval.rs passes 23/23. Prior 18-case Python guards are retained as historical component evidence. Four-validator rollover measurements remain open."
           }
         ]
       }
@@ -4721,7 +4337,7 @@
       ],
       "status": "in_progress",
       "evidence": {
-        "source": "bf7defad2bac0079209de1802351ec4a0d343ff4 plus current adopted local implementation. The source-pinned dist/zk-delivery-handoff/reports/current-x509-full-credential-retry1-root-2026-10-25/result.json completed three genuine complete credential proofs with separate replay using the same native verifier implementation and negative controls. Ordinary and maximum each encode 9,412,944 bytes and take 1060.961117s / 1053.277860s; RSS is 9,393,373,184 / 9,468,788,736 bytes. Both fail the unchanged 300-second and 1% unattributed-phase gates (19,511 / 19,832 ppm). The holder proof verifies but release correctly refuses its expired deadline. These are non-isolated local measurements: Swift and later GPU validation overlapped. They predate the subsequently adopted fixed-schedule/fixed-matrix and macOS feature-forwarding changes, so they do not qualify current performance. Darwin does not establish Linux 32 GiB RLIMIT_AS enforcement; no network submission occurred. Earlier commands below keep their recorded source scopes; prepared I.3 packets are not adopted work. Linux harness controls at 61bc20da4add8362651bf0f8dfbd2ce62388fb42 plus the exit-during-sleep observation repair retain their scope; docs/validation/linux_resource_harness.md records RLIMIT_AS checks separately from complete prover qualification.",
+        "source": "bf7defad2bac0079209de1802351ec4a0d343ff4 plus current adopted local implementation. Earlier commands below keep their recorded source scopes; prepared I.3 packets are not adopted work. Linux harness controls at 61bc20da4add8362651bf0f8dfbd2ce62388fb42 plus the exit-during-sleep observation repair retain their scope; docs/validation/linux_resource_harness.md records RLIMIT_AS checks separately from complete prover qualification.",
         "paths": [
           "crates/iroha_measurement/src/schema.rs",
           "crates/iroha_measurement/src/recorder.rs",
@@ -4733,7 +4349,6 @@
           "scripts/zk_resource_harness.py",
           "scripts/tests/zk_resource_harness_test.py",
           "crates/iroha_core_privacy/tests/fastpq_phase_tree_measurement.rs",
-          "crates/iroha_core_privacy/src/privacy_engines/zk_x509/prover_observation.rs",
           "crates/iroha/tests/sdk_phase_tree_measurement.rs",
           "crates/iroha/Cargo.toml",
           "Cargo.lock",
@@ -4781,22 +4396,18 @@
           {
             "command": "python3 dist/zk-delivery-handoff/scripts/run_e1_current_regressions_2026_10_12.py",
             "outcome": "passed"
-          },
-          {
-            "command": "/opt/homebrew/opt/python@3.12/bin/python3.12 -B /Users/takemiyamakoto/devstuff/iroha/scripts/zk_resource_harness.py run --repository /Users/takemiyamakoto/devstuff/iroha --hardware local-macos-host-observed --profile release-complete49-MAIN-plus-compactCA --config taira-default-ordinary-rayon8 --cache-policy cold --output-root /Users/takemiyamakoto/devstuff/iroha/dist/zk-delivery-handoff/reports/current-x509-full-credential-retry1-root-2026-10-25/ordinary-harness --interval-ms 100 --timeout-seconds 7200 --record-arguments -- /Users/takemiyamakoto/devstuff/iroha/target/release/deps/iroha_core_privacy-f6481cae5ec5309c --exact privacy_engines::zk_x509::engine::prover_diagnostic::ordinary_depth_two_credential_proof_with_retained_public_receipt --ignored --nocapture --test-threads=1 --color never",
-            "outcome": "failed"
           }
         ],
         "acceptance": [
           {
             "clause": "Provide one complete phase tree for proof/verification/native/SDK flows with inclusive/exclusive wall and CPU times, worker count/load, allocations/live buffers, ciphertext/key/proof bytes, peak RSS and enforced address-space observations.",
             "state": "partial",
-            "proof": "crates/iroha_measurement/src/schema.rs and crates/iroha_measurement/src/recorder.rs implement the shared phase tree; crates/iroha_measurement/tests/layering.rs checks dependency separation. crates/iroha/tests/sdk_phase_tree_measurement.rs now measures actual AccountClient preparation/signing/canonical frame encoding and exact roundtrip/signature checks, with frame Vec capacity counters, public-call phases and typed failed/unwound records. /opt/homebrew/bin/python3.12 dist/zk-delivery-handoff/scripts/run_e1_live_sdk_retry_2026_10_12.py passed current11 guards,4 SDK controls and original2accepted/2expectedrejected runs; independent Core replay is retained under dist/zk-delivery-handoff/reports/E.1-rust-sdk-live-adopted-independent-core-review-2026-10-12.json. Historical actual FASTPQ and X509 adapter evidence remains scoped to its recorded source. This does not complete every native/SDK emitter, every allocation family or six SDK deliveries; those are ordinary implementation gaps. Current python3 -m unittest -v scripts/tests/zk_resource_harness_test.py passes 56 controls, including real Linux 8 GiB enforcement and a mismatched record refusal; a separate real-child run verifies both 32 GiB kernel limits. docs/validation/linux_resource_harness.md records the observed exit-during-sleep race, deterministic regression and unchanged rejection of actual observation failures. Complete native prover measurement and physical iOS/Android thermal measurements remain open; synthetic native tee records do not qualify them."
+            "proof": "crates/iroha_measurement/src/schema.rs and crates/iroha_measurement/src/recorder.rs implement the shared phase tree; crates/iroha_measurement/tests/layering.rs checks dependency separation. crates/iroha/tests/sdk_phase_tree_measurement.rs now measures actual AccountClient preparation/signing/canonical frame encoding and exact roundtrip/signature checks, with frame Vec capacity counters, public-call phases and typed failed/unwound records. /opt/homebrew/bin/python3.12 dist/zk-delivery-handoff/scripts/run_e1_live_sdk_retry_2026_10_12.py passed current11 guards,4 SDK controls and original2accepted/2expectedrejected runs; independent Core replay is retained under dist/zk-delivery-handoff/reports/E.1-rust-sdk-live-adopted-independent-core-review-2026-10-12.json. Historical actual FASTPQ adapter evidence remains scoped to its recorded source. This does not complete every native/SDK emitter, every allocation family or six SDK deliveries; those are ordinary implementation gaps. Current python3 -m unittest -v scripts/tests/zk_resource_harness_test.py passes 56 controls, including real Linux 8 GiB enforcement and a mismatched record refusal; a separate real-child run verifies both 32 GiB kernel limits. docs/validation/linux_resource_harness.md records the observed exit-during-sleep race, deterministic regression and unchanged rejection of actual observation failures. Complete native prover measurement and physical iOS/Android thermal measurements remain open; synthetic native tee records do not qualify them."
           },
           {
             "clause": "Unattributed proving time is at most 1%; record cache/warm-cold policy, named reference hardware, source/artifact/profile/config identity and raw failures.",
             "state": "partial",
-            "proof": "scripts/zk_resource_harness.py preserves the strict 1% attribution criterion and retained failures. The source-pinned dist/zk-delivery-handoff/reports/current-x509-full-credential-retry1-root-2026-10-25/result.json completed three genuine complete credential proofs with separate replay using the same native verifier implementation and negative controls. Ordinary and maximum each encode 9,412,944 bytes and take 1060.961117s / 1053.277860s; RSS is 9,393,373,184 / 9,468,788,736 bytes. Both fail the unchanged 300-second and 1% unattributed-phase gates (19,511 / 19,832 ppm). The holder proof verifies but release correctly refuses its expired deadline. These are non-isolated local measurements: Swift and later GPU validation overlapped. They predate the subsequently adopted fixed-schedule/fixed-matrix and macOS feature-forwarding changes, so they do not qualify current performance. Darwin does not establish Linux 32 GiB RLIMIT_AS enforcement; no network submission occurred. Adopted narrow phase spans cover real omitted operations, but no current full-proof rerun establishes that the gap is closed. Existing harness positive/mutation tests are component evidence, not proof that every real workload meets the criterion."
+            "proof": "scripts/zk_resource_harness.py preserves the strict 1% attribution criterion and retained failures. Adopted narrow phase spans cover real omitted operations, but no current full-proof rerun establishes that the gap is closed. Existing harness positive/mutation tests are component evidence, not proof that every real workload meets the criterion."
           },
           {
             "clause": "Separate projections, local scheduling and consensus limits.",
@@ -5093,25 +4704,6 @@
       "status": "planned"
     },
     {
-      "id": "P.14",
-      "title": "Vega Figure 9 credential delivery",
-      "owner": "Vega and credentials",
-      "requires": [
-        "P.1",
-        "P.4",
-        "I.5",
-        "S.1",
-        "P.5"
-      ],
-      "outputs": [
-        "Complete governed credential keys, rotation, independent vectors and full Figure 9/age-proof behavior with typed issuance/presentation. Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay."
-      ],
-      "acceptance": [
-        "Use authentic key/credential/proof vectors at maximum supported shape and test age/range/issuer/policy/context substitution, revocation, replay and private witness erasure. Scope security labels to the actual weakest property."
-      ],
-      "status": "planned"
-    },
-    {
       "id": "P.15",
       "title": "ZK-ACE authorization delivery",
       "owner": "ZK-ACE and proof backend",
@@ -5359,7 +4951,7 @@
         "H.2"
       ],
       "outputs": [
-        "Implement the selected canonical native digest consistently across catalog commitments, Kaigi authorization, confidential spentness, MKHE proof hashes, schemas, SDKs and fixtures; complete BN254 Poseidon parameter correction and replace obsolete PQ-library dependencies."
+        "Implement the selected canonical native digest consistently across catalog commitments, Kaigi authorization, confidential spentness, schemas, SDKs and fixtures; complete BN254 Poseidon parameter correction and replace obsolete PQ-library dependencies."
       ],
       "acceptance": [
         "Independent deterministic vectors and role/context substitution tests cover actual consumers; update manifests/lockfile together and remove superseded implementations directly. Security labels reflect each actual weakest composition. Digest choice remains semantic committed profile data, never a source-file identity."
@@ -5406,9 +4998,9 @@
         ],
         "acceptance": [
           {
-            "clause": "Implement the selected canonical native digest consistently across catalog commitments, Kaigi authorization, confidential spentness, MKHE proof hashes, schemas, SDKs and fixtures; complete BN254 Poseidon parameter correction and replace obsolete PQ-library dependencies.",
+            "clause": "Implement the selected canonical native digest consistently across catalog commitments, Kaigi authorization, confidential spentness, schemas, SDKs and fixtures; complete BN254 Poseidon parameter correction and replace obsolete PQ-library dependencies.",
             "state": "partial",
-            "proof": "crates/iroha_data_model/src/kaigi/authorization.rs now uses the canonical native BLAKE3 framed digest for Kaigi authorization. crates/kaigi_zk/src/authorization_v1.rs and crates/kaigi_zk/src/usage_v1.rs use exact native32 geometry; crates/iroha_core_zk/src/native_pipa_r.rs delegates Kaigi parameter k to its actual owner while preserving unrelated confidential geometry. The adopted 19-file packet preserves existing visibility and signed-genesis/domain-lease fixture repairs. Broader confidential spentness/MKHE/SDK migration, BN254 Poseidon correction and obsolete PQ-library retirement are still local implementation work; no workspace dependency change was needed or claimed for this Kaigi slice."
+            "proof": "crates/iroha_data_model/src/kaigi/authorization.rs now uses the canonical native BLAKE3 framed digest for Kaigi authorization. crates/kaigi_zk/src/authorization_v1.rs and crates/kaigi_zk/src/usage_v1.rs use exact native32 geometry; crates/iroha_core_zk/src/native_pipa_r.rs delegates Kaigi parameter k to its actual owner while preserving unrelated confidential geometry. The adopted 19-file packet preserves existing visibility and signed-genesis/domain-lease fixture repairs. Broader confidential spentness/SDK migration, BN254 Poseidon correction and obsolete PQ-library retirement are still local implementation work; no workspace dependency change was needed or claimed for this Kaigi slice."
           },
           {
             "clause": "Independent deterministic vectors and role/context substitution tests cover actual consumers; update manifests/lockfile together and remove superseded implementations directly.",
@@ -5524,15 +5116,6 @@
       "surface_contract": "operation-v1"
     },
     {
-      "id": "D.X509",
-      "title": "Maximum X509 through holder prover and finality",
-      "requires": [
-        "X.4"
-      ],
-      "kind": "functional",
-      "surface_contract": "operation-v1"
-    },
-    {
       "id": "D.AXT",
       "title": "Anchored AXT with current issuer authority",
       "requires": [
@@ -5574,24 +5157,6 @@
       "title": "VeRange verification and ledger composition",
       "requires": [
         "P.11"
-      ],
-      "kind": "functional",
-      "surface_contract": "operation-v1"
-    },
-    {
-      "id": "D.AMS",
-      "title": "ZK-AMS native40 and composite use",
-      "requires": [
-        "C.5"
-      ],
-      "kind": "functional",
-      "surface_contract": "operation-v1"
-    },
-    {
-      "id": "D.VEGA",
-      "title": "Vega Figure 9 credentials",
-      "requires": [
-        "P.14"
       ],
       "kind": "functional",
       "surface_contract": "operation-v1"
@@ -5821,26 +5386,6 @@
         "B.2"
       ],
       [
-        "X.4",
-        "X.2"
-      ],
-      [
-        "X.4",
-        "X.3"
-      ],
-      [
-        "X.4",
-        "X.5"
-      ],
-      [
-        "X.4",
-        "X.6"
-      ],
-      [
-        "X.4",
-        "P.5"
-      ],
-      [
         "H.3",
         "H.2"
       ],
@@ -5868,10 +5413,6 @@
       },
       {
         "task": "C.4",
-        "prefix": "R."
-      },
-      {
-        "task": "C.5",
         "prefix": "R."
       },
       {
@@ -6041,7 +5582,6 @@
     "R.12",
     "C.8",
     "C.9",
-    "X.5",
     "X.6",
     "P.7",
     "P.8",

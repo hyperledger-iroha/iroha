@@ -90,7 +90,7 @@ pub(super) fn assert_exact_capacity_routes_v1() {
         "values.push(value);",
     ]);
     assert_eq!(main.matches(".try_reserve_exact(").count(), 1);
-    assert_eq!(main.matches("try_exact_capacity_vec_v1(").count(), 21);
+    assert_eq!(main.matches("try_exact_capacity_vec_v1(").count(), 19);
     assert_eq!(main.matches("try_exact_filled_vec_v1(").count(), 8);
     assert_eq!(main.matches("ScalarVector::try_zero_exact_v1(").count(), 13);
     // Both polynomial sides share one checked allocator body after rehoming.
@@ -134,27 +134,7 @@ pub(super) fn assert_exact_capacity_routes_v1() {
     }
     assert_eq!(
         main.matches("ScalarVector::try_powers_exact_v1(").count(),
-        6
-    );
-    let exact = include_str!("generalized_bulletproof/exact_small_coefficient_source_v1.rs");
-    assert_eq!(exact.matches("ScalarVector::try_zero_exact_v1(").count(), 5);
-    assert_eq!(
-        exact
-            .matches("let mut vector_commitments = try_exact_capacity_vec_v1(1)?;")
-            .count(),
-        2
-    );
-    assert!(!exact.contains("vec![vector_commitment]"));
-    let running = exact
-        .split_once("impl<F: ProofScalar> RunningExactSmallCoefficientAggregateV1<F> {")
-        .unwrap()
-        .1
-        .split_once("fn add_l(")
-        .unwrap()
-        .0;
-    assert_source_steps!(running; ["fn new(", "Result<Self, GeneralizedBulletproofErrorV1>", "Ok(Self {", "ScalarVector::try_zero_exact_v1(padded_gates)?", "ScalarVector::try_zero_exact_v1(0)?"]);
-    assert!(
-        exact.contains("RunningExactSmallCoefficientAggregateV1::new(self.padded_gates, z_one)?")
+        4
     );
     let scalar = main
         .split_once("impl<F: ProofScalar> ScalarVector<F> {")
@@ -170,7 +150,7 @@ pub(super) fn assert_exact_capacity_routes_v1() {
         .split_once("let polynomial_count = is")
         .unwrap()
         .1
-        .split_once("let (l_weights, r_weights")
+        .split_once("let mut l_weights")
         .unwrap()
         .0;
     assert_source_steps!(polynomial_owners; [
@@ -187,27 +167,8 @@ pub(super) fn assert_exact_capacity_routes_v1() {
         "return Err(GeneralizedBulletproofErrorV1::ResourceOverflow);",
     ]);
     assert!(!polynomial_owners.contains("vec!["));
-    assert_eq!(
-        main.matches("let mut cg_weights = try_exact_capacity_vec_v1(1)?;")
-            .count(),
-        2
-    );
-    let exact_cg_branches = main
-        .split("let cg_weights = if let Some(weights) = exact_cg_weights {")
-        .skip(1)
-        .map(|branch| branch.split_once("} else {").unwrap().0)
-        .collect::<Vec<_>>();
-    assert_eq!(exact_cg_branches.len(), 2);
-    for branch in exact_cg_branches {
-        assert_source_steps!(branch; [
-            "let mut cg_weights = try_exact_capacity_vec_v1(1)?;",
-            "cg_weights.push(weights);",
-            "cg_weights",
-        ]);
-        assert!(!branch.contains("vec!["));
-    }
-    assert_eq!(main.matches("cg_weights.push(weights);").count(), 4);
-    assert!(!main.contains("vec![weights]"));
+    // Prover and verifier each collect one weight vector per vector commitment.
+    assert_eq!(main.matches("cg_weights.push(weights);").count(), 2);
     assert!(helper.contains("successful paths only"));
     assert!(helper.contains("transient\n/// over-grants rejected here remain outside"));
     let point_fold = main
@@ -231,9 +192,4 @@ pub(super) fn assert_exact_capacity_routes_v1() {
     assert!(main.contains("BatchVerifier::<S>::new(n, ipa_additional_capacity)?"));
     assert_eq!(main.matches("BatchVerifier::<S>::new(").count(), 2);
     assert!(main.contains("buckets.fill(identity);") && main.contains("buckets.iter().copied()"));
-
-    let cpk = include_str!("vega/zk_ams/mkhe/cpk_ceremony.rs");
-    let resource = include_str!("vega/zk_ams/mkhe/resource.rs");
-    assert!(cpk.contains("state_owned_secret_membership_prover_workspace_enumerated: false"));
-    assert!(resource.contains("release_peak_memory_measured: false"));
 }

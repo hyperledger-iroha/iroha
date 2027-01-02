@@ -292,13 +292,6 @@ KAIGI_PROOF_JNI_EXPORTS = tuple(
                    "mediaKeyId", "voucherPublicKey", "voucherDigest", "signVoucher", "verifyVoucher")
 )
 
-ZK_X509_TRANSACTION_C_EXPORTS = (
-    "connect_norito_zk_x509_transaction_prepare_v1",
-    "connect_norito_zk_x509_transaction_projection_v1",
-    "connect_norito_zk_x509_transaction_sign_v1",
-    "connect_norito_zk_x509_transaction_close_v1",
-)
-
 REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
     "c-jni": (
         "connect_norito_parliament_wallet_revision_v1",
@@ -317,8 +310,6 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_finish",
         "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_cancel",
         "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_close",
-        "connect_norito_zk_x509_prepare_ownership_signing_v1",
-        "Java_org_hyperledger_iroha_sdk_privacy_ZkX509SigningPreparationNative_prepare",
         *CONFIDENTIAL_PROVER_C_EXPORTS,
         *KAGEMUSHA_WALLET_C_EXPORTS,
         *CONFIDENTIAL_PROVER_JNI_EXPORTS,
@@ -358,7 +349,6 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
     ),
     "csharp": (
-        *ZK_X509_TRANSACTION_C_EXPORTS,
         *CONFIDENTIAL_PROVER_C_EXPORTS,
         *KAGEMUSHA_WALLET_C_EXPORTS,
         "connect_norito_confidential_note_derivation_revision_v3",

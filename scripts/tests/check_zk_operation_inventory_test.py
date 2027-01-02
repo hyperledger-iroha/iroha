@@ -625,6 +625,14 @@ class Exact12(Base):
         self.assert_fails(run("check_exact12", edited(edit)),
                           "a protocol whose compiled profile is refused cannot have verification `implemented`")
 
+    def test_protocol_without_a_native_verifier_records_no_effect_and_a_refused_profile(self) -> None:
+        def edit(inventory: dict) -> None:
+            protocol(inventory, "IrohaZkAmsV1")["ledger_effect"] = ["OrchardActions"]
+            protocol(inventory, "PqMaspStarkV1")["verifier"] = None
+        errors = run("check_exact12", edited(edit))
+        for variant in ("IrohaZkAmsV1", "PqMaspStarkV1"):
+            self.assert_fails(errors, f"exact12[{variant}]: a protocol without a native verifier has a refused profile and no ledger effect")
+
     def test_refused_profile_needs_gate_and_test_and_count_is_checked(self) -> None:
         def edit(inventory: dict) -> None:
             del protocol(inventory, "IrohaZkAmsV1")["compiled_profile"]["gate"]
@@ -638,8 +646,8 @@ class Exact12(Base):
         self.assert_fails(errors, "exact12[IrohaJindoPolynomialCommitmentV1]: delivery is `delivered` while P.12 is not `implemented`")
 
     def test_new_ledger_effect_fails(self) -> None:
-        overrides = replaced(VERIFIER, "    ZkX509Certificate(VerifiedZkX509CertificateEffectV1),\n}",
-                             "    ZkX509Certificate(VerifiedZkX509CertificateEffectV1),\n    /// New.\n    NewEffect(u8),\n}")
+        overrides = replaced(VERIFIER, "    ZkAceAuthorization(VerifiedZkAceAuthorizationV1),\n}",
+                             "    ZkAceAuthorization(VerifiedZkAceAuthorizationV1),\n    /// New.\n    NewEffect(u8),\n}")
         self.assert_fails(run("check_exact12", overrides=overrides), "VerifiedPrivacyLedgerEffectsV1 has variants")
 
 
@@ -1125,12 +1133,12 @@ class Digests(Base):
         inventory = copy.deepcopy(self.small)
         inventory["digests"]["products"][0]["in_circuit"] = {}
         del inventory["digests"]["products"][1]["native"]
-        inventory["digests"]["named_roles"] = [role for role in inventory["digests"]["named_roles"] if role["id"] != "mkhe_proof_hashes"]
+        inventory["digests"]["named_roles"] = [role for role in inventory["digests"]["named_roles"] if role["id"] != "kaigi_authorization"]
         inventory["digests"]["named_roles"][0]["native"] = []
         errors = run("check_digests", inventory)
         self.assert_fails(errors, "in_circuit: an object here must give `none` with the reason")
         self.assert_fails(errors, "native and in_circuit are required")
-        self.assert_fails(errors, "digests.named_roles: `mkhe_proof_hashes` is required")
+        self.assert_fails(errors, "digests.named_roles: `kaigi_authorization` is required")
         self.assert_fails(errors, "native digest evidence is required")
 
 
@@ -2247,7 +2255,7 @@ class SelectionEvidence(Base):
         race = next(group for group in INVENTORY["digests"]["products"] if group["product"] == "race")
         self.assertGreater(race["census"].get("sha2_384", 0), 0)
         outer = "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs"
-        for product in ("zk_x509", "ivm_private_note", "pq_masp", "atomic_settlement"):
+        for product in ("ivm_private_note", "pq_masp", "atomic_settlement"):
             group = next(group for group in INVENTORY["digests"]["products"] if group["product"] == product)
             self.assertIn(outer, group["owner_paths"])
             self.assertGreater(group["census"].get("sha3_384", 0), 0, product)
@@ -2410,6 +2418,27 @@ class Exact12Roles(Base):
         verify_only = [row["role"] for row in rows if row["effect_class"] == "VerifyOnly"]
         self.assertEqual(verify_only, ["VeRangeRange", "VegaCredentialPresentation", "JindoBatchedEvaluation",
                                        "BootleLanternPresentation"])
+
+    def test_a_role_without_a_native_verifier_is_refused_in_its_dispatch_arm(self) -> None:
+        rows = INVENTORY["exact12"]["roles"]["list"]
+        engineless = [row["role"] for row in rows if not row["native_verifiers"]]
+        self.assertEqual(engineless, ["ZkAmsBatchAdmission", "ZkAmsProvisionAccount", "VegaCredentialPresentation",
+                                      "ZkX509CertificatePresentation"])
+        for row in rows:
+            self.assertEqual(row["ledger_effect"] is None, row["role"] in engineless, row["role"])
+        overrides = replaced(VERIFIER, "PrivacyRoleLimitationV1::VegaFigure9RelationIncomplete,",
+                             "PrivacyRoleLimitationV1::ZkAmsCompositeVerifierIncomplete,")
+        self.assert_fails(run("check_action_roles", overrides=overrides),
+                          "exact12.roles[VegaCredentialPresentation]: a role without a native verifier needs a dispatch arm "
+                          "that only returns `VegaFigure9RelationIncomplete`")
+
+        def edit(inventory: dict) -> None:
+            role(inventory, "OrchardActions")["native_verifiers"] = []
+            role(inventory, "ZkX509CertificatePresentation")["ledger_effect"] = "OrchardActions"
+        errors = run("check_action_roles", edited(edit))
+        self.assert_fails(errors, "exact12.roles[OrchardActions]: native_verifiers is required")
+        self.assert_fails(errors, "exact12.roles[ZkX509CertificatePresentation]: effect class `ZkX509Certificate` hands over "
+                                  "ledger effect `None`, recorded `OrchardActions`")
 
     def test_unrecorded_fifteenth_role_and_reordered_roles_fail(self) -> None:
         overrides = replaced(ROLE_MODEL, "    /// Ironwood cross-address action bundle.\n    IronwoodActions,\n}",
@@ -2586,10 +2615,10 @@ class Exact12SingleRoute(Base):
         def edit(inventory: dict) -> None:
             sites = inventory["exact12"]["single_route"]["envelope"]["field_assignments"]
             sites[0]["count"] += 1
-            del sites[1]["why"]
+            del sites[0]["why"]
         errors = run(self.METHOD, edited(edit))
         self.assert_fails(errors, "crates/iroha_data_model/src/transaction/signed.rs assigns an envelope identity field 2 time(s), recorded 3")
-        self.assert_fails(errors, "field_assignments[crates/iroha_core/src/privacy_release_evidence/zk_x509.rs] needs `why`")
+        self.assert_fails(errors, "field_assignments[crates/iroha_data_model/src/transaction/signed.rs] needs `why`")
 
     def test_second_instruction_that_carries_an_envelope_statement_or_proof_fails(self) -> None:
         for field in ("envelope: PrivacyRuntimeProofEnvelopeV1", "proofs: Vec<crate::privacy::PrivacyProofV1>",
@@ -2697,10 +2726,10 @@ class Exact12SingleRoute(Base):
 
         def edit(inventory: dict) -> None:
             effects = inventory["exact12"]["single_route"]["effects"]
-            effects["ledger_consumers"][2]["use"] = "ledger_application"
+            effects["ledger_consumers"][1]["use"] = "ledger_application"
             effects["matchers"].append({"path": CORE_PRIVACY, "use": "elsewhere"})
         errors = run(self.METHOD, edited(edit))
-        self.assert_fails(errors, "exactly the recorded role owners apply verified effects")
+        self.assert_fails(errors, "only the generic handler applies verified effects")
         self.assert_fails(errors, f"{CORE_PRIVACY} is a recorded matcher and names no variant")
         self.assert_fails(errors, f"matchers[{CORE_PRIVACY}].use must be one of")
 

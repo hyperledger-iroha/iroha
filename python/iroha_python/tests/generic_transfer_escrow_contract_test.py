@@ -132,15 +132,10 @@ def _load_native_free_tx_module() -> types.ModuleType:
             pass
 
         crypto._LANE_PRIVACY_MAX_MERKLE_DEPTH_V1 = 255
-        crypto._is_native_crypto_instance = lambda value, _type_name: isinstance(
-            value, NativePlaceholder
-        )
         for name in (
             "ContractCall",
             "Ed25519KeyPair",
             "Instruction",
-            "PrivacyExact12CapabilityManifestV1",
-            "PrivacyX509PreparedTransactionV1",
             "SignedTransactionEnvelope",
             "TransactionBuilder",
             "TransactionExecutableEntry",

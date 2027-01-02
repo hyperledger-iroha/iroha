@@ -155,10 +155,6 @@
       "import": "./dist/petal.js",
       "types": "./petal.d.ts"
     },
-    "./privacy-x509": {
-      "types": "./privacy-x509.d.ts",
-      "import": "./dist/privacyX509Transaction.js"
-    },
     "./private-settlement": {
       "types": "./private-settlement.d.ts",
       "import": "./dist/privateSettlement.js"
@@ -256,9 +252,6 @@
       "petal": [
         "./petal.d.ts"
       ],
-      "privacy-x509": [
-        "./privacy-x509.d.ts"
-      ],
       "private-settlement": [
         "./private-settlement.d.ts"
       ]
@@ -355,8 +348,7 @@
     "game-proof-worker.d.ts",
     "game-resources.d.ts",
     "nft.d.ts",
-    "petal.d.ts",
-    "privacy-x509.d.ts"
+    "petal.d.ts"
   ],
   "browser": {
     "./dist/authenticatedBlockProofs.js": "./dist/authenticatedBlockProofs.browser.js",

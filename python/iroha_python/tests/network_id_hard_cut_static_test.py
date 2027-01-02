@@ -271,11 +271,6 @@ def test_nexus_uses_exact_network_id_for_connect_and_transactions() -> None:
     assert "network_id" in keys
     assert RETIRED_DOMAIN_NAMES.isdisjoint(keys)
 
-    crypto = _tree("crypto.py")
-    privacy = _function(crypto.body, "privacy_vega_device_authentication_digest_v1")
-    assert "network_id" in _arguments(privacy)
-    assert {"chain_id", "canonical_genesis_hash"}.isdisjoint(_arguments(privacy))
-
 
 def test_confidential_proof_builders_require_exact_network_id() -> None:
     retired = (
@@ -304,9 +299,8 @@ def test_confidential_proof_builders_require_exact_network_id() -> None:
     assert all(retired not in signature for retired in RETIRED_DOMAIN_NAMES)
 
 
-def test_zk_x509_public_apis_require_nominal_network_id() -> None:
+def test_zk_x509_inspector_requires_nominal_network_id() -> None:
     crypto = _tree("crypto.py")
-    client = _tree("client.py")
 
     inspector = _function(
         crypto.body,
@@ -315,16 +309,6 @@ def test_zk_x509_public_apis_require_nominal_network_id() -> None:
     assert _arguments(inspector) == ["signed_transaction_versioned", "network_id"]
     assert _argument_annotation(inspector, "network_id") == "NetworkId"
     assert RETIRED_DOMAIN_NAMES.isdisjoint(_arguments(inspector))
-
-    torii = _class(client, "ToriiClient")
-    submit = _function(
-        torii.body,
-        "submit_signed_privacy_zk_x509_identity_presentation_action_v1",
-    )
-    assert "network_id" in _arguments(submit)
-    assert _argument_annotation(submit, "network_id") == "NetworkId"
-    assert RETIRED_DOMAIN_NAMES.isdisjoint(_arguments(submit))
-    assert submit.args.kwarg is None
 
 
 def test_pyo3_boundary_and_native_signer_revision_are_exact_abi_v7() -> None:
@@ -349,14 +333,6 @@ def test_pyo3_boundary_and_native_signer_revision_are_exact_abi_v7() -> None:
     x509_signature = rust[x509_start : rust.index(") -> PyResult", x509_start)]
     assert "network_id: &PyNetworkId" in x509_signature
     assert all(retired not in x509_signature for retired in RETIRED_DOMAIN_NAMES)
-    vega_start = rust.index("fn privacy_vega_device_authentication_digest_v1_py(")
-    vega_end = rust.index(
-        "fn python_authenticated_privacy_action_envelope_v1", vega_start
-    )
-    vega = rust[vega_start:vega_end]
-    assert "network_id: &PyNetworkId" in vega
-    assert "network_id: network_id.inner" in vega
-    assert {"chain_id", "canonical_genesis_hash"}.isdisjoint(vega)
     for function_name in (
         "build_find_asset_escrow_query_py",
         "build_find_asset_escrows_by_seller_query_py",

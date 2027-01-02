@@ -3,13 +3,6 @@
 //! This module owns the curve-agnostic proof equations. Transcript codecs,
 //! concrete curves, generator derivation domains, and entropy providers remain
 //! explicit adapters so a protocol can freeze its own consensus bytes.
-pub(crate) mod exact_small_coefficient_source_v1;
-// Only the parked MKHE relation provers consume the secret u15 MSM kernel.
-#[cfg(test)]
-pub(crate) mod secret_u15_msm_v1;
-use exact_small_coefficient_source_v1::{
-    ExactSmallCoefficientAggregatesV1, ExactSmallCoefficientConstraintSourceV1,
-};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::{
@@ -794,14 +787,6 @@ impl<P: ProofPoint> Drop for SecretPoint<P> {
     fn drop(&mut self) {
         self.0.clear_secret();
     }
-}
-/// Rust layout payloads used by fixed-suite source-owned workspace ledgers.
-#[cfg(target_pointer_width = "64")]
-pub(crate) const fn secret_msm_layout_bytes_v1<S: ProofSuite>() -> (usize, usize) {
-    (
-        core::mem::size_of::<SecretMsmTerm<S>>(),
-        core::mem::size_of::<Result<SecretPoint<S::Point>, GeneralizedBulletproofErrorV1>>(),
-    )
 }
 struct BorrowedSecretPoint<'a, P: ProofPoint>(&'a mut P);
 impl<'a, P: ProofPoint> BorrowedSecretPoint<'a, P> {
@@ -1710,17 +1695,6 @@ fn accumulate<F: ProofScalar>(accumulator: &mut ScalarVector<F>, values: &[(usiz
         accumulator[*index] += *coefficient * weight;
     }
 }
-enum VerifierConstraintSourceV1 {
-    Materialized,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only the test-only T256 membership verifier builds exact small-coefficient sources"
-        )
-    )]
-    ExactSmallCoefficient(ExactSmallCoefficientConstraintSourceV1),
-}
 /// Public circuit statement, constraints, and commitment points to verify.
 #[derive(Clone, Debug)]
 pub struct ArithmeticCircuitStatement<'a, S: ProofSuite> {
@@ -1728,7 +1702,6 @@ pub struct ArithmeticCircuitStatement<'a, S: ProofSuite> {
     constraints: Vec<LinComb<S::Scalar>>,
     vector_commitments: Vec<S::Point>,
     scalar_commitments: Vec<S::Point>,
-    exact_small_coefficient_prover_source: Option<ExactSmallCoefficientConstraintSourceV1>,
 }
 impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
     /// Construct and validate a statement against its suite-bound generators.
@@ -1810,7 +1783,6 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
             constraints,
             vector_commitments,
             scalar_commitments,
-            exact_small_coefficient_prover_source: None,
         })
     }
     fn yz_challenges(
@@ -1886,9 +1858,6 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
                 return Err(GeneralizedBulletproofErrorV1::ArithmeticInvariant);
             }
         }
-        if let Some(source) = self.exact_small_coefficient_prover_source {
-            source.validate_witness(&witness)?;
-        }
         for constraint in &self.constraints {
             let mut evaluation = SecretScalar::new(constraint.c);
             for (index, weight) in &constraint.wl {
@@ -1956,15 +1925,7 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
         transcript.push_point(s_point.expose_ref())?;
         let y = transcript.challenge()?;
         let z_one = transcript.challenge()?;
-        let (y_inverse, z) = if self.exact_small_coefficient_prover_source.is_some() {
-            let y_inverse = y
-                .invert()
-                .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-            (ScalarVector::try_powers_exact_v1(y_inverse, n)?, None)
-        } else {
-            let (y_inverse, z) = self.yz_challenges(y, z_one)?;
-            (y_inverse, Some(z))
-        };
+        let (y_inverse, z) = self.yz_challenges(y, z_one)?;
         let y_powers = ScalarVector::try_powers_exact_v1(y, n)?;
         let ni = 2 + (2 * (commitment_count / 2));
         let ilr = ni / 2;
@@ -1993,37 +1954,14 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
         {
             return Err(GeneralizedBulletproofErrorV1::ResourceOverflow);
         }
-        let (l_weights, r_weights, o_weights, exact_cg_weights, exact_v_weights) =
-            if let Some(source) = self.exact_small_coefficient_prover_source {
-                let ExactSmallCoefficientAggregatesV1 {
-                    l_weights,
-                    r_weights,
-                    o_weights,
-                    vector_commitment_weights,
-                    scalar_commitment_weights,
-                    ..
-                } = source.aggregate(z_one)?;
-                (
-                    l_weights,
-                    r_weights,
-                    o_weights,
-                    Some(vector_commitment_weights),
-                    Some(scalar_commitment_weights),
-                )
-            } else {
-                let z = z
-                    .as_ref()
-                    .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-                let mut l_weights = ScalarVector::try_zero_exact_v1(n)?;
-                let mut r_weights = ScalarVector::try_zero_exact_v1(n)?;
-                let mut o_weights = ScalarVector::try_zero_exact_v1(n)?;
-                for (constraint, z) in self.constraints.iter().zip(&z.0) {
-                    accumulate(&mut l_weights, &constraint.wl, *z);
-                    accumulate(&mut r_weights, &constraint.wr, *z);
-                    accumulate(&mut o_weights, &constraint.wo, *z);
-                }
-                (l_weights, r_weights, o_weights, None, None)
-            };
+        let mut l_weights = ScalarVector::try_zero_exact_v1(n)?;
+        let mut r_weights = ScalarVector::try_zero_exact_v1(n)?;
+        let mut o_weights = ScalarVector::try_zero_exact_v1(n)?;
+        for (constraint, z) in self.constraints.iter().zip(&z.0) {
+            accumulate(&mut l_weights, &constraint.wl, *z);
+            accumulate(&mut r_weights, &constraint.wr, *z);
+            accumulate(&mut o_weights, &constraint.wo, *z);
+        }
         let scaled_r_weights = r_weights * &y_inverse;
         let a_l = core::mem::replace(&mut witness.a_l, ScalarVector(Vec::new()));
         l[ilr] = a_l + &scaled_r_weights;
@@ -2035,41 +1973,24 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
         r[jo] = o_weights - &y_powers;
         r[js] = s_r * &y_powers;
         drop(y_powers);
-        let cg_weights = if let Some(weights) = exact_cg_weights {
-            let mut cg_weights = try_exact_capacity_vec_v1(1)?;
-            cg_weights.push(weights);
-            cg_weights
-        } else {
-            let z = z
-                .as_ref()
-                .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-            let mut cg_weights = Vec::with_capacity(commitment_count);
-            for commitment in 0..commitment_count {
-                let mut weights = ScalarVector::try_zero_exact_v1(n)?;
-                for (constraint, z) in self.constraints.iter().zip(&z.0) {
-                    if let Some(values) = constraint.wcg.get(commitment) {
-                        accumulate(&mut weights, values, *z);
-                    }
+        let mut cg_weights = Vec::with_capacity(commitment_count);
+        for commitment in 0..commitment_count {
+            let mut weights = ScalarVector::try_zero_exact_v1(n)?;
+            for (constraint, z) in self.constraints.iter().zip(&z.0) {
+                if let Some(values) = constraint.wcg.get(commitment) {
+                    accumulate(&mut weights, values, *z);
                 }
-                cg_weights.push(weights);
             }
-            cg_weights
-        };
+            cg_weights.push(weights);
+        }
         // The omitted center coefficient commits each scalar opening with
         // q_i = -sum_j z_j w_{j,i}. Its value is already fixed by the native
         // constraint precheck; its Pedersen mask is carried by tau_x below.
-        let scalar_commitment_weights = if let Some(weights) = exact_v_weights {
-            weights
-        } else {
-            let z = z
-                .as_ref()
-                .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-            let mut weights = ScalarVector::try_zero_exact_v1(self.scalar_commitments.len())?;
-            for (constraint, z) in self.constraints.iter().zip(&z.0) {
-                accumulate(&mut weights, &constraint.wv, -*z);
-            }
-            weights
-        };
+        let mut scalar_commitment_weights =
+            ScalarVector::try_zero_exact_v1(self.scalar_commitments.len())?;
+        for (constraint, z) in self.constraints.iter().zip(&z.0) {
+            accumulate(&mut scalar_commitment_weights, &constraint.wv, -*z);
+        }
         for (mut index, (opening, weights)) in witness
             .vector_commitments
             .iter_mut()
@@ -2200,16 +2121,6 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
     where
         T: VerifierTranscript<S>,
     {
-        self.verify_with_constraint_source(VerifierConstraintSourceV1::Materialized, transcript)
-    }
-    fn verify_with_constraint_source<T>(
-        self,
-        constraint_source: VerifierConstraintSourceV1,
-        transcript: &mut T,
-    ) -> Result<(), GeneralizedBulletproofErrorV1>
-    where
-        T: VerifierTranscript<S>,
-    {
         let n = self.generators.g_bold.len();
         let commitment_count = self.vector_commitments.len();
         let ni = 2 + (2 * (commitment_count / 2));
@@ -2224,57 +2135,15 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
         let s_point = transcript.read_point()?;
         let y = transcript.challenge()?;
         let z_one = transcript.challenge()?;
-        let (y_inverse, z, exact_aggregates) = match constraint_source {
-            VerifierConstraintSourceV1::Materialized => {
-                let (y_inverse, z) = self.yz_challenges(y, z_one)?;
-                (y_inverse, Some(z), None)
-            }
-            VerifierConstraintSourceV1::ExactSmallCoefficient(source) => {
-                let y_inverse = y
-                    .invert()
-                    .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-                let y_inverse = ScalarVector::try_powers_exact_v1(y_inverse, n)?;
-                (y_inverse, None, Some(source.aggregate(z_one)?))
-            }
-        };
-        let (
-            l_weights,
-            r_weights,
-            o_weights,
-            exact_cg_weights,
-            exact_v_weights,
-            exact_constraint_product,
-        ) = match exact_aggregates {
-            Some(ExactSmallCoefficientAggregatesV1 {
-                l_weights,
-                r_weights,
-                o_weights,
-                vector_commitment_weights,
-                scalar_commitment_weights,
-                constraint_product,
-            }) => (
-                l_weights,
-                r_weights,
-                o_weights,
-                Some(vector_commitment_weights),
-                Some(scalar_commitment_weights),
-                Some(constraint_product),
-            ),
-            None => {
-                let z = z
-                    .as_ref()
-                    .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-                let mut l_weights = ScalarVector::try_zero_exact_v1(n)?;
-                let mut r_weights = ScalarVector::try_zero_exact_v1(n)?;
-                let mut o_weights = ScalarVector::try_zero_exact_v1(n)?;
-                for (constraint, z) in self.constraints.iter().zip(&z.0) {
-                    accumulate(&mut l_weights, &constraint.wl, *z);
-                    accumulate(&mut r_weights, &constraint.wr, *z);
-                    accumulate(&mut o_weights, &constraint.wo, *z);
-                }
-                (l_weights, r_weights, o_weights, None, None, None)
-            }
-        };
+        let (y_inverse, z) = self.yz_challenges(y, z_one)?;
+        let mut l_weights = ScalarVector::try_zero_exact_v1(n)?;
+        let mut r_weights = ScalarVector::try_zero_exact_v1(n)?;
+        let mut o_weights = ScalarVector::try_zero_exact_v1(n)?;
+        for (constraint, z) in self.constraints.iter().zip(&z.0) {
+            accumulate(&mut l_weights, &constraint.wl, *z);
+            accumulate(&mut r_weights, &constraint.wr, *z);
+            accumulate(&mut o_weights, &constraint.wo, *z);
+        }
         let r_weights = r_weights * &y_inverse;
         let delta = r_weights.inner_product(l_weights.0.iter());
         let mut t_before = try_exact_capacity_vec_v1(ni)?;
@@ -2299,23 +2168,12 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
         let mut polynomial = BatchVerifier::<S>::new(0, polynomial_additional_capacity)?;
         polynomial.g += t_caret;
         polynomial.h += tau_x;
-        let (mut v_weights, constraint_product) = match (exact_v_weights, exact_constraint_product)
-        {
-            (Some(v_weights), Some(constraint_product)) => (v_weights, constraint_product),
-            (None, None) => {
-                let z = z
-                    .as_ref()
-                    .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-                let mut v_weights = ScalarVector::try_zero_exact_v1(self.scalar_commitments.len())?;
-                for (constraint, z) in self.constraints.iter().zip(&z.0) {
-                    accumulate(&mut v_weights, &constraint.wv, -*z);
-                }
-                let constraint_product =
-                    z.inner_product(self.constraints.iter().map(|constraint| &constraint.c));
-                (v_weights, constraint_product)
-            }
-            _ => return Err(GeneralizedBulletproofErrorV1::ArithmeticInvariant),
-        };
+        let mut v_weights = ScalarVector::try_zero_exact_v1(self.scalar_commitments.len())?;
+        for (constraint, z) in self.constraints.iter().zip(&z.0) {
+            accumulate(&mut v_weights, &constraint.wv, -*z);
+        }
+        let constraint_product =
+            z.inner_product(self.constraints.iter().map(|constraint| &constraint.c));
         v_weights = v_weights * x[ni];
         polynomial.g -= x[ni] * (*delta.expose_ref() - *constraint_product.expose_ref());
         drop((delta, constraint_product));
@@ -2355,26 +2213,16 @@ impl<'a, S: ProofSuite> ArithmeticCircuitStatement<'a, S> {
             ipa.g_bold[index] += weight;
         }
         h_bold_scalars = h_bold_scalars + &(o_weights * S::Scalar::ONE);
-        let cg_weights = if let Some(weights) = exact_cg_weights {
-            let mut cg_weights = try_exact_capacity_vec_v1(1)?;
-            cg_weights.push(weights);
-            cg_weights
-        } else {
-            let z = z
-                .as_ref()
-                .ok_or(GeneralizedBulletproofErrorV1::ArithmeticInvariant)?;
-            let mut cg_weights = Vec::with_capacity(self.vector_commitments.len());
-            for commitment in 0..self.vector_commitments.len() {
-                let mut weights = ScalarVector::try_zero_exact_v1(n)?;
-                for (constraint, z) in self.constraints.iter().zip(&z.0) {
-                    if let Some(values) = constraint.wcg.get(commitment) {
-                        accumulate(&mut weights, values, *z);
-                    }
+        let mut cg_weights = Vec::with_capacity(self.vector_commitments.len());
+        for commitment in 0..self.vector_commitments.len() {
+            let mut weights = ScalarVector::try_zero_exact_v1(n)?;
+            for (constraint, z) in self.constraints.iter().zip(&z.0) {
+                if let Some(values) = constraint.wcg.get(commitment) {
+                    accumulate(&mut weights, values, *z);
                 }
-                cg_weights.push(weights);
             }
-            cg_weights
-        };
+            cg_weights.push(weights);
+        }
         for (mut index, (commitment, weights)) in self
             .vector_commitments
             .iter()
@@ -2690,5 +2538,14 @@ where
 mod secret_cleanup_tests {
     include!("generalized_bulletproof_secret_cleanup_tests.rs");
     include!("generalized_bulletproof_secret_cleanup_more_tests.rs");
-    include!("generalized_bulletproof_streaming_constraint_tests.rs");
+
+    /// Allocation and source-routing assertions share the parent tracking owners.
+    mod allocation_capacity {
+        include!("generalized_bulletproof_allocation_capacity_tests.rs");
+    }
+
+    #[test]
+    fn exact_capacity_helper_is_fail_closed_and_routes_existing_reservations() {
+        allocation_capacity::assert_exact_capacity_routes_v1();
+    }
 }

@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1482** · Unique variables: **421**
+Total references: **1460** · Unique variables: **420**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -231,7 +231,7 @@ Total references: **1482** · Unique variables: **421**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 56, test: 660, tool: 9)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 56, test: 640, tool: 9)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -457,7 +457,6 @@ Total references: **1482** · Unique variables: **421**
 - test: crates/iroha_core/tests/snapshots.rs — `let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
 - test: crates/iroha_core/tests/sumeragi_doc_sync.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core_privacy/src/execution_proofs/proof_tests.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../iroha_execution_stark/src");`
-- test: crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs — `let repository = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core_privacy/tests/state_commitment_candidates_measurement.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/state_table_inventory.json");`
 - test: crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/credential.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/credential.rs — `env!("CARGO_MANIFEST_DIR"),`
@@ -596,6 +595,7 @@ Total references: **1482** · Unique variables: **421**
 - prod: crates/iroha_deploy/src/sora_network.rs — `env!("CARGO_MANIFEST_DIR"),`
 - prod: crates/iroha_deploy/src/sora_network.rs — `let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - prod: crates/iroha_deploy/src/sora_network.rs — `|| PathBuf::from(env!("CARGO_MANIFEST_DIR")),`
+- test: crates/iroha_deploy/src/sora_network/tests/part_01.rs — `let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");`
 - test: crates/iroha_deploy/tests/definition.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")`
 - test: crates/iroha_deploy/tests/definition.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_fhe/tests/bgv_surface.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -734,25 +734,6 @@ Total references: **1482** · Unique variables: **421**
 - test: crates/iroha_torii_shared/src/qr.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_torii_shared/src/qr.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_torii_shared/src/qr/payment.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/canonical_mc_exact.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/microsoft_mc.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/microsoft_mc.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/microsoft_mc/prover_key.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/microsoft_mc/verifier_key.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/microsoft_mc/verifier_key.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/microsoft_mc/verify.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/microsoft_mc/verify.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_tests.rs — `let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vega/zk_ams/mkhe");`
-- test: crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vega/zk_ams/mkhe");`
-- test: crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs — `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vega/engine.rs"));`
-- test: crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs — `const FACADE_SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vega.rs"));`
-- test: crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs — `const CRATE_MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));`
-- test: crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs — `const VEGA_FACADE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vega.rs"));`
-- test: crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_zkp_vole/tests/common/mod.rs — `let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_zkp_vole/tests/conformance_crt.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/crt/generated")`
 - test: crates/iroha_zkp_vole/tests/conformance_crt.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -901,7 +882,6 @@ Total references: **1482** · Unique variables: **421**
 - test: integration_tests/tests/nexus/cbdc_whitelist.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/nexus/lane_registry.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/norito_burn_fixture.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
-- test: integration_tests/tests/privacy_exact12_zk_x509_network.rs — `let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(RESOURCE_CERTIFICATE_RELATIVE_PATH);`
 - test: integration_tests/tests/sccp_key_transition/main.rs — `let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/sccp_lanes/main.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/sccp_lanes/main.rs — `env!("CARGO_MANIFEST_DIR"),`
@@ -1737,14 +1717,6 @@ Total references: **1482** · Unique variables: **421**
 
 - test: crates/iroha_data_model/src/isi/governance.rs — `if std::env::var("IROHA_WRITE_DIRECT_CONVICTION_GOLDEN_V1")`
 
-## IROHA_X509_PUBLIC_CANDIDATE (test: 1)
-
-- test: crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs — `std::env::var_os("IROHA_X509_PUBLIC_CANDIDATE")`
-
-## IROHA_X509_PUBLIC_OUTPUT_ROOT (test: 1)
-
-- test: crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs — `std::env::var_os("IROHA_X509_PUBLIC_OUTPUT_ROOT").map(PathBuf::from),`
-
 ## IVM_COMPILER_DEBUG (prod: 1)
 
 - prod: crates/kotodama_lang/src/compiler.rs — `if cfg!(any(test, debug_assertions)) && std::env::var_os("IVM_COMPILER_DEBUG").is_some() {`
@@ -2312,9 +2284,8 @@ Total references: **1482** · Unique variables: **421**
 
 - test: crates/iroha_cli/bins/tests/cli_smoke.rs — `match env::var("PYTHONPATH") {`
 
-## RAYON_NUM_THREADS (test: 8)
+## RAYON_NUM_THREADS (test: 7)
 
-- test: crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform_tests.rs — `std::env::var("RAYON_NUM_THREADS").as_deref(),`
 - test: crates/iroha_kagemusha_proof/tests/common/proof_fixtures/native_load_measurement.rs — `let requested = parse_workers(std::env::var("RAYON_NUM_THREADS").ok().as_deref())`
 - test: crates/iroha_plonk_gadgets/src/ff/tests.rs — `std::env::var("RAYON_NUM_THREADS").ok(),`
 - test: crates/iroha_plonk_gadgets/tests/m3_gates.rs — `let requested = std::env::var("RAYON_NUM_THREADS").ok();`
@@ -2706,6 +2677,14 @@ Total references: **1482** · Unique variables: **421**
 
 - test: crates/iroha_torii/src/iso20022_bridge/tests/persisted_record_fixtures.rs — `let regenerate = std::env::var("UPDATE_ISO_RECORD_FIXTURES").as_deref() == Ok("1");`
 
+## URANAI_OPERATOR_UPGRADES (test: 1)
+
+- test: crates/iroha_core/src/runtime/vault_deposit_query.rs — `let file = std::env::var_os("URANAI_OPERATOR_UPGRADES").expect("operator upgrade list");`
+
+## URANAI_PRINT_REHEARSAL_ROOTS (test: 1)
+
+- test: crates/iroha_core/src/runtime/vault_deposit_query.rs — `if std::env::var_os("URANAI_PRINT_REHEARSAL_ROOTS").is_some() {`
+
 ## USERPROFILE (prod: 1)
 
 - prod: crates/iroha_cli/src/client_config.rs — `env::var_os("USERPROFILE").map(PathBuf::from)`
@@ -2722,10 +2701,6 @@ Total references: **1482** · Unique variables: **421**
 
 - prod: crates/iroha_core/src/release_identity.rs — `option_env!("VERGEN_GIT_SHA"),`
 - prod: crates/iroha_kagami/src/main.rs — `.or(option_env!("VERGEN_GIT_SHA"))`
-
-## X509_FORWARD_AB_FIRST_MODE (test: 1)
-
-- test: crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_forward_transform_tests.rs — `let first = std::env::var("X509_FORWARD_AB_FIRST_MODE")`
 
 ## X509_MAPPING_RESIDENT_GIB (test: 1)
 

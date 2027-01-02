@@ -235,7 +235,7 @@ fn measure_v1<T>(
                 assert_eq!(work.as_ptr(), address);
                 assert_eq!(work.capacity(), capacity);
                 eprintln!(
-                    "x509_cpu_fft_grain field={field} direction=forward rows={size} workers={workers} grain={grain} round={round} seconds={:.6} parity=exact in_place=true",
+                    "cpu_fft_grain field={field} direction=forward rows={size} workers={workers} grain={grain} round={round} seconds={:.6} parity=exact in_place=true",
                     elapsed.as_secs_f64()
                 );
             }

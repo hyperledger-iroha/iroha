@@ -16165,9 +16165,6 @@ export function inspectToriiAccountIdentityViaNativeTransport(
   networkPrefix?: number,
 ): Promise<NativeAccountIdentity>;
 
-export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacy-x509.js";
-export type { PrivacyX509DirectTransactionInputV1, PrivacyX509BytesV1 } from "./privacy-x509.js";
-
 /** Native Rust workflow context. Credentials are runtime-only and never journalled. */
 export interface NativePaymentSessionOptions {
   readonly networkId: string;
