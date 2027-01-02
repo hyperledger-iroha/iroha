@@ -86,15 +86,20 @@ four account policies and runs the verified release's [native exercise](../../cr
 through the public origin pinned to the installed network. Each run uses fresh
 keys and a temporary private wallet, with no client config or operator account.
 
-1. Verify the network identity, public signing registry and enabled SCCP service.
+1. Verify the network identity and public signing registry.
 2. Fund the wallet through the faucet and acquire a new domain in `universal`.
-3. Register a global token and mint one unit. Each signer transfers it and
+3. Compile and deploy a fresh Kotodama contract, commit a state change and
+   check the value through its public view.
+4. Register a global token and mint one unit. Each signer transfers it and
    the remaining XOR fee allowance to the next. Check that the token returns
    to its issuer.
-4. Have a holder other than the issuer register the token with SCCP for 10 XOR
+5. Verify the SCCP service and have a non-issuer register the token for 10 XOR
    plus fees. Read back the signer, definition and registration height.
-5. Compile and deploy a fresh Kotodama contract, commit a state change and
-   check the value through its public view.
+
+The controller can reuse the exact service renderer from a prior private
+deployment attempt when its digest matches the installed configuration.
+The command keeps independent contract and token receipts in `verify.stderr`
+if SCCP is unavailable. All checks remain mandatory for success.
 
 The native client waits for Applied transactions. The controller records the
 hashes and readbacks in the private attempt's `verify.json` and only then writes
