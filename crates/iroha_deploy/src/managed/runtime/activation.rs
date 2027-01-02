@@ -7,7 +7,7 @@ use super::{
     readiness, renewal,
 };
 use crate::{
-    localnet::LocalnetServiceProfile,
+    localnet::{LocalnetServiceProfile, service_authorities::RetainedProviderServicePlan},
     managed::{
         build_registry,
         gateway_compliance::{
@@ -222,6 +222,7 @@ pub(super) fn initial(
         return Ok(Outcome::Complete(None));
     };
     budget.progress.enter(Phase::Bootstrap);
+    super::startup_mark(budget.started, "bootstrap_started");
     let bootstrap = loop {
         validate_gateways(prepared, &mut live, budget)?;
         budget
@@ -256,6 +257,7 @@ pub(super) fn initial(
         }
         budget.wait()?;
     };
+    super::startup_mark(budget.started, "bootstrap_confirmed");
     // Catalog is a real owned launch without active token custody. Reconcile original paid
     // renewal history before strict current-use rendering, including an expired native head.
     let terminal = bootstrap
@@ -276,10 +278,12 @@ pub(super) fn initial(
             Err(_) => budget.wait()?,
         }
     }
+    super::startup_mark(budget.started, "custody_material_retained");
     budget.progress.enter(Phase::CustodyRenewal);
     for gateway in &mut live {
         renewal::reconcile(prepared, budget, gateway, terminal, None)?;
     }
+    super::startup_mark(budget.started, "custody_reconciled");
     budget.progress.enter(Phase::StreamTokenRevision);
     let revision = budget.call(|deadline| owner.prepare_current_stream_tokens(deadline))?;
     budget.call(|_| {
@@ -287,11 +291,14 @@ pub(super) fn initial(
         require_original_transactions(&bootstrap, revision.required_transactions())
     })?;
     let required = revision.required_transactions().to_vec();
+    super::startup_mark(budget.started, "revision_prepared");
     confirm_carriers(prepared, &required, budget)?;
+    super::startup_mark(budget.started, "carriers_confirmed");
     budget.progress.enter(Phase::Catalog);
     let parallel = budget.call(|_| owner.fresh_catalog_round())?;
     let catalogs = catalog::promote(prepared, &mut live, budget, parallel)?;
     validate_gateways(prepared, &mut live, budget)?;
+    super::startup_mark(budget.started, "catalogs_promoted");
     // The outgoing launch cannot reuse this startup-only dispatch capability.
     drop(authorization);
     Ok(Outcome::Restart(Box::new(Restart {
@@ -450,17 +457,7 @@ impl Recheck {
         budget.progress.enter(Phase::DiscoveryPreparation);
         // Verify the original process/plan bindings before starting the discovery interval.
         // The complete live set is fenced again in finish after the observation returns.
-        let plans = budget.call(|_| {
-            live[0]
-                .original_provider_plans(prepared)?
-                .ok_or_else(|| invalid("original provider plans absent"))
-        })?;
-        for (gateway, plan) in live.iter_mut().zip(&plans) {
-            if gateway.provider() != plan.provider_id() {
-                return Err(budget.progress.unconfirmed());
-            }
-            validate_live(prepared, gateway, budget)?;
-        }
+        let plans = discovery_provider_plans(prepared, live, budget)?;
         let enrollments = budget.call(|_| OwnedGateway::read_enrollments(live, floors, None))?;
         // Each enrollment has its own signed expiry. Sample before preparing the continuations;
         // these clocks never replace the later clock that bounds the native discovery itself.
@@ -613,6 +610,13 @@ pub(super) fn validate_gateways(
     live: &mut [OwnedGateway; 3],
     budget: &Budget,
 ) -> std::result::Result<(), Failure> {
+    // Share only exact checkpoint imports between the two material checks in
+    // this callback-free round. No retry, custody operation or HTTP inherits it.
+    if let Some(renderer) = live[0].read_renderer() {
+        let mut reads = renderer.catalog_launch_reads();
+        return OwnedGateway::validate_shared_round(prepared, live, budget, Some(&mut reads))
+            .map(drop);
+    }
     validate_gateways_with(prepared, live, budget, None)
 }
 
@@ -623,8 +627,31 @@ pub(super) fn validate_gateways_with(
     imports: Option<&mut CatalogLaunchReads<'_>>,
 ) -> std::result::Result<(), Failure> {
     if !norito::core::decode_limits_active() {
-        return OwnedGateway::validate_shared_round(prepared, live, budget, imports);
+        return OwnedGateway::validate_shared_round(prepared, live, budget, imports).map(drop);
     }
+    individual_provider_plans(prepared, live, budget)?;
+    budget.check()?;
+    Ok(())
+}
+
+/// Keep the exact plans whose gateway bindings were checked before discovery.
+/// Active decode limits and owned originals keep their per-slot admission order.
+pub(super) fn discovery_provider_plans(
+    prepared: &PreparedLocalnet,
+    live: &mut [OwnedGateway; 3],
+    budget: &Budget,
+) -> std::result::Result<[RetainedProviderServicePlan; 3], Failure> {
+    if live[0].read_renderer().is_some() {
+        return OwnedGateway::validate_shared_round(prepared, live, budget, None);
+    }
+    individual_provider_plans(prepared, live, budget)
+}
+
+fn individual_provider_plans(
+    prepared: &PreparedLocalnet,
+    live: &mut [OwnedGateway; 3],
+    budget: &Budget,
+) -> std::result::Result<[RetainedProviderServicePlan; 3], Failure> {
     let plans = budget.call(|_| {
         live[0]
             .original_provider_plans(prepared)?
@@ -636,8 +663,7 @@ pub(super) fn validate_gateways_with(
         }
         validate_live(prepared, gateway, budget)?;
     }
-    budget.check()?;
-    Ok(())
+    Ok(plans)
 }
 
 /// Finite observation timer, not provider authority or a promise of continuing availability.

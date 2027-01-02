@@ -32,6 +32,17 @@ impl Drop for CheckHookGuard {
 }
 
 #[test]
+fn generated_polling_is_limited_to_bootstrap_and_excludes_every_renewal() {
+    let providers = [1, 2, 3].map(|byte| ProviderId::new([byte; 32]));
+    assert!(Scope::Bootstrap(providers).uses_bootstrap_polling());
+    for provider in providers {
+        for sequence in [1, 2, u64::MAX] {
+            assert!(!Scope::Renewal { provider, sequence }.uses_bootstrap_polling());
+        }
+    }
+}
+
+#[test]
 fn lease_check_rejects_cancellation_during_native_reads_and_keeps_expiry_precedence() {
     let temporary = tempfile::tempdir().unwrap();
     let directory = PrivateDirectory::open_or_create(temporary.path().join("intent")).unwrap();

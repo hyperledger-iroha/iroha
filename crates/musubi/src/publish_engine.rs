@@ -504,6 +504,7 @@ impl<'a> PublicationEngine<'a> {
                 let location = checkpoint.location(registration)?;
                 let mut readbacks = Vec::with_capacity(2);
                 let mut pending = 0;
+                let mut retryable = 0;
                 let mut first_pending = None;
                 let mut first_permanent_failure = None;
                 let mut first_retryable_failure = None;
@@ -535,6 +536,7 @@ impl<'a> PublicationEngine<'a> {
                                     }
                                 }
                                 PublicationBackendFailureClass::Retryable => {
+                                    retryable += 1;
                                     if first_retryable_failure.is_none() {
                                         first_retryable_failure = Some(error);
                                     }
@@ -556,14 +558,15 @@ impl<'a> PublicationEngine<'a> {
                     }
                 }
                 if readbacks.len() != 2 {
-                    // An acknowledged job may still reach quorum alongside a temporarily
-                    // unavailable provider. A permanent refusal cannot fill the second seat.
-                    if let Some(error) = first_pending
-                        && (readbacks.len() + pending >= 2 || first_retryable_failure.is_some())
-                    {
-                        return Err(PublicationError::Backend(error));
-                    }
-                    if let Some(error) = first_permanent_failure.or(first_retryable_failure) {
+                    // The validated location has distinct providers. A busy provider may
+                    // become available after another finishes during this same scan.
+                    // Count it only for retry selection, never as a receipt or an ACK.
+                    let failure = if readbacks.len() + pending + retryable >= 2 {
+                        first_pending.or(first_retryable_failure)
+                    } else {
+                        first_permanent_failure.or(first_retryable_failure)
+                    };
+                    if let Some(error) = failure {
                         return Err(PublicationError::Backend(error));
                     }
                     if let Some(error) = first_invalid_evidence {

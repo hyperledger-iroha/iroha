@@ -411,6 +411,75 @@ const _: () = assert!(KAIGI_ROUTE_FRAME_MAX_BYTES_V1 < RECEIVE_WINDOW_BYTES as u
 mod tests {
     use super::*;
 
+    impl Circuit {
+        /// Observe the lifetime of the datagram worker without retaining the circuit.
+        pub(in crate::client) fn datagram_worker(&self) -> tokio::task::AbortHandle {
+            self.datagrams.abort_handle()
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_route_resumes_partial_reads_and_flushes_or_reports_interruption() {
+        use crate::client::route::Records;
+        use futures::FutureExt as _;
+        use iroha_crypto::SessionKey;
+        use iroha_data_model::soranet::kaigi_route::{
+            KaigiHubFrameV1, KaigiRouteCloseV1, KaigiRouteRecordKindV1 as Kind,
+        };
+
+        let relay = RecordLayer::new(SessionKey::new(vec![31; 32]), RecordEndpoint::Relay).unwrap();
+        let client =
+            RecordLayer::new(SessionKey::new(vec![31; 32]), RecordEndpoint::Client).unwrap();
+        let body = KaigiHubFrameV1::PeerJoined { label: 7 }
+            .encode_wire()
+            .unwrap();
+        let mut wire = Kind::Frame.header(body.len()).unwrap().to_vec();
+        wire.extend_from_slice(&body);
+        for (index, interrupt) in [(0, false), (1, true)] {
+            let context = RecordStreamContext::new(
+                RecordEndpoint::Client,
+                RecordStreamKind::Bidirectional,
+                index,
+            );
+            let (out, input) = tokio::io::duplex(64);
+            let mut sender =
+                record_io::RecordWriter::new(out, relay.stream(context).unwrap().sealer);
+            let stream =
+                record_io::RecordReader::new(input, client.stream(context).unwrap().opener);
+            let mut records = Records::new(Box::new(stream));
+
+            // Stop first in the route header, then in its body, each time after a
+            // complete authenticated record. Cancelling next must keep both cursors.
+            for segment in [&wire[..2], &wire[2..8]] {
+                sender.write_all(segment).await.unwrap();
+                crate::tests::soon(sender.flush()).await.unwrap();
+                assert!(records.next().now_or_never().is_none());
+            }
+            // The padded tail exceeds the pipe. Cancel both ends in the middle
+            // of one protected record, without submitting its plaintext twice.
+            sender.write_all(&wire[8..]).await.unwrap();
+            assert!(sender.flush().now_or_never().is_none());
+            assert!(records.next().now_or_never().is_none());
+            if interrupt {
+                drop(sender);
+                assert!(matches!(
+                    crate::tests::soon(records.next()).await,
+                    Err(RouteError::Closed(KaigiRouteCloseV1::Unavailable))
+                ));
+            } else {
+                let (sent, received) =
+                    crate::tests::soon(async { tokio::join!(sender.shutdown(), records.next()) })
+                        .await;
+                sent.unwrap();
+                assert_eq!(received.unwrap(), (Kind::Frame, body.clone()));
+                assert!(matches!(
+                    crate::tests::soon(records.next()).await,
+                    Err(RouteError::Closed(KaigiRouteCloseV1::Unavailable))
+                ));
+            }
+        }
+    }
+
     #[test]
     fn only_the_pinned_key_under_its_name_is_accepted() {
         let certified =

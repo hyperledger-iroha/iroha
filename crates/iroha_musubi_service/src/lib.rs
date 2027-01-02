@@ -1688,7 +1688,8 @@ fn policy_fits_publication_approval_bound(policy: Option<&MultisigPolicy>) -> bo
 pub enum MusubiPublicationServiceBackendErrorV1 {
     /// An admitted storage operation awaits an independently observed native receipt.
     StoragePending,
-    /// An authenticated provider acknowledged the exact paid readback and is issuing its token.
+    /// The exact paid readback is awaiting its acknowledged token or its admitted CAR transfer.
+    /// Capacity claimed by another request is an ordinary retryable refusal.
     ReadbackPending,
     /// A newly authorized identical request may succeed later.
     Retryable,
@@ -1698,7 +1699,9 @@ pub enum MusubiPublicationServiceBackendErrorV1 {
 impl fmt::Display for MusubiPublicationServiceBackendErrorV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::ReadbackPending => "Musubi provider readback awaits its original account token",
+            Self::ReadbackPending => {
+                "Musubi provider readback awaits its original authenticated operation"
+            }
             Self::StoragePending => "Musubi storage operation is awaiting a native receipt",
             Self::Retryable => "Musubi publication backend is temporarily unavailable",
             Self::Permanent => "Musubi publication backend requires configuration or state changes",

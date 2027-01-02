@@ -878,8 +878,8 @@ fn wallet_deadline_view_keeps_identity_cancellation_and_signed_journal_after_dro
     assert_eq!(source.deadline, None);
     assert_eq!(bounded.deadline, Some(deadline));
     assert!(Arc::ptr_eq(
-        source.cancellation.as_ref().unwrap(),
-        bounded.cancellation.as_ref().unwrap()
+        &source.cancellation.as_ref().unwrap().signal,
+        &bounded.cancellation.as_ref().unwrap().signal
     ));
     assert_eq!(
         source.client.account_client().authority(),

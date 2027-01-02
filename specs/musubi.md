@@ -1464,7 +1464,51 @@ council-admitted provider advert endpoint with the needed capabilities. The
 request is retried when the local finalized cut or admitted advert is not yet
 available. An exact cached readback response is replayed only after a fresh,
 read-only check of that current finalized target and admitted endpoint; the
-historical response bytes are unchanged. This uses State's committed-world
+historical response bytes are unchanged.
+
+Generated-local paid readback retains at most one admitted CAR transfer per backend.
+An exact token acknowledgement gives that provider priority for one configured
+request interval within its publication and location revision. A different provider
+can still return a verified cached response. Unavailable capacity is an ordinary
+retryable refusal and cannot acknowledge a different request. After authenticating
+the token, the backend owns the original bounded reader through EOF or failure.
+Only the exact authorized request can collect it. A poll can report an active
+operation without reopening the stream. The owner rechecks the current target,
+verifies all bytes, and rechecks eligibility before committing a response.
+On contention, one request interval without an authorized owner poll allows
+cooperative cancellation. The backend retains the slot through the join. Another
+request can retire an uncollected result after one request interval from completion.
+A temporary final target refusal retains one verified response for at most the
+same interval. Only a new successful target check can release that exact response.
+A permanent target refusal on the active request withdraws its own transfer and
+retained response. Its slot remains occupied until the physical transfer exits.
+Restart discards volatile work and requires renewed authorization
+through the same durable journal.
+
+The publisher requires two distinct verified receipts. If a scan falls short,
+a verified response, an acknowledged operation or a temporary refusal each
+identify one provider that can still contribute. When at least two remain
+available for recovery, the publisher returns an acknowledged wait if present
+or the first temporary refusal. Only an authenticated wait may report pending
+operation progress.
+
+A later session can receive a fresh acknowledgement after the producer has
+already verified a prefix. The producer waits with the same cursor, original
+operation and next chunk. Only a new poll of the exact owner with a valid current
+target can collect that acknowledgement. Each poll can release one existing
+waiter. Signals cannot accumulate. Repeated acknowledgements for that session
+share one request interval starting at the first acknowledgement. The wait ends
+on cancellation, deadline or classified refusal. It cannot extend the original
+credential or gateway lease. Inline collection, ordinary builds and the first
+session keep their own existing rules.
+The later mint and foreground discovery take turns with the same native cursor
+and allocation charge. A busy cursor gives a temporary refusal. No poll waits
+for an in-flight mint or gains credit while the producer is collecting a token.
+The issuer's original expiry, every range
+admission and the per-request deadlines remain in force. Local scheduling cannot
+cancel a remote issuer after an ambiguous failure.
+
+This uses State's committed-world
 ownership; a complete State-root
 witness is still a separate gate. The shared provider-attestation and replication-order
 binding helpers retain static model rejection reasons while borrowing the same

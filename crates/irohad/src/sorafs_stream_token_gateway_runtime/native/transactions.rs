@@ -1,13 +1,15 @@
 //! Exact-envelope native queue submission under the caller's original absolute deadline.
 use super::*;
 use crate::runtime_credential::load_bounded_runtime_credential_v1;
-use iroha_core::{state::StateReadOnly, tx::AcceptedTransaction};
+use iroha_core::{
+    execution_attempt::ExecutionAttemptError, state::StateReadOnly, tx::AcceptedTransaction,
+};
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
 use iroha_data_model::account::AccountClass;
 use iroha_data_model::transaction::{
     FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionEntrypoint,
 };
-use std::path::Path;
+use std::{num::NonZeroUsize, path::Path};
 use zeroize::Zeroizing;
 
 pub(super) struct NativeTransactions {
@@ -218,34 +220,23 @@ impl NativeTransactions {
             // Retain any local read refusal until this exact queued envelope is retried.
             let mut deferred_read = None;
             if let Some(height) = self.state.committed_entrypoint_height(&hash) {
-                let view = self.state.view();
-                let expected_hash = view.block_hashes().get(height.get() - 1).copied();
-                let block = match view.kura().get_block(height, &view.execution_budget()) {
-                    Ok(block) => block,
-                    Err(iroha_core::execution_attempt::ExecutionAttemptError::Deferred(error)) => {
-                        deferred_read = Some(error);
-                        None
-                    }
-                    Err(iroha_core::execution_attempt::ExecutionAttemptError::Rejected(_)) => {
-                        return Err(Error::Ambiguous);
-                    }
+                // The entrypoint index lookup above is complete. Keep the original
+                // acquisition under a metered decoder. Both reads retire before waiting.
+                let observed = if norito::core::decode_limits_active() {
+                    Self::entrypoint_visible(&self.state.view(), height, signed)
+                } else {
+                    Self::entrypoint_visible(&self.state.query_view(), height, signed)
                 };
-                if let Some(expected_hash) = expected_hash
-                    && view.kura().get_durable_block_hash(height) == Some(expected_hash)
-                    && let Some(block) = block
-                    && block.hash() == expected_hash
-                    && block.commit_certificate().is_some()
-                    && let Some((index, _)) = block.network_entrypoints().enumerate().find(|(_, entry)| {
-                        matches!(entry, TransactionEntrypoint::External(actual) if actual == signed)
-                    })
-                    && let Ok(index) = u32::try_from(index)
-                    && block.network_execution_output_at(index).is_some()
-                {
-                    // Only a readiness hint. A failed native action also appears in this index.
-                    // The purpose-specific opaque Check authenticates success and original rows;
-                    // neither this presence test nor the certificate's presence grants authority.
-                    remaining(deadline).map_err(|_| Error::Ambiguous)?;
-                    return Ok(*hash.as_ref());
+                match observed {
+                    Ok(true) => {
+                        // Only a readiness hint. A failed native action also appears in this index.
+                        // The purpose-specific opaque Check authenticates success and original rows.
+                        remaining(deadline).map_err(|_| Error::Ambiguous)?;
+                        return Ok(*hash.as_ref());
+                    }
+                    Ok(false) => {}
+                    Err(ExecutionAttemptError::Deferred(error)) => deferred_read = Some(error),
+                    Err(ExecutionAttemptError::Rejected(error)) => return Err(error),
                 }
             }
             std::thread::sleep(
@@ -255,6 +246,34 @@ impl NativeTransactions {
             );
             drop(deferred_read);
         }
+    }
+
+    // The journal, Kura handle and finite allocation budget come from one current view.
+    // Neither presence nor the certificate's presence grants authority.
+    pub(super) fn entrypoint_visible(
+        view: &impl StateReadOnly,
+        height: NonZeroUsize,
+        signed: &SignedTransaction,
+    ) -> Result<bool, ExecutionAttemptError<Error>> {
+        let expected_hash = view.block_hashes().get(height.get() - 1).copied();
+        let block = view
+            .kura()
+            .get_block(height, &view.execution_budget())
+            .map_err(|error| error.map_rejection(|_| Error::Ambiguous))?;
+        if let Some(expected_hash) = expected_hash
+            && view.kura().get_durable_block_hash(height) == Some(expected_hash)
+            && let Some(block) = block
+            && block.hash() == expected_hash
+            && block.commit_certificate().is_some()
+            && let Some(index) = block.network_entrypoints().position(|entry| {
+                matches!(entry, TransactionEntrypoint::External(actual) if actual == signed)
+            })
+            && let Ok(index) = u32::try_from(index)
+            && block.network_execution_output_at(index).is_some()
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 fn remaining(deadline: Instant) -> Result<Duration, Error> {

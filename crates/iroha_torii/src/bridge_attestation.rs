@@ -23,6 +23,60 @@ pub(crate) enum Observation {
     ),
 }
 
+/// A fixed height never waits. A latest-tip request borrows the earlier of
+/// its original query admission deadline and its outer HTTP deadline.
+pub(crate) enum Selector {
+    Height(u64),
+    Latest(std::time::Instant),
+}
+
+/// Sample inside the admitted blocking worker, after any delay acquiring State.
+/// A new State can be visible just before the driver acknowledges that block.
+/// Wait only for that one acknowledgement, retaining admission but no view.
+/// No proof is attempted here. The final view and status still have to pass
+/// the full attestation builder and authority check before release.
+pub(crate) fn capture_tip<V>(
+    selector: Selector,
+    mut sample: impl FnMut() -> (V, u64, bool, Option<SumeragiStatus>),
+    now: impl Fn() -> std::time::Instant,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<(V, SumeragiStatus, u64), (Reason, u64)> {
+    let mut waits = [5, 10, 20, 40, 80, 100].into_iter();
+    let mut pending = None;
+    loop {
+        let (view, published, restart_required, status) = sample();
+        if let Some(reason) = startup_failure(restart_required, status.as_ref()) {
+            let height = match selector {
+                Selector::Height(height) => height,
+                Selector::Latest(_) => status
+                    .as_ref()
+                    .map_or(1, |status| status.committed_height.max(1)),
+            };
+            return Err((reason, height));
+        }
+        let status = status.expect("startup classification requires an initialized status");
+        let deadline = match selector {
+            Selector::Height(height) => return Ok((view, status, height)),
+            Selector::Latest(deadline) => deadline,
+        };
+        if published == status.committed_height
+            && status.applied_height > 0
+            && published.checked_sub(status.applied_height) == Some(1)
+            && pending.is_none_or(|height| height == published)
+            && let Some(millis) = waits.next()
+        {
+            let delay = std::time::Duration::from_millis(millis);
+            if deadline.saturating_duration_since(now()) > delay {
+                pending = Some(published);
+                drop(view);
+                pause(delay);
+                continue;
+            }
+        }
+        return Ok((view, status, published.max(1)));
+    }
+}
+
 /// Reject restart or contradictory status before deciding whether consensus is uninitialized.
 pub fn startup_failure(restart_required: bool, status: Option<&SumeragiStatus>) -> Option<Reason> {
     if restart_required || status.is_some_and(iroha_data_model::sumeragi::SumeragiStatus::is_halted)
@@ -495,6 +549,127 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn latest_waits_for_one_published_application_without_holding_the_view() {
+        use std::{
+            cell::Cell,
+            time::{Duration, Instant},
+        };
+
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let mut applied = [63, 63, 64].into_iter();
+        let guard = std::cell::RefCell::new(());
+        let (view, status, selected) = capture_tip(
+            Selector::Latest(start + Duration::from_secs(1)),
+            || {
+                let status = SumeragiStatus {
+                    height: 65,
+                    committed_height: 64,
+                    applied_height: applied.next().unwrap(),
+                    ..initialized_status()
+                };
+                (guard.borrow(), 64, false, Some(status))
+            },
+            || now.get(),
+            |delay| {
+                assert!(guard.try_borrow_mut().is_ok());
+                now.set(now.get() + delay);
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 0);
+        assert_eq!(now.get() - start, Duration::from_millis(15));
+        assert_eq!((selected, status.applied_height), (64, 64));
+        assert!(guard.try_borrow_mut().is_err());
+        drop(view);
+        assert!(guard.try_borrow_mut().is_ok());
+    }
+
+    #[test]
+    fn latest_never_extends_admission_or_chases_the_next_commit() {
+        use std::{
+            cell::Cell,
+            time::{Duration, Instant},
+        };
+        let start = Instant::now();
+        let run = |budget, next, restart| {
+            let now = Cell::new(start);
+            let mut samples = 0;
+            let result = capture_tip(
+                Selector::Latest(start + Duration::from_millis(budget)),
+                || {
+                    samples += 1;
+                    let height = if samples > 1 { next } else { 64 };
+                    let status = SumeragiStatus {
+                        height: height + 1,
+                        committed_height: height,
+                        applied_height: height - 1,
+                        ..initialized_status()
+                    };
+                    (samples, height, restart && samples > 1, Some(status))
+                },
+                || now.get(),
+                |delay| now.set(now.get() + delay),
+            );
+            (
+                result.map(|(view, _, selected)| (view, selected)),
+                (now.get() - start).as_millis(),
+            )
+        };
+        assert_eq!(run(0, 64, false), (Ok((1, 64)), 0));
+        assert_eq!(run(5, 64, false), (Ok((1, 64)), 0));
+        assert_eq!(run(12, 64, false), (Ok((2, 64)), 5));
+        assert_eq!(run(1000, 64, false), (Ok((7, 64)), 255));
+        assert_eq!(run(1000, 65, false), (Ok((2, 65)), 5));
+        assert_eq!(run(1000, 64, true), (Err((Reason::RestartRequired, 64)), 5));
+    }
+
+    #[test]
+    fn fixed_selectors_and_inconsistent_status_never_wait_for_application() {
+        use std::time::{Duration, Instant};
+        let latest = || Selector::Latest(Instant::now() + Duration::from_secs(1));
+        let run = |selector, published, committed, applied, stage| {
+            capture_tip(
+                selector,
+                || {
+                    let status = SumeragiStatus {
+                        height: committed + 1,
+                        committed_height: committed,
+                        applied_height: applied,
+                        stage,
+                        ..initialized_status()
+                    };
+                    ((), published, false, Some(status))
+                },
+                Instant::now,
+                |_| panic!("unexpected wait"),
+            )
+            .map(|(_, _, selected)| selected)
+        };
+        assert_eq!(run(Selector::Height(60), 64, 64, 63, 0), Ok(60));
+        assert_eq!(
+            run(latest(), 64, 64, 63, 3),
+            Err((Reason::ConflictingState, 64))
+        );
+        assert_eq!(
+            run(latest(), 64, 64, 65, 0),
+            Err((Reason::ConflictingState, 64))
+        );
+        for (published, committed, applied) in [
+            (1, 1, 0),
+            (64, 64, 64),
+            (64, 64, 62),
+            (63, 64, 63),
+            (65, 64, 63),
+        ] {
+            assert_eq!(
+                run(latest(), published, committed, applied, 0),
+                Ok(published)
+            );
+        }
+    }
+
     #[test]
     fn initialized_status_requires_structural_consistency_and_no_restart() {
         let mut status = initialized_status();

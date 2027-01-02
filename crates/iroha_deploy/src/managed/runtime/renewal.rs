@@ -13,6 +13,7 @@ use crate::managed::{
     gateway_compliance::{ManagedGatewayCompliance, PromotedGeneratedCatalog},
     native_operation::{ManagedTransactionFinality, invalid, now_ms},
     service_bootstrap::ManagedServiceBootstrap,
+    service_policies::GeneratedServicePolicies,
     stream_token_custody::RetainedCustodyEnrollment,
 };
 use iroha_data_model::sorafs::capacity::ProviderId;
@@ -202,6 +203,19 @@ impl Turn {
     }
 }
 
+/// Select this turn's original policy under a fresh Bootstrap lock. The renderer may
+/// lend only the immutable profile, never a prior journal result or renewal authority.
+pub(super) fn renewal_policies(
+    prepared: &PreparedLocalnet,
+    budget: &Budget,
+    live: &OwnedGateway,
+) -> std::result::Result<GeneratedServicePolicies, Failure> {
+    budget.call(|_| match live.read_renderer() {
+        Some(renderer) => renderer.selected_observation_policies(prepared),
+        None => ManagedServiceBootstrap::open(prepared)?.selected_policies(),
+    })
+}
+
 /// Both a Catalog startup and a withdrawn-Ready renewal use this one bounded custody owner.
 /// The caller holds the actual child guard. This function never creates a readiness Receipt.
 pub(super) fn reconcile(
@@ -218,7 +232,7 @@ pub(super) fn reconcile(
     budget.check()?;
     validate_live(prepared, live, budget)?;
     let provider = live.provider();
-    let policies = budget.call(|_| ManagedServiceBootstrap::open(prepared)?.selected_policies())?;
+    let policies = renewal_policies(prepared, budget, live)?;
     let options = BoundedTransactionOptions {
         fee_payment: policies.network.runtime_fee_payment.clone(),
         max_total_fees: BTreeMap::from([(

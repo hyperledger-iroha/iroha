@@ -549,6 +549,19 @@ providers keep their original monotonic enrollment timers across another provide
 Startup continuation and aggregate construction select immutable provider plans through the
 retained renderer, with fresh whole-profile and operation-lock checks at each selection.
 Current enrollment, discovery, live gateway validation and observation clocks remain independent.
+The generated bootstrap wallet caps the SDK's automatic transaction-status polling
+interval at 50 ms. Torii can still request a longer delay with `Retry-After`.
+Cancellation guards dispatch. The same absolute deadline, signed journal and
+independent reconciliation still apply.
+Ordinary wallet submissions and paid renewal use the standard SDK cadence.
+Before discovery, a shared renderer may return the three original plans from one
+launch validation round. Full material checks bracket the round and every child is
+checked again on exit, including on ordinary refusal. No validation result crosses a
+network request. Changes restored entirely between observations can go unseen.
+Each renewal turn can borrow the same renderer's immutable inputs. It must reopen
+the existing Bootstrap lock and reread the selected policy before opening provider
+custody. An unavailable original fails the turn. Owned profiles and active decode
+limits retain standalone reads and independent per-provider validation.
 
 Cold restart after an active storage launch remains open. In a four-validator restart, the
 Catalog launch committed H33 and H34 with provider ingest disabled. Each provider archive
@@ -578,7 +591,11 @@ The body parser still validates the full profile independently on entry and exit
 opening the children and after joining them, including on ordinary refusal. A change restored
 entirely between observations can go unseen. Serial inspections keep their independent checks.
 An owned peer start or one bounded refresh of the same renderer can lend its import scope to
-successive launch checks. Only pure epoch validation and exact imports keyed by network, chain
+successive launch checks. A callback-free startup round also shares one such scope between
+its two complete material checks. It releases that scope before any retry or subsequent operation.
+The supervisor records elapsed worker times from bootstrap through catalog promotion.
+These markers describe startup progress and confer no readiness.
+Only pure epoch validation and exact imports keyed by network, chain
 and complete checkpoint bytes can be shared. Each check reads the source and wallet again,
 reopens native locks and checks the live revision and original intervals. The selected writer
 and native discovery remain independent. The refresh releases its scope before final provider

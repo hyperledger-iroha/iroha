@@ -26849,24 +26849,33 @@ async fn handler_bridge_finality_attestation(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<AxResponse, Error> {
-    let result =
-        handler_bridge_finality_attestation_inner(app, Some(height), headers, remote).await;
+    let selector = bridge_attestation::Selector::Height(height);
+    let result = handler_bridge_finality_attestation_inner(app, selector, headers, remote).await;
     Ok(finalize_bridge_finality_attestation_response(result))
 }
 /// `GET /v1/bridge/finality/attestation/latest`: the same challenge-bound
 /// statement for whatever height is the durable tip when the proof is built.
 async fn handler_bridge_finality_attestation_latest(
     State(app): State<SharedAppState>,
+    Extension(finality_interval::RouteExecutionDeadline(deadline)): Extension<
+        finality_interval::RouteExecutionDeadline,
+    >,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<AxResponse, Error> {
-    let result = handler_bridge_finality_attestation_inner(app, None, headers, remote).await;
+    let now = Instant::now();
+    let deadline = now
+        + query_admission_remaining(&app)
+            .min(app.query_queue_timeout)
+            .min(deadline.saturating_duration_since(now));
+    let selector = bridge_attestation::Selector::Latest(deadline);
+    let result = handler_bridge_finality_attestation_inner(app, selector, headers, remote).await;
     Ok(finalize_bridge_finality_attestation_response(result))
 }
-/// Shared attestation boundary; `height = None` selects the durable tip.
+/// Shared attestation boundary. `Latest` selects the durable tip.
 async fn handler_bridge_finality_attestation_inner(
     app: SharedAppState,
-    height: Option<u64>,
+    selector: bridge_attestation::Selector,
     headers: axum::http::HeaderMap,
     remote: std::net::SocketAddr,
 ) -> Result<AxResponse, Error> {
@@ -26892,7 +26901,7 @@ async fn handler_bridge_finality_attestation_inner(
     let prepared = routing::handle_v1_bridge_finality_attestation(
         app.state.clone(),
         (app.sumeragi.clone(), build_fingerprint),
-        height,
+        selector,
         challenge,
         app.torii_proxy_bridge_signer.clone(),
         format,
