@@ -18,10 +18,10 @@ CHECKSUM = b'{"component_control":"opaque original manifest; not native qualific
 # test so that adding or removing an SDK module changes it in one place.
 # The source projection includes the separate original checksum manifest.
 # Thirteen two-file dependency fixtures and the hidden lock complete the tree.
-SOURCE_FILES = 316
-PROJECTED_MEMBERS = 313
-PROJECTED_DIST_MEMBERS = 267
-INSTALLED_MEMBERS = 340
+SOURCE_FILES = 314
+PROJECTED_MEMBERS = 311
+PROJECTED_DIST_MEMBERS = 266
+INSTALLED_MEMBERS = 338
 REQUIRED_OUTPUTS = (
     "address.js", "atomicPrivateSettlement.js", "privateSettlement.js", "browser.js", "curveRegistry.js",
     "ivmArtifact.js", "native.js", "nativeArtifactHash.js", "numericV1.js",

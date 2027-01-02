@@ -67,6 +67,9 @@ def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured
                  "src/subscriptionInstructions.js", "src/transactionSubmissionReceipt.js", "src/transportGuards.js"):
         member = "dist/" + name[4:] if name.startswith("src/") else name
         assert rows[member].source == name and rows[member].content is sources[name]
+    assert rows["dist/privacyX509Wire.js"].content is sources["src/privacyX509Wire.js"]
+    assert "dist/privacyX509Transaction.js" not in rows
+    assert "privacy-x509.d.ts" not in rows
     ordinary = rows["dist/crc64Xz.js"]
     assert ordinary.source == "src/crc64Xz.js"
     assert ordinary.content is sources[ordinary.source]
