@@ -92,11 +92,10 @@ fn schedule_supports_position(
             return false;
         };
         principal = total;
-        if draw.amount == 0
-            || draw.earliest > draw.deadline
-            || draw.earliest <= order.quote_until
-            || draw.deadline > order.title_until
-        {
+        let (earliest, deadline) = (draw.earliest, draw.deadline);
+        let within_title =
+            order.quote_until < earliest && earliest <= deadline && deadline <= order.title_until;
+        if draw.amount == 0 || !within_title {
             return false;
         }
         match (&draw.settlement, bill) {
@@ -104,11 +103,10 @@ fn schedule_supports_position(
             (Some(terms), Some(bill)) => {
                 if terms.validate().is_err()
                     || terms.review_at != review_at
-                    || terms.mandate != order.mandate
-                    || terms.order != order.order
-                    || terms.claim != draw.id
-                    || terms.deadline != draw.deadline
-                    || bill.deadline != draw.deadline
+                    || (terms.mandate, terms.order, terms.claim)
+                        != (order.mandate, order.order, draw.id)
+                    || terms.deadline != deadline
+                    || bill.deadline != deadline
                     || bill.residual_risk != terms.residual_risk
                     || bill.foreign_consent.is_some() != terms.foreign.is_some()
                 {
@@ -122,7 +120,7 @@ fn schedule_supports_position(
                     None => {}
                 }
                 if bill.disposition == ExternalDispositionV1::Released {
-                    if draw.earliest > height || draw.amount > remaining || releases_left == 0 {
+                    if earliest > height || draw.amount > remaining || releases_left == 0 {
                         return false;
                     }
                     remaining -= draw.amount;
@@ -673,6 +671,28 @@ mod tests {
         status.covered_settlements = 2;
         status.external[0] = Some(bill);
         (inspector, order, application, view)
+    }
+
+    #[test]
+    fn commissioning_checks_the_title_window_and_the_claim_named_by_the_import() {
+        let (_, mut order, _, view) = plant_with_import();
+        let status = view.status.unwrap();
+        let review_at = order.review_at().unwrap();
+        let valid = |order: &CommitmentV1| {
+            schedule_supports_position(order, &status, view.height, review_at)
+        };
+        assert!(valid(&order));
+        order.schedule[1].deadline = order.title_until;
+        assert!(valid(&order));
+        order.schedule[1].deadline += 1;
+        assert!(!valid(&order));
+        order.schedule[1].deadline = order.title_until;
+        order.schedule[1].earliest = order.quote_until;
+        assert!(!valid(&order));
+        order.schedule[1].earliest += 1;
+        assert!(valid(&order));
+        order.schedule[0].settlement.as_mut().unwrap().claim = order.schedule[1].id;
+        assert!(!valid(&order));
     }
 
     #[test]
