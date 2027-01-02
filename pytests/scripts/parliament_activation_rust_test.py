@@ -141,6 +141,24 @@ def test_private_sponsorship_must_check_the_successor_and_lapse_on_refusal(gate)
             gate.generate(mutate(items, "activate", guard, replacement))
 
 
+def test_vault_deposit_must_check_the_scheduled_transition_and_lapse_on_refusal(gate):
+    items = gate.read_items()
+    body = items["activate"]
+    start = body.index("if let Err(reason) = super::vault_deposit_query::validate_transition(")
+    guard = body[start:body.index("}", start) + 1]
+    assert "n .vaultDeposit &&" in gate.generate(items)
+    for replacement in (
+        "",
+        guard.replace("catalog,", "other_catalog,"),
+        guard.replace("&record.change_set", "&other.change_set"),
+        guard.replace("&current", "&applied.selection"),
+        guard.replace("&applied.selection", "&current"),
+        guard.replace("return false;", "return true;"),
+    ):
+        with pytest.raises(subprocess.CalledProcessError):
+            gate.generate(mutate(items, "activate", guard, replacement))
+
+
 def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
     items = gate.read_items()
     body = items["activate"]
@@ -153,10 +171,13 @@ def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
         gate.generate({**items, "activate": moved})
 
 
-def test_private_sponsorship_cannot_redirect_the_native_module(gate, monkeypatch):
+@pytest.mark.parametrize(("owner", "declaration"), [
+    ("runtime/catalog.rs", "pub(crate) mod private_sponsorship;"),
+    ("runtime.rs", "pub(crate) mod vault_deposit_query;"),
+])
+def test_activation_cannot_redirect_the_native_module(gate, monkeypatch, owner, declaration):
     gate.check_module_wiring()
-    path = gate.ROOT / "crates/iroha_core/src/runtime/catalog.rs"
-    declaration = "pub(crate) mod private_sponsorship;"
+    path = gate.ROOT / "crates/iroha_core/src" / owner
     source = path.read_text()
     assert source.count(declaration) == 1
     changed = source.replace(declaration, '#[path = "other.rs"]\n' + declaration)

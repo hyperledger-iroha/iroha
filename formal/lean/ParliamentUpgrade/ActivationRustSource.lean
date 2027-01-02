@@ -75,13 +75,13 @@ inductive Support | refusal | missing | supported
 
 /-- Named observations at their exact call sites in the release-specific filter. The SoraFS
 flag represents the pair of returned results matching `(Ok(false), Ok(true))`.
-`vaultDepositQuery` observes successful transition validation for this catalog, scheduled
+`vaultDeposit` observes successful transition validation for this catalog, scheduled
 change set, predecessor and applied successor. An error there lapses the change. -/
 inductive NativeCheck where
   | ballotCapacity
   | sccpAccounting
   | soracloud
-  | vaultDepositQuery
+  | vaultDeposit
   | scopeBefore
   | scopeAfter
   | keyed
@@ -118,7 +118,7 @@ def nativePass (n : NativeCheck → Bool) : Bool :=
   n .ballotCapacity &&
   n .sccpAccounting &&
   n .soracloud &&
-  n .vaultDepositQuery &&
+  n .vaultDeposit &&
   (!n .scopeAfter || n .keyed) &&
   (!(n .scopeBefore != n .scopeAfter || (n .scopeBefore && n .scopeAfter && n .revokeBefore && !n .revokeAfter)) || n .scopeInventory) &&
   (n .rowBefore || !n .rowAfter || n .rowInventory) &&

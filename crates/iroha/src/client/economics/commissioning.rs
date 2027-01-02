@@ -92,10 +92,10 @@ fn schedule_supports_position(
             return false;
         };
         principal = total;
-        let (earliest, deadline) = (draw.earliest, draw.deadline);
-        let within_title =
-            order.quote_until < earliest && earliest <= deadline && deadline <= order.title_until;
-        if draw.amount == 0 || !within_title {
+        if draw.amount == 0 || draw.earliest > draw.deadline {
+            return false;
+        }
+        if draw.earliest <= order.quote_until || draw.deadline > order.title_until {
             return false;
         }
         match (&draw.settlement, bill) {
@@ -103,12 +103,19 @@ fn schedule_supports_position(
             (Some(terms), Some(bill)) => {
                 if terms.validate().is_err()
                     || terms.review_at != review_at
-                    || (terms.mandate, terms.order, terms.claim)
-                        != (order.mandate, order.order, draw.id)
-                    || terms.deadline != deadline
-                    || bill.deadline != deadline
-                    || bill.residual_risk != terms.residual_risk
-                    || bill.foreign_consent.is_some() != terms.foreign.is_some()
+                    || terms.mandate != order.mandate
+                    || terms.order != order.order
+                {
+                    return false;
+                }
+                if (terms.claim, terms.deadline) != (draw.id, draw.deadline) {
+                    return false;
+                }
+                if (
+                    bill.deadline,
+                    bill.residual_risk,
+                    bill.foreign_consent.is_some(),
+                ) != (draw.deadline, terms.residual_risk, terms.foreign.is_some())
                 {
                     return false;
                 }
@@ -120,7 +127,7 @@ fn schedule_supports_position(
                     None => {}
                 }
                 if bill.disposition == ExternalDispositionV1::Released {
-                    if earliest > height || draw.amount > remaining || releases_left == 0 {
+                    if draw.earliest > height || draw.amount > remaining || releases_left == 0 {
                         return false;
                     }
                     remaining -= draw.amount;

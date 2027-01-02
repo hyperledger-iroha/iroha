@@ -340,7 +340,7 @@ theorem sccp_missing_release_stops :
 /-- A failed vault deposit transition leaves both selection and publications unchanged.
 An unavailable release stops before the transition can lapse the change. -/
 theorem vault_deposit_query_lapse :
-    let rejected := { checks with native := fun check => check != .vaultDepositQuery }
+    let rejected := { checks with native := fun check => check != .vaultDeposit }
     outcome rejected = some (.lapsed, 30, none) ∧
     outcome { rejected with support := .missing } = none :=
   ⟨rfl, rfl⟩

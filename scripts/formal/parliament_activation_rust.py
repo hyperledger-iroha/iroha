@@ -519,8 +519,8 @@ def native_checks():
     guards.append("n .sccpAccounting")
     check("soracloud", "let Err(reason) = super::soracloud_service_permission::check_transition("
           "&*wtx, &current, &applied.selection,)", "n .soracloud")
-    check("vaultDepositQuery", "let Err(reason) = super::vault_deposit_query::validate_transition("
-          "catalog, &record.change_set, &current, &applied.selection,)", "n .vaultDepositQuery")
+    check("vaultDeposit", "let Err(reason) = super::vault_deposit_query::validate_transition("
+          "catalog, &record.change_set, &current, &applied.selection,)", "n .vaultDeposit")
     parts.append(bindings)
     names.extend(["scopeBefore", "scopeAfter", "keyed", "revokeBefore", "revokeAfter"])
     guards.append("(!n .scopeAfter || n .keyed)")
@@ -830,7 +830,7 @@ inductive Support | refusal | missing | supported
 
 /-- Named observations at their exact call sites in the release-specific filter. The SoraFS
 flag represents the pair of returned results matching `(Ok(false), Ok(true))`.
-`vaultDepositQuery` observes successful transition validation for this catalog, scheduled
+`vaultDeposit` observes successful transition validation for this catalog, scheduled
 change set, predecessor and applied successor. An error there lapses the change. -/
 inductive NativeCheck where
 {native_labels}

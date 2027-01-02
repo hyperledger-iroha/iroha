@@ -1526,7 +1526,7 @@
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn retained_account(": "1748bfaa06ca943c1fa735ab97dfea0b6040ffec4d96d1db02acbdd4d0db93d8",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn account_row(": "40a06bbca04eb2201537489797e83234a8da867630a7695b246e93e6afa76d95",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn stage(": "0dec889c88fbaaad74441423003486682360a4236624ff21451c5312167fd26c",
-  "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::impl Book": "305cb34def43769629d0f40541977dbe817370e9e5bf93b89c4cd609b58ca512",
+  "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::impl Book": "3890f809ba11ff64040f751a33bd62a6189780c7b48343fe81ed05862bc34d20",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn check_seal_availability(": "944b317f99992322deaf1895561ccfe9ba7feacd3843888281bdee0aa9f557e2",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_with_payouts(": "af842b08830b86b90fc144c989a7ba1005a41b4ed54ddbb358bd612f9cc7377d",
   "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn stage_availability(": "7a2dba1eccf1b12cba913232d0eb449b0f86390065875344f3ee5a8959712952",
