@@ -1,3 +1,3 @@
 iroha.openapi.cargo-lock.v1
-bytes=289485
-sha256_hex=982c51d82c01519faa780f54c7e3b9dd395b604575da1204a13a9eb7dc0ad2e6
+bytes=289366
+sha256_hex=8bbe17b578de34bd13cfc22c3f0d0dbbfc373618b129cb9d21070495da642947

@@ -97,7 +97,7 @@ pub struct QueryIndexJournal {
     append: std::sync::Arc<parking_lot::Mutex<Option<AppendTarget>>>,
 }
 
-/// Only a successfully promoted, directory-synced file can seed this owner.
+/// Only a successfully promoted and synced file can seed this owner.
 /// No file found by opening a path, including a restart, acquires this right.
 #[cfg(unix)]
 #[derive(Debug)]
@@ -151,7 +151,7 @@ impl AppendTarget {
         // The original descriptor was created with O_APPEND. Never truncate
         // or seek over an acknowledged record, including after a short write.
         self.file.write_all(frame)?;
-        self.file.sync_all()?;
+        iroha_fs::sync_file_deferred(&self.file)?;
         self.bytes.extend_from_slice(frame);
         self.revision = self.check(path, temp)?;
         self.height = height;
@@ -484,9 +484,14 @@ impl QueryIndexJournal {
         self.status.indexed_height = indexed_height;
         self.status.indexed_block_hash = indexed_block_hash;
     }
-    /// Persist the latest marker before returning. New names require both
-    /// file and directory durability. A consecutive append leaves the
-    /// already synced name unchanged and still syncs the original file.
+    /// Write the latest marker and sync it without a device flush of its own.
+    ///
+    /// On Apple the next durable sync on the device persists it, which is the flush that ends
+    /// the same height's context publication; elsewhere it is durable when this returns. A power
+    /// failure before that may lose or damage the last appended frame. No block or State recovery
+    /// depends on it: startup takes the indexed tip from the committed State and refuses a damaged
+    /// journal, and the next marker replaces the file. A refused journal leaves Kura's resource
+    /// inventory unavailable until the next restart. New names appear only after their contents.
     ///
     /// # Errors
     ///
@@ -559,7 +564,7 @@ impl QueryIndexJournal {
         options.read(true).append(true);
         let mut file = options.open(&tmp_path).map_err(stage)?;
         file.write_all(&bytes).map_err(stage)?;
-        // The directory sync after the rename makes both the bytes and the name durable.
+        // The bytes persist before the name can.
         iroha_fs::sync_file_before_rename(&file).map_err(stage)?;
         #[cfg(not(unix))]
         drop(file);
@@ -572,7 +577,7 @@ impl QueryIndexJournal {
         }
         directory.verify().map_err(directory_error)?;
         fs::rename(&tmp_path, &self.path).map_err(write)?;
-        directory.sync_all().map_err(directory_error)?;
+        directory.sync_deferred().map_err(directory_error)?;
         #[cfg(unix)]
         if eligible {
             let mut target = AppendTarget {
@@ -703,6 +708,61 @@ mod tests {
             QueryIndexJournal::load(&path).unwrap().snapshot(),
             restarted.snapshot()
         );
+    }
+
+    /// A power failure may damage frames that no later flush covered. The next marker of a new
+    /// process replaces the journal.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_damaged_by_a_power_failure_is_replaced_by_the_next_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = QueryIndexJournal::journal_path(directory.path());
+        let mut journal = QueryIndexJournal::new(&path);
+        for height in 1..=3 {
+            journal.set_latest(height, Some(sample_hash(height.to_le_bytes()[0])));
+            journal.persist().unwrap();
+        }
+        let whole = fs::read(&path).unwrap();
+        let frame = hashed_marker(3).len();
+        for kept in [0, 1, frame - 1] {
+            // The length reached the device, the tail of the last frame did not.
+            let mut damaged = whole.clone();
+            damaged[2 * frame + kept..].fill(0);
+            fs::write(&path, &damaged).unwrap();
+            assert!(QueryIndexJournal::load(&path).is_err(), "{kept}");
+            let mut restarted = QueryIndexJournal::new(&path);
+            restarted.set_latest(4, Some(sample_hash(4)));
+            restarted.persist().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), hashed_marker(4));
+            assert_eq!(
+                QueryIndexJournal::load(&path).unwrap().snapshot(),
+                restarted.snapshot()
+            );
+        }
+    }
+
+    /// Neither a new marker file nor an append flushes the device: both leave it to the next
+    /// durable sync, which has to cover them.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_marker_leaves_its_flush_to_the_next_durable_sync() {
+        if crate::unit_test_support::run_in_isolated_harness(
+            "query::index_status::tests::a_marker_leaves_its_flush_to_the_next_durable_sync",
+        ) {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = QueryIndexJournal::new(QueryIndexJournal::journal_path(directory.path()));
+        iroha_fs::durability_fence().unwrap();
+        for height in 1..=2 {
+            journal.set_latest(height, Some(sample_hash(height.to_le_bytes()[0])));
+            journal.persist().unwrap();
+            assert_eq!(
+                iroha_fs::durability_fence().unwrap(),
+                1,
+                "marker {height} must be recorded for the next device flush"
+            );
+        }
     }
 
     #[cfg(unix)]

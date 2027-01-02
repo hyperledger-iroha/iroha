@@ -304,6 +304,36 @@ fn consecutive_records_reuse_unchanged_pieces() {
     }
 }
 
+/// A publication ends with one flush, its own or that of the commit around it. Its pieces and
+/// names leave nothing behind for a later flush, new or rechecked.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_publication_leaves_no_sync_of_its_pieces_or_names_pending() {
+    if crate::unit_test_support::run_in_isolated_harness(
+        "query::native_context_archive::packed::tests::a_publication_leaves_no_sync_of_its_pieces_or_names_pending",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let writer = archive(dir.path(), AllocationBudget::new(1 << 20));
+    // Control: a sync that nothing flushed is what the fence finds.
+    iroha_fs::sync_file_deferred(&File::open(dir.path()).unwrap()).unwrap();
+    assert_eq!(iroha_fs::durability_fence().unwrap(), 1);
+    for (height, committed) in [(2, false), (3, false), (4, true)] {
+        let original = record(&writer, height, &lanes(height), &delta(ANCHORS));
+        // The second round finds the record in place and rechecks it.
+        for _ in 0..2 {
+            if committed {
+                iroha_fs::durable_commit(|| writer.publish(&original), Into::into).unwrap();
+            } else {
+                writer.publish(&original).unwrap();
+            }
+            assert_eq!(iroha_fs::durability_fence().unwrap(), 0);
+        }
+        assert_eq!(pieces(dir.path()).len(), 3);
+    }
+}
+
 #[test]
 fn canonical_record_and_stage_from_an_earlier_release_are_accepted() {
     let dir = tempfile::tempdir().unwrap();

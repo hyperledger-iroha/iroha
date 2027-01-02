@@ -57,11 +57,6 @@ pub(super) struct OtherDomains {
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Name,
-        reason: "Local directory names for the XMSS issuer, published proof archive and collected validator shares.",
-        literals: &[r"xmss-issuer-v1", r"xmss-public-v1", r"xmss-shares-v1"],
-    },
-    OtherDomains {
-        usage: Use::Name,
         reason: "Native application poll storage prefix for one board and its public ballot records.",
         literals: &[r"sc/application_poll_v1/"],
     },
@@ -81,6 +76,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.sccp.light_client.solana-mainnet.v1",
             r"iroha.sccp.light_client.ton-testnet.v2",
         ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Node-local XMSS directory names: one seat's private issuer custody, its published signature shares and the archive of completed finality proofs.",
+        literals: &[r"xmss-issuer-v1", r"xmss-public-v1", r"xmss-shares-v1"],
     },
     OtherDomains {
         usage: Use::Record,

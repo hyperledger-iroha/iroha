@@ -3181,8 +3181,10 @@ shutdown to have exited and been reaped, within 30 seconds:
   `sumeragi_safety_record`. A declaration follows the names the validator's
   writers produce: the seven SoraFS lock files by exact path, tiered manifest
   chunks with the writer's prefix of at most three lowercase hex digits, cold
-  payload directories from the writer's segment table, and snapshot indexes as
-  canonical integers no later than their snapshot. A filename that matches a
+  payload directories from the writer's segment table, snapshot indexes as
+  canonical integers no later than their snapshot, and the previous safety
+  record that a record write exchanges and keeps
+  (`sumeragi_previous_safety_record`). A filename that matches a
   grammar does not show that the validator wrote the file. The run fails on an
   undeclared file, including a plausible name no declared grammar admits, a
   symbolic link or other non-regular file, an unreadable file, or a missing

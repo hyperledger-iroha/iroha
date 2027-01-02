@@ -83,7 +83,11 @@ def completeErrRust := "Err(write) => {
   if let Some((old, newer)) = self.persist.failed(seq, write, now) { self.barrier.superseded(old, newer);
     self.custody.superseded(old); } }"
 
-/-- Stages after opening the staging file and splitting the exact record bytes. -/
+/-- Stages after opening the staging file and splitting the exact record bytes.
+The name changes in one atomic step: a rename, or an exchange that leaves
+the previous record under the staging name. `Takeover::prepare` lets a later attempt
+overwrite that file only after `syncDir` of the exchange returned, so an attempt
+never changes the bytes behind `acknowledged`. The crash test of HC1080 checks it. -/
 inductive Stage where | head | tail | syncFile | rename | syncDir
   deriving DecidableEq, Inhabited, Repr
 
@@ -93,7 +97,7 @@ def Stage.token : Stage → String
   | .head => "faults.before(FsStep::WriteTemp, &temp)?; file.write_all(head)?;"
   | .tail => "faults.before(FsStep::WriteTempRest, &temp)?; file.write_all(tail)?;"
   | .syncFile => "faults.before(FsStep::SyncFile, &temp)?; iroha_fs::sync_file_before_rename(&file)?; drop(file);"
-  | .rename => "faults.before(FsStep::Rename, &target)?; fs::rename(&temp, &target)?;"
+  | .rename => "faults.before(FsStep::Rename, &target)?; takeover.publish(&temp, &target)?;"
   | .syncDir => "sync_dir(faults, dir)"
 
 def fileOrderRust := String.intercalate " " (stages.map Stage.token)

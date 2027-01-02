@@ -35738,7 +35738,6 @@ pub fn parse_account_literal_with_state(
         }
     }
 }
-app_api_items! {
 pub fn parse_account_path_segment_with_state(
     state: &CoreState,
     literal: &str,
@@ -35752,6 +35751,8 @@ pub fn parse_account_path_segment_with_state(
         )))
     })
 }
+
+app_api_items! {
 pub fn parse_lane_id_literal(literal: &str) -> Result<LaneId, Error> {
     use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
     let trimmed = literal.trim();

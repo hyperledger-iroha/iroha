@@ -3057,6 +3057,16 @@ const LEAKAGE_STORAGE_COMPONENTS_V2: &[LeakageStorageComponentV2] = {
             Content,
             Exported,
         ),
+        // Every write exchanges the record with its previous file, which stays as the next
+        // write's staging file.
+        leakage_storage_component(
+            "sumeragi_previous_safety_record",
+            "sumeragi_records",
+            "{hex64}/{hex64}.record.tmp",
+            Kura,
+            Content,
+            Optional,
+        ),
         leakage_storage_component(
             "sumeragi_installation_log",
             "sumeragi_installation_log",
@@ -17587,6 +17597,11 @@ fn leakage_storage_classifies_the_observed_layout() {
             "sumeragi_safety_record",
         ),
         (
+            "sumeragi_records",
+            format!("{h}/{g}.record.tmp"),
+            "sumeragi_previous_safety_record",
+        ),
+        (
             "sumeragi_installation_log",
             "@file".to_owned(),
             "sumeragi_installation_log",
@@ -17667,6 +17682,8 @@ fn leakage_storage_classifies_the_observed_layout() {
             "private-settlement-sidecars-v1/.inventory/18446744073709551616".to_owned(),
         ),
         ("sccp_keeper_key", "other.key".to_owned()),
+        ("sumeragi_records", format!("{h}/{g}.record.tmp.tmp")),
+        ("sumeragi_records", "store_id.tmp".to_owned()),
         ("sumeragi_installation_log", "@file.lock".to_owned()),
         ("unknown_root", "current".to_owned()),
     ] {

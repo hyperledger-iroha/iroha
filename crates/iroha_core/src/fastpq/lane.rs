@@ -614,8 +614,13 @@ fn clear_generation(generation: u64) {
 fn producer_limits(
     max_bytes: usize,
 ) -> fastpq_prover::Result<(ProvingLimits, ExecutionEffectVerificationLimits)> {
+    // Public Taira's signed genesis includes 16 citizens, each with a mint and a
+    // bond transfer in the same entry. Recovery rechecks that whole statement.
+    // The current admission ceiling alone cannot size an existing ledger.
+    const GENESIS_EFFECTS: usize = 16 * 2;
     let count = usize::try_from(FastpqSourcePolicyV1::bootstrap().intrinsic.max_deltas)
-        .map_err(|_| AllocationRefusal::DemandOverflow)?;
+        .map_err(|_| AllocationRefusal::DemandOverflow)?
+        .max(GENESIS_EFFECTS);
     let plan = offline_compact::quantity_artifact_resources(count, 0)?;
     let private_smt = count
         .checked_mul(2)
@@ -638,6 +643,20 @@ fn producer_limits(
     bundle.max_wire_bytes = plan.maximum_bundle_frame_bytes.min(max_bytes);
     verification.transport.max_bundle_frame_bytes = bundle.max_wire_bytes;
     verification.transport.max_wire_bytes = max_bytes;
+    // The enclosing Norito scope charges both the opaque carrier and its
+    // decoded child frames, plus the original statement and nested elements.
+    let decode = verification.total_decode;
+    let elements = decode
+        .max_total_elements()
+        .checked_add(plan.maximum_total_segment_frame_bytes)
+        .ok_or(AllocationRefusal::DemandOverflow)?;
+    verification.total_decode = norito::core::DecodeLimits::new(
+        decode.max_sequence_elements(),
+        decode.max_field_bytes(),
+        elements,
+        decode.max_total_allocated_bytes(),
+        decode.max_nesting_depth(),
+    );
     Ok((proving, verification))
 }
 

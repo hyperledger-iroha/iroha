@@ -6329,7 +6329,7 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "NetworkMessage.Xmss",
-                "bounded request or signed share for an already verified global commit, outside the consensus frame",
+                "bounded request for, or public XMSS share of, one committed Global height: a share is verified against the genesis roster, and no packet orders or signs anything",
             ),
             (
                 "NetworkMessage.PeersGossiper",

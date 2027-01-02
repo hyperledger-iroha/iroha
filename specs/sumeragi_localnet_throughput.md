@@ -1559,6 +1559,13 @@ The live query index marker has a 4 KiB journal. A new marker file requires
 a synced temporary, rename and directory sync. On Unix, the same owner can
 append consecutive hashed tips to that synced file while its binding and
 contents still match. Each appended Norito frame receives a file sync.
+On Apple platforms the file and directory syncs of a marker are `fsync(2)`:
+the full flush that ends the same height's context publication persists it
+before the height is acknowledged. The marker waits longer only if that
+publication fails and is retried. A power failure before the flush can lose or
+damage the last frame. Startup takes the indexed tip from the committed State
+in either case, but after a damaged frame the complete `iroha_kura_resource_*`
+export stays unavailable until the next restart.
 Restart verifies complete frames and the sequence of heights. A short final
 append with a matching header prefix supplies no new tip. A damaged complete
 frame fails validation. Restart and rollover write a fresh single-frame file
@@ -1574,6 +1581,11 @@ interrupted publication from the original certified bytes.
 For a packed context the writer and readback check share one digest of the
 immutable original. Each shared piece supplies one digest for both file
 names. The verifier still reads and compares the stored bytes through EOF.
+Shared pieces and their directory are synced before the record is staged. On
+Apple platforms each staged piece, record and intent file ends with a write
+barrier, which orders every earlier file and name before its own name. The
+directory syncs are `fsync(2)` calls. One flush at the end of the publication,
+or of the commit around it, makes all of them durable.
 
 Pruning a stored proposal body removes each retired height directory under
 the custody lock. Its removal orders the unlink by syncing the retained

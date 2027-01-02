@@ -1228,6 +1228,14 @@ fn gateway_original_refund_callbacks_wait_for_view_and_publication_retirement() 
         result
     }
 
+    // Another test thread can run the process-wide collector. It then refunds this State's pool
+    // and wakes the release probe while the operation still holds its writer.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "query::stream_token_gateway::observation::tests::gateway_original_refund_callbacks_wait_for_view_and_publication_retirement",
+    ) {
+        return;
+    }
+
     let mut fixture = Fixture::ready();
     let request = fixture.request("gateway-original-refund-order");
     let record = fixture.admit(&request);

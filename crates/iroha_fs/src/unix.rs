@@ -69,6 +69,52 @@ pub fn durable_commit<T, E>(
     }
 }
 
+/// Hand a file's data and metadata to its device: `fsync`, which is only durable elsewhere than
+/// on Apple.
+pub fn sync_file_deferred(file: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        apple_sync::deferred(file)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_all()
+    }
+}
+
+/// Run `work` with its syncs deferred on Apple; each one is durable by itself elsewhere.
+pub fn defer_syncs<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(target_vendor = "apple")]
+    {
+        apple_sync::defer(work)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        work()
+    }
+}
+
+/// Persist this process's ordered and deferred syncs on every device but the one of `path`; the
+/// number of devices flushed (Apple only).
+#[cfg_attr(
+    not(target_vendor = "apple"),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "shares the fallible Apple durability fence interface"
+    )
+)]
+pub fn fence_other_devices(path: &Path) -> io::Result<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        apple_sync::fence_others(path)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = path;
+        Ok(0)
+    }
+}
+
 /// Persist every ordered sync of this process; the number of devices flushed (Apple only).
 #[cfg_attr(
     not(target_vendor = "apple"),

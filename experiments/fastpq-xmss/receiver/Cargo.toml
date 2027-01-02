@@ -9,9 +9,10 @@ description = "Standalone receiver for experimental Sumeragi Commit XMSS batches
 
 [lib]
 path = "../src/receiver.rs"
-# The benchmark's internal tests depend on its synthetic fixture module.
+# Both libtest harnesses need the parent workspace's synthetic fixtures.
 # This package exercises the external entry points in tests/ instead.
 test = false
+bench = false
 doctest = false
 
 [features]
@@ -20,7 +21,7 @@ prover = [
   "dep:rayon",
   "dep:parallel",
   "dep:pcs",
-  "dep:keccak_gkr",
+  "dep:fastpq_xmss_gkr",
   "dep:fiat_shamir_prover",
   "dep:verifier",
   "lean_xmss/std",
@@ -33,7 +34,7 @@ rayon = { version = "1.11.0", optional = true }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", default-features = false }
 primitives = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 fiat_shamir_prover = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
-keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
+fastpq_xmss_gkr = { path = "../gkr", optional = true }
 pcs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
 verifier = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
 parallel = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }

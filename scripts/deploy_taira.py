@@ -238,6 +238,23 @@ def local(script, arguments, attempt, phase):
     need(child.returncode == 0, f"{phase} failed. Check {output}")
 
 
+def retained_renderer(record, state):
+    """Use only the exact renderer pinned by the installed configuration."""
+    expected = record["renderer_sha256"]
+    # The controller retains this source even if the config commit has left Git.
+    for path in state.glob("attempt-*/taira_validator_unit.py"):
+        if not re.fullmatch(r"attempt-[a-f0-9]{24}", path.parent.name):
+            continue
+        try:
+            return retry.public_record(path, expected, private=True)
+        except (OSError, retry.RetryError):
+            continue
+    body = subprocess.check_output(["git", "--no-replace-objects", "show",
+                                    record["config_release"] + ":scripts/taira_validator_unit.py"], cwd=ROOT)
+    need(update.sha(body) == expected, "retained renderer does not match the config release")
+    return body
+
+
 def update_existing(record, candidate, attempt, *, signer):
     """Supply generated observations and invoke the maintained all-binary updater."""
     args = ["--deployment", attempt / "deployment.json"]
@@ -251,10 +268,7 @@ def update_existing(record, candidate, attempt, *, signer):
     if update.sha(retry.public_record(renderer)) != record["renderer_sha256"]:
         # The renderer is public signed source. Never execute an arbitrary remote copy.
         path = attempt / "taira_validator_unit.py"
-        body = subprocess.check_output(["git", "--no-replace-objects", "show",
-                                        record["config_release"] + ":scripts/taira_validator_unit.py"], cwd=ROOT)
-        need(update.sha(body) == record["renderer_sha256"], "retained renderer does not match the config release")
-        retry.write_public_bytes(path, body)
+        retry.write_public_bytes(path, retained_renderer(record, attempt.parent))
         extra.extend(("--retained-renderer", path))
     progress(f"Staging and verifying all binaries, then updating four validators. Log in {attempt / 'update.log'}")
     outcome = local("taira_update.py", [*args, "--deploy", "--expected-signer", signer,

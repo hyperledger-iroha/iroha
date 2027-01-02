@@ -4,8 +4,12 @@
 //!
 //! - `<records_dir>/<instance hex>/<H(key) hex>.record`: one file per `(instance, key)` holding
 //!   the exact `SafetyRecord::encode` bytes, replaced atomically (ordered staged data, rename,
-//!   durable directory sync);
-//! - `<records_dir>/store_id`: the random 128-bit store id, written the same way;
+//!   durable directory sync). On Apple the body store defers its syncs. A record write first
+//!   persists them on devices other than the record's own. There, the barrier on the staged record
+//!   orders them before its name, and the final directory sync persists them with it. On Apple
+//!   and Linux a record exchanges names with its staging file `<record>.tmp`, which then holds
+//!   the previous record and is never read;
+//! - `<records_dir>/store_id`: the random 128-bit store id, replaced by rename;
 //! - `<records_dir>/<H(key) hex>.contradicted`: an empty directory whose presence refuses
 //!   signing with that key across the global instance and every lane (§7.4 rule 6);
 //! - the installation log, a separate append-only file **outside** `records_dir` (in the node's
@@ -98,6 +102,8 @@ pub enum FsStep {
     SyncLog,
     /// Remove files or directories (body pruning).
     Remove,
+    /// Persist earlier body writes on devices other than the record's own.
+    Fence,
 }
 
 /// Fault-injection seam: asked before every file-system step; an error aborts the operation
@@ -118,6 +124,12 @@ impl Faults for NoFaults {
     fn before(&self, _step: FsStep, _path: &Path) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Flush every device but the one of `dir` that has pending body writes. The hook hears only from
+/// a flush that ran, so that no test can take the announcement for the flush.
+fn fence_bodies(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
+    iroha_fs::fence_other_devices(dir).and_then(|_devices| faults.before(FsStep::Fence, dir))
 }
 
 /// fsync the directory `dir` (makes its entries durable).
@@ -165,6 +177,85 @@ pub fn create_dir_durable(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
 /// # Errors
 /// The injected or I/O failure at the step that failed.
 pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    write_staged(faults, dir, name, bytes, Takeover::Rename)
+}
+
+/// How the complete staging file takes the name of the previous file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takeover {
+    /// Rename it over the previous file.
+    Rename,
+    /// Exchange the two names where the platform can, so that the previous file becomes the next
+    /// staging file. Nothing is created or unlinked, which can wait for the flushes of every other
+    /// writer on the volume.
+    Exchange {
+        /// Whether the last exchange is durable. Otherwise a crash can still leave the staging
+        /// file under the published name, and its bytes must not change.
+        settled: bool,
+    },
+}
+
+impl Takeover {
+    /// Prepare the staging name before it is opened. Returns whether to overwrite the file there.
+    fn prepare(self, temp: &Path) -> io::Result<bool> {
+        let settled = match self {
+            // This caller cannot tell where the file came from. For a record it could be left from
+            // an exchange that a crash still undoes.
+            Self::Rename => false,
+            Self::Exchange { settled } => settled,
+        } || cfg!(all(test, sumeragi_core_mutation = "HC1080"));
+        if !settled {
+            match fs::symlink_metadata(temp) {
+                // Only the name goes. Until that is durable the bytes stay on the device.
+                Ok(found) if found.is_file() => fs::remove_file(temp)?,
+                // The open refuses anything else.
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(settled)
+    }
+
+    /// Give the staging file the published name.
+    fn publish(self, temp: &Path, target: &Path) -> io::Result<()> {
+        if matches!(self, Self::Exchange { .. }) && exchange(temp, target)? {
+            return Ok(());
+        }
+        fs::rename(temp, target)
+    }
+}
+
+/// Exchange two names in one atomic step. `false` if the target does not exist yet, as before the
+/// first record of a key, or if the file system or the platform has no such operation.
+fn exchange(temp: &Path, target: &Path) -> io::Result<bool> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    {
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+
+        match renameat_with(CWD, temp, CWD, target, RenameFlags::EXCHANGE) {
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT | Errno::NOSYS | Errno::NOTSUP | Errno::INVAL) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    {
+        let _ = (temp, target);
+        Ok(false)
+    }
+}
+
+fn write_staged(
+    faults: &dyn Faults,
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    takeover: Takeover,
+) -> io::Result<()> {
     if cfg!(windows) {
         use iroha_fs::{AtomicWriteStep, OwnerDirectory, PublishMode};
 
@@ -187,8 +278,9 @@ pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -
     let temp = dir.join(format!("{name}.{TEMP_SUFFIX}"));
     let target = dir.join(name);
     faults.before(FsStep::CreateTemp, &temp)?;
+    let overwrite = takeover.prepare(&temp)?;
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create(true).truncate(!overwrite);
     // The staged data must belong to the entry renamed on this directory's device.
     #[cfg(unix)]
     {
@@ -200,6 +292,15 @@ pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
     let mut file = options.open(&temp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // An exchanged staging file keeps the mode it was created with.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    if overwrite {
+        file.set_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
+    }
     let (head, tail) = bytes.split_at(bytes.len() / 2);
     faults.before(FsStep::WriteTemp, &temp)?;
     file.write_all(head)?;
@@ -209,7 +310,7 @@ pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -
     iroha_fs::sync_file_before_rename(&file)?;
     drop(file);
     faults.before(FsStep::Rename, &target)?;
-    fs::rename(&temp, &target)?;
+    takeover.publish(&temp, &target)?;
     sync_dir(faults, dir)
 }
 
@@ -336,6 +437,8 @@ pub struct FileRecordStore {
     installation: Mutex<()>,
     /// Directories whose entry in their parent was made durable by this process.
     durable_dirs: Mutex<BTreeSet<PathBuf>>,
+    /// Record files whose last replacement by this process is durable: their staging files are spare.
+    settled: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl core::fmt::Debug for FileRecordStore {
@@ -385,6 +488,7 @@ impl FileRecordStore {
             log_lock: Mutex::new(()),
             installation: Mutex::new(()),
             durable_dirs: Mutex::new(BTreeSet::new()),
+            settled: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -588,7 +692,19 @@ impl RecordStore for FileRecordStore {
     fn write(&self, instance: &Hash32, key: &PublicKey, bytes: &[u8]) -> io::Result<()> {
         let dir = self.instance_dir(instance);
         self.durable_dir(&dir)?;
-        write_atomic(&*self.faults, &dir, &Self::record_name(key), bytes)
+        // O2: every earlier body is durable before this record can be. On the record's own
+        // device `write_staged` orders them before its name and persists them with it.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1081")) {
+            fence_bodies(&*self.faults, &dir)?;
+        }
+        let name = Self::record_name(key);
+        // Any refusal below leaves the record out of the set until its next durable write.
+        let path = dir.join(&name);
+        let settled = self.settled.lock().remove(&path);
+        let takeover = Takeover::Exchange { settled };
+        write_staged(&*self.faults, &dir, &name, bytes, takeover)?;
+        self.settled.lock().insert(path);
+        Ok(())
     }
 
     fn store_id(&self) -> io::Result<Option<u128>> {
@@ -1355,6 +1471,147 @@ mod tests {
         assert_eq!(fs::read(dir.join("f")).unwrap(), b"three");
         sync_dir(&NoFaults, &dir).unwrap();
         assert!(NoFaults.before(FsStep::Remove, &dir).is_ok());
+    }
+
+    /// After its first two writes a record only overwrites its two files in turn. A write whose
+    /// directory flush was refused may still find the acknowledged record under the staging name
+    /// after a crash: the next one takes a new file.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_record_overwrites_its_previous_file_only_after_a_durable_exchange() {
+        use std::{os::unix::fs::MetadataExt as _, sync::atomic::AtomicBool};
+
+        struct RefuseFlush(AtomicBool);
+        impl Faults for RefuseFlush {
+            fn before(&self, step: FsStep, _path: &Path) -> io::Result<()> {
+                if step == FsStep::SyncDir && self.0.load(Ordering::SeqCst) {
+                    return Err(eio());
+                }
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let k = key(4);
+        let faults = Arc::new(RefuseFlush(AtomicBool::new(false)));
+        let store = node.open_faulty(faults.clone());
+        let path = store.record_path(&I, &k);
+        let staging = path.with_extension(format!("{RECORD_EXTENSION}.{TEMP_SUFFIX}"));
+        let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+        let write = |height: u64| {
+            let bytes = record(I, &k, height);
+            store.write(&I, &k, &bytes).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        };
+        write(1);
+        assert!(!staging.exists());
+        let first = inode(&path);
+        write(2);
+        let second = inode(&path);
+        assert_eq!(inode(&staging), first);
+        write(3);
+        assert_eq!((inode(&path), inode(&staging)), (first, second));
+        assert_eq!(fs::read(&staging).unwrap(), record(I, &k, 2));
+        // A shorter record leaves nothing of the longer one it overwrites.
+        store.write(&I, &k, b"short").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"short");
+        write(4);
+        assert_eq!((inode(&path), inode(&staging)), (first, second));
+
+        // The names are exchanged but not flushed: `first` may still be the durable record.
+        faults.0.store(true, Ordering::SeqCst);
+        assert!(store.write(&I, &k, &record(I, &k, 5)).is_err());
+        faults.0.store(false, Ordering::SeqCst);
+        assert_eq!((inode(&path), inode(&staging)), (second, first));
+        let mut durable = fs::File::open(&staging).unwrap();
+        write(5);
+        assert!(![first, second].contains(&inode(&path)));
+        let mut kept = Vec::new();
+        io::Read::read_to_end(&mut durable, &mut kept).unwrap();
+        assert_eq!(kept, record(I, &k, 4));
+    }
+
+    /// A caller that replaces a record by rename need not know of an exchange before it. It must not
+    /// write into the file that a crash can still bring back as the record.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_plain_replacement_never_writes_into_an_exchanged_record() {
+        struct RefuseFlush;
+        impl Faults for RefuseFlush {
+            fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+                if step == FsStep::SyncDir && path.ends_with(hex::encode(I.0)) {
+                    return Err(eio());
+                }
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let k = key(4);
+        node.open().write(&I, &k, &record(I, &k, 1)).unwrap();
+        // The names are exchanged but not flushed: the first record may still be the durable one.
+        let refusing = node.open_faulty(Arc::new(RefuseFlush));
+        assert!(refusing.write(&I, &k, &record(I, &k, 2)).is_err());
+        let path = refusing.record_path(&I, &k);
+        let staging = path.with_extension(format!("{RECORD_EXTENSION}.{TEMP_SUFFIX}"));
+        let mut durable = fs::File::open(&staging).unwrap();
+
+        let name = FileRecordStore::record_name(&k);
+        let replacement = record(I, &k, 3);
+        write_atomic(&NoFaults, path.parent().unwrap(), &name, &replacement).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        assert!(!staging.exists());
+        let mut kept = Vec::new();
+        io::Read::read_to_end(&mut durable, &mut kept).unwrap();
+        assert_eq!(
+            kept,
+            record(I, &k, 1),
+            "a plain replacement must leave the bytes that a crash can bring back"
+        );
+    }
+
+    /// The exchange writes into the file of an earlier record, so it has to set the mode again: a
+    /// record that an earlier build left open to its group must not return on every second write.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_accessible_record_never_returns_after_a_write() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let node = Node::new();
+        let k = key(4);
+        let earlier = node.open();
+        let path = earlier.record_path(&I, &k);
+        earlier.write(&I, &k, &record(I, &k, 1)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        drop(earlier);
+        let store = node.open();
+        for height in 2..=5 {
+            let bytes = record(I, &k, height);
+            store.write(&I, &k, &bytes).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "record of height {height}");
+        }
+    }
+
+    /// Only a file may be replaced under the staging name. Anything else refuses the write and
+    /// stays, whether or not the last exchange of this store is durable.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_under_the_staging_name_refuses_a_record() {
+        let node = Node::new();
+        let k = key(4);
+        let store = node.open();
+        store.write(&I, &k, &record(I, &k, 1)).unwrap();
+        let path = store.record_path(&I, &k);
+        let staging = path.with_extension(format!("{RECORD_EXTENSION}.{TEMP_SUFFIX}"));
+        fs::create_dir(&staging).unwrap();
+        assert!(store.write(&I, &k, &record(I, &k, 2)).is_err());
+        drop(store);
+        assert!(node.open().write(&I, &k, &record(I, &k, 3)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), record(I, &k, 1));
+        assert!(staging.is_dir());
+        fs::remove_dir(&staging).unwrap();
+        node.open().write(&I, &k, &record(I, &k, 4)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), record(I, &k, 4));
     }
 
     #[cfg(unix)]

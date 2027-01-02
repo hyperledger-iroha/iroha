@@ -86,15 +86,20 @@ four account policies and runs the verified release's [native exercise](../../cr
 through the public origin pinned to the installed network. Each run uses fresh
 keys and a temporary private wallet, with no client config or operator account.
 
-1. Verify the network identity, public signing registry and enabled SCCP service.
+1. Verify the network identity and public signing registry.
 2. Fund the wallet through the faucet and acquire a new domain in `universal`.
-3. Register a global token and mint one unit. Each signer transfers it and
+3. Compile and deploy a fresh Kotodama contract, commit a state change and
+   check the value through its public view.
+4. Register a global token and mint one unit. Each signer transfers it and
    the remaining XOR fee allowance to the next. Check that the token returns
    to its issuer.
-4. Have a holder other than the issuer register the token with SCCP for 10 XOR
+5. Verify the SCCP service and have a non-issuer register the token for 10 XOR
    plus fees. Read back the signer, definition and registration height.
-5. Compile and deploy a fresh Kotodama contract, commit a state change and
-   check the value through its public view.
+
+The controller can reuse the exact service renderer from a prior private
+deployment attempt when its digest matches the installed configuration.
+The command keeps independent contract and token receipts in `verify.stderr`
+if SCCP is unavailable. All checks remain mandatory for success.
 
 The native client waits for Applied transactions. The controller records the
 hashes and readbacks in the private attempt's `verify.json` and only then writes
@@ -967,8 +972,10 @@ the live store need capacity for retained source and producer records. On
 individual records above 15 MB.
 
 The background FASTPQ producer budgets one proof segment and two tree updates
-per balance change, up to 16 changes in a single bootstrap entry. Taira defaults
-to 8 MiB for `zk.fastpq.proof_sidecar_max_bytes`. An explicit value, including
+per balance change. The current bootstrap admits 16 changes per entry. Public
+Taira's retained genesis also requires recovery of a single 32-change entry
+for citizen funding and bonding. Its complete proof exceeds 15 MB. Taira
+defaults to 16 MiB for `zk.fastpq.proof_sidecar_max_bytes`. An explicit value, including
 one inherited from another file, takes precedence. The smaller of this limit
 and Kura's record limit bounds each output. The producer authenticates historical
 inputs against the applied block even when a later block is already on disk.

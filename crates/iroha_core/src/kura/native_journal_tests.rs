@@ -56,6 +56,65 @@ fn canonical_sidecar_directory_binds_the_direct_store_root() {
 }
 
 #[test]
+fn sidecar_paths_are_canonical_without_resolving_each_of_them() {
+    let (root, directory) = journal_directory_fixture();
+    let nested = directory.join("lane").join("segment");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join(DATA_FILE_NAME), b"nested").unwrap();
+    for directory in [&directory, &nested] {
+        let (path, _) = Kura::canonical_sidecar_directory_for(root.path(), directory)
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, directory.canonicalize().unwrap());
+        let leaf = directory.join(DATA_FILE_NAME);
+        let metadata = Kura::regular_sidecar_metadata_for(root.path(), &leaf, directory)
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.canonical_path, leaf.canonicalize().unwrap());
+    }
+    let parent = directory.join("lane").join("..");
+    assert!(matches!(
+        Kura::canonical_sidecar_directory_for(root.path(), &parent),
+        Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == parent
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn sidecar_checks_refuse_a_symlinked_ancestor_and_a_directory_replaced_under_its_leaf() {
+    let (root, directory) = journal_directory_fixture();
+    let leaf = directory.join(DATA_FILE_NAME);
+    let (canonical, original) = Kura::canonical_sidecar_directory_for(root.path(), &directory)
+        .unwrap()
+        .unwrap();
+    let in_original =
+        || Kura::regular_sidecar_metadata_in_directory(&leaf, Some((&canonical, &original)));
+    assert!(in_original().unwrap().is_some());
+
+    let moved = root.path().join("moved");
+    std::fs::rename(&directory, &moved).unwrap();
+    // The same directory through a link, then another directory with the same leaf.
+    std::os::unix::fs::symlink(&moved, &directory).unwrap();
+    assert!(matches!(
+        in_original(),
+        Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == leaf
+    ));
+    std::fs::create_dir(moved.join("lane")).unwrap();
+    let nested = directory.join("lane");
+    assert!(matches!(
+        Kura::canonical_sidecar_directory_for(root.path(), &nested),
+        Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == nested
+    ));
+    std::fs::remove_file(&directory).unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(&leaf, DATA_FILE_NAME.as_bytes()).unwrap();
+    assert!(matches!(
+        in_original(),
+        Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == leaf
+    ));
+}
+
+#[test]
 fn inline_da_cleanup_does_not_create_cache_and_removes_only_the_requested_height() {
     let (_root, directory) = journal_directory_fixture();
     let store = BlockStore::new(&directory);
