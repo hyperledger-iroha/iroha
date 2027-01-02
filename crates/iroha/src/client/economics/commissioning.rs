@@ -92,21 +92,23 @@ fn schedule_supports_position(
             return false;
         };
         principal = total;
+        let title_covers_draw = draw.deadline <= order.title_until;
         if draw.amount == 0
             || draw.earliest > draw.deadline
             || draw.earliest <= order.quote_until
-            || draw.deadline > order.title_until
+            || !title_covers_draw
         {
             return false;
         }
         match (&draw.settlement, bill) {
             (None, None) => domestic.push(draw),
             (Some(terms), Some(bill)) => {
+                let same_draw = terms.claim == draw.id;
                 if terms.validate().is_err()
                     || terms.review_at != review_at
                     || terms.mandate != order.mandate
                     || terms.order != order.order
-                    || terms.claim != draw.id
+                    || !same_draw
                     || terms.deadline != draw.deadline
                     || bill.deadline != draw.deadline
                     || bill.residual_risk != terms.residual_risk
@@ -673,6 +675,31 @@ mod tests {
         status.covered_settlements = 2;
         status.external[0] = Some(bill);
         (inspector, order, application, view)
+    }
+
+    #[test]
+    fn commissioning_checks_title_coverage_and_the_exact_claim() {
+        let (_, mut order, _, view) = plant_with_import();
+        let status = view.status.as_ref().unwrap();
+        let review_at = order.review_at().unwrap();
+        let fits = |order: &CommitmentV1| {
+            schedule_supports_position(order, status, view.height, review_at)
+        };
+        order.title_until = order
+            .schedule
+            .iter()
+            .map(|draw| draw.deadline)
+            .max()
+            .unwrap();
+        assert!(fits(&order));
+        order.title_until -= 1;
+        assert!(!fits(&order));
+        order.title_until += 1;
+        let other = order.schedule[1].id;
+        let terms = order.schedule[0].settlement.as_mut().unwrap();
+        terms.claim = other;
+        assert!(terms.validate().is_ok());
+        assert!(!fits(&order));
     }
 
     #[test]

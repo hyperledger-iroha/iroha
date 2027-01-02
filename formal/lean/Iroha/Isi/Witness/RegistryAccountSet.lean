@@ -25,7 +25,7 @@ def pollCodec : Poll.Codec :=
   ⟨some, fun v => if v == "ballot" then some ⟨7, 10, 20, 3⟩ else none, fun a => a.id, fun _ => true⟩
 
 def pollTables (enabled : Bool) : Poll.Tables :=
-  ⟨enabled, true, some false, false, none, none, 5, pollCodec, fun _ => .absent⟩
+  ⟨enabled, true, some false, false, some false, none, 5, pollCodec, fun _ => .absent⟩
 
 def accountSetWorld (polls : Bool) : World Poll.State :=
   ⟨aliceLedger, emptyAuthz, ⟨⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables⟩, pollTables polls⟩⟩
@@ -81,6 +81,28 @@ theorem threshold_poll_admission :
     admits true {boot with mldsa := [true, false, true, true]} = false ∧
     admits false boot = false ∧
     admits false {boot with npos := false} = true := by
+  decide +kernel
+
+/-- The threshold owner accepts both inclusive limits and rejects a one-millisecond excess
+on either interval. Other owners still have to resolve the foundation. -/
+theorem poll_window_boundaries :
+    let w := accountSetWorld true
+    let threshold := { (strictPollWorld true).fam.polls with
+      threshold := some true, epoch := some {pollEpoch with beacon := .bootstrap} }
+    let admits := fun (t : Poll.Tables) (opens closes : UInt64) =>
+      let codec := {pollCodec with request := fun _ => some ⟨7, opens, closes, 3⟩}
+      (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
+        {w with fam := {w.fam with polls := {t with codec}}}
+    let opens : UInt64 := 5 + 30 * 86_400_000
+    let closes : UInt64 := opens + 90 * 86_400_000
+    admits threshold opens closes = true ∧
+    admits threshold (opens + 1) closes = false ∧
+    admits threshold opens (closes + 1) = false ∧
+    admits threshold threshold.now (threshold.now + 1) = false ∧
+    admits threshold opens opens = false ∧
+    admits {threshold with now := UInt64.ofNat (2^64 - 1)} 0 1 = false ∧
+    admits w.fam.polls (opens + 1) (closes + 2) = true ∧
+    admits {w.fam.polls with threshold := none} 10 20 = false := by
   decide +kernel
 
 /-- Without the poll addition the same key is ordinary metadata, for any value. -/

@@ -337,6 +337,14 @@ theorem sccp_missing_release_stops :
       (fun _ => ⟨.supported, true, true⟩) = none :=
   ⟨rfl, rfl, rfl⟩
 
+/-- A vault deposit query rejection lapses the row and leaves the predecessor selected
+without publishing the new definition. An unsupported release stops before this guard. -/
+theorem vault_deposit_lapse :
+    let rejected := { checks with native := fun check => check != .vaultDeposit }
+    outcome rejected = some (.lapsed, 30, none) ∧
+    outcome { rejected with support := .missing } = none :=
+  ⟨rfl, rfl⟩
+
 /-- A failed private sponsorship transition lapses even a unanimously supported row
 without selecting the successor or publishing its new definition. -/
 theorem private_sponsorship_lapse :

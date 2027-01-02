@@ -2602,7 +2602,10 @@ rule("economic_purpose", """pub(super) fn requires_commissioning(&self, c: &Comm
         let row = batch
             .applications
             .iter()
-            .find(|row| row.order == c.order && row.receipt == c.title && row.producer == producer)
+            .find(|row| {
+                let same_title = row.receipt == c.title;
+                row.order == c.order && same_title && row.producer == producer
+            })
             .ok_or(R::Evidence)?;
         Ok(row.priority == guidance::PriorityV1::Plant)
     }""", """/-- The lookup is in the same map as admission, with unique order IDs. -/

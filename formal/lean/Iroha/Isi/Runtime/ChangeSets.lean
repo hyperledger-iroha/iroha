@@ -171,7 +171,9 @@ structure State where
 
 structure Crypto where
   verify : Attestation → Bool
-  /-- `successor_under` and the ordered child projection, including the engine rule. -/
+  /-- `successor_under` and the ordered child projection, including the engine rule.
+  `successor_at_projection` retains the predecessor after all earlier scheduled records.
+  Ironwood checks that predecessor. The node's later release support check is separate. -/
   projects : EngineRule → Nat → List (Nat × Record) → ChangeSet → Bool
   /-- Taira certificates require the exact chain and network authorized for this activation
   kind, a decision matching all owner pins, and all signatures over a canonical plan. -/

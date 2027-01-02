@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4237,
+  "proved": 4238,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -47696,6 +47696,9 @@
     "crates/iroha_core/src/governance/application_poll.rs::fn available(",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn enroll(",
     "crates/iroha_core/src/governance/application_poll.rs::fn registration(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn threshold(",
+    "crates/iroha_core/src/governance/application_poll/history.rs::const DAY_MS:",
+    "crates/iroha_core/src/governance/application_poll/history.rs::pub(super) fn valid_window(",
     "crates/iroha_core/src/governance/application_poll.rs::fn digest(",
     "crates/iroha_core/src/governance/application_poll.rs::fn key(",
     "crates/iroha_core/src/governance/application_poll.rs::impl Poll {",
@@ -47916,6 +47919,20 @@
      "kind": "property",
      "status": "proved",
      "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State},\n  w.fam.polls.enabled = true →\n    w.fam.polls.strict = some true →\n      (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n          Except.ok ((), w') →\n        ∃ e,\n          w.fam.polls.epoch = some e ∧\n            e.sameNetwork = true ∧\n              (w.fam.polls.threshold = some false ∧\n                  e.mldsa.head? = some true ∧\n                    (e.npos = false ∨ e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.pqV1) ∨\n                w.fam.polls.threshold = some true ∧\n                  e.npos = true ∧\n                    (e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.bootstrap ∨\n                        e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.installed) ∧\n                      e.mldsa ≠ [] ∧ ∀ (seat : Bool), seat ∈ e.mldsa → seat = true)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Metadata.Poll.enrollment_window",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State}\n  {r : Iroha.Isi.Registry.Metadata.Poll.Request},\n  w.fam.polls.enabled = true →\n    (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n        Except.ok ((), w') →\n      Iroha.Isi.Registry.Metadata.Poll.requested w.fam.polls v = some r →\n        w.fam.polls.threshold = some false ∨\n          w.fam.polls.threshold = some true ∧\n            w.fam.polls.now < r.opens ∧\n              r.opens < r.closes ∧\n                r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * Iroha.Isi.Registry.Metadata.Poll.dayMs ∧\n                  r.closes.toNat - r.opens.toNat ≤ 90 * Iroha.Isi.Registry.Metadata.Poll.dayMs",
      "location": null,
      "axioms": [
       "Classical.choice",
