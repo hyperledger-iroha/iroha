@@ -5306,29 +5306,27 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert excluded_terms[key] == part_of, key
         assert holders[key][1].startswith(reason), key
     # The safety record inspector compares the Sumeragi limit. The conservative
-    # import scan also reaches the same name in configuration and Solana.
-    for path, expr in (
-        ("crates/iroha_sumeragi/src/safety.rs", "1 << 20"),
-        ("crates/iroha_config/src/parameters/defaults.rs", "3_310"),
-        ("crates/iroha_sccp/src/solana/record.rs", "BURN + crate::v1::constants::MAX_PAYLOAD_BYTES"),
-    ):
-        assert "MAX_RECORD_BYTES" in imported[path]
-        assert holders[path, "MAX_RECORD_BYTES"][0]["exprs"]["MAX_RECORD_BYTES"] == expr
-    # A Solana event record has a fixed layout: a burn extends the shared head, and the
-    # largest record extends the burn.
-    solana = "crates/iroha_sccp/src/solana/record.rs"
-    events = {
-        (solana, "HEAD"): ("8 + 32 + 8", "BURN"),
-        (solana, "BURN"): ("HEAD + 32", "MAX_RECORD_BYTES"),
+    # import scan also reaches the same name in configuration.
+    record_limits = {
+        "crates/iroha_sumeragi/src/safety.rs": "1 << 20",
+        "crates/iroha_config/src/parameters/defaults.rs": "3_310",
     }
-    for key, (expr, user) in events.items():
-        assert holders[key][0]["exprs"][key[1]] == expr, key
-        assert excluded_terms[key] == [f"{solana}: {user}"], key
-        assert holders[key][1].startswith("Fixed layout of the Solana program's event records"), key
+    assert {path for path, names in imported.items() if "MAX_RECORD_BYTES" in names} == set(record_limits)
+    for path, expr in record_limits.items():
+        assert holders[path, "MAX_RECORD_BYTES"][0]["exprs"]["MAX_RECORD_BYTES"] == expr
+    # Each poll history page carries two receipts. Roster pages begin after
+    # the maximum number of receipt pages for the full enrollment limit.
+    history = "crates/iroha_core/src/governance/application_poll/history.rs"
+    page = (history, "PAGE")
+    holder, reason = holders[page]
+    assert holder["exprs"] == {"PAGE": "2", "ROSTER_PAGE": "LIMIT / PAGE"}
+    assert excluded_terms[page] == [f"{history}: ROSTER_PAGE"]
+    assert bound(CONTRACT, "proof.application_poll_max_seats")["value"] == 100
+    assert reason.startswith("The public history reader returns two receipts per page")
     # Every other term retains the general term classification.
     dedicated = {
         geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload,
-        *por_terms, *signatures, *geometry, *events,
+        *por_terms, *signatures, *geometry, page,
     }
     for key in excluded_terms:
         if key[0] == keys:
