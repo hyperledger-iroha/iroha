@@ -960,6 +960,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastpq_xmss_gkr"
+version = "0.1.0"
+dependencies = [
+ "fastpq_xmss_kernel",
+ "fiat_shamir_prover",
+ "keccak_gkr",
+ "parallel",
+ "primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
 name = "fastpq_xmss_kernel"
 version = "0.1.0"
 

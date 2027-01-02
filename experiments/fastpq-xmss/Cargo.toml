@@ -18,6 +18,7 @@ default = ["prover"]
 prover = []
 
 [workspace]
+members = ["gkr"]
 
 [dependencies]
 fastpq_prover = { path = "../../crates/fastpq_prover", features = [
