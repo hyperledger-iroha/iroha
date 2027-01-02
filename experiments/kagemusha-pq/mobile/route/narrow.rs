@@ -9,8 +9,8 @@ use plonky2::iop::{
 type X = ExtensionTarget<2>;
 pub(in crate::recursive::whole) const START: usize =
     136 + orbit::WIDTH + orbit::scalar::functional::WORDS;
-pub(in crate::recursive::whole) const REGISTERS: usize = START + orbit::image::WIDTH;
-const TAG: &[u8] = b"KP/ROUTE/BOUND-SCOPE/1";
+pub(in crate::recursive::whole) const REGISTERS: usize = START + orbit::image::WIDTH + 8;
+const TAG: &[u8] = b"KP/ROUTE/BOUND-CROSS/1";
 const _: () = assert!(MIDDLE == LEN + 3 && LEN == 1 << BITS && BITS == 20);
 
 // A row specifies the powers of t, two nonconstant stream multipliers,
@@ -95,16 +95,20 @@ impl Query {
         image: &orbit::image::Cubics,
         occupied: usize,
         shifts: &shift::Public,
+        seal: [F; 8],
     ) -> Result<String> {
         let mut h = Sha384::new();
-        h.update(b"KP/ROUTE/PUBLIC-SCOPE/1");
+        h.update(b"KP/ROUTE/PUBLIC-CROSS/1");
         ensure!(
             shifts.digest() == s.source && shift::Public::derive(public, shifts.inner) == *shifts
         );
         for x in shifts.inner.iter().chain(&shifts.pads).chain(&shifts.coins) {
             h.update(x.to_canonical_u64().to_le_bytes());
         }
-        let eval = orbit::scalar::functional::derive(self, s, image, &shifts.coins, occupied);
+        let eval = orbit::scalar::functional::derive(self, s, image, &shifts.coins, occupied, seal);
+        for x in seal {
+            h.update(x.to_canonical_u64().to_le_bytes());
+        }
         for v in eval.words() {
             h.update(v.to_canonical_u64().to_le_bytes());
         }
@@ -256,6 +260,7 @@ impl Frame {
         image: orbit::image::Cubics,
         shifts: shift::Public,
         occupied: usize,
+        seal: [F; 8],
     ) -> Result<Self> {
         ensure!(s.source == shifts.digest());
         query.verify_image(s, &image)?;
@@ -273,6 +278,7 @@ impl Frame {
                 &image,
                 &shifts.coins,
                 occupied,
+                seal,
             ),
             query,
             image,
@@ -296,6 +302,7 @@ impl Frame {
         out.extend(self.query.extra.words());
         out.extend(self.functional.words());
         out.extend(self.image.iter().flatten().flat_map(|x| x.0));
+        out.extend(self.functional.seal);
         assert_eq!(out.len(), REGISTERS);
         out
     }
@@ -384,7 +391,7 @@ impl Frame {
             2 * LEN
         );
         blind.check(hiding::Role::Product, commit(u, v, &salt)?, query.seal)?;
-        eprintln!("hidden_seals count=2 bytes=96 private_replay=true public_opening=false");
+        eprintln!("input_hidden_seals count=2 bytes=96 private_replay=true public_opening=false");
         eprintln!(
             "narrow_private source={LEN} late={} pads=8 degree={} points=2 joint_cubics=2 form_us={formed} both_checks_us={} authentication_pending=true",
             2 * LEN,
@@ -443,7 +450,7 @@ impl Frame {
             expected[1][j] += E::from(l);
             expected[2][j] += E::from(r);
         }
-        let frame = Self::restore(&s, query, image, shifts, occupied)?;
+        let frame = Self::restore(&s, query, image, shifts, occupied, func.seal)?;
         ensure!(frame.functional == func, "functional restoration");
         ensure!(frame.translated.0 == expected, "public shift composition");
         Ok(frame)
@@ -525,8 +532,12 @@ pub(in crate::recursive::whole) fn layout(
             out.extend(a.0);
         }
     }
+    let seal = b.add_virtual_target_arr::<8>();
+    for &x in &seal {
+        b.range_check(x, 48);
+    }
     let (extra, rows) = orbit::constrain(
-        b, &mut fs, z, point, y, pads, weights, lanes, active, packet, occupied, &mut out,
+        b, &mut fs, z, point, y, pads, weights, lanes, active, packet, occupied, seal, &mut out,
     );
     guard = b.mul_extension(guard, extra);
     let inv = b.inverse_extension(guard);
@@ -537,6 +548,7 @@ pub(in crate::recursive::whole) fn layout(
         *x = b.mul(active.target, *x);
     }
     out.extend(image.iter().flatten().flat_map(|x| x.0));
+    out.extend(seal);
     let disabled = b.not(active);
     for &x in &out[START..] {
         let unused = b.mul(disabled.target, x);

@@ -127,13 +127,6 @@ impl Word {
         });
         Self { bit, limb }
     }
-    fn shrink(&self, i: usize, r: usize, s: usize, k: usize, z: Target) -> [Target; 3] {
-        [
-            self.bit[(i + r) % 64],
-            self.bit[(i + s) % 64],
-            self.bit.get(i + k).copied().unwrap_or(z),
-        ]
-    }
 }
 // SHA-512 schedule in two 32-bit limbs. For A use
 // E' + big_sigma0(A) + Maj(A,B,C) + !D + 1 (mod 2^64).
@@ -144,34 +137,37 @@ enum Mix {
     Feed,
 }
 impl Mix {
-    fn partial(&self, b: &mut B, start: usize) -> Target {
+    fn partials(&self, b: &mut B) -> [[Target; 6]; 2] {
         let zero = b.zero();
-        let flags = match self {
-            Self::Expand(..) => [false, false],
-            Self::Choose(..) => [true, false],
-            Self::Majority(..) => [false, true],
-            Self::Feed => return zero,
+        let (mode, words) = match self {
+            Self::Expand(x, y) => (0, [x, y, x]),
+            Self::Choose(x, y, z) => (1, [x, y, z]),
+            Self::Majority(x, y, z) => (2, [x, y, z]),
+            Self::Feed => return [[zero; 6]; 2],
         };
-        let row = b.add_gate(SigmaGate, flags.map(F::from_bool).to_vec());
-        for j in 0..8 {
-            let i = start + j;
-            let (p, q) = match *self {
-                Self::Expand(x, y) => (x.shrink(i, 1, 8, 7, zero), y.shrink(i, 19, 61, 6, zero)),
-                Self::Choose(x, y, z) => (
-                    [14, 18, 41].map(|a| x.bit[(i + a) % 64]),
-                    [x.bit[i], y.bit[i], z.bit[i]],
-                ),
-                Self::Majority(x, y, z) => (
-                    [28, 34, 39].map(|a| x.bit[(i + a) % 64]),
-                    [x.bit[i], y.bit[i], z.bit[i]],
-                ),
-                Self::Feed => unreachable!(),
-            };
-            for (k, x) in p.into_iter().chain(q).enumerate() {
-                b.connect(x, Target::wire(row, 6 * j + k));
+        let mut sums = [[zero; 6]; 2];
+        for phase in 0..3 {
+            for half in 0..2 {
+                let constants = [mode, phase].map(F::from_canonical_usize);
+                let row = b.add_gate(SigmaGate, constants.to_vec());
+                for (wire, src) in SigmaGate::sources(mode, phase, half)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let input = if src == 192 {
+                        zero
+                    } else {
+                        words[src / 64].bit[src % 64]
+                    };
+                    b.connect(input, Target::wire(row, wire));
+                }
+                // The second copy exchanges low/high limbs at identical bit weights.
+                for (side, terms) in sums.iter_mut().enumerate() {
+                    terms[2 * phase + half] = Target::wire(row, SigmaGate::OUT + (side ^ half));
+                }
             }
         }
-        Target::wire(row, 48)
+        sums
     }
     fn sum(&self, b: &mut B, x: Word, y: Word, z: Word, k: u64) -> Word {
         let zero = b.zero();
@@ -181,9 +177,10 @@ impl Mix {
             bit: [zero; 64],
             limb: [zero; 2],
         };
+        let parts = self.partials(b);
         for (j, offset) in OFFSETS.into_iter().enumerate() {
             let constant = if minus { MASK } else { (k >> offset) & MASK };
-            let terms = from_fn::<_, 4, _>(|r| self.partial(b, offset + 8 * r));
+            let terms = parts[j];
             let row = b.add_gate(
                 LimbGate,
                 vec![F::from_canonical_u64(constant), F::from_bool(minus)],
@@ -196,7 +193,7 @@ impl Mix {
                 b.connect(t, Target::wire(row, i));
             }
             for i in 0..LimbGate::BITS {
-                out.bit[offset + i] = Target::wire(row, 8 + i);
+                out.bit[offset + i] = Target::wire(row, LimbGate::START + i);
             }
             out.limb[j] = Target::wire(row, LimbGate::WORD);
             // Propagate the whole three-bit carry to the high limb. Discard
@@ -344,7 +341,7 @@ fn full_word_carry_borrow_and_wrap() -> Result<()> {
             u64::MAX - 5,
         ),
     ];
-    ensure!(b.num_gates() - before == 2 * 2 + 3 * (8 + 2));
+    ensure!(b.num_gates() - before == 2 * 2 + 3 * (6 + 2));
     let data = b.build::<Config>();
     let w = generate_partial_witness::<F, Config, 2>(
         PartialWitness::new(),

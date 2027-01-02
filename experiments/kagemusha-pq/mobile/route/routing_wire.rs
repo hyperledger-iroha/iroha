@@ -6,15 +6,16 @@ const TIGHT: usize = BODY - 8 * 16;
 const START: usize = P * 8 + 48;
 const PACKET: usize = orbit::image::WIDTH * 8;
 const OFFSET: usize = TIGHT + 2 * 6 * 16;
-const SIZE: usize = OFFSET + PACKET;
+const SIZE: usize = OFFSET + PACKET + 48;
 struct Image {
     rows: orbit::image::Cubics,
+    seal: [F; 8],
 }
 const MAX: usize = SIZE + 80;
-const _: () = assert!(SIZE == 4984 && TRANSCRIPT + 64 + PACKET == 3744);
+const _: () = assert!(SIZE == 5032 && TRANSCRIPT + 64 + PACKET + 48 == 3792);
 
 #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
-#[norito_schema(name = "iroha::kagemusha_pq::ScopedQueryRequestV1")]
+#[norito_schema(name = "iroha::kagemusha_pq::SinglePointRequestV1")]
 struct Request {
     version: u8,
     body: Vec<u8>,
@@ -53,6 +54,11 @@ fn encode_query(p: &[F], t: &Tape, m: &point::Messages, gap: &narrow::Frame) -> 
     for x in gap.image.iter().flatten().flat_map(|x| x.0) {
         body.extend(x.to_canonical_u64().to_le_bytes());
     }
+    for x in gap.functional.seal {
+        let v = x.to_canonical_u64();
+        ensure!(v < 1 << 48);
+        body.extend_from_slice(&v.to_le_bytes()[..6]);
+    }
     ensure!(body.len() == SIZE);
     Ok(to_bytes_bounded(&Request { version: 1, body }, MAX)?)
 }
@@ -78,7 +84,14 @@ fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2], Image)> {
     for v in rows.iter_mut().flatten() {
         *v = read_ext(&mut s)?;
     }
-    ensure!(s.is_empty() && x[0] != x[1]);
+    ensure!(s.len() == 48);
+    let mut seal = [F::ZERO; 8];
+    for (dst, part) in seal.iter_mut().zip(s.chunks_exact(6)) {
+        let mut word = [0; 8];
+        word[..6].copy_from_slice(part);
+        *dst = F::from_canonical_u64(u64::from_le_bytes(word));
+    }
+    ensure!(x[0] != x[1]);
     ensure!(x.iter().flatten().all(|&t| t != E::ZERO && t != E::ONE));
     let common = to_bytes_bounded(
         &PublicRequest {
@@ -87,7 +100,7 @@ fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2], Image)> {
         },
         MAX_BYTES,
     )?;
-    Ok((parse(&common)?, x, Image { rows }))
+    Ok((parse(&common)?, x, Image { rows, seal }))
 }
 
 pub(in crate::recursive::whole) struct Decoded {
@@ -133,7 +146,7 @@ pub(in crate::recursive::whole) fn restore(
         y: v.value,
     };
     let query = narrow::Query::derive(&p, &s, split, narrow::prefix(&tape.rounds))?;
-    let frame = narrow::Frame::restore(&s, query, image.rows, shifts, occupied)?;
+    let frame = narrow::Frame::restore(&s, query, image.rows, shifts, occupied, image.seal)?;
     ensure!(
         encode_query(&p, &tape, &messages, &frame)? == bytes,
         "canonical parent restoration"
@@ -177,7 +190,7 @@ pub(in crate::recursive::whole) fn replay_route(
     process(
         &p[..P],
         &bytes,
-        &b.trace(p, &s, &image, occupied, &gap.shifts)?,
+        &b.trace(p, &s, &image, occupied, &gap.shifts, gap.functional.seal)?,
     )?;
     let mut wrong = [F::ZERO; P];
     wrong.copy_from_slice(&p[..P]);
@@ -198,6 +211,22 @@ pub(in crate::recursive::whole) fn replay_route(
         DecodeLimits::new(SIZE, MAX, MAX, 4 * MAX, 8),
     )?;
     let good = malformed.body.clone();
+    for i in 0..8 {
+        malformed.body.copy_from_slice(&good);
+        malformed.body[OFFSET + PACKET + 6 * i] ^= 1;
+        let (_, _, new) = decode(&to_bytes_bounded(&malformed, MAX)?)?;
+        ensure!(new.seal != gap.functional.seal && new.rows == gap.image);
+        let derived =
+            orbit::scalar::functional::derive(b, &s, &image, &gap.shifts.coins, occupied, new.seal);
+        ensure!(
+            derived
+                .words()
+                .skip(12)
+                .take(4)
+                .ne(gap.functional.words().skip(12).take(4))
+        );
+    }
+    eprintln!("single_frame changed_seal_limbs=8 bytes=48 changed_point=true opened=false");
     for j in 0..12 {
         for x in [0u8, 1] {
             malformed.body.copy_from_slice(&good);
@@ -266,7 +295,7 @@ pub(in crate::recursive::whole) fn replay_route(
         "cubic_image bytes={PACKET} equations=3 changed=24 noncanonical=24 prefix_changes=28 prefix_noncanonical=28 source_opening=false"
     );
     eprintln!(
-        "route_replay request={} body={SIZE} inline=3744 carry=192 omitted=128 reconstructed=32 reads=2 authentication_pending=true",
+        "route_replay request={} body={SIZE} inline=3792 carry=192 omitted=128 reconstructed=32 reads=2 authentication_pending=true",
         bytes.len()
     );
     eprintln!(
@@ -318,6 +347,7 @@ pub(in crate::recursive::whole) fn replay_public(
         &d.frame.image,
         occupied,
         &d.frame.shifts,
+        d.frame.functional.seal,
     )
 }
 

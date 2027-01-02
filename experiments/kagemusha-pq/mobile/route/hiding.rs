@@ -17,6 +17,8 @@ pub(super) enum Role {
     Source = 1,
     #[cfg(test)]
     Product = 2,
+    #[cfg(test)]
+    Diagonal = 3,
 }
 
 // No Debug, Clone, Default, public serialization or caller-selected coins.
@@ -128,7 +130,7 @@ mod tests {
         let mut a = Blind::sample()?;
         let b = Blind::sample()?;
         let m = from_fn(|i| F::from_canonical_u64((1 << 48) - 1 - i as u64));
-        for role in [Role::Source, Role::Product] {
+        for role in [Role::Source, Role::Product, Role::Diagonal] {
             let seal = a.seal(role, m);
             a.check(role, m, seal)?;
             ensure!(b.check(role, m, seal).is_err());
@@ -149,6 +151,7 @@ mod tests {
         }
         let seal = a.seal(Role::Source, m);
         ensure!(a.check(Role::Product, m, seal).is_err());
+        ensure!(a.check(Role::Diagonal, m, seal).is_err());
         let large = F::from_canonical_u64(1 << 48);
         ensure!(a.check(Role::Source, [large; M], seal).is_err());
         ensure!(a.check(Role::Source, m, [large; M]).is_err());

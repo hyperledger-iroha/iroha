@@ -44,8 +44,10 @@ seals both late vectors. Each parent derives four scalars after the
 192-byte packet and checks the target in two ways. The public weights
 now include the required zeros of the early table and two endpoints
 of the late product in the same linear claim over all three vectors.
-Only the sender checks the private sum. The 306 bytes left in the
-monetary model still need to authenticate that sum against both seals.
+The sender now reduces that sum to five polynomials at a common point.
+Both slots derive its public weights. The 48-byte seal of the product
+halves leaves 258 bytes in the monetary model. The sender alone checks
+the five evaluations. Authentication under all three seals is open.
 Only the pinned FRI proof authorizes the wallet.
 
 The [two-point study](twin/README.md) derives both queries in a
