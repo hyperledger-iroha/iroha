@@ -12,7 +12,8 @@
 //!   of its own and keeps its connection for as long as it arrives fast enough.
 //!   Discovery keeps a bounded event page. Proof construction keeps the hash of
 //!   every unrelated receipt and the encoding of the one it proves;
-//! - EVM JSON-RPC, the beacon light-client API and a TON ADNL-TCP liteclient;
+//! - EVM JSON-RPC, the beacon light-client API, a TON ADNL-TCP liteclient, and Solana's
+//!   JSON-RPC and UDP repair protocol;
 //! - builders for light-client advances, backfills, bootstraps, inbound
 //!   proofs and void proofs.
 //!

@@ -18,7 +18,7 @@ use crate::{
 use iroha_data_model::{
     bridge::SccpNetworkV1,
     sccp::{
-        deployment::{SccpEvmDeploymentV1, SccpTonDeploymentV1},
+        deployment::{SccpEvmDeploymentV1, SccpSolanaDeploymentV1, SccpTonDeploymentV1},
         registry::SccpRouteRevisionV1,
     },
 };
@@ -368,6 +368,69 @@ fn ton_address_binds_original_identity_pin_revision_cap_and_all_code_references(
                 &changed_identity
             )
             .is_err(),
+            "variant {variant}"
+        );
+    }
+}
+
+#[test]
+fn a_solana_bridge_binds_original_identity_pin_revision_cap_and_program() {
+    let record = resolved(1, 1);
+    let retained = retained_generation_fixture(&record);
+    let identity = OriginalIdentity {
+        network: [1; 32],
+        instance: [2; 32],
+        parent_height: 3,
+    };
+    let network = SccpNetworkV1::SolanaTestnet;
+    let pin = sample_pin(&record);
+    let program = [0x91; 32];
+    let args = SolanaBridgeArgsV1 {
+        taira_network_id: identity.network,
+        consensus_instance: identity.instance,
+        network,
+        route_revision: 1,
+        max_wrapped_supply: 100,
+        pin,
+    };
+    let original = SccpRegisterRouteActionV1 {
+        network,
+        revision: 1,
+        initial_committee: pin,
+        max_wrapped_supply: 100,
+        deployment: SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+            program,
+            program_hash: [0x92; 32],
+            bridge: args.address(&program).unwrap(),
+        }),
+    };
+    assert!(deployment(&original, &retained, &identity).is_ok());
+    for variant in 0..11 {
+        let mut changed = original;
+        let mut changed_identity = OriginalIdentity { ..identity };
+        match variant {
+            0 => changed_identity.network[0] ^= 1,
+            1 => changed_identity.instance[0] ^= 1,
+            2 => changed.revision += 1,
+            3 => changed.max_wrapped_supply += 1,
+            4 => changed.max_wrapped_supply += 1 << 64,
+            5 => changed.initial_committee.generation += 1,
+            6 => changed.initial_committee.committee_root[0] ^= 1,
+            7 => changed.initial_committee.start_height += 1,
+            8 => changed.initial_committee.until_ms += 1,
+            n => {
+                let SccpDeploymentV1::Solana(solana) = &mut changed.deployment else {
+                    unreachable!()
+                };
+                if n == 9 {
+                    solana.program[0] ^= 1;
+                } else {
+                    solana.bridge[0] ^= 1;
+                }
+            }
+        }
+        assert!(
+            deployment(&changed, &retained, &changed_identity).is_err(),
             "variant {variant}"
         );
     }

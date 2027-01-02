@@ -2,7 +2,8 @@ import Iroha.Isi.Runtime.ParameterNative
 
 /-! SetParameter for stored custom parameters. Identities with a native rule of their own are written
 out; every other typed identity is checked by `typedOk` against its committed predecessor. A staking
-policy is also checked against the accounts and enrollments that a due slash needs. Identities
+policy is also checked against the accounts and enrollments that a due slash needs, and neither a fee
+nor a staking policy may name the reserve of a private pool. Identities
 that are commands (committee operation, catalog transition, data-space retirement) never reach the
 store and are modelled separately. -/
 
@@ -29,7 +30,9 @@ def checkpointId : String := "runtime_checkpoint_policy_v1"
 def operatorId : String := "sccp_test_network_operator"
 def xmssId : String := "sumeragi_xmss_v1"
 def pqBeaconId : String := "sumeragi_pq_beacon"
+def outboundSeatsId : String := "sccp_outbound_seats_v1"
 def votingId : String := "validator_voting_upgrade_v1"
+def registrarsId : String := "trigger_registration_policy_v1"
 def protectedNamespacesId : String := "gov_protected_namespaces"
 
 /-- Publication is strictly before selection. Read the previous order from the original table,
@@ -53,7 +56,8 @@ def policyIds : List String :=
 /-- Never written by SetParameter. -/
 def reservedIds : List String :=
   ["nexus_runtime_catalog_v1", "nexus_dataspace_retirements_v1", "iroha:validation_fee_policy_registry_v1",
-   "iroha:validation_fee_policy_v1", "iroha:validation_fee_governance_keyset_v1", "iroha:fx_corridor_policies"]
+   "iroha:validation_fee_policy_v1", "iroha:validation_fee_governance_keyset_v1", "sccp_outbound_transfer_limits",
+   "iroha:fx_corridor_policies"]
 
 /-- Commands dispatched to their own handlers, modelled separately. -/
 def commandIds : List String :=
@@ -67,6 +71,12 @@ def isHijiri (id : String) : Bool :=
 a `u64`. -/
 def uploadsFit (cap : Nat) (us : List (AccountId × Nat)) : Bool :=
   us.all fun u => decide (((us.filter (fun x => x.1 == u.1)).map Prod.snd).sum ≤ cap)
+
+/-- The list of accounts that may register triggers, as the trigger instructions read it. -/
+def committedRegistrars (e : Env) (s : State) : Registry.TriggerPolicy.Registrars :=
+  match s.custom registrarsId with
+  | none => .absent
+  | some p => Registry.TriggerPolicy.read (e.registrars p)
 
 def nposGuards (e : Env) (p : Nat) (s : State) : Guards :=
   [((e.npos p).isSome, .malformed), (s.height == 1 || (s.custom nposId).isSome, .closed),
@@ -93,6 +103,9 @@ def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : 
    (customContinuity e s id p, .policy),
    (id != operatorId || (initialGenesis s && s.authenticatedGlobalInput && (s.custom id).isNone), .policy),
    (id != operatorId || (e.operatorAccount p).isSome, .malformed),
+   (id != outboundSeatsId || (s.height == 1 && s.authenticatedGlobalInput && (s.custom id).isNone), .policy),
+   (id != registrarsId || s.height == 1 || (s.custom id).isSome, .policy),
+   (id != registrarsId || Registry.TriggerPolicy.read (e.registrars p) != .unreadable, .malformed),
    (id != candidateId || (!s.callback && (s.custom candidateId).isNone && s.candidate == some (p, a)), .unauthorized),
    (id != childId || !s.childFounded || s.genesisChild == some p, .policy),
    (!policyIds.contains id || e.policyOk id p, .malformed),
@@ -112,6 +125,14 @@ def stakingGuards (e : Env) (id : String) (p : Nat) (w : World State) : Guards :
   [(id != stakingId || initialGenesis w.fam || (e.stakingCustody p).any (fun (d, escrow, sink) =>
       [escrow, sink].all fun a => w.ledger.account a && w.fam.beneficial d a), .policy)]
 
+/-- `refuse_privacy_pool_reserves`, in genesis and later: no fee, refund or slash could leave such an
+account. -/
+def reserveGuards (e : Env) (id : String) (p : Nat) (s : State) : Guards :=
+  [(id != feesId || (e.feeAccounts p).any (fun (sink, vault) =>
+      [sink, vault].all (s.poolReserve · == some false)), .policy),
+   (id != stakingId || (e.stakingCustody p).any (fun (_, escrow, sink) =>
+      [escrow, sink].all (s.poolReserve · == some false)), .policy)]
+
 def settlementId : String := "private_settlement_policy_v1"
 
 /-- The payload that is stored: a private-settlement update carries the executing height. -/
@@ -127,12 +148,14 @@ def withCustom (e : Env) (id : String) (p : Nat) (s : State) : State :=
 def permFor (id : String) : Perm := if isHijiri id then canSetHijiri else canSet
 
 def setCustom (e : Env) (a : AccountId) (id : String) (p : Nat) : Prog State Unit :=
-  update (fun w => admission (permFor id) a w ++ (classGuards e a id p w.fam ++ stakingGuards e id p w) ++
+  update (fun w => admission (permFor id) a w ++ (classGuards e a id p w.fam ++
+      (stakingGuards e id p w ++ reserveGuards e id p w.fam)) ++
       [(e.admits (withCustom e id p w.fam), .policy)])
     (fun w => withCustom e id p w.fam)
 
 theorem setCustom_ok (e a id p) (w w' : World State) : (setCustom e a id p).run w = .ok ((), w') ↔
-    Admitted (permFor id) a w ∧ (∀ g ∈ classGuards e a id p w.fam ++ stakingGuards e id p w, g.1 = true) ∧
+    Admitted (permFor id) a w ∧ (∀ g ∈ classGuards e a id p w.fam ++
+      (stakingGuards e id p w ++ reserveGuards e id p w.fam), g.1 = true) ∧
       e.admits (withCustom e id p w.fam) = true ∧ w' = { w with fam := withCustom e id p w.fam } := by
   rw [setCustom, update_ok]
   simp only [List.forall_mem_append, admission_ok, List.forall_mem_cons, List.not_mem_nil, false_implies,
@@ -191,6 +214,52 @@ theorem setCustom_operator_once {e a p} {w w' : World State}
   obtain ⟨gen, source⟩ := Bool.and_eq_true_iff.mp auth
   exact ⟨gen, source, by simpa using empty, Option.isSome_iff_exists.mp payload⟩
 
+/-- The SCCP seats of the founding voters come with the authenticated Global genesis input, and only
+once. `typedOk` holds the comparison with the founding committee and the proofs of possession. -/
+theorem setCustom_outbound_seats_once {e a p} {w w' : World State}
+    (h : (setCustom e a outboundSeatsId p).run w = .ok ((), w')) :
+    w.fam.height = 1 ∧ w.fam.authenticatedGlobalInput = true ∧
+      w.fam.custom outboundSeatsId = none := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have slot := g (w.fam.height == 1 && w.fam.authenticatedGlobalInput &&
+      (w.fam.custom outboundSeatsId).isNone, .policy) (by simp [classGuards])
+  obtain ⟨auth, empty⟩ := Bool.and_eq_true_iff.mp slot
+  obtain ⟨gen, source⟩ := Bool.and_eq_true_iff.mp auth
+  exact ⟨by simpa using gen, source, by simpa using empty⟩
+
+/-- Genesis installs the trigger registration list. Later only an installed list can be replaced, and the
+new value is always readable. -/
+theorem setCustom_registrars {e a p} {w w' : World State}
+    (h : (setCustom e a registrarsId p).run w = .ok ((), w')) :
+    (w.fam.height = 1 ∨ committedRegistrars e w.fam ≠ .absent) ∧
+      ∃ l, committedRegistrars e w'.fam = .listed l ∧ e.registrars p = some l ∧ l.length ≤ 16 ∧ l.Nodup := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have slot := g (registrarsId != registrarsId || w.fam.height == 1 || (w.fam.custom registrarsId).isSome, .policy)
+    (by simp [classGuards])
+  have payload := g (registrarsId != registrarsId || Registry.TriggerPolicy.read (e.registrars p) != .unreadable,
+    .malformed) (by simp [classGuards])
+  have written : committedRegistrars e (withCustom e registrarsId p w.fam) =
+      Registry.TriggerPolicy.read (e.registrars p) := by
+    simp [committedRegistrars, withCustom, stored, registrarsId, settlementId]
+  constructor
+  · simp only [bne_self_eq_false, Bool.false_or, Bool.or_eq_true, beq_iff_eq, Option.isSome_iff_exists] at slot
+    rcases slot with first | ⟨old, found⟩
+    · exact Or.inl first
+    · exact Or.inr (by simpa [committedRegistrars, found] using Registry.TriggerPolicy.read_ne_absent _)
+  · simp only [bne_self_eq_false, Bool.false_or, bne_iff_ne, ne_eq] at payload
+    rw [written]
+    cases hr : Registry.TriggerPolicy.read (e.registrars p) with
+    | absent => exact absurd hr (Registry.TriggerPolicy.read_ne_absent _)
+    | unreadable => exact absurd hr payload
+    | listed l => exact ⟨l, rfl, Registry.TriggerPolicy.read_listed.1 hr⟩
+
+/-- Every other custom parameter leaves the list as it was. -/
+theorem setCustom_registrars_other {e a id p} {w w' : World State} (other : id ≠ registrarsId)
+    (h : (setCustom e a id p).run w = .ok ((), w')) :
+    committedRegistrars e w'.fam = committedRegistrars e w.fam := by
+  obtain ⟨_, _, _, rfl⟩ := (setCustom_ok ..).1 h
+  simp [committedRegistrars, withCustom, put_ne (fun q => other q.symm)]
+
 /-- After initial genesis a stored staking policy names a registered escrow and slash sink, each with
 an active enrollment of the staking asset. -/
 theorem setCustom_staking_custody {e a p} {w w' : World State} (later : initialGenesis w.fam = false)
@@ -198,11 +267,34 @@ theorem setCustom_staking_custody {e a p} {w w' : World State} (later : initialG
     ∃ d escrow sink, e.stakingCustody p = some (d, escrow, sink) ∧
       ∀ x ∈ [escrow, sink], w.ledger.account x = true ∧ w.fam.beneficial d x = true := by
   have g := ((setCustom_ok ..).1 h).2.1
-  have named := g _ (List.mem_append_right _ (List.mem_singleton.2 rfl))
+  have named := g _ (List.mem_append_right _ (List.mem_append_left _ (List.mem_singleton.2 rfl)))
   simp only [bne_self_eq_false, later, Bool.false_or, Option.any_eq_true] at named
   obtain ⟨⟨d, escrow, sink⟩, he, all⟩ := named
   refine ⟨d, escrow, sink, he, fun x hx => ?_⟩
   simpa using List.all_eq_true.1 all x hx
+
+/-- No stored fee or staking policy names the reserve of a private pool, not even in genesis. -/
+theorem setCustom_pool_reserves {e a id p} {w w' : World State}
+    (h : (setCustom e a id p).run w = .ok ((), w')) :
+    (id = feesId → ∃ sink vault, e.feeAccounts p = some (sink, vault) ∧
+      w.fam.poolReserve sink = some false ∧ w.fam.poolReserve vault = some false) ∧
+    (id = stakingId → ∃ d escrow sink, e.stakingCustody p = some (d, escrow, sink) ∧
+      w.fam.poolReserve escrow = some false ∧ w.fam.poolReserve sink = some false) := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have named := fun q (m : q ∈ reserveGuards e id p w.fam) =>
+    g q (List.mem_append_right _ (List.mem_append_right _ m))
+  simp only [reserveGuards, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+    and_true] at named
+  obtain ⟨fees, staking⟩ := named
+  constructor
+  · rintro rfl
+    simp only [bne_self_eq_false, Bool.false_or, Option.any_eq_true] at fees
+    obtain ⟨⟨sink, vault⟩, he, free⟩ := fees
+    exact ⟨sink, vault, he, by simpa using free⟩
+  · rintro rfl
+    simp only [bne_self_eq_false, Bool.false_or, Option.any_eq_true] at staking
+    obtain ⟨⟨d, escrow, sink⟩, he, free⟩ := staking
+    exact ⟨d, escrow, sink, he, by simpa using free⟩
 
 /-- Against a qualified service, the ballot, lifecycle and clock policies retain their
 effective values and the fast-pause hold covers the entire qualified service time. -/

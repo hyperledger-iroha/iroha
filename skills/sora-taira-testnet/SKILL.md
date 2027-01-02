@@ -202,6 +202,8 @@ differs, stop and verify it through an independent operator channel.
 The signed endpoint user selects the effective account via `sudo -n`.
 Use `root` for the four validator units and a separate unprivileged service
 account for nginx. Reserve `ubuntu` for SSH login.
+Two older networks run on the same host. Do not touch them. The units of this
+network are `taira-kusd-validator-*`, and its folders start with `/data/taira-kusd`.
 
 Build the same-revision release CLI and admit the signed local inputs and
 all five roles from the Linux controller before mutation.
@@ -209,11 +211,11 @@ all five roles from the Linux controller before mutation.
 ```bash
 cargo build --locked --profile release -p iroha_cli --bin iroha
 target/release/iroha taira public-reset preflight \
-  --inventory /private/runtime/taira-public-reset/inventory.json \
-  --authorization /private/runtime/taira-public-reset/authorization.json \
-  --trusted-public-key /private/runtime/taira-public-reset/trusted-public-key.json \
-  --ssh-identity /private/runtime/taira-public-reset/id_ed25519 \
-  --known-hosts /private/runtime/taira-public-reset/known_hosts
+  --inventory /data/taira-kusd/private/runtime/taira-public-reset/inventory.json \
+  --authorization /data/taira-kusd/private/runtime/taira-public-reset/authorization.json \
+  --trusted-public-key /data/taira-kusd/private/runtime/taira-public-reset/authority/trusted-public-key.json \
+  --ssh-identity /data/taira-kusd/private/runtime/taira-public-reset/authority/id_ed25519 \
+  --known-hosts /data/taira-kusd/private/runtime/taira-public-reset/authority/known_hosts
 ```
 
 `iroha taira public-reset preflight` and `iroha taira public-reset apply` are

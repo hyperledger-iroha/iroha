@@ -51,10 +51,12 @@ use std::{
 use iroha_config::parameters::{
     actual::{
         SccpLightClientKeeper, SccpLightClientKeeperEndpoints, SccpSecretHeader,
-        compiled_http_endpoints, parse_sccp_http_endpoint, parse_sccp_secret_header_name,
+        compiled_http_endpoints, is_loopback_host, parse_sccp_http_endpoint,
+        parse_sccp_secret_header_name,
     },
     defaults,
 };
+use iroha_data_model::bridge::SccpNetworkV1;
 use reqwest::{
     Url,
     header::{HeaderName, HeaderValue},
@@ -82,18 +84,43 @@ pub enum HttpEndpointKind {
     EthereumBeacon,
     /// BNB Smart Chain JSON-RPC.
     Bsc,
-    /// Solana JSON-RPC.
-    Solana,
+    /// Solana testnet JSON-RPC.
+    SolanaTestnet,
+    /// Ethereum Sepolia execution-layer JSON-RPC.
+    EthereumSepoliaExecution,
+    /// Ethereum Sepolia beacon API (light-client routes).
+    EthereumSepoliaBeacon,
 }
 
 impl HttpEndpointKind {
     /// Every HTTP endpoint list.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::EthereumExecution,
         Self::EthereumBeacon,
         Self::Bsc,
-        Self::Solana,
+        Self::SolanaTestnet,
+        Self::EthereumSepoliaExecution,
+        Self::EthereumSepoliaBeacon,
     ];
+
+    /// The JSON-RPC list of an EVM network.
+    pub const fn evm(network: SccpNetworkV1) -> Option<Self> {
+        match network {
+            SccpNetworkV1::EthereumMainnet => Some(Self::EthereumExecution),
+            SccpNetworkV1::EthereumSepolia => Some(Self::EthereumSepoliaExecution),
+            SccpNetworkV1::BscMainnet => Some(Self::Bsc),
+            _ => None,
+        }
+    }
+
+    /// The beacon API list of an Ethereum network.
+    pub const fn beacon(network: SccpNetworkV1) -> Option<Self> {
+        match network {
+            SccpNetworkV1::EthereumMainnet => Some(Self::EthereumBeacon),
+            SccpNetworkV1::EthereumSepolia => Some(Self::EthereumSepoliaBeacon),
+            _ => None,
+        }
+    }
 
     /// Configuration key of the list.
     pub const fn as_str(self) -> &'static str {
@@ -101,7 +128,9 @@ impl HttpEndpointKind {
             Self::EthereumExecution => "ethereum_execution",
             Self::EthereumBeacon => "ethereum_beacon",
             Self::Bsc => "bsc",
-            Self::Solana => "solana",
+            Self::SolanaTestnet => "solana_testnet",
+            Self::EthereumSepoliaExecution => "ethereum_sepolia_execution",
+            Self::EthereumSepoliaBeacon => "ethereum_sepolia_beacon",
         }
     }
 
@@ -111,7 +140,9 @@ impl HttpEndpointKind {
             Self::EthereumExecution => defaults::sccp::endpoints::ETHEREUM_EXECUTION,
             Self::EthereumBeacon => defaults::sccp::endpoints::ETHEREUM_BEACON,
             Self::Bsc => defaults::sccp::endpoints::BSC,
-            Self::Solana => defaults::sccp::endpoints::SOLANA,
+            Self::SolanaTestnet => defaults::sccp::endpoints::SOLANA_TESTNET,
+            Self::EthereumSepoliaExecution => defaults::sccp::endpoints::ETHEREUM_SEPOLIA_EXECUTION,
+            Self::EthereumSepoliaBeacon => defaults::sccp::endpoints::ETHEREUM_SEPOLIA_BEACON,
         }
     }
 
@@ -121,7 +152,9 @@ impl HttpEndpointKind {
             Self::EthereumExecution => &endpoints.ethereum_execution,
             Self::EthereumBeacon => &endpoints.ethereum_beacon,
             Self::Bsc => &endpoints.bsc,
-            Self::Solana => &endpoints.solana,
+            Self::SolanaTestnet => &endpoints.solana_testnet,
+            Self::EthereumSepoliaExecution => &endpoints.ethereum_sepolia_execution,
+            Self::EthereumSepoliaBeacon => &endpoints.ethereum_sepolia_beacon,
         }
     }
 }
@@ -415,6 +448,12 @@ impl Endpoint {
     /// must not be logged; use [`Self::origin`].
     pub fn url(&self) -> &Url {
         &self.url
+    }
+
+    /// Whether the endpoint runs on this machine.
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.url)
     }
 
     /// `scheme://host[:port]`, safe to log.
@@ -1033,9 +1072,34 @@ mod tests {
         }
         assert_eq!(
             HttpEndpointKind::ALL.map(HttpEndpointKind::as_str),
-            ["ethereum_execution", "ethereum_beacon", "bsc", "solana"],
-            "the HTTP endpoint kinds are execution, beacon, BSC and Solana"
+            [
+                "ethereum_execution",
+                "ethereum_beacon",
+                "bsc",
+                "solana_testnet",
+                "ethereum_sepolia_execution",
+                "ethereum_sepolia_beacon"
+            ],
+            "the HTTP endpoint kinds are execution and beacon per Ethereum chain, BSC and Solana"
         );
+        for (network, evm, beacon) in [
+            (
+                SccpNetworkV1::EthereumMainnet,
+                Some(HttpEndpointKind::EthereumExecution),
+                Some(HttpEndpointKind::EthereumBeacon),
+            ),
+            (
+                SccpNetworkV1::EthereumSepolia,
+                Some(HttpEndpointKind::EthereumSepoliaExecution),
+                Some(HttpEndpointKind::EthereumSepoliaBeacon),
+            ),
+            (SccpNetworkV1::BscMainnet, Some(HttpEndpointKind::Bsc), None),
+            (SccpNetworkV1::TonTestnet, None, None),
+            (SccpNetworkV1::SolanaTestnet, None, None),
+        ] {
+            assert_eq!(HttpEndpointKind::evm(network), evm);
+            assert_eq!(HttpEndpointKind::beacon(network), beacon);
+        }
         let keeper = SccpLightClientKeeper::default();
         let from_config =
             EndpointSet::from_keeper_config(&keeper, HttpEndpointKind::Bsc).expect("defaults");

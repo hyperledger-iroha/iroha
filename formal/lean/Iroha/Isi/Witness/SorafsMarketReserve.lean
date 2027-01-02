@@ -63,6 +63,7 @@ def state0 : State where
   stake := []
   committed := [(5, 50)]
   creditHash := fun _ => 77
+  poolReserve := fun _ => some false
 
 def ledger : Ledger where
   spec := fun d => if d = xor then some ⟨none⟩ else none
@@ -86,6 +87,16 @@ theorem setPolicy_succeeds : (SetPolicy.exec (blk 10 t0) gov policy).succeeds wo
   decide +kernel
 
 witness "iroha.instruction.v1::sorafs::SetSorafsReservePolicy" := setPolicy_succeeds
+
+/-- The reserve of a private pool is refused as custody and as treasury, and so is any policy while
+the retained reserves are unreadable. -/
+theorem setPolicy_pool_reserve_refused :
+    let accepts := fun (pools : AccountId → Option Bool) =>
+      (SetPolicy.exec (blk 10 t0) gov policy).succeeds
+        { world0 with fam := { state0 with poolReserve := pools } }
+    accepts (fun a => some (a == custody)) = false ∧ accepts (fun a => some (a == treasury)) = false ∧
+      accepts (fun _ => none) = false ∧ accepts (fun a => some (a == owner)) = true := by
+  decide +kernel
 
 def world1 : World State := adv (SetPolicy.exec (blk 10 t0) gov policy) world0
 

@@ -606,10 +606,13 @@ function gasMeasurements() {
 
 /** A Markdown table of the recorded gas used, one row per operation and hardfork. */
 function gasReport() {
-  const lines = ["| Operation | Hardfork | ETH (chain 1) | BSC (chain 56) |", "|---|---|---|---|"];
+  const columns = Object.values(model.PROFILES);
+  const heads = columns.map((profile) => `${profile.name} (chain ${profile.chainId})`);
+  const lines = [`| Operation | Hardfork | ${heads.join(" | ")} |`, `|${"---|".repeat(2 + heads.length)}`];
   for (const [hardfork, rows] of Object.entries(gasMeasurements())) {
     for (const [label, profiles] of Object.entries(rows)) {
-      lines.push(`| ${label} | ${hardfork} | ${profiles.ethereum?.gasUsed ?? "-"} | ${profiles.bsc?.gasUsed ?? "-"} |`);
+      const used = columns.map((profile) => profiles[profile.name]?.gasUsed ?? "-");
+      lines.push(`| ${label} | ${hardfork} | ${used.join(" | ")} |`);
     }
   }
   return lines.join("\n");

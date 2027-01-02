@@ -41,7 +41,7 @@ def captured (s : State) (minting : Bool) (id : Nat) (q : UInt32) (prior : List 
 theorem mint_capture {a id q w v} (h : (Mint.exec a id q).run w = .ok ((),v)) (prior origin) :
     ∃ e, proposed w.fam true id q = .ok e ∧ captured w.fam true id q prior origin =
       .ok (prior ++ [⟨prior.length,id,origin,e.c10,.update e.row {e.row with repeats := some e.count}⟩]) := by
-  obtain ⟨_,e,he,_⟩ := (Mint.ok_iff ..).1 h
+  obtain ⟨_,_,e,he,_⟩ := (Mint.ok_iff ..).1 h
   exact ⟨e,he,by simp [captured,he,sequence,Bind.bind,Except.bind,Pure.pure,Except.pure]⟩
 
 theorem depleted_capture {a id q w v e} (h : (Burn.exec a id q).run w = .ok ((),v))

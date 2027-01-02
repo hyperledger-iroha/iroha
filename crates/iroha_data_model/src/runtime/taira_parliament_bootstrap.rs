@@ -3,8 +3,9 @@
 //!
 //! The plan names the exact change set, which Core recomputes from committed State with the
 //! release catalog, and the one runtime proposer the activated certificate stands in for. The
-//! 2536 authorization also pins the installed predecessor, notice and proposer. Core checks
-//! the roster, exact change set, expiry and once-only scheduling.
+//! 2536 authorization also pins the installed predecessor, notice and proposer. A later network
+//! on the Taira chain uses the operator its signed genesis fixed. Core checks that operator, the
+//! roster, exact change set, expiry and once-only scheduling.
 
 use iroha_crypto::{Hash, PublicKey, Signature};
 use iroha_model_base::chain::ChainId;
@@ -14,10 +15,13 @@ use crate::{
     NetworkId,
     account::AccountId,
     governance::anonymous_ballot::{
+        GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
         TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
         TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
     },
 };
+
+const TAIRA_CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 
 // These commitments name only the 2536 Parliament bootstrap. Other certified
 // transitions keep their own deployment checks.
@@ -42,8 +46,7 @@ const TAIRA_2536_NOTICE: RuntimeNoticeV1 = RuntimeNoticeV1 {
 /// Exact network covered by the 2536 Parliament decision.
 #[must_use]
 pub fn is_taira_2536_parliament_deployment(chain: &ChainId, network: NetworkId) -> bool {
-    chain.as_str() == "fc56984b-2be7-431d-840e-21514d1883f0"
-        && network.as_bytes() == &TAIRA_2536_NETWORK
+    chain.as_str() == TAIRA_CHAIN && network.as_bytes() == &TAIRA_2536_NETWORK
 }
 
 /// Sole supported certificate version.
@@ -96,7 +99,7 @@ pub struct TairaParliamentBootstrapPlanV1 {
     pub committee: [PublicKey; TAIRA_PARLIAMENT_BOOTSTRAP_COMMITTEE_SIZE_V1],
     /// Last block timestamp, in Unix milliseconds, that may schedule this plan.
     pub expires_at_unix_ms: u64,
-    /// SHA-256 of the owner decision for this deployment.
+    /// SHA-256 of the owner decision or the operator rule for this deployment.
     pub authorization_digest: [u8; 32],
     /// Digest of the reviewed release artifact evidence.
     pub release_digest: [u8; 32],
@@ -167,8 +170,8 @@ impl TairaParliamentBootstrapPlanV1 {
     ///
     /// # Errors
     /// Rejects another version or owner authorization, an inconsistent change set, a zero
-    /// notice, missing commitments or repeated keys. The roster, exact catalog equality,
-    /// expiry and once-only scheduling belong to Core.
+    /// notice, missing commitments or repeated keys. The genesis operator, roster, exact catalog
+    /// equality, expiry and once-only scheduling belong to Core.
     pub fn validate(&self) -> Result<(), TairaParliamentBootstrapErrorV1> {
         use TairaParliamentBootstrapErrorV1::Shape;
         if self.version != TAIRA_PARLIAMENT_BOOTSTRAP_VERSION_V1 {
@@ -179,6 +182,12 @@ impl TairaParliamentBootstrapPlanV1 {
             let proposer = Sha256::digest(self.runtime_proposer.id_bytes().as_bytes());
             if !self.matches_2536_decision(proposer.into()) {
                 return Err(Shape("plan differs from the Taira 2536 owner decision"));
+            }
+        } else if self.authorization_digest
+            == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+        {
+            if self.chain_id.as_str() != TAIRA_CHAIN {
+                return Err(Shape("the operator rule is for the Taira chain only"));
             }
         } else if self.authorization_digest != TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 {
             return Err(Shape(

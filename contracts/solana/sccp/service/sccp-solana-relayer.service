@@ -1,0 +1,45 @@
+[Unit]
+Description=Relayer of the SCCP bridge between Taira and Solana testnet
+After=network-online.target
+Wants=network-online.target
+# It must come back however long an outage lasts: the bridge ends for good after 14 days without it.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=sccp-solana-relayer
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/sccp-solana-relayer
+# Fee money on Solana, and an account on Taira that may read certified originals. Neither has any power over the bridge.
+LoadCredential=solana.json:/etc/sccp-solana-relayer/solana.json
+LoadCredential=relayer.toml:/etc/sccp-solana-relayer/relayer.toml
+# The address of an RPC can hold a key. All three files belong to root with mode 0600.
+LoadCredential=settings.json:/etc/sccp-solana-relayer/settings.json
+ExecStart=/usr/bin/env node /opt/sccp-solana-relayer/relayer.mjs ${CREDENTIALS_DIRECTORY}/settings.json
+Restart=on-failure
+RestartSec=30s
+RestartSteps=6
+RestartMaxDelaySec=10min
+# A step that has been signed is finished and noted before the relayer leaves.
+TimeoutStopSec=180s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+MemoryMax=1G
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

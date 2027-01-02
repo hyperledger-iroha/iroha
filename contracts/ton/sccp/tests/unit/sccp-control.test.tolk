@@ -309,7 +309,7 @@ fun setupEnvOfRevision(revision: int): Env {
         revision,
         4,
         TEST_MAX_SUPPLY,
-        sccpMinterFloor() + grams("10"),
+        sccpMinterFloor(0) + grams("10"),
     );
 }
 
@@ -321,7 +321,7 @@ fun setupTestnetEnvOfRevision(revision: int): Env {
         revision,
         4,
         TEST_MAX_SUPPLY,
-        sccpMinterFloor() + grams("10"),
+        sccpMinterFloor(0) + grams("10"),
     );
 }
 
@@ -2046,7 +2046,7 @@ get fun `test every shared fast pause control leaf expiry clamp and stale nonce`
                 committee.keys,
             ),
             deployer.address,
-            sccpMinterFloor() + grams("10"),
+            sccpMinterFloor(0) + grams("10"),
         );
         val env: Env = {
             minter,

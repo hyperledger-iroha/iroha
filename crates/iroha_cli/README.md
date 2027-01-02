@@ -425,9 +425,9 @@ all non-rate settings remain unchanged. Validate the result with the exact insta
 daemon's `--check-config --json` before installing it and restarting validators; running
 Torii buckets do not reload from disk. An output hash does not establish release qualification.
 `scripts/taira_validator_unit.py --role taira-validator-1 --amend-unit
-/etc/systemd/system/iroha3d-taira-validator-1.service --rate-config-receipt
+/etc/systemd/system/taira-kusd-validator-1.service --rate-config-receipt
 /private/runtime/native-rate-receipt.json --output
-/private/runtime/next/iroha3d-taira-validator-1.service` prepares the matching public
+/private/runtime/next/taira-kusd-validator-1.service` prepares the matching public
 unit by replacing only its old config fingerprint. It verifies the native receipt's
 source binding and fresh output metadata without reading config or signer bodies.
 The config path and full launcher stay unchanged; installation and restart remain

@@ -58,7 +58,7 @@ class ContinuitySignerCustodyTests(unittest.TestCase):
         fields = retry._continuity_unit_sources(raw, role, UNIT_RENDERER)
         self.assertEqual(fields["runtime_key"], "/private/runtime.key")
         self.assertIsNone(fields["global_beacon_credential"])
-        self.assertEqual(fields["cmd"][2], f"/srv/taira/{role}/current/config/config.toml")
+        self.assertEqual(fields["cmd"][2], f"/data/taira-kusd/srv/taira/{role}/current/config/config.toml")
         for altered in (
             UNIT_RENDERER["render"](role, "/private/runtime.key", "/private/beacon.norito").encode(),
             UNIT_RENDERER["render"](role, "/private/runtime.key", config_file="beacon.toml").encode(),
@@ -88,17 +88,21 @@ class ContinuitySignerCustodyTests(unittest.TestCase):
                 setattr(info, field, original)
 
 
+# The native program's own test prepared_unit_paths_bind_four_distinct_beacon_seats
+# (taira_public_reset_beacon.rs) demands the same values, so neither side can move a path alone.
+NATIVE_BEACON_INPUTS, NATIVE_BEACON_ACTIVATION = (json.loads(
+    (SCRIPT.parent / "tests/fixtures/taira_beacon_inputs_v1.json").read_bytes())[name]
+    for name in ("inputs", "activation"))
+NATIVE_BEACON_ROOT = Path(NATIVE_BEACON_INPUTS["final_units"][0]["credential_path"]).parents[2]
+
+
 def beacon_input_fixture(draft):
-    return {
-        "schema": "iroha.taira.public-reset.beacon-inputs.v1",
-        "authorization_nonce": draft["authorization_nonce"],
-        "request": {"native_public_request": "opaque to Python"},
-        "final_units": [{
-            "validator": row["slug"], "signer_index": seat,
-            "credential_path": f"/var/lib/taira/.public-reset-control-v1/beacon/{draft['authorization_nonce']}/ceremony/seat-{seat}/iroha-global-beacon-partial-signer-v1.norito",
-            "config_file": "beacon.toml",
-        } for row, seat in zip(draft["validators"], [3, 1, 4, 2])],
-    }
+    """The native sample for this draft, with the seats in another order than the validators."""
+    value = copy.deepcopy(NATIVE_BEACON_INPUTS)
+    value["authorization_nonce"] = draft["authorization_nonce"]
+    value["final_units"] = [dict(value["final_units"][seat - 1], validator=row["slug"])
+                            for row, seat in zip(draft["validators"], [3, 1, 4, 2])]
+    return value
 
 
 
@@ -131,7 +135,7 @@ def complete_previous_fixture(value=None):
         row.setdefault("service_root","/srv/taira/"+role)
         row.setdefault("state_root","/var/lib/taira/"+role)
         row.setdefault("reset_guard","/var/lib/taira/"+role+"/.reset-guard")
-        row.setdefault("systemd_unit","iroha3d-"+role+".service")
+        row.setdefault("systemd_unit",role.replace("taira-","taira-kusd-",1)+".service")
         row.setdefault("systemd_unit_sha256","d"*64)
         row.setdefault("initial_state",{"kind":"vacant"})
         row.update(node_fingerprint="node-stale",build_fingerprint="build-stale",config_fingerprint="config-stale")
@@ -1006,7 +1010,7 @@ class RetryTests(unittest.TestCase):
                 calls.append(argv)
                 self.assertNotIn("doctor", argv)
                 if directory.name == "readiness":
-                    self.assertEqual(argv[-1], "https://reset.sorafs.taira.sora.org/readyz")
+                    self.assertEqual(argv[-1], "https://taira.sora.org:9445/readyz")
                     self.assertIn("Accept: text/plain", argv)
                     (directory / "stdout").write_bytes(
                         b"503" if variant == "not-ready" else b"200")
@@ -1466,7 +1470,7 @@ class BeaconArgumentTests(unittest.TestCase):
         self.arguments = {"--validator-unit": []}
         for index in range(1, 5):
             role = f"taira-validator-{index}"
-            path = self.root / ("iroha3d-" + role + ".service")
+            path = self.root / (role.replace("taira-", "taira-kusd-", 1) + ".service")
             raw = UNIT_RENDERER["render"](role, f"/unread/{index}.key").encode()
             path.write_bytes(raw)
             path.chmod(0o644)
@@ -1525,6 +1529,16 @@ class BeaconArgumentTests(unittest.TestCase):
             lambda v: v["final_units"][0].update(signer_index=v["final_units"][1]["signer_index"]),
             lambda v: v["final_units"][0].update(validator="taira-validator-2"),
             lambda v: v["final_units"][0].update(credential_path="/foreign/credential"),
+            lambda v: v["final_units"][0].update(credential_path=v["final_units"][1]["credential_path"]),
+            lambda v: v["final_units"][0].update(credential_path=str(
+                NATIVE_BEACON_ROOT.with_name("1" * 32) / "ceremony/seat-3/iroha-global-beacon-partial-signer-v1.norito")),
+            lambda v: v["request"].pop("dkg_session"),
+            lambda v: v["request"]["dkg_session"].update(network_id="hash:" + "0" * 64 + "#0000"),
+            lambda v: v["request"]["dkg_session"].update(network_id=NATIVE_BEACON_ROOT.name),
+            lambda v: v["request"]["dkg_session"].update(attempt_id=[0] * 32),
+            lambda v: v["request"]["dkg_session"].update(attempt_id=[256] * 32),
+            lambda v: v["request"]["dkg_session"]["attempt_id"].pop(),
+            lambda v: v["request"]["dkg_session"]["session_id"].pop(),
             lambda v: v["final_units"][0].update(config_file="../config.toml"),
         ]
         for change in mutations:
@@ -1567,13 +1581,13 @@ class BeaconCompletionTests(unittest.TestCase):
         self.before = {"inventory_sha256": "a" * 64, "nodes": []}
         self.frontier = {"inventory_sha256": "a" * 64, "authorization_sha256": "b" * 64}
         self.inventory = {"authorization_nonce": "1" * 32, "validators": [], "validator_clients": [],
-                          "beacon_bootstrap": {"request": {"dkg_session": {"session_id": [7] * 32}}, "final_units": []}}
+                          "beacon_bootstrap": {"request": copy.deepcopy(NATIVE_BEACON_INPUTS["request"]), "final_units": []}}
         self.markers = {}
         for index in range(1, 5):
             role = f"taira-validator-{index}"
-            unit = f"iroha3d-{role}.service"
-            original = f"/srv/taira/{role}/releases/commit/config/config.toml"
-            argv = [f"/srv/taira/{role}/current/bin/iroha3d_taira", "--config", f"/srv/taira/{role}/current/config/config.toml", "--sora"]
+            unit = role.replace("taira-", "taira-kusd-", 1) + ".service"
+            original = f"/data/taira-kusd/srv/taira/{role}/releases/commit/config/config.toml"
+            argv = [f"/data/taira-kusd/srv/taira/{role}/current/bin/iroha3d_taira", "--config", f"/data/taira-kusd/srv/taira/{role}/current/config/config.toml", "--sora"]
             self.inventory["validators"].append({"slug": role, "systemd_unit": unit,
                 "artifacts": [{"role": "config", "remote_path": original, "sha256": "c" * 64}]})
             self.inventory["validator_clients"].append({"slug": role, "peer_id": f"peer-{index}"})
@@ -1583,9 +1597,7 @@ class BeaconCompletionTests(unittest.TestCase):
                 "signer_fd": 198, "node_fingerprint": f"node-{index}",
                 "binding": {"config_path": original, "config_sha256": "c" * 64,
                             "config_files": [{"path": original, "sha256": "c" * 64}], "argv": argv}})
-            self.markers[role] = {"schema": "iroha.taira.public-reset.beacon-provider-active.v1",
-                "authorization_sha256": "b" * 64, "bundle_sha256": "f" * 64,
-                "validator": role, "session_id": [7] * 32, "config_sha256": "9" * 64, "unit_sha256": "d" * 64}
+            self.markers[role] = dict(NATIVE_BEACON_ACTIVATION, validator=role)
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.completed = self.stack.enter_context(mock.patch.object(retry, "completed_attempt", return_value={"inventory": self.inventory}))
@@ -1594,7 +1606,7 @@ class BeaconCompletionTests(unittest.TestCase):
             self.reads.append(str(path))
             if Path(path).name == "apply-started.json":
                 return json.dumps(self.frontier).encode()
-            self.assertEqual(Path(path).parent, Path("/var/lib/taira/.public-reset-control-v1/beacon") / ("1" * 32))
+            self.assertEqual(Path(path).parent, NATIVE_BEACON_ROOT)
             role = Path(path).name.removesuffix(".active.json")
             return json.dumps(self.markers[role]).encode()
         self.stack.enter_context(mock.patch.object(retry, "public_record", side_effect=public_read))
@@ -1621,7 +1633,9 @@ class BeaconCompletionTests(unittest.TestCase):
         self.assertEqual(self.reads, [])
 
     def test_projection_rejects_foreign_authorization_session_unit_bundle_and_inventory(self):
-        for field, value in (("authorization_sha256", "0" * 64), ("session_id", [8] * 32),
+        session = NATIVE_BEACON_INPUTS["request"]["dkg_session"]["session_id"]
+        for field, value in (("authorization_sha256", "0" * 64), ("session_id", "08" * 32),
+                             ("session_id", session), ("session_id", bytes(session).hex()),
                              ("unit_sha256", "0" * 64), ("bundle_sha256", "0" * 64),
                              ("validator", "foreign"), ("config_sha256", "invalid")):
             with self.subTest(field=field):
@@ -1741,6 +1755,24 @@ class CoreScopeTests(unittest.TestCase):
             with self.subTest(field=field, wrong=wrong), self.assertRaises(retry._retire_RebindError):
                 retry._retire_validate_terminal(inventory, dict(value, **{field: wrong}), expected_commit="a" * 40, expected_deployment="core")
 
+    def test_rollback_from_before_the_end_of_reset_needs_a_caller_that_checks_every_seat(self):
+        for scope in ("core_testnet", "full_inrou"):
+            steps = retry.qualification_steps(scope)
+            inventory = {"qualification_scope": scope, "revision": {"commit": "a" * 40}, "deployment_id": "x"}
+            for step, count in [(step, count) for step in range(len(steps)) for count in range(5)]:
+                value = {"qualification_scope": scope, "deployment_id": "x", "status": "rolled_back", "phase": "rolled_back",
+                         "next_step": step, "touched_validators": list(retry.RETIRE_SLUGS[:count]), "edge_touched": False,
+                         "edge_rollback_complete": False, "rollback_next_validator": count, "rollback_failures": [],
+                         "recovery_intent": None}
+                late = count == 4 and steps.index("reset") < step < len(steps) - 2
+                early = steps[step] == "stage" or steps[step] == "preflight" and count == 0 or (
+                    steps[step] in ("stop", "install", "reset") and count == 4)
+                for any_step, accepted in ((False, late), (True, late or early)):
+                    with self.subTest(scope=scope, step=steps[step], count=count, any_step=any_step), (
+                            contextlib.nullcontext() if accepted else self.assertRaises(retry._retire_RebindError)):
+                        retry._retire_validate_terminal(inventory, value, expected_commit="a" * 40,
+                                                        expected_deployment="x", any_step=any_step)
+
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -1768,7 +1800,7 @@ class WorkflowTests(unittest.TestCase):
             self.inventory["validators"].append(
                 {
                     "slug": f"taira-validator-{index}",
-                    "systemd_unit": f"iroha3d-taira-validator-{index}.service",
+                    "systemd_unit": f"taira-kusd-validator-{index}.service",
                     "systemd_unit_sha256": "d" * 64,
                     "artifacts": [
                         {

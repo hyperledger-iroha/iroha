@@ -90,6 +90,46 @@ fn commissioning_keeps_peer_trust_time_and_streaming_work_behind_torii() {
 }
 
 #[test]
+fn sccp_shares_reach_the_worker_only_from_their_direct_sender() {
+    use iroha_core::sumeragi::finality::outbound::service::MAX_PACKET_BYTES;
+    use iroha_model_base::peer::Peer;
+    use iroha_p2p::peer::message::PeerMessage;
+
+    let bytes = Arc::new(vec![1, 2, 3]);
+    let message = NetworkMessage::SccpShare(Arc::clone(&bytes));
+    assert_eq!(message.admission_class(), TransportAdmissionClass::Low);
+    assert!(Shared::low_priority(&message));
+    assert!(!accepts_message(false, false, true, &message));
+    assert!(accepts_message(true, false, false, &message));
+    let peer = |seed| {
+        let key =
+            iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::MlDsa)
+                .unwrap();
+        Peer::new("127.0.0.1:2000".parse().unwrap(), key.public_key().clone())
+    };
+    let (direct, other) = (peer(1), peer(2));
+    let guard = || {
+        PeerMessage::new(direct.clone(), message.clone(), bytes.len())
+            .into_parts()
+            .4
+    };
+    let inbox = iroha_core::sumeragi::finality::outbound::service::Sender::default();
+    super::relay_share(&inbox, other.id(), Arc::clone(&bytes), guard());
+    for length in [0, MAX_PACKET_BYTES + 1] {
+        super::relay_share(&inbox, direct.id(), Arc::new(vec![0; length]), guard());
+    }
+    assert_eq!(
+        (inbox.waiting(other.id()), inbox.waiting(direct.id())),
+        (0, 0)
+    );
+    super::relay_share(&inbox, direct.id(), Arc::clone(&bytes), guard());
+    assert_eq!(
+        (inbox.waiting(other.id()), inbox.waiting(direct.id())),
+        (0, 1)
+    );
+}
+
+#[test]
 fn pq_beacon_only_accepts_direct_bounded_packets_when_enabled() {
     use iroha_core::sumeragi::pq_beacon::live;
     use iroha_model_base::peer::Peer;

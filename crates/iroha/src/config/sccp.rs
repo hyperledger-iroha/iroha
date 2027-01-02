@@ -76,15 +76,21 @@ pub struct SccpClientEndpointsUser {
     /// BNB Smart Chain JSON-RPC URLs.
     #[config(default)]
     pub bsc: Vec<String>,
-    /// Solana JSON-RPC URLs.
-    #[config(default)]
-    pub solana: Vec<String>,
     /// TON liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`.
     #[config(default)]
     pub ton_liteservers: Vec<String>,
     /// TON testnet endpoints as `<ipv4>:<port>:<base64 Ed25519 public key>`.
     #[config(default)]
     pub ton_testnet_liteservers: Vec<String>,
+    /// Solana testnet JSON-RPC URLs.
+    #[config(default)]
+    pub solana_testnet: Vec<String>,
+    /// Ethereum Sepolia execution-layer JSON-RPC URLs.
+    #[config(default)]
+    pub ethereum_sepolia_execution: Vec<String>,
+    /// Ethereum Sepolia beacon API URLs.
+    #[config(default)]
+    pub ethereum_sepolia_beacon: Vec<String>,
 }
 
 /// `[sccp.fee_caps]`: the most one EIP-1559 transaction may charge its payer, in wei. Fees
@@ -138,7 +144,7 @@ pub struct SccpPinnedDeploymentEntry {
     /// Taira `NetworkId` the deployment belongs to.
     pub network_id: NetworkId,
     /// External profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `ton-testnet-kusd`, `solana-mainnet`).
+    /// `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).
     pub network: String,
     /// Route revision (at least 1).
     pub revision: u32,
@@ -160,15 +166,15 @@ pub struct SccpPinnedDeploymentEntry {
     /// TON: consumption bucket code.
     #[norito(default)]
     pub bucket_code: Option<SccpTonCodeEntry>,
-    /// Solana: address of the program, in Base58.
+    /// Solana: address of the bridge program, in base58.
     #[norito(default)]
     pub program: Option<String>,
-    /// Solana: address of the route account, in Base58.
-    #[norito(default)]
-    pub route: Option<String>,
-    /// Solana: SHA-256 of the program's code without the zeros at its end.
+    /// Solana: SHA-256 of the program without trailing zeros (32 bytes).
     #[norito(default)]
     pub program_hash: Option<String>,
+    /// Solana: address of the bridge account, in base58.
+    #[norito(default)]
+    pub bridge: Option<String>,
 }
 
 /// One file-only secret-header binding; the secret value is read only by the transport.
@@ -221,7 +227,9 @@ mod tests {
         );
         assert!(user.journal_dir.value().as_os_str().is_empty());
         assert!(user.endpoints.bsc.is_empty());
-        assert!(user.endpoints.solana.is_empty());
+        assert!(user.endpoints.solana_testnet.is_empty());
+        assert!(user.endpoints.ethereum_sepolia_execution.is_empty());
+        assert!(user.endpoints.ethereum_sepolia_beacon.is_empty());
         let (caps, default_caps) = (&user.fee_caps, &default.fee_caps);
         assert_eq!(
             [

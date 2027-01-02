@@ -106,26 +106,13 @@ pub(super) fn block_time_ms(lite: &LiteClient, block: BlockIdExt) -> Result<u64>
     let proof = lite
         .get_block_header(block, 0)
         .map_err(|error| eyre!("getBlockHeader: {error}"))?;
-    let seconds = header_time_seconds(lite.network(), block, &proof.header_proof)?;
-    Ok(u64::from(seconds) * 1000)
-}
-
-/// Generation time in a header proof as a liteserver serializes it. Liteservers order the cells
-/// differently from the one form the opener admits, so the proof is re-encoded first. The opener
-/// still binds every cell to the block's root hash.
-fn header_time_seconds(
-    network: SccpNetworkV1,
-    block: BlockIdExt,
-    header_proof: &[u8],
-) -> Result<u32> {
-    let proof = iroha_sccp::ton_canonical_boc_v1(header_proof)
-        .ok_or_else(|| eyre!("the requested masterchain header is not a bag of cells"))?;
-    iroha_sccp::ton_masterchain_generation_time_seconds(
-        network,
+    let seconds = iroha_sccp::ton_masterchain_generation_time_seconds(
+        lite.network(),
         iroha_sccp_rpc::builders::ton::block_id(&block),
-        &proof,
+        &proof.header_proof,
     )
-    .map_err(|error| eyre!("opened requested masterchain header: {error}"))
+    .map_err(|error| eyre!("opened requested masterchain header: {error}"))?;
+    Ok(u64::from(seconds) * 1000)
 }
 
 /// The `ConfigParam 18` storage prices in force at masterchain block `block` (`specs/sccp.md`
@@ -203,7 +190,9 @@ fn integer_stack(values: Vec<TvmStackValueV1>) -> Result<Vec<Option<TvmIntV1>>> 
         .map(|value| match value {
             TvmStackValueV1::Null => Ok(None),
             TvmStackValueV1::Integer(value) => Ok(Some(value)),
-            TvmStackValueV1::Cell(_) => Err(eyre!("expected an integer result, received a cell")),
+            TvmStackValueV1::Cell(_) | TvmStackValueV1::Slice { .. } => {
+                Err(eyre!("expected an integer result, received a cell"))
+            }
         })
         .collect()
 }
@@ -644,8 +633,7 @@ impl TonDestination {
     pub(super) fn prepare_retry(&self, wallet: &TonWallet, operation_id: u64) -> Result<Vec<u8>> {
         let body =
             iroha_sccp_wallet::pure::ton::retry_body(operation_id, operation_id, wallet.address())?;
-        // The minter prices what this operation has left and refuses an id it does not retain.
-        let value = self.quoted_value("retry_required_value", &[operation_id])?;
+        let value = self.quoted_value("retry_required_value", &[])?;
         let message =
             iroha_sccp_wallet::pure::ton::internal_message(&self.minter, value, true, body, None)?;
         wallet.prepare(
@@ -1197,50 +1185,7 @@ pub(super) fn test_wallet_retirement(observed_seqno: u32) -> WalletRetirement {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A header proof of TON testnet block 106717594 exactly as a public liteserver sent it.
-    #[test]
-    fn a_header_in_liteserver_cell_order_gives_its_block_time() {
-        let proof = hex::decode(
-            "\
-            b5ee9c720102070100014700094603df21d66b05412482682801dff5148da9696380901f50b283ac431603b6\
-            6edf70001801241011ef55aafffffffd0203040501a09bc7a987000000000401065c619a0000000000ffffff\
-            ff00000000000000006b2f299000006bf2a590fc0000006bf2a590fc0494193a3400097ce6065c6197065c59\
-            e0c40000001300000000000003ee0628480101d338b12ac294f3e5d09efd07e08fa46bdff1a37dbad504a489\
-            dc0cd127c1e562000428480101cbe80a157d9a684e3acaec22011e4e2de89d27046e534d8d4eaa79e1106812\
-            9a00172848010162a10505f4370494dfcda5cf13d8caa9e74c1a5d04c75ce30ef20f1a005e50b70007009800\
-            006bf2a581b9c4065c61998be6201ef78e6aac39a186fde0ed4036fd30389c3076bb7976c799f56f5183fddb\
-            6025f6bc0dae6a471f41228b7717606f2301e1c3fa9dca59539f25828e1b3f",
-        )
-        .unwrap();
-        let hash = |text: &str| <[u8; 32]>::try_from(hex::decode(text).unwrap()).unwrap();
-        let block = BlockIdExt {
-            workchain: -1,
-            shard: 0x8000_0000_0000_0000,
-            seqno: 106_717_594,
-            root_hash: hash("df21d66b05412482682801dff5148da9696380901f50b283ac431603b66edf70"),
-            file_hash: hash("831b94cf177a35326dadd7edc25a6fdf5ee52f8e48ecc5ae23cb99950b492702"),
-        };
-        let network = SccpNetworkV1::TonTestnet;
-        assert_eq!(
-            header_time_seconds(network, block, &proof).unwrap(),
-            1_798_252_944
-        );
-        assert!(
-            iroha_sccp::ton_masterchain_generation_time_seconds(
-                network,
-                iroha_sccp_rpc::builders::ton::block_id(&block),
-                &proof,
-            )
-            .is_err(),
-            "the opener admits only canonical proofs"
-        );
-        let mut foreign = block;
-        foreign.root_hash[0] ^= 1;
-        assert!(header_time_seconds(network, foreign, &proof).is_err());
-        assert!(header_time_seconds(SccpNetworkV1::TonMainnet, block, &proof).is_err());
-        assert!(header_time_seconds(network, block, &proof[1..]).is_err());
-    }
+    use iroha_sccp::v1::ton_cell::CellBuilder;
 
     #[test]
     fn nanotons_print_as_exact_decimal_ton() {
@@ -1251,12 +1196,18 @@ mod tests {
 
     #[test]
     fn burn_checks_the_balance_of_an_exact_wallet_reply() {
+        let empty = || CellBuilder::new().build();
+        let address = || TvmStackValueV1::Slice {
+            cell: empty(),
+            bits: 0..0,
+            refs: 0..0,
+        };
         let reply = |balance| {
             vec![
                 balance,
-                TvmStackValueV1::Null,
-                TvmStackValueV1::Null,
-                TvmStackValueV1::Null,
+                address(),
+                address(),
+                TvmStackValueV1::Cell(empty()),
             ]
         };
         let units = |value| TvmStackValueV1::Integer(uint(value));
@@ -1800,7 +1751,7 @@ mod tests {
     }
     #[test]
     fn key_chunks_and_integer_projection_reject_wrong_physical_shapes() {
-        use iroha_sccp::v1::ton_cell::{CellBuilder, CellRef, key_chunks};
+        use iroha_sccp::v1::ton_cell::{CellRef, key_chunks};
         let (_, _, _, keys) = fixture();
         let root = key_chunks(&keys).unwrap();
         assert_eq!(keys_from_chunks(&root, 4).unwrap(), keys);

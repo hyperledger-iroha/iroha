@@ -62,6 +62,7 @@ fn unsigned_recovery_requires_route_cut_and_explicit_inputs() {
         for option in [
             expected_type,
             "--world-snapshot",
+            "--cut-config",
             "--network",
             "--revision",
             "--emit-instructions",
@@ -87,6 +88,11 @@ fn unsigned_recovery_requires_route_cut_and_explicit_inputs() {
             Command::ProveRotation(proof) => assert_eq!(proof.route.network, NETWORK),
             _ => panic!("wrong recovery command"),
         }
+        // Without a saved cut the command reads the newest one itself.
+        let saved = args.iter().position(|word| *word == "--at-height").unwrap();
+        let mut own = args.clone();
+        own.drain(saved..saved + 4);
+        assert!(Cli::try_parse_from(&own).is_ok());
         args[5] = "0";
         assert!(Cli::try_parse_from(&args).is_err());
         args[5] = "2";
@@ -230,6 +236,27 @@ fn rotation_frame_requires_exact_network_selector_and_checkpoint_predecessor() {
         .set_len((SCCP_SOURCE_PROOF_MAX_BYTES_V1 + 1) as u64)
         .unwrap();
     assert!(read_rotation_proof(file.path(), NETWORK).is_err());
+}
+
+#[test]
+fn a_solana_rotation_frame_carries_the_rotation_event() {
+    use iroha_sccp::test_support::solana::SyntheticSolanaClusterV1;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let cluster = SyntheticSolanaClusterV1::new(&[40, 30, 20, 10]);
+    let network = SccpNetworkV1::SolanaTestnet;
+    for (kind, accepted) in [(4, true), (1, false), (5, false)] {
+        let witness = cluster.witness([7; 32], [&[kind][..], &[1; 120]].concat());
+        let proof = cluster.event_proof(482_639_834, 1_798_700_060_000, &witness);
+        let frame = SccpSourceProofV1::SolanaTestnet(proof).to_frame().unwrap();
+        std::fs::write(file.path(), &frame).unwrap();
+        let read = read_rotation_proof(file.path(), network);
+        assert_eq!(read.is_ok(), accepted, "event {kind}");
+        if let Ok((bytes, height)) = read {
+            assert_eq!(bytes.as_bytes(), frame.as_slice());
+            assert_eq!(height, None, "the proof brings its own certificate");
+        }
+        assert!(read_rotation_proof(file.path(), NETWORK).is_err());
+    }
 }
 
 #[test]

@@ -291,7 +291,7 @@ fn load_validator_configs(
                 "effective validator config {slug} identity is absent from its PoP roster"
             )
         })?;
-        iroha_crypto::bls_normal_pop_verify(&public_key, &pop)
+        iroha_crypto::consensus_pop_verify(&public_key, &pop)
             .wrap_err_with(|| format!("verify effective validator {slug} PoP"))?;
         bytes.push(config_bytes);
         configs.push(config);
@@ -790,7 +790,46 @@ mod tests {
         expected_hash: HashOf<BlockHeader>,
     }
 
+    /// Give the four seats of a checked-in config ML-DSA-65 keys in the same places.
+    fn seat_with_mldsa(table: &mut toml::Table) {
+        let text = |value: &toml::Value| value.as_str().expect("fixture string").to_owned();
+        let proofs = table["trusted_peers_pop"]
+            .as_array()
+            .expect("fixture proofs");
+        let old: BTreeSet<String> = proofs.iter().map(|row| text(&row["public_key"])).collect();
+        let seats: Vec<(String, KeyPair)> = old
+            .into_iter()
+            .zip(1_u8..)
+            .map(|(old, seed)| {
+                let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa);
+                (old, key.expect("fixture ML-DSA-65 key"))
+            })
+            .collect();
+        for (old, key) in &seats {
+            let new = key.public_key().to_string();
+            if table["public_key"].as_str() == Some(old) {
+                let private = iroha_crypto::ExposedPrivateKey(key.private_key().clone());
+                table.insert("public_key".to_owned(), new.clone().into());
+                table.insert("private_key".to_owned(), private.to_string().into());
+            }
+            for peer in table["trusted_peers"].as_array_mut().expect("peers") {
+                *peer = text(peer).replace(old, &new).into();
+            }
+            for row in table["trusted_peers_pop"].as_array_mut().expect("proofs") {
+                if row["public_key"].as_str() == Some(old) {
+                    let proof = iroha_crypto::consensus_pop_prove(key.private_key()).expect("PoP");
+                    row["public_key"] = new.clone().into();
+                    row["pop_hex"] = hex::encode(proof).into();
+                }
+            }
+        }
+    }
+
     fn fixture() -> Fixture {
+        fixture_voting_with(Algorithm::BlsNormal)
+    }
+
+    fn fixture_voting_with(algorithm: Algorithm) -> Fixture {
         iroha_genesis::init_instruction_registry();
         let directory = tempfile::tempdir().expect("create prepared Kagami fixture directory");
         let signer = KeyPair::random_with_algorithm(Algorithm::Ed25519);
@@ -809,6 +848,9 @@ mod tests {
                 .expect("read checked-in prepared-verifier config")
                 .parse::<toml::Table>()
                 .expect("parse checked-in prepared-verifier config");
+            if algorithm == Algorithm::MlDsa {
+                seat_with_mldsa(&mut table);
+            }
             let genesis = table
                 .get_mut("genesis")
                 .and_then(toml::Value::as_table_mut)
@@ -892,7 +934,7 @@ mod tests {
                 iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
                     iroha_crypto::Algorithm::Ed25519,
                     iroha_crypto::Algorithm::Secp256k1,
-                    iroha_crypto::Algorithm::BlsNormal,
+                    algorithm,
                 ])
                 .expect("explicit canonical genesis producer policy"),
             )
@@ -1115,6 +1157,12 @@ mod tests {
         iroha_data_model::nexus::decode_nexus_amx_context_v1(&preimage).expect("strict context");
         assert!(run_fixture_output(&fixture, Some(output.clone())).is_err());
         assert_eq!(std::fs::read(output).unwrap(), preimage);
+    }
+
+    #[test]
+    fn prepared_verifier_accepts_a_committee_that_votes_with_mldsa() {
+        run_fixture(&fixture_voting_with(Algorithm::MlDsa))
+            .expect("accept the exact bundle of an ML-DSA-65 committee");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Exercise the real argument parser, release derivation and immutable output.
 use super::*;
-use iroha_core::runtime::keyed_state::{StockFounding, genesis_recipe, genesis_recipe_with};
+use iroha_core::runtime::keyed_state::{
+    StockFounding, genesis_recipe, genesis_recipe_with, taira_stock_genesis_recipe,
+};
 use iroha_data_model::parameter::{CustomParameter, CustomParameters, RuntimeUpgradePolicyV1};
 use iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1;
 
@@ -200,5 +202,149 @@ fn stock_plan_needs_both_options_and_exports_the_final_schema() -> Result<()> {
         output.read("schema.hex", 65)?.as_slice(),
         format!("{}\n", hex::encode(schema)).as_bytes()
     );
+    Ok(())
+}
+
+#[test]
+fn taira_plan_requires_pq_and_all_steps_and_preserves_the_foundation_binding() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("plan");
+    let stock = StockFounding {
+        heights: [90_000, 90_001, 90_002],
+        qualifications: [[0x11; 32], [0x12; 32], [0x13; 32]],
+    };
+    let retire_height = stock.heights[2] + 2;
+    let retire_qualification = [0x14; 32];
+    let mut baseline = arguments(&path);
+    baseline.push("--pq-beacon".into());
+    let mut keyed_only = baseline.clone();
+    keyed_only.push("--taira-foundation".into());
+    baseline.push("--stock-heights".into());
+    baseline.extend(stock.heights.map(|height| height.to_string()));
+    baseline.push("--stock-qualifications".into());
+    baseline.extend(stock.qualifications.map(hex::encode));
+    let height = [
+        "--stock-retire-height".to_owned(),
+        retire_height.to_string(),
+    ];
+    let digest = [
+        "--stock-retire-qualification".to_owned(),
+        hex::encode(retire_qualification),
+    ];
+    let retirement = [height.as_slice(), digest.as_slice()].concat();
+    assert!(Options::try_parse_from(keyed_only.iter().chain(&retirement)).is_err());
+    assert!(Options::try_parse_from(baseline.iter().chain(&retirement)).is_err());
+    let mut args = baseline.clone();
+    args.push("--taira-foundation".into());
+    assert!(Options::try_parse_from(&args).is_err());
+    assert!(Options::try_parse_from(args.iter().chain(&height)).is_err());
+    assert!(Options::try_parse_from(args.iter().chain(&digest)).is_err());
+    args.extend(retirement);
+    let mut no_beacon = args.clone();
+    no_beacon.retain(|arg| arg != "--pq-beacon");
+    assert!(Options::try_parse_from(no_beacon).is_err());
+    for (option, value) in [
+        ("--stock-retire-height", (retire_height - 1).to_string()),
+        ("--stock-retire-qualification", "00".repeat(32)),
+        (
+            "--stock-retire-qualification",
+            hex::encode(QUALIFICATIONS[0]),
+        ),
+        (
+            "--stock-retire-qualification",
+            hex::encode(stock.qualifications[2]),
+        ),
+    ] {
+        let mut bad = args.clone();
+        let index = bad.iter().position(|arg| arg == option).unwrap();
+        bad[index + 1] = value;
+        assert!(run(Options::try_parse_from(bad)?.command).is_err());
+    }
+    assert!(!path.exists());
+    run(Options::try_parse_from(args)?.command)?;
+    let output = PrivateDirectory::open(&path)?;
+    let (expected, schema) = taira_stock_genesis_recipe(
+        HEIGHTS,
+        QUALIFICATIONS,
+        stock,
+        retire_height,
+        retire_qualification,
+    )
+    .map_err(eyre::Report::msg)?;
+    let json = output.read("genesis-custom.json", 4096)?;
+    let custom: CustomParameters = norito::json::from_slice(&json)?;
+    let beacon = pq_beacon_parameter_v1();
+    assert_eq!(custom.len(), 2);
+    assert_eq!(custom.get(beacon.id()), Some(&beacon));
+    assert_eq!(custom.get(expected.id()), Some(&expected));
+    assert_eq!(
+        output.read("parameter.norito", 4096)?.as_slice(),
+        norito::encode_canonical(&expected)?
+    );
+    assert_eq!(
+        output.read("schema.hex", 65)?.as_slice(),
+        format!("{}\n", hex::encode(schema)).as_bytes()
+    );
+    // A plain PQ plan sharing the first five inputs must never overwrite the Taira plan.
+    assert!(run(Options::try_parse_from(baseline)?.command).is_err());
+    assert_eq!(
+        output.read("genesis-custom.json", 4096)?.as_slice(),
+        json.as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn taira_fee_check_prices_the_original_policy_without_changing_it() -> Result<()> {
+    use iroha_data_model::nexus::{max_race_fee, max_replay_fee, stock_race_tariff};
+    use iroha_primitives::numeric::Quantity;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("custom.json");
+    let check = || -> Result<()> {
+        run(Options::try_parse_from([
+            "iroha-stock",
+            "check-taira-fees",
+            "--custom",
+            file.to_str().unwrap(),
+        ])?
+        .command)
+    };
+    std::fs::write(&file, b"{}")?;
+    assert!(check().is_err());
+    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    fees.base_fee = Quantity::zero();
+    fees.per_byte_fee = Quantity::zero();
+    let fees = stock_race_tariff(fees)?;
+    assert_eq!(
+        max_replay_fee(&fees)?,
+        "0.0076".parse::<Quantity>().unwrap()
+    );
+    assert_eq!(max_race_fee(&fees)?, "0.0177".parse::<Quantity>().unwrap());
+    for field in 0..5 {
+        let mut altered = fees.clone();
+        match field {
+            0 => altered.base_fee = "0.000000001".parse().unwrap(),
+            1 => altered.per_byte_fee = "0.000182465".parse().unwrap(),
+            2 => altered.per_instruction_fee = "0.00009".parse().unwrap(),
+            3 => altered.per_gas_unit_fee = "0.000000004".parse().unwrap(),
+            _ => {}
+        }
+        // The founding writes the accounts of the policy in the Taira namespace.
+        let body = {
+            let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT,
+            );
+            let mut custom = CustomParameters::new();
+            assert!(
+                custom
+                    .try_insert(altered.into_custom_parameter()?)?
+                    .is_none()
+            );
+            norito::json::to_string(&custom)?
+        };
+        std::fs::write(&file, &body)?;
+        assert_eq!(check().is_ok(), field == 4);
+        assert_eq!(std::fs::read_to_string(&file)?, body);
+    }
     Ok(())
 }

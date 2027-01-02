@@ -199,7 +199,7 @@ The mode 0600 plan is a closed JSON object with exactly these fields:
 | `import_request`, `import_completed` | Path/SHA256 references to `request.json` and `completed.json` in the successful **local transfer evidence directory** |
 | `program` | `iroha` or `kagami`, never an executable path |
 | `argv` | Native argument array, without argv[0]; at most 128 entries, 8 KiB each, 64 KiB total; no control characters |
-| `files` | Array of `{ "fd": 198, "path": "/private/runtime/taira-public-reset/.../config.toml" }` mappings; at most 16 distinct descriptors in 3–65535 |
+| `files` | Array of `{ "fd": 198, "path": "/data/taira-kusd/private/runtime/taira-public-reset/.../config.toml" }` mappings; at most 16 distinct descriptors in 3–65535 |
 | `stdout_file` | `null` for bounded public output, or a fresh absolute host-private output file |
 | `timeout_seconds` | Explicit native deadline, 1–86400 seconds |
 

@@ -12,6 +12,16 @@ use iroha_sccp_wallet::journal::{SccpEvidenceItemV1, SccpJournalOutcomeV1, SccpS
 use iroha_torii_shared::{PipelineTransactionDetailsResponse, PipelineTransactionStatusResponse};
 use std::num::NonZeroU64;
 
+/// What the node and the selected cut tell about a transaction.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Observation {
+    /// Proven inside the selected cut.
+    Proven(SccpJournalOutcomeV1),
+    /// The node reports it in this block, above the selected cut. Only a newer cut can prove it.
+    AboveCut(NonZeroU64),
+    Unknown,
+}
+
 /// Read the committed result of `transaction`. With `closes_when_lapsed` a transaction that
 /// can no longer be included, and is not known to have been, counts as failed.
 pub(super) fn observe(
@@ -19,20 +29,23 @@ pub(super) fn observe(
     original: &AuthenticatedOrigin,
     transaction: &SignedTransaction,
     closes_when_lapsed: bool,
-) -> Result<Option<SccpJournalOutcomeV1>> {
+) -> Result<Observation> {
     let status = native.get_transaction_status_response_global(transaction.hash())?;
     if closes_when_lapsed && let Some(outcome) = lapsed(original, transaction, status.as_ref())? {
-        return Ok(Some(outcome));
+        return Ok(Observation::Proven(outcome));
     }
     let Some(status) = status else {
-        return Ok(None);
+        return Ok(Observation::Unknown);
     };
+    if let Some(height) = above_cut(original.height(), transaction, &status)? {
+        return Ok(Observation::AboveCut(height));
+    }
     let Some(height) = candidate_height(original.height(), transaction, &status)? else {
-        return Ok(None);
+        return Ok(Observation::Unknown);
     };
     let proof = native.get_sumeragi_finality_proof(height, SumeragiRootScope::Global)?;
     let details = native.get_transaction_details(transaction.hash_as_entrypoint())?;
-    verify_receipt(original, transaction, &status, &proof, &details).map(Some)
+    verify_receipt(original, transaction, &status, &proof, &details).map(Observation::Proven)
 }
 
 /// Unix time in milliseconds from which `transaction` can no longer execute, if it has one.
@@ -76,8 +89,8 @@ fn lapsed(
     }))
 }
 
-fn candidate_height(
-    original_height: u64,
+/// The block in which the node says that `transaction` was executed.
+fn reported_height(
     transaction: &SignedTransaction,
     status: &PipelineTransactionStatusResponse,
 ) -> Result<Option<NonZeroU64>> {
@@ -90,12 +103,27 @@ fn candidate_height(
     {
         return Ok(None);
     }
+    Ok(status.status.block_height.and_then(NonZeroU64::new))
+}
+
+/// The reported block when it lies above the selected cut. It retires nothing: the transaction
+/// stays pending until a cut that includes the block proves it.
+fn above_cut(
+    original_height: u64,
+    transaction: &SignedTransaction,
+    status: &PipelineTransactionStatusResponse,
+) -> Result<Option<NonZeroU64>> {
+    Ok(reported_height(transaction, status)?.filter(|height| height.get() > original_height))
+}
+
+fn candidate_height(
+    original_height: u64,
+    transaction: &SignedTransaction,
+    status: &PipelineTransactionStatusResponse,
+) -> Result<Option<NonZeroU64>> {
     // An unproven expiry or a response newer than the selected cut cannot retire signed work.
-    Ok(status
-        .status
-        .block_height
-        .filter(|height| (2..=original_height).contains(height))
-        .and_then(NonZeroU64::new))
+    Ok(reported_height(transaction, status)?
+        .filter(|height| (2..=original_height).contains(&height.get())))
 }
 
 fn verify_receipt(

@@ -1104,7 +1104,8 @@ def test_native_owner_reconciliation_preserves_unfinished_relations() -> None:
     assert 'SccpNativeReadError::Pruned(_) => (StatusCode::GONE, "sccp_pruned")' in torii
     native = (ROOT / "crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs").read_text(encoding="utf-8")
     assert "pub fn control_proof(" in native and "pub fn message_proof(" in native
-    assert "let view = state.try_view_once()?;" in native
+    assert "match state.try_view_once() {" in native
+    assert "waiter.wait(&release, control.deadline, control.stop)" in native
     controls = entry(CENSUS, "sccp.native_read_controls")
     assert controls["status"] == "not_a_gate" and controls["attribution"] == "read"
     assert "not an invalid-evidence verdict" in controls["note"]

@@ -855,6 +855,34 @@ impl Worker {
     }
 }
 
+/// Warn only on sustained worker errors. The elapsed-time path also covers
+/// a frozen tip. Retain the cooldown across recoveries and round boundaries.
+#[derive(Default)]
+struct InputWait {
+    first: Option<(Instant, usize)>,
+    last_warning: Option<Instant>,
+}
+
+impl InputWait {
+    fn failed(&mut self, now: Instant, height: usize) -> Option<Duration> {
+        let (start, first_height) = *self.first.get_or_insert((now, height));
+        let elapsed = now.saturating_duration_since(start);
+        if (height.saturating_sub(first_height) < 3 && elapsed < Duration::from_secs(15))
+            || self.last_warning.is_some_and(|previous| {
+                now.saturating_duration_since(previous) < Duration::from_secs(60)
+            })
+        {
+            return None;
+        }
+        self.last_warning = Some(now);
+        Some(elapsed)
+    }
+
+    fn recovered(&mut self) {
+        self.first = None;
+    }
+}
+
 /// Start one supervised owner after successful native recovery. A subsequent
 /// halt or shutdown revokes both the producer and the transport.
 pub fn start(
@@ -872,6 +900,7 @@ pub fn start(
                 return;
             }
             let mut worker = Worker::new();
+            let mut wait = InputWait::default();
             loop {
                 tokio::select! {
                 biased;
@@ -887,7 +916,17 @@ pub fn start(
                 if let Err(error) = tokio::task::block_in_place(|| {
                     worker.tick(&state, &node, &key, &network, &mut rx, &ready)
                 }) {
-                    iroha_logger::debug!(kind=?error.kind(),"PQ beacon waiting for authenticated input");
+                    let height = state.committed_height();
+                    if let Some(elapsed) = wait.failed(Instant::now(), height) {
+                        iroha_logger::warn!(
+                            height, waiting_seconds = elapsed.as_secs(), kind = ?error.kind(),
+                            "PQ beacon still waiting for authenticated input"
+                        );
+                    } else {
+                        iroha_logger::debug!(kind=?error.kind(),"PQ beacon waiting for authenticated input");
+                    }
+                } else {
+                    wait.recovered();
                 }
             }
         }),

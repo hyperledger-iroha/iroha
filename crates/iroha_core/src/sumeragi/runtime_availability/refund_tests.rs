@@ -153,6 +153,7 @@ fn original_success_control(retain_completed: bool) {
     assert!(budget.reserved_bytes() > baseline);
     drop(owner);
     drop(watch);
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), baseline);
 }
 
@@ -186,6 +187,7 @@ fn original_history_scan_cancellation_refunds_after_scan_unlock() {
     watch.assert_woke_after_scan_cleanup();
     assert!(provider.scan.lock().is_none());
     drop(watch);
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), baseline);
 }
 
@@ -214,6 +216,7 @@ fn original_history_scan_stale_cut_refunds_after_scan_unlock() {
     assert!(provider.scan.lock().is_none());
     assert_eq!(chain.state().view().native_execution_tip(), original_tip);
     drop(watch);
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), new_baseline);
 }
 
@@ -278,6 +281,7 @@ fn original_namespace_error_control(cancelled: bool) {
         .unwrap();
     assert!(owner.belongs_to(&budget));
     drop(owner);
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), baseline);
 }
 
@@ -384,6 +388,7 @@ fn original_history_scan_refused_retry_refunds_after_scan_unlock() {
             assert!(provider.scan.lock().is_none());
             drop(owner);
             drop(watch);
+            provider.release_prefix_for_test();
             assert_eq!(budget.reserved_bytes(), baseline);
         },
     );

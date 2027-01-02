@@ -56,13 +56,13 @@ impl ReleaseCatalog {
             // Other native owners do not acquire access to Parliament storage.
             false,
         )?;
-        // Select the same owner as the reverse order (install keys, then Parliament).
-        // Neither ordering adds signing keys to the Parliament bootstrap itself.
-        let baseline = self.baseline.services_profile;
-        if let Some(composition) = self.parliament_anonymous_compositions.get(&baseline)
-            && let Some((mut storage, mut keys)) =
-                self.signing_key_compositions.get(&baseline).cloned()
-        {
+        // Select the same owner as the reverse order (install keys, then Parliament), on the
+        // baseline and on Ironwood. Neither ordering adds signing keys to the Parliament
+        // bootstrap itself.
+        for (profile, (mut storage, mut keys)) in self.signing_key_compositions.clone() {
+            let Some(composition) = self.parliament_anonymous_compositions.get(&profile) else {
+                continue;
+            };
             keys.implementation = *composition
                 .replacements
                 .get(&keys.implementation)

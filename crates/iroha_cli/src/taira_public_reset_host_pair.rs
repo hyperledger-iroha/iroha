@@ -388,8 +388,8 @@ impl ResetHostV1 {
             || self.owner_gid != 0
             || self.endpoint.user != "root"
             || self.owner_home != "/root"
-            || self.custody_root != "/var/lib/taira/.public-reset-control-v1"
-            || self.dispatcher_path != "/usr/local/libexec/iroha-taira-public-reset-v1"
+            || self.custody_root != "/data/taira-kusd/var/lib/taira/.public-reset-control-v1"
+            || self.dispatcher_path != "/usr/local/libexec/iroha-taira-kusd-public-reset-v1"
         {
             return Err(eyre!(
                 "validators require the root-owned Linux guest and exact dispatcher custody"
@@ -1027,8 +1027,8 @@ pub(super) fn fixture_pair() -> ResetHostPairV1 {
             owner_uid: 0,
             owner_gid: 0,
             owner_home: "/root".into(),
-            custody_root: "/var/lib/taira/.public-reset-control-v1".into(),
-            dispatcher_path: "/usr/local/libexec/iroha-taira-public-reset-v1".into(),
+            custody_root: "/data/taira-kusd/var/lib/taira/.public-reset-control-v1".into(),
+            dispatcher_path: "/usr/local/libexec/iroha-taira-kusd-public-reset-v1".into(),
             dispatcher_sha256: "f".repeat(64),
             guard_sha256: "e".repeat(64),
             capture_public_key: KeyPair::from_seed(

@@ -4,7 +4,7 @@
 //! carries its actual block reference, checked by the same kernel the destination uses;
 //! direct and historical inclusion use one current layout. No payload or control leaf is trusted.
 use super::{
-    constants::CODEC_TON_ACCOUNT36,
+    constants::{CODEC_SOLANA_ACCOUNT32, CODEC_TON_ACCOUNT36},
     control::{ControlLeafV1, check_control_constraints, control_leaf, control_leaf_unchecked},
     destination::{ControlProofV1, MessageProofV1, check_block_ref, check_leaf},
     finality::SccpFinalityHeaderV1,
@@ -51,6 +51,7 @@ impl DestinationV1 {
     pub fn is_self(&self, recipient_codec: u8, recipient: &[u8]) -> bool {
         match recipient_codec {
             CODEC_TON_ACCOUNT36 => recipient.len() == 36 && recipient[4..] == self.destination_word,
+            CODEC_SOLANA_ACCOUNT32 => recipient == self.destination_word,
             // EVM: word(address) of the recipient.
             _ => recipient.len() == 20 && recipient == &self.destination_word[12..],
         }

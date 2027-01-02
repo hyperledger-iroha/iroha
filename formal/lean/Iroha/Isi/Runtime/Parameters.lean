@@ -1,4 +1,5 @@
 import Iroha.Isi.VotingUpgrade
+import Iroha.Isi.Registry.TriggerPolicy
 
 /-! Tables and shared checks of SetParameter. Custom payloads are naturals with typed projections;
 their canonical decoding and the complete parameter-graph admission are parameters. Configuration
@@ -108,6 +109,9 @@ structure State where
   /-- `asset_uid_enrollment::require_active_beneficial` on the Global bucket of an asset and account:
   enrollment does not govern the asset, or the account has an enabled enrollment. -/
   beneficial : AssetDefId → AccountId → Bool
+  /-- `backs_privacy_pool`: whether the account is the reserve of a private pool, which only that pool
+  can debit. `none` if the retained reserves are unreadable. -/
+  poolReserve : AccountId → Option Bool
 
 /-- Projection of the authenticated validator epoch for the executing block. -/
 structure VotingEpoch where
@@ -146,8 +150,13 @@ structure Env where
   codeCap : Nat → Option Nat
   cadence : Nat → Option Nat
   fee : Nat → Option FeePolicy
+  /-- Decode the fee sink and the sponsor custody account of a `RootFeePolicy` payload. -/
+  feeAccounts : Nat → Option (AccountId × AccountId)
   /-- Decode the canonical I105 account from the SCCP operator custom parameter. -/
   operatorAccount : Nat → Option AccountId
+  /-- Decode the JSON array of canonical I105 accounts from the trigger registration parameter. Its
+  length and repetitions are checked by `TriggerPolicy.read`. -/
+  registrars : Nat → Option (List AccountId)
   /-- Decode the staking asset, escrow and slash sink of a `PublicLaneStakingPolicy` payload. -/
   stakingCustody : Nat → Option (AssetDefId × AccountId × AccountId)
   /-- Validate the proposed root policy in the executing selection. A signed
@@ -159,8 +168,8 @@ structure Env where
   On a root founded with `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1`,
   `runtime_sorafs_reliability_foundation_v1`, `runtime_citizen_referenda_foundation_v1`,
   `runtime_sccp_citizen_referenda_foundation_v1`, `runtime_npos_election_foundation_v1`,
-  `runtime_sccp_solana_foundation_v1`, `runtime_sccp_solana_citizen_referenda_foundation_v1`,
-  `runtime_taira_public_foundation_v1`, `runtime_commission_only_foundation_v1`,
+  `runtime_sccp_testnets_foundation_v1`, `runtime_sccp_testnets_citizen_referenda_foundation_v1`,
+  `runtime_commission_only_foundation_v1`,
   `runtime_axt_source_receipts_foundation_v1` or any other
   name that `names_global_foundation` accepts, this includes, for that name, the original
   `genesis_runtime_foundation` transaction, Global scope, network, selection and payload checks.

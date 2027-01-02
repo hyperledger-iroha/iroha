@@ -875,6 +875,20 @@
    "owner_tasks": ["P.8"]
   },
   {
+   "id": "voting.application_poll_ballot",
+   "family": "VOLE-in-the-head, experimental candidate row",
+   "status": "implemented",
+   "guarantee": "One ballot of an application poll: the proof shows that one secret opens a commitment of the poll's sealed list and produces the ballot's nullifier and authorization value for the poll, the list and the published choice (specs/application_polls.md). The choice is public and the voter is hidden among the 3 to 100 enrolled commitments. Core derives the list from the stored poll and accepts each nullifier once. A poll gives no Parliament result, transfer or callback. No profile is qualified; independent review of the construction is open.",
+   "verifier": {"path": "crates/iroha_parliament_ballot/src/application.rs", "symbol": "pub fn verify("},
+   "tests": [
+    {"path": "crates/iroha_parliament_ballot/src/application.rs", "test": "client_application_ballot_matches_native_proof_and_stamp"},
+    {"path": "crates/iroha_parliament_ballot/src/application.rs", "test": "a_parliament_envelope_cannot_authorize_an_application_vote"},
+    {"path": "crates/iroha_core/src/governance/application_poll.rs", "test": "browser_ballot_is_accepted_once_and_publicly_replayable"}
+   ],
+   "test_evidence": "default",
+   "owner_tasks": ["P.8"]
+  },
+  {
    "id": "wg.witness_assertion",
    "family": "none",
    "status": "absent",
@@ -1014,10 +1028,6 @@
     "pattern": "Ballot|Conviction|Parliament",
     "reason": "Voting operations. Proposal instructions and citizen registration carry no ballot."
    },
-   "producer_finance": {
-    "scope": "out",
-    "reason": "ExecuteEconomicOperationV1 carries a signed operation. Proposal admission binds the facility, mandate and proposer to a new Parliament attempt. It supplies no ballot proof or certificate. Other economic actions remain closed."
-   },
    "citizen_referendum": {
     "scope": "out",
     "reason": "CreateCitizenReferendumV1 records a citizen's public question and freezes the voting policy. It verifies no proof and carries no ballot. The votes use governance::CastPlainBallot and governance::UpdatePlainConviction."
@@ -1117,7 +1127,11 @@
     "scope": "out",
     "reason": "Transparent asset locks authenticated by the exact active contract runtime and numeric debit authority; no proof relation."
    },
-   "private_swap": {"scope": "full", "reason": "Swap pools and priced private settlement (specs/private_swap.md)."}
+   "private_swap": {"scope": "full", "reason": "Swap pools and priced private settlement (specs/private_swap.md)."},
+   "producer_finance": {
+    "scope": "out",
+    "reason": "Economic mandates of Parliament: funding, orders, service, civic hearings and statements under terms that Parliament enacted (crates/iroha_core/src/smartcontracts/isi/producer_finance/). One instruction proposes one change against a revision and moves transparent balances. It verifies no proof and carries no ZK or FHE relation. Enactment asks the compiled ballot qualification, which specs/zk_runtime_validity_census.json records."
+   }
   },
   "tripwire": {
    "what": "Nets for instructions outside the classed families: a type whose name has a family word, and a handler that calls a proof verifier, directly or through functions of its file `helper_depth` levels deep. Each hit is an operation or an exclusion with a reason. Handlers written for a macro variable have no literal type; their files are listed under `macro_generated` with the verifier calls of the whole file. Inside the classed families the same scan requires an operation whose handler calls a verifier to record a verification.",
@@ -1443,7 +1457,11 @@
    "tests": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/game.rs",
-     "test": "stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier"
+     "test": "stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier",
+     "reaches": [
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
+      {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("}
+     ]
     }
    ],
    "test_evidence": "default",
@@ -1456,11 +1474,15 @@
     "missing": "Governed activation on the target root, four-validator completion, restart and replay evidence for that selection, and delivery across the SDK families."
    },
    "owner_tasks": ["B.3"],
-   "note": "Stock requires the selected replay table and its own metered settlement instruction. Restriction of new admission preserves settlement of existing sessions.",
+   "note": "Stock requires the selected replay table and its own metered settlement instruction. Restriction of new admission preserves settlement of existing sessions. The ledger replayed every checkpoint and forced batch and verified the signatures when they arrived. Settlement derives the outcome from that retained state and refuses any other result, statement or source commitment (settle_stock_v1). Readers outside consensus replay the complete race (verify_stock_settlement_v1).",
    "native_bridges": [
     {"path": "crates/iroha_js_codec/src/game_instructions.rs", "via": ["type_name"]}
    ],
-   "test_words": ["SettleStockSessionV1"]
+   "test_words": ["SettleStockSessionV1"],
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "impl Execute for SettleStockSessionV1"},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/game.rs", "symbol": "fn settle_session("}
+   ]
   },
   {
    "id": "soracloud::MutateSoracloudState",
@@ -8562,6 +8584,10 @@
     {
      "id": "trigger.lifecycle_witness",
      "reason": "Read-only source-authenticated scheduled lifecycle witnesses with consensus finality, Merkle inclusion and state-binding evidence. This is a native execution receipt route, not ZK/FHE proof admission."
+    },
+    {
+     "id": "sumeragi.xmss_proof.read",
+     "reason": "Read of one completed FASTPQ-XMSS proof of an interval of committed votes from the node's own archive (crates/iroha_torii/src/xmss_finality.rs). The node admits no proof here and decides nothing by it; a reader rebuilds the whole statement from finality."
     }
    ]
   },
@@ -9779,27 +9805,6 @@
     }
    },
    {
-    "id": "governance.application_poll.read",
-    "method": "GET",
-    "path": "/v1/gov/anonymous-ballots/polls/{session}",
-    "surface": "public",
-    "effect": "read",
-    "sdk": "false",
-    "product": "voting",
-    "does": "Read one anonymous application poll at a committed height: its window, credential commitments, counts and accepted records. It offers no lookup by voter or nullifier and carries no finality certificate.",
-    "operations": [],
-    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
-    "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
-    "sdk_files": {
-     "rust": [],
-     "kotlin_java_android": [],
-     "swift": [],
-     "javascript": [],
-     "python": [],
-     "csharp": []
-    }
-   },
-   {
     "id": "governance.anonymous_ballot.attempt.read",
     "method": "GET",
     "path": "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
@@ -9826,6 +9831,57 @@
      "python": [],
      "csharp": []
     }
+   },
+   {
+    "id": "governance.application_poll.submit",
+    "method": "POST",
+    "path": "/v1/gov/anonymous-ballots/polls",
+    "surface": "public",
+    "effect": "mutation",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Submit one signerless ballot of an application poll; the same envelope and admission as a Parliament ballot. Where Parliament is installed too, each of the two has its own half of the shared limits; without it, polls have the whole limit.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_ballot_submit("},
+    "handler_calls": [
+     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn submit_anonymous_ballot("}
+    ],
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
+    "id": "governance.application_poll.read",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/polls/{session}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Read the public board and counts of one application poll at one certified height.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
+    "handler_calls": [
+     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn read_poll("}
+    ],
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
+    "id": "governance.application_poll.page.read",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Read two accepted ballots of one application poll with their execution positions, so that anyone can verify and count them. Pages 50 to 99 return no ballots but the registered commitments of a finished poll, from two enrollment blocks at a time.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_page_read("},
+    "handler_calls": [
+     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "async fn read_poll("}
+    ],
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
    },
    {
     "id": "governance.anonymous_parliament.attempt.draft",
@@ -11940,6 +11996,19 @@
     ],
     "reason": "Lane privacy proof attachments are verified at transaction admission (queue and transaction validation). The witness is a Merkle membership path against a lane's registered commitment: there is no zero-knowledge or FHE relation, so it is not a relation of this plan. The SDK surface lists its builder (`add_lane_privacy_merkle_proof`).",
     "owner": "specs/sumeragi_lanes.md"
+   },
+   {
+    "id": "application_poll_ballot_frames",
+    "site": {
+     "path": "crates/iroha_core/src/governance/application_poll.rs",
+     "symbol": "pub(crate) fn verify(&self, envelope: &Envelope) -> Result<(), ProofError> {"
+    },
+    "callers": [
+     {"path": "crates/iroha_core/src/governance/application_poll.rs", "symbol": "poll.verify(envelope).map_err(classify)?;"},
+     {"path": "crates/iroha_core/src/queue/anonymous_ballots.rs", "symbol": "|| poll.verify(&decoded),"}
+    ],
+    "reason": "A ballot is a block input without a signer, no instruction, syscall or verifying-key route, so none of the classes above describes it. The queue checks its proof before it keeps the frame, and block execution checks the same proof again against the sealed list in committed State before it records the choice; the queue's verdict is never consulted there. The relation is `voting.application_poll_ballot`.",
+    "owner": "specs/application_polls.md"
    }
   ],
   "entry_point_census": {
@@ -12067,6 +12136,12 @@
      "what": "The anonymous Parliament credential registration verifier, in the node crates and the ballot crate that defines it."
     },
     {
+     "id": "application_poll_ballot",
+     "needle": "application",
+     "pattern": "(?:\\bapplication::|^)verify\\s*\\(",
+     "what": "The ballot verifier of application polls, `pub fn verify` of crates/iroha_parliament_ballot/src/application.rs, called through its module name."
+    },
+    {
      "id": "settlement_leg",
      "needle": "private_settlement",
      "pattern": "\\b(?:validate_private_settlement_leg_v1|verify_atomic_private_settlement_v1)\\s*\\(",
@@ -12181,6 +12256,13 @@
     }
    ],
    "occurrences": [
+    {
+     "token": "application_poll_ballot",
+     "path": "crates/iroha_core/src/governance/application_poll.rs",
+     "count": 1,
+     "route": "excluded",
+     "excluded": "application_poll_ballot_frames"
+    },
     {"token": "axt_fastpq", "path": "crates/fastpq_prover/src/axt_binding.rs", "count": 2, "route": "definition"},
     {"token": "axt_fastpq", "path": "crates/iroha_core/src/block.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "axt_fastpq", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 1, "route": "direct_protocol_instructions"},
@@ -13229,7 +13311,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 9, "sha2_256": 2},
+    "census": {"blake2b": 9, "iroha_hash": 9, "sha2_256": 3},
     "native": [
      {
       "role": "governance hash scheme",

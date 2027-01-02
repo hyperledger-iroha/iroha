@@ -219,6 +219,7 @@ impl ValidBlock {
                 successor_context.pq_beacon = Some(super::pq_beacon::CheckedControl::new(
                     native_header.height,
                     expected_context,
+                    draw,
                     boundary,
                 ));
                 return Ok((None, draw));

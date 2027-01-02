@@ -91,7 +91,8 @@ pub struct ContextArgs {
     /// Last block timestamp that may schedule this plan, in Unix milliseconds.
     #[arg(long)]
     expires_at_unix_ms: u64,
-    /// SHA-256 of the retained owner authorization; must be the one this release names.
+    /// SHA-256 of the retained owner authorization, or of the operator rule on a later network;
+    /// must be one this release names.
     #[arg(long, value_parser = parse_digest)]
     authorization_digest_hex: [u8; 32],
     /// Reviewed release evidence digest.
@@ -100,7 +101,8 @@ pub struct ContextArgs {
     /// Reviewed immutable definition source closure evidence digest.
     #[arg(long, value_parser = parse_digest)]
     source_closure_digest_hex: [u8; 32],
-    /// The one account that may create anonymous runtime-upgrade attempts after activation.
+    /// The one account that may create anonymous runtime-upgrade attempts after activation. Under
+    /// the operator rule it is the genesis operator, who must also send the transaction.
     #[arg(long, value_parser = parse_runtime_proposer)]
     runtime_proposer: AccountId,
     /// Exact `ChangeSetV1` JSON of the node-side draft of the family's activation.

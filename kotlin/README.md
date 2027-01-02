@@ -22,7 +22,7 @@ I105 strings without surrounding whitespace. For host tests, set
 built bridge. Android packages the bridge through the generated native artifact
 pipeline described in `CLAUDE.md`.
 
-`ParliamentApiV1.Proposal.fromJson` validates all 18 SCCP action bodies and the
+`ParliamentApiV1.Proposal.fromJson` validates all 19 SCCP action bodies and the
 exact ordered subject-revision set. It checks numeric and network bounds,
 duplicate registration destinations and the joint parameter constraints before
 a proposal can be drafted. `release_stranded` uses the native account codec for

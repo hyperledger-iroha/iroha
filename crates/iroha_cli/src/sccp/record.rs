@@ -2,9 +2,14 @@
 
 use super::*;
 use eyre::ensure;
-use iroha::data_model::sccp::{
-    deployment::SccpDeploymentV1, generation::SccpCommitteeGenerationV1, params::SccpParametersV1,
-    registry::SccpRouteRevisionV1,
+use iroha::data_model::{
+    parameter::sccp_transfer_limits,
+    prelude::FindParameters,
+    sccp::{
+        deployment::SccpDeploymentV1, generation::SccpCommitteeGenerationV1,
+        governance::SccpSetOutboundTransferLimitActionV1, params::SccpParametersV1,
+        registry::SccpRouteRevisionV1,
+    },
 };
 use iroha_sccp::v1::{committee::CommitteeStateV1, finality::rotation_cause, proof::DestinationV1};
 use iroha_sccp_wallet::{
@@ -65,6 +70,23 @@ fn require_recordable(
         amount != 0 && amount >= parameters.min_outbound_amount && amount <= revision.headroom(),
         "amount is below the configured minimum or exceeds available route headroom"
     );
+    Ok(())
+}
+
+/// Refuse a transfer above the route's limit before it is signed. The validators would refuse it
+/// too, but as a failed transaction that no new attempt can repair.
+fn require_within_limit(
+    limits: &[SccpSetOutboundTransferLimitActionV1],
+    network: SccpNetworkV1,
+    amount: u128,
+) -> Result<()> {
+    if let Some(limit) = sccp_transfer_limits::in_force(limits, network) {
+        ensure!(
+            amount <= limit,
+            "one transfer on this route carries at most {} of its asset",
+            Numeric::new(limit, 9).trim_trailing_zeros()
+        );
+    }
     Ok(())
 }
 
@@ -222,7 +244,11 @@ fn record_expiry_ms(now_ms: u64, margin_ms: u64) -> Result<u64> {
         .ok_or_else(|| eyre!("record expiry overflows"))
 }
 
-pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()> {
+pub(super) fn send<C: RunContext>(
+    context: &mut C,
+    args: &SendArgs,
+    cut: &origin::OriginArgs,
+) -> Result<()> {
     let network = parse_network(&args.network)?;
     let recipient = parse_recipient(network, &args.recipient)?;
     let amount: Numeric = args
@@ -237,12 +263,8 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
         recipient: hex::encode(&recipient),
     })?);
     let client = blocking(context)?;
-    let original = origin::authenticate_origin(context, &client, &args.origin)?;
+    let original = origin::authenticate_origin(context, &client, cut)?;
     let flow = flows::open(context, SccpFlowKindV1::Outbound, &args.flow, intent)?;
-    let taira = *context.config().network_id.as_bytes();
-    if let Some(notice) = iroha_sccp::v1::network::token_description(network, &taira) {
-        context.println(format!("You receive wrapped tokens: {notice}"))?;
-    }
     if flows::recover_taira(context, &original, &flow, Action::Record)? {
         let step = flow
             .latest(Action::Record)?
@@ -298,6 +320,7 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
         original.forgery_max(&capabilities)?,
         units,
     )?;
+    require_within_limit(&capabilities.outbound_transfer_limits, network, units)?;
     let destination = DestinationV1 {
         network,
         route_revision: revision.revision,
@@ -307,6 +330,35 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
     // Read before the destination preflight, so the horizon it checks covers the whole lifetime.
     let expiry_ms = record_expiry_ms(wall_clock_ms(), margin)?;
     let mut evidence = match revision.deployment {
+        SccpDeploymentV1::Solana(deployment) => {
+            let arguments = iroha_sccp::v1::solana_bridge::SolanaBridgeArgsV1 {
+                taira_network_id: original.network,
+                consensus_instance: original.instance,
+                network,
+                route_revision: revision.revision,
+                max_wrapped_supply: u64::try_from(revision.max_wrapped_supply)
+                    .map_err(|_| eyre!("a Solana supply cap must be below 2^64"))?,
+                pin: revision.initial_committee,
+            };
+            ensure!(
+                arguments.address(&deployment.program) == Some(deployment.bridge),
+                "registered bridge differs from the one of the original arguments"
+            );
+            solana::SolanaDestination::connect(
+                &context.sccp_config()?,
+                &args.rpc_url,
+                deployment,
+                destination,
+            )?
+            .record_preflight(
+                &client,
+                &original,
+                revision,
+                &parameters,
+                current,
+                margin,
+            )?
+        }
         SccpDeploymentV1::Evm(deployment) => {
             let constructor = iroha_sccp::v1::evm_abi::ConstructorArgsV1 {
                 taira_network_id: original.network,
@@ -337,20 +389,19 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
                 margin,
             )?
         }
-        SccpDeploymentV1::Solana(deployment) => solana::SolanaDestination::connect(
-            &context.sccp_config()?,
-            &args.rpc_url,
-            &deployment,
-            destination,
-        )?
-        .record_preflight(&client, &original, revision, &parameters, current, margin)?,
         SccpDeploymentV1::Ton(deployment) => {
-            original.verify_registered_ton_minter(network, revision, |height| {
-                client.client().get_sumeragi_finality_proof(
-                    height,
-                    iroha::data_model::block::consensus::SumeragiRootScope::Global,
-                )
-            })?;
+            original.verify_registered_ton_minter(
+                network,
+                revision,
+                |height| {
+                    node_reads::certificate(
+                        client.client(),
+                        height,
+                        iroha::data_model::block::consensus::SumeragiRootScope::Global,
+                    )
+                },
+                || Ok(client.client().query_single(FindParameters)?),
+            )?;
             ton::TonDestination::connect(
                 &context.sccp_config()?,
                 &args.rpc_url,
@@ -831,6 +882,33 @@ mod tests {
         // The client's own TTL would let the record execute long after the checked horizon.
         assert!(sign(None).payload().time_to_live_ms.unwrap().get() > margin);
         assert!(record_expiry_ms(u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn record_refuses_more_than_the_limit_of_its_own_route_before_signing() {
+        const LIMIT: u128 = sccp_transfer_limits::DEFAULT_MAX_AMOUNT;
+        let (xor, kusd) = (SccpNetworkV1::TonTestnet, SccpNetworkV1::TonTestnetKusd);
+        for network in [xor, kusd] {
+            assert!(require_within_limit(&[], network, LIMIT).is_ok());
+        }
+        let refused = require_within_limit(&[], xor, LIMIT + 1).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "one transfer on this route carries at most 1000 of its asset"
+        );
+        let limits = [
+            SccpSetOutboundTransferLimitActionV1 {
+                network: xor,
+                max_amount: None,
+            },
+            SccpSetOutboundTransferLimitActionV1 {
+                network: kusd,
+                max_amount: Some(5),
+            },
+        ];
+        assert!(require_within_limit(&limits, xor, u128::MAX).is_ok());
+        assert!(require_within_limit(&limits, kusd, 5).is_ok());
+        assert!(require_within_limit(&limits, kusd, 6).is_err());
     }
 
     #[test]

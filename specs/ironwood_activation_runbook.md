@@ -107,11 +107,35 @@ still requires a separate authority. No receipt from 4978 applies here.
    on the activation roster needs a valid statement before block H starts.
    Wait for certified `Activated(H)` and the exact successor selection. Three of
    four attestations are insufficient. A lapse is not activation.
-5. Select a new nonzero pool ID and a dedicated reserve account, already registered
-   via `Register::account(Account::new(reserve))` if necessary. The asset must exist
-   and its committed balance policy must allow `AssetBalanceScope::Global`. Check
-   no prior state/head/history/nullifier or reserve-custody binding exists for this
-   new pool/reserve/asset combination. Retain existing Orchard pools unchanged.
+5. Select a new nonzero pool ID and a dedicated reserve account. The asset must
+   exist and its committed balance policy must allow `AssetBalanceScope::Global`.
+   Check no prior state/head/history/nullifier or reserve-custody binding exists
+   for this new pool/reserve/asset combination. Nothing else may pay from the
+   reserve account, because the custody of a pool admits its own withdrawals only
+   and never ends. The bootstrap refuses the escrow of an SCCP route, every other
+   custody account, the accounts of the committed fee, staking and SoraFS policies,
+   the account of a contract, and an account that already holds the asset. It
+   cannot see the accounts that only the node configuration names. Make a new key
+   for the reserve that was never used or named anywhere, tell nobody its account,
+   register it right before the pool, in the same transaction if possible
+   (`Register::account(Account::new(reserve))`), and compare it with
+   `citizenship_escrow_account`, `bond_escrow_account`, `slash_receiver_account`,
+   `viral_incentive_pool_account` and `viral_escrow_account` in the configuration
+   of a running validator, and with the oracle `reward_pool` and `slash_receiver`,
+   which have built-in values if the file does not name them. No fee, staking or
+   SoraFS policy and no game can name the reserve afterwards, and an SCCP arrival
+   for it goes back to the sender.
+
+   Pool amounts are whole units of the asset. A submitted proof costs 1,500,000 gas
+   plus one per 64 proof bytes, also when it is refused, so a transaction that
+   names a gas limit has to cover it. A block admits two successful payments. A
+   proposer leaves up to 1 MiB of further ones in the queue for the next blocks.
+   Beyond that it packs them, so they fail and pay their fees. A node prepares the
+   proof key in the background when it starts with private payments in its committed
+   state. On a network founded with them, or after an activation without a restart,
+   restart the validators one at a time before this step. Otherwise each of them
+   builds the key, about 2.5 seconds of one core, while it executes the first
+   payment. Retain existing Orchard pools unchanged.
 6. Use a **dedicated bootstrap multisig**, restricted to this pool-bootstrap
    operation. The **executing authority** must temporarily hold the exact unit permission
    `iroha_executor_data_model::permission::governance::CanEnactGovernance`, directly

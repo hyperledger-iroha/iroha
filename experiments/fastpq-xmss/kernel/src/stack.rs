@@ -181,9 +181,11 @@ impl StackLayout {
         Ok(vec![(point, slices), (tail_point, tail)])
     }
 
-    /// Dense reference for testing the compact slot mapping and shared spares.
-    #[cfg(test)]
-    fn place_tail<T: Copy>(&self, stack: &mut [T], tail: &mut [T]) {
+    /// Place the prover's dense tail into the compact stack and fill shared spares.
+    ///
+    /// # Panics
+    /// Panics for a single-domain layout or mismatched stack and tail lengths.
+    pub fn place_tail<T: Copy>(&self, stack: &mut [T], tail: &mut [T]) {
         let t = self.tail_log.expect("two Keccak domains");
         assert_eq!(tail.len(), 1 << t);
         assert_eq!(stack.len(), 1 << self.log);

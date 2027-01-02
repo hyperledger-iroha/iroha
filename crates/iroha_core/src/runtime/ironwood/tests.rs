@@ -918,20 +918,38 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
     let (network, anchor, initial) = parliament_with_signing_keys();
     let reads = RESTRICTED_DATASPACE_READ.module;
     let ballot = CITIZEN_REFERENDA_KEYLESS.module;
-    let polls = crate::runtime::catalog::additions::APPLICATION_POLLS.module;
+    let ordinary = crate::runtime::catalog::additions::APPLICATION_POLLS.module;
+    let strict = crate::runtime::catalog::additions::MLDSA_APPLICATION_POLLS.module;
+    let threshold = crate::runtime::catalog::additions::MLDSA_THRESHOLD_POLLS.module;
     let mut combined = None;
     let mut combined_polls = None;
+    let mut combined_strict = None;
+    let mut combined_threshold = None;
     for modules in [
         &[reads][..],
         &[ballot],
         &[reads, ballot],
         &[ballot, reads],
-        &[polls],
-        &[reads, polls],
-        &[polls, ballot],
-        &[reads, ballot, polls],
-        &[polls, ballot, reads],
+        &[ordinary],
+        &[reads, ordinary],
+        &[ordinary, ballot],
+        &[reads, ballot, ordinary],
+        &[ordinary, ballot, reads],
+        &[strict],
+        &[reads, strict],
+        &[strict, ballot],
+        &[reads, ballot, strict],
+        &[strict, ballot, reads],
+        &[threshold],
+        &[reads, threshold],
+        &[threshold, ballot],
+        &[reads, ballot, threshold],
+        &[threshold, ballot, reads],
     ] {
+        let polls = [strict, threshold]
+            .into_iter()
+            .find(|owner| modules.contains(owner))
+            .unwrap_or(ordinary);
         let mut previous = anchor.clone();
         let mut published = initial.clone();
         for (height, &module) in (19_000_u64..).zip(modules) {
@@ -976,6 +994,32 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
                 modules.contains(&module).then_some(module)
             );
         }
+        if modules == [strict] {
+            // A separate, valid successor with the same wire and a different policy
+            // cannot serve as the target of the strict root's migration.
+            let generic = catalog
+                .activation(ordinary, &anchor, &initial, network, 19_000, [5; 32])
+                .unwrap()
+                .apply(&anchor, &initial)
+                .unwrap();
+            let mut generic_known = initial.clone();
+            generic_known.extend(generic.published);
+            let ordinary_next = draft(&generic.selection, &generic_known)
+                .unwrap()
+                .apply(&generic.selection, &generic_known)
+                .unwrap()
+                .selection;
+            assert!(validate_cutover(&previous, &ordinary_next, &catalog.definitions).is_err());
+            assert!(validate_cutover(&generic.selection, &next, &catalog.definitions).is_err());
+            let ordinary_id = lifecycle_binding_owners(&ordinary_next)
+                .unwrap()
+                .application_polls
+                .unwrap();
+            let mut mixed = next.clone();
+            mixed.active.push(ordinary_id);
+            mixed.active.sort_unstable();
+            assert!(!catalog.supports_lifecycle_bindings(&mixed));
+        }
         assert_eq!(next.bindings.len(), previous.bindings.len() + 3);
         assert_eq!(
             crate::runtime::application_polls_enabled(&next).unwrap(),
@@ -983,7 +1027,11 @@ fn parliament_cutover_preserves_only_the_governed_read_and_ballot_owners() {
         );
         if modules.contains(&reads) && modules.contains(&ballot) {
             let pair = (previous.id().unwrap(), next.id().unwrap());
-            let expected = if modules.contains(&polls) {
+            let expected = if modules.contains(&strict) {
+                &mut combined_strict
+            } else if modules.contains(&threshold) {
+                &mut combined_threshold
+            } else if modules.contains(&ordinary) {
                 &mut combined_polls
             } else {
                 &mut combined
@@ -1127,32 +1175,37 @@ fn parliament_cutover_retains_only_the_exact_2536_repair_kernel() {
         assert_eq!(result.selection, expected);
         // Activating polls after the authenticated repair survives the cutover
         // with exactly the same owner as activating them on the successor.
-        let polls = crate::runtime::catalog::additions::APPLICATION_POLLS.module;
-        let with_polls = base
-            .activation(polls, &repaired, &known, network, 20_000, [3; 32])
-            .unwrap()
-            .apply(&repaired, &known)
-            .unwrap();
-        let mut poll_known = known.clone();
-        poll_known.extend(with_polls.published);
-        let cutover = draft(network, &with_polls.selection, &poll_known)
-            .unwrap()
-            .apply(&with_polls.selection, &poll_known)
-            .unwrap();
-        let after = base
-            .activation(
-                polls,
-                &expected,
-                &base.definitions,
-                network,
-                20_200,
-                [3; 32],
-            )
-            .unwrap()
-            .apply(&expected, &base.definitions)
-            .unwrap();
-        assert_eq!(cutover.selection, after.selection);
-        assert!(crate::runtime::application_polls_enabled(&after.selection).unwrap());
+        for polls in [
+            crate::runtime::catalog::additions::APPLICATION_POLLS.module,
+            crate::runtime::catalog::additions::MLDSA_APPLICATION_POLLS.module,
+            crate::runtime::catalog::additions::MLDSA_THRESHOLD_POLLS.module,
+        ] {
+            let with_polls = base
+                .activation(polls, &repaired, &known, network, 20_000, [3; 32])
+                .unwrap()
+                .apply(&repaired, &known)
+                .unwrap();
+            let mut poll_known = known.clone();
+            poll_known.extend(with_polls.published);
+            let cutover = draft(network, &with_polls.selection, &poll_known)
+                .unwrap()
+                .apply(&with_polls.selection, &poll_known)
+                .unwrap();
+            let after = base
+                .activation(
+                    polls,
+                    &expected,
+                    &base.definitions,
+                    network,
+                    20_200,
+                    [3; 32],
+                )
+                .unwrap()
+                .apply(&expected, &base.definitions)
+                .unwrap();
+            assert_eq!(cutover.selection, after.selection);
+            assert!(crate::runtime::application_polls_enabled(&after.selection).unwrap());
+        }
         assert!(
             result
                 .selection

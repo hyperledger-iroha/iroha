@@ -3,9 +3,12 @@
 #[cfg(test)]
 mod source_refusal_tests;
 
+mod prefix;
 pub(in crate::sumeragi) mod retired;
 pub mod sccp;
 mod taira;
+pub(crate) use prefix::LaneCarrier;
+pub(in crate::sumeragi) use prefix::LanePrefix;
 pub(crate) use taira::TairaLaneSource;
 
 use crate::execution_attempt::{
@@ -193,7 +196,13 @@ pub(in crate::sumeragi) struct HistoryScan {
     archived_proof: Option<iroha_data_model::sumeragi_finality::SumeragiFinalityProof>,
     selected: LaneSelection,
     lane_cut_tip: Option<LaneCutTip>,
+    // Every other lane of the same walk. `None` in a scan that serves one lane alone.
+    followed: Option<prefix::FollowedLanes>,
+    created: Option<LaneCarrier>,
+    last: Option<LaneCarrier>,
     next: u64,
+    // The height before which a bounded turn of the follower yields.
+    turn_end: Option<u64>,
     current: Option<SharedSignedBlock>,
     current_bytes: Option<ChargedBuffer<u8>>,
     artifacts: Option<PrefixArtifactsRead>,
@@ -235,7 +244,10 @@ impl HistoryScan {
         };
         capture
             .map(|capture| {
-                Self::open_captured(capture, lane, incarnation).map_err(|(_, error)| error)
+                let mut scan =
+                    Self::open_captured(capture, lane, incarnation).map_err(|(_, error)| error)?;
+                scan.followed = Some(prefix::FollowedLanes::default());
+                Ok(scan)
             })
             .transpose()
     }
@@ -329,7 +341,11 @@ impl HistoryScan {
             archived_proof: None,
             selected: LaneSelection::new(lane, incarnation),
             lane_cut_tip: None,
+            followed: None,
+            created: None,
+            last: None,
             next: 1,
+            turn_end: None,
             current: None,
             current_bytes: None,
             artifacts: None,
@@ -383,6 +399,15 @@ impl HistoryScan {
     // exact current carrier and retained directory descriptor untouched for the next call.
     pub(in crate::sumeragi) fn complete(&mut self) -> Result<(), Attempt<io::Error>> {
         self.progress(None).map_err(original_history_attempt)
+    }
+
+    /// Verify at most `carriers` further heights and say whether this scan has completed. An
+    /// open scan stays as resumable as a refused one.
+    pub(super) fn advance(&mut self, carriers: u64) -> Result<bool, Attempt<io::Error>> {
+        self.turn_end = Some(self.next.saturating_add(carriers));
+        let outcome = self.complete();
+        self.turn_end = None;
+        outcome.map(|()| self.completed)
     }
 
     // Kura can decline to publish a recent cache entry if its length changed
@@ -458,39 +483,7 @@ impl HistoryScan {
                 return Err(invalid("lane evidence admission parent carrier differs").into());
             }
             if self.current_bytes.is_none() {
-                if self.read.is_none() {
-                    self.read = Some(
-                        self.archive
-                            .take()
-                            .expect("original archive owner")
-                            .read_job(self.next, hash),
-                    );
-                }
-                let bytes = loop {
-                    match self.read.as_mut().expect("original acquisition").poll() {
-                        Ok(Some(bytes)) => break bytes,
-                        Ok(None) => {}
-                        Err(NativeContextArchiveError::Io(error))
-                            if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => {
-                            let error = archive_error(error);
-                            return Err(if self.taira.is_some() {
-                                error.map_rejection(|error| io::Error::new(error.kind(), format!(
-                                    "required original Taira lane context at height {}: {error}", self.next
-                                )))
-                            } else {
-                                error
-                            });
-                        }
-                    }
-                };
-                self.archive = Some(
-                    self.read
-                        .take()
-                        .expect("completed acquisition")
-                        .into_archive(),
-                );
-                self.current_bytes = Some(bytes);
+                self.current_bytes = Some(self.read_context(self.next, hash)?);
             }
             if self.taira.is_some() {
                 self.observe_taira(hash, lookup.as_deref_mut())?;
@@ -504,7 +497,9 @@ impl HistoryScan {
                 .ok_or_else(|| invalid("native authority height exhausted"))?;
             // The retired reader serves multiple peers on one thread. Yield between
             // carriers without dropping the original archive, verifier or partial reads.
-            if lookup.is_some() && self.next <= self.height {
+            // The follower of the lane stores yields after its bounded turn as well.
+            let yields = lookup.is_some() || self.turn_end.is_some_and(|end| self.next >= end);
+            if yields && self.next <= self.height {
                 return Ok(());
             }
         }
@@ -518,12 +513,16 @@ impl HistoryScan {
             self.incarnation = incarnation;
             self.instance = instance;
         }
+        let active = self.selected.is_active(self.selected_height());
+        if active {
+            self.read_passed_contexts()?;
+        }
         self.archive
             .as_ref()
             .expect("complete namespace")
             .recheck_namespace()
             .map_err(archive_error)?;
-        if !self.selected.is_active(self.selected_height()) {
+        if !active {
             self.authority = None;
             self.completed = true;
             return Ok(());
@@ -585,6 +584,89 @@ impl HistoryScan {
         }
     }
 
+    // Acquire one archived context. A refusal keeps the original descriptor and partial bytes
+    // in `read`. The retry repeats the same step, so it asks for the same carrier.
+    fn read_context(
+        &mut self,
+        height: u64,
+        hash: HashOf<BlockHeader>,
+    ) -> Result<ChargedBuffer<u8>, Attempt<io::Error>> {
+        if self.read.is_none() {
+            self.read = Some(
+                self.archive
+                    .take()
+                    .expect("original archive owner")
+                    .read_job(height, hash),
+            );
+        }
+        let bytes = loop {
+            match self.read.as_mut().expect("original acquisition").poll() {
+                Ok(Some(bytes)) => break bytes,
+                Ok(None) => {}
+                Err(NativeContextArchiveError::Io(error))
+                    if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    let error = archive_error(error);
+                    return Err(if self.taira.is_some() {
+                        error.map_rejection(|error| {
+                            io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "required original Taira lane context at height {height}: {error}"
+                                ),
+                            )
+                        })
+                    } else {
+                        error
+                    });
+                }
+            }
+        };
+        self.archive = Some(
+            self.read
+                .take()
+                .expect("completed acquisition")
+                .into_archive(),
+        );
+        Ok(bytes)
+    }
+
+    // A scan that continues a verified prefix has not passed the creation of its lane, and
+    // without a new block not the tip either. Read those two contexts from the archive again.
+    // Each is checked against the complete write root that the walk authenticated for its
+    // carrier, exactly as the bytes of a passing walk are.
+    fn read_passed_contexts(&mut self) -> Result<(), Attempt<io::Error>> {
+        if self.authority.is_none() {
+            let carrier = self
+                .created
+                .ok_or_else(|| invalid("verified prefix does not name the lane creation"))?;
+            let read = self.read_carrier(carrier)?;
+            self.authority = Some(AuthorityRead::Payload(read));
+        }
+        if self.tip_payload.is_none() {
+            let carrier = self
+                .last
+                .filter(|carrier| carrier.position() == (self.selected_height(), self.carrier))
+                .ok_or_else(|| invalid("verified prefix ends before the captured State tip"))?;
+            let read = self.read_carrier(carrier)?;
+            self.tip_payload = Some(TipPayloadRead::Pending(read));
+        }
+        Ok(())
+    }
+
+    fn read_carrier(
+        &mut self,
+        carrier: LaneCarrier,
+    ) -> Result<LanePayloadRead, Attempt<io::Error>> {
+        let (height, hash) = carrier.position();
+        let bytes = self.read_context(height, hash)?;
+        Ok(LanePayloadRead::from_carrier(
+            bytes,
+            self.budget.clone(),
+            &carrier,
+        ))
+    }
+
     fn observe_native(
         &mut self,
         mut lookup: Option<&mut retired::Lookup>,
@@ -609,16 +691,27 @@ impl HistoryScan {
         };
         let bytes = self.current_bytes.take().expect("original context bytes");
         let selected_height = self.selected_height();
+        let network = self.network;
         let selected = &mut self.selected;
+        let followed = &mut self.followed;
+        let created = &mut self.created;
         let mut observe = |receipt: &crate::state::VerifiedNativeExecutionCarrier| {
-            if let Some(lookup) = lookup.as_deref_mut() {
-                return lookup.observe(receipt, selected);
+            let carrier = LaneCarrier::native(network, receipt);
+            if let Some(followed) = followed.as_mut() {
+                followed.observe(carrier, receipt.lanes(), selected);
             }
-            selected.observe(receipt.block().header().height().get(), receipt.lanes())
+            let creation = if let Some(lookup) = lookup.as_deref_mut() {
+                lookup.observe(receipt, selected)?
+            } else {
+                selected.observe(receipt.block().header().height().get(), receipt.lanes())?
+            };
+            if creation {
+                *created = Some(carrier);
+            }
+            Ok::<bool, io::Error>(creation)
         };
         let authority = &mut self.authority;
         let budget = &self.budget;
-        let network = self.network;
         let genesis_bytes = &mut self.genesis_bytes;
         let accept_genesis = |genesis: crate::state::VerifiedNativeExecutionCarrier| {
             let bytes = genesis_bytes
@@ -667,6 +760,7 @@ impl HistoryScan {
                     invalid("lane evidence parent differs from its original execution").into(),
                 );
             }
+            self.last = Some(LaneCarrier::native(network, &receipt));
             if observe(&receipt)? {
                 *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
                     bytes,

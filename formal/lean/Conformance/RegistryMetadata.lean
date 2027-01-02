@@ -6,7 +6,8 @@ import Lean.Data.Json
 
 /-! Concrete worlds for boxed registry metadata. Each call runs the catalog's entry on its own
 family world. Primary labels are independent of the domainless accounts. There is no fee policy.
-The data triggers have an owner-scoped account filter, indefinite repeats, and no contract call. -/
+The data triggers have an owner-scoped account filter, indefinite repeats, and no contract call.
+The root has no application polls, so no account key enrolls in one. -/
 
 namespace Iroha.Conformance
 open Iroha Lean
@@ -55,7 +56,7 @@ structure RegistryCall where
 
 def RegistryCall.model (r : RegistryCall) : Name :=
   match r.kind, r.value with
-  | .account, some _ => ``Retail.exec | .account, none => ``Account.remove
+  | .account, some _ => ``Poll.exec | .account, none => ``Account.remove
   | .trigger, some _ => ``Trigger.Set.run | .trigger, none => ``Trigger.Remove.run
   | .domain, some _ => ``Objects.SetDomain.run | .domain, none => ``Objects.RemoveDomain.run
   | .definition, some _ => ``Objects.SetAssetDefinition.run
@@ -90,7 +91,7 @@ def RegistrySetup.triggerState (s : RegistrySetup) : Trigger.State :=
   let action (id : Nat) : Option Trigger.Action := (s.triggers.find? (·.id == id)).map fun t =>
     ⟨⟨t.owner⟩, s.fields .trigger id, none, none⟩
   let initial : Trigger.State :=
-    ⟨⟨2, 1, s.limit⟩, [], fun id => (action id).map (fun _ => .data),
+    ⟨⟨2, 1, s.limit⟩, .absent, [], fun id => (action id).map (fun _ => .data),
      fun kind id => if kind == .data then action id else none, fun _ => none, fun _ _ => false,
      0, fun _ => none, false, decodeBool, decodeU64⟩
   {initial with activeIds := fun kind id => kind == .data && (action id).any (Trigger.active initial)}
@@ -103,7 +104,7 @@ def RegistryCall.evaluate (call : RegistryCall) (auth : AccountId) (s : Registry
     (label : AccountId → Option Retail.Alias) : List LedgerEvent × Except Err RegistryResult :=
   let ctx : Context := ⟨2, 1, s.limit⟩
   let base : World Account.State := ⟨ledger, authz, ⟨ctx, fun a => s.fields .account a.id⟩⟩
-  let retail : Retail.State := ⟨base.fam,
+  let typed : World Retail.State := ⟨ledger, authz, ⟨base.fam,
     { Iroha.Isi.Witness.Registry.retailTables with
       time := ordinaryTimeMs
       captureHeight := 2
@@ -112,9 +113,10 @@ def RegistryCall.evaluate (call : RegistryCall) (auth : AccountId) (s : Registry
       codec := { Iroha.Isi.Witness.Registry.retailCodec with
         domain := fun n _ => n.toNat?
         boolValue := decodeBool
-        accountDigest := (·.id) } }⟩
-  let typed : World Poll.State := ⟨ledger, authz, ⟨retail,
-    { Iroha.Isi.Witness.Registry.pollTables false with now := ordinaryTimeMs }⟩⟩
+        accountDigest := (·.id) } }⟩⟩
+  let account : World Poll.State := ⟨ledger, authz, ⟨typed.fam,
+    { Iroha.Isi.Witness.Registry.pollTables with
+      selected := false, installed := false, now := ordinaryTimeMs.toNat, height := 2 }⟩⟩
   let obj : World Objects.State := ⟨ledger, authz, ⟨ctx, domainOwner, definitionOwner,
     fun | .domain n => s.fields .domain n | .definition d => s.fields .definition d.id,
     decodeAllowlist⟩⟩
@@ -130,8 +132,7 @@ def RegistryCall.evaluate (call : RegistryCall) (auth : AccountId) (s : Registry
     | .account, n => x.metadata ⟨n⟩
     | other, n => s.fields other n
   match call.kind, call.value with
-  | .account, some v =>
-    eval (Poll.exec auth ⟨id⟩ k v) typed (fun w => accountFields w.base.base) (fun _ => active)
+  | .account, some v => eval (Poll.exec auth ⟨id⟩ k v) account (fun w => accountFields w.base.base) (fun _ => active)
   | .account, none => eval (Account.remove auth ⟨id⟩ k) base accountFields (fun _ => active)
   | .trigger, v =>
     let p := match v with | some x => Trigger.Set.run auth id k x | none => Trigger.Remove.run auth id k

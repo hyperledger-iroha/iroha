@@ -423,7 +423,7 @@ assert platform.system()=='Linux' and platform.machine()=='x86_64' and {plan['de
 assert os.geteuid()==0 and base.resolve()==base
 for ancestor in [base,*base.parents]:
  s=ancestor.lstat();assert stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022
-state=Path('/var/lib/taira-deployment')
+state=Path('/data/taira-kusd/var/lib/taira-deployment')
 for ancestor in state.parents:
  s=ancestor.lstat();assert stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022
 s=state.lstat();assert state.resolve()==state and stat.S_ISDIR(s.st_mode) and s.st_uid==s.st_gid==0 and stat.S_IMODE(s.st_mode)==0o700

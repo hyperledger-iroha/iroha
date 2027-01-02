@@ -263,6 +263,7 @@ pub struct PqFinalityArchiveV1 {
     output: PrivateDirectory,
     committed_beacons: Option<PrivateDirectory>,
     owner: File,
+    export_decisions: bool,
     mirrors: Vec<OwnerDirectory>,
     progress: Mutex<Progress>,
     retention: Mutex<Option<GameSessionProofRetentionV1>>,
@@ -309,6 +310,17 @@ impl PqFinalityArchiveV1 {
             history: Some(Box::new(history)),
             active: OnceLock::new(),
         })
+    }
+
+    /// Omit new duplicate public decision files on a replica. The operator
+    /// must retain a complete export elsewhere for cold proof consumers.
+    ///
+    /// The original voting, verification, replay quorum and beacon paths are
+    /// unchanged. Never remove, ignore or replace a previous decision file.
+    #[must_use]
+    pub fn without_decision_export(mut self) -> Self {
+        self.export_decisions = false;
+        self
     }
 
     /// Read original beacon evidence from the native commit path while the
@@ -432,6 +444,7 @@ impl PqFinalityArchiveV1 {
             output,
             committed_beacons: None,
             owner,
+            export_decisions: true,
             mirrors: readers,
             retention: Mutex::new(None),
             progress: Mutex::new(Progress {
@@ -606,8 +619,12 @@ impl PqFinalityArchiveV1 {
             if bytes.len() > PqArchivedDecisionV1::MAX_BYTES {
                 return Err(invalid());
             }
-            self.output
-                .write_atomic(name, &bytes, PublishMode::CreateNew)?;
+            // The bounded decision is still verified and encodable on every
+            // seat. Only the last, redundant file publication is optional.
+            if self.export_decisions {
+                self.output
+                    .write_atomic(name, &bytes, PublishMode::CreateNew)?;
+            }
         }
         Ok(next)
     }
@@ -1227,6 +1244,25 @@ mod tests {
                 .remove_private(decision_name(2))
                 .unwrap()
         );
+        // A replica with no separate decision export must recover twice
+        // without a mirror, a new vote, or a write of the missing decision.
+        let original_quorum = read(quorum_name(2));
+        for _ in 0..2 {
+            let (archive, mut worker) = reopen();
+            let archive = archive.without_decision_export();
+            let replay = archive.votes(network, 2);
+            let step = worker
+                .step(&view, &replay.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                .unwrap();
+            assert!(step.local_frame.is_none() && step.finalized.is_some());
+            assert!(archive.publish(network, &step));
+            assert!(archive.publish(network, &step));
+            assert_eq!(read(quorum_name(2)), original_quorum);
+            assert_eq!(read(vote_name(2)), original_vote);
+            assert!(!output.join(decision_name(2)).exists());
+            assert_eq!(worker.next_height(), Some(3));
+        }
+        // Full output remains the default and can reconstruct the same bytes.
         let (archive, mut worker) = reopen();
         let replay = archive.votes(network, 2);
         let step = worker

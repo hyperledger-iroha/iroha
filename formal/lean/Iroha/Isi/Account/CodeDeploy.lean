@@ -77,6 +77,57 @@ theorem no_replay (e who i w t) (h : (exec e who i).run w = .ok ((),t)) (other :
   rw [h₁, old] at h₂
   simp at h₂
 
+/-- The list and the height, as the nested activation reads them. -/
+def sameList (w t : State) : Prop :=
+  t.activation.core.triggers.registrars = w.activation.core.triggers.registrars ∧
+  t.activation.core.triggers.consentContext = w.activation.core.triggers.consentContext
+
+theorem HasSubject.list {who i p} {w t : World State} (h : HasSubject who i p w t) : sameList w.fam t.fam := by
+  obtain ⟨b,_,m,hm,rfl⟩ := h
+  have same : m.fam.activation = w.fam.activation := by
+    unfold Restored at hm
+    dsimp only at hm
+    split at hm
+    · rw [hm]
+    · obtain ⟨x,y,⟨_,_,rfl⟩,⟨_,_,rfl⟩,rfl⟩ := hm
+      rfl
+  simp only [sameList,pin,same,and_self]
+
+theorem Cleared.list {who raw} {w t : World State} (h : Cleared who raw w t) : sameList w.fam t.fam := by
+  cases raw with
+  | none => cases h; exact ⟨rfl,rfl⟩
+  | some old => obtain ⟨_,_,rfl⟩ := h; exact ⟨rfl,rfl⟩
+
+theorem Stopped.list {who old} {w t : World State} (h : Stopped who old w t) : sameList w.fam t.fam := by
+  cases old with
+  | none => cases h; exact ⟨rfl,rfl⟩
+  | some addr =>
+    obtain ⟨_,_,_,⟨_,_,_,rfl⟩,rfl⟩ := h
+    exact Instance.removeTriggers_list ..
+
+/-- A deployment is never enacted. If the new contract's manifest declares triggers, the committed list
+must let the deploying account through, or the block is genesis. -/
+theorem triggers_admitted (e who i w t) (h : (exec e who i).run w = .ok ((),t)) :
+    ∃ c p, Activation.plan c i.addr i.hash = .ok p ∧ (p.existing = some i.hash ∨
+      (Activation.cleaned c i.addr p).fam.core.descriptors p.admission.manifest.content = [] ∨
+      w.fam.activation.core.triggers.consentContext.height = 1 ∨
+      w.fam.activation.core.triggers.registrars = .absent ∨
+      ∃ l, w.fam.activation.core.triggers.registrars = .listed l ∧ who ∈ l) := by
+  obtain ⟨_,_,_,_,_,_,_,_,hs,⟨clear,stop,_,hc,hp,⟨_,⟨p,plan,change⟩,_⟩,_⟩,_⟩ := (ok_iff ..).mp h
+  refine ⟨_,p,plan,?_⟩
+  split at change
+  · rename_i same; exact Or.inl (by simpa using same)
+  · refine Or.inr ?_
+    by_cases none_ : (Activation.cleaned (project activationLens stop) i.addr p).fam.core.descriptors
+        p.admission.manifest.content = []
+    · exact Or.inl none_
+    · have ok := Activation.changed_admitted plan change none_
+      have l := hp.list.1.trans (hc.list.1.trans hs.list.1)
+      have c := hp.list.2.trans (hc.list.2.trans hs.list.2)
+      simp only [project,activationLens,Registry.TriggerRegistration.admitted,l,c,
+        Registry.TriggerPolicy.admitted_iff,beq_iff_eq,Bool.false_eq_true,false_or] at ok
+      exact Or.inr ok
+
 isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::CommitContractDeployment",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
@@ -97,6 +148,10 @@ isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn enable_registered_manifest_triggers(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_c10_manifest_triggers(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(super) fn ensure_admitted(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
     "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
@@ -108,7 +163,7 @@ isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [authority]
+  authority := [authority, triggers_admitted]
   conservation := [supply,balances]
   invariant := [advances,no_replay,fresh_lifecycle]
 

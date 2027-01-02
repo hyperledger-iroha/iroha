@@ -60,6 +60,10 @@ pub trait LaneStoreAuthorities: Send + Sync {
         incarnation: &[u8; 32],
         instance: Hash32,
     ) -> Result<Option<LaneStoreAuthority>, Attempt<io::Error>>;
+
+    /// Spend one bounded turn on verifying the applied chain ahead of the next request. It grants
+    /// nothing. An implementation without such a history has nothing to do.
+    fn follow(&self) {}
 }
 
 // Runtime, independent historical, and original proposal requests are separate interests.
@@ -282,6 +286,13 @@ impl LaneStores {
             lane,
             incarnation,
         )
+    }
+
+    /// Keep the verified history of the authorities near the applied tip. A store is requested
+    /// only once, so without this a lane that opens later would wait for every block since the
+    /// last request, and no leader builds while an active lane has no store.
+    pub(super) fn follow(&self) {
+        self.authorities.follow();
     }
 
     /// Recover one incarnation or return its already recovered shared owner.

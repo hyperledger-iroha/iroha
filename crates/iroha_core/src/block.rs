@@ -6750,18 +6750,40 @@ pub(crate) mod valid {
                         .parliament_anonymous_boards
                         .get_before_block(scope)
                 },
-                |scope| {
-                    crate::runtime::application_polls_enabled(
+                |scope, nullifier| {
+                    use crate::governance::application_poll;
+                    if !crate::runtime::application_polls_enabled(
                         state_block.world.runtime_selection.get_before_block(),
                     )
                     .unwrap_or(false)
-                        && state_block
-                            .world
-                            .smart_contract_state
-                            .get_before_block(&crate::governance::application_poll::scope_key(
-                                scope,
-                            ))
-                            .is_some()
+                    {
+                        return Err(BallotBudgetErrorV1::UnknownScope);
+                    }
+                    let bytes = state_block
+                        .world
+                        .smart_contract_state
+                        .get_before_block(&application_poll::scope_key(scope))
+                        .ok_or(BallotBudgetErrorV1::UnknownScope)?;
+                    // Only an already decided parent can exclude this poll input.
+                    // Opening, closing, rebinding or voting in this block cannot.
+                    // A local row decode refusal remains execution's responsibility.
+                    if let Ok(Some(poll)) = application_poll::poll_for_scope(scope, bytes)
+                        && poll.decided(
+                            nullifier,
+                            state_block
+                                .native_execution_tip()
+                                .map_or(0, |tip| tip.creation_time_ms()),
+                        )
+                    {
+                        return Err(BallotBudgetErrorV1::ApplicationDecided);
+                    }
+                    Ok(())
+                },
+                || {
+                    crate::runtime::parliament_anonymous_installed(
+                        state_block.world.runtime_selection.get_before_block(),
+                    )
+                    .unwrap_or(true)
                 },
                 ballots,
             )
@@ -6806,8 +6828,7 @@ pub(crate) mod valid {
                     )
                 })
                 .collect::<Vec<_>>();
-            let mut budget =
-                admission::SccpExemptBlockBudgetV1::from_parameters(parent.parameters());
+            let mut budget = admission::SccpExemptBlockBudgetV1::from_parent(parent);
             if classes.iter().all(|class| budget.admit(Some(*class))) {
                 Ok(())
             } else {

@@ -83,7 +83,7 @@ theorem Inv.register {w w' : World State} {b a d t} (hi : Inv w)
 theorem Inv.set {w w' : World State} {b a p} (hi : Inv w)
     (h : (SetPolicy.exec b a p).run w = .ok ((), w')) : Inv w' := by
   have hrev := fun x (hx : w.fam.head = some x) => SetPolicy.revision hx h
-  obtain ⟨_, hv, _, _, _, _, _, _, _, s, hs, rfl⟩ := (SetPolicy.ok_iff ..).1 h
+  obtain ⟨_, hv, _, _, _, _, _, _, _, _, s, hs, rfl⟩ := (SetPolicy.ok_iff ..).1 h
   obtain ⟨hrows, h', r, hh', _, _, _, hc⟩ := append_spec hs
   refine ⟨fun e => ?_, fun q hq => ?_, fun q x c hq hc2 => ?_, fun x c hc2 => ?_⟩
   · simp only [hh'] at e; cases e

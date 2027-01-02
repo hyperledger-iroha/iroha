@@ -106,6 +106,7 @@ def fam : State Unit where
   nft := ⟨fun n => if n = nft then some ⟨host, 5⟩ else none, fun _ _ => false, fun _ => none,
     fun _ => none, fun _ => 0, fun _ => 0⟩
   globalScoped _ := true
+  poolReserve _ := some false
   asset := ()
 
 def world : World (State Unit) :=

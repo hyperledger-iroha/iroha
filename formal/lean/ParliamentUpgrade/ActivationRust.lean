@@ -6,6 +6,10 @@ compares both returned worlds and local refusals, including failure of the activ
 installers before the caller may commit the block transaction. -/
 
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::fn selected(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::pub(super) fn preserves_reservation(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::pub(super) fn validate_transition(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::pub(super) fn validate_installation(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::fn apply_with_identities(
 
 namespace ParliamentUpgrade.ActivationRust
@@ -237,6 +241,18 @@ theorem activation_checked_private_sponsorship {b id r s x row}
   rw [activated] at settled
   have checked := (Upgrade.activated_iff.mp settled).1.checked
   cases hs : x.support <;> cases hp : x.native .privateSponsorship <;>
+    simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
+
+/-- Successful activation requires the catalog's vault transition check on
+the predecessor and applied selection. The returned Boolean is a native
+observation, including on changes submitted outside the draft API. -/
+theorem activation_checked_vault_deposit {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated) :
+    x.native .vaultDeposit = true := by
+  have settled := completed_row ok
+  rw [activated] at settled
+  have checked := (Upgrade.activated_iff.mp settled).1.checked
+  cases hs : x.support <;> cases hp : x.native .vaultDeposit <;>
     simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
 
 /-- An activated row on a supporting release passed the catalog-dependent SCCP

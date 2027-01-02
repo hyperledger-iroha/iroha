@@ -1,4 +1,5 @@
 import Iroha.Isi.Asset.Checked
+import Iroha.Isi.Registry.TriggerPolicy
 
 /-! Typed native trigger tables and the persistent writes for repetition changes. The separate
 lifecycle journal records consensus-visible execution output. Its finite work/output accounting,
@@ -38,6 +39,8 @@ structure Proposal where
 structure State where
   height : Nat
   committedBlockHashes : List Nat
+  /-- The committed list of accounts that may register triggers. -/
+  registrars : Registry.TriggerPolicy.Registrars
   proposals : List Proposal
   c10 : Nat → Option Row
   ids : Nat → Option Kind

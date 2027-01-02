@@ -3122,7 +3122,7 @@ durations and exact ballot directions. Arbitrary `NoritoJSON` public-input
 objects are intentionally not accepted.
 
 SCCP governance reads and `ToriiParliamentProposalV1` draft inputs validate all
-18 action bodies, their exact ordered base subjects, deployment destinations,
+19 action bodies, their exact ordered base subjects, deployment destinations,
 amounts, light-client settings and parameter bounds. The public draft parser also
 rejects duplicate JSON keys and noncanonical integer tokens. Live network identity,
 authorization, bootstrap authentication and committed state remain node checks.

@@ -6,7 +6,7 @@
 use super::super::FileSnapshot;
 use super::*;
 
-pub(super) const STATE_ROOT: &str = "/var/lib/taira-deployment";
+pub(super) const STATE_ROOT: &str = "/data/taira-kusd/var/lib/taira-deployment";
 const LOCK_FILE: &str = ".deployment.lock";
 const OWNER_FILE: &str = ".reset-owner.json";
 const OWNER_SCHEMA: &str = "iroha.taira.deployment.reset-owner.v1";

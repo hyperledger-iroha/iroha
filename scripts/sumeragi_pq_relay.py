@@ -23,6 +23,7 @@ import sys
 from urllib.parse import urlsplit
 
 MAX_FRAME = 4096
+MAX_QUORUM = 128 * 1024  # QUORUM_BYTES in finality/pq/archive.rs
 MAX_DECISION = 33 * 1024 * 1024
 MAX_HEIGHT = (1 << 64) - 1
 TAIRA_NETWORK = "4978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91"
@@ -231,19 +232,25 @@ class Origin:
                 writer.close()
 
 
+def local_progress(archive: int, height: int) -> bool:
+    """Local transport cursor only. Core authenticates and recovers the quorum."""
+    # Core writes the replay quorum on every seat before the optional decision.
+    # Check both paths even when the first exists, still refusing unsafe files.
+    quorum = _info(archive, f"quorum-{height:020}.norito", MAX_QUORUM)
+    decision = _info(archive, f"decision-{height:020}.norito", MAX_DECISION)
+    return quorum is not None or decision is not None
+
+
 async def follow(archive: int, replica: int, origin: Origin, first=2, through=MAX_HEIGHT):
     """Follow only local progress. The remote cannot allocate arbitrary heights."""
     require(2 <= first <= through <= MAX_HEIGHT, "invalid interval")
     require(not os.path.samestat(os.fstat(archive), os.fstat(replica)), "aliased replica")
     for height in range(first, through + 1):
-        # The presence of a local decision ends polling, never a remote status.
-        # This is a transport cursor only. Core owns verification and recovery.
-        decision = f"decision-{height:020}.norito"
         failures = 0
-        while _info(archive, decision, MAX_DECISION) is None:
+        while not local_progress(archive, height):
             # An incoming validator may be an observer for this entire
             # epoch. Prefetch this single slot even without a local vote.
-            # Only a decision in the local archive unlocks another slot.
+            # Only local progress unlocks another slot, never a remote status.
             try:
                 frame = await origin.fetch(height)
             except (TimeoutError, OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
@@ -252,7 +259,7 @@ async def follow(archive: int, replica: int, origin: Origin, first=2, through=MA
                     print(f"Vote unavailable at height {height}, retry {failures}", file=sys.stderr)
                 await asyncio.sleep(min(2, 0.2 * failures))
                 continue
-            if _info(archive, decision, MAX_DECISION) is None:
+            if not local_progress(archive, height):
                 stage(replica, height, frame)
             failures = 0
             await asyncio.sleep(0.2)

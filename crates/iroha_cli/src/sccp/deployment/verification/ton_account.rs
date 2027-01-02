@@ -56,13 +56,25 @@ impl<'a> Reader<'a> {
 /// <https://github.com/ton-blockchain/ton/blob/master/crypto/block/block.tlb>.
 /// This is an RPC observation, not a TON-finality proof or permission to register a route.
 fn account_code(state: &[u8], account: &[u8; 32]) -> Result<SccpTonCodeRefV1> {
+    // A liteserver answers an account that does not exist with an empty state.
+    let absent = || {
+        eyre!(
+            "TON account 0:{} does not exist: the minter is not deployed",
+            hex::encode(account)
+        )
+    };
+    if state.is_empty() {
+        return Err(absent());
+    }
     let root = cell_from_boc(state)?;
     let mut reader = Reader {
         cell: &root,
         bit: 0,
         reference: 0,
     };
-    ensure!(reader.uint(1)? == 1, "TON account is absent");
+    if reader.uint(1)? != 1 {
+        return Err(absent());
+    }
     ensure!(
         reader.uint(2)? == 2
             && reader.uint(1)? == 0

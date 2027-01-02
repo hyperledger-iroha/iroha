@@ -1,6 +1,6 @@
 //! SCCP v1 profiles, identity words and lanes (spec §2).
 //!
-//! The seven first-release profiles, their 1-byte tags, 32-byte identity words,
+//! The eight first-release profiles, their 1-byte tags, 32-byte identity words,
 //! `network_bytes(p) = tag(p) ‖ identity_word(p)` (33 bytes) and
 //! `lane_bytes(source, target) = network_bytes(source) ‖ network_bytes(target)` (66 bytes).
 //! Taira's identity word is its runtime `NetworkId` (the genesis header hash); nothing
@@ -10,32 +10,34 @@ use iroha_data_model::bridge::SccpNetworkV1;
 
 use super::{
     constants::{
-        BSC_CHAIN_ID, CODEC_EVM_ADDRESS20, CODEC_SOLANA_ADDRESS32, CODEC_TAIRA_ACCOUNT,
-        CODEC_TON_ACCOUNT36, DOMAIN_BSC, DOMAIN_ETHEREUM, DOMAIN_SOLANA, DOMAIN_SORA_TAIRA,
-        DOMAIN_TON, DOMAIN_TON_TESTNET, DOMAIN_TON_TESTNET_KUSD, ETHEREUM_CHAIN_ID,
+        BSC_CHAIN_ID, CODEC_EVM_ADDRESS20, CODEC_SOLANA_ACCOUNT32, CODEC_TAIRA_ACCOUNT,
+        CODEC_TON_ACCOUNT36, DOMAIN_BSC, DOMAIN_ETHEREUM, DOMAIN_ETHEREUM_SEPOLIA,
+        DOMAIN_SOLANA_TESTNET, DOMAIN_SORA_TAIRA, DOMAIN_TON, DOMAIN_TON_TESTNET,
+        DOMAIN_TON_TESTNET_KUSD, ETHEREUM_CHAIN_ID, ETHEREUM_SEPOLIA_CHAIN_ID,
         MAX_VOID_FROZEN_RANGE_EVM, MAX_VOID_FROZEN_RANGE_SOLANA, MAX_VOID_FROZEN_RANGE_TON,
-        TAG_BSC, TAG_ETHEREUM, TAG_SOLANA, TAG_SORA_TAIRA, TAG_TON, TAG_TON_TESTNET,
-        TAG_TON_TESTNET_KUSD,
+        SOLANA_TESTNET_GENESIS_HASH, TAG_BSC, TAG_ETHEREUM, TAG_ETHEREUM_SEPOLIA,
+        TAG_SOLANA_TESTNET, TAG_SORA_TAIRA, TAG_TON, TAG_TON_TESTNET, TAG_TON_TESTNET_KUSD,
     },
     hashes::word_u64,
 };
 
 /// Every first-release profile in tag order.
-pub const ALL_NETWORKS: [SccpNetworkV1; 7] = [
+pub const ALL_NETWORKS: [SccpNetworkV1; 8] = [
     SccpNetworkV1::SoraTaira,
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
     SccpNetworkV1::TonTestnet,
     SccpNetworkV1::TonTestnetKusd,
-    SccpNetworkV1::SolanaMainnet,
+    SccpNetworkV1::SolanaTestnet,
+    SccpNetworkV1::EthereumSepolia,
 ];
 
-/// The six external profiles in tag order.
-pub const EXTERNAL_NETWORKS: [SccpNetworkV1; 6] =
+/// The seven external profiles in tag order.
+pub const EXTERNAL_NETWORKS: [SccpNetworkV1; 7] =
     iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1;
 
-/// Profile tag (§2.1): `0x40`, `0x41`, `0x42` or `0x44` to `0x47`. Tag `0x43` is unassigned.
+/// Profile tag (§2.1): `0x40` to `0x48` without `0x43`, which is unassigned.
 #[must_use]
 pub const fn tag(network: SccpNetworkV1) -> u8 {
     match network {
@@ -45,12 +47,13 @@ pub const fn tag(network: SccpNetworkV1) -> u8 {
         SccpNetworkV1::TonMainnet => TAG_TON,
         SccpNetworkV1::TonTestnet => TAG_TON_TESTNET,
         SccpNetworkV1::TonTestnetKusd => TAG_TON_TESTNET_KUSD,
-        SccpNetworkV1::SolanaMainnet => TAG_SOLANA,
+        SccpNetworkV1::SolanaTestnet => TAG_SOLANA_TESTNET,
+        SccpNetworkV1::EthereumSepolia => TAG_ETHEREUM_SEPOLIA,
     }
 }
 
 /// SCCP domain id of a profile (Taira 0, ETH 1, BSC 2, TON mainnet 4, TON testnet 6, Taira KUSD
-/// on TON testnet 7, Solana 8). Domains 3 and 5 are unassigned.
+/// on TON testnet 7, Solana testnet 8, Sepolia 9). Domains 3 and 5 are unassigned.
 #[must_use]
 pub const fn domain(network: SccpNetworkV1) -> u32 {
     network.domain_id()
@@ -67,7 +70,8 @@ pub const fn network_from_domain(domain: u32) -> Option<SccpNetworkV1> {
         DOMAIN_TON => Some(SccpNetworkV1::TonMainnet),
         DOMAIN_TON_TESTNET => Some(SccpNetworkV1::TonTestnet),
         DOMAIN_TON_TESTNET_KUSD => Some(SccpNetworkV1::TonTestnetKusd),
-        DOMAIN_SOLANA => Some(SccpNetworkV1::SolanaMainnet),
+        DOMAIN_SOLANA_TESTNET => Some(SccpNetworkV1::SolanaTestnet),
+        DOMAIN_ETHEREUM_SEPOLIA => Some(SccpNetworkV1::EthereumSepolia),
         _ => None,
     }
 }
@@ -84,27 +88,6 @@ pub const fn asset_id(network: SccpNetworkV1) -> Option<&'static str> {
     iroha_data_model::sccp::escrow::sccp_route_asset_id_text(network)
 }
 
-/// What a holder of an external profile's wrapped token must know (§4.18): the one Taira network
-/// that redeems it, because a Taira reset strands the supply. `None` for Taira.
-///
-/// The destination contracts publish the same text as the token's description.
-#[must_use]
-pub fn token_description(network: SccpNetworkV1, taira_network_id: &[u8; 32]) -> Option<String> {
-    let token = match network {
-        SccpNetworkV1::SoraTaira => return None,
-        SccpNetworkV1::EthereumMainnet
-        | SccpNetworkV1::BscMainnet
-        | SccpNetworkV1::TonMainnet
-        | SccpNetworkV1::TonTestnet
-        | SccpNetworkV1::SolanaMainnet => "Taira test XOR",
-        SccpNetworkV1::TonTestnetKusd => "Taira test KUSD",
-    };
-    let digits = taira_network_id.map(|byte| format!("{byte:02X}")).concat();
-    Some(format!(
-        "{token}; redeemable only on Taira network {digits}"
-    ))
-}
-
 /// Account codec of an external profile's own accounts (§3.1, §3.2); `None` for Taira.
 ///
 /// This is the recipient codec of Taira → X and the sender codec of X → Taira.
@@ -112,11 +95,13 @@ pub fn token_description(network: SccpNetworkV1, taira_network_id: &[u8; 32]) ->
 pub const fn external_account_codec(network: SccpNetworkV1) -> Option<u8> {
     match network {
         SccpNetworkV1::SoraTaira => None,
-        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => Some(CODEC_EVM_ADDRESS20),
+        SccpNetworkV1::EthereumMainnet
+        | SccpNetworkV1::BscMainnet
+        | SccpNetworkV1::EthereumSepolia => Some(CODEC_EVM_ADDRESS20),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             Some(CODEC_TON_ACCOUNT36)
         }
-        SccpNetworkV1::SolanaMainnet => Some(CODEC_SOLANA_ADDRESS32),
+        SccpNetworkV1::SolanaTestnet => Some(CODEC_SOLANA_ACCOUNT32),
     }
 }
 
@@ -129,34 +114,35 @@ pub const fn account_codec(network: SccpNetworkV1) -> u8 {
     }
 }
 
-/// EVM `block.chainid` of an EVM profile (ETH, BSC); `None` otherwise.
+/// EVM `block.chainid` of an EVM profile (ETH, BSC, Sepolia); `None` otherwise.
 #[must_use]
 pub const fn evm_chain_id(network: SccpNetworkV1) -> Option<u64> {
     match network {
         SccpNetworkV1::EthereumMainnet => Some(ETHEREUM_CHAIN_ID),
+        SccpNetworkV1::EthereumSepolia => Some(ETHEREUM_SEPOLIA_CHAIN_ID),
         SccpNetworkV1::BscMainnet => Some(BSC_CHAIN_ID),
         SccpNetworkV1::SoraTaira
         | SccpNetworkV1::TonMainnet
         | SccpNetworkV1::TonTestnet
         | SccpNetworkV1::TonTestnetKusd
-        | SccpNetworkV1::SolanaMainnet => None,
+        | SccpNetworkV1::SolanaTestnet => None,
     }
 }
 
 /// Most nonces one frozen void of an external destination may name (§4.16, §5.1.8): the
-/// `voidFrozen` range bound on ETH and BSC, one `sccp_void_frozen` bucket on TON, one nonce on
-/// Solana; `None` for Taira, which is never a destination.
+/// `voidFrozen` range bound on the EVM chains and Solana, one `sccp_void_frozen` bucket on TON; `None`
+/// for Taira, which is never a destination.
 #[must_use]
 pub const fn max_void_frozen_range(network: SccpNetworkV1) -> Option<u64> {
     match network {
         SccpNetworkV1::SoraTaira => None,
-        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => {
-            Some(MAX_VOID_FROZEN_RANGE_EVM)
-        }
+        SccpNetworkV1::EthereumMainnet
+        | SccpNetworkV1::BscMainnet
+        | SccpNetworkV1::EthereumSepolia => Some(MAX_VOID_FROZEN_RANGE_EVM),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             Some(MAX_VOID_FROZEN_RANGE_TON)
         }
-        SccpNetworkV1::SolanaMainnet => Some(MAX_VOID_FROZEN_RANGE_SOLANA),
+        SccpNetworkV1::SolanaTestnet => Some(MAX_VOID_FROZEN_RANGE_SOLANA),
     }
 }
 
@@ -171,18 +157,19 @@ pub fn word_i32(value: i32) -> [u8; 32] {
 
 /// Identity word of a profile (§2.1).
 ///
-/// Taira: the 32 bytes of its `NetworkId`; ETH `word(1)`; BSC `word(56)`; TON
-/// two's-complement `int256` of its global ID; Solana the genesis hash of its cluster.
+/// Taira: the 32 bytes of its `NetworkId`; ETH `word(1)`; BSC `word(56)`; Sepolia
+/// `word(11155111)`; TON two's-complement `int256` of its global ID; Solana the genesis hash of its cluster.
 #[must_use]
 pub fn identity_word(network: SccpNetworkV1, taira_network_id: &[u8; 32]) -> [u8; 32] {
     match network {
         SccpNetworkV1::SoraTaira => *taira_network_id,
         SccpNetworkV1::EthereumMainnet => word_u64(ETHEREUM_CHAIN_ID),
+        SccpNetworkV1::EthereumSepolia => word_u64(ETHEREUM_SEPOLIA_CHAIN_ID),
         SccpNetworkV1::BscMainnet => word_u64(BSC_CHAIN_ID),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             word_i32(network.ton_global_id().expect("TON profile"))
         }
-        SccpNetworkV1::SolanaMainnet => crate::light_client::solana::SOLANA_MAINNET_GENESIS_HASH,
+        SccpNetworkV1::SolanaTestnet => SOLANA_TESTNET_GENESIS_HASH,
     }
 }
 
@@ -224,7 +211,7 @@ mod tests {
             assert_eq!(domain(network), network.domain_id());
         }
         // Domain 5 belonged to the removed TRON profile.
-        for unassigned in [3, 5, 9, u32::MAX] {
+        for unassigned in [3, 5, 10, u32::MAX] {
             assert_eq!(network_from_domain(unassigned), None, "{unassigned}");
         }
         assert_eq!(route_id(SccpNetworkV1::SoraTaira), None);
@@ -236,40 +223,24 @@ mod tests {
                 "taira_ton_xor",
                 "taira_ton_testnet_xor",
                 "taira_ton_testnet_kusd",
-                "taira_sol_xor"
+                "taira_solana_testnet_xor",
+                "taira_eth_sepolia_xor"
             ]
         );
         assert_eq!(asset_id(SccpNetworkV1::SoraTaira), None);
         assert_eq!(
             EXTERNAL_NETWORKS.map(|network| asset_id(network).expect("external route")),
-            ["xor", "xor", "xor", "xor", "kusd", "xor"]
+            ["xor", "xor", "xor", "xor", "kusd", "xor", "xor"]
         );
-    }
-
-    #[test]
-    fn token_descriptions_name_the_redeeming_network() {
-        let mut id = [0_u8; 32];
-        id[0] = 0x4a;
-        id[31] = 0xbf;
-        let digits = format!("4A{}BF", "00".repeat(30));
-        for network in ALL_NETWORKS {
-            let expected = match network {
-                SccpNetworkV1::SoraTaira => None,
-                SccpNetworkV1::TonTestnetKusd => Some("Taira test KUSD"),
-                _ => Some("Taira test XOR"),
-            }
-            .map(|token| format!("{token}; redeemable only on Taira network {digits}"));
-            assert_eq!(token_description(network, &id), expected, "{network:?}");
-        }
     }
 
     #[test]
     fn tags_are_the_spec_table_and_0x43_is_unassigned() {
         assert_eq!(
             ALL_NETWORKS.map(tag),
-            [0x40, 0x41, 0x42, 0x44, 0x45, 0x46, 0x47]
+            [0x40, 0x41, 0x42, 0x44, 0x45, 0x46, 0x47, 0x48]
         );
-        assert_eq!(ALL_NETWORKS.map(domain), [0, 1, 2, 4, 6, 7, 8]);
+        assert_eq!(ALL_NETWORKS.map(domain), [0, 1, 2, 4, 6, 7, 8, 9]);
         assert_eq!(ALL_NETWORKS[1..], EXTERNAL_NETWORKS);
     }
 
@@ -300,6 +271,13 @@ mod tests {
             network_bytes(SccpNetworkV1::TonTestnetKusd, &TAIRA),
             network_bytes(SccpNetworkV1::TonTestnet, &TAIRA)
         );
+        assert_eq!(
+            identity_word(SccpNetworkV1::SolanaTestnet, &TAIRA),
+            SOLANA_TESTNET_GENESIS_HASH
+        );
+        let sepolia = identity_word(SccpNetworkV1::EthereumSepolia, &TAIRA);
+        assert_eq!(sepolia[..29], [0; 29]);
+        assert_eq!(sepolia[29..], [0xaa, 0x36, 0xa7]);
     }
 
     #[test]
@@ -343,16 +321,27 @@ mod tests {
         assert_eq!(account_codec(SccpNetworkV1::EthereumMainnet), 2);
         assert_eq!(account_codec(SccpNetworkV1::BscMainnet), 2);
         assert_eq!(account_codec(SccpNetworkV1::TonMainnet), 7);
+        assert_eq!(account_codec(SccpNetworkV1::SolanaTestnet), 8);
         assert_eq!(external_account_codec(SccpNetworkV1::SoraTaira), None);
         assert_eq!(evm_chain_id(SccpNetworkV1::EthereumMainnet), Some(1));
         assert_eq!(evm_chain_id(SccpNetworkV1::BscMainnet), Some(56));
         assert_eq!(evm_chain_id(SccpNetworkV1::TonMainnet), None);
+        assert_eq!(evm_chain_id(SccpNetworkV1::SolanaTestnet), None);
+        assert_eq!(account_codec(SccpNetworkV1::EthereumSepolia), 2);
+        assert_eq!(
+            evm_chain_id(SccpNetworkV1::EthereumSepolia),
+            Some(11_155_111)
+        );
     }
 
     #[test]
     fn frozen_void_ranges_follow_each_destination() {
         assert_eq!(max_void_frozen_range(SccpNetworkV1::SoraTaira), None);
-        for network in [SccpNetworkV1::EthereumMainnet, SccpNetworkV1::BscMainnet] {
+        for network in [
+            SccpNetworkV1::EthereumMainnet,
+            SccpNetworkV1::BscMainnet,
+            SccpNetworkV1::EthereumSepolia,
+        ] {
             assert_eq!(max_void_frozen_range(network), Some(256));
         }
         assert_eq!(max_void_frozen_range(SccpNetworkV1::TonMainnet), Some(512));

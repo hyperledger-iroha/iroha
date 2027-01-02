@@ -90,23 +90,16 @@ pub(super) fn resolve_profiles(
 ) -> Result<SccpChainProfilesV1> {
     let catalog = SccpLcProfileCatalogV1::compiled();
     eyre::ensure!(
-        rows.iter()
-            .all(|row| SCCP_LC_PROFILE_NETWORKS_V1.contains(&row.network)),
-        "capabilities name a light-client profile of an unknown network"
+        rows.len() == SCCP_LC_PROFILE_NETWORKS_V1.len(),
+        "capabilities must name all {} light-client profiles",
+        SCCP_LC_PROFILE_NETWORKS_V1.len()
     );
     let mut active = catalog.genesis();
     for network in SCCP_LC_PROFILE_NETWORKS_V1 {
         let mut matching = rows.iter().filter(|row| row.network == network);
-        let Some(row) = matching.next() else {
-            // An attested network has no profile until the first one is activated. The policy
-            // hash below still covers a row that was left out.
-            eyre::ensure!(
-                network.is_attested(),
-                "missing {} active profile",
-                network.profile_key()
-            );
-            continue;
-        };
+        let row = matching
+            .next()
+            .ok_or_else(|| eyre!("missing {} active profile", network.profile_key()))?;
         eyre::ensure!(matching.next().is_none(), "duplicate active profile");
         active = active.with(
             network,
@@ -153,15 +146,30 @@ fn backfill_range(first: u64, checkpoint: u64, maximum: u32) -> Result<Vec<u64>>
     Ok((first..=checkpoint).collect())
 }
 
+/// How `network` frames the headers of a backfill. Refused for a source chain without one, before
+/// anything is read.
+fn header_segment(network: SccpNetworkV1) -> Result<fn(Vec<Vec<u8>>) -> SccpLcSegmentV1> {
+    use iroha_sccp::light_client::{bsc::BscHeaderSegmentV1, ethereum::EthereumHeaderSegmentV1};
+    Ok(match network {
+        SccpNetworkV1::EthereumMainnet => {
+            |headers| SccpLcSegmentV1::Ethereum(EthereumHeaderSegmentV1 { headers })
+        }
+        SccpNetworkV1::EthereumSepolia => {
+            |headers| SccpLcSegmentV1::EthereumSepolia(EthereumHeaderSegmentV1 { headers })
+        }
+        SccpNetworkV1::BscMainnet => |headers| SccpLcSegmentV1::Bsc(BscHeaderSegmentV1 { headers }),
+        _ => {
+            return Err(eyre!(
+                "{} has no backfill, only Ethereum and BSC have one",
+                network.profile_key()
+            ));
+        }
+    })
+}
+
 fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
     let network = super::parse_network(&args.network)?;
-    eyre::ensure!(
-        matches!(
-            network,
-            SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet
-        ),
-        "Backfill is defined only for Ethereum and BSC"
-    );
+    let segment = header_segment(network)?;
     let client = super::blocking(context)?;
     let profiles = active_profiles(&client, *context.config().network_id.as_bytes())?;
     let view = super::ToriiLightClient::read(&client, network, &profiles)?;
@@ -173,10 +181,8 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
         "the selected height is not an exact retained checkpoint"
     );
     let hard_bound = match network {
-        SccpNetworkV1::EthereumMainnet => {
-            iroha_sccp::light_client::profile::ETHEREUM_MAX_BACKFILL_HEADERS
-        }
-        _ => iroha_sccp::light_client::profile::BSC_MAX_SEGMENT_HEADERS,
+        SccpNetworkV1::BscMainnet => iroha_sccp::light_client::profile::BSC_MAX_SEGMENT_HEADERS,
+        _ => iroha_sccp::light_client::profile::ETHEREUM_MAX_BACKFILL_HEADERS,
     };
     let maximum = view
         .light_client
@@ -186,22 +192,13 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
     let heights = backfill_range(args.first_height, args.checkpoint_height, maximum)?;
     let rpc = super::evm::connect_chain_config(&context.sccp_config()?, &args.rpc_url, network)?;
     let now = super::wall_clock_ms();
-    let replay = view.replay()?;
     let advance = iroha_sccp_rpc::builders::build_verified(
         rpc.transport().endpoints(),
         || {
             let headers = evm_headers_at(&rpc, &heights)?;
-            let segment = match network {
-                SccpNetworkV1::EthereumMainnet => SccpLcSegmentV1::Ethereum(
-                    iroha_sccp::light_client::ethereum::EthereumHeaderSegmentV1 { headers },
-                ),
-                _ => SccpLcSegmentV1::Bsc(iroha_sccp::light_client::bsc::BscHeaderSegmentV1 {
-                    headers,
-                }),
-            };
-            backfill_bytes(segment)
+            backfill_bytes(segment(headers))
         },
-        |advance| replay.clone().advance(advance, now).map(|_| ()),
+        |advance| view.replay().advance(advance, now).map(|_| ()),
     )?;
     context.finish(vec![InstructionBox::from(AdvanceSccpLightClientV1 {
         network,

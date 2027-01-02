@@ -1,17 +1,21 @@
 //! Transport tests for `iroha_sccp_rpc`.
 //!
 //! An in-process `TcpListener` mock HTTP server replays responses recorded from
-//! public mainnet endpoints (`fixtures/sccp/rpc/transport`) and synthetic
+//! public endpoints (`fixtures/sccp/rpc`) and synthetic
 //! failures. Nothing here touches the network.
 
 #[path = "transport/block_proof.rs"]
 mod block_proof;
 #[path = "transport/destination_receipts.rs"]
 mod destination_receipts;
+#[path = "transport/ethereum_sepolia.rs"]
+mod ethereum_sepolia;
 #[path = "transport/large_receipts.rs"]
 mod large_receipts;
 #[path = "transport/receipt_limits.rs"]
 mod receipt_limits;
+#[path = "transport/solana.rs"]
+mod solana;
 #[path = "transport/transaction_proof.rs"]
 mod transaction_proof;
 

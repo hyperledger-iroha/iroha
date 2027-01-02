@@ -125,6 +125,22 @@ fn restart_around_an_election() {
         canonical_state_snapshot_hash(&restored).unwrap(),
         canonical_state_snapshot_hash(chain.state()).unwrap()
     );
+    // The canonical snapshot hash omits derived rows. Check both the openings
+    // rebuilt from the checkpoint prefix and the one added by replay.
+    let draws = |state: &State| {
+        let view = state.view();
+        view.world()
+            .pq_governance_draws()
+            .iter()
+            .map(|(key, id)| (key.clone(), *id))
+            .collect::<Vec<_>>()
+    };
+    let live = draws(chain.state());
+    assert_eq!(
+        live.iter().map(|((_, slot), _)| *slot).collect::<Vec<_>>(),
+        [5, 11, 17]
+    );
+    assert_eq!(draws(&restored), live);
     // The election is applied, so the writer resumes at this height.
     snapshot::try_write_snapshot(chain.state(), &store, &signer, chunk).unwrap();
 }

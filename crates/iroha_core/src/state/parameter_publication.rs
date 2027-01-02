@@ -171,6 +171,30 @@ impl StateTransaction<'_, '_> {
         self.prepare_parameter_change_with_events(next, None, None, EventSequence::NativeFxPair)
     }
 
+    /// Only its pool can debit the reserve of a private pool, so no fee, refund or slash could
+    /// ever leave such an account.
+    fn refuse_privacy_pool_reserves(
+        &self,
+        accounts: [&iroha_data_model::account::AccountId; 2],
+    ) -> Result<(), ParameterChangeError> {
+        for account in accounts {
+            match crate::smartcontracts::isi::asset::isi::backs_privacy_pool(self, account) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(ParameterChangeError::Invalid(
+                        "fee or staking policy names the reserve of a private pool",
+                    ));
+                }
+                Err(_) => {
+                    return Err(ParameterChangeError::Invalid(
+                        "the retained reserves of private pools are invalid",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The escrow and the slash sink are registered and may receive the staking currency.
     fn check_staking_custody_accounts(
         &self,
@@ -266,7 +290,7 @@ impl StateTransaction<'_, '_> {
                     && (current
                         .custom()
                         .contains_key(ParliamentBallotParametersV1::parameter_id())
-                        || crate::runtime::parliament_anonymous_installed(
+                        || crate::runtime::anonymous_ballots_installed(
                             self.world.runtime_selection(),
                         )
                         .map_err(|_| {
@@ -315,6 +339,9 @@ impl StateTransaction<'_, '_> {
                 return Err(ParameterChangeError::Invalid(
                     "the PQ epoch beacon can only be selected by signed genesis",
                 ));
+            }
+            if custom.id() == iroha_data_model::parameter::sccp_outbound_seats::parameter_id() {
+                crate::smartcontracts::isi::sccp::outbound_seats::admit(self, custom)?;
             }
             if custom.id().name().as_ref() == ValidatorVotingUpgradeV1::PARAMETER_ID_STR {
                 use super::WorldReadOnly as _;
@@ -392,6 +419,10 @@ impl StateTransaction<'_, '_> {
                             "root fee successor is absent",
                         ))?;
                 proposed.validate_for_scope(&scope)?;
+                self.refuse_privacy_pool_reserves([
+                    &proposed.fee_sink_account_id,
+                    &proposed.sponsor_vault_custody_account_id,
+                ])?;
                 if proposed.fee_sink_account_id == proposed.sponsor_vault_custody_account_id
                     && crate::executor::private_sponsorship_enabled(&self.world)
                 {
@@ -427,6 +458,10 @@ impl StateTransaction<'_, '_> {
                     self.network_id(),
                     policy,
                 )?;
+                self.refuse_privacy_pool_reserves([
+                    &policy.stake_escrow_account_id,
+                    &policy.slash_sink_account_id,
+                ])?;
                 // Signed genesis may set the policy before it registers these accounts. Later,
                 // a sink that cannot receive a due slash would stop every proposer.
                 if !crate::executor::is_initial_genesis_context(self) {

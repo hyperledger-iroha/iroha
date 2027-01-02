@@ -36,7 +36,7 @@ def action : Action :=
   ⟨1, ⟨3⟩, some 5, .pipeline, 0, none, false, true, true, some none, 0, [], none, false, true, 0⟩
 
 def state : State :=
-  ⟨10, 1000, triggerSelection, triggerSelection, fun _ => none, false, 1, 100, 10, some (4, 4), [],
+  ⟨10, 1000, triggerSelection, triggerSelection, fun _ => none, false, 1, 100, 10, some (4, 4), .absent, [],
     fun _ _ => true, fun _ => none, fun _ => none, fun _ => none, fun _ => false, fun _ => none, 0,
     fun _ => none, fun _ => none, fun _ => 0, fun _ => none, false⟩
 
@@ -69,6 +69,16 @@ theorem current_succeeds :
   decide +kernel
 
 witness "iroha.runtime.consent.trigger.current.v1" := current_succeeds
+
+/-- At height ten both instructions ask a committed list about the submitting account. -/
+theorem registration_list :
+    let c10 := fun (p : Registry.TriggerPolicy.Registrars) =>
+      (registerC10 env [] ⟨3⟩ action).succeeds ⟨emptyLedger, emptyAuthz, {state with registrars := p}⟩
+    let current := fun (p : Registry.TriggerPolicy.Registrars) =>
+      (registerCurrent env [] ⟨3⟩ action).succeeds ⟨emptyLedger, emptyAuthz, {state with registrars := p}⟩
+    c10 (.listed [⟨3⟩]) = true ∧ c10 (.listed [⟨4⟩]) = false ∧ c10 (.listed []) = false ∧
+    c10 .unreadable = false ∧ current (.listed [⟨3⟩]) = true ∧ current (.listed [⟨4⟩]) = false ∧
+    current (.listed []) = false ∧ current .unreadable = false := by decide +kernel
 
 end Triggers
 

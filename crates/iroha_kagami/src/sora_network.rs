@@ -155,7 +155,8 @@ pub struct Args {
     /// Taira still starts with four validators. Defaults to four.
     #[arg(long, value_name = "COUNT")]
     taira_max_validators: Option<NonZeroU16>,
-    /// Prepare Taira for ML-DSA-65 consensus and a separate SCCP signing roster.
+    /// Prepare Taira for ML-DSA-65 consensus. Each validator also gets a BLS key under which
+    /// other chains know it (SCCP), in its private folder `runtime/peer<N>/sccp-outbound`.
     #[arg(long, conflicts_with = "ed25519_faucet")]
     mldsa_validators: bool,
     /// Absolute path of an owner-only file holding the UTF-8 seed for deterministic keys.

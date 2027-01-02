@@ -13848,6 +13848,7 @@ pub struct TransactionWaitOutcome {
     /// Source used by Torii to resolve the terminal status.
     pub resolved_from: String,
     /// Final typed pipeline status payload returned by Torii.
+    #[norito(rename = "final")]
     pub r#final: PipelineTransactionStatusResponse,
 }
 

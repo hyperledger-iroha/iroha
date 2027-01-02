@@ -9,11 +9,11 @@
 // Everything profile-dependent in the contract-visible encodings and in the
 // token's metadata follows from that tag through the closed table below:
 //
-// | profile            | tag    | GLOBALID | domain | route id                 | asset  | symbol  |
-// |--------------------|--------|----------|--------|--------------------------|--------|---------|
-// | `ton-mainnet`      | `0x44` | −239     | 4      | `taira_ton_xor`          | `xor`  | `tXOR`  |
-// | `ton-testnet`      | `0x45` | −3       | 6      | `taira_ton_testnet_xor`  | `xor`  | `tXOR`  |
-// | `ton-testnet-kusd` | `0x46` | −3       | 7      | `taira_ton_testnet_kusd` | `kusd` | `tKUSD` |
+// | profile            | tag    | GLOBALID | domain | route id                 | asset  | symbol |
+// |--------------------|--------|----------|--------|--------------------------|--------|--------|
+// | `ton-mainnet`      | `0x44` | −239     | 4      | `taira_ton_xor`          | `xor`  | `XOR`  |
+// | `ton-testnet`      | `0x45` | −3       | 6      | `taira_ton_testnet_xor`  | `xor`  | `XOR`  |
+// | `ton-testnet-kusd` | `0x46` | −3       | 7      | `taira_ton_testnet_kusd` | `kusd` | `KUSD` |
 //
 // `identity_word(profile)` is the two's-complement `int256` of the id, which
 // `storeInt(profile.globalId(), 256)` writes. The two testnet routes share it;

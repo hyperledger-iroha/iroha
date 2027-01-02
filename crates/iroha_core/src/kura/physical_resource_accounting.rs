@@ -490,6 +490,7 @@ impl<'kura> TotalDiskUsageMutation<'kura> {
     }
 
     /// Borrow one parent slot for a nested batch without observing its paths twice.
+    #[cfg(test)]
     pub(crate) fn resource_batch(
         &mut self,
         expected_children: usize,
@@ -517,6 +518,7 @@ impl<'kura> TotalDiskUsageMutation<'kura> {
 }
 
 /// A nested declared batch owns no additional file snapshot or lookup associations.
+#[cfg(test)]
 #[must_use]
 pub(crate) struct ResourceBatchChild<'guard, 'kura> {
     owner: &'guard mut TotalDiskUsageMutation<'kura>,
@@ -532,6 +534,7 @@ impl<'kura> ResourceBatchChild<'_, 'kura> {
     }
 }
 
+#[cfg(test)]
 impl ResourceBatchChild<'_, '_> {
     /// Discharge one parent slot only after every nested child has completed.
     pub(crate) fn finish(mut self) {

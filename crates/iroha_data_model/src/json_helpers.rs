@@ -242,6 +242,36 @@ pub mod u128_string {
     pub fn deserialize(parser: &mut Parser<'_>) -> Result<u128, norito::json::Error> {
         parse_canonical(&parser.parse_string()?)
     }
+    pub mod option {
+        use super::*;
+        #[allow(clippy::ref_option)] // Required by Norito serializer signature.
+        pub fn serialize(value: &Option<u128>, out: &mut String) {
+            match value {
+                Some(value) => super::serialize(value, out),
+                None => out.push_str("null"),
+            }
+        }
+        #[expect(
+            clippy::ref_option,
+            reason = "Norito bounded serializers receive optional fields by shared reference"
+        )]
+        pub fn serialize_bounded(
+            value: &Option<u128>,
+            out: &mut dyn JsonWriteSink,
+        ) -> Result<(), BoundedJsonError> {
+            match value {
+                Some(value) => super::serialize_bounded(value, out),
+                None => out.push_str("null"),
+            }
+        }
+        pub fn deserialize(parser: &mut Parser<'_>) -> Result<Option<u128>, norito::json::Error> {
+            parser.skip_ws();
+            if parser.try_consume_null()? {
+                return Ok(None);
+            }
+            super::deserialize(parser).map(Some)
+        }
+    }
 }
 /// Encode fixed-size byte arrays as numeric arrays by borrowing each row as a slice.
 pub mod fixed_bytes {

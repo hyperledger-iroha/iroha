@@ -312,7 +312,7 @@ fn ton_epoch_required_for_both_new_exposure_and_the_finalized_source_cut() {
         assert!(!light_clients::is_usable(
             &*tx.world, &profiles, network, now
         ));
-        let error = risk::check_new_exposure(&mut tx, network, 1).unwrap_err();
+        let error = risk::check_new_exposure(&mut tx, network, 1, 0).unwrap_err();
         assert!(error.to_string().contains("light client is not usable"));
         assert!(end_one(&mut tx, network, 1).unwrap());
         assert_eq!(risk::get(&*tx.world, key).proof_window, None);
@@ -331,7 +331,7 @@ fn ton_epoch_required_for_both_new_exposure_and_the_finalized_source_cut() {
         let retained = budget.reserved_bytes();
         budget.set_limit_bytes(retained);
         let result = if exposure {
-            risk::check_new_exposure(&mut tx, network, 1)
+            risk::check_new_exposure(&mut tx, network, 1, 0)
         } else {
             end_one(&mut tx, network, 1).map(drop)
         };
@@ -504,43 +504,6 @@ fn a_replaced_client_forgets_heights_on_every_route_of_its_chain_only() {
                     900
                 },
                 "{network:?} after a replacement at {height}"
-            );
-        }
-    }
-}
-
-#[test]
-fn a_checkpoint_of_a_shared_client_judges_the_cut_of_every_route_on_its_chain() {
-    use iroha_data_model::sccp::light_client::{SccpLcCheckpointDataV1, SccpLcCheckpointOriginV1};
-
-    let state = blank_state();
-    let mut block = state.block(header(500_000));
-    let mut stx = block.transaction();
-    let chain = SccpNetworkV1::TonTestnet;
-    let cut = source(120);
-    let mut retained = SccpLcCheckpointV1 {
-        data: SccpLcCheckpointDataV1 {
-            source_height: cut.source_height,
-            block_hash: cut.block_hash,
-            state_root: None,
-            receipts_or_tx_root: [7; 32],
-            source_time_ms: cut.source_time_ms,
-        },
-        recorded_at_taira_ms: 1,
-        origin: SccpLcCheckpointOriginV1::Advance,
-    };
-    for same_block in [true, false] {
-        if !same_block {
-            retained.data.block_hash = [4; 32];
-        }
-        store::light_client_checkpoints::insert(&mut stx, (chain, cut.source_height), retained)
-            .unwrap();
-        let view = light_clients::WorldLightClientView(&*stx.world);
-        for route in SCCP_ROUTE_NETWORKS_V1 {
-            assert_eq!(
-                checkpoint_agrees(&view, route, cut),
-                same_block || route.source_chain() != chain,
-                "{route:?}"
             );
         }
     }

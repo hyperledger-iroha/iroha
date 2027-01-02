@@ -15,11 +15,12 @@ required-features = ["prover"]
 
 [features]
 default = ["prover"]
-prover = []
+prover = ["dep:keccak_gkr"]
 
 [workspace]
 
 [dependencies]
+keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
 fastpq_prover = { path = "../../crates/fastpq_prover", features = ["dev-tools"] }
 iroha_sumeragi = { path = "../../crates/iroha_sumeragi" }
 iroha_measurement = { path = "../../crates/iroha_measurement" }

@@ -62,8 +62,8 @@ fn fresh_enrollment_reopens_only_original_identity_intent_and_genesis() -> io::R
     for (member, home) in source.proof.committee.iter().zip(&holders) {
         let mut own = local.clone();
         own.validator = member.public_key.clone();
-        enroll(home.path(), own.clone())?;
-        assert!(enroll(home.path(), own).is_err());
+        enroll(home.path(), own.clone(), false)?;
+        assert!(enroll(home.path(), own, false).is_err());
         let root = private(home.path())?;
         let private = root.open_child("beacon-custody")?;
         private.open_child("keys")?;
@@ -216,7 +216,7 @@ fn rejects_mixed_roles_wrong_network_and_wrong_execution_slot() -> io::Result<()
 fn public_cli_and_live_session_selection_are_bounded_and_canonical() -> io::Result<()> {
     let fixture = NativeFinalityFixture::start_pq("manifest");
     let local = public_inputs(&fixture);
-    let input = Enrollment::try_parse_from([
+    let input = EnrollCommand::try_parse_from([
         "enroll",
         "--network-id",
         &local.network_id.to_string(),
@@ -230,9 +230,15 @@ fn public_cli_and_live_session_selection_are_bounded_and_canonical() -> io::Resu
     .unwrap();
     let holder = tempfile::tempdir()?;
     let cwd = holder.path();
-    assert!(!input.retain_public_stock);
-    enroll(cwd, input)?;
+    assert!(!input.local.retain_public_stock);
+    assert!(!input.omit_decision_export);
+    enroll(cwd, input.local.clone(), input.omit_decision_export)?;
     let root = private(cwd)?;
+    assert!(!omit_decisions(
+        &root.open_child("custody")?,
+        &input.local,
+        false
+    )?);
     let mut ids = [Hash::new(b"race-a"), Hash::new(b"race-b")];
     ids.sort_unstable();
     let one = ids[0].to_string();
@@ -318,4 +324,39 @@ fn stock_enrollment_requires_the_signed_pq_schedule_from_genesis() {
         local.retain_public_stock = false;
         verify(&source, &local, pins, &keys[0], &Plan::new()).unwrap();
     }
+}
+
+#[test]
+fn decision_export_is_a_seat_local_choice_independent_of_session_proofs() -> io::Result<()> {
+    let fixture = NativeFinalityFixture::start_pq("replica-export");
+    let local = public_inputs(&fixture);
+    let args = EnrollCommand::try_parse_from([
+        "enroll",
+        "--network-id",
+        &local.network_id.to_string(),
+        "--genesis-authority",
+        &local.genesis_authority.to_string(),
+        "--validator",
+        &local.validator.to_string(),
+        "--replicas",
+        "3",
+        "--retain-public-stock",
+        "--omit-decision-export",
+    ])
+    .unwrap();
+    assert!(args.omit_decision_export && args.local.retain_public_stock);
+    let holder = tempfile::tempdir()?;
+    enroll(holder.path(), args.local, args.omit_decision_export)?;
+    let root = private(holder.path())?;
+    let custody = root.open_child("custody")?;
+    let (persisted, migration) = taira::load_enrollment(&root, &custody)?;
+    assert!(persisted.retain_public_stock);
+    assert!(omit_decisions(&custody, &persisted, migration)?);
+    assert!(omit_decisions(&custody, &persisted, true).is_err());
+    let mut other = persisted;
+    other.validator = fixture.genesis_proof().committee[1].public_key.clone();
+    assert!(omit_decisions(&custody, &other, false).is_err());
+    custody.write_atomic(OMIT_DECISIONS, &[0], PublishMode::Replace)?;
+    assert!(omit_decisions(&custody, &local, false).is_err());
+    Ok(())
 }

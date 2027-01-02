@@ -145,6 +145,21 @@ fn snapshot_decoder_retains_original_budget_and_composes_outer_refusal() {
 }
 
 #[test]
+fn one_record_decode_leaves_the_rest_of_a_shared_pool_to_others() {
+    let source = source_with_account();
+    let pool = AllocationBudget::new(1 << 30);
+    let owner = RetainedSccpGeneration::decode_canonical(&source.encode(), &pool)
+        .ok()
+        .expect("the record decodes within its canonical bound");
+    assert_eq!(&*owner, &source);
+    assert!(
+        pool.peak_reserved_bytes() < 1 << 20,
+        "one record held {} bytes of a pool that others share",
+        pool.peak_reserved_bytes()
+    );
+}
+
+#[test]
 fn current_undo_restore_moves_noncopy_owners_and_preserves_exact_envelope() {
     let budget = AllocationBudget::new(1 << 20);
     let old = sample_generation(1);

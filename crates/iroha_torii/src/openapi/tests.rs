@@ -742,7 +742,6 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/nfts/query"
                     | "/v1/proofs/query"
                     | "/v1/rwas/query"
-                    | "/v1/sccp/solana/attestations"
                     | "/v1/soracloud/ciphertext/query"
                     | "/v1/pipeline/transactions/status"
                     | "/v1/pipeline/transactions/details"

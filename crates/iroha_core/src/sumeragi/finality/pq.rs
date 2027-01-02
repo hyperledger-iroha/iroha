@@ -374,7 +374,7 @@ fn check_algorithms(validator: &PublicKey, key_pair: &KeyPair) -> Result<()> {
 
 // Cold recovery may need a long reverse walk. Check for revocation before
 // admitting each original frame and before reserving a new signing intent.
-fn require_ready(
+pub(super) fn require_ready(
     ready: &dyn Fn() -> bool,
 ) -> std::result::Result<(), ExecutionAttemptError<QueryExecutionFail>> {
     if ready() {
@@ -386,7 +386,7 @@ fn require_ready(
     }
 }
 
-fn native_read_error(error: ExecutionAttemptError<QueryExecutionFail>) -> ProofError {
+pub(super) fn native_read_error(error: ExecutionAttemptError<QueryExecutionFail>) -> ProofError {
     match error {
         ExecutionAttemptError::Rejected(error) => ProofError::NativeExecution(error),
         ExecutionAttemptError::Deferred(local) => ProofError::Deferred(local),

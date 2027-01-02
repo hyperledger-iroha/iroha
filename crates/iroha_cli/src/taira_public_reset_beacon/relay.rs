@@ -591,7 +591,12 @@ mod tests {
         let proof = |height| verified.proof_at(NonZeroU64::new(height).unwrap()).unwrap();
         let budget = iroha_core::state::AllocationBudget::new(PHASE_LIMITS.allocated_bytes);
         let mut relay = GenesisRelay::new(
-            inventory.beacon_bootstrap.request.dkg_session,
+            inventory
+                .threshold_plan()
+                .unwrap()
+                .request
+                .dkg_session
+                .clone(),
             proof(1),
             genesis_verifier(&genesis, &inventory.chain_id).unwrap(),
             Instant::now() + Duration::from_secs(60),

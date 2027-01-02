@@ -1,0 +1,22 @@
+[Unit]
+Description=Look for a relayer of the SCCP bridge to Solana that stands still
+OnFailure=sccp-solana-alarm@%N.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1min
+DynamicUser=yes
+# When each part of the relayer worked last, and the time of the last look.
+StateDirectory=sccp-solana-relayer-watch
+StateDirectoryMode=0700
+# What the relayer says about itself. Without this file the unit fails as well. 21 means that returns stop after 72 hours, 22 that transfers wait.
+LoadCredential=status.json:/var/lib/private/sccp-solana-relayer/status.json
+ExecStart=/usr/bin/env node /opt/sccp-solana-relayer/watch-relayer.mjs ${CREDENTIALS_DIRECTORY}/status.json
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=256M

@@ -6,14 +6,32 @@ namespace Iroha.Isi.Governance.Sccp
 variable {P : Type}
 
 /-- The installed genesis selection and compiled recipe lookups. Each selection symbol denotes
-the complete selection, supplied by the authenticated genesis owner. `foundations` has one lookup
-for each recipe that `is_sccp_foundation` consults, in its order; `none` is a missing catalog or a
-failed lookup. The protocol account derivation is a host function of the
+the complete selection, supplied by the authenticated genesis owner. A missing catalog or failed
+lookup gives `none` in its field. The protocol account derivation is a host function of the
 network, route id and asset text. It takes neither the operator nor a custom parameter. -/
 structure EscrowContext where
   network : Nat
   selection : Nat
-  foundations : List (Option Nat)
+  sccp : Option Nat
+  /-- The SCCP recipe with citizen referenda. -/
+  combined : Option Nat
+  /-- The SCCP recipe with Solana testnet and Ethereum Sepolia. -/
+  testnets : Option Nat
+  /-- The SCCP recipe with Solana testnet, Ethereum Sepolia and citizen referenda. -/
+  testnetsCombined : Option Nat
+  /-- The SCCP recipe with Solana testnet, Ethereum Sepolia, private payments, account signing keys
+  and signed vault deposits. -/
+  testnetsPayments : Option Nat
+  /-- The recipe of `testnetsPayments` with application polls. -/
+  testnetsPolls : Option Nat
+  /-- The recipe of `testnetsPolls` with paid token registrations. -/
+  testnetsTokens : Option Nat
+  /-- The recipe of `testnetsTokens` whose poll owner requires validators that vote with ML-DSA-65.
+  It also names later verifiers. -/
+  testnetsMldsa : Option Nat
+  /-- `founding_version`: the fixed profile version above 1 under which a source chain starts. Every
+  other version that the selection names waits for `ActivateLightClientProfile`. -/
+  starts : Nat → Option Nat
   deriveAccount : Nat → String → String → AccountId
 
 /-- Genesis facts next to the route state. Policy validation, the epoch bound and the genesis
@@ -24,39 +42,65 @@ structure GState (P : Type) where
   /-- `sumeragi_npos_parameters().max_validators()`. -/
   maxValidators : Option Nat
   paramsOk : Params → Bool
+  /-- `max_exempt_transactions_per_block`. -/
+  exemptCap : Params → Nat
   epochOk : Bool
   generationOk : Params → Bool
   resetNonce : Option Nat
   generation : Option Params
+  /-- Recorded light-client profile versions above 1, by source chain, each active from the block
+  after the one that recorded it. -/
+  profiles : List (Nat × Nat)
   escrows : EscrowContext
 
 namespace Initialize
 
-/-- Compare a selection with the recipes in order. A lookup is reached only when every earlier one
-succeeded with a different selection. -/
-def foundedBy (selection : Nat) : List (Option Nat) → Option Bool
-  | [] => some false
-  | none :: _ => none
-  | some s :: rest => if selection = s then some true else foundedBy selection rest
+/-- `SccpRouteInventory`. -/
+inductive Inventory where
+  | baseline
+  | kusd
+  | testnets
+  deriving DecidableEq
 
-/-- `is_sccp_foundation` compares the installed selection with the five compiled recipes. -/
-def founded (c : EscrowContext) : Option Bool := foundedBy c.selection c.foundations
+/-- The first compiled recipe with the installed selection decides. A lookup is reached only when
+every earlier one succeeded and its selection differs. -/
+def firstMatch (s : Nat) : List (Option Nat × Inventory) → Option Inventory
+  | [] => some .baseline
+  | (none, _) :: _ => none
+  | (some t, i) :: rest => if s = t then some i else firstMatch s rest
 
-theorem foundedBy_compiled (selection : Nat) (ids : List Nat) :
-    foundedBy selection (ids.map some) = some (decide (selection ∈ ids)) := by
-  induction ids with
-  | nil => rfl
-  | cons s rest ih => by_cases h : selection = s <;> simp [foundedBy, h, ih]
+/-- `sccp_route_inventory` compares the installed selection with the eight compiled recipes. -/
+def founded (c : EscrowContext) : Option Inventory :=
+  firstMatch c.selection
+    [(c.sccp, .kusd), (c.combined, .kusd), (c.testnets, .testnets),
+     (c.testnetsCombined, .testnets), (c.testnetsPayments, .testnets),
+     (c.testnetsPolls, .testnets), (c.testnetsTokens, .testnets),
+     (c.testnetsMldsa, .testnets)]
 
 /-- External domain IDs in registration order. The two TON testnet routes have distinct
-derivation inputs even though the chain supplying their light client is the same. -/
-def profiles (extended : Bool) : List (Nat × String × String) :=
+derivation inputs even though the chain supplying their light client is the same. The lists of
+the baseline and of the smaller recipes are frozen: every replay registers them again. -/
+def profiles (i : Inventory) : List (Nat × String × String) :=
   [(1, "taira_eth_xor", "xor"), (2, "taira_bsc_xor", "xor"),
    (4, "taira_ton_xor", "xor"), (6, "taira_ton_testnet_xor", "xor")] ++
-    (if extended then [(7, "taira_ton_testnet_kusd", "kusd")] else [])
+    match i with
+    | .baseline => []
+    | .kusd => [(7, "taira_ton_testnet_kusd", "kusd")]
+    | .testnets =>
+      [(7, "taira_ton_testnet_kusd", "kusd"), (8, "taira_solana_testnet_xor", "xor"),
+       (9, "taira_eth_sepolia_xor", "xor")]
 
-def registrations (c : EscrowContext) (extended : Bool) : List (Nat × AccountId) :=
-  (profiles extended).map fun r => (r.1, c.deriveAccount c.network r.2.1 r.2.2)
+def registrations (c : EscrowContext) (i : Inventory) : List (Nat × AccountId) :=
+  (profiles i).map fun r => (r.1, c.deriveAccount c.network r.2.1 r.2.2)
+
+/-- `SCCP_LC_PROFILE_NETWORKS_V1`. KUSD on TON testnet shares the light client of XOR there. -/
+def sourceChains : List Nat := [1, 2, 4, 6, 8, 9]
+
+/-- The profile versions that the founding records. A baseline or a smaller recipe records none:
+running networks signed them, and every replay repeats their genesis. -/
+def activations (c : EscrowContext) : Inventory → List (Nat × Nat)
+  | .testnets => sourceChains.filterMap fun n => (c.starts n).map (n, ·)
+  | _ => []
 
 def checks (p : Params) (nonce : Nat) (w : World (GState P)) : List (Bool × Err) :=
   let s := w.fam
@@ -64,17 +108,27 @@ def checks (p : Params) (nonce : Nat) (w : World (GState P)) : List (Bool × Err
    (s.maxValidators.all (fun m => decide (4 ≤ m ∧ m ≤ 31)), .policy), (s.paramsOk p, .policy),
    (nonce != 0, .malformed), (s.epochOk, .policy), (s.generationOk p, .policy)]
 
-/-- Each route and account must be new both in the initial state and within the loop. -/
-def registrationChecks (nets : List (Nat × AccountId)) (w : World (GState P)) : List (Bool × Err) :=
+/-- The chains of later releases among the registered routes. Each may send one exempt transaction
+per block. KUSD on TON testnet shares the chain, and so the transaction, of XOR there. -/
+def laterChains (nets : List (Nat × AccountId)) : Nat :=
+  nets.countP fun n => n.1 == 8 || n.1 == 9
+
+/-- Each route and account must be new both in the initial state and within the loop. The cap of
+exempt transactions must leave a self-claim beside one keepalive, one evidence and one advance per
+chain, of which the baseline serves four. Rust reads the routes for it after the loop. -/
+def registrationChecks (p : Params) (nets : List (Nat × AccountId)) (w : World (GState P)) :
+    List (Bool × Err) :=
   [(nets.all (fun n => (w.fam.base.routes.get n.1).isNone && !w.ledger.account n.2), .alreadyExists),
-   (decide ((nets.map (·.1)).Nodup ∧ (nets.map (·.2)).Nodup), .malformed)]
+   (decide ((nets.map (·.1)).Nodup ∧ (nets.map (·.2)).Nodup), .malformed),
+   (decide (6 + laterChains nets < w.fam.exemptCap p), .policy)]
 
 def routes (nets : List (Nat × AccountId)) (t : Table Nat Route) : Table Nat Route :=
   nets.foldl (fun t n => t.set n.1 ⟨n.2, 0, []⟩) t
 
-def after (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (s : GState P) : GState P :=
+def after (nets : List (Nat × AccountId)) (versions : List (Nat × Nat)) (p : Params) (nonce : Nat)
+    (s : GState P) : GState P :=
   { s with base := { s.base with params := some p, routes := routes nets s.base.routes }
-           resetNonce := some nonce, generation := some p }
+           resetNonce := some nonce, generation := some p, profiles := s.profiles ++ versions }
 
 def createAll : List AccountId → Prog (GState P) Unit
   | [] => pure ()
@@ -88,9 +142,9 @@ def exec (p : Params) (nonce : Nat) : Prog (GState P) Unit := do
   checkAll (checks p nonce w)
   let extended ← expect (founded w.fam.escrows) .policy
   let nets := registrations w.fam.escrows extended
-  checkAll (registrationChecks nets w)
+  checkAll (registrationChecks p nets w)
   createAll (nets.map (·.2))
-  modifyFam (after nets p nonce)
+  modifyFam (after nets (activations w.fam.escrows extended) p nonce)
 
 theorem createAll_ok (as : List AccountId) (w w' : World (GState P)) (u : Unit) :
     (createAll as).run w = .ok (u, w') ↔ w' = { w with ledger := withAccounts w.ledger as } := by
@@ -113,8 +167,9 @@ theorem ok_iff (p : Params) (nonce : Nat) (w w' : World (GState P)) :
     (exec p nonce).run w = .ok ((), w') ↔ (∀ g ∈ checks p nonce w, g.1 = true) ∧
       ∃ extended, founded w.fam.escrows = some extended ∧
         let nets := registrations w.fam.escrows extended
-        (∀ g ∈ registrationChecks nets w, g.1 = true) ∧
-        w' = ⟨withAccounts w.ledger (nets.map (·.2)), w.authz, after nets p nonce w.fam⟩ := by
+        (∀ g ∈ registrationChecks p nets w, g.1 = true) ∧
+        w' = ⟨withAccounts w.ledger (nets.map (·.2)), w.authz,
+          after nets (activations w.fam.escrows extended) p nonce w.fam⟩ := by
   unfold exec
   simp only [bind_ok_iff, view_ok_iff, checkAll_ok, expect_ok_iff, createAll_ok, modifyFam_ok_iff]
   constructor
@@ -138,19 +193,70 @@ theorem selected_inventory {p nonce} {w w' : World (GState P)}
   obtain ⟨_, e, he, _, rfl⟩ := (ok_iff ..).1 h
   exact ⟨e, he, rfl, rfl⟩
 
-/-- With every recipe compiled, only the SCCP founding selections add KUSD. -/
-theorem exact_profiles {p nonce} {ids : List Nat} {w w' : World (GState P)}
+/-- The founding records exactly the fixed versions of its own inventory, so a chain of a recipe
+with the later testnets needs no governance action to run them. It records no later version that the
+selection names. -/
+theorem founding_profiles {p nonce} {w w' : World (GState P)}
+    (h : (exec p nonce).run w = .ok ((), w')) :
+    ∃ extended, founded w.fam.escrows = some extended ∧
+      w'.fam.profiles = w.fam.profiles ++ activations w.fam.escrows extended := by
+  obtain ⟨_, e, he, _, rfl⟩ := (ok_iff ..).1 h
+  exact ⟨e, he, rfl⟩
+
+/-- With all eight recipes compiled, only the SCCP founding selections add KUSD, and only the six
+with the later testnets add their routes. -/
+theorem exact_profiles {p nonce s t u v d q k m} {w w' : World (GState P)}
     (h : (exec p nonce).run w = .ok ((), w'))
-    (hs : w.fam.escrows.foundations = ids.map some) :
-    let nets := registrations w.fam.escrows (decide (w.fam.escrows.selection ∈ ids))
+    (hs : w.fam.escrows.sccp = some s) (ht : w.fam.escrows.combined = some t)
+    (hu : w.fam.escrows.testnets = some u) (hv : w.fam.escrows.testnetsCombined = some v)
+    (hd : w.fam.escrows.testnetsPayments = some d)
+    (hq : w.fam.escrows.testnetsPolls = some q)
+    (hk : w.fam.escrows.testnetsTokens = some k)
+    (hm : w.fam.escrows.testnetsMldsa = some m) :
+    let nets := registrations w.fam.escrows
+      (if w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t then .kusd
+       else if w.fam.escrows.selection = u ∨ w.fam.escrows.selection = v ∨
+         w.fam.escrows.selection = d ∨ w.fam.escrows.selection = q ∨
+         w.fam.escrows.selection = k ∨ w.fam.escrows.selection = m then .testnets
+       else .baseline)
     w'.ledger = withAccounts w.ledger (nets.map (·.2)) ∧
     w'.fam.base.routes = routes nets w.fam.base.routes := by
-  obtain ⟨extended, he, hn⟩ := selected_inventory h
-  have hsel : founded w.fam.escrows = some (decide (w.fam.escrows.selection ∈ ids)) := by
-    rw [founded, hs, foundedBy_compiled]
+  obtain ⟨inventory, he, hn⟩ := selected_inventory h
+  have hsel : founded w.fam.escrows = some
+      (if w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t then .kusd
+       else if w.fam.escrows.selection = u ∨ w.fam.escrows.selection = v ∨
+         w.fam.escrows.selection = d ∨ w.fam.escrows.selection = q ∨
+         w.fam.escrows.selection = k ∨ w.fam.escrows.selection = m then .testnets
+       else .baseline) := by
+    simp only [founded, firstMatch, hs, ht, hu, hv, hd, hq, hk, hm]
+    generalize w.fam.escrows.selection = x
+    by_cases ha : x = s
+    · simp only [ha, true_or, if_true]
+    by_cases hb : x = t
+    · simp only [hb, or_true, if_true]
+      split <;> rfl
+    simp only [if_neg ha, if_neg hb, if_neg (not_or.2 ⟨ha, hb⟩)]
+    by_cases later : x = u ∨ x = v ∨ x = d ∨ x = q ∨ x = k ∨ x = m
+    · rw [if_pos later]
+      repeat' split
+      all_goals first | rfl | simp_all
+    · simp only [not_or] at later
+      obtain ⟨hc, hw, hx, hy, hz, hn⟩ := later
+      simp only [hc, hw, hx, hy, hz, hn, or_self, if_false]
   rw [hsel] at he
   rw [Option.some.inj he]
   exact hn
+
+/-- Every founded network keeps room for a self-claim beside the exempt transactions that the
+chains of its own routes may send. -/
+theorem self_claim_share {p nonce} {w w' : World (GState P)}
+    (h : (exec p nonce).run w = .ok ((), w')) :
+    ∃ extended, founded w.fam.escrows = some extended ∧
+      6 + laterChains (registrations w.fam.escrows extended) < w.fam.exemptCap p := by
+  obtain ⟨_, e, he, hr, _⟩ := (ok_iff ..).1 h
+  have := hr (decide (6 + laterChains (registrations w.fam.escrows e) < w.fam.exemptCap p), .policy)
+    (by simp [registrationChecks])
+  exact ⟨e, he, of_decide_eq_true this⟩
 
 /-- The signed genesis block is the only authority, and SCCP is initialized once. -/
 theorem genesis_once {p nonce} {w w' : World (GState P)} (h : (exec p nonce).run w = .ok ((), w')) :
@@ -161,7 +267,8 @@ theorem genesis_once {p nonce} {w w' : World (GState P)} (h : (exec p nonce).run
   have h₂ := hc (w.fam.base.params.isNone, .alreadyExists) (by simp [checks])
   refine ⟨h₁, by simpa using h₂, rfl, fun p' nonce' v hv => ?_⟩
   have := ((ok_iff ..).1 hv).1
-    ((after (registrations w.fam.escrows e) p nonce w.fam).base.params.isNone, .alreadyExists)
+    ((after (registrations w.fam.escrows e) (activations w.fam.escrows e) p nonce
+      w.fam).base.params.isNone, .alreadyExists)
     (by simp [checks])
   simp [after] at this
 
@@ -174,13 +281,22 @@ isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,",
     "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn check_parameters(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn founding_inventory(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const BASELINE_ROUTES:",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const FOUNDATION_ROUTES:",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const TESTNETS_FOUNDATION_ROUTES:",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn create_escrows_for(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn escrow_account(",
-    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn is_sccp_foundation(",
-    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn sccp_foundation(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn activate_founding_profiles(",
+    "crates/iroha_core/src/runtime/catalog/sccp.rs::pub(crate) fn selected(",
+    "crates/iroha_sccp/src/light_client/profile.rs::pub const SCCP_LC_PROFILE_NETWORKS_V1:",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/admission.rs::pub(super) fn check_exempt_cap(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/admission.rs::fn fixed_exempt_quotas(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/admission.rs::fn later_networks(",
+    "crates/iroha_data_model/src/sccp/params.rs::pub const SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_SOURCE_CHAINS_V1:",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn sccp_route_inventory(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn compiled_recipe(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn global_foundation(",
     "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn domain_id(self) -> u32 {",
@@ -190,6 +306,8 @@ isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
     "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_TON_XOR_V1:",
     "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1:",
     "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_SOLANA_TESTNET_XOR_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_ETH_SEPOLIA_XOR_V1:",
     "crates/iroha_data_model/src/sccp/registry.rs::pub const fn route_id_for(",
     "crates/iroha_data_model/src/sccp/registry.rs::pub fn empty(",
     "crates/iroha_data_model/src/sccp/escrow.rs::pub const SCCP_XOR_ASSET_ID_TEXT:",
@@ -202,7 +320,7 @@ isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
   effects := [within]
   authority := [genesis_once]
   conservation := [no_value]
-  invariant := [genesis_once, selected_inventory, exact_profiles]
+  invariant := [genesis_once, selected_inventory, founding_profiles, exact_profiles, self_claim_share]
 
 end Initialize
 

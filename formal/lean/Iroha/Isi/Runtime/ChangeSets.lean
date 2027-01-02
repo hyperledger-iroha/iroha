@@ -168,6 +168,9 @@ structure State where
   globalScope : Bool := false
   /-- Committed account lookup for the bootstrap proposer. -/
   registeredAccount : AccountId → Bool := fun _ => false
+  /-- Operator fixed by the signed genesis of a later network on the Taira chain. The two
+  deployments with a recorded Parliament decision have `taira` instead and never both. -/
+  operator : Option AccountId := none
 
 structure Crypto where
   verify : Attestation → Bool
@@ -177,7 +180,10 @@ structure Crypto where
   kind, a decision matching all owner pins, and all signatures over a canonical plan. -/
   certified : Activation → Certificate → Bool
   ownerDigest : Nat
-  /-- Exact release draft checked against this World and its published definitions. -/
+  /-- Digest naming the rule under which the genesis operator decides the Parliament activation. -/
+  operatorRule : Nat
+  /-- Exact release draft checked against this World and its published definitions. Under the operator
+  rule also that no other change set is scheduled. -/
   authorized : Activation → State → ChangeSet → Bool
   framed : Certificate → Bool
 

@@ -26,6 +26,8 @@ pub(super) struct PendingOrderEntry {
     pub(super) frame: Hash,
     /// The budget the input counts against: the ordinary queue's or the ballot partition's.
     pub(super) partition: ResidentPartition,
+    /// Application ballots have a separate proposal cursor within the ballot partition.
+    pub(super) application: bool,
     /// The immutable signed input is exactly one ordinary asset transfer. Such an input
     /// cannot require whole-window lookahead or a Queue exemption budget.
     pub(super) plain_transfer: bool,
@@ -89,6 +91,8 @@ pub(super) struct PendingOrderIndex {
     /// selection and queue pressure reads skip the other partition's prefix.
     ordinary: BTreeSet<u64>,
     ballots: BTreeSet<u64>,
+    applications: BTreeSet<u64>,
+    application_from: Option<u64>,
     /// Continuation past stale or not-yet-open ballots, independent of ordinary churn.
     ballot_from: Option<u64>,
     /// `(deadline, incarnation)` of every entry with a finite expiry deadline.
@@ -120,6 +124,7 @@ impl PendingOrderIndex {
         }
         match entry.partition {
             ResidentPartition::Ordinary => self.ordinary.insert(incarnation),
+            ResidentPartition::Ballot if entry.application => self.applications.insert(incarnation),
             ResidentPartition::Ballot => self.ballots.insert(incarnation),
         };
         frame.insert(incarnation);
@@ -143,8 +148,14 @@ impl PendingOrderIndex {
         match entry.partition {
             ResidentPartition::Ordinary => {
                 self.ordinary.remove(&incarnation);
-                if self.ballots.is_empty() || self.ordinary.is_empty() {
+                if self.ballot_len() == 0 || self.ordinary.is_empty() {
                     self.scan_from = None;
+                }
+            }
+            ResidentPartition::Ballot if entry.application => {
+                self.applications.remove(&incarnation);
+                if self.applications.is_empty() {
+                    self.application_from = None;
                 }
             }
             ResidentPartition::Ballot => {
@@ -294,7 +305,7 @@ impl PendingOrderIndex {
 
     /// Count only published ballot admissions, excluding unfinished claims and retired readers.
     pub(super) fn ballot_len(&self) -> usize {
-        self.ballots.len()
+        self.ballots.len() + self.applications.len()
     }
 
     /// Whether no input is resident.
@@ -305,7 +316,7 @@ impl PendingOrderIndex {
 
     /// Oldest ordinary admission for age pressure, skipping any leading ballots.
     pub(super) fn ordinary_front(&self) -> Option<&PendingOrderEntry> {
-        if self.ballots.is_empty() {
+        if self.ballot_len() == 0 {
             return self.fifo.first_key_value().map(|(_, entry)| entry);
         }
         self.fifo.get(self.ordinary.first()?)
@@ -341,7 +352,7 @@ impl PendingOrderIndex {
     ) -> (Vec<(u64, EntrypointHash)>, bool, bool) {
         // SPEC: §13.4 HC1018 — the ordinary prefix cannot consume ballot lookahead.
         if fill_slots != 0
-            && !self.ballots.is_empty()
+            && self.ballot_len() != 0
             && !cfg!(all(test, sumeragi_core_mutation = "HC1018"))
         {
             let mut window = Vec::with_capacity(max.min(self.fifo.len()));
@@ -353,6 +364,9 @@ impl PendingOrderIndex {
                 // Capturing lookahead does not mean a block used it. Always
                 // revisit the oldest half, and rotate the rest past stale or
                 // differently routed inputs without letting churn reset it.
+                if limit == 0 {
+                    return false;
+                }
                 if ids.len() <= limit {
                     window.extend(ids.iter().map(|&id| (id, self.fifo[&id].hash)));
                     *cursor = None;
@@ -383,27 +397,33 @@ impl PendingOrderIndex {
                 }
                 more
             };
-            let ballot_more = append(&self.ballots, &mut self.ballot_from, ballot_limit);
+            // A long poll backlog must never hide Parliament behind its prefix.
+            // Reuse idle lookahead without allowing poll work to spend the
+            // reserved Parliament share of the actual block.
+            let parliament_limit = ballot_limit - (ballot_limit / 2).min(self.applications.len());
+            let poll_limit = ballot_limit - parliament_limit.min(self.ballots.len());
+            let ballot_more = append(&self.ballots, &mut self.ballot_from, parliament_limit);
+            let poll_more = append(&self.applications, &mut self.application_from, poll_limit);
             let ordinary_more = append(
                 &self.ordinary,
                 &mut self.scan_from,
-                max - ballot_limit.min(self.ballots.len()),
+                max - ballot_limit.min(self.ballots.len() + self.applications.len()),
             );
             // SPEC: §13.4 HC1019 — offset pages must not wake each other forever.
-            // Park a finished partition just past its tail until the other
-            // finishes. Its next page still visits the oldest rows and any
-            // later admissions. Both cursors reset when the sweep ends.
-            if ballot_more != ordinary_more && !cfg!(all(test, sumeragi_core_mutation = "HC1019")) {
-                let (finished, cursor) = if ballot_more {
-                    (&self.ordinary, &mut self.scan_from)
-                } else {
-                    (&self.ballots, &mut self.ballot_from)
-                };
-                // At the last representable admission, revisiting that one
-                // handle is safe and cannot restart the completed sweep.
-                *cursor = finished.last().map(|id| id.saturating_add(1));
+            // Park finished partitions just past their tails until the sweep ends.
+            let more = ballot_more || poll_more || ordinary_more;
+            if more && !cfg!(all(test, sumeragi_core_mutation = "HC1019")) {
+                for (unfinished, ids, cursor) in [
+                    (ballot_more, &self.ballots, &mut self.ballot_from),
+                    (poll_more, &self.applications, &mut self.application_from),
+                    (ordinary_more, &self.ordinary, &mut self.scan_from),
+                ] {
+                    if !unfinished {
+                        *cursor = ids.last().map(|id| id.saturating_add(1));
+                    }
+                }
             }
-            return (window, ballot_more || ordinary_more, false);
+            return (window, more, false);
         }
         let start = self
             .scan_from
@@ -531,6 +551,7 @@ mod tests {
             expires_at: expires_at_ms.map(Duration::from_millis),
             frame: Hash::new([seed]),
             partition: ResidentPartition::Ordinary,
+            application: false,
             plain_transfer: false,
             gossip: GossipLinks::default(),
         }
@@ -600,6 +621,35 @@ mod tests {
         index.remove(9).unwrap();
         assert!(index.ballots.is_empty());
         assert_eq!(hashes(&index.next_window(4, 2).0), [2, 3, 4]);
+    }
+
+    #[test]
+    fn full_poll_prefix_cannot_hide_parliament_and_all_three_cursors_finish() {
+        let mut index = PendingOrderIndex::default();
+        for id in 1_u8..=16 {
+            let mut row = entry(id, None);
+            if id <= 13 {
+                row.partition = ResidentPartition::Ballot;
+                row.application = id != 13;
+            }
+            assert!(index.insert(u64::from(id), row));
+        }
+        assert_eq!(index.ballot_len(), 13);
+        let (window, more, _) = index.next_window(4, 2);
+        assert_eq!(hashes(&window), [13, 1, 14, 15]);
+        assert!(more);
+        for id in 2..=12 {
+            let (window, more, _) = index.next_window(4, 2);
+            assert_eq!(&hashes(&window)[..2], &[13, id]);
+            assert_eq!(more, id < 12);
+        }
+        index.remove(13).unwrap();
+        assert_eq!(hashes(&index.next_window(4, 2).0), [1, 2, 14, 15]);
+        for id in 1..=12 {
+            index.remove(id).unwrap();
+        }
+        assert!(index.application_from.is_none());
+        assert_eq!(index.ballot_len(), 0);
     }
 
     #[test]

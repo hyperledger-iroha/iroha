@@ -62,6 +62,7 @@ pub mod payload;
 pub mod proof;
 pub mod reconciliation;
 pub mod signature;
+pub mod solana_bridge;
 pub mod ton_cell;
 
 #[cfg(test)]

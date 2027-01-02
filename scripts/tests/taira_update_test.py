@@ -38,6 +38,16 @@ OPERATION = 'update-' + '1' * 32
 SIGNER = 'D' * 40
 TREE = 'e' * 40
 CAPACITY_SOURCE = (SCRIPTS / 'taira_disk_capacity.py').read_bytes()
+# The KUSD network keeps its own tree on the data disk, and its units have their own names.
+DATA = '/data/taira-kusd'
+
+
+def unit_name(role):
+    return role.replace('taira-validator-', 'taira-kusd-validator-', 1) + '.service'
+
+
+def unit_role(name):
+    return name.removesuffix('.service').replace('taira-kusd-validator-', 'taira-validator-', 1)
 
 
 def fresh_guest():
@@ -56,13 +66,13 @@ def deployment():
     return {'schema':'taira.runtime-deployment.v1', 'provider': 'ovh',
         'guest_ssh':{'argv':['/usr/bin/ssh', '-p', '2222', runner.retry.OVH_DESTINATION, runner.retry.OVH_VALIDATOR_COMMAND], 'pins':[]},
         'edge_ssh':{'argv':['/usr/bin/ssh', '-p', '2222', runner.retry.OVH_DESTINATION, '/usr/bin/sudo -n -H -u edge -- /usr/bin/python3 -I -'], 'pins':[]},
-        'runtime_root':'/private/runtime/taira', 'state_root':'/var/lib/taira',
-        'config_root':'/srv/taira', 'config_release':'a'*40,
-        'genesis_manifest':'/private/runtime/taira/genesis/genesis.json',
+        'runtime_root':DATA+'/private/runtime/taira', 'state_root':DATA+'/var/lib/taira',
+        'config_root':DATA+'/srv/taira', 'config_release':'a'*40,
+        'genesis_manifest':DATA+'/private/runtime/taira/genesis/genesis.json',
         'network_id':'hash:fixture', 'public_origin':'https://test.example',
         'roles':[f'taira-validator-{i}' for i in range(1,5)], 'ports':[8080,8081,8082,8083],
         'replay_floor':146, 'renderer_sha256':runner.sha((ROOT/'scripts/taira_validator_unit.py').read_bytes()),
-        'current':{'commit':'b'*40, 'daemon':'/private/runtime/taira/selected/bin/iroha3d_taira',
+        'current':{'commit':'b'*40, 'daemon':DATA+'/private/runtime/taira/selected/bin/iroha3d_taira',
           'attempt_name':'retained', 'plan_schema':'taira.daemon-update.plan.v1',
           'result_schema':'taira.daemon-update.result.v1', 'local_plan':'/owner/prior.json',
           'local_plan_sha256':'c'*64}}
@@ -79,7 +89,7 @@ def current_deployment():
 
 def installed_unit(role):
     raw=renderer.render(role, '/fixture/retained/key', '/fixture/retained/seed').encode()
-    old=f'/srv/taira/{role}/current/bin/iroha3d_taira'.encode()
+    old=f'{DATA}/srv/taira/{role}/current/bin/iroha3d_taira'.encode()
     return raw.replace(old, deployment()['current']['daemon'].encode(), 1)
 
 
@@ -138,7 +148,7 @@ def failed_fixture(value=None, prior=None):
                     'proof_invocation_id': 'e' * 32}
                    for role in value['roles']]
     records = {'intent.json': failed, 'before.json': before, 'checkpoint-stopped.json': checkpoints,
-               'start-intent.json': {'units': [f'iroha3d-{role}.service' for role in value['roles']],
+               'start-intent.json': {'units': [unit_name(role) for role in value['roles']],
                                     'automatic_old_binary_rollback_after_start': False},
                'failure.json': {'error': 'native startup failure', 'new_start_attempted': True,
                    'validator_stop_attempted': True, 'validator_stop_confirmed': True,
@@ -240,8 +250,8 @@ class InrouPolicyTests(unittest.TestCase):
             self.guest.install_inrou_profile(self.template, self.commit, op)
             suffix = self.commit + ('-' + op if op else '')
             dst = self.guest.APPARMOR_DIR / ('taira-inrou-' + suffix)
-            exe = (f'/private/runtime/taira-public-reset/release-{suffix}/bin/iroha3d_taira' if op else
-                   f'/srv/taira/taira-validator-[1-4]/releases/{suffix}/bin/iroha3d_taira')
+            exe = (f'{DATA}/private/runtime/taira-public-reset/release-{suffix}/bin/iroha3d_taira' if op else
+                   f'{DATA}/srv/taira/taira-validator-[1-4]/releases/{suffix}/bin/iroha3d_taira')
             self.assertEqual(dst.read_text().count(exe), 2)
             # Every profile the file defines carries this installation's own name.
             self.assertEqual(set(policy_rules(dst.read_text())), {
@@ -292,7 +302,7 @@ class InrouPolicyTests(unittest.TestCase):
             self.guest.install_inrou_profile(self.template, self.commit)
         self.run.assert_not_called()
 
-    def check(self, runtime_root='/private/runtime/taira-public-reset'):
+    def check(self, runtime_root=DATA + '/private/runtime/taira-public-reset'):
         self.guest.DAEMON = Path(runtime_root) / f'release-{self.commit}-{OPERATION}/bin/iroha3d_taira'
         self.guest.check_inrou_host(self.template, self.commit, OPERATION)
 
@@ -604,6 +614,72 @@ class CanonicalUpdateContractTests(unittest.TestCase):
                 runner.validate_update_plan_shape(dict(plan, **{field: True}))
         self.assertFalse(plan['transaction_submission'])
         self.assertEqual(set(plan) & {'epoch_supervisor', 'epoch_supervisor_installed'}, set())
+
+
+class MountPrecheckTests(unittest.TestCase):
+    def setUp(self):
+        plan_for()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.proc = Path(directory.name)
+        self.before = [{'role': role, 'systemd': {'MainPID': str(index)}}
+                       for index, role in enumerate(guest.ROLES, 101)]
+        for row, unit in zip(self.before, guest.UNITS, strict=True):
+            self.process(row['systemd']['MainPID'], unit, str(guest.CONFIG_ROOT), '/private')
+
+    def process(self, pid, group, root, mountpoint, namespace=None):
+        process = self.proc / str(pid)
+        (process / 'ns').mkdir(parents=True)
+        (process / 'ns/mnt').symlink_to(f'mnt:[{namespace or pid}]')
+        (process / 'cgroup').write_text(f'0::/system.slice/{group}\n')
+        (process / 'mountinfo').write_text(f'12 11 0:1 {root} {mountpoint} rw - tmpfs tmpfs rw\n')
+        return process
+
+    def test_ignores_validator_workers_and_lookalike_paths(self):
+        self.process(201, guest.UNITS[0] + '/worker', str(guest.CONFIG_ROOT), '/private')
+        self.process(202, 'other.service', f'{guest.CONFIG_ROOT}-copy', f'{guest.STATE_ROOT}-backup')
+        guest.precheck_foreign_mounts(self.before, self.proc)
+
+    def test_the_carriers_of_the_votes_end_with_their_validator_and_hide_nobody(self):
+        root = str(guest.STATE_ROOT)
+        for pid, name in enumerate(('serve@1', 'follow@4-2'), 201):
+            self.process(pid, f'system-votes.slice/taira-kusd-votes-{name}.service', root, '/private')
+        guest.precheck_foreign_mounts(self.before, self.proc)
+        self.process(203, 'copy.service', root, '/private', namespace=201)
+        self.process(204, 'taira-kusd-votes-serve@5.service', root, '/private')
+        with self.assertRaisesRegex(RuntimeError, 'foreign mount') as error:
+            guest.precheck_foreign_mounts(self.before, self.proc)
+        for holder in ('pid=203 unit=copy.service', 'pid=204 unit=taira-kusd-votes-serve@5.service'):
+            self.assertIn(holder, str(error.exception))
+
+    def test_reports_only_public_holders_of_bind_roots_mountpoints_and_previous_binary(self):
+        self.process(201, 'cache-1.service', f'{guest.CONFIG_ROOT}/secret', '/private', namespace=101)
+        self.process(202, 'cache-2.service', '/', f'{guest.STATE_ROOT}/subdir')
+        self.process(203, 'plain.scope', str(guest.PREVIOUS_DAEMON), '/private')
+        with self.assertRaisesRegex(RuntimeError, 'foreign mount') as error:
+            guest.precheck_foreign_mounts(self.before, self.proc)
+        message = str(error.exception)
+        for holder in ('pid=201 unit=cache-1.service', 'pid=202 unit=cache-2.service', 'pid=203'):
+            self.assertIn(holder, message)
+        self.assertNotIn(str(guest.CONFIG_ROOT), message)
+        self.assertNotIn('secret', message)
+
+    def test_foreign_holder_sharing_a_worker_namespace_is_still_reported(self):
+        worker = self.process(201, guest.UNITS[0] + '/worker', str(guest.CONFIG_ROOT), '/mnt')
+        other = self.process(202, 'foreign.service', str(guest.CONFIG_ROOT), '/mnt', namespace=201)
+        with patch.object(Path, 'iterdir', return_value=iter((worker, other))), \
+             self.assertRaisesRegex(RuntimeError, 'pid=202 unit=foreign.service') as error:
+            guest.precheck_foreign_mounts(self.before, self.proc)
+        self.assertNotIn('pid=201', str(error.exception))
+
+    def test_exiting_representative_does_not_hide_an_escaped_mount(self):
+        exited = self.process(201, 'gone.service', '/', '/private')
+        (exited / 'mountinfo').unlink()
+        live = self.process(202, 'live.service', r'/srv/a\040b/config', '/private', namespace=201)
+        with patch.object(guest, 'CONFIG_ROOT', Path('/srv/a b')), \
+             patch.object(Path, 'iterdir', return_value=iter((exited, live))), \
+             self.assertRaisesRegex(RuntimeError, 'pid=202 unit=live.service'):
+            guest.precheck_foreign_mounts(self.before, self.proc)
 
 
 class CoordinatorTests(unittest.TestCase):
@@ -921,7 +997,7 @@ class CoordinatorTests(unittest.TestCase):
 
         def journal(argv, **kwargs):
             self.assertIn('_SYSTEMD_INVOCATION_ID=' + invocation, argv)
-            self.assertIn(f'iroha3d-{role}.service', argv)
+            self.assertIn(unit_name(role), argv)
             self.assertEqual(kwargs['timeout'], 15)
             pattern = argv[-1].removeprefix('--grep=')
             limit = int(argv[argv.index('-n') + 1])
@@ -1582,7 +1658,7 @@ class CoordinatorTests(unittest.TestCase):
             return identity(row, after=after)
 
         def install(path, raw, expected, mode):
-            role = path.name.removeprefix('iroha3d-').removesuffix('.service')
+            role = unit_role(path.name)
             events.append('install-' + role)
             self.assertEqual(units[role], expected)
             units[role] = raw
@@ -1593,7 +1669,7 @@ class CoordinatorTests(unittest.TestCase):
 
         def read(path):
             if str(path).startswith('/etc/systemd/system/'):
-                return units[path.name.removeprefix('iroha3d-').removesuffix('.service')]
+                return units[unit_role(path.name)]
             return original_read(path)
 
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
@@ -1654,6 +1730,13 @@ class CoordinatorTests(unittest.TestCase):
             stack.enter_context(patch.object(guest, 'native_private_command', side_effect=check_config))
             # These synthetic cohorts have no ledger. The isolated replay suite supplies
             # real copy fixtures and exercises this pre-stop decision separately.
+            def mounts(before):
+                self.assertEqual(before, records['retained-entry.json'])
+                event = 'mounts-before-stop' if 'probe_inrou_label' in events else 'mounts-before-replay'
+                events.append(event)
+                if failure == event:
+                    raise RuntimeError('foreign mount')
+            stack.enter_context(patch.object(guest, 'precheck_foreign_mounts', side_effect=mounts))
             stack.enter_context(patch.object(guest, 'prestop_replay', side_effect=replay, return_value=[]))
             def retire_configs(operation, action, before, prepared=None):
                 events.append('config-retirement-' + action)
@@ -1721,7 +1804,7 @@ class CoordinatorTests(unittest.TestCase):
                     if failure == 'pre-stop-pid':
                         props['MainPID'] = '999'
                     return props
-                return (running(unit.removeprefix('iroha3d-').removesuffix('.service'))
+                return (running(unit_role(unit))
                         if 'start' in events and 'failed-start-stop' not in events else paused)
             stack.enter_context(patch.object(guest, 'systemd', side_effect=systemd))
             def stop_cohort():
@@ -1782,6 +1865,19 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual((events, records), ([], {}))
         for row in plan['units']:
             self.assertEqual(units[row['role']], base64.b64decode(row['before']))
+
+    def test_foreign_mount_blocks_before_replay_and_again_before_stop(self):
+        for failure, calls in (('mounts-before-replay', 0), ('mounts-before-stop', 1)):
+            with self.subTest(failure=failure):
+                replay = Mock(return_value=[])
+                events, records, units, plan = self.simulate(failure, replay=replay)
+                self.assertEqual(replay.call_count, calls)
+                self.assertIn(failure, events)
+                self.assertNotIn('stop-intent.json', records)
+                for action in ('stop-all', 'stopped-owner-maintenance', 'config-retirement-install', 'start'):
+                    self.assertNotIn(action, events)
+                for row in plan['units']:
+                    self.assertEqual(units[row['role']], base64.b64decode(row['before']))
 
     def test_release_profile_loads_after_the_last_replay_and_before_any_stop(self):
         # A profile loaded earlier would attach to the candidate's own replays.
@@ -1939,7 +2035,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(len(records['cohort-ready.json']['quorum_confirmations']), 2)
         restored = events.index('checkpoint-restored')
         for role in guest.ROLES:
-            for event in ('observe-' + role, 'hash-' + role, 'systemd-iroha3d-' + role + '.service'):
+            for event in ('observe-' + role, 'hash-' + role, 'systemd-' + unit_name(role)):
                 self.assertIn(event, events[restored + 1:])
         self.assertFalse(records['result.json']['canary_applied_verified'])
         self.assertFalse(records['result.json']['application_ready'])
@@ -3409,7 +3505,7 @@ class DeploymentLockTests(unittest.TestCase):
                 self.assertNotIn(retired, text)
         plan = plan_for()
         source = runner.transfer_code('iroha', False, plan, admission_for(plan))
-        self.assertIn("state=Path('/var/lib/taira-deployment')", source)
+        self.assertIn("state=Path('/data/taira-kusd/var/lib/taira-deployment')", source)
         self.assertIn('lock=os.open(lock_path,os.O_RDWR|os.O_NOFOLLOW)', source)
         self.assertLess(source.index('fcntl.flock('), source.index("state/'.reset-owner.json'"))
         self.assertLess(source.index('retired epoch worker service'), source.index('release=base/'))
@@ -3924,7 +4020,7 @@ class StorageAdmissionTests(unittest.TestCase):
     def test_kura_growth_once_per_seat_for_both_layouts_and_preparation_envelope(self):
         for layout in ('storage/kura', 'storage'):
             deployment = dict(self.plan['deployment'], kura_hash_journal=layout + '/blocks/canonical/blocks.hashes')
-            expected = [dict(path=f'/var/lib/taira/{role}/{layout}/blocks/canonical',
+            expected = [dict(path=f'{DATA}/var/lib/taira/{role}/{layout}/blocks/canonical',
                              label='Kura growth ' + role, bytes=4 * 1024**3, inodes=0)
                         for role in deployment['roles']]
             for phase, schema in (('prepare', 'taira.update-artifact-preparation.v1'),

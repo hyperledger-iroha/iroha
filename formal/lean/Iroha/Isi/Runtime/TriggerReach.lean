@@ -128,6 +128,8 @@ isi "iroha.trigger.c10.register.v1" where
     "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn registration_metadata(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(super) fn ensure_admitted(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_data_trigger_scope_and_capacity(",
     "crates/iroha_core/src/state/output_capacity.rs::pub(crate) fn validate_execution_output_registration(",
@@ -136,7 +138,7 @@ isi "iroha.trigger.c10.register.v1" where
   model := registerC10
   characterization := [registerC10_ok]
   effects := [registerC10_within]
-  authority := [registerC10_selected, registerC10_authority, registerC10_scope]
+  authority := [registerC10_selected, registerC10_authority, registerC10_scope, registerC10_admitted]
   invariant := [c10_sound, registerC10_newer]
 
 isi "iroha.runtime.consent.trigger.current.v1" where
@@ -145,13 +147,15 @@ isi "iroha.runtime.consent.trigger.current.v1" where
     "crates/iroha_core/src/runtime/deferred_consent.rs::fn require_current_execution(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn register_trigger_internal_with_consent(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn registration_metadata(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(super) fn ensure_admitted(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_trigger_action(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn add_to<F:"]
   model := registerCurrent
   characterization := [registerCurrent_ok]
   effects := [registerCurrent_within]
-  authority := [registerCurrent_authority, registerCurrent_scope]
+  authority := [registerCurrent_authority, registerCurrent_scope, registerCurrent_admitted]
   invariant := [current_sound, registerCurrent_newer, registerCurrent_consent]
 
 end Iroha.Isi.Runtime.Triggers

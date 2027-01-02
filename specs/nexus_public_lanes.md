@@ -511,7 +511,8 @@ validators in a lane and 256 positions for one validator.
 | Register candidate | 65,076 |
 
 The last two rows cover ML-DSA-65 peer signatures. A root that raises either limit
-must review these charges first.
+must review these charges first. A charge is part of every block that paid it: the
+numbers stand in the program and do not follow a default of the configuration.
 
 ## 3. Operations, lifecycle, and tooling
 

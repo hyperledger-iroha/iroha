@@ -7,7 +7,7 @@ pub fn fixture(count: usize) -> ValidatorEpochContextV1 {
     fixture_with_algorithm(count, Algorithm::BlsNormal)
 }
 
-fn fixture_with_algorithm(count: usize, algorithm: Algorithm) -> ValidatorEpochContextV1 {
+pub fn fixture_with_algorithm(count: usize, algorithm: Algorithm) -> ValidatorEpochContextV1 {
     let mut pairs = (1..=count)
         .map(|seed| {
             KeyPair::try_from_seed(vec![u8::try_from(seed).unwrap(); 32], algorithm).unwrap()

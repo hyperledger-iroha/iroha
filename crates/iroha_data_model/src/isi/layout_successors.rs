@@ -187,18 +187,24 @@ mod tests {
     #[test]
     fn new_network_requires_a_fresh_envelope() {
         use crate::isi::{framed_instruction_payload, sccp::RecordSccpMessage};
-        let instruction = RecordSccpMessage {
-            network: SccpNetworkV1::TonTestnetKusd,
-            expected_revision: 1,
-            amount: 1_u32.into(),
-            recipient: vec![7; 32],
-        };
-        let envelope = instruction.successor_envelope().unwrap();
-        let (id, frame) = framed_instruction_payload(&envelope).unwrap();
-        assert_eq!(id, RecordSccpMessage::SUCCESSOR_ID);
-        let pair = LAYOUTS.iter().find(|pair| pair.successor == id).unwrap();
-        pair.validate(id, &frame).unwrap();
-        assert!(pair.validate(pair.installed, &frame).is_err());
-        assert!(pair.validate("iroha.register", &frame).is_err());
+        for network in [
+            SccpNetworkV1::TonTestnetKusd,
+            SccpNetworkV1::SolanaTestnet,
+            SccpNetworkV1::EthereumSepolia,
+        ] {
+            let instruction = RecordSccpMessage {
+                network,
+                expected_revision: 1,
+                amount: 1_u32.into(),
+                recipient: vec![7; 32],
+            };
+            let envelope = instruction.successor_envelope().unwrap();
+            let (id, frame) = framed_instruction_payload(&envelope).unwrap();
+            assert_eq!(id, RecordSccpMessage::SUCCESSOR_ID);
+            let pair = LAYOUTS.iter().find(|pair| pair.successor == id).unwrap();
+            pair.validate(id, &frame).unwrap();
+            assert!(pair.validate(pair.installed, &frame).is_err());
+            assert!(pair.validate("iroha.register", &frame).is_err());
+        }
     }
 }

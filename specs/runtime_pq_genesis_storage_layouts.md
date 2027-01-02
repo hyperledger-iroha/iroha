@@ -22,9 +22,9 @@ against the separate evidence file. A changed key must belong to a recorded
 | `sumeragi_amx` | A foreign committee tracker stores current and prior epoch contexts. |
 | `sumeragi_amx_participant` | The global tracker and retained decision contexts reach the beacon binding. Each escrow leg records the debit owner's reviewed retail fee assessment for the governed payment asset, including a zero fee, or an explicit absence for other assets. |
 | `validator_committee_transitions` | The outcome reaches the beacon binding. The transition also stores `pq_readiness`, the signed target seat proofs. |
-| `sccp_*` (16 keys, 6 values) | `SccpNetworkV1` admits `TonTestnetKusd`, the Taira KUSD route on TON testnet, and `SolanaMainnet`. The other variants keep their tags. |
+| `sccp_*` (16 keys, 6 values) | `SccpNetworkV1` admits `TonTestnetKusd`, the Taira KUSD route on TON testnet, `SolanaTestnet`, the Taira XOR route on Solana testnet, and `EthereumSepolia`, the Taira XOR route on the Ethereum testnet Sepolia. The other variants keep their tags. The deployment that a route revision stores admits the family `Solana`. |
 | `triggers.data`, `contract_manifests` | Trigger filters and contract manifests reach `SccpNetworkV1`. |
-| `governance_proposals` | The shared `ProposalKind` reaches `SccpNetworkV1` and adds `EconomicMandate` at tag 10. The layout check reconstructs both changes from the installed graph and pins the intermediate SCCP-only digest. Economic mandates belong to qualified anonymous attempts and cannot enter this ordinary proposal table. |
+| `governance_proposals` | The shared `ProposalKind` reaches `SccpNetworkV1` and adds `EconomicMandate` at tag 10. The SCCP proposals also reach the Solana deployment. The layout check reconstructs these changes from the installed graph and pins the intermediate digest that has only the KUSD network. Economic mandates belong to qualified anonymous attempts and cannot enter this ordinary proposal table. |
 | `soracloud_inrou_replica_runtime` | An observation stores the process and configuration generations it reports. |
 | `soracloud_service_deployments` | The service lease status no longer admits `Suspended`. |
 

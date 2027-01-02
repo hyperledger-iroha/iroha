@@ -294,3 +294,44 @@ fn oversized_real_pipeline_rejection_omits_diagnostic_but_quarantines_and_keeps_
         ));
     }
 }
+
+/// The node disables a failed Pipeline trigger with the `__enabled` flag. With a list of trigger
+/// registrars its owner cannot wake it by removing the flag.
+#[test]
+fn an_unlisted_owner_cannot_wake_a_quarantined_trigger() {
+    use crate::smartcontracts::isi::triggers::{TRIGGER_ENABLED_METADATA_KEY, trigger_is_enabled};
+    use iroha_data_model::{parameter::trigger_registration, prelude::RemoveKeyValue};
+
+    let id: TriggerId = "pipeline_asleep".parse().unwrap();
+    let missing: TriggerId = "pipeline_asleep_absent".parse().unwrap();
+    let (state, source) = pipeline_fixture(
+        65_536,
+        vec![callback(
+            "pipeline_asleep",
+            vec![Unregister::trigger(missing).into()],
+            block_filter(),
+            1,
+        )],
+    );
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    execute_all(&mut block, &source);
+    let quarantined = block.world.triggers.pipeline_triggers().get(&id).unwrap();
+    assert!(!trigger_is_enabled(&quarantined.metadata));
+    let flag: Name = TRIGGER_ENABLED_METADATA_KEY.parse().unwrap();
+    for (registrars, wakes) in [(Vec::new(), false), (vec![ALICE_ID.clone()], true)] {
+        let mut tx = block.transaction();
+        tx.world
+            .set_parameter_for_testing(Parameter::Custom(
+                trigger_registration::custom_parameter(&registrars).unwrap(),
+            ))
+            .unwrap();
+        let result = crate::executor::Executor::Initial.execute_instruction(
+            &mut tx,
+            &ALICE_ID,
+            &RemoveKeyValue::trigger(id.clone(), flag.clone()).into(),
+        );
+        assert_eq!(result.is_ok(), wakes, "{result:?}");
+        let action = tx.world.triggers.pipeline_triggers().get(&id).unwrap();
+        assert_eq!(trigger_is_enabled(&action.metadata), wakes);
+    }
+}

@@ -5,7 +5,7 @@ use super::{
     store,
 };
 use crate::{
-    smartcontracts::isi::sccp::liability,
+    smartcontracts::isi::sccp::{liability, outbound_seats::OutboundSeats},
     smartcontracts::isi::staking::{
         ensure_canonical_pending_unbond, validator_tenure_contains_height,
     },
@@ -64,6 +64,7 @@ pub(super) fn floor(
     if !(4..=MAX).contains(&count) || (count - 1) % 3 != 0 || generation.members.len() != count {
         return Err(unavailable());
     }
+    let seats = OutboundSeats::read(world).map_err(|_| unavailable())?;
     let mut records: [Option<&PublicLaneValidatorRecord>; MAX] = [None; MAX];
     for (index, member) in generation.members.iter().enumerate() {
         let member = member.as_ref().ok_or_else(unavailable)?;
@@ -87,12 +88,7 @@ pub(super) fn floor(
             continue;
         };
         let member = generation.members[index].as_ref().ok_or_else(unavailable)?;
-        let (algorithm, key_bytes) = record
-            .peer_id
-            .public_key()
-            .borrowed_parts()
-            .map_err(|_| unavailable())?;
-        if algorithm != iroha_crypto::Algorithm::BlsNormal || key_bytes != generation.keys[index] {
+        if seats.key(&record.peer_id) != Some(&generation.keys[index]) {
             return Err(unavailable());
         }
         if !public_lane_validator_record_matches_key(key, record)
@@ -343,7 +339,9 @@ mod tests {
     use crate::{
         smartcontracts::isi::sccp::{
             generation_record::RetainedSccpGeneration,
-            test_support::{authority, blank_state, header, sample_generation},
+            test_support::{
+                authority, blank_state, header, install_seats, ml_dsa_voters, sample_generation,
+            },
         },
         state::StateTransaction,
     };
@@ -466,6 +464,36 @@ mod tests {
             "3.2".parse().unwrap(),
             "known zero remains a real zero"
         );
+    }
+    #[test]
+    fn ml_dsa_voters_back_the_keys_of_their_own_seats() {
+        let state = blank_state();
+        let mut block = state.block(header(3));
+        let mut stx = block.transaction();
+        seed(&mut stx, ["10", "20", "30", "40"], 10_000);
+        let expected = value(&stx);
+        let voters = ml_dsa_voters(4);
+        let vote = |stx: &mut StateTransaction<'_, '_>, owner, voter: &PeerId| {
+            stx.world
+                .public_lane_validators
+                .get_mut(&(LaneId::SINGLE, authority(owner)))
+                .unwrap()
+                .peer_id = voter.clone();
+        };
+        for (owner, voter) in (50..).zip(&voters) {
+            vote(&mut stx, owner, voter);
+        }
+        let refused = |stx: &StateTransaction<'_, '_>| {
+            assert!(matches!(
+                floor(stx, control(&AtomicBool::new(false))),
+                Err(SccpNativeReadError::Unavailable(_))
+            ));
+        };
+        refused(&stx);
+        install_seats(&mut stx, &voters, &sample_generation(2).keys);
+        assert_eq!(value(&stx), expected);
+        vote(&mut stx, 50, &voters[1]);
+        refused(&stx);
     }
     #[test]
     fn delegated_and_pending_custody_use_the_original_generation_height() {

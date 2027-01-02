@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for changes of Solana every ten minutes
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=1min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

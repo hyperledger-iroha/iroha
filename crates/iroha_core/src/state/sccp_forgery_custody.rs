@@ -234,7 +234,13 @@ impl OffenceKey {
             .try_reserve_bytes(controls)
             .map_err(AdmittedStorageError::Allocation)?;
         let shell = ChargedShared::reserve_from(&mut controls).map_err(shared)?;
-        let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
+        // At most the key's canonical decode bound, never the rest of the shared pool.
+        let available = budget
+            .limit_bytes()
+            .saturating_sub(budget.reserved_bytes())
+            .min(
+                norito::canonical_decode_limits(bytes.as_slice().len()).max_total_allocated_bytes(),
+            );
         let allowance = budget
             .try_reserve_bytes(available)
             .map_err(AdmittedStorageError::Allocation)?;

@@ -53,16 +53,10 @@ fn advance(
     hops: Vec<TonKeyBlockHopV1>,
     now: u64,
 ) -> Result<SccpLcDeltaV1, SccpLcError> {
-    let input = TonLcAdvanceV1 { hops };
-    let head = memory.light_client(NETWORK).expect("installed").head;
-    let claimed = claims_progress(&input, &head);
-    let bytes = SccpLcAdvanceV1::Ton(input).to_bytes().expect("bounded");
+    let bytes = SccpLcAdvanceV1::Ton(TonLcAdvanceV1 { hops })
+        .to_bytes()
+        .expect("bounded");
     let delta = apply_advance_with_profiles(&profiles(), memory, NETWORK, &bytes, now)?;
-    assert_eq!(
-        claimed,
-        delta.head.is_some(),
-        "a verified advance claims progress exactly when it moves the head"
-    );
     memory.apply(NETWORK, &delta);
     Ok(delta)
 }

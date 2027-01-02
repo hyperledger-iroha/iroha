@@ -394,6 +394,11 @@ fn update_session_indexes(
     {
         return Err(invalid("game custody is already reserved"));
     }
+    if old.is_none()
+        && crate::smartcontracts::isi::asset::isi::backs_privacy_pool(st, &session.custody)?
+    {
+        return Err(invalid("game custody is the reserve of a private pool"));
+    }
     let old_funded = old.is_some_and(|old| !old.liability.is_zero());
     let new_funded = !session.liability.is_zero();
     let old_accounts = old.map_or_else(Vec::new, referenced_game_wallets);
@@ -5628,6 +5633,25 @@ mod tests {
         assert_eq!(
             world.game_custody_by_account.view().get(&valid.custody),
             Some(&valid.session_id)
+        );
+    }
+    #[test]
+    fn the_reserve_of_a_private_pool_never_becomes_game_custody() {
+        let state = state();
+        let mut block = state.block(header());
+        let mut st = block.transaction();
+        let session = fixture();
+        crate::smartcontracts::isi::asset::isi::back_privacy_pool_for_test(
+            &mut st,
+            AssetId::of(session.asset_definition.clone(), session.custody.clone()),
+        );
+        let error = update_session_indexes(&mut st, &session).unwrap_err();
+        assert!(error.to_string().contains("private pool"), "{error}");
+        assert!(
+            st.world
+                .game_custody_by_account
+                .get(&session.custody)
+                .is_none()
         );
     }
     #[test]

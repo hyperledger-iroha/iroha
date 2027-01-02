@@ -39,6 +39,7 @@ def env : Env where
   candidates := some [m 11, m 12, m 13, m 14, m 15]
   pulse := fun _ _ _ => true
   pulseAt := fun _ _ => true
+  pqOpening := fun _ _ => none
   draw := fun _ snap _ _ => (snap.take 3, snap.drop 3)
   assignment := fun _ a => a.id
   bodyId := fun e _ => 900 + e

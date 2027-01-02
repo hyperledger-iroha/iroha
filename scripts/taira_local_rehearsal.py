@@ -15,7 +15,8 @@ the whole run, because a generated configuration holds absolute paths. Therefore
 one store can never run at the same time.
 
 It does not replace the run on the real host: systemd, AppArmor, Inrou guests, beacon custody,
-the edge and the native dispatcher are not exercised here.
+the edge and the native dispatcher are not exercised here. Its one-time keys (XMSS) are short-lived,
+so it says nothing about the hours that a real founding takes for them.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ import urllib.request
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from sccp_reference.keccak import keccak256  # noqa: E402
+import taira_deploy_genesis as founding  # noqa: E402
 
 PEERS = range(4)
 PROGRAMS = ("iroha3d_taira", "iroha", "kagami")
@@ -59,9 +61,11 @@ WAIT = {"generate": 600, "start": 300, "probe": 600, "transaction": 240, "stop":
 MARKS = ("*.contradicted", "*.violation")
 MISBEHAVIOUR = "evidence of misbehaviour"  # Logged by crates/iroha_core/src/sumeragi/node.rs.
 OLD_GENESIS = "cannot read signed genesis"  # Raised by crates/irohad/src/replay_check.rs.
+XMSS_DEPTH = 16  # One-time keys for 32,768 blocks. The founding itself has no option for this.
 GENERATE = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-            "from taira_deploy_genesis import _generate as g; a = sys.argv[2:]; "
-            "print(g(Path(a[0]), Path(a[1]), int(a[2]), int(a[3]), *a[4:]))")
+            f"import json, taira_deploy_genesis as g; g.XMSS_DEPTH = {XMSS_DEPTH}; a = sys.argv[2:]; "
+            "g.RACE_STEPS = json.loads(a[5]); g.CLOCK_KEY = a[6]; "
+            "print(g._generate(Path(a[0]), Path(a[1]), int(a[2]), int(a[3]), a[4]))")
 
 
 class Refusal(Exception):
@@ -370,19 +374,62 @@ class Network:
 
     # Generation and copies
 
-    def generate(self, release: Release, operator: str | None = None) -> str:
+    def operator_key(self, release: Release) -> str:
+        """Make the throwaway key of the SCCP operator. No founding starts without its public half."""
+        return self.key(release, "operator")
+
+    def clock_key(self, release: Release) -> str:
+        """The same for the account that sends the supports for the race steps. Every network of a run has the same."""
+        made = self.run / "clock/public.key"
+        return made.read_text().strip() if made.exists() else self.key(release, "clock")
+
+    def key(self, release: Release, name: str) -> str:
+        key = self.run / name
+        subprocess.run([release.bin / "kagami", "keys", "--algorithm", "ed25519", "--out-dir", key], check=True,
+                       env=environment(self.run), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=60)
+        public = (key / "public.key").read_text().strip()
+        require(re.fullmatch("ed0120[0-9A-F]{64}", public), f"unexpected form of the key for {name}")
+        return public
+
+    def race_evidence(self) -> list:
+        """Make a file for each race step that stands for its evidence, in the form of `RACE_STEPS`."""
+        folder, table = self.run / "race-evidence", []
+        folder.mkdir(exist_ok=True)
+        for step, height, _ in founding.RACE_STEPS:
+            content = f"Local rehearsal of the race step {step}. This proves nothing.\n".encode()
+            (folder / step).write_bytes(content)
+            table.append((step, height, (str(folder / step), hashlib.sha256(content).hexdigest())))
+        return table
+
+    def generate(self, release: Release, operator: str) -> str:
         self.founding.mkdir(mode=0o700)
         self.api, p2p = free_ports()
         # The host's own genesis sequence, in a child so that two releases' modules never mix.
         command = [sys.executable, "-I", "-c", GENERATE, release.scripts, self.founding, release.bin,
-                   self.api, p2p, *([] if operator is None else [operator])]
-        with (self.run / "logs" / f"generate-{release.name}.log").open("ab") as log:
-            child = subprocess.run([*map(str, command)], env=environment(self.run), stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=log, timeout=self.bounds.seconds("generate"))
+                   self.api, p2p, operator, json.dumps(self.race_evidence()), self.clock_key(release)]
+        with (self.run / "logs" / f"generate-{release.name}.log").open("ab") as log, \
+             subprocess.Popen([*map(str, command)], env=environment(self.run), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=log) as child:
+            try:
+                identity, _ = child.communicate(timeout=self.bounds.seconds("generate"))
+            except BaseException:
+                # On this signal it ends the programs that make the one-time keys. Only Linux would end them with a
+                # founding that is killed at once.
+                child.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.wait(30)
+                child.kill()
+                raise
         for step in self.founding.glob("*.log"):  # The founding directory is deleted at the end.
             shutil.copy(step, self.run / "logs" / f"generate-{release.name}-{step.name}")
         require(child.returncode == 0, f"the genesis sequence failed, see logs/generate-{release.name}*.log")
-        return child.stdout.decode().strip()
+        self.take_seats()
+        return identity.decode().strip()
+
+    def take_seats(self):
+        """Move the keys with which the validators confirm results into their working directories, as the installer does."""
+        for peer, role in enumerate(founding.SLUGS):
+            (self.founding / "pq" / role / "pq-finality").rename(self.state(peer) / "pq-finality")
 
     def move_away(self, target: Path):
         """Keep the directory like the native coordinator does: one rename, no copy."""
@@ -687,7 +734,7 @@ def run_former(net: Network, former: Release, evidence: Evidence, idle: float) -
     """Write the former store and take the two images of the qualification section."""
     images = {name: net.run / "images" / name for name in ("idle", "load")}
     with evidence.step("found the former network") as row:
-        row["network_id"] = net.generate(former)
+        row["network_id"] = net.generate(former, net.operator_key(former))
         row.update(net.start(former, "former"))
         payee = net.citizens()["citizens"][1]["account_id"]
         row["payment"] = net.pay(former, payee)
@@ -832,7 +879,7 @@ def pre_cutover(args, net: Network, evidence: Evidence, candidate: Release):
     empty = net.run / "tmp" / "no-snapshot"
     empty.mkdir()
     with evidence.step("control: the same check accepts the candidate's own stores") as row:
-        row["network_id"] = net.generate(candidate)
+        row["network_id"] = net.generate(candidate, net.operator_key(candidate))
         net.start(candidate, "control")
         net.pay(candidate, net.citizens()["citizens"][1]["account_id"])
         net.stop()
@@ -860,7 +907,8 @@ def pre_cutover(args, net: Network, evidence: Evidence, candidate: Release):
 
 def replacement(args, net: Network, evidence: Evidence, former: Release, candidate: Release):
     with evidence.step("found and stop the old network") as row:
-        old_id = row["network_id"] = net.generate(former)
+        public = net.operator_key(candidate)  # Of both networks.
+        old_id = row["network_id"] = net.generate(former, public)
         row.update(net.start(former, "old"))
         row["payment"] = net.pay(former, net.citizens()["citizens"][1]["account_id"])
         net.stop()
@@ -868,12 +916,7 @@ def replacement(args, net: Network, evidence: Evidence, former: Release, candida
         archive = net.run / "rollback" / "state"
         net.move_away(archive)
         row["archive"] = manifest_digest(old)
-    key = net.run / "operator"
     with evidence.step("found the replacement with an SCCP operator") as row:
-        subprocess.run([candidate.bin / "kagami", "keys", "--algorithm", "ed25519", "--out-dir", key], check=True,
-                       env=environment(net.run), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=60)
-        public = (key / "public.key").read_text().strip()
-        require(re.fullmatch("ed0120[0-9A-F]{64}", public), "unexpected operator key form")
         row["network_id"] = net.generate(candidate, public)
         require(row["network_id"] != old_id, "the replacement kept the old identity")
         operator = row["operator"] = net.citizens()["sccp_operator"]
@@ -885,7 +928,7 @@ def replacement(args, net: Network, evidence: Evidence, former: Release, candida
         row.update(net.start(candidate, "replacement"))
     client = net.root / CITIZENS / "operator.client.toml"
     with evidence.step("fund the operator") as row:
-        client.write_text(operator_client(net.citizen_client(0).read_text(), public, key / "private.key"))
+        client.write_text(operator_client(net.citizen_client(0).read_text(), public, net.run / "operator/private.key"))
         client.chmod(0o600)
         row["payment"] = net.pay(candidate, operator, 200)
     propose_routes(args, net, evidence, candidate, client)
@@ -1002,6 +1045,9 @@ def main(argv=None) -> int:
     os.environ.clear()
     os.environ.update(environment(args.run), **kept)
     evidence = Evidence(args.run, args.case)
+    evidence.leave_open(f"The one-time keys (XMSS) had depth {XMSS_DEPTH} in place of {founding.XMSS_DEPTH}. "
+                        "This run proves nothing about the duration of a founding.")
+    evidence.leave_open("The evidence of the race steps was made up for this run.")
     net = Network(args.run, Bounds(args.max_minutes, args.patience))
     try:
         candidate = Release("candidate", args.candidate_bin, args.run, SCRIPTS)

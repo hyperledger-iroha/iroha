@@ -6,7 +6,10 @@ import XCTest
 /// SCCP static admission at the public stored-reader and Parliament draft boundaries.
 final class SccpGovernanceProposalTests: XCTestCase {
     private let safeMaximum: UInt64 = 9_007_199_254_740_991
-    private let networks = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]
+    private let networks = [
+        "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_testnet", "ethereum_sepolia",
+    ]
+    private let evmNetworks = ["ethereum_mainnet", "bsc_mainnet", "ethereum_sepolia"]
     private let tonNetworks = ["ton_mainnet", "ton_testnet", "ton_testnet_kusd"]
     // Independent inventory from SccpGovernanceActionV1::subject in the Rust model.
     private let subjects = [
@@ -18,6 +21,7 @@ final class SccpGovernanceProposalTests: XCTestCase {
         "set_parameters": "parameters", "activate_light_client_profile": "light_client",
         "attest_deployment_progress": "forgery_hold", "quarantine_revision": "forgery_hold",
         "open_reconciliation": "forgery_hold", "set_fast_pause_suspended": "fast_pause_control",
+        "set_outbound_transfer_limit": "route",
     ]
     private let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
 
@@ -44,28 +48,37 @@ final class SccpGovernanceProposalTests: XCTestCase {
         ]
     }
 
+    private func deployment(_ name: String) -> [String: Any] {
+        let word = Array(repeating: 1, count: 32), hash = Array(repeating: 0, count: 32)
+        if evmNetworks.contains(name) {
+            return [
+                "family": "evm",
+                "deployment": ["address": Array(repeating: 1, count: 20), "runtime_code_hash": hash],
+            ]
+        }
+        if tonNetworks.contains(name) {
+            let code: [String: Any] = ["hash": hash, "depth": 0]
+            return [
+                "family": "ton",
+                "deployment": ["master_account": word, "minter_code": code, "wallet_code": code, "bucket_code": code],
+            ]
+        }
+        return [
+            "family": "solana",
+            "deployment": ["program": Array(repeating: 3, count: 32), "program_hash": hash, "bridge": word],
+        ]
+    }
+
+    private func wordField(_ name: String) -> String {
+        evmNetworks.contains(name) ? "address" : tonNetworks.contains(name) ? "master_account" : "bridge"
+    }
+
     private func payload(_ action: String, _ name: String = "bsc_mainnet") -> [String: Any] {
         var body: [String: Any] = ["network": network(name)]
         switch action {
         case "register_route":
-            let code: [String: Any] = ["hash": Array(repeating: 0, count: 32), "depth": 0]
             body["revision"] = 1
-            body["deployment"] =
-                tonNetworks.contains(name)
-                ? [
-                    "family": "ton",
-                    "deployment": [
-                        "master_account": Array(repeating: 1, count: 32),
-                        "minter_code": code, "wallet_code": code, "bucket_code": code,
-                    ],
-                ]
-                : [
-                    "family": "evm",
-                    "deployment": [
-                        "address": Array(repeating: 1, count: 20),
-                        "runtime_code_hash": Array(repeating: 0, count: 32),
-                    ],
-                ]
+            body["deployment"] = deployment(name)
             body["initial_committee"] = [
                 "generation": 1, "committee_root": Array(repeating: 1, count: 32),
                 "start_height": 1, "until_ms": 1,
@@ -87,7 +100,7 @@ final class SccpGovernanceProposalTests: XCTestCase {
             var params: [String: Any] = [
                 "network": network(name), "set_retention_ms": 1,
                 "checkpoint_prune_after_ms": 1, "ws_bound_ms": tonNetworks.contains(name) ? 0 : 1,
-                "checkpoint_stride": tonNetworks.contains(name) ? 0 : 1,
+                "checkpoint_stride": evmNetworks.contains(name) ? 1 : 0,
             ]
             for field in [
                 "max_updates_per_advance", "max_segment_headers", "max_ancestry_headers",
@@ -112,6 +125,7 @@ final class SccpGovernanceProposalTests: XCTestCase {
             body["revision"] = 1
             body["window_ms"] = 1
         case "set_fast_pause_suspended": body["duration_ms"] = 0
+        case "set_outbound_transfer_limit": body["max_amount"] = "1000000000000"
         default: body["revision"] = 1
         }
         return body
@@ -177,6 +191,7 @@ final class SccpGovernanceProposalTests: XCTestCase {
             ("register_route", "ton_mainnet", ["deployment", "deployment", "minter_code"]),
             ("register_route", "ton_mainnet", ["deployment", "deployment", "wallet_code"]),
             ("register_route", "ton_mainnet", ["deployment", "deployment", "bucket_code"]),
+            ("register_route", "solana_testnet", ["deployment", "deployment"]),
             ("initialize_light_client", "bsc_mainnet", ["expected"]),
             ("initialize_light_client", "bsc_mainnet", ["params"]),
             ("initialize_light_client", "bsc_mainnet", ["bootstrap"]),
@@ -223,10 +238,14 @@ final class SccpGovernanceProposalTests: XCTestCase {
             ("open_reconciliation", ["window_ms"], 0),
             ("open_reconciliation", ["window_ms"], safeMaximum + 1),
             ("set_fast_pause_suspended", ["duration_ms"], 7_776_000_001 as UInt64),
+            ("set_outbound_transfer_limit", ["max_amount"], "0"), ("set_outbound_transfer_limit", ["max_amount"], "01"),
+            ("set_outbound_transfer_limit", ["max_amount"], 1),
+            ("set_outbound_transfer_limit", ["max_amount"], "340282366920938463463374607431768211456"),
             ("attest_deployment_progress", ["at", "detail"], [:] as [String: Any]),
             ("attest_deployment_progress", ["at", "at"], "unknown"),
             ("register_route", ["deployment", "deployment", "address"], Array(repeating: 0, count: 20)),
             ("register_route", ["deployment", "family"], "ton"),
+            ("register_route", ["deployment", "family"], "solana"),
             ("register_route", ["initial_committee", "committee_root"], Array(repeating: 0, count: 32)),
         ]
         for (action, path, invalid) in cases {
@@ -240,6 +259,13 @@ final class SccpGovernanceProposalTests: XCTestCase {
                     field)
             }
         }
+        // Null removes the limit.
+        for limit: Any in ["1", "340282366920938463463374607431768211455", NSNull()] {
+            try accepted(
+                proposal(
+                    "set_outbound_transfer_limit",
+                    replacing(payload("set_outbound_transfer_limit"), ["max_amount"], limit)))
+        }
         try accepted(
             proposal(
                 "set_fast_pause_suspended",
@@ -252,18 +278,25 @@ final class SccpGovernanceProposalTests: XCTestCase {
         for name in networks {
             var body = payload("register_route", name)
             let maximum =
-                tonNetworks.contains(name) ? "79228162514264337593543950335" : "340282366920938463463374607431768211455"
+                evmNetworks.contains(name)
+                ? "340282366920938463463374607431768211455"
+                : tonNetworks.contains(name) ? "79228162514264337593543950335" : "18446744073709551615"
             body["max_wrapped_supply"] = maximum
             for field in ["generation", "start_height", "until_ms"] {
                 body = replacing(body, ["initial_committee", field], safeMaximum)
             }
             try accepted(proposal("register_route", body, name))
-            let overflow =
-                tonNetworks.contains(name) ? "79228162514264337593543950336" : "340282366920938463463374607431768211456"
+            // Each maximum ends with 5.
+            let overflow = String(maximum.dropLast()) + "6"
             for invalid: Any in ["0", "01", "-1", "1.0", 1, overflow, String(repeating: "9", count: 10000)] {
                 body["max_wrapped_supply"] = invalid
                 try rejected(proposal("register_route", body, name), "\(name) cap")
             }
+        }
+        let solana = payload("register_route", "solana_testnet")
+        for field in ["program", "bridge"] {
+            let zero = replacing(solana, ["deployment", "deployment", field], Array(repeating: 0, count: 32))
+            try rejected(proposal("register_route", zero, "solana_testnet"), field)
         }
         let ton = payload("register_route", "ton_mainnet")
         for field in ["minter_code", "wallet_code", "bucket_code"] {
@@ -304,12 +337,12 @@ final class SccpGovernanceProposalTests: XCTestCase {
         body["base_revisions"] = Array(bases.dropLast())
         try rejected(body)
 
-        for name in ["ethereum_mainnet", "ton_mainnet", "ton_testnet"] {
+        for name in networks where name != "bsc_mainnet" {
             var other = payload("register_route", name)
-            let field = tonNetworks.contains(name) ? "master_account" : "address"
+            let field = wordField(name)
             let address =
-                tonNetworks.contains(name)
-                ? Array(repeating: 0, count: 12) + Array(repeating: 1, count: 20) : Array(repeating: 1, count: 20)
+                evmNetworks.contains(name)
+                ? Array(repeating: 1, count: 20) : Array(repeating: 0, count: 12) + Array(repeating: 1, count: 20)
             other = replacing(other, ["deployment", "deployment", field], address)
             var pair = proposal("register_route")
             let first = (pair["actions"] as! [[String: Any]])[0]
@@ -324,43 +357,6 @@ final class SccpGovernanceProposalTests: XCTestCase {
             pair["actions"] = [first, ["action": "register_route", "payload": other]]
             try accepted(pair)
         }
-    }
-
-    func testSolanaFollowsTheRulesOfTheAttestedNetwork() throws {
-        let name = "solana_mainnet"
-        let word = { (byte: Int) in Array(repeating: byte, count: 32) }
-        var body = payload("register_route", name)
-        body["deployment"] = [
-            "family": "solana",
-            "deployment": ["program": word(1), "route": word(2), "program_hash": word(0)],
-        ]
-        body["max_wrapped_supply"] = "18446744073709551615"
-        try accepted(proposal("register_route", body, name))
-        try rejected(
-            proposal("register_route", replacing(body, ["max_wrapped_supply"], "18446744073709551616"), name))
-        for (field, bytes) in [
-            ("program", word(0)), ("route", word(0)), ("route", word(1)),
-            ("program_hash", Array(repeating: 0, count: 31)),
-        ] {
-            try rejected(
-                proposal("register_route", replacing(body, ["deployment", "deployment", field], bytes), name), field)
-        }
-        for other in ["bsc_mainnet", "ton_mainnet"] {
-            body["deployment"] = payload("register_route", other)["deployment"]
-            try rejected(proposal("register_route", body, name), other)
-        }
-        // Its light client starts with a profile that Parliament activates and keeps no checkpoints.
-        let activate = "activate_light_client_profile"
-        for (version, valid) in [(1, true), (0, false)] {
-            let value = proposal(activate, replacing(payload(activate, name), ["version"], version), name)
-            try valid ? accepted(value) : rejected(value)
-        }
-        try rejected(proposal("install_trusted_checkpoint", nil, name))
-        let initialize = "initialize_light_client"
-        let client = replacing(payload(initialize, name), ["params", "checkpoint_stride"], 0)
-        try accepted(proposal(initialize, client, name))
-        try rejected(proposal(initialize, replacing(client, ["params", "ws_bound_ms"], 0), name))
-        try rejected(proposal(initialize, payload(initialize, name), name))
     }
 
     func testKusdRouteHasItsOwnSubjectsAndNoLightClient() throws {
@@ -388,8 +384,9 @@ final class SccpGovernanceProposalTests: XCTestCase {
             }
             let params = body["params"] as! [String: Any]
             for field in params.keys where field != "network" {
-                let derived = tonNetworks.contains(name) && ["ws_bound_ms", "checkpoint_stride"].contains(field)
-                try rejected(proposal(action, replacing(body, ["params", field], derived ? 1 : 0), name), field)
+                // Fields that the network does not use are zero, all others are not.
+                let unused = params[field] as? Int == 0
+                try rejected(proposal(action, replacing(body, ["params", field], unused ? 1 : 0), name), field)
             }
             try accepted(
                 proposal(

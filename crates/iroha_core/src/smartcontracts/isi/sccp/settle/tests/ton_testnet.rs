@@ -13,7 +13,7 @@ use iroha_data_model::{
     isi::sccp::SubmitSccpInboundMessageV1,
     sccp::{
         deployment::{SccpDeploymentV1, SccpTonDeploymentV1},
-        governance::SccpInitializeLightClientActionV1,
+        governance::{SccpInitializeLightClientActionV1, SccpSetOutboundTransferLimitActionV1},
         light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1},
     },
 };
@@ -231,6 +231,98 @@ fn burn_proof_releases_once(network: SccpNetworkV1) {
 }
 
 #[test]
+fn ton_testnet_kusd_transfer_limit_and_shared_xor_stake_bound() {
+    use crate::smartcontracts::isi::sccp::{leaves, test_support::install_exposure_with_bond};
+    use iroha_data_model::parameter::sccp_transfer_limits::DEFAULT_MAX_AMOUNT as LIMIT;
+
+    let xor = SccpNetworkV1::TonTestnet;
+    let kusd = SccpNetworkV1::TonTestnetKusd;
+    let state = fixture_state(&fixture("payload_v1.json"));
+    let height = 1010;
+    let timestamp = 1_800_000_000_000 - 60_000;
+    let mut block = state.block(BlockHeader::new(
+        std::num::NonZeroU64::new(height).unwrap(),
+        None,
+        None,
+        timestamp,
+        0,
+    ));
+    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"ton-testnet-shared-stake"));
+    for (network, minter) in [(xor, 0x35), (kusd, 0x36)] {
+        install_value_route(
+            &mut stx,
+            network,
+            1,
+            SccpRouteActivationV1::Bidirectional,
+            2 * LIMIT,
+        );
+        bind_ton_minter(&mut stx, network, 1, [minter; 32], 0);
+        mint_route_asset(&mut stx, network, &holder(), 2 * LIMIT);
+    }
+    // Two of four self-bonds cover 2 * LIMIT across both routes. Use one live TON client.
+    install_exposure_with_bond(&mut stx, ETH, LIMIT, 10_000);
+    let t0 = u32::try_from(timestamp / 1_000).unwrap() - 2_000;
+    light_clients::initialize(
+        &mut stx,
+        &SccpInitializeLightClientActionV1 {
+            network: xor,
+            expected: SccpLcInitExpectationV1::Absent,
+            params: SccpLightClientParamsV1::defaults_for(xor).unwrap(),
+            bootstrap: SyntheticTonChainV1::testnet([0x54; 32]).bootstrap(100, 0, t0, t0 + 65_536),
+        },
+        [1; 32],
+    )
+    .unwrap();
+
+    let record = |network, amount: u128| RecordSccpMessage {
+        network,
+        expected_revision: 1,
+        amount: Numeric::try_new(amount, 9).unwrap(),
+        recipient: ton_account([0x22; 32]),
+    };
+    let initial = [xor, kusd].map(|network| route_balance(&*stx.world, network, &holder()));
+    let check = |tx: &StateTransaction<'_, '_>, positions: [(u128, u64); 2], count: usize| {
+        for ((network, held), (locked, nonce)) in
+            [xor, kusd].into_iter().zip(initial).zip(positions)
+        {
+            let route = store::routes::get(&*tx.world, &network).unwrap();
+            let revision = &route.revisions[&1];
+            assert_eq!(revision.liability, locked);
+            assert_eq!(revision.next_outbound_nonce, nonce);
+            assert_eq!(route_balance(&*tx.world, network, &holder()), held - locked);
+            assert_eq!(route_balance(&*tx.world, network, &route.escrow), locked);
+        }
+        assert_eq!(leaves::leaf_count_at(&*tx.world, height), count);
+        assert_escrow_invariant(&*tx.world, "TON testnet shared stake");
+    };
+
+    let error = record(kusd, LIMIT + 1)
+        .execute(&holder(), &mut stx)
+        .unwrap_err();
+    assert!(error.to_string().contains("above the transfer limit"));
+    check(&stx, [(0, 0), (0, 0)], 0);
+
+    record(kusd, LIMIT).execute(&holder(), &mut stx).unwrap();
+    check(&stx, [(0, 0), (LIMIT, 1)], 1);
+    record(xor, LIMIT - ONE_XOR)
+        .execute(&holder(), &mut stx)
+        .unwrap();
+    let near_limit = [(LIMIT - ONE_XOR, 1), (LIMIT, 1)];
+    check(&stx, near_limit, 2);
+
+    // Either route would exceed shared collateral by one base unit, despite ample supply caps.
+    for network in [xor, kusd] {
+        let error = record(network, ONE_XOR + 1)
+            .execute(&holder(), &mut stx)
+            .unwrap_err();
+        assert!(error.to_string().contains("aggregate SCCP locked value"));
+        check(&stx, near_limit, 2);
+    }
+    record(xor, ONE_XOR).execute(&holder(), &mut stx).unwrap();
+    check(&stx, [(LIMIT, 2), (LIMIT, 1)], 3);
+}
+
+#[test]
 fn ton_testnet_outbound_record_commits_the_minter_leaf_and_reads_back_as_recorded() {
     outbound_record_locks_and_commits(SccpNetworkV1::TonTestnet, "taira_ton_testnet_xor");
 }
@@ -314,6 +406,24 @@ fn outbound_record_locks_and_commits(network: SccpNetworkV1, route_id: &str) {
         amount: Numeric::try_new(expected.amount, 9).unwrap(),
         recipient,
     };
+    // The default limit rejects the 96-bit vector. Enact the exact boundary on this route
+    // before checking recipients so the amount check cannot mask their rejection.
+    let recipient = expected.recipient.bytes.clone();
+    let error = crate::smartcontracts::isi::sccp::outbound::execute_record(
+        record(recipient.clone()),
+        &holder(),
+        &mut stx,
+    )
+    .expect_err("the vector exceeds the default limit");
+    assert!(error.to_string().contains("above the transfer limit"));
+    crate::smartcontracts::isi::sccp::transfer_limit::set(
+        &mut stx,
+        SccpSetOutboundTransferLimitActionV1 {
+            network,
+            max_amount: Some(expected.amount),
+        },
+    )
+    .expect("raise the route limit to the vector amount");
     // §4.4 step 5: the minter itself and a recipient of another codec are refused.
     for refused in [ton_account(minter), vec![0x22; 20]] {
         assert!(
@@ -326,7 +436,6 @@ fn outbound_record_locks_and_commits(network: SccpNetworkV1, route_id: &str) {
         );
     }
     assert!(store::outbound_messages::is_empty(&*stx.world));
-    let recipient = expected.recipient.bytes.clone();
     crate::smartcontracts::isi::sccp::outbound::execute_record(
         record(recipient.clone()),
         &holder(),

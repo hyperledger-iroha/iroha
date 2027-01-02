@@ -315,17 +315,27 @@ pub(crate) fn inrou_watermarks_enabled(selection: &RootSelectionV1) -> Result<bo
 /// Publishing an implementation alone leaves historical roots unchanged.
 ///
 /// # Errors
-/// The selected metadata instruction has an unknown or inconsistent owner.
+/// An inconsistent binding to a known poll implementation or a broken catalog.
+/// Absence and other owners simply disable polls, including in later capacity checks.
 pub fn application_polls_enabled(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
     let catalog = release_catalog()?;
-    let binding = catalog.checked_binding(selection, APPLICATION_POLLS)?;
-    let owner = catalog.native_module(&binding.implementation);
-    if owner != Some(additions::MLDSA_APPLICATION_POLLS.module)
-        && owner != Some(additions::MLDSA_THRESHOLD_POLLS.module)
-        && !selected(selection, APPLICATION_POLLS)?
-    {
+    let Ok(at) = selection
+        .bindings
+        .binary_search_by(|b| b.wire_id.as_str().cmp(APPLICATION_POLLS.rebinds[0]))
+    else {
         return Ok(false);
-    }
+    };
+    let module = catalog.native_module(&selection.bindings[at].implementation);
+    let Some(owner) = [
+        APPLICATION_POLLS,
+        additions::MLDSA_APPLICATION_POLLS,
+        additions::MLDSA_THRESHOLD_POLLS,
+    ]
+    .into_iter()
+    .find(|owner| module == Some(owner.module)) else {
+        return Ok(false);
+    };
+    let binding = catalog.checked_binding(selection, owner)?;
     Ok(!selection.restrictions.iter().any(|restriction| {
         (restriction.definition == binding.implementation
             || restriction.definition == binding.interface)

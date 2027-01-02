@@ -35,6 +35,7 @@ use model::{
     block::{
         CommitCertificate,
         builder::BlockBuilder,
+        decode_framed_signed_block,
         execution_output::{ExecutionOutputV1, NetworkExecutionOutputV1},
         output_budget::ExecutionOutputLimits,
     },
@@ -253,6 +254,33 @@ impl NativeFinalityFixture {
     /// Panics on an invalid test roster or native genesis construction failure.
     #[must_use]
     pub fn start_pq_xmss_at(chain_id: &str, genesis_time_ms: u64, keys: &[[u8; 40]]) -> Self {
+        Self::start_xmss_at(chain_id, genesis_time_ms, keys, Vec::new())
+    }
+
+    /// Sign the PQ beacon selection and XMSS credentials in one ML-DSA NPoS genesis.
+    ///
+    /// # Panics
+    /// Panics on an invalid test roster or native genesis construction failure.
+    #[must_use]
+    pub fn start_pq_beacon_xmss_at(
+        chain_id: &str,
+        genesis_time_ms: u64,
+        keys: &[[u8; 40]],
+    ) -> Self {
+        Self::start_xmss_at(
+            chain_id,
+            genesis_time_ms,
+            keys,
+            vec![SetParameter::new(Parameter::Custom(pq_beacon_parameter_v1())).into()],
+        )
+    }
+
+    fn start_xmss_at(
+        chain_id: &str,
+        genesis_time_ms: u64,
+        keys: &[[u8; 40]],
+        mut extra: Vec<InstructionBox>,
+    ) -> Self {
         let parameters = model::parameter::system::SumeragiNposParameters {
             epoch_length_blocks: NonZeroU64::new(16).unwrap(),
             max_validators: u32::try_from(keys.len()).unwrap(),
@@ -264,6 +292,7 @@ impl NativeFinalityFixture {
         };
         parameters.validate().unwrap();
         let xmss = model::sumeragi_finality::xmss_parameter_v1(keys).unwrap();
+        extra.push(SetParameter::new(Parameter::Custom(xmss)).into());
         Self::start_with_genesis_inputs(
             chain_id,
             SumeragiConsensusMode::Npos,
@@ -272,7 +301,7 @@ impl NativeFinalityFixture {
             parameters,
             keys.len(),
             None,
-            vec![SetParameter::new(Parameter::Custom(xmss)).into()],
+            extra,
             genesis_time_ms,
             Algorithm::MlDsa,
             Algorithm::MlDsa,
@@ -854,6 +883,7 @@ impl NativeFinalityFixture {
             .unwrap_or_else(|_| panic!("genuine fixture availability authoring"));
         let header = authored.body.header();
         let quorum = self.keys.len() - (self.keys.len() - 1) / 3;
+        let seats: Vec<_> = (0..u32::try_from(quorum).unwrap()).collect();
         let mut qc = Qc {
             kind: VoteKind::Commit,
             instance: header.instance,
@@ -862,18 +892,10 @@ impl NativeFinalityFixture {
             view: header.origin_view,
             block_hash: header.hash(&crypto),
             result: result.result().unwrap(),
-            signers: Bitmap::from_indices(self.keys.len(), 0..u32::try_from(quorum).unwrap())
-                .unwrap(),
+            signers: Bitmap::new(self.keys.len()),
             agg_sig: AggregateSignature([0; 96]),
         };
-        let shares: Vec<_> = self.keys[..quorum]
-            .iter()
-            .map(|key| {
-                let public = CoreKey::new(key.public_key().to_bytes().1.to_vec()).unwrap();
-                FixtureSigner { key, public }.sign(&qc.preimage()).unwrap()
-            })
-            .collect();
-        qc.agg_sig = crypto.aggregate(&shares).unwrap();
+        self.sign_commit(&crypto, &mut qc, &seats);
         block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
             norito::encode_canonical(header).unwrap(),
             norito::encode_canonical(&qc).unwrap(),
@@ -888,6 +910,53 @@ impl NativeFinalityFixture {
         self.verifier.verify(&proof).unwrap();
         self.tip = proof.clone();
         proof
+    }
+
+    // One signature of each selected seat over the vote of this certificate.
+    fn sign_commit(&self, crypto: &impl Crypto, qc: &mut Qc, seats: &[u32]) {
+        qc.signers = Bitmap::from_indices(self.keys.len(), seats.iter().copied()).unwrap();
+        let shares: Vec<_> = seats
+            .iter()
+            .map(|seat| {
+                let key = &self.keys[usize::try_from(*seat).unwrap()];
+                let public = CoreKey::new(key.public_key().to_bytes().1.to_vec()).unwrap();
+                FixtureSigner { key, public }.sign(&qc.preimage()).unwrap()
+            })
+            .collect();
+        qc.agg_sig = crypto.aggregate(&shares).unwrap();
+    }
+
+    /// Certify one retained decision again with the Commit votes of another view.
+    /// Nodes can keep different valid certificates of one block. The block, its
+    /// header, its result and its availability stay the same.
+    ///
+    /// # Panics
+    /// Panics if the proof is not a successor in this fixture's authenticated prefix
+    /// or the selected seats, in ascending order, are not an exact quorum.
+    #[must_use]
+    pub fn certify_in_view(
+        &self,
+        proof: &SumeragiFinalityProof,
+        view: u64,
+        seats: &[u32],
+    ) -> SumeragiFinalityProof {
+        let mut block = decode_framed_signed_block(&proof.block_wire).unwrap();
+        let original = block.commit_certificate().unwrap();
+        let mut qc: Qc = norito::decode_canonical(original.commit_qc()).unwrap();
+        qc.view = view;
+        let (crypto, _) = fixture_committee(&self.validators);
+        self.sign_commit(&crypto, &mut qc, seats);
+        let certificate = CommitCertificate::from_untrusted_parts(
+            original.consensus_header().to_vec(),
+            norito::encode_canonical(&qc).unwrap(),
+            original.result_preimage().to_vec(),
+            original.availability().to_vec(),
+        );
+        block.set_commit_certificate(Some(certificate));
+        let mut other = proof.clone();
+        other.block_wire = block.encode_wire().unwrap();
+        self.verifier.verify_retained_decision(&other).unwrap();
+        other
     }
 
     fn result(

@@ -7,7 +7,7 @@
 //! The renderer also defines the one-shot Sumeragi first boot (record provenance,
 //! `specs/sumeragi.md` §7.4) of every unit, initial and beacon alike: the launcher
 //! starts `iroha3d_taira --config … --sora` and adds `--sumeragi-assert-fresh-key`
-//! only when it consumes the token `/var/lib/taira/<slug>/sumeragi-first-boot`.
+//! only when it consumes the token `/data/taira-kusd/var/lib/taira/<slug>/sumeragi-first-boot`.
 //! Public reset creates that token with its authorization-marked fresh state;
 //! manual provisioning uses `scripts/taira_validator_unit.py --arm-first-boot`.
 //! Both require absent safety history (`specs/runbooks/sumeragi_taira_reset.md` §5).
@@ -17,7 +17,7 @@
 use super::*;
 use std::process::{Command, Stdio};
 
-const RUNTIME_ROOT: &str = "/private/runtime/taira-public-reset";
+const RUNTIME_ROOT: &str = "/data/taira-kusd/private/runtime/taira-public-reset";
 const RENDERER_PATH: &str = "scripts/taira_validator_unit.py";
 const RENDERER: &str = include_str!("../../../scripts/taira_validator_unit.py");
 const UNIT_MAX_BYTES: usize = 1024 * 1024;
@@ -355,7 +355,13 @@ pub(super) fn prepare(args: &PrepareValidatorUnits, output: &mut impl Write) -> 
             credentials[index].as_deref(),
             config_file,
         )?;
-        units.push((format!("iroha3d-{slug}.service"), bytes));
+        units.push((
+            format!(
+                "{}.service",
+                slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+            ),
+            bytes,
+        ));
     }
     revalidate_pinned(&manifest_pin, "native signed source manifest")?;
     if let Some(pin) = &beacon_pin {
@@ -397,10 +403,10 @@ mod tests {
     #[test]
     fn parser_requires_exact_publication_inputs() {
         let parsed = Cmd::try_parse_from([
-            "test", "--import-root", "/private/runtime/taira-public-reset/release-import-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "--source-manifest", "/private/runtime/taira-public-reset/cutover-aaaaaaaa-bbbbbbbb/source-manifest.json",
-            "--network-dir", "/private/runtime/taira-public-reset/cutover-aaaaaaaa-bbbbbbbb/network",
-            "--output-dir", "/private/runtime/taira-public-reset/cutover-aaaaaaaa-bbbbbbbb/units-initial",
+            "test", "--import-root", "/data/taira-kusd/private/runtime/taira-public-reset/release-import-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "--source-manifest", "/data/taira-kusd/private/runtime/taira-public-reset/cutover-aaaaaaaa-bbbbbbbb/source-manifest.json",
+            "--network-dir", "/data/taira-kusd/private/runtime/taira-public-reset/cutover-aaaaaaaa-bbbbbbbb/network",
+            "--output-dir", "/data/taira-kusd/private/runtime/taira-public-reset/cutover-aaaaaaaa-bbbbbbbb/units-initial",
         ]).expect("required inputs parse");
         assert!(parsed.units.beacon_inputs.is_none());
         assert!(Cmd::try_parse_from(["test", "--network-dir", "/tmp/network"]).is_err());
@@ -409,7 +415,7 @@ mod tests {
     #[test]
     fn imported_release_and_run_paths_must_be_exact() {
         let valid = Path::new(
-            "/private/runtime/taira-public-reset/release-import-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "/data/taira-kusd/private/runtime/taira-public-reset/release-import-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         );
         assert_eq!(
             import_commit(valid).unwrap(),
@@ -417,20 +423,20 @@ mod tests {
         );
         assert!(
             import_commit(Path::new(
-                "/private/runtime/taira-public-reset/release-import-aaaaaaaa-cccc"
+                "/data/taira-kusd/private/runtime/taira-public-reset/release-import-aaaaaaaa-cccc"
             ))
             .is_err()
         );
         assert!(
             checked_runtime_path(
-                Path::new("/private/runtime/taira-public-reset//run"),
+                Path::new("/data/taira-kusd/private/runtime/taira-public-reset//run"),
                 "test"
             )
             .is_err()
         );
         assert!(
             checked_runtime_path(
-                Path::new("/private/runtime/taira-public-reset/../other"),
+                Path::new("/data/taira-kusd/private/runtime/taira-public-reset/../other"),
                 "test"
             )
             .is_err()
@@ -440,7 +446,7 @@ mod tests {
     #[test]
     fn embedded_renderer_keeps_exact_roles_fds_and_config_selection() {
         for (index, slug) in VALIDATOR_SLUGS.iter().enumerate() {
-            let base = "/private/runtime/taira-public-reset/run/network/runtime";
+            let base = "/data/taira-kusd/private/runtime/taira-public-reset/run/network/runtime";
             let runtime =
                 Path::new(&base).join(format!("taira-runtime-signers/peer{index}.private_key"));
             let initial = render_one(slug, &runtime, None, "config.toml").unwrap();
@@ -453,30 +459,30 @@ mod tests {
             let beacon = render_one(
                 slug,
                 &runtime,
-                Some("/var/lib/taira/beacon/credential.norito"),
+                Some("/data/taira-kusd/var/lib/taira/beacon/credential.norito"),
                 "beacon.toml",
             )
             .unwrap();
             let beacon = String::from_utf8(beacon).unwrap();
             assert!(beacon.contains("/config/beacon.toml"));
             assert!(beacon.contains("stage_signer(global_beacon_credential, 200"));
-            assert!(beacon.contains("/var/lib/taira/beacon/credential.norito"));
+            assert!(beacon.contains("/data/taira-kusd/var/lib/taira/beacon/credential.norito"));
             assert_ne!(initial, beacon);
         }
     }
 
     #[test]
     fn embedded_renderer_carries_the_one_shot_first_boot_contract() {
-        let base = "/private/runtime/taira-public-reset/run/network/runtime";
+        let base = "/data/taira-kusd/private/runtime/taira-public-reset/run/network/runtime";
         for (index, slug) in VALIDATOR_SLUGS.iter().enumerate() {
             let runtime =
                 Path::new(base).join(format!("taira-runtime-signers/peer{index}.private_key"));
-            let state = format!("/var/lib/taira/{slug}");
-            let current = format!("/srv/taira/{slug}/current");
+            let state = format!("/data/taira-kusd/var/lib/taira/{slug}");
+            let current = format!("/data/taira-kusd/srv/taira/{slug}/current");
             for (credential, config_file) in [
                 (None, "config.toml"),
                 (
-                    Some("/var/lib/taira/beacon/credential.norito"),
+                    Some("/data/taira-kusd/var/lib/taira/beacon/credential.norito"),
                     "beacon.toml",
                 ),
             ] {
@@ -553,7 +559,15 @@ mod tests {
         let output = root.path().join("units-initial");
         let units = VALIDATOR_SLUGS
             .iter()
-            .map(|slug| (format!("iroha3d-{slug}.service"), b"public unit\n".to_vec()))
+            .map(|slug| {
+                (
+                    format!(
+                        "{}.service",
+                        slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                    ),
+                    b"public unit\n".to_vec(),
+                )
+            })
             .collect::<Vec<_>>();
         publish_units(&output, &units).unwrap();
         publish_units(&output, &units).unwrap();

@@ -1,6 +1,7 @@
 //! Dormant immutable service compositions for independently governed child roots.
 
 use super::*;
+use crate::runtime::ironwood;
 use iroha_data_model::runtime::child_admin::CHILD_ADMIN_SERVICE_CLOSURE_V1;
 
 impl ReleaseCatalog {
@@ -103,6 +104,23 @@ impl ReleaseCatalog {
                     .or_insert_with(|| self.definitions[&id].clone());
             }
         }
+        // Ironwood replaces the native bundle, so it can only precede the additions composed on it.
+        let modules = if let [ironwood::MODULE, additions @ ..] = modules {
+            let ironwood = self
+                .ironwood
+                .as_ref()
+                .ok_or_else(|| CatalogError::Addition {
+                    module: ironwood::MODULE.into(),
+                    reason: "missing compiled Ironwood selection".into(),
+                })?;
+            selection.clone_from(&ironwood.selection);
+            for id in &ironwood.definitions {
+                definitions.insert(*id, self.definitions[id].clone());
+            }
+            additions
+        } else {
+            modules
+        };
         for &module in modules {
             let change = self.activation(module, &selection, &definitions, network, 1, [0; 32])?;
             let applied =

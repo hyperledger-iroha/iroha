@@ -393,6 +393,10 @@ fn run(inner: &Inner, inbox: &Inbox) {
                 }
             }
         }
+        // This thread has no live lane to delay. One turn is short, so stop stays prompt.
+        if let Some(_operation) = gate.enter() {
+            inputs.stores.follow();
+        }
         thread::park_timeout(if active == 0 {
             super::IDLE_CHECK
         } else {

@@ -22,7 +22,7 @@ activating this unit. This helper never installs or restarts a validator.
 First boot (Sumeragi record provenance, specs/sumeragi.md section 7.4): every
 unit starts iroha3d_taira --config ... --sora and adds
 --sumeragi-assert-fresh-key only when its launcher consumes the one-shot token
-/var/lib/taira/ROLE/sumeragi-first-boot. Missing safety history never
+/data/taira-kusd/var/lib/taira/ROLE/sumeragi-first-boot. Missing safety history never
 authorizes the assertion: only --arm-first-boot creates the token, run as root
 on the stopped validator host before the first start of its fresh state root,
 and it refuses when the configured sumeragi-records directory or
@@ -234,7 +234,7 @@ finally:
 
 ROLES = tuple(f"taira-validator-{index}" for index in range(1, 5))
 CONFIG_FILES = ("config.toml", "beacon.toml")
-STATE_ROOT_PARENT = "/var/lib/taira"
+STATE_ROOT_PARENT = "/data/taira-kusd/var/lib/taira"
 FIRST_BOOT_TOKEN = "sumeragi-first-boot"
 FIRST_BOOT_STAGING = ".sumeragi-first-boot.next"
 RESTORE_MARKER = "sumeragi-storage-restored"
@@ -363,7 +363,7 @@ def amend_unit(role, source, receipt_path, output):
     """Replace one public fingerprint; retain all custody bytes and read no config body."""
     for path in (source, receipt_path, output):
         checked_path(str(path), "public amendment path")
-    if role not in ROLES or Path(source).name != f"iroha3d-{role}.service" or Path(output).name != f"iroha3d-{role}.service":
+    if role not in ROLES or Path(source).name != (role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service") or Path(output).name != (role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"):
         raise ValueError("source and output filenames must match the canonical role unit name")
     held = []
     created = None
@@ -450,7 +450,7 @@ def validator_state_root(role):
 def first_boot_paths(role, state_root=None):
     """Return the state root, the first-boot token and the Sumeragi history paths.
 
-    Units always use /var/lib/taira/ROLE; tests pass a disposable canonical root.
+    Units always use /data/taira-kusd/var/lib/taira/ROLE; tests pass a disposable canonical root.
     """
     root = validator_state_root(role)
     if state_root is not None:
@@ -475,7 +475,7 @@ def launcher(role, runtime_key, global_beacon_credential=None, *,
         paths += (global_beacon_credential, global_beacon_credential + ".fd200")
     if len(set(paths)) != len(paths):
         raise ValueError("retained signer, launch-copy and first-boot paths must all be distinct")
-    current = f"/srv/taira/{role}/current"
+    current = f"/data/taira-kusd/srv/taira/{role}/current"
     cmd = [current + "/bin/iroha3d_taira", "--config", current + "/config/" + config_file, "--sora"]
     # Native consumers truncate only their independent owner-private, single-link
     # RW launch copies. Retained native sources remain intact for restart.
@@ -597,7 +597,7 @@ def main():
     parser.add_argument("--config-file", choices=CONFIG_FILES, help="Exact retained initial config (config.toml, the default) or authenticated beacon provider transition")
     parser.add_argument("--amend-unit", type=Path, help="Installed public unit whose sole native config fingerprint is to be amended; config and custody bytes stay unchanged")
     parser.add_argument("--rate-config-receipt", type=Path, help="Public native torii-rate-config-amend receipt binding the installed config path and old/new fingerprints")
-    parser.add_argument("--output", type=Path, help="Required to render or amend. Fresh iroha3d-ROLE.service file; never overwritten")
+    parser.add_argument("--output", type=Path, help="Required to render or amend. Fresh taira-kusd-validator-N.service file; never overwritten")
     args = parser.parse_args()
     rendering = {"--runtime-key": args.runtime_key,
                  "--global-beacon-credential": args.global_beacon_credential,
@@ -630,7 +630,7 @@ def main():
     missing = [flag for flag in ("--runtime-key", "--output") if rendering[flag] is None]
     if missing:
         parser.error("the following arguments are required to render: " + ", ".join(missing))
-    if args.output.name != f"iroha3d-{args.role}.service":
+    if args.output.name != (args.role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"):
         parser.error("output filename must match the canonical role unit name")
     try:
         content = render(args.role, args.runtime_key, args.global_beacon_credential,

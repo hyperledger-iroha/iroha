@@ -186,12 +186,16 @@ pub struct SccpLightClientKeeperEndpoints {
     pub ethereum_beacon: Vec<Url>,
     /// BNB Smart Chain JSON-RPC endpoints.
     pub bsc: Vec<Url>,
-    /// Solana JSON-RPC endpoints. A validator attests what at least two origins answer alike.
-    pub solana: Vec<Url>,
     /// TON mainnet liteservers reached over ADNL-TCP.
     pub ton_liteservers: Vec<SccpTonLiteserver>,
     /// TON testnet liteservers reached over ADNL-TCP.
     pub ton_testnet_liteservers: Vec<SccpTonLiteserver>,
+    /// Solana testnet JSON-RPC endpoints.
+    pub solana_testnet: Vec<Url>,
+    /// Ethereum Sepolia execution-layer JSON-RPC endpoints.
+    pub ethereum_sepolia_execution: Vec<Url>,
+    /// Ethereum Sepolia beacon API endpoints serving the light-client routes.
+    pub ethereum_sepolia_beacon: Vec<Url>,
 }
 
 impl SccpLightClientKeeperEndpoints {
@@ -203,10 +207,16 @@ impl SccpLightClientKeeperEndpoints {
             ),
             ethereum_beacon: compiled_http_endpoints(defaults::sccp::endpoints::ETHEREUM_BEACON),
             bsc: compiled_http_endpoints(defaults::sccp::endpoints::BSC),
-            solana: compiled_http_endpoints(defaults::sccp::endpoints::SOLANA),
             ton_liteservers: compiled_ton_liteservers(defaults::sccp::endpoints::TON_LITESERVERS),
             ton_testnet_liteservers: compiled_ton_liteservers(
                 defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
+            ),
+            solana_testnet: compiled_http_endpoints(defaults::sccp::endpoints::SOLANA_TESTNET),
+            ethereum_sepolia_execution: compiled_http_endpoints(
+                defaults::sccp::endpoints::ETHEREUM_SEPOLIA_EXECUTION,
+            ),
+            ethereum_sepolia_beacon: compiled_http_endpoints(
+                defaults::sccp::endpoints::ETHEREUM_SEPOLIA_BEACON,
             ),
         }
     }
@@ -228,9 +238,17 @@ impl fmt::Debug for SccpLightClientKeeperEndpoints {
             .field("ethereum_execution", &urls(&self.ethereum_execution))
             .field("ethereum_beacon", &urls(&self.ethereum_beacon))
             .field("bsc", &urls(&self.bsc))
-            .field("solana", &urls(&self.solana))
             .field("ton_liteservers", &self.ton_liteservers)
             .field("ton_testnet_liteservers", &self.ton_testnet_liteservers)
+            .field("solana_testnet", &urls(&self.solana_testnet))
+            .field(
+                "ethereum_sepolia_execution",
+                &urls(&self.ethereum_sepolia_execution),
+            )
+            .field(
+                "ethereum_sepolia_beacon",
+                &urls(&self.ethereum_sepolia_beacon),
+            )
             .finish()
     }
 }
@@ -448,7 +466,9 @@ fn is_header_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
-fn is_loopback_host(url: &Url) -> bool {
+/// Whether `url` names this machine.
+#[must_use]
+pub fn is_loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -537,7 +557,18 @@ mod tests {
                 defaults::sccp::endpoints::ETHEREUM_BEACON,
             ),
             (&endpoints.bsc, defaults::sccp::endpoints::BSC),
-            (&endpoints.solana, defaults::sccp::endpoints::SOLANA),
+            (
+                &endpoints.solana_testnet,
+                defaults::sccp::endpoints::SOLANA_TESTNET,
+            ),
+            (
+                &endpoints.ethereum_sepolia_execution,
+                defaults::sccp::endpoints::ETHEREUM_SEPOLIA_EXECUTION,
+            ),
+            (
+                &endpoints.ethereum_sepolia_beacon,
+                defaults::sccp::endpoints::ETHEREUM_SEPOLIA_BEACON,
+            ),
         ] {
             assert!(!list.is_empty());
             assert_eq!(list.len(), compiled.len());
@@ -572,7 +603,9 @@ mod tests {
             &endpoints.ethereum_execution,
             &endpoints.ethereum_beacon,
             &endpoints.bsc,
-            &endpoints.solana,
+            &endpoints.solana_testnet,
+            &endpoints.ethereum_sepolia_execution,
+            &endpoints.ethereum_sepolia_beacon,
         ] {
             let unique: std::collections::BTreeSet<_> = list.iter().map(Url::as_str).collect();
             assert_eq!(unique.len(), list.len());
@@ -739,7 +772,7 @@ mod tests {
         assert_eq!(keeper.poll_interval, Duration::from_secs(60));
         assert_eq!(keeper.request_timeout, Duration::from_secs(10));
         assert_eq!(keeper.poll_budget, Duration::from_secs(120));
-        assert_eq!(keeper.max_advance_bytes.get(), 262_144);
+        assert_eq!(keeper.max_advance_bytes.get(), 524_288);
         assert!(keeper.secret_headers.is_empty());
         assert_eq!(
             keeper.endpoints,

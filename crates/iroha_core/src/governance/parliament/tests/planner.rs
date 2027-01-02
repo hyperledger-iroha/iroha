@@ -26,6 +26,14 @@ mod planner_tests {
             self.pulses.get(&(session, height)).copied()
         }
 
+        fn verified_release_pulse(
+            &self,
+            session: BeaconSessionId,
+            height: u64,
+        ) -> Option<(BeaconPulseId, [u8; 32])> {
+            self.verified_pulse(session, height)
+        }
+
         fn fresh_ballot_tle_key_session(&self, _height: u64) -> Option<TleKeySessionId> {
             self.key_session
         }
@@ -386,6 +394,26 @@ mod planner_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn a_pq_opening_can_supply_sortition_but_never_a_timed_ballot_release() {
+        let world = crate::state::World::new();
+        let mut block = world.block();
+        let network = network_id();
+        let session = BeaconSessionId::for_network_v1(&network);
+        let slot = 39;
+        block.pq_governance_draws.insert((session, slot), [42; 32]);
+        let inputs = WorldPlanInputsV1 {
+            world: &block,
+            network_id: &network,
+        };
+        let (id, seed) = inputs.verified_pulse(session, slot).expect("exact PQ slot");
+        assert_eq!(*id.as_bytes(), [42; 32]);
+        assert_ne!(seed, [0; 32]);
+        assert_eq!(inputs.verified_pulse(session, slot - 1), None);
+        assert_eq!(inputs.verified_pulse(beacon_session(19), slot), None);
+        assert_eq!(inputs.verified_release_pulse(session, slot), None);
     }
 
     #[test]

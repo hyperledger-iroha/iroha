@@ -112,7 +112,19 @@ fn schedule(world: &World, change: &ChangeSetV1) {
             .unwrap()
         })
         .collect::<Vec<_>>();
-    let mut record = ChangeSetRecordV1 {
+    let mut record = awaiting_support(change);
+    for attestation in attestations {
+        crate::runtime::change_set::record_attestation(&mut record, attestation);
+    }
+    let mut block = world.block();
+    block
+        .runtime_change_sets
+        .insert(change.id().unwrap(), record);
+    block.commit();
+}
+
+fn awaiting_support(change: &ChangeSetV1) -> ChangeSetRecordV1 {
+    ChangeSetRecordV1 {
         support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
@@ -125,15 +137,7 @@ fn schedule(world: &World, change: &ChangeSetV1) {
             approval_cushion_ms: 0,
         },
         attestations: Vec::new(),
-    };
-    for attestation in attestations {
-        crate::runtime::change_set::record_attestation(&mut record, attestation);
     }
-    let mut block = world.block();
-    block
-        .runtime_change_sets
-        .insert(change.id().unwrap(), record);
-    block.commit();
 }
 
 /// Draft and schedule one step of the migration at `height`.
@@ -952,6 +956,360 @@ fn stock_replay_requires_staging_then_moves_every_owner_and_drains() {
     assert!(view.runtime_definitions().get(&source).is_some());
     assert_eq!(view.replay_game_sessions().len(), 5);
     assert_eq!(catalog.unsupported(view.runtime_selection()), None);
+}
+
+/// Validators see the full scheduled plan, but their signatures for later
+/// migration steps require the actual committed predecessor and cursor.
+#[test]
+fn stock_sign_support_waits_for_committed_completion_and_drain() {
+    use crate::{
+        execution_attempt::ExecutionAttemptError,
+        runtime::{attestation::sign_support, change_set::record_attestation, stock_replay},
+    };
+    let mut world = World::default();
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    let catalog = release_catalog().unwrap();
+    let keys = validators();
+    let seats = committee();
+    let sign = |change: &ChangeSetV1, height, key: &KeyPair| {
+        sign_support(
+            &world.view(),
+            &seats,
+            height,
+            change.id().unwrap(),
+            key,
+            [0x44; 32],
+        )
+    };
+    let support = |change: &ChangeSetV1, height| {
+        let mut record = awaiting_support(change);
+        for key in &keys {
+            let signed = sign(change, height, key).unwrap();
+            signed.verify().unwrap();
+            record_attestation(&mut record, signed);
+        }
+        let mut block = world.block();
+        block
+            .runtime_change_sets
+            .insert(change.id().unwrap(), record);
+        block.commit();
+    };
+    let refusal = |change: &ChangeSetV1, height| {
+        let error = sign(change, height, &keys[0]).unwrap_err();
+        let ExecutionAttemptError::Rejected(reason) = error else {
+            panic!("readiness must be a definite refusal");
+        };
+        reason.to_string()
+    };
+
+    // The ordinary lifecycle addition still signs without a migration record.
+    let lifecycle = {
+        let view = world.view();
+        catalog
+            .activation(
+                RUNTIME_LIFECYCLE.module,
+                view.runtime_selection(),
+                &PublishedDefinitions(view.runtime_definitions()),
+                network(),
+                5,
+                [3; 32],
+            )
+            .unwrap()
+    };
+    let mut block = world.block();
+    block
+        .runtime_change_sets
+        .insert(lifecycle.id().unwrap(), awaiting_support(&lifecycle));
+    block.commit();
+    support(&lifecycle, 2);
+    run_block(&world, 5, |_| {});
+    assert_eq!(
+        status_of(&world, &lifecycle),
+        ChangeSetStatusV1::Activated(5)
+    );
+
+    // Three rows require two staging blocks and two drain blocks.
+    let mut block = world.block();
+    for i in 0..3 {
+        let key = Hash::new([i]);
+        block
+            .game_sessions
+            .insert(key, crate::state::original_session_for_test(key));
+    }
+    let mut selection = block.runtime_selection.get().clone();
+    let (migration, _) = catalog
+        .migration_definition(stock_replay::MIGRATION, &selection)
+        .unwrap();
+    let mut known = block
+        .runtime_definitions
+        .iter()
+        .map(|(id, d)| (*id, d.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let [start, cut, retire] = [
+        (MigrationStep::Start, 10, [4; 32]),
+        (MigrationStep::CutOver, 14, [5; 32]),
+        (MigrationStep::Retire, 20, [6; 32]),
+    ]
+    .map(|(step, height, qualification)| {
+        let change = catalog
+            .migration_step(
+                stock_replay::MIGRATION,
+                step,
+                &selection,
+                &known,
+                network(),
+                height,
+                qualification,
+            )
+            .unwrap();
+        let applied = change.apply(&selection, &known).unwrap();
+        selection = applied.selection;
+        known.extend(applied.published);
+        block
+            .runtime_change_sets
+            .insert(change.id().unwrap(), awaiting_support(&change));
+        change
+    });
+    block.commit();
+
+    let status = || {
+        world
+            .view()
+            .runtime_migrations()
+            .get(&migration)
+            .unwrap()
+            .status
+    };
+    let mismatch = format!("migration_predecessor_mismatch migration={migration}");
+    assert_eq!(refusal(&retire, 5), mismatch);
+    support(&start, 5);
+    run_block(&world, 10, |_| {});
+    assert_eq!(status(), MigrationStatusV1::Running);
+    assert_eq!(
+        refusal(&cut, 10),
+        format!("migration_not_ready migration={migration} status=Running height=-")
+    );
+    run_block(&world, 11, |_| {});
+    assert_eq!(status(), MigrationStatusV1::Complete(11));
+    assert_eq!(refusal(&retire, 11), mismatch);
+    support(&cut, 11);
+    for height in [14, 15] {
+        run_block(&world, height, |_| {});
+        assert_eq!(status(), MigrationStatusV1::CutOver(14));
+        assert_eq!(
+            refusal(&retire, height),
+            format!("migration_not_ready migration={migration} status=CutOver height=14")
+        );
+    }
+    run_block(&world, 16, |_| {});
+    assert_eq!(status(), MigrationStatusV1::Drained(16));
+    support(&retire, 16);
+    run_block(&world, 20, |_| {});
+    assert_eq!(status_of(&world, &retire), ChangeSetStatusV1::Activated(20));
+}
+
+/// Even with no sessions, an ordinary block after cutover must record the drain
+/// before the retirement can activate. Other tables remain writable throughout.
+#[test]
+fn stock_replay_empty_source_drains_on_the_next_block_before_retirement() {
+    use crate::runtime::stock_replay;
+    use iroha_model_base::state_path::StatePath;
+
+    let mut world = World::default();
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    crate::runtime::activate_additions_for_testing(&world, RUNTIME_LIFECYCLE.module).unwrap();
+    let catalog = release_catalog().unwrap();
+    let (id, _) = catalog
+        .migration_definition(stock_replay::MIGRATION, world.view().runtime_selection())
+        .unwrap();
+    let status = || world.view().runtime_migrations().get(&id).unwrap().status;
+    let activate = |step, height, qualification| {
+        let change = draft_step(
+            &world.view(),
+            network(),
+            stock_replay::MIGRATION,
+            step,
+            height,
+            qualification,
+        )
+        .unwrap();
+        schedule(&world, &change);
+        run_block(&world, height, |_| {});
+        assert_eq!(
+            status_of(&world, &change),
+            ChangeSetStatusV1::Activated(height)
+        );
+    };
+
+    assert!(world.view().game_sessions().is_empty());
+    activate(MigrationStep::Start, 98, [4; 32]);
+    assert_eq!(status(), MigrationStatusV1::Complete(98));
+    activate(MigrationStep::CutOver, 122, [5; 32]);
+    assert_eq!(status(), MigrationStatusV1::CutOver(122));
+    let key: StatePath = "fixture/row/123".parse().unwrap();
+    run_block(&world, 123, |block| {
+        block.smart_contract_state.insert(key.clone(), vec![123]);
+    });
+    assert_eq!(status(), MigrationStatusV1::Drained(123));
+    activate(MigrationStep::Retire, 146, [6; 32]);
+
+    let view = world.view();
+    let selected = view.runtime_selection();
+    let source = catalog.world_storage["world.game_sessions"];
+    let target = catalog.world_storage["world.replay_game_sessions"];
+    assert!(stock_replay::selected(selected));
+    assert_eq!(catalog.unsupported(selected), None);
+    assert!(!selected.active.contains(&id));
+    assert!(!selected.installed_storage.contains(&source));
+    assert!(selected.installed_storage.contains(&target));
+    assert!(view.game_sessions().is_empty());
+    assert!(view.replay_game_sessions().is_empty());
+    let receipt = view.runtime_migrations().get(&id).unwrap();
+    assert_eq!(receipt.status, MigrationStatusV1::Drained(123));
+    assert_eq!(receipt.rows, 0);
+    assert_eq!(
+        view.smart_contract_state().get(&key).map(Vec::as_slice),
+        Some(&[123][..])
+    );
+}
+
+#[test]
+fn late_stock_cutover_lapses_preattested_retirement_but_waits_for_missing_support() {
+    use crate::runtime::{change_set, stock_replay};
+
+    for early in [true, false] {
+        let mut world = World::default();
+        crate::runtime::keyed_state::install_for_test(&mut world);
+        crate::runtime::activate_additions_for_testing(&world, RUNTIME_LIFECYCLE.module).unwrap();
+        let catalog = release_catalog().unwrap();
+        let (migration, _) = catalog
+            .migration_definition(stock_replay::MIGRATION, world.view().runtime_selection())
+            .unwrap();
+        let status = || {
+            world
+                .view()
+                .runtime_migrations()
+                .get(&migration)
+                .unwrap()
+                .status
+        };
+        let draft = |step, height, qualification| {
+            draft_step(
+                &world.view(),
+                network(),
+                stock_replay::MIGRATION,
+                step,
+                height,
+                qualification,
+            )
+            .unwrap()
+        };
+        let start = draft(MigrationStep::Start, 98, [4; 32]);
+        schedule(&world, &start);
+        run_block(&world, 98, |_| {});
+        assert_eq!(status(), MigrationStatusV1::Complete(98));
+        let cut = draft(MigrationStep::CutOver, 122, [5; 32]);
+        // Draft the exact successor before CutOver, just like the founding plan.
+        let after_cut = {
+            let view = world.view();
+            cut.apply(
+                view.runtime_selection(),
+                &PublishedDefinitions(view.runtime_definitions()),
+            )
+            .unwrap()
+        };
+        let retire = catalog
+            .migration_step(
+                stock_replay::MIGRATION,
+                MigrationStep::Retire,
+                &after_cut.selection,
+                &catalog.definitions,
+                network(),
+                146,
+                [6; 32],
+            )
+            .unwrap();
+        let scheduled = |change: &ChangeSetV1| {
+            world
+                .view()
+                .runtime_change_sets()
+                .get(&change.id().unwrap())
+                .unwrap()
+                .clone()
+        };
+        let replace = |record: ChangeSetRecordV1| {
+            let mut block = world.block();
+            block
+                .runtime_change_sets
+                .insert(record.change_set.id().unwrap(), record);
+            block.commit();
+        };
+        // Both records have the long ordinary support window. Delay CutOver
+        // support and compare early versus withheld Retire confirmations.
+        let prepare = |change: &ChangeSetV1, withhold: bool| {
+            schedule(&world, change);
+            let mut record = scheduled(change);
+            record.support_window_blocks = std::num::NonZeroU64::new(10_800).unwrap();
+            let mut waiting = record.clone();
+            if withhold {
+                waiting.attestations.clear();
+            }
+            replace(waiting);
+            record
+        };
+        let confirmed_cut = prepare(&cut, true);
+        let confirmed_retire = prepare(&retire, !early);
+        for height in [122, 145] {
+            run_block(&world, height, |_| {});
+            assert_eq!(status_of(&world, &cut), ChangeSetStatusV1::Scheduled);
+        }
+        replace(confirmed_cut);
+        assert!(change_set::ready(
+            &scheduled(&cut),
+            cut.id().unwrap(),
+            146,
+            1_000,
+            &committee()
+        ));
+        assert_eq!(
+            change_set::ready(
+                &scheduled(&retire),
+                retire.id().unwrap(),
+                146,
+                1_000,
+                &committee()
+            ),
+            early
+        );
+        run_block(&world, 146, |_| {});
+        assert_eq!(status_of(&world, &cut), ChangeSetStatusV1::Activated(146));
+        assert_eq!(status(), MigrationStatusV1::CutOver(146));
+        let expected = if early {
+            ChangeSetStatusV1::Lapsed(146)
+        } else {
+            ChangeSetStatusV1::Scheduled
+        };
+        assert_eq!(status_of(&world, &retire), expected);
+        run_block(&world, 147, |_| {});
+        assert_eq!(status(), MigrationStatusV1::Drained(147));
+        assert_eq!(status_of(&world, &retire), expected);
+        if !early {
+            replace(confirmed_retire);
+        }
+        run_block(&world, 148, |_| {});
+        assert_eq!(
+            status_of(&world, &retire),
+            if early {
+                ChangeSetStatusV1::Lapsed(146)
+            } else {
+                ChangeSetStatusV1::Activated(148)
+            }
+        );
+        assert_eq!(
+            world.view().runtime_selection().active.contains(&migration),
+            early
+        );
+    }
 }
 
 #[test]

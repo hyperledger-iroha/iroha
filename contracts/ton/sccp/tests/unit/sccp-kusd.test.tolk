@@ -425,21 +425,13 @@ get fun `test the jetton content of a KUSD minter names KUSD`() {
         content.contentDict.mustGet("name".sha256()).equalTo("Taira KUSD".prefixWith00()),
     ).toBeTrue();
     expect(
-        content.contentDict.mustGet("symbol".sha256()).equalTo("tKUSD".prefixWith00()),
+        content.contentDict.mustGet("symbol".sha256()).equalTo("KUSD".prefixWith00()),
     ).toBeTrue();
     expect(content.contentDict.mustGet("decimals".sha256()).equalTo("9".prefixWith00())).toBeTrue();
     expect(content.contentDict.exists("uri".sha256())).toBeFalse();
-    expect(
-        content
-            .contentDict
-            .mustGet("description".sha256())
-            .equalTo(
-                expectedDescription("Taira test KUSD", env.networkId).prefixWith00(),
-            ),
-    ).toBeTrue();
     // the XOR route of the same chain keeps its own name
     val xor = setupTestnetEnv().minter.getJettonData().jettonContent.load();
     expect(
-        xor.contentDict.mustGet("symbol".sha256()).equalTo("tXOR".prefixWith00()),
+        xor.contentDict.mustGet("symbol".sha256()).equalTo("XOR".prefixWith00()),
     ).toBeTrue();
 }

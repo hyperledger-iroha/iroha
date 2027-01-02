@@ -76,6 +76,32 @@ def removeTriggers (w : World State) (key : Code.Artifact) : World State :=
   | none => w
   | some (c10,m) => ((w.fam.descriptors m.content).map Descriptor.id).foldl (removeOne c10) w
 
+/-- Removing manifest triggers touches neither the trigger registration list nor the height. -/
+theorem removeOne_list (c10 : Bool) (w : World State) (id : Nat) :
+    (removeOne c10 w id).fam.triggers.registrars = w.fam.triggers.registrars ∧
+    (removeOne c10 w id).fam.triggers.consentContext = w.fam.triggers.consentContext := by
+  simp only [removeOne,Id.run]
+  repeat' split
+  all_goals first | exact ⟨rfl,rfl⟩ | simp_all
+
+theorem removeAll_list (c10 : Bool) (ids : List Nat) (w : World State) :
+    (ids.foldl (removeOne c10) w).fam.triggers.registrars = w.fam.triggers.registrars ∧
+    (ids.foldl (removeOne c10) w).fam.triggers.consentContext = w.fam.triggers.consentContext := by
+  induction ids generalizing w with
+  | nil => exact ⟨rfl,rfl⟩
+  | cons id ids ih =>
+    obtain ⟨l,c⟩ := removeOne_list c10 w id
+    obtain ⟨l',c'⟩ := ih (removeOne c10 w id)
+    exact ⟨l'.trans l,c'.trans c⟩
+
+theorem removeTriggers_list (w : World State) (key : Code.Artifact) :
+    (removeTriggers w key).fam.triggers.registrars = w.fam.triggers.registrars ∧
+    (removeTriggers w key).fam.triggers.consentContext = w.fam.triggers.consentContext := by
+  unfold removeTriggers
+  split
+  · exact ⟨rfl,rfl⟩
+  · exact removeAll_list ..
+
 def bindingChecks (w : World State) (addr rev : Nat) (b : Contract.Binding) : Code.Checks :=
   [(b.subject == w.fam.binding.subjectId addr, .policy), (b.lifecycle.valid, .policy),
    (w.ledger.account b.subject, .notFound), (b.lifecycle.active == w.fam.binding.instances addr, .policy),

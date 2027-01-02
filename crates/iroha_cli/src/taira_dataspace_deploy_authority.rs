@@ -1020,7 +1020,7 @@ mod tests {
         let source = "c".repeat(40);
         let tail = [
             "--verification-runtime-update",
-            "/private/runtime/taira-public-reset/update-00000000000000000000000000000000",
+            "/data/taira-kusd/private/runtime/taira-public-reset/update-00000000000000000000000000000000",
             "--verification-source-commit",
             source.as_str(),
             "--verification-source-version",
@@ -1085,7 +1085,9 @@ mod tests {
     fn authority_runtime_chain_cli_preserves_order_and_refuses_mutating_or_unbounded_selection() {
         use clap::Parser as _;
         let paths = (0..17)
-            .map(|index| format!("/private/runtime/taira-public-reset/update-{index:032x}"))
+            .map(|index| {
+                format!("/data/taira-kusd/private/runtime/taira-public-reset/update-{index:032x}")
+            })
             .collect::<Vec<_>>();
         for (action, count, duplicate, accepted) in [
             ("status", 2, false, true),

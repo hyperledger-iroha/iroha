@@ -566,7 +566,7 @@ Parliament requests reject ambient session auth headers, cookies, and
 `Session.auth`, and suppress Requests' environment/netrc credential fallback
 during preparation.
 
-The governance reader validates all 18 SCCP action bodies, their numeric and
+The governance reader validates all 19 SCCP action bodies, their numeric and
 network bounds, and the exact ordered set of subject revisions before retaining
 an immutable proposal. Route registrations reject repeated destination words;
 parameter changes check both individual bounds and their joint constraints.

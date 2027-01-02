@@ -10,8 +10,8 @@
 //!
 //! A refusal the node cannot decide defers the block and is never a verdict on it.
 //!
-//! Only a block whose pass ran Parliament's items executes signerless ballot inputs
-//! ([`StateBlock::parliament_pass_ran`]): every other block has no board to decide them.
+//! Parliament ballots require [`StateBlock::parliament_pass_ran`]. An ordinary global
+//! block can also carry application polls, whose windows use ledger time alone.
 //!
 //! `governance::parliament_anonymous::world_pass` and `ballot_input` exercise the pass and the
 //! ballots it opens windows for on seeded World rows. The four-validator case
@@ -26,7 +26,7 @@ use iroha_data_model::{
     block::consensus::SumeragiRootScope,
     governance::{
         anonymous_ballot::{RuntimeEnactmentReceiptV1, RuntimeEnactmentResultsV1},
-        types::{BeaconPulseId, BeaconSessionId},
+        types::BeaconSessionId,
     },
 };
 use mv::storage::StorageReadOnly as _;
@@ -59,7 +59,30 @@ pub(super) fn run<E: std::fmt::Debug>(
     if state.sumeragi_schedule.original_root_scope() != Some(SumeragiRootScope::Global) {
         return before_enactments(state);
     }
-    run_on_global_chain(state, before_enactments)
+    run_on_global_chain(state, before_enactments)?;
+    if crate::governance::application_poll::selected(&state.world) {
+        use crate::governance::application_poll;
+        // Parent time prevents a large timestamp jump from retiring a poll
+        // that was still open when the proposer selected its inputs.
+        let cutoff = state
+            .native_execution_tip()
+            .map_or(0, |tip| tip.creation_time_ms());
+        let due = application_poll::due(&state.world, cutoff);
+        if !due.is_empty() {
+            let mut tx = state
+                .try_transaction()
+                .map_err(StateBlockStartError::Storage)?;
+            application_poll::retire(&mut tx, due).map_err(|()| {
+                StateBlockStartError::ExecutionDeferred(
+                    ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable.into(),
+                )
+            })?;
+            tx.apply();
+        }
+    }
+    // Never mark a probe, a lane, a child root or a failed block start as a poll carrier.
+    state.application_poll_carrier = crate::governance::application_poll::selected(&state.world);
+    Ok(())
 }
 
 /// [`run`] for a block of the global chain: the root's selection decides whether
@@ -98,13 +121,19 @@ pub(crate) fn run_on_global_chain<E: std::fmt::Debug>(
 
 /// The authenticated native pulse of every slot an active attempt awaits at or below this
 /// block's height: the pulse this block carries at its own height, which entered World in
-/// the pristine stage, or one an earlier block committed. Each is verified again against
-/// the key session retained for its own height; a slot whose pulse is absent or does not
-/// verify has none, and its generation keeps waiting.
+/// the pristine stage, or one an earlier block committed. The same slot lookup as
+/// the driver binds each draw to the authenticated PQ opening or the original
+/// threshold signature. A missing or invalid pulse leaves the generation waiting.
 fn committed_pulses(state: &StateBlock<'_>) -> Vec<AnonymousSortitionPulseV1> {
+    use crate::governance::parliament::{ParliamentPlanWorldV1 as _, WorldPlanInputsV1};
+
     let height = state._curr_block.height().get();
     let network_id = *state.network_id();
     let session = BeaconSessionId::for_network_v1(&network_id);
+    let inputs = WorldPlanInputsV1 {
+        world: &state.world,
+        network_id: &network_id,
+    };
     let mut slots: Vec<u64> = state
         .world
         .parliament_anonymous_due
@@ -118,27 +147,11 @@ fn committed_pulses(state: &StateBlock<'_>) -> Vec<AnonymousSortitionPulseV1> {
     slots
         .into_iter()
         .filter_map(|slot| {
-            let pulse_id = state
-                .world
-                .global_beacon_pulse_slots
-                .get(&(session, slot))?;
-            let pulse = state.world.global_beacon_pulses.get(pulse_id)?;
-            if pulse.pulse_id != *pulse_id || pulse.network_id != network_id || pulse.height != slot
-            {
-                return None;
-            }
-            let output =
-                crate::beacon::verified_persisted_global_threshold_beacon_governance_seed_v1(
-                    &state.world,
-                    &network_id,
-                    pulse,
-                    slot,
-                )
-                .ok()?;
+            let (pulse_id, output) = inputs.verified_pulse(session, slot)?;
             Some(AnonymousSortitionPulseV1 {
                 beacon_session_id: session,
                 height: slot,
-                pulse_id: BeaconPulseId::new(*pulse_id),
+                pulse_id,
                 output,
             })
         })
@@ -246,8 +259,8 @@ impl StateBlock<'_> {
     }
 
     /// Whether this block's pass ran Parliament's items: the block belongs to the global
-    /// chain's ordinary carrier and its root's selection installs the anonymous family. Only
-    /// such a block has ballot boards, so only it executes anonymous-ballot inputs
+    /// chain's ordinary carrier and its root's selection installs the anonymous family.
+    /// Only such a block may decide a Parliament ballot
     /// (`specs/parliament_private_ballot_design.md` §3.6 and §12.3 slice 4).
     pub(crate) fn parliament_pass_ran(&self) -> bool {
         self.governance_start_outputs.is_some()

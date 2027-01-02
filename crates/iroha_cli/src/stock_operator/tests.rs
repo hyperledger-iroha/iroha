@@ -25,6 +25,56 @@ use iroha_model_base::domain::DomainId;
 
 const SCHEMA: [u8; 32] = [0x51; 32];
 
+#[test]
+fn taira_fee_check_scopes_address_decoding_without_rewriting_the_policy() -> Result<()> {
+    use iroha_data_model::{
+        account::address::{ChainDiscriminantGuard, chain_discriminant},
+        block::consensus::{RootFeeExemptions, RootFeePolicy},
+        parameter::CustomParameters,
+    };
+    use iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT;
+
+    let _caller = ChainDiscriminantGuard::enter(753);
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("race-fees.json");
+    let write = |prefix, byte_rate: &str| -> Result<()> {
+        let _author = ChainDiscriminantGuard::enter(prefix);
+        let policy = RootFeePolicy {
+            fee_asset_id: AssetDefinitionId::derive_from_components(
+                DomainId::try_new("session", "universal").unwrap(),
+                "xor".parse().unwrap(),
+            ),
+            fee_sink_account_id: iroha_test_samples::ALICE_ID.clone(),
+            sponsor_vault_custody_account_id: iroha_test_samples::BOB_ID.clone(),
+            successful_claim_fee_exempt_authorities: RootFeeExemptions::new(),
+            base_fee: "0".parse().unwrap(),
+            per_byte_fee: byte_rate.parse().unwrap(),
+            per_instruction_fee: "0.0001".parse().unwrap(),
+            per_gas_unit_fee: "0.000000005".parse().unwrap(),
+        };
+        let mut custom = CustomParameters::new();
+        assert!(
+            custom
+                .try_insert(policy.into_custom_parameter()?)?
+                .is_none()
+        );
+        std::fs::write(&path, norito::json::to_string(&custom)?)?;
+        Ok(())
+    };
+    write(TAIRA_CHAIN_DISCRIMINANT, "0")?;
+    let original = std::fs::read(&path)?;
+    check_taira_fees(&path)?;
+    assert_eq!(std::fs::read(&path)?, original);
+    assert_eq!(chain_discriminant(), 753);
+    write(753, "0")?;
+    assert!(check_taira_fees(&path).is_err());
+    assert_eq!(chain_discriminant(), 753);
+    write(TAIRA_CHAIN_DISCRIMINANT, "0.000182465")?;
+    assert!(check_taira_fees(&path).is_err());
+    assert_eq!(chain_discriminant(), 753);
+    Ok(())
+}
+
 fn key(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap()
 }
@@ -81,6 +131,7 @@ fn stock_publisher_rechecks_imported_policy_before_reading_history() -> Result<(
     let source = Prefix {
         policy: root.path().join("import.norito"),
         export: export.path().to_owned(),
+        decision_export: None,
         height: 2,
     };
     // No archive frames are supplied. The signed mode suffices for refusal.
@@ -502,6 +553,7 @@ fn round_trip() -> Result<()> {
         source: Prefix {
             policy: policy_path.clone(),
             export: export.path().to_owned(),
+            decision_export: None,
             height: 2,
         },
         session,
@@ -679,6 +731,66 @@ fn round_trip() -> Result<()> {
         );
         Ok(())
     };
+    // A second export contains only public decisions. It has no genesis
+    // proof, session rows or custody. Select it explicitly, and never fill
+    // gaps from the complete local history.
+    let replica = root.create_child("decisions")?;
+    let shared = replica.create_child("archive")?;
+    let witness_args = |slot: usize| {
+        vec![
+            "--decision-export".to_owned(),
+            replica.path().display().to_string(),
+            "witness".to_owned(),
+            "--home".to_owned(),
+            homes[slot].display().to_string(),
+        ]
+    };
+    let refused = stream(witness_args(1), "published").unwrap_err();
+    assert!(refused.to_string().contains("unavailable decision at 2"));
+    let first_name = "decision-00000000000000000002.norito";
+    let second_name = "decision-00000000000000000003.norito";
+    immutable(&shared, first_name, &norito::encode_canonical(&alternate)?)?;
+    // The shared quorum omitted slot zero. Its vote file must come only
+    // from the witness's own export, even if a shared vote file exists.
+    immutable(&shared, "vote-00000000000000000002.norito", b"untrusted")?;
+    let refused = stream(witness_args(0), "published").unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unavailable local execution vote at 2")
+    );
+    let refused = stream(witness_args(1), "published").unwrap_err();
+    assert!(refused.to_string().contains("unavailable decision at 3"));
+    immutable(
+        &shared,
+        second_name,
+        &archive.read(second_name, PqArchivedDecisionV1::MAX_BYTES)?,
+    )?;
+    stream(witness_args(1), "published")?;
+    run(Options::try_parse_from([
+        "iroha-stock",
+        "history",
+        "--policy",
+        policy_path.to_str().unwrap(),
+        "--export",
+        export.path().to_str().unwrap(),
+        "--decision-export",
+        replica.path().to_str().unwrap(),
+        "--height",
+        "2",
+        "--mirror",
+        mirror.path().to_str().unwrap(),
+    ])?
+    .command)?;
+    // The replica cannot redirect height two to another genuine decision.
+    shared.write_atomic(
+        first_name,
+        &archive.read(second_name, PqArchivedDecisionV1::MAX_BYTES)?,
+        PublishMode::Replace,
+    )?;
+    let refused = stream(witness_args(1), "published").unwrap_err();
+    assert!(refused.to_string().contains("unavailable decision at 2"));
+
     // A valid retained row at height two must not hide a wrong staged
     // proof. Height three still succeeds without starting another stream.
     let staged = root.create_child("torii")?;

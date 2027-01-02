@@ -871,7 +871,33 @@ mod pq_policy_tests {
             body.push(set_parameter(pq_beacon_parameter_v1()));
             add(body);
         });
-        assert!(authenticated_genesis(&other_policy).is_err());
+        let authenticated = authenticated_genesis(&other_policy).unwrap();
+        let pq_roster = authenticated.xmss_roster().unwrap().clone();
+        let (mut pq, _) = authenticated.into_parts();
+        assert_eq!(pq.authorization.beacon, BeaconEpochBindingV1::PqV1);
+        assert_eq!(pq_roster.for_epoch(&pq), Some(keys.as_slice()));
+        assert!(roster.for_epoch(&pq).is_none());
+        pq.committee.swap(0, 1);
+        assert!(pq_roster.for_epoch(&pq).is_none());
+        pq.committee.swap(0, 1);
+        // Hold the network and seats fixed to isolate both draw substitutions.
+        pq.authorization.beacon = BeaconEpochBindingV1::Bootstrap;
+        assert!(pq_roster.for_epoch(&pq).is_none());
+        epoch.committee.swap(0, 1);
+        epoch.authorization.beacon = BeaconEpochBindingV1::PqV1;
+        assert!(roster.for_epoch(&epoch).is_none());
+    }
+
+    #[test]
+    fn signed_pq_beacon_and_xmss_roster_survive_native_genesis_replay() {
+        let keys = [[4; 40], [1; 40], [3; 40], [2; 40]];
+        let fixture = NativeFinalityFixture::start_pq_beacon_xmss_at("pq-xmss", 1000, &keys);
+        let auth = authenticated_genesis(fixture.genesis()).unwrap();
+        let roster = auth.xmss_roster().unwrap().clone();
+        let (epoch, _) = auth.into_parts();
+        assert_eq!(epoch.authorization.beacon, BeaconEpochBindingV1::PqV1);
+        assert_eq!(roster.network_id(), fixture.network_id());
+        assert_eq!(roster.for_epoch(&epoch), Some(keys.as_slice()));
     }
 
     #[test]

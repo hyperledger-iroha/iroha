@@ -82,6 +82,31 @@ fn sccp_proof_selectors_use_exact_bounded_bodyless_query_decoders() {
     }
 }
 
+/// A proof reads a whole certificate; a history path stays within the ordinary working set.
+#[tokio::test]
+async fn only_sccp_proofs_may_take_an_owner_of_the_finality_working_set() {
+    let mut app = mk_app_state_for_tests();
+    let (ordinary, finality) = (
+        app.query_fanout_working_set_bytes,
+        app.finality_working_set_bytes,
+    );
+    assert!(ordinary < finality);
+    for entry in SCCP_HTTP_READ_ROUTES_V1 {
+        let proof = entry.endpoint != AppReadHttpIdentity::Sccp(SccpHttpRead::History);
+        let ceiling = if proof { finality } else { ordinary };
+        assert_eq!(entry.owner_ceiling(&app), ceiling);
+        assert_eq!(
+            routed_read_owner_working_sets_to(ceiling).last(),
+            Some(ceiling)
+        );
+    }
+    // A smaller finality setting never takes the ordinary working set away.
+    Arc::get_mut(&mut app).unwrap().finality_working_set_bytes = ordinary - 1;
+    for entry in SCCP_HTTP_READ_ROUTES_V1 {
+        assert_eq!(entry.owner_ceiling(&app), ordinary);
+    }
+}
+
 #[tokio::test]
 async fn sccp_selectors_wait_for_original_admission() {
     let mut app = mk_app_state_for_tests();

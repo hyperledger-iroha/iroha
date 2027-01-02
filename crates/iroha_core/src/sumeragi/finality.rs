@@ -7,6 +7,7 @@ mod cursor;
 pub(crate) use cursor::NativeGenesisExecutionV1;
 mod interval;
 mod interval_budget;
+pub mod outbound;
 pub mod pq;
 mod profile;
 pub mod xmss;

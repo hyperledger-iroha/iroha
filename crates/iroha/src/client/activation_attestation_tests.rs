@@ -1322,6 +1322,35 @@ fn current_genesis_readiness_authenticates_selected_root_and_instance() {
         result.is_err(),
         "valid node signature cannot substitute the selected consensus instance"
     );
+    // A node of either voting suite can be selected. Another node's answer never stands for it.
+    let poll = |client: &Client, algorithm| {
+        let key = KeyPair::from_seed(vec![0x31; 32], algorithm);
+        client
+            .poll_sumeragi_genesis_readiness(
+                attestation.body.challenge,
+                &iroha_model_base::peer::PeerId::new(key.public_key().clone()),
+                &verifier,
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+    };
+    let (other_node, _) =
+        capture_request(norito_response(StatusCode::OK, &attestation), |transport| {
+            let client = current_finality_client().with_test_http_transport(transport);
+            mark_data_model_compatible(&client);
+            poll(&client, Algorithm::MlDsa)
+        });
+    assert!(
+        other_node.contains("differs from selected request"),
+        "{other_node}"
+    );
+    let no_voter = poll(&current_finality_client(), Algorithm::Ed25519);
+    assert!(
+        no_voter.contains("selected BLS or ML-DSA-65 node"),
+        "{no_voter}"
+    );
 }
 
 #[test]

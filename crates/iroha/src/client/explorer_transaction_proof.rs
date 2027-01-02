@@ -4,10 +4,14 @@ use base64::Engine as _;
 #[cfg(test)]
 use iroha_data_model::block::execution_output::ExecutionOutputV1;
 use iroha_data_model::query::CommittedTransaction;
+use iroha_data_model::sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES;
 
 /// Maximum selective proof response size, including HTTP error bodies.
 pub const EXPLORER_TRANSACTION_PROOF_MAX_BYTES: usize = 16 * 1024 * 1024;
-const DECODE_LIMITS: norito::DecodeLimits = norito::DecodeLimits::new(
+// The bounds of `SumeragiCommitCertificateV1::validate_shape`; a test holds them equal.
+const MAX_COMMIT_HEADER_BYTES: usize = 64 * 1024;
+const MAX_COMMIT_QC_BYTES: usize = 128 * 1024;
+const JSON_LIMITS: norito::DecodeLimits = norito::DecodeLimits::new(
     100_000,
     EXPLORER_TRANSACTION_PROOF_MAX_BYTES,
     1_000_000,
@@ -42,9 +46,9 @@ pub struct ExplorerTransactionProof {
 pub struct ExplorerTransactionProofCertificate {
     /// Original native consensus header bytes (at most 64 KiB).
     pub consensus_header: String,
-    /// Original native commit quorum certificate bytes (at most 4 KiB).
+    /// Original native commit quorum certificate bytes (at most 128 KiB).
     pub commit_qc: String,
-    /// Original native result preimage bytes (at most 64 KiB).
+    /// Original native result preimage bytes (at most 512 KiB).
     pub result_preimage: String,
 }
 
@@ -94,11 +98,20 @@ impl Client {
             response.body(),
             norito::json::JsonPreflightLimits::from_decode_limits(
                 EXPLORER_TRANSACTION_PROOF_MAX_BYTES,
-                DECODE_LIMITS,
+                JSON_LIMITS,
             ),
         )
         .wrap_err("failed to admit Explorer transaction proof JSON")?;
-        norito::with_decode_limits_scope(DECODE_LIMITS, || {
+        // JSON entries and the bytes inside one canonical instruction have different units.
+        // Keep the lexical count above, and admit the full body inside a typed byte vector.
+        let typed_limits = norito::DecodeLimits::new(
+            EXPLORER_TRANSACTION_PROOF_MAX_BYTES,
+            JSON_LIMITS.max_field_bytes(),
+            4 * EXPLORER_TRANSACTION_PROOF_MAX_BYTES,
+            JSON_LIMITS.max_total_allocated_bytes(),
+            JSON_LIMITS.max_nesting_depth(),
+        );
+        norito::with_decode_limits_scope(typed_limits, || {
             let proof: ExplorerTransactionProof = norito::json::from_slice(response.body())
                 .wrap_err("failed to decode Explorer transaction proof")?;
             proof.validate_bindings(&self.network_id, entrypoint_hash)?;
@@ -147,9 +160,9 @@ impl ExplorerTransactionProof {
             ));
         }
         for (encoded, maximum) in [
-            (&self.certificate.consensus_header, 64_usize * 1024),
-            (&self.certificate.commit_qc, 4 * 1024),
-            (&self.certificate.result_preimage, 64 * 1024),
+            (&self.certificate.consensus_header, MAX_COMMIT_HEADER_BYTES),
+            (&self.certificate.commit_qc, MAX_COMMIT_QC_BYTES),
+            (&self.certificate.result_preimage, MAX_RESULT_PREIMAGE_BYTES),
         ] {
             if encoded.is_empty() || encoded.len() > maximum.div_ceil(3) * 4 {
                 return Err(eyre!(

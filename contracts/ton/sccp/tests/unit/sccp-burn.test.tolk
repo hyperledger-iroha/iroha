@@ -536,7 +536,7 @@ get fun `test owners outside workchain 0 cannot burn`() {
         env.minter.address,
         createMessage({
             bounce: BounceMode.NoBounce,
-            value: sccpWalletFloor(1) + grams("1"),
+            value: sccpWalletRecoveryFloor(1) + grams("1"),
             dest: sccpWalletDeployment(owner, env.minter.address, build("SccpTairaXorWallet")),
             body: SccpRecoveryDispatch {
                 operationId: 1,
@@ -595,7 +595,7 @@ get fun `test a burn of 2^96 or more is refused by the minter`() {
     storage.initialized = true;
     val deployer = testing.treasury("deployer").address;
     val env: Env = {
-        minter: installPinned(storage, deployer, sccpMinterFloor() + grams("10")),
+        minter: installPinned(storage, deployer, sccpMinterFloor(0) + grams("10")),
         deployer,
         networkId: VEC_NETWORK_ID,
         instance: VEC_CONSENSUS_INSTANCE,

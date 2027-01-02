@@ -154,6 +154,36 @@ mod pin_outbox_native {
     }
 
     #[test]
+    fn pin_outbox_check_accepts_a_floor_at_the_distance_limit_and_rejects_an_older_one() {
+        const LIMIT: u64 = crate::smartcontracts::isi::musubi::pin_outbox::MAX_FLOOR_DISTANCE;
+        let mut fixture = Fixture::new();
+        let at_limit = fixture.check(MusubiPinOutboxCheckExpectationV1::Absent);
+        let mut beyond = at_limit.clone();
+        beyond.challenge = [0xc8; 32];
+        while fixture.chain.height() + 1 < at_limit.floor.height + LIMIT {
+            fixture.chain.commit(Vec::new());
+        }
+        let limit_height = at_limit.floor.height + LIMIT;
+        assert!(fixture.commit(at_limit), "a floor at the limit is accepted");
+        assert_eq!(fixture.chain.height(), limit_height);
+        assert!(!fixture.commit(beyond), "one block more is a rejection");
+        assert_eq!(fixture.chain.height(), limit_height + 1);
+        let refused = fixture.chain.committed(limit_height + 1);
+        let result = &refused.block().network_output_at(0).unwrap().1.result;
+        assert!(
+            format!("{result:?}").contains("floor is too old"),
+            "{result:?}"
+        );
+        let recent = fixture.check(MusubiPinOutboxCheckExpectationV1::Absent);
+        assert!(
+            fixture.commit(recent),
+            "the next block carries a recent Check"
+        );
+        assert_eq!(fixture.chain.height(), limit_height + 2);
+        assert!(fixture.row().is_none());
+    }
+
+    #[test]
     fn pin_outbox_check_rejects_every_full_row_and_floor_substitution() {
         let mut fixture = Fixture::new();
         assert!(fixture.commit(fixture.advance(0, [0; 32], [0xc1; 32])));

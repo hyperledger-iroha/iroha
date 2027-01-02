@@ -7,6 +7,12 @@ use crate::{
         bsc::{BscAdvanceStepV1, BscFinalityV1, BscLcAdvanceV1},
         ethereum::{EthereumHeaderSegmentV1, EthereumLcAdvanceV1},
         proof::SccpLcSegmentV1,
+        solana::{
+            SolanaAggregateV1, SolanaBlockProofV1, SolanaCertificateV1, SolanaExtraSignerV1,
+            SolanaFecSetV1, SolanaFooterV1, SolanaLcAdvanceV1, SolanaParentLinkV1,
+            SolanaSetHandoverV1, SolanaShredV1, SolanaSlowVotesV1, SolanaSourceProofV1,
+            SolanaVotesV1,
+        },
         ton::{TonKeyBlockHopV1, TonLcAdvanceV1, TonSignedBlockV1},
     },
     ton_native::{
@@ -49,7 +55,7 @@ fn expected(bytes: &[u8]) -> Option<SccpNetworkV1> {
         }
     })
 }
-pub(in crate::light_client) fn frame(payload: &[u8]) -> Vec<u8> {
+fn frame(payload: &[u8]) -> Vec<u8> {
     {
         let mut bytes = norito::encode_canonical(&RawPayload(payload)).unwrap();
         // Raw copying emits no field-length operations, so supply the known compact layout.
@@ -61,7 +67,7 @@ fn assert_parity(bytes: &[u8]) {
     assert_eq!(keeper_network(bytes), expected(bytes));
 }
 
-pub(in crate::light_client) fn fixtures() -> Vec<SccpLcAdvanceV1> {
+fn fixtures() -> Vec<SccpLcAdvanceV1> {
     let capella = EthereumNativeCapellaExecutionHeaderV1 {
         parent_hash: [1; 32],
         fee_recipient: vec![2; 20],
@@ -79,34 +85,49 @@ pub(in crate::light_client) fn fixtures() -> Vec<SccpLcAdvanceV1> {
         transactions_root: [14; 32],
         withdrawals_root: [15; 32],
     };
-    let forks = [
-        EthereumNativeForkV1::Altair,
-        EthereumNativeForkV1::Bellatrix,
-        EthereumNativeForkV1::Capella,
-        EthereumNativeForkV1::Deneb,
-        EthereumNativeForkV1::Electra,
-        EthereumNativeForkV1::Fulu,
+    let deneb = EthereumNativeExecutionHeaderV1::Deneb(EthereumNativeDenebExecutionHeaderV1 {
+        base: capella.clone(),
+        blob_gas_used: 8,
+        excess_blob_gas: 9,
+    });
+    let named = EthereumNativeExecutionHeaderV1::BlockHash(EthereumNativeNamedExecutionBlockV1 {
+        block_hash: [16; 32],
+    });
+    let opened =
+        EthereumNativeExecutionHeaderV1::BlockHeader(EthereumNativeOpenedExecutionBlockV1 {
+            header: vec![17; 3],
+        });
+    let headers = [
+        (EthereumNativeForkV1::Altair, None),
+        (EthereumNativeForkV1::Bellatrix, None),
+        (
+            EthereumNativeForkV1::Capella,
+            Some(EthereumNativeExecutionHeaderV1::Capella(capella)),
+        ),
+        (EthereumNativeForkV1::Deneb, Some(deneb.clone())),
+        (EthereumNativeForkV1::Electra, Some(deneb.clone())),
+        (EthereumNativeForkV1::Fulu, Some(deneb)),
+        (EthereumNativeForkV1::Gloas, Some(named)),
+        (EthereumNativeForkV1::Gloas, Some(opened)),
     ];
     let mut values = vec![
         SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 { updates: vec![] }),
         SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 { steps: vec![] }),
         SccpLcAdvanceV1::Ton(TonLcAdvanceV1 { hops: vec![] }),
         SccpLcAdvanceV1::TonTestnet(TonLcAdvanceV1 { hops: vec![] }),
-        SccpLcAdvanceV1::Solana(crate::solana::proof::SolanaLcAdvanceV1 {
-            seconds: 600,
-            attestation: crate::solana::attestation::SolanaAttestationV1 {
-                generation: 3,
-                signers: 7,
-                signature: [9; 96],
-            },
-        }),
         SccpLcAdvanceV1::Backfill {
             segment: SccpLcSegmentV1::Ethereum(EthereumHeaderSegmentV1 {
                 headers: vec![vec![1, 2, 3], vec![]],
             }),
         },
+        SccpLcAdvanceV1::EthereumSepolia(EthereumLcAdvanceV1 { updates: vec![] }),
+        SccpLcAdvanceV1::Backfill {
+            segment: SccpLcSegmentV1::EthereumSepolia(EthereumHeaderSegmentV1 {
+                headers: vec![vec![1, 2, 3], vec![]],
+            }),
+        },
     ];
-    for (index, fork) in forks.into_iter().enumerate() {
+    for (index, (fork, execution)) in headers.into_iter().enumerate() {
         let header = EthereumNativeLightClientHeaderV1 {
             fork,
             beacon: EthereumNativeBeaconHeaderV1 {
@@ -116,20 +137,10 @@ pub(in crate::light_client) fn fixtures() -> Vec<SccpLcAdvanceV1> {
                 state_root: [4; 32],
                 body_root: [5; 32],
             },
-            execution: match index {
-                0 | 1 => None,
-                2 => Some(EthereumNativeExecutionHeaderV1::Capella(capella.clone())),
-                _ => Some(EthereumNativeExecutionHeaderV1::Deneb(
-                    EthereumNativeDenebExecutionHeaderV1 {
-                        base: capella.clone(),
-                        blob_gas_used: 8,
-                        excess_blob_gas: 9,
-                    },
-                )),
-            },
+            execution,
             execution_branch: vec![vec![6; 32], vec![]],
         };
-        values.push(SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 {
+        let advance = EthereumLcAdvanceV1 {
             updates: vec![EthereumNativeLightClientUpdateV1 {
                 attested_header: header.clone(),
                 finalized_header: header,
@@ -145,7 +156,11 @@ pub(in crate::light_client) fn fixtures() -> Vec<SccpLcAdvanceV1> {
                 sync_committee_signature: vec![12; 96],
                 signature_slot: 13,
             }],
-        }));
+        };
+        if fork == EthereumNativeForkV1::Gloas {
+            values.push(SccpLcAdvanceV1::EthereumSepolia(advance.clone()));
+        }
+        values.push(SccpLcAdvanceV1::Ethereum(advance));
     }
     for successor_set_id in [None, Some(18)] {
         values.push(SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 {
@@ -195,6 +210,66 @@ pub(in crate::light_client) fn fixtures() -> Vec<SccpLcAdvanceV1> {
             }],
         }));
     }
+    let votes = SolanaAggregateV1 {
+        signature: vec![1; 3],
+        signers: vec![2; 2],
+    };
+    let shred = SolanaShredV1 {
+        signed: vec![5; 4],
+        proof: vec![],
+        path: vec![6; 2],
+    };
+    let block = |votes| SolanaBlockProofV1 {
+        certificate: SolanaCertificateV1 {
+            slot: 7,
+            block_id: [8; 32],
+            votes,
+            extra: vec![SolanaExtraSignerV1 {
+                vote: [3; 32],
+                key: vec![4; 2],
+                possession: vec![],
+            }],
+        },
+        header: shred.clone(),
+        links: vec![SolanaParentLinkV1 {
+            parent_slot: 9,
+            parent_id: [10; 32],
+            set_count: 11,
+            path: vec![12; 2],
+        }],
+        footer: SolanaFooterV1 {
+            before: shred.clone(),
+            first: shred.clone(),
+        },
+    };
+    values.push(SccpLcAdvanceV1::SolanaTestnet(
+        SolanaLcAdvanceV1::Finalized(block(SolanaVotesV1::Fast(votes.clone()))),
+    ));
+    values.push(SccpLcAdvanceV1::SolanaTestnet(SolanaLcAdvanceV1::Handover(
+        SolanaSetHandoverV1 {
+            proof: SolanaSourceProofV1 {
+                block: block(SolanaVotesV1::Slow(SolanaSlowVotesV1 {
+                    notarize: votes.clone(),
+                    finalize: votes,
+                })),
+                before: shred,
+                batch: vec![SolanaFecSetV1 {
+                    shreds: vec![13; 3],
+                    coding: vec![14; 2],
+                    path: vec![],
+                }],
+                entry: 15,
+                transaction: 16,
+                program: [17; 32],
+                bridge: [18; 32],
+                event: vec![19; 2],
+                authority: [20; 32],
+                bump: 21,
+                nonce_preimage: [22; 32],
+            },
+            accounts: vec![23; 3],
+        },
+    )));
     values
 }
 

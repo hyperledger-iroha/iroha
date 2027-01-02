@@ -130,6 +130,36 @@ fn observe_committee<W: WorldReadOnly>(
     }
 }
 
+/// No field of a snapshot supplies a sortition result. Recover each PQ
+/// opening from the same authenticated prefix that checks both committee
+/// versions. The historical Taira migration has no PQ control header.
+fn collect_pq_governance_draw(
+    draws: &mut BTreeMap<(BeaconSessionId, u64), [u8; 32]>,
+    network: &iroha_data_model::NetworkId,
+    certified: &native_execution_tip::RestoredCertifiedBlock<'_>,
+) -> Result<(), native_execution_tip::TipRestoreError> {
+    use native_execution_tip::RestoredCertifiedBlock;
+    let (commitment, header) = match certified {
+        RestoredCertifiedBlock::Native(block) => (block.commitment(), block.header()),
+        RestoredCertifiedBlock::Portable(block) => {
+            (block.certified_result().commitment(), block.core_header())
+        }
+        RestoredCertifiedBlock::Taira(block) => (block.commitment(), None),
+    };
+    if let Some(id) = crate::beacon::certified_pq_governance_id_v1(commitment, header)? {
+        if commitment.height != certified.height()
+            || &commitment.schedule.current.network_id != network
+        {
+            return Err("PQ opening belongs to another network or slot".into());
+        }
+        let key = (BeaconSessionId::for_network_v1(network), commitment.height);
+        if draws.insert(key, id).is_some() {
+            return Err("repeated certified PQ opening".into());
+        }
+    }
+    Ok(())
+}
+
 /// A committee-progress refusal names the snapshot field whose cut it checks.
 fn committee_refusal(
     field: &'static str,
@@ -1844,6 +1874,7 @@ impl KuraSeed {
         // height constraints. Heights 0 and 1 never walk: an empty history has nothing to
         // certify, and H1 restarts from signed genesis before any cut is acquired.
         let walked = history.observes(committed_height);
+        let mut pq_draws = BTreeMap::new();
         let current_world = world.view();
         let previous_world = if walked {
             Some(world.try_block_and_revert(&self.execution_budget)?)
@@ -1895,7 +1926,8 @@ impl KuraSeed {
                 &self.kura,
                 &mut |certified| {
                     observe_committee(&mut current_progress, CURRENT_COMMITTEE, &certified)?;
-                    observe_committee(&mut previous_progress, PREVIOUS_COMMITTEE, &certified)
+                    observe_committee(&mut previous_progress, PREVIOUS_COMMITTEE, &certified)?;
+                    collect_pq_governance_draw(&mut pq_draws, &network_id, &certified)
                 },
             )
             .map_err(StateRestoreError::from)?;
@@ -1956,6 +1988,14 @@ impl KuraSeed {
         }
         drop(previous_world);
         drop(current_world);
+        // No older row can change. Only a B−1 tip adds a row compared to
+        // its parent. Keep that exact undo across a restart on an opening.
+        let mut previous_draws = pq_draws.clone();
+        previous_draws.remove(&(
+            BeaconSessionId::for_network_v1(&network_id),
+            committed_height,
+        ));
+        world.pq_governance_draws = rebuild_derived_storage_with_previous(pq_draws, previous_draws);
         let DecodedServices {
             restored_nexus,
             transactions,

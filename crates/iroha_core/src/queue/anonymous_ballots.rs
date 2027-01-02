@@ -58,6 +58,7 @@ pub(super) use verifier::BallotVerifiers;
 use std::collections::BTreeMap;
 
 use crate::governance::application_poll;
+use iroha_config::parameters::actual::QueueAnonymousBallots;
 use iroha_data_model::{
     governance::anonymous_ballot::{
         BallotScopeV1, CanonicalAnonymousBallotEnvelopeV1, NullifierV1,
@@ -86,9 +87,80 @@ use crate::{
 };
 use iroha_data_model::transaction::TransactionEntrypoint;
 
+/// Node-local admission split determined by the installed ledger services.
+/// Both HTTP and gossip use committed state rather than a client-supplied tag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BallotAdmission {
+    /// No application polls. Existing Parliament admission remains unchanged.
+    Parliament,
+    /// No Parliament. Polls use the entire configured ballot allocation.
+    Applications,
+    /// Both are installed. Each has its own bounded share.
+    Mixed,
+}
+
+impl BallotAdmission {
+    /// Read only the current selection before any HTTP body or full state
+    /// snapshot. Admission checks the class again on the queue's actual view.
+    pub fn for_ingress(world: &crate::state::World) -> Self {
+        Self::from_selection(world.runtime_selection.view().get())
+    }
+
+    /// Select the admission policy on a single queue snapshot.
+    pub fn of(world: &impl WorldReadOnly) -> Self {
+        Self::from_selection(world.runtime_selection())
+    }
+
+    fn from_selection(selection: &iroha_data_model::runtime::definition::RootSelectionV1) -> Self {
+        if !crate::runtime::application_polls_enabled(selection).unwrap_or(false) {
+            return Self::Parliament;
+        }
+        match crate::runtime::parliament_anonymous_installed(selection) {
+            Ok(true) => Self::Mixed,
+            Ok(false) => Self::Applications,
+            Err(_) => Self::Parliament,
+        }
+    }
+
+    /// Classify before queueing on the same view. A Parliament board has
+    /// precedence, even in the event of a scope collision.
+    pub fn is_application_scope(world: &impl WorldReadOnly, scope: &BallotScopeV1) -> bool {
+        world.parliament_anonymous_boards().get(scope).is_none()
+            && matches!(application_poll::lookup(world, scope), Ok(Some(_)))
+    }
+
+    // Round every odd quota in Parliament's favour, including single-slot limits.
+    fn bounds(
+        self,
+        total: &QueueAnonymousBallots,
+        application: bool,
+    ) -> Option<QueueAnonymousBallots> {
+        use std::num::NonZero;
+        match (self, application) {
+            (Self::Parliament, true) => None,
+            (Self::Mixed, _) => {
+                let half = |n: u64| if application { n / 2 } else { n.div_ceil(2) };
+                let jobs = |n: usize| if application { n / 2 } else { n.div_ceil(2) };
+                let rate = |n: u32| if application { n / 2 } else { n.div_ceil(2) };
+                Some(QueueAnonymousBallots {
+                    pending_limit: NonZero::new(jobs(total.pending_limit.get()))?,
+                    max_retained_bytes: NonZero::new(half(total.max_retained_bytes.get()))?,
+                    verifier_concurrency: NonZero::new(jobs(total.verifier_concurrency.get()))?,
+                    verification_rate_per_sec: NonZero::new(rate(
+                        total.verification_rate_per_sec.get(),
+                    ))?,
+                    verification_burst: NonZero::new(rate(total.verification_burst.get()))?,
+                })
+            }
+            _ => Some(*total),
+        }
+    }
+}
+
 /// One resident ballot of the partition.
 #[derive(Debug, Clone, Copy)]
 struct PendingBallotV1 {
+    application: bool,
     identity: (BallotScopeV1, NullifierV1),
     /// The carrier's retained-byte cost, charged to the partition's own byte budget.
     retained_bytes: u64,
@@ -103,6 +175,8 @@ struct PendingBallotV1 {
 pub(super) struct PendingBallotIndexV1 {
     by_identity: BTreeMap<(BallotScopeV1, NullifierV1), EntrypointHash>,
     by_carrier: BTreeMap<EntrypointHash, PendingBallotV1>,
+    applications: usize,
+    application_bytes: u64,
     retained_bytes: u64,
 }
 
@@ -181,6 +255,28 @@ impl PendingBallotIndexV1 {
         self.retained_bytes
     }
 
+    /// Class of a published ballot, derived at admission.
+    pub(super) fn is_application(&self, carrier: &EntrypointHash) -> bool {
+        self.by_carrier
+            .get(carrier)
+            .is_some_and(|row| row.application)
+    }
+
+    fn fits_class(&self, class: &QueueAnonymousBallots, cost: u64, application: bool) -> bool {
+        let (count, bytes) = if application {
+            (self.applications, self.application_bytes)
+        } else {
+            (
+                self.len() - self.applications,
+                self.retained_bytes - self.application_bytes,
+            )
+        };
+        count < class.pending_limit.get()
+            && bytes
+                .checked_add(cost)
+                .is_some_and(|sum| sum <= class.max_retained_bytes.get())
+    }
+
     /// Claim `identity` for the verified ballot `carrier`, whose residence costs
     /// `retained_bytes`. Returns `false`, claiming nothing, when another ballot holds the
     /// identity or the carrier is already indexed.
@@ -189,6 +285,7 @@ impl PendingBallotIndexV1 {
         identity: (BallotScopeV1, NullifierV1),
         carrier: EntrypointHash,
         retained_bytes: u64,
+        application: bool,
     ) -> bool {
         // SPEC: §13.4 HC813 — a pending `(scope, nullifier)` has one verified holder.
         let held = self.by_identity.contains_key(&identity)
@@ -200,10 +297,15 @@ impl PendingBallotIndexV1 {
         self.by_carrier.insert(
             carrier,
             PendingBallotV1 {
+                application,
                 identity,
                 retained_bytes,
             },
         );
+        if application {
+            self.applications += 1;
+            self.application_bytes += retained_bytes;
+        }
         self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
         true
     }
@@ -212,6 +314,10 @@ impl PendingBallotIndexV1 {
     pub(super) fn release(&mut self, carrier: &EntrypointHash) {
         if let Some(pending) = self.by_carrier.remove(carrier) {
             self.by_identity.remove(&pending.identity);
+            if pending.application {
+                self.applications -= 1;
+                self.application_bytes -= pending.retained_bytes;
+            }
             self.retained_bytes = self.retained_bytes.saturating_sub(pending.retained_bytes);
         }
     }
@@ -267,6 +373,14 @@ fn rejection(rejected: &AdmissionRejectionV1) -> Error {
     }
 }
 
+/// Match the cutoff used by block-start retirement, including after a
+/// snapshot restore when the header cache alone may have no time anchor.
+fn application_parent_time(view: &StateView<'_>) -> u64 {
+    view.native_execution_tip()
+        .map_or(0, |tip| tip.creation_time_ms())
+        .max(view.authenticated_query_ledger_time_ms().unwrap_or(0))
+}
+
 /// A local inability to check or verify: never a verdict on the submission.
 fn unavailable() -> Error {
     Error::Deferred(ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable.into())
@@ -304,8 +418,10 @@ impl Queue {
         retained_cost: u64,
     ) -> bool {
         pending.len() < bounds.pending_limit.get()
-            && pending.retained_bytes().saturating_add(retained_cost)
-                <= bounds.max_retained_bytes.get()
+            && pending
+                .retained_bytes()
+                .checked_add(retained_cost)
+                .is_some_and(|sum| sum <= bounds.max_retained_bytes.get())
     }
 
     /// Admit the signerless ballot `tx` against the committed `view`, on the physical
@@ -430,24 +546,32 @@ impl Queue {
                 Err(()) => return Err(refuse(unavailable(), tx)),
             }
         };
+        let is_application = application.is_some();
+        let Some(class) =
+            BallotAdmission::of(view.world()).bounds(&self.ballot_bounds, is_application)
+        else {
+            return Err(refuse(Error::Full, tx));
+        };
+        let has_room = |pending: &PendingBallotIndexV1| {
+            Self::ballot_partition_has_room(pending, &self.ballot_bounds, retained_cost)
+                && pending.fits_class(&class, retained_cost, is_application)
+        };
+        if !has_room(&self.pending_ballots.lock()) {
+            return Err(refuse(Error::Full, tx));
+        }
         if let Some(poll) = application {
-            use iroha_parliament_ballot::application::{Error as Verification, precheck};
+            use iroha_parliament_ballot::application::Error as Verification;
             let invalid = || Error::UnsupportedTransactionAdmission {
                 reason: "anonymous_ballot_proof_rejected: invalid application ballot".into(),
             };
             if !poll.open(now_ms) {
                 return Err(refuse(invalid(), tx));
             }
-            let priority = match precheck(&network_id, &decoded) {
+            let priority = match poll.precheck(&network_id, &decoded) {
                 Ok(pair) => pair,
                 Err(Verification::Local(_)) => return Err(refuse(unavailable(), tx)),
                 Err(Verification::Invalid(_)) => return Err(refuse(invalid(), tx)),
             };
-            match application_poll::required_stamp(view.world()) {
-                Ok(bits) if priority.1 >= bits => {}
-                Ok(_) => return Err(refuse(invalid(), tx)),
-                Err(()) => return Err(refuse(unavailable(), tx)),
-            }
             // Avoid an HTTP oracle for accepted versus pending nullifiers. As
             // with Parliament, check the work stamp before probing either set.
             if poll.decided(&nf, now_ms) {
@@ -457,10 +581,11 @@ impl Queue {
                 return Err(refuse(Error::IsInQueue, tx));
             }
             match self.ballot_verifiers.with_application_slot(
-                &self.ballot_bounds,
+                (&self.ballot_bounds, &class),
                 now_ms,
-                envelope,
                 priority,
+                decoded.authorization(),
+                poll.list(),
                 || poll.verify(&decoded),
             ) {
                 None => return Err(refuse(Error::Full, tx)),
@@ -472,10 +597,10 @@ impl Queue {
             if !poll.open(Self::duration_to_millis(self.time_source.get_unix_time())) {
                 return Err(refuse(invalid(), tx));
             }
-            if !Self::ballot_partition_has_room(&pending, &self.ballot_bounds, retained_cost) {
+            if !has_room(&pending) {
                 return Err(refuse(Error::Full, tx));
             }
-            if !pending.claim((scope, nf), hash, retained_cost) {
+            if !pending.claim((scope, nf), hash, retained_cost, true) {
                 return Err(refuse(Error::IsInQueue, tx));
             }
         } else {
@@ -499,10 +624,12 @@ impl Queue {
             };
 
             // 4. Share proof work only. Never retain the precheck or its State view.
-            let Some(verified) =
-                self.ballot_verifiers
-                    .verify(admitted, envelope, &self.ballot_bounds, now_ms)
-            else {
+            let Some(verified) = self.ballot_verifiers.verify(
+                admitted,
+                envelope,
+                (&self.ballot_bounds, &class),
+                now_ms,
+            ) else {
                 return Err(refuse(Error::Full, tx));
             };
             let verified = match verified {
@@ -534,11 +661,11 @@ impl Queue {
                     drop(pending);
                     return Err(refuse(rejection(&rejected), tx));
                 }
-                if !Self::ballot_partition_has_room(&pending, &self.ballot_bounds, retained_cost) {
+                if !has_room(&pending) {
                     drop(pending);
                     return Err(refuse(Error::Full, tx));
                 }
-                if !pending.claim(verified.identity(), hash, retained_cost) {
+                if !pending.claim(verified.identity(), hash, retained_cost, false) {
                     drop(pending);
                     return Err(refuse(Error::IsInQueue, tx));
                 }
@@ -610,12 +737,7 @@ impl Queue {
             application_poll::lookup(view.world(), &scope)
                 .ok()
                 .flatten()
-                .is_none_or(|poll| {
-                    poll.decided(
-                        &nullifier,
-                        view.authenticated_query_ledger_time_ms().unwrap_or(0),
-                    )
-                })
+                .is_none_or(|poll| poll.decided(&nullifier, application_parent_time(view)))
         }
     }
 
@@ -635,7 +757,8 @@ impl Queue {
         };
         let world = view.world();
         let boards = world.parliament_anonymous_boards();
-        let bytes = if let Some(board) = boards.get(&scope) {
+        let board = boards.get(&scope);
+        let bytes = if let Some(board) = board {
             let open = board.opening.is_some()
                 && board.closure.is_none()
                 && closing_ms(board).is_none_or(|closing| offer.now_ms < closing)
@@ -648,7 +771,8 @@ impl Queue {
             }
             verifier_input_bytes(|scope| boards.get(scope), envelope).ok()
         } else if let Ok(Some(poll)) = application_poll::lookup(world, &scope) {
-            if !poll.open(offer.now_ms) || poll.decided(&nullifier, offer.now_ms) {
+            let now = offer.now_ms.max(application_parent_time(view));
+            if !poll.open(now) || poll.decided(&nullifier, now) {
                 return false;
             }
             Some(
@@ -667,7 +791,15 @@ impl Queue {
         let OfferBudgetV1::Remaining(budget) = &mut offer.budget else {
             return false;
         };
-        bytes.is_some_and(|bytes| budget.charge(bytes).is_ok())
+        bytes.is_some_and(|bytes| {
+            if board.is_some() {
+                budget.charge(bytes).is_ok()
+            } else {
+                budget
+                    .charge_application(bytes, BallotAdmission::of(world) == BallotAdmission::Mixed)
+                    .is_ok()
+            }
+        })
     }
 }
 
@@ -686,6 +818,42 @@ mod tests {
 
     fn carrier(tag: u8) -> EntrypointHash {
         HashOf::from_untyped_unchecked(Hash::prehashed([tag; Hash::LENGTH]))
+    }
+
+    #[test]
+    fn full_application_backlog_cannot_take_parliament_count_or_bytes() {
+        let total = QueueAnonymousBallots {
+            pending_limit: 3.try_into().unwrap(),
+            max_retained_bytes: 101.try_into().unwrap(),
+            ..QueueAnonymousBallots::default()
+        };
+        let poll = BallotAdmission::Mixed.bounds(&total, true).unwrap();
+        let parliament = BallotAdmission::Mixed.bounds(&total, false).unwrap();
+        assert_eq!(
+            BallotAdmission::Applications.bounds(&total, true),
+            Some(total)
+        );
+        assert_eq!(
+            BallotAdmission::Parliament.bounds(&total, false),
+            Some(total)
+        );
+        let mut index = PendingBallotIndexV1::default();
+        let identity = envelope(AYE_0).envelope().unwrap().ballot.identity();
+        assert!(!index.fits_class(&poll, 51, true));
+        assert!(index.fits_class(&poll, 50, true));
+        assert!(index.claim(identity, carrier(1), 50, true));
+        assert!(!index.fits_class(&poll, 0, true));
+        assert!(index.fits_class(&parliament, 51, false));
+        assert!(index.is_application(&carrier(1)));
+        index.release(&carrier(1));
+        assert!(index.fits_class(&poll, 50, true));
+        assert!(!index.is_application(&carrier(1)));
+        let one = QueueAnonymousBallots {
+            verifier_concurrency: NonZeroUsize::MIN,
+            ..total
+        };
+        assert!(BallotAdmission::Mixed.bounds(&one, true).is_none());
+        assert!(BallotAdmission::Mixed.bounds(&one, false).is_some());
     }
 
     /// A queue of 100 residents whose clock reads `now_ms`.
@@ -865,20 +1033,20 @@ mod tests {
         let scope = BallotScopeV1::new([1; 64]);
         let (first, second) = (NullifierV1::new([2; 128]), NullifierV1::new([3; 128]));
         assert!(!index.holds(&scope, &first));
-        assert!(index.claim((scope, first), carrier(1), 7));
+        assert!(index.claim((scope, first), carrier(1), 7, false));
         assert!(index.holds(&scope, &first));
         assert!(index.is_resident(&carrier(1)));
         assert_eq!(index.retained_bytes(), 7);
         assert_eq!(index.identity(&carrier(1)), Some((scope, first)));
         // A rerandomized copy of the pending ballot, and a carrier indexed twice.
         assert!(
-            !index.claim((scope, first), carrier(2), 9),
+            !index.claim((scope, first), carrier(2), 9, false),
             "a pending identity admits no second holder"
         );
-        assert!(!index.claim((scope, second), carrier(1), 9));
+        assert!(!index.claim((scope, second), carrier(1), 9, false));
         assert_eq!((index.len(), index.retained_bytes()), (1, 7));
         // Another nullifier of the scope is never blocked.
-        assert!(index.claim((scope, second), carrier(2), 5));
+        assert!(index.claim((scope, second), carrier(2), 5, false));
         assert_eq!((index.len(), index.retained_bytes()), (2, 12));
         // Releasing an unknown carrier changes nothing; a released identity is free again.
         index.release(&carrier(9));
@@ -887,7 +1055,7 @@ mod tests {
         assert!(index.holds(&scope, &second));
         assert_eq!(index.identity(&carrier(1)), None);
         assert_eq!(index.retained_bytes(), 5);
-        assert!(index.claim((scope, first), carrier(3), 1));
+        assert!(index.claim((scope, first), carrier(3), 1, false));
     }
 
     #[test]

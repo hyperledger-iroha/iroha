@@ -300,11 +300,13 @@
                 "gost3410-2012-256-paramset-c",
                 "gost3410-2012-512-paramset-a",
                 "gost3410-2012-512-paramset-b",
-                "sm2"
+                "sm2",
+                "ml-dsa-87",
+                "aigis-sig2-sm3"
               ],
               "type": "string"
             },
-            "maxItems": 11,
+            "maxItems": 13,
             "minItems": 1,
             "type": "array",
             "uniqueItems": true
@@ -12936,7 +12938,7 @@
           "commit_qc": {
             "contentEncoding": "base64",
             "description": "Unchanged canonical native commit_qc bytes; independent root verification is required.",
-            "maxLength": 5464,
+            "maxLength": 174764,
             "type": "string"
           },
           "consensus_header": {
@@ -12948,7 +12950,7 @@
           "result_preimage": {
             "contentEncoding": "base64",
             "description": "Unchanged canonical native result_preimage bytes; independent root verification is required.",
-            "maxLength": 87384,
+            "maxLength": 699052,
             "type": "string"
           }
         },
@@ -46521,7 +46523,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpLcProfileStatusV1"
             },
-            "maxItems": 5,
+            "maxItems": 6,
             "minItems": 0,
             "type": "array"
           },
@@ -46534,6 +46536,15 @@
             "minLength": 64,
             "pattern": "^[0-9A-Fa-f]{64}$",
             "type": "string"
+          },
+          "outbound_transfer_limits": {
+            "description": "The most one outbound transfer may carry on every route now, in network order, the default limit included.",
+            "items": {
+              "$ref": "#/components/schemas/SccpSetOutboundTransferLimitActionV1"
+            },
+            "maxItems": 7,
+            "minItems": 0,
+            "type": "array"
           },
           "parameters": {
             "oneOf": [
@@ -46568,7 +46579,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpChainProfileViewV1"
             },
-            "maxItems": 5,
+            "maxItems": 6,
             "minItems": 0,
             "type": "array"
           },
@@ -46601,7 +46612,8 @@
           "pause_panel_ids",
           "parliament_binding_ballot_available",
           "reconciliation_available",
-          "coalition_slashable_floor"
+          "coalition_slashable_floor",
+          "outbound_transfer_limits"
         ],
         "type": "object"
       },
@@ -47076,7 +47088,8 @@
               "ton_mainnet",
               "ton_testnet",
               "ton_testnet_kusd",
-              "solana_mainnet"
+              "solana_testnet",
+              "ethereum_sepolia"
             ],
             "type": "string"
           },
@@ -47308,7 +47321,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseActiveViewV1"
             },
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 0,
             "type": "array"
           },
@@ -47329,7 +47342,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseRoundViewV1"
             },
-            "maxItems": 12,
+            "maxItems": 14,
             "minItems": 0,
             "type": "array"
           },
@@ -47347,7 +47360,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseSuspendedViewV1"
             },
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 0,
             "type": "array"
           }
@@ -48337,6 +48350,22 @@
               },
               "payload": {
                 "$ref": "#/components/schemas/SccpActivateLightClientProfileActionV1"
+              }
+            },
+            "required": [
+              "action",
+              "payload"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "set_outbound_transfer_limit"
+              },
+              "payload": {
+                "$ref": "#/components/schemas/SccpSetOutboundTransferLimitActionV1"
               }
             },
             "required": [
@@ -49876,6 +49905,30 @@
         ],
         "type": "object"
       },
+      "SccpSetOutboundTransferLimitActionV1": {
+        "additionalProperties": false,
+        "description": "Limit on one outbound transfer to an external network, in Taira units. A null amount means no limit.",
+        "properties": {
+          "max_amount": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpPositiveU128DecimalV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "network": {
+            "$ref": "#/components/schemas/SccpExternalNetworkV1"
+          }
+        },
+        "required": [
+          "network",
+          "max_amount"
+        ],
+        "type": "object"
+      },
       "SccpSetParametersActionV1": {
         "additionalProperties": false,
         "description": "Replace the SCCP parameters.",
@@ -49906,76 +49959,18 @@
         ],
         "type": "object"
       },
-      "SccpSolanaAttestationRequestV1": {
-        "description": "One permanent record of the Solana program, or a time that Solana's finalized clock has reached. The request never names an endpoint.",
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "detail": {
-                "additionalProperties": false,
-                "properties": {
-                  "address": {
-                    "description": "Base58 address of the record's account.",
-                    "maxLength": 44,
-                    "minLength": 32,
-                    "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "address"
-                ],
-                "type": "object"
-              },
-              "kind": {
-                "const": "record"
-              }
-            },
-            "required": [
-              "kind",
-              "detail"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "detail": {
-                "additionalProperties": false,
-                "properties": {
-                  "seconds": {
-                    "description": "Decimal Unix time in seconds, a positive multiple of 600.",
-                    "pattern": "^[1-9][0-9]{0,19}$",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "seconds"
-                ],
-                "type": "object"
-              },
-              "kind": {
-                "const": "clock"
-              }
-            },
-            "required": [
-              "kind",
-              "detail"
-            ],
-            "type": "object"
-          }
-        ]
-      },
       "SccpSolanaDeploymentV1": {
         "additionalProperties": false,
-        "description": "Solana program, its route account and the SHA-256 of the program's code.",
+        "description": "Solana bridge program without an upgrade authority, the SHA-256 of its deployed bytes without trailing zeros, and the bridge account it created.",
         "properties": {
+          "bridge": {
+            "$ref": "#/components/schemas/SccpNonzeroUpperHex32"
+          },
           "program": {
             "$ref": "#/components/schemas/SccpNonzeroUpperHex32"
           },
           "program_hash": {
-            "$ref": "#/components/schemas/SccpNonzeroUpperHex32"
+            "$ref": "#/components/schemas/SccpUpperHex32"
           },
           "route": {
             "$ref": "#/components/schemas/SccpNonzeroUpperHex32"
@@ -49983,8 +49978,8 @@
         },
         "required": [
           "program",
-          "route",
-          "program_hash"
+          "program_hash",
+          "bridge"
         ],
         "type": "object"
       },
@@ -116206,7 +116201,7 @@
         "operationId": "sccpControlsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -116217,7 +116212,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -116328,7 +116324,7 @@
         "operationId": "sccpControlProofV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -116339,7 +116335,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -117112,7 +117109,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -117141,7 +117139,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -117679,7 +117678,7 @@
         "operationId": "sccpLightClientV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -117690,7 +117689,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -117770,7 +117770,7 @@
         "operationId": "sccpLightClientCheckpointsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -117781,7 +117781,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -117881,7 +117882,7 @@
         "operationId": "sccpLightClientSetsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -117892,7 +117893,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -117986,7 +117988,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -118309,7 +118312,7 @@
         "operationId": "sccpOutboundByNonceV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -118320,7 +118323,8 @@
                 "ton-mainnet",
                 "ton-testnet",
                 "ton-testnet-kusd",
-                "solana-mainnet"
+                "solana-testnet",
+                "ethereum-sepolia"
               ],
               "type": "string"
             }
@@ -118473,125 +118477,6 @@
           "authentication": "torii_default",
           "schemaVersion": 1,
           "stableRouteId": "sccp.registry.read"
-        },
-        "x-iroha-tool-effect": "read"
-      }
-    },
-    "/v1/sccp/solana/attestations": {
-      "post": {
-        "description": "Reads the account or the clock from this node's own Solana endpoints and then collects the signatures of the current committee. The answer is ready for a transaction. Compare the record with your own Solana endpoint and check the signatures against the committee that you verified.",
-        "operationId": "sccpSolanaAttestationsV1",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SccpSolanaAttestationRequestV1"
-              }
-            },
-            "application/x-norito": {
-              "schema": {
-                "description": "Canonical Norito encoding of the JSON schema's typed payload.",
-                "format": "binary",
-                "type": "string"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SccpReadDocumentV1"
-                }
-              },
-              "application/x-norito": {
-                "schema": {
-                  "description": "Canonical Norito encoding of the JSON schema's typed payload.",
-                  "format": "binary",
-                  "type": "string"
-                }
-              }
-            },
-            "description": "`iroha_sccp::solana::request::SolanaAttestedV1`."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "The body is malformed or the clock is no positive multiple of 600 seconds."
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Solana is not active on this network, or no Solana deployment is registered."
-          },
-          "406": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Requested content type is not acceptable; supported: application/json, application/x-norito."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "The account is no event record of a registered deployment, or the clock is not reached or long past (`sccp_solana_refused`)."
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "The request body exceeds 1024 bytes; the handler did not run."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "This node has no usable Solana endpoints, or too few validators signed in time (`sccp_solana_unavailable`). Ask again later."
-          }
-        },
-        "security": [
-          {},
-          {
-            "IrohaApiToken": []
-          }
-        ],
-        "summary": "Have the committee attest a Solana record or clock.",
-        "tags": [
-          "SCCP"
-        ],
-        "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
-          "schemaVersion": 1,
-          "stableRouteId": "sccp.solana.attestations"
         },
         "x-iroha-tool-effect": "read"
       }

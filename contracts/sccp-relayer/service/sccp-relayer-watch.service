@@ -1,0 +1,22 @@
+[Unit]
+Description=Look how long the SCCP bridges to TON and Ethereum Sepolia still live
+OnFailure=sccp-relayer-alarm@%N.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1min
+DynamicUser=yes
+# Since when nobody knows the end of a bridge, and the time of the last look.
+StateDirectory=sccp-relayer-watch
+StateDirectoryMode=0700
+# What the relayer says about itself. Without this file the unit fails as well. scripts/watch.mjs tells what each exit code means.
+LoadCredential=status.json:/var/lib/sccp-relayer/status.json
+ExecStart=/usr/bin/env node /opt/sccp-relayer/sccp-relayer/scripts/watch.mjs ${CREDENTIALS_DIRECTORY}/status.json
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=256M

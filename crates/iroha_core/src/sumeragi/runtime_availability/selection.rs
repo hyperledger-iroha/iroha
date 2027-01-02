@@ -44,6 +44,16 @@ impl LaneSelection {
             disappeared: false,
         }
     }
+    pub(super) fn is_for(&self, lane: LaneId, incarnation: &[u8; 32]) -> bool {
+        self.lane == lane && &self.incarnation == incarnation
+    }
+    pub(super) fn incarnation(&self) -> &[u8; 32] {
+        &self.incarnation
+    }
+    /// Whether an authenticated carrier has created this incarnation.
+    pub(super) fn is_created(&self) -> bool {
+        self.original.is_some()
+    }
     // Returns true exactly when this original creation carrier must acquire byte custody.
     // The provider grants no authority until its complete prefix reaches the captured State tip.
     pub(super) fn observe(&mut self, height: u64, state: &SumeragiLaneState) -> io::Result<bool> {

@@ -128,15 +128,18 @@ pub(super) fn validate_plan(plan: &Plan) -> Result<()> {
             guard.path == format!("{CONTROL}/{slug}/guard.json")
                 && guard.mode == 0o600
                 && role.slug == slug
-                && role.state.path == format!("/var/lib/taira/{directory}")
+                && role.state.path == format!("/data/taira-kusd/var/lib/taira/{directory}")
                 && role.state.inode > 0
-                && role.selector.path == format!("/srv/taira/{directory}/current")
+                && role.selector.path == format!("/data/taira-kusd/srv/taira/{directory}/current")
                 && role.selector.inode > 0,
             "role paths or identities differ",
         )?;
         let release = Path::new(&role.selector.target);
         need(
-            release.parent() == Some(Path::new(&format!("/srv/taira/{directory}/releases"))),
+            release.parent()
+                == Some(Path::new(&format!(
+                    "/data/taira-kusd/srv/taira/{directory}/releases"
+                ))),
             "selector release escaped",
         )?;
         validate_lower_hex(
@@ -154,7 +157,13 @@ pub(super) fn validate_plan(plan: &Plan) -> Result<()> {
             let config_name =
                 protected_validator_config_name(&role.files[1].path, &role.selector.target)?;
             need(
-                paths.contains(format!("/etc/systemd/system/iroha3d-{slug}.service").as_str()),
+                paths.contains(
+                    format!(
+                        "/etc/systemd/system/{}.service",
+                        slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                    )
+                    .as_str(),
+                ),
                 "validator protected closure incomplete",
             )?;
             for (index, basename) in [
@@ -565,8 +574,15 @@ fn protected(plan: &Plan) -> Result<()> {
         for value in &role.files {
             pin(value, MAX_BINARY)?;
         }
-        let (unit, active, substate) =
-            (format!("iroha3d-{}.service", role.slug), "inactive", "dead");
+        let (unit, active, substate) = (
+            format!(
+                "{}.service",
+                role.slug
+                    .replacen("taira-validator-", "taira-kusd-validator-", 1)
+            ),
+            "inactive",
+            "dead",
+        );
         let bytes = run_host_command(
             SYSTEMCTL,
             &[
@@ -732,9 +748,10 @@ pub(super) fn derive_guard(plan: &Plan, index: usize, bytes: &[u8]) -> Result<Ve
     need(
         guard.schema == HOST_GUARD_SCHEMA_V1
             && guard.host_slug == *slug
-            && guard.service_root == format!("/srv/taira/{directory}")
-            && guard.state_root == format!("/var/lib/taira/{directory}")
-            && guard.upload_parent == format!("/srv/taira/{directory}/.public-reset-upload-v1")
+            && guard.service_root == format!("/data/taira-kusd/srv/taira/{directory}")
+            && guard.state_root == format!("/data/taira-kusd/var/lib/taira/{directory}")
+            && guard.upload_parent
+                == format!("/data/taira-kusd/srv/taira/{directory}/.public-reset-upload-v1")
             && guard.dispatcher_path == FIXED_DISPATCHER
             && guard.dispatcher_sha256 == plan.predecessor.dispatcher.sha256
             && guard.trusted_key_sha256 == plan.trusted_public_key.sha256,
@@ -752,7 +769,10 @@ mod tests {
 
     #[test]
     fn dispatcher_transition_binds_beacon_config_to_exact_selected_release() {
-        let release = format!("/srv/taira/taira-validator-1/releases/{}", "a".repeat(40));
+        let release = format!(
+            "/data/taira-kusd/srv/taira/taira-validator-1/releases/{}",
+            "a".repeat(40)
+        );
         for name in ["config.toml", "beacon.toml"] {
             assert_eq!(
                 protected_validator_config_name(&format!("{release}/config/{name}"), &release)
@@ -765,8 +785,8 @@ mod tests {
             format!("{release}/config/../config/beacon.toml"),
             format!("{release}/beacon.toml"),
             format!("{release}-other/config/beacon.toml"),
-            "/srv/taira/taira-validator-2/current/config/beacon.toml".to_owned(),
-            "/private/runtime/taira-public-reset/beacon.toml".to_owned(),
+            "/data/taira-kusd/srv/taira/taira-validator-2/current/config/beacon.toml".to_owned(),
+            "/data/taira-kusd/private/runtime/taira-public-reset/beacon.toml".to_owned(),
         ] {
             assert!(
                 protected_validator_config_name(&path, &release).is_err(),

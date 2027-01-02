@@ -262,7 +262,7 @@ async fn exports_only_selected_originals_across_live_publication_and_restart() {
     let keys = [(TABLE.to_owned(), norito::codec::encode_adaptive(&id))];
     let expected = chain
         .state()
-        .keyed_state_rows(&chain.committed(3), &keys, &budget)
+        .keyed_state_rows(chain.state().view(), &chain.committed(3), &keys, &budget)
         .unwrap();
     wait_for_proof(&dir, &filename(&chain, id, 3)).await;
     advance(&mut chain, &signer, 2_000);
@@ -272,7 +272,7 @@ async fn exports_only_selected_originals_across_live_publication_and_restart() {
     assert!(
         chain
             .state()
-            .keyed_state_rows(&chain.committed(3), &keys, &budget)
+            .keyed_state_rows(chain.state().view(), &chain.committed(3), &keys, &budget)
             .is_err()
     );
     assert_eq!(dir.entries(10).unwrap().len(), 2);

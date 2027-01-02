@@ -46,9 +46,12 @@ pub(super) struct LocalInputs {
     validator_unit: Vec<PathBuf>,
     /// Native public request and seat map produced by prepare-beacon-inputs.
     #[arg(long, value_name = "PATH")]
-    beacon_inputs: PathBuf,
+    beacon_inputs: Option<PathBuf>,
+    /// The four enrolled pq-finality directories, in validator order.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["beacon_inputs", "beacon_validator_unit"])]
+    pq_seat: Vec<PathBuf>,
     /// Four pre-rendered FD200 units using --config-file beacon.toml, in validator order.
-    #[arg(long, value_name = "PATH", num_args = 4)]
+    #[arg(long, value_name = "PATH", num_args = 4, requires = "beacon_inputs")]
     beacon_validator_unit: Vec<PathBuf>,
     /// Independently native-captured capability for the OVH edge owner.
     #[arg(long, value_name = "PATH")]
@@ -226,26 +229,44 @@ fn derive_inventory_from_intent(
     intent: &ResetTopologyIntentV1,
     inputs: &LocalInputs,
 ) -> Result<(InventoryV1, DerivedResetContext)> {
-    if inputs.beacon_validator_unit.len() != 4 {
-        return Err(eyre!("assembly requires four ordered beacon units"));
-    }
     let context = derive_reset_context(intent, &ResetContextInputs::from(inputs))?;
-    let beacon = host::beacon::load_plan(
-        &context.validators,
+    let manifest = inputs.public_inputs.join("genesis.json");
+    let authority = &context.public_inputs.genesis_public_key;
+    let inventory = match (
         &inputs.beacon_inputs,
-        &inputs.public_inputs.join("genesis.json"),
-        &inputs.beacon_validator_unit,
-        &context.public_inputs.genesis_public_key,
-    )?;
-    let mut inventory = context.build_inventory(beacon)?;
-    // Retain the existing signed-genesis/nonce/seat rederivation gate, not merely plan decoding.
-    host::beacon::derive_plan(
-        &mut inventory,
-        &inputs.beacon_inputs,
-        &inputs.public_inputs.join("genesis.json"),
-        &inputs.beacon_validator_unit,
-        &context.public_inputs.genesis_public_key,
-    )?;
+        inputs.beacon_validator_unit.len(),
+        inputs.pq_seat.len(),
+    ) {
+        (Some(path), 4, 0) => {
+            let beacon = host::beacon::load_plan(
+                &context.validators,
+                path,
+                &manifest,
+                &inputs.beacon_validator_unit,
+                authority,
+            )?;
+            let mut inventory = context.build_inventory(Some(beacon), None)?;
+            host::beacon::derive_plan(
+                &mut inventory,
+                path,
+                &manifest,
+                &inputs.beacon_validator_unit,
+                authority,
+            )?;
+            inventory
+        }
+        (None, 0, 4) => {
+            let pq = pq::Plan::load(&inputs.public_inputs, authority, &inputs.pq_seat)?;
+            let inventory = context.build_inventory(None, Some(pq))?;
+            pq::validate_sources(&inventory, &inputs.public_inputs)?;
+            inventory
+        }
+        _ => {
+            return Err(eyre!(
+                "supply either the threshold plan and four final units or four --pq-seat directories"
+            ));
+        }
+    };
     let operator_key =
         host::pin_validator_operator_key(&inputs.validator_operator_key, &inventory)?;
     validate_inventory(&inventory)?;

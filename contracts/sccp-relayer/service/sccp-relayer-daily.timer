@@ -1,0 +1,9 @@
+[Unit]
+Description=Say once a day whether somebody watches the SCCP bridges to TON and Ethereum Sepolia
+
+[Timer]
+# Not made up for after an outage: a missing message is a sign as well, and the look has to run first.
+OnCalendar=*-*-* 09:05
+
+[Install]
+WantedBy=timers.target

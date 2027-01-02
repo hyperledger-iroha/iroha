@@ -4,6 +4,7 @@
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
     ValidationFail,
+    block::consensus::RootFeePolicy,
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     parameter::system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameter},
     runtime::lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1},
@@ -140,7 +141,7 @@ fn check_initial_support(
     let baseline = crate::runtime::founded_selection().unwrap();
     assert_eq!(world.runtime_selection(), &baseline);
     assert_eq!(world.runtime_change_sets().len(), 2);
-    let changes = genesis::reconstruct(network, &recipe()).unwrap();
+    let changes = genesis::reconstruct(network, FoundingRoot::Baseline, &recipe()).unwrap();
     for change in changes {
         let id = change.id().unwrap();
         let stored = world.runtime_change_sets().get(&id).unwrap();
@@ -415,5 +416,290 @@ async fn unsupported_founding_steps_lapse_and_never_select_the_stock_profile() {
                 ChangeSetStatusV1::Lapsed(at)
             },
         );
+    }
+}
+
+fn cars_recipe() -> CustomParameter {
+    genesis::taira_stock_genesis_recipe(
+        [4, 6],
+        [[0x43; 32], [0xac; 32]],
+        genesis::StockFounding {
+            heights: [8, 10, 12],
+            qualifications: [[0x44; 32], [0x45; 32], [0x46; 32]],
+        },
+        14,
+        [0x47; 32],
+    )
+    .unwrap()
+    .0
+}
+
+fn cars_fees() -> RootFeePolicy {
+    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    fees.fee_asset_id = SumeragiNposParameters::default().xor_asset_definition_id;
+    fees.base_fee = iroha_primitives::numeric::Quantity::zero();
+    fees.per_byte_fee = iroha_primitives::numeric::Quantity::zero();
+    iroha_data_model::nexus::stock_race_tariff(fees).unwrap()
+}
+
+#[test]
+fn cars_requires_one_original_marker_before_the_recipe() {
+    let foundation = genesis::taira_foundation().unwrap().parameter.clone();
+    let notice = notice().to_custom_parameter().unwrap();
+    let recipe = cars_recipe();
+    let signer = AccountId::new(key(0x51).public_key().clone());
+    let source = signed(vec![foundation.clone(), notice.clone(), recipe.clone()]);
+    let original = authenticate_genesis_block_intents(&source, &signer).unwrap();
+    let intent = original
+        .transaction_for(&source, 2)
+        .unwrap()
+        .keyed_intent
+        .unwrap();
+    assert_eq!(intent.root, FoundingRoot::TairaCars);
+    let altered = CustomParameter::new(
+        foundation.id().clone(),
+        iroha_primitives::json::Json::new("00".repeat(32)),
+    );
+    let wrong =
+        crate::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+            .unwrap();
+    for (index, assignments) in [
+        (2, vec![wrong, notice.clone(), recipe.clone()]),
+        (2, vec![altered, notice.clone(), recipe.clone()]),
+        (1, vec![notice.clone(), recipe.clone(), foundation.clone()]),
+        (2, vec![foundation.clone(), notice, recipe, foundation]),
+    ] {
+        let other = signed(assignments);
+        let original = authenticate_genesis_block_intents(&other, &signer).unwrap();
+        assert!(original.transaction_for(&other, index).is_err());
+    }
+}
+
+fn cars_config(
+    seats: u8,
+    foundation: CustomParameter,
+    fees: RootFeePolicy,
+    plan: CustomParameter,
+) -> TestChainConfig {
+    let mut config = npos_config();
+    config.genesis_parameters.retain(
+        |parameter| !matches!(parameter, Parameter::Custom(custom) if custom.id() == plan.id()),
+    );
+    let xmss: Vec<_> = (1u8..=seats).map(|byte| [byte; 40]).collect();
+    config.genesis_parameters.extend([
+        Parameter::Custom(fees.into_custom_parameter().unwrap()),
+        Parameter::Custom(foundation),
+        Parameter::Custom(plan),
+        Parameter::Custom(pq_beacon_parameter_v1()),
+        Parameter::Custom(iroha_data_model::sumeragi_finality::xmss_parameter_v1(&xmss).unwrap()),
+    ]);
+    config.validator_keys = Some((0x52..).take(usize::from(seats)).map(key).collect());
+    config
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_cars_pq_genesis_schedules_six_steps_without_counting_any_support() {
+    let foundation = genesis::taira_foundation().unwrap();
+    let fees = cars_fees();
+    let plan = cars_recipe();
+    let config = cars_config(31, foundation.parameter.clone(), fees.clone(), plan.clone());
+    let crypto = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::MlDsa]).unwrap();
+    let prepared = CertifiedTestChain::prepare_with_crypto_policy(config, crypto).unwrap();
+    let _context = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+        prepared.manifest.chain_discriminant(),
+    );
+    let genesis = prepared.genesis.block();
+    let (epoch, _) = crate::sumeragi::epoch::authenticated_genesis(genesis)
+        .unwrap()
+        .into_parts();
+    assert_eq!(epoch.authorization.beacon, BeaconEpochBindingV1::PqV1);
+    let committee: Vec<_> = epoch
+        .committee
+        .iter()
+        .map(|member| member.validator.public_key().clone())
+        .collect();
+    assert_eq!(committee.len(), 31);
+    crate::sumeragi::startup::apply_genesis(
+        &prepared.state,
+        genesis.clone(),
+        &AccountId::new(prepared.genesis.public_key().clone()),
+        ConsensusMode::Npos,
+        None,
+    )
+    .unwrap();
+    let view = prepared.state.view();
+    let world = view.world();
+    assert_eq!(world.runtime_selection(), &foundation.selection);
+    assert!(
+        world
+            .runtime_definitions()
+            .iter()
+            .eq(foundation.definitions.iter())
+    );
+    let actual = world.parameters().root_fees().unwrap();
+    assert_eq!(actual, &fees);
+    iroha_data_model::nexus::check_stock_race_tariff(actual).unwrap();
+    let changes = genesis::reconstruct(epoch.network_id, FoundingRoot::TairaCars, &plan).unwrap();
+    assert!(world.game_sessions().is_empty());
+    assert!(world.replay_game_sessions().is_empty());
+    assert_eq!(world.runtime_change_sets().len(), 6);
+    for change in changes {
+        let id = change.id().unwrap();
+        let record = world.runtime_change_sets().get(&id).unwrap();
+        assert_eq!(record.change_set, change);
+        assert_eq!(record.approved_height, 1);
+        assert_eq!(record.status, ChangeSetStatusV1::Scheduled);
+        assert_eq!(record.notice, notice().activation);
+        assert!(record.attestations.is_empty());
+        assert!(!change_set::ready(
+            record,
+            id,
+            change.effective_height,
+            u64::MAX,
+            &committee
+        ));
+    }
+}
+
+/// Read the entire generated routing and governance policy through the node's
+/// own parser. Do not inherit environment overrides or use any peer credentials.
+fn generated_nexus(path: &std::path::Path) -> iroha_config::parameters::actual::Nexus {
+    use iroha_config::{
+        base::{read::ConfigReader, toml::TomlSource, util::Emitter},
+        parameters::user,
+    };
+    let mut source = TomlSource::from_file(path)
+        .unwrap_or_else(|_| panic!("failed to read rehearsal config {}", path.display()));
+    let mut nexus = source.table_mut().remove("nexus").expect("missing [nexus]");
+    let table = std::mem::take(nexus.as_table_mut().expect("expected [nexus] table"));
+    drop(source);
+    let user = ConfigReader::new()
+        .without_env()
+        .with_toml_source(TomlSource::new(path.to_owned(), table))
+        .read_and_complete::<user::Nexus>()
+        .expect("invalid generated Nexus configuration");
+    let mut errors = Emitter::new();
+    let parsed = user.parse(&mut errors);
+    errors
+        .into_result()
+        .expect("invalid generated Nexus policy");
+    parsed.unwrap()
+}
+
+/// Boot the configured network before signing any support. No selection,
+/// governance module or validator support is injected into the committed world.
+/// The overlay exercises admission and the actual ISI, without a public write.
+fn first_cars_step(nexus: iroha_config::parameters::actual::Nexus, expect_parliament: bool) {
+    use crate::{runtime::attestation, smartcontracts::Execute, tx::AcceptedTransaction};
+    use iroha_data_model::{block::BlockHeader, isi::runtime_upgrade::AttestRuntimeSupportV1};
+    use std::time::Duration;
+
+    let plan = cars_recipe();
+    let mut config = cars_config(
+        4,
+        genesis::taira_foundation().unwrap().parameter.clone(),
+        cars_fees(),
+        plan.clone(),
+    );
+    config.nexus = Some(nexus);
+    let crypto = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::MlDsa]).unwrap();
+    let prepared = CertifiedTestChain::prepare_with_crypto_policy(config, crypto.clone()).unwrap();
+    let _context = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+        prepared.manifest.chain_discriminant(),
+    );
+    let genesis = prepared.genesis.block();
+    crate::sumeragi::startup::apply_genesis(
+        &prepared.state,
+        genesis.clone(),
+        &AccountId::new(prepared.genesis.public_key().clone()),
+        ConsensusMode::Npos,
+        None,
+    )
+    .unwrap();
+    let network = NetworkId::from_genesis_hash(genesis.hash());
+    let steps = genesis::reconstruct(network, FoundingRoot::TairaCars, &plan).unwrap();
+    assert_eq!(steps.len(), 6);
+    let first = steps
+        .iter()
+        .min_by_key(|step| step.effective_height)
+        .unwrap();
+    let id = first.id().unwrap();
+    let carrier = BlockHeader::new(2.try_into().unwrap(), Some(genesis.hash()), None, 2_000, 0);
+    let mut block = prepared.state.block(carrier);
+    let authority = AccountId::new(prepared.clock.public_key().clone());
+    let committee = attestation::support_committee(&block.world, 2).unwrap();
+    assert_eq!(committee.len(), 4);
+    for (i, seat) in prepared.validator_keys.iter().enumerate() {
+        let mut tx = block.transaction();
+        let attestation =
+            attestation::sign_support(&tx.world, &committee, 1, id, seat, [0x75; 32]).unwrap();
+        let instruction = AttestRuntimeSupportV1 { attestation };
+        let mut builder = TransactionBuilder::new(
+            network,
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        );
+        builder.set_creation_time(Duration::from_millis(1_999));
+        let signed = builder
+            .with_instructions([instruction.clone()])
+            .sign(prepared.clock.private_key());
+        let params = tx.world.parameters();
+        AcceptedTransaction::validate_with_now(
+            &signed,
+            &network,
+            params.sumeragi().max_clock_drift(),
+            params.transaction(),
+            &crypto,
+            Duration::from_millis(2_000),
+        )
+        .expect("the signed support transaction passes stateless admission");
+        let verdict = crate::tx::lane_policy_verdict(&signed, &tx);
+        if !expect_parliament {
+            let err = verdict.expect_err("support without a governance module");
+            assert!(err.contains("requires a governance module"), "{err}");
+            assert!(
+                tx.world
+                    .runtime_change_sets
+                    .get(&id)
+                    .unwrap()
+                    .attestations
+                    .is_empty()
+            );
+            continue;
+        }
+        verdict.expect("the generated universal lane admits the signed Cars attestation");
+        instruction.execute(&authority, &mut tx).unwrap();
+        let record = tx.world.runtime_change_sets.get(&id).unwrap();
+        assert_eq!(record.attestations.len(), i + 1);
+        assert_eq!(
+            change_set::ready(record, id, first.effective_height, u64::MAX, &committee),
+            i + 1 == committee.len()
+        );
+        tx.apply();
+    }
+}
+
+/// Point TAIRA_CARS_REHEARSAL_CONFIG_DIR at the directory containing the four
+/// disposable peer*.toml files produced by scripts/taira_deploy_genesis.py.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires four generated Taira rehearsal configs"]
+async fn generated_taira_parliament_admits_first_cars_step() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("TAIRA_CARS_REHEARSAL_CONFIG_DIR")
+            .expect("missing Taira rehearsal config directory"),
+    );
+    for peer in 0..4 {
+        let nexus = generated_nexus(&root.join(format!("peer{peer}.toml")));
+        assert_eq!(
+            nexus.governance.default_module.as_deref(),
+            Some("parliament"),
+            "peer{peer} lacks the founding Parliament binding"
+        );
+        if peer == 0 {
+            let mut missing = nexus.clone();
+            missing.governance.default_module = None;
+            first_cars_step(missing, false);
+        }
+        first_cars_step(nexus, true);
     }
 }

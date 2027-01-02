@@ -225,6 +225,14 @@ pub enum Command {
     /// Seat the SORA Parliament in a freshly generated Kagami Taira network: genesis citizens
     /// and the recommended `[gov]` profile (`specs/sccp.md` §4.14.5).
     SeatParliament(parliament_seating::SeatParliament),
+    /// Prepare all six unsigned Stock transitions on Taira's strict PQ foundation.
+    RacePlan(crate::stock_operator::GenesisPlan),
+    /// Check the proposed Taira fees and Stock wallet bounds offline.
+    CheckRaceFees {
+        /// Exact custom parameters JSON object containing root_fees_v1.
+        #[arg(long)]
+        custom: PathBuf,
+    },
     /// Preflight or execute the strictly authorized compiled public reset.
     #[cfg(unix)]
     PublicReset(crate::taira_public_reset::PublicReset),
@@ -270,6 +278,9 @@ impl Run for Command {
             }
             Self::RamLfeAffine(cmd) => cmd.run(context),
             Self::SeatParliament(cmd) => cmd.run(context),
+            Self::RacePlan(_) | Self::CheckRaceFees { .. } => eyre::bail!(
+                "Taira race commissioning must run before client configuration is loaded"
+            ),
             #[cfg(unix)]
             Self::PublicReset(_) => eyre::bail!(
                 "`taira public-reset` must be dispatched before client configuration is loaded"

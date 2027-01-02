@@ -968,9 +968,32 @@ fn dispatch_call_contract_syscall(
     payload: &Json,
     gas_limit: u64,
 ) -> ContractCallOutcome {
+    dispatch_call_contract_syscall_at_depth(
+        state,
+        outer_authority,
+        caller_contract,
+        nested_contract,
+        entrypoint,
+        payload,
+        gas_limit,
+        0,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn dispatch_call_contract_syscall_at_depth(
+    state: &State,
+    outer_authority: &AccountId,
+    caller_contract: &ContractAddress,
+    nested_contract: &ContractAddress,
+    entrypoint: &str,
+    payload: &Json,
+    gas_limit: u64,
+    depth: usize,
+) -> ContractCallOutcome {
     install_nested_dispatch_fixture(state, outer_authority, caller_contract);
     let view = state.view();
     let mut host = CoreHostImpl::new(outer_authority.clone());
+    host.nested_contract_call_depth = depth;
     host.set_query_state(&view);
     host.set_durable_state_snapshot_from_world(view.world());
     let mut vm = IVM::new(gas_limit.max(1_000_000));
@@ -5578,6 +5601,48 @@ fn dispatched_call_contract_unaffordable_child_leaks_no_output_or_state() {
         vm.remaining_gas() <= 1,
         "only unspent child escrow may be refunded",
     );
+}
+#[test]
+fn dispatched_call_contract_at_the_nesting_limit_charges_within_its_reserve() {
+    let authority: AccountId = fixture_account("alice");
+    let state = contract_test_state(&authority);
+    let [caller_contract, nested_contract] = [0, 1].map(|nonce| {
+        install_contract(
+            &state,
+            &authority,
+            r"
+    seiyaku Probe {
+      kotoage fn main() authorize(anyone) -> int { return 0; }
+    }
+    ",
+            nonce,
+        )
+    });
+    for remaining in [1, ivm::gas::G_CALL_CONTRACT - 1, ivm::gas::G_CALL_CONTRACT] {
+        let (result, vm, durable_state_overlay, _) = dispatch_call_contract_syscall_at_depth(
+            &state,
+            &authority,
+            &caller_contract,
+            &nested_contract,
+            "main",
+            &Json::new(()),
+            typed_dispatch_setup_gas().saturating_add(remaining),
+            MAX_NESTED_CONTRACT_CALL_DEPTH,
+        );
+        if remaining < ivm::gas::G_CALL_CONTRACT {
+            assert!(
+                matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))),
+                "{remaining}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ivm::VMError::Trap(VmTrap::CallDepthExceeded))),
+                "{remaining}: {result:?}"
+            );
+        }
+        assert_eq!(vm.remaining_gas(), 0, "{remaining}");
+        assert!(durable_state_overlay.is_empty(), "{remaining}");
+    }
 }
 #[test]
 fn dispatched_call_contract_child_failure_rolls_back_and_charges_child_gas() {

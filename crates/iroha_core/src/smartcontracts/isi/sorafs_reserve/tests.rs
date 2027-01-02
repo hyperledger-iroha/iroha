@@ -469,6 +469,48 @@ fn duplicate_registration_preserves_funded_reserve_terms_balances_and_journal() 
 }
 
 #[test]
+fn a_private_pool_and_the_reserve_policy_share_no_account() {
+    use crate::smartcontracts::isi::asset::isi::{
+        back_privacy_pool_for_test, ensure_privacy_pool_reserve_available,
+    };
+    let [governance, provider, custody, treasury] =
+        [0x55, 0x56, 0x57, 0x58].map(|seed| account(&keypair(seed)));
+    let configured = || policy(1, None, custody.clone(), treasury.clone(), &governance);
+    for reserve in [&custody, &treasury] {
+        let mut state = state_fixture(&governance, &provider, &custody, &treasury);
+        let error = transact(&mut state, 1, NOW, |transaction| {
+            back_privacy_pool_for_test(
+                transaction,
+                AssetId::of(asset_definition(), reserve.clone()),
+            );
+            SetSorafsReservePolicy::new(configured()).execute(&governance, transaction)
+        })
+        .expect_err("the reserve of a private pool entered the policy");
+        let InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
+            message,
+        )) = &error
+        else {
+            panic!("unexpected refusal: {error:?}")
+        };
+        assert!(message.contains("private pool"), "{message}");
+    }
+    let mut state = state_fixture(&governance, &provider, &custody, &treasury);
+    transact(&mut state, 1, NOW, |transaction| {
+        SetSorafsReservePolicy::new(configured()).execute(&governance, transaction)?;
+        for (account, reason) in [
+            (&custody, "SoraFS"),
+            (&treasury, "account of a committed policy"),
+        ] {
+            let id = AssetId::of(asset_definition(), account.clone());
+            let error = ensure_privacy_pool_reserve_available(transaction, &id)
+                .expect_err("an account of the policy backs a private pool");
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+        }
+        Ok(())
+    })
+    .expect("reserve policy");
+}
+#[test]
 fn reserve_custody_rejects_user_debits_but_allows_exact_approved_withdrawal() {
     let governance = account(&keypair(0x51));
     let provider = account(&keypair(0x52));

@@ -87,15 +87,15 @@ pub fn lost_copy_is_covered(
     Ok(enabled(world)? && recovery::covered(world, pin, lost)?)
 }
 
-/// Apply the early-retirement release quorum up to the inclusive expiry boundary.
+/// Apply the early-retirement release quorum before the paid deadline.
+/// The deadline itself ends the retention under every rule set.
 pub(crate) fn check_location_retirement(
     world: &impl WorldReadOnly,
     location: MusubiArchiveLocationKeyV1,
-    indexed: bool,
     now: u64,
     expires: u64,
 ) -> ResultOf<()> {
-    if indexed && now >= expires {
+    if now >= expires {
         return Ok(());
     }
     super::super::musubi::ensure_locations_may_be_invalidated(&[location], world)

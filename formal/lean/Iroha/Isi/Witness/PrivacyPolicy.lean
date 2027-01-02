@@ -76,7 +76,7 @@ def route : Route :=
 
 def poolState : State :=
   ⟨⟨ctx, policy, storage, fun _ => none, fun _ => none, fun _ => []⟩, budget, route,
-    ⟨none, 0, 0, fun _ => false, 0⟩, fun _ => none, fun _ => [], fun _ => none⟩
+    ⟨none, 0, 0, fun _ => false, 0⟩, fun _ => none, fun _ => [], fun _ => none, fun _ => some false⟩
 
 def poolCrypto : Crypto :=
   ⟨fun _ _ => some 100, fun _ _ => some 7, 3, fun _ => some 8, fun _ => true, fun _ => none, fun _ => none,
@@ -98,6 +98,18 @@ theorem ironwood_pool_succeeds : (Ironwood.run poolCrypto gov bootstrap).succeed
   decide +kernel
 
 witness "iroha.privacy.bootstrap_ironwood_pool.v1" := ironwood_pool_succeeds
+
+/-- An account that something else pays from, an unreadable record and an existing balance each refuse
+both pools. An empty balance row does not. -/
+theorem occupied_reserve_refused :
+    let founds := fun (use : Option Bool) (balance : Option Nat) =>
+      let w := { poolWorld with
+        ledger := { poolWorld.ledger with bal := fun k => if k = bootstrap.reserve then balance else none }
+        fam := { poolState with inUse := fun k => if k = bootstrap.reserve then use else some false } }
+      ((Orchard.run poolCrypto gov bootstrap).succeeds w, (Ironwood.run poolCrypto gov bootstrap).succeeds w)
+    founds (some true) none = (false, false) ∧ founds none none = (false, false) ∧
+      founds (some false) (some 1) = (false, false) ∧ founds (some false) (some 0) = (true, true) := by
+  decide +kernel
 
 end PoolBootstraps
 

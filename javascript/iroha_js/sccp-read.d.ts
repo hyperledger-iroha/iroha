@@ -2,9 +2,11 @@
 export type SccpUnsignedIntegerV1 = number | bigint;
 /** Fixed-size native byte arrays are uppercase hex text without a prefix. */
 export type SccpHexV1 = string;
-export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet" | "ton-testnet" | "ton-testnet-kusd" | "solana-mainnet";
+export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet" | "ton-testnet" | "ton-testnet-kusd"
+  | "solana-testnet" | "ethereum-sepolia";
 export interface SccpExternalNetworkV1 {
-  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet" | "ton_testnet" | "ton_testnet_kusd" | "solana_mainnet";
+  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet" | "ton_testnet" | "ton_testnet_kusd"
+    | "solana_testnet" | "ethereum_sepolia";
   profile: null;
 }
 export interface SccpPublicReadOptionsV1 { signal?: AbortSignal }
@@ -63,6 +65,8 @@ export interface SccpCapabilitiesV1 {
   chain_id: string;
   profiles: Array<{ network: SccpExternalNetworkV1; supported_until_ms: SccpUnsignedIntegerV1 | null }>;
   profiles_policy_hash: SccpHexV1;
+  /** The most one outbound transfer may carry on each route; `null` when the Parliament removed the limit. */
+  outbound_transfer_limits: Array<{ network: SccpExternalNetworkV1; max_amount: string | null }>;
   limits: { recent_messages: number; outbound_page: number; controls_page: number; rotations_page: number };
   path_templates: string[];
 }
@@ -75,13 +79,13 @@ export interface SccpCommitteePinV1 {
 export interface SccpTonCodeRefV1 { hash: SccpHexV1; depth: number }
 export type SccpDeploymentV1 =
   | { family: "evm"; deployment: { address: SccpHexV1; runtime_code_hash: SccpHexV1 } }
-  | { family: "solana"; deployment: { program: SccpHexV1; route: SccpHexV1; program_hash: SccpHexV1 } }
   | { family: "ton"; deployment: {
     master_account: SccpHexV1;
     minter_code: SccpTonCodeRefV1;
     wallet_code: SccpTonCodeRefV1;
     bucket_code: SccpTonCodeRefV1;
-  } };
+  } }
+  | { family: "solana"; deployment: { program: SccpHexV1; program_hash: SccpHexV1; bridge: SccpHexV1 } };
 export interface SccpRouteRevisionV1 {
   revision: number;
   deployment: SccpDeploymentV1;
@@ -101,7 +105,8 @@ export interface SccpRouteRevisionV1 {
 }
 export interface SccpRouteV1 {
   network: SccpExternalNetworkV1;
-  route_id: "taira_eth_xor" | "taira_bsc_xor" | "taira_ton_xor";
+  route_id: "taira_eth_xor" | "taira_bsc_xor" | "taira_ton_xor" | "taira_ton_testnet_xor"
+    | "taira_ton_testnet_kusd" | "taira_solana_testnet_xor" | "taira_eth_sepolia_xor";
   /** Canonical I105 account literal. */
   escrow: string;
   stranded: string;

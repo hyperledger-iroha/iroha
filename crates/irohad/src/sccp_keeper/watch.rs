@@ -28,14 +28,12 @@ use iroha_sccp_rpc::{
         BlockId, BlockTag, DestinationLogDirection, DestinationLogPage, DestinationReceiptCursor,
         EvmCallRequest, EvmLog, MAX_DESTINATION_LOG_BLOCKS, decode_certificate,
     },
-    solana::SolanaClient,
     ton::{AccountId as TonAccount, LiteClientError},
 };
 
-use self::solana::SolanaCursor;
 use super::*;
 
-#[path = "watch_solana.rs"]
+#[path = "watch/solana.rs"]
 mod solana;
 
 const SCAN_PAGE: usize = 64;
@@ -258,7 +256,7 @@ struct Row {
     denials: u8,
     evm: EvmCursor,
     ton: TonCursor,
-    solana: SolanaCursor,
+    solana: solana::Cursor,
 }
 
 /// What held the older scan of a poll whose recent scan completed. The newest blocks decide
@@ -743,13 +741,13 @@ impl Lane {
         network: SccpNetworkV1,
         budget: PollBudget,
     ) -> eyre::Result<Self> {
+        let evm = HttpEndpointKind::evm(network);
         let source = match network {
-            SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => {
-                let kind = if network == SccpNetworkV1::EthereumMainnet {
-                    HttpEndpointKind::EthereumExecution
-                } else {
-                    HttpEndpointKind::Bsc
-                };
+            SccpNetworkV1::EthereumMainnet
+            | SccpNetworkV1::EthereumSepolia
+            | SccpNetworkV1::BscMainnet => {
+                let kind =
+                    evm.ok_or_else(|| eyre::eyre!("the EVM network has no endpoint list"))?;
                 Source::Evm(EvmClient::new(
                     HttpTransport::from_keeper_config(config, kind, seed)?
                         .with_budget(budget.clone()),
@@ -760,8 +758,8 @@ impl Lane {
             | SccpNetworkV1::TonTestnetKusd => Source::Ton(Box::new(
                 LiteClient::from_keeper_config(network, config, seed)?.with_budget(budget.clone()),
             )),
-            SccpNetworkV1::SolanaMainnet => Source::Solana(SolanaClient::new(
-                HttpTransport::from_keeper_config(config, HttpEndpointKind::Solana, seed)?
+            SccpNetworkV1::SolanaTestnet => Source::Solana(SolanaClient::new(
+                HttpTransport::from_keeper_config(config, HttpEndpointKind::SolanaTestnet, seed)?
                     .with_budget(budget.clone()),
             )),
             SccpNetworkV1::SoraTaira => eyre::bail!("Taira is not a destination"),
@@ -805,7 +803,7 @@ impl Lane {
                         denials: 0,
                         evm: EvmCursor::default(),
                         ton: TonCursor::default(),
-                        solana: SolanaCursor::default(),
+                        solana: solana::Cursor::default(),
                     },
                     &self.cursors,
                 )?;
@@ -864,7 +862,8 @@ impl Lane {
                 self.poll_ton(client, deployment.master_account, &mut row, host, control)
             }
             (Source::Solana(client), SccpDeploymentV1::Solana(deployment)) => {
-                self.poll_solana(client, deployment, current, &mut row, host, control)
+                row.solana.retry_deferred(current);
+                self.poll_solana(client, &deployment, &mut row, host, control)
             }
             _ => eyre::bail!("registered deployment family differs"),
         };
@@ -901,13 +900,9 @@ impl Lane {
         host: &NodeHost,
         control: SccpNativeReadControl<'_>,
     ) -> eyre::Result<Held> {
-        let expected_chain = if self.network == SccpNetworkV1::EthereumMainnet {
-            1
-        } else {
-            56
-        };
+        let expected_chain = iroha_sccp::v1::network::evm_chain_id(self.network);
         check(control)?;
-        if client.chain_id()? != expected_chain {
+        if Some(client.chain_id()?) != expected_chain {
             return Err(InvalidWatchData("watch RPC chain id differs").into());
         }
         check(control)?;
@@ -1358,8 +1353,12 @@ mod tests {
             LiteClientConfig::default(),
             FailoverPolicy::default(),
         )));
+        config.endpoints.solana_testnet = ["http://127.0.0.1:1", "http://127.0.0.1:2"]
+            .into_iter()
+            .map(|url| url.parse().unwrap())
+            .collect();
         let solana = Source::Solana(SolanaClient::new(
-            HttpTransport::from_keeper_config(&config, HttpEndpointKind::Bsc, 0).unwrap(),
+            HttpTransport::from_keeper_config(&config, HttpEndpointKind::SolanaTestnet, 0).unwrap(),
         ));
         for source in [evm, ton, solana] {
             let preferred = |source: &Source| match source {
@@ -1452,7 +1451,7 @@ mod tests {
             denials: 0,
             evm: EvmCursor::default(),
             ton: TonCursor::default(),
-            solana: SolanaCursor::default(),
+            solana: solana::Cursor::default(),
         }
     }
 
@@ -2374,7 +2373,7 @@ mod tests {
             denials: 0,
             evm: EvmCursor::default(),
             ton: TonCursor::default(),
-            solana: SolanaCursor::default(),
+            solana: solana::Cursor::default(),
         };
         row.observe_ton(ton_watch::Progress::Checkpoint {
             height: 4,

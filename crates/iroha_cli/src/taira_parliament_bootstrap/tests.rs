@@ -183,6 +183,13 @@ fn the_certificate_requires_all_four_and_the_named_authorization() {
     assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
     other.authorization_digest_hex = iroha_data_model::governance::anonymous_ballot::TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
     assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
+    // The operator rule of a later network holds on the Taira chain only.
+    other.authorization_digest_hex = iroha_data_model::governance::anonymous_ballot::GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
+    other.chain_id = ChainId::from("another-chain");
+    assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
+    other.chain_id = fixture.context.chain_id.clone();
+    let later = prepare(&other, &fixture.roster, fixture.now_ms).expect("a later Taira network");
+    assert_eq!(later.runtime_proposer, other.runtime_proposer);
     // An expired plan never prepares.
     assert!(
         prepare(

@@ -137,6 +137,8 @@ def test_prepared_requires_exact_block_counter_projection(original_g3, before, a
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("recognized", "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1",
      "TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1"),
+    ("recognized", "GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1",
+     "TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1"),
     ("recognized", "self.plan != [0; 32]", "true"),
     ("prepare", "!= Some(*bootstrap)", ".map(|b| b.plan) != Some(bootstrap.plan)"),
     ("prepare", "tx.network_id,", "other_network,"),

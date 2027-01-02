@@ -708,6 +708,8 @@ import Iroha.Isi.Registry.TriggerExecutionDfs
 import Iroha.Isi.Registry.TriggerExecutionRepeat
 import Iroha.Isi.Registry.TriggerExecutionScan
 import Iroha.Isi.Registry.TriggerExecutionState
+import Iroha.Isi.Registry.TriggerGrowth
+import Iroha.Isi.Registry.TriggerPolicy
 import Iroha.Isi.Registry.TriggerRegistration
 import Iroha.Isi.Registry.TriggerRegistrationBody
 import Iroha.Isi.Registry.TriggerRegistrationRights

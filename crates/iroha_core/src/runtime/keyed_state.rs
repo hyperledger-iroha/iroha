@@ -13,7 +13,7 @@ use iroha_data_model::{
 mod carrier_transition;
 pub(crate) mod checked;
 pub(crate) mod genesis;
-pub use genesis::{StockFounding, genesis_recipe, genesis_recipe_with};
+pub use genesis::{StockFounding, genesis_recipe, genesis_recipe_with, taira_stock_genesis_recipe};
 
 /// Validate the separately selected carrier shape using original published plus staged definitions.
 /// The installed native-only transition function below retains its existing schema semantics.
@@ -622,10 +622,12 @@ mod tests {
             );
             drop(view);
             let rows = vec![(String::from("state.transactions.frontier"), vec![])];
-            let answer =
-                chain
-                    .state()
-                    .keyed_state_rows(&tip, &rows, &AllocationBudget::new(1 << 20));
+            let answer = chain.state().keyed_state_rows(
+                chain.state().view(),
+                &tip,
+                &rows,
+                &AllocationBudget::new(1 << 20),
+            );
             if step == 0 {
                 assert!(answer.is_err());
             } else {

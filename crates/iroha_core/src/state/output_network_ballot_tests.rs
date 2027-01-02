@@ -235,6 +235,26 @@ fn a_ballot_needs_a_block_whose_governance_pass_ran_parliaments_items() {
 }
 
 #[test]
+fn application_poll_carrier_cannot_decide_a_parliament_scope() {
+    let fixture = CastingFixtureV1::open();
+    let state = casting_state(&fixture);
+    let source = ballot_carrier(&fixture, fixture.closing_ms() - 5, &[AYE_0]);
+    executed(
+        &state,
+        &source,
+        |block| {
+            assert!(!block.parliament_pass_ran());
+            assert!(!block.application_poll_carrier);
+            block.application_poll_carrier = true;
+        },
+        |block, result| {
+            assert!(matches!(result, Err(ExecutionOutputAttemptError::Owner(_))));
+            assert_eq!(corpus_len(block, &fixture), 0);
+        },
+    );
+}
+
+#[test]
 fn a_board_the_node_cannot_recompute_defers_the_block() {
     let fixture = CastingFixtureV1::open();
     let state = casting_state(&fixture);

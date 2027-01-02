@@ -80,7 +80,11 @@ fn source_network_domain_is_closed_even_in_an_event_filter() {
         assert_eq!(norito::decode_canonical::<Network>(&bytes).unwrap(), target);
         assert_eq!(bytes, norito::encode_canonical(&target).unwrap());
     }
-    for network in [Network::TonTestnetKusd, Network::SolanaMainnet] {
+    for network in [
+        Network::TonTestnetKusd,
+        Network::SolanaTestnet,
+        Network::EthereumSepolia,
+    ] {
         let bytes = norito::encode_canonical(&network).unwrap();
         assert!(norito::decode_canonical::<SccpNetworkV1>(&bytes).is_err());
         let target = TargetFilter::new().for_network(network);

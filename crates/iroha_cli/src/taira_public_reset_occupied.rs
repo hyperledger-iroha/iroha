@@ -80,7 +80,8 @@ pub(super) fn validate_prior_binding(
                     return Err(eyre!("occupied executable has the wrong role basename"));
                 }
                 let service_release = format!("{}/releases/{}", service_root, entry.source_commit);
-                let private_parent = Path::new("/private/runtime/taira-public-reset");
+                let private_parent =
+                    Path::new("/data/taira-kusd/private/runtime/taira-public-reset");
                 let prefix = format!("release-{}-", entry.source_commit);
                 let private_release = root.parent() == Some(private_parent)
                     && root
@@ -119,7 +120,7 @@ pub(super) fn validate_prior_binding(
                 let path = Path::new(&entry.path);
                 if path.file_name() != Some(OsStr::new(basename))
                     || !(path.starts_with(Path::new(&service_root).join("releases"))
-                        || path.starts_with("/private/runtime/taira-public-reset"))
+                        || path.starts_with("/data/taira-kusd/private/runtime/taira-public-reset"))
                 {
                     return Err(eyre!(
                         "occupied genesis role escaped its admitted runtime namespace"
@@ -703,7 +704,7 @@ mod tests {
             .unwrap();
         daemon.source_commit = "5".repeat(40);
         daemon.path = format!(
-            "/private/runtime/taira-public-reset/release-{}-update-0123456789abcdef/bin/iroha3d_taira",
+            "/data/taira-kusd/private/runtime/taira-public-reset/release-{}-update-0123456789abcdef/bin/iroha3d_taira",
             daemon.source_commit
         );
         prior.argv[0] = prior.artifact("iroha3d").unwrap().path.clone();
@@ -719,8 +720,9 @@ mod tests {
             } else {
                 "genesis.sha256"
             };
-            entry.path =
-                format!("/private/runtime/taira-public-reset/continuation/genesis/{basename}");
+            entry.path = format!(
+                "/data/taira-kusd/private/runtime/taira-public-reset/continuation/genesis/{basename}"
+            );
         }
         validator
     }
@@ -989,7 +991,7 @@ mod tests {
                 1 => config.path = format!("{}/config/config.toml", prior.release_root),
                 2 => {
                     config.path =
-                        "/srv/taira/taira-validator-2/releases/foreign/config/beacon.toml".into()
+                        "/data/taira-kusd/srv/taira/taira-validator-2/releases/foreign/config/beacon.toml".into()
                 }
                 3 => {
                     config.path = format!("{}/config/foreign.toml", prior.release_root);
@@ -1094,7 +1096,7 @@ mod tests {
         assert!(!protects_prior_artifact(
             &target,
             Path::new(
-                "/srv/taira/taira-validator-1/releases/ffffffffffffffffffffffffffffffffffffffff"
+                "/data/taira-kusd/srv/taira/taira-validator-1/releases/ffffffffffffffffffffffffffffffffffffffff"
             )
         ));
     }

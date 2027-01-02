@@ -20,7 +20,6 @@ import "@wrappers/SccpConsumedBucket.gen"
 import "@wrappers/SccpTairaXorMinter.gen"
 import "@wrappers/SccpTairaXorWallet.gen"
 import "sccp-test-helpers"
-import "sccp-test-vectors.gen"
 
 fun transfer(
     env: Env,
@@ -234,7 +233,7 @@ get fun `test a transfer to the minter is refused and keeps the tokens`() {
     expect(testing.isDeployed(env.minter.getWalletAddress(env.minter.address))).toBeFalse();
 }
 
-get fun `test jetton content names the token and the network that redeems it`() {
+get fun `test jetton content is on-chain name, symbol and decimals`() {
     val env = setupEnv();
     val data = env.minter.getJettonData();
     val content = data.jettonContent.load();
@@ -242,20 +241,10 @@ get fun `test jetton content names the token and the network that redeems it`() 
         content.contentDict.mustGet("name".sha256()).equalTo("Taira XOR".prefixWith00()),
     ).toBeTrue();
     expect(
-        content.contentDict.mustGet("symbol".sha256()).equalTo("tXOR".prefixWith00()),
+        content.contentDict.mustGet("symbol".sha256()).equalTo("XOR".prefixWith00()),
     ).toBeTrue();
     expect(content.contentDict.mustGet("decimals".sha256()).equalTo("9".prefixWith00())).toBeTrue();
     expect(content.contentDict.exists("uri".sha256())).toBeFalse();
-    // §4.18: the `NetworkId` in the digits of its literal on Taira
-    expect(env.networkId).toEqual(VEC_NETWORK_ID);
-    expect(
-        content
-            .contentDict
-            .mustGet("description".sha256())
-            .equalTo(
-                expectedDescription("Taira test XOR", env.networkId).prefixWith00(),
-            ),
-    ).toBeTrue();
     val alice = testing.treasury("alice").address;
     expect(env.minter.getWalletAddress(alice)).toEqual(
         sccpWalletAddress(alice, env.minter.address, build("SccpTairaXorWallet")),

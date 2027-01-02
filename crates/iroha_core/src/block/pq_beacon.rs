@@ -14,6 +14,7 @@ use iroha_sumeragi::message::BlockHeader as NativeHeader;
 /// Only admission through the native header source can mint this lease.
 pub(crate) struct CheckedControl {
     height: u64,
+    opening: Option<Word>,
     context: iroha_data_model::consensus::GlobalThresholdBeaconPulseContextV1,
     boundary: parking_lot::Mutex<Option<Box<crate::sumeragi::epoch_election::FrozenEpochBoundary>>>,
 }
@@ -22,10 +23,12 @@ impl CheckedControl {
     pub(super) fn new(
         height: u64,
         context: iroha_data_model::consensus::GlobalThresholdBeaconPulseContextV1,
+        draw: Option<OutcomeV1>,
         boundary: Option<crate::sumeragi::epoch_election::FrozenEpochBoundary>,
     ) -> Self {
         Self {
             height,
+            opening: draw.map(|outcome| outcome.pulse()),
             context,
             boundary: parking_lot::Mutex::new(boundary.map(Box::new)),
         }
@@ -37,6 +40,11 @@ impl CheckedControl {
         context: Option<iroha_data_model::consensus::GlobalThresholdBeaconPulseContextV1>,
     ) -> bool {
         self.height == height && Some(self.context) == context
+    }
+
+    /// Available only after the certified freeze and the whole opening were checked.
+    pub(crate) fn opening(&self) -> Option<&Word> {
+        self.opening.as_ref()
     }
 
     pub(crate) fn take_boundary(

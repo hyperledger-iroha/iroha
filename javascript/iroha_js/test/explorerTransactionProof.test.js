@@ -248,6 +248,21 @@ test("Node private proof signs freshly for the configured network and supports p
   }
 });
 
+test("selective proof decoder admits native certificate limits and rejects one byte over", () => {
+  for (const [field, bytes] of [
+    ["consensus_header", 64 * 1024],
+    ["commit_qc", 128 * 1024],
+    ["result_preimage", 512 * 1024],
+  ]) {
+    const value = fixture();
+    value.certificate[field] = Buffer.alloc(bytes, 0xa5).toString("base64");
+    const actual = decodeExplorerTransactionProof(json(value), HASH, NETWORK);
+    assert.equal(actual.certificate[field], value.certificate[field]);
+    value.certificate[field] = Buffer.alloc(bytes + 1).toString("base64");
+    assert.throws(() => decodeExplorerTransactionProof(json(value), HASH, NETWORK), /base64/u);
+  }
+});
+
 test("selective proof decoder rejects duplicate keys, fractional u64, malformed paths and certificates", () => {
   const mutations = [
     ["height mismatch", (value) => { value.block_header.height = 74; }, /height/u],
@@ -260,7 +275,6 @@ test("selective proof decoder rejects duplicate keys, fractional u64, malformed 
     }, /hash literal/u],
     ["wrong base64 padding", (value) => { value.certificate.commit_qc = "BAU"; }, /base64/u],
     ["noncanonical padding bits", (value) => { value.certificate.commit_qc = "BB=="; }, /base64/u],
-    ["oversized QC", (value) => { value.certificate.commit_qc = Buffer.alloc(4097).toString("base64"); }, /base64/u],
     ["whole block leak", (value) => { value.block = { transactions: [] }; }, /exactly/u],
   ];
   for (const [label, mutate, pattern] of mutations) {

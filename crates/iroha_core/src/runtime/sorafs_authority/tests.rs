@@ -216,21 +216,28 @@ fn authority_composition_rejects_foreign_storage_interface_and_service_identity(
 }
 
 #[test]
-fn public_taira_can_adopt_authority_services_without_changing_sccp_capabilities() {
+fn an_sccp_network_can_adopt_authority_services_without_changing_its_capabilities() {
     let catalog = crate::runtime::release_catalog().unwrap();
-    let marker = crate::runtime::catalog::taira_genesis_parameter_v1().unwrap();
+    let marker =
+        crate::runtime::catalog::sccp_testnets_citizen_referenda_genesis_parameter_v1().unwrap();
     let founded = catalog.global_foundation(marker.id()).unwrap();
-    let before = &founded.selection;
-    let change = draft(
-        catalog,
-        before,
-        &founded.definitions,
-        network(),
-        50,
-        [4; 32],
-    )
-    .unwrap();
-    let applied = change.apply(before, &founded.definitions).unwrap();
+    let tokens = catalog
+        .activation(
+            SCCP_TOKEN_REGISTRATION.module,
+            &founded.selection,
+            &founded.definitions,
+            network(),
+            40,
+            [4; 32],
+        )
+        .unwrap()
+        .apply(&founded.selection, &founded.definitions)
+        .unwrap();
+    let before = &tokens.selection;
+    let mut published = founded.definitions.clone();
+    published.extend(tokens.published);
+    let change = draft(catalog, before, &published, network(), 50, [4; 32]).unwrap();
+    let applied = change.apply(before, &published).unwrap();
     let after = &applied.selection;
     assert!(crate::runtime::sorafs_authority_enabled(after).unwrap());
     assert!(crate::runtime::citizen_referenda_enabled(after).unwrap());
@@ -254,7 +261,17 @@ fn public_taira_can_adopt_authority_services_without_changing_sccp_capabilities(
             })
             .collect::<BTreeSet<_>>()
     };
-    assert_eq!(verifiers(before).len(), 2);
+    assert_eq!(
+        verifiers(before),
+        [
+            "iroha.sccp.light_client.ethereum-mainnet.v2",
+            "iroha.sccp.light_client.ethereum-sepolia.v1",
+            "iroha.sccp.light_client.solana-testnet.v1",
+            "iroha.sccp.light_client.ton-testnet.v2",
+        ]
+        .map(str::to_owned)
+        .into()
+    );
     assert_eq!(verifiers(before), verifiers(after));
     for rule in [SCCP_RISK, SCCP_TOKEN_REGISTRATION] {
         for &wire in rule.instructions.iter().chain(rule.rebinds) {
@@ -265,7 +282,6 @@ fn public_taira_can_adopt_authority_services_without_changing_sccp_capabilities(
             );
         }
     }
-    let mut published = founded.definitions.clone();
     published.extend(applied.published);
     after.check_closure(&published).unwrap();
 }

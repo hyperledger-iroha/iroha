@@ -346,6 +346,8 @@ pub struct Kura {
     /// Authenticated native identities of checkpoint heights for off-chain
     /// history reads; node-local and never consensus authority.
     history_checkpoints: history_checkpoints::HistoryCheckpoints,
+    outbound_certificates:
+        std::sync::OnceLock<Arc<crate::sumeragi::finality::outbound::OutboundStoreV1>>,
     /// Retained current-attestation authority over this store's frames; empty
     /// and detached until its node-local producer attaches.
     retained_attestation: crate::sumeragi::finality::RetainedAttestation,
@@ -549,6 +551,19 @@ impl Kura {
     /// Node-local checkpoints that let off-chain history reads start below the tip.
     pub(crate) fn history_checkpoints(&self) -> &history_checkpoints::HistoryCheckpoints {
         &self.history_checkpoints
+    }
+    /// Outbound SCCP certificates of this node's final blocks, once their worker runs.
+    pub(crate) fn outbound_certificates(
+        &self,
+    ) -> Option<&crate::sumeragi::finality::outbound::OutboundStoreV1> {
+        self.outbound_certificates.get().map(AsRef::as_ref)
+    }
+    /// Show readers the certificates that the worker keeps. Only its first call counts.
+    pub(crate) fn attach_outbound_certificates(
+        &self,
+        store: Arc<crate::sumeragi::finality::outbound::OutboundStoreV1>,
+    ) {
+        let _ = self.outbound_certificates.set(store);
     }
     /// Retained authority current attestations may rely on while its producer runs.
     pub(crate) fn retained_attestation(&self) -> &crate::sumeragi::finality::RetainedAttestation {
@@ -1731,6 +1746,7 @@ impl Kura {
             history_checkpoints: history_checkpoints::HistoryCheckpoints::new(
                 config.history_checkpoint_cache_capacity.get(),
             ),
+            outbound_certificates: std::sync::OnceLock::new(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
             block_notify_rx: Mutex::new(Some(block_notify_rx)),
@@ -1968,6 +1984,7 @@ impl Kura {
             parent_frames: Default::default(),
             early_bodies: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::default(),
+            outbound_certificates: std::sync::OnceLock::new(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
             block_notify_rx: Mutex::new(Some(block_notify_rx)),

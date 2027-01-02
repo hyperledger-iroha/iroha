@@ -69,7 +69,8 @@ pub struct SccpSourceLocatorV1 {
     pub source_height: u64,
     /// Source block hash.
     pub block_hash: [u8; 32],
-    /// Index of the transaction or log carrying the event within the block.
+    /// Index of the transaction or log carrying the event within the block (Solana: of the first
+    /// shred of its entry batch).
     pub index_in_block: u32,
 }
 

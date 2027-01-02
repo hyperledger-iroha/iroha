@@ -31,9 +31,11 @@
 //! slots, needs `next_keys` for a key-changing rotation and voids a frozen range inside one
 //! bucket. The flavour is bound to the profile ([`DeploymentV1::network`]), which fixes the
 //! lane, the payload domain and the recipient codec: an EVM destination is deployed on
-//! Ethereum or BSC and a TON destination on TON ([`DeploymentError::Flavor`] otherwise). A
+//! Ethereum, Sepolia or BSC and a TON destination on TON ([`DeploymentError::Flavor`] otherwise). A
 //! real contract computes its lane and its destination word from its own chain and address,
-//! so a row of any other pair could not be replayed against it.
+//! so a row of any other pair could not be replayed against it. The Solana program is not
+//! modelled here: its own tests replay it against the independent Python reference
+//! (`contracts/solana/sccp`), and [`Destination::new`] refuses its profile.
 //!
 //! **Check order** (§5.1.2 "Check order and errors", §5.1.3). `submitCheckpoints` checks
 //! `TooManyCertificates`, an empty batch (`NothingToDo`), `Live`, then each certificate. An
@@ -893,15 +895,16 @@ impl Destination {
     /// [`DeploymentError::ZeroRevision`], [`DeploymentError::ZeroSupplyCap`],
     /// [`DeploymentError::Pin`], and for a TON deployment [`DeploymentError::TonKeys`].
     pub fn new(deployment: DeploymentV1) -> Result<Self, DeploymentError> {
-        // The flavour of each profile: the EVM constructor takes `networkTag` 0x41 or 0x42
+        // The flavour of each profile: the EVM constructor takes `networkTag` 0x41, 0x42 or 0x48
         // only (§5.2.1), and a TON minter binds its profile tag, which fixes `GLOBALID` (§5.3.1).
         let flavor_of_profile = match deployment.network {
-            SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => DestinationFlavor::Evm,
+            SccpNetworkV1::EthereumMainnet
+            | SccpNetworkV1::BscMainnet
+            | SccpNetworkV1::EthereumSepolia => DestinationFlavor::Evm,
             SccpNetworkV1::TonMainnet
             | SccpNetworkV1::TonTestnet
             | SccpNetworkV1::TonTestnetKusd => DestinationFlavor::Ton,
-            // The model of Solana's program is `scripts/sccp_reference/solana.py`.
-            SccpNetworkV1::SolanaMainnet | SccpNetworkV1::SoraTaira => {
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::SolanaTestnet => {
                 return Err(DeploymentError::Network);
             }
         };
@@ -5684,6 +5687,8 @@ mod tests {
                 "ton-mainnet" => SccpNetworkV1::TonMainnet,
                 "ton-testnet" => SccpNetworkV1::TonTestnet,
                 "ton-testnet-kusd" => SccpNetworkV1::TonTestnetKusd,
+                "solana-testnet" => SccpNetworkV1::SolanaTestnet,
+                "ethereum-sepolia" => SccpNetworkV1::EthereumSepolia,
                 other => panic!("unknown profile `{other}`"),
             },
             destination_word: word(value, "destination_word"),

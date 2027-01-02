@@ -68,7 +68,7 @@ def trigRow : Row :=
 
 open Repetitions in
 def trigState : State :=
-  ⟨5, [1], [], fun id => if id = 4 then some trigRow else none, fun _ => none, fun _ => none,
+  ⟨5, [1], .absent, [], fun id => if id = 4 then some trigRow else none, fun _ => none, fun _ => none,
    fun _ => false, fun _ => none, fun _ _ => false, fun _ => none, 0, fun _ => none, fun _ => none,
    false, none, 0, fun _ => none, fun _ _ => none, fun _ => false⟩
 
@@ -79,6 +79,15 @@ theorem trigger_mint_succeeds : (Repetitions.Mint.exec alice 4 2).succeeds trigW
 
 theorem trigger_burn_succeeds : (Repetitions.Burn.exec alice 4 1).succeeds trigWorld = true := by
   decide +kernel
+
+/-- The owner mints repeats at height five only if a committed list names them. Burning stays open. -/
+theorem trigger_repeats_list :
+    let mints := fun (p : Registry.TriggerPolicy.Registrars) =>
+      (Repetitions.Mint.exec alice 4 2).succeeds ⟨ledger0, emptyAuthz, {trigState with registrars := p}⟩
+    let burns := fun (p : Registry.TriggerPolicy.Registrars) =>
+      (Repetitions.Burn.exec alice 4 1).succeeds ⟨ledger0, emptyAuthz, {trigState with registrars := p}⟩
+    mints (.listed [alice]) = true ∧ mints (.listed []) = false ∧ mints .unreadable = false ∧
+    burns (.listed []) = true := by decide +kernel
 
 witness "iroha.mint" / "TriggerRepetitions" := trigger_mint_succeeds
 witness "iroha.burn" / "TriggerRepetitions" := trigger_burn_succeeds

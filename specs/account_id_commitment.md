@@ -5,9 +5,8 @@ implementation and its generated artifacts require joint qualification before
 use on a network. Taira retains its ledger. Confirmed incompatibility
 stops its deployment, and only a separately authorized genesis that preserves
 the complete current State may start a new network. The owner approved one
-exception, which
-[replaces a single named network](../docs/source/taira_release.md#replace-the-one-approved-network)
-without its State (section 9.2). Minamoto's
+exception without its State for a single named network (section 9.2). The
+deployment command of this release refuses it. Minamoto's
 one-time adoption import (section 9.3) was deleted. Section 11 records the
 remaining decisions and the rulings used for this candidate.
 

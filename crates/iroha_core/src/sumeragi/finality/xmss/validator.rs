@@ -13,7 +13,10 @@ use iroha_data_model::{
     sumeragi_finality::{GenesisXmssRosterV1, VerifiedSumeragiBlock},
 };
 use iroha_fs::{PrivateDirectory, PublishMode};
-use iroha_sumeragi::message::{Qc, VoteKind};
+use iroha_sumeragi::{
+    message::{BlockHeader, Qc, VoteKind},
+    preimage::vote_preimage,
+};
 use zeroize::Zeroizing;
 
 pub(super) mod collection;
@@ -242,7 +245,7 @@ impl ValidatorV1 {
             return Err(invalid());
         }
         let batch = prepare(roster, chain, std::slice::from_ref(tip))?;
-        // Peers can retain different valid exact quorums for the same vote.
+        // Peers can retain different valid certificates of the same decision.
         // All registered seats may attest the locally finalized message. The
         // receiver still proves only the seats of its verified CommitQC.
         let (_, index, message) = batch.attestations().next().ok_or_else(invalid)?;
@@ -342,16 +345,22 @@ fn prepare(
     Ok(batch)
 }
 
+// The canonical Commit vote of this decision and the seats of the local certificate.
+// Its view is the view of the block header. The block hash fixes that view, so every
+// node signs one message. The view of a certificate belongs to the node that keeps it.
 fn commit(tip: &VerifiedSumeragiBlock, seats: usize) -> io::Result<([u8; 165], u32)> {
-    let bytes = tip
-        .block()
-        .commit_certificate()
-        .ok_or_else(invalid)?
-        .commit_qc();
+    let certificate = tip.block().commit_certificate().ok_or_else(invalid)?;
+    let bytes = certificate.consensus_header();
+    let native: BlockHeader =
+        norito::decode_canonical_for_admission(bytes, norito::canonical_decode_limits(bytes.len()))
+            .map_err(|_| invalid())?;
+    let bytes = certificate.commit_qc();
     let qc: Qc =
         norito::decode_canonical_for_admission(bytes, norito::canonical_decode_limits(bytes.len()))
             .map_err(|_| invalid())?;
-    if qc.kind != VoteKind::Commit
+    let view = tip.header().view_change_index();
+    if native.origin_view != view
+        || qc.kind != VoteKind::Commit
         || qc.height != tip.height()
         || qc.block_hash != tip.core_hash()
         || qc.result != tip.result()
@@ -360,7 +369,16 @@ fn commit(tip: &VerifiedSumeragiBlock, seats: usize) -> io::Result<([u8; 165], u
         return Err(invalid());
     }
     let mask = qc.signers.ones().fold(0u32, |m, i| m | (1u32 << i));
-    Ok((qc.preimage().try_into().map_err(|_| invalid())?, mask))
+    let vote = vote_preimage(
+        VoteKind::Commit,
+        &qc.instance,
+        &qc.epoch,
+        qc.height,
+        view,
+        &qc.block_hash,
+        &qc.result,
+    );
+    Ok((vote.try_into().map_err(|_| invalid())?, mask))
 }
 
 /// Verify every share against the native history, prove the exact statement and

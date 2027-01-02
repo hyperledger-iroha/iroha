@@ -45,6 +45,7 @@ const CONFIG_INFO: u32 = 0xae7b_272f;
 const TRANSACTION_INFO: u32 = 0x0ede_ed47;
 const BLOCK_DATA: u32 = 0xa574_ed6c;
 const SHARD_BLOCK_PROOF: u32 = 0x1d62_a07a;
+const BLOCK_HEADER: u32 = 0x752d_8219;
 const BOOL_TRUE: u32 = 0x9972_75b5;
 const BOOL_FALSE: u32 = 0xbc79_9737;
 
@@ -323,6 +324,20 @@ pub fn shard_block_proof() -> CapturedShardProofV1 {
         .collect();
     reader.finish();
     CapturedShardProofV1 { masterchain, links }
+}
+
+/// The recorded `getBlockHeader` answer for `B` (mode 0: header only, `state_update`, value
+/// flow and extra pruned): the block id, the mode and the header proof exactly as served.
+#[must_use]
+pub fn block_header_raw() -> (TonBlockIdExtV1, u32, Vec<u8>) {
+    check_recording();
+    let raw = answer("get_block_header");
+    let mut reader = TlReader::new(&raw, BLOCK_HEADER);
+    let block = reader.block();
+    let mode = reader.u32();
+    let proof = reader.bytes();
+    reader.finish();
+    (block, mode, proof)
 }
 
 /// The recorded full block `B` (`getBlock`) exactly as served: an indexed `BoC` with CRC and

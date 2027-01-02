@@ -8,14 +8,15 @@ use iroha_data_model::{
         Parameter, SumeragiParameter,
         system::{SumeragiConsensusMode, SumeragiNposParameters},
     },
+    prelude::InstructionBox,
     sccp::params::{SCCP_MIN_EPOCH_MS_V1, SccpParametersV1},
 };
 use iroha_genesis::RawGenesisTransaction;
 use rand::{TryRng as _, rngs::SysRng};
 use std::{num::NonZeroU64, path::Path};
 
-/// Genesis-pinned liability coverage: fourteen-day validity plus seven-day evidence grace.
-pub const UNBONDING_DELAY_MS: u64 = 1_814_400_000;
+/// Genesis-pinned liability coverage: thirty-day validity plus seven-day evidence grace.
+pub const UNBONDING_DELAY_MS: u64 = 3_196_800_000;
 /// The SCCP profile permits slashing the entire proven liable stake.
 pub const MAX_SLASH_BPS: u16 = 10_000;
 
@@ -23,9 +24,11 @@ const NONCE_MARKER: &[u8] = b"sccp-reset-v1\n";
 
 /// Whether the manifest explicitly installs SCCP in its original genesis execution.
 pub fn is_enabled(manifest: &RawGenesisTransaction) -> bool {
-    manifest
-        .instructions()
-        .any(|instruction| instruction.as_any().is::<InitializeSccpV1>())
+    manifest.instructions().any(initializes)
+}
+
+pub(super) fn initializes(instruction: &InstructionBox) -> bool {
+    instruction.as_any().is::<InitializeSccpV1>()
 }
 
 /// Install the SCCP parameters and escrows, with no routes or substitute governance.
@@ -44,7 +47,7 @@ pub fn append_profile(
     with_profile_timing(manifest)?
         .next_transaction()
         .append_instruction(InitializeSccpV1 {
-            parameters: SccpParametersV1::taira_default(),
+            parameters: SccpParametersV1::taira_genesis(),
             reset_nonce,
         })
         .build_raw()?
@@ -266,6 +269,22 @@ mod tests {
     }
 
     #[test]
+    fn unbonding_delay_is_exactly_the_liability_window_of_the_signed_parameters() {
+        let parameters = SccpParametersV1::taira_genesis();
+        assert_eq!(
+            UNBONDING_DELAY_MS,
+            parameters.committee_validity_ms + parameters.forgery_evidence_grace_ms
+        );
+        let profiled = append_profile(manifest(1_000), [5; 32]).unwrap();
+        let signed: Vec<_> = profiled
+            .instructions()
+            .filter_map(|instruction| instruction.as_any().downcast_ref::<InitializeSccpV1>())
+            .map(|initialize| initialize.parameters)
+            .collect();
+        assert_eq!(signed, [parameters]);
+    }
+
+    #[test]
     fn sccp_requires_signed_liability_bounds_and_preserves_the_original_policy() {
         use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
         let _caller = ChainDiscriminantGuard::enter(753);
@@ -331,7 +350,7 @@ mod tests {
                 .as_any()
                 .downcast_ref::<InitializeSccpV1>()
                 .unwrap();
-            assert_eq!(init.parameters, SccpParametersV1::taira_default());
+            assert_eq!(init.parameters, SccpParametersV1::taira_genesis());
             assert_eq!(init.reset_nonce, [1; 32]);
             assert!(append_profile(profile, [2; 32]).is_err());
         }
@@ -413,7 +432,7 @@ mod tests {
                 index,
                 vec![vec![
                     InitializeSccpV1 {
-                        parameters: SccpParametersV1::taira_default(),
+                        parameters: SccpParametersV1::taira_genesis(),
                         reset_nonce: [1; 32],
                     }
                     .into(),

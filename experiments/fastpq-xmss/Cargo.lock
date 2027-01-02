@@ -915,6 +915,7 @@ dependencies = [
  "fiat_shamir_prover",
  "iroha_measurement",
  "iroha_sumeragi",
+ "keccak_gkr",
  "lean_xmss",
  "parallel",
  "pcs",

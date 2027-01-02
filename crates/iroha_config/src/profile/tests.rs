@@ -536,6 +536,17 @@ fn qual_overrides_only_cadence_epoch_snapshot_and_storage_budget() {
         "nexus.storage.local_budget_bytes",
         toml::Value::Integer(512 * 1024 * 1024),
     );
+    for (weight, bps) in [
+        ("kura_blocks_bps", 2_500),
+        ("wsv_snapshots_bps", 1_250),
+        ("sorafs_bps", 6_250),
+    ] {
+        set(
+            &mut expected_policy,
+            &format!("nexus.storage.disk_budget_weights.{weight}"),
+            toml::Value::Integer(bps),
+        );
+    }
     assert_eq!(qual.policy(), &expected_policy);
 }
 
@@ -659,9 +670,11 @@ fn digests_are_pinned() {
     // The Soracloud host egress policy is absent too: a service manifest and its prepaid
     // lease decide what a guest may send.
     // `kura.resident_block_bytes` is set because the default does not suit a 4 GiB service.
+    // The storage budget and its split are policy inputs: new Taira validators start
+    // with 20 GiB, 8500/250/1250 basis points.
     assert_eq!(
         profile.policy_digest().unwrap().to_string(),
-        "5bc873f24f2fb84b41aa0fd87db2771c1e515002bfba103c46394124a2022609"
+        "74922684eaf967c0473f1b6b386c8f6a43c1301d3fade560036fa55a1004b003"
     );
 }
 

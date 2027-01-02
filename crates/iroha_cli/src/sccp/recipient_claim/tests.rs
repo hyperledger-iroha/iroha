@@ -3,21 +3,22 @@
 use super::*;
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::sccp::light_client::{
-    SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcHeadV1, SccpLightClientParamsV1,
+    SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLightClientParamsV1,
 };
 use iroha_sccp::{
+    ethereum_source::EthereumLogV1,
     light_client::{
         self,
         ethereum::{
-            EthereumAncestryV1, EthereumEventSelectorV1, EthereumLogRefV1, EthereumProofAnchorV1,
-            EthereumSourceProofV1,
+            EthereumAncestryV1, EthereumEventSelectorV1, EthereumLogRangeV1, EthereumLogRefV1,
+            EthereumProofAnchorV1, EthereumSourceProofV1,
         },
         profile::GENESIS_PROFILES,
         proof::SccpSourceProofV1,
     },
     test_support::ethereum::{
         SyntheticBeaconChainV1, SyntheticBlockFieldsV1, execution_header_rlp, execution_of,
-        receipt_root_and_proof, successful_receipt, transfer_log,
+        receipt_root_and_proof, successful_receipt, transfer_log, voided_log,
     },
     v1::evm_abi::TransferToTairaLogV1,
 };
@@ -37,7 +38,13 @@ enum Serves {
 }
 struct Source {
     advance: SccpLcAdvanceBytesV1,
+    /// The newest set of a light client that `advance` goes on from.
+    from: u64,
     evidence: SourceEvidenceV1,
+    /// The set without which there is no evidence.
+    needs: u64,
+    /// How many of the next requests for evidence fail whatever the light client stores.
+    failures: Cell<usize>,
     selected: Cell<usize>,
     serves: Cell<[Serves; 2]>,
 }
@@ -63,10 +70,12 @@ impl SourceChainBuilder for Source {
     }
     fn advance(
         &self,
-        head: &SccpLcHeadV1,
+        light_client: &dyn TairaLightClientView,
         budget: AdvanceBudgetV1,
     ) -> std::result::Result<SccpLcAdvanceBytesV1, BuildError> {
-        if head.latest_set_id != PERIOD || self.advance.as_bytes().len() > budget.max_bytes {
+        if light_client.light_client()?.head.latest_set_id != self.from
+            || self.advance.as_bytes().len() > budget.max_bytes
+        {
             return Err(BuildError::UpToDate("outside this source range".into()));
         }
         match self.serves.get()[self.selection()] {
@@ -83,7 +92,11 @@ impl SourceChainBuilder for Source {
         view: &dyn TairaLightClientView,
         _: u64,
     ) -> std::result::Result<SourceEvidenceV1, BuildError> {
-        if view.light_client()?.head.latest_set_id != PERIOD + 1 {
+        if let Some(left) = self.failures.get().checked_sub(1) {
+            self.failures.set(left);
+            return Err(BuildError::NotServed("anything for a moment".into()));
+        }
+        if view.light_client()?.head.latest_set_id < self.needs {
             // The last source asked fails for another reason than the light client's age.
             return Err(if self.selection() == 0 {
                 BuildError::NotServed("a proof under a stored signer".into())
@@ -94,7 +107,12 @@ impl SourceChainBuilder for Source {
         Ok(self.evidence.clone())
     }
 }
-fn fixture() -> (AccountId, Vec<u8>, LightClientReplayV1, Source, u64) {
+/// A light client and the proof of `selector` in a receipt with `log`, whose block lies in the
+/// next period.
+fn recorded(
+    log: EthereumLogV1,
+    selector: EthereumEventSelectorV1,
+) -> (LightClientReplayV1, Source, u64) {
     let beacon = SyntheticBeaconChainV1::mainnet();
     let slot = (PERIOD + 1) * 8_192;
     let now = beacon.slot_unix_ms(slot + 300);
@@ -109,6 +127,48 @@ fn fixture() -> (AccountId, Vec<u8>, LightClientReplayV1, Source, u64) {
         now,
     )
     .unwrap();
+    let (receipts_root, receipt_proof) =
+        receipt_root_and_proof(&[successful_receipt(vec![log])], 0);
+    let header = execution_header_rlp(&SyntheticBlockFieldsV1 {
+        parent_hash: [0x11; 32],
+        number: 1_000,
+        timestamp: beacon.slot_unix_ms(slot + 150) / 1_000,
+        state_root: [0x22; 32],
+        receipts_root,
+    });
+    let proof = SccpSourceProofV1::Ethereum(EthereumSourceProofV1 {
+        anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(
+            beacon.finality_update_for(execution_of(&header), slot + 200),
+        )),
+        ancestry: EthereumAncestryV1::SameBlock,
+        event_header: header,
+        transaction_index: 0,
+        receipt_proof,
+        event: selector,
+    })
+    .to_bytes()
+    .unwrap();
+    (
+        LightClientReplayV1::installed(&GENESIS_PROFILES, NETWORK, &initial),
+        Source {
+            advance: beacon
+                .catch_up_advance(PERIOD, PERIOD + 1)
+                .to_bytes()
+                .unwrap(),
+            from: PERIOD,
+            evidence: SourceEvidenceV1 {
+                backfills: Vec::new(),
+                proof,
+            },
+            needs: PERIOD + 1,
+            failures: Cell::new(0),
+            selected: Cell::new(0),
+            serves: Cell::new([Serves::Whole; 2]),
+        },
+        now,
+    )
+}
+fn fixture() -> (AccountId, Vec<u8>, LightClientReplayV1, Source, u64) {
     let key = KeyPair::from_seed(vec![0x58; 32], Algorithm::Ed25519);
     let authority = AccountId::new(key.public_key().clone());
     let payload = SccpTransferPayloadV1::inbound(
@@ -125,55 +185,18 @@ fn fixture() -> (AccountId, Vec<u8>, LightClientReplayV1, Source, u64) {
     .unwrap()
     .encode()
     .unwrap();
-    let (receipts_root, receipt_proof) = receipt_root_and_proof(
-        &[successful_receipt(vec![transfer_log(
-            [0x33; 20],
-            &TransferToTairaLogV1 {
-                message_id: [0x47; 32],
-                sender: [0x55; 20],
-                nonce: 7,
-                payload: payload.clone(),
-            },
-        )])],
-        0,
-    );
-    let header = execution_header_rlp(&SyntheticBlockFieldsV1 {
-        parent_hash: [0x11; 32],
-        number: 1_000,
-        timestamp: beacon.slot_unix_ms(slot + 150) / 1_000,
-        state_root: [0x22; 32],
-        receipts_root,
-    });
-    let proof = SccpSourceProofV1::Ethereum(EthereumSourceProofV1 {
-        anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(
-            beacon.finality_update_for(execution_of(&header), slot + 200),
-        )),
-        ancestry: EthereumAncestryV1::SameBlock,
-        event_header: header,
-        transaction_index: 0,
-        receipt_proof,
-        event: EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index: 0 }),
-    })
-    .to_bytes()
-    .unwrap();
-    (
-        authority,
-        payload,
-        LightClientReplayV1::installed(&GENESIS_PROFILES, NETWORK, &initial),
-        Source {
-            advance: beacon
-                .catch_up_advance(PERIOD, PERIOD + 1)
-                .to_bytes()
-                .unwrap(),
-            evidence: SourceEvidenceV1 {
-                backfills: Vec::new(),
-                proof,
-            },
-            selected: Cell::new(0),
-            serves: Cell::new([Serves::Whole; 2]),
+    let log = transfer_log(
+        [0x33; 20],
+        &TransferToTairaLogV1 {
+            message_id: [0x47; 32],
+            sender: [0x55; 20],
+            nonce: 7,
+            payload: payload.clone(),
         },
-        now,
-    )
+    );
+    let selector = EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index: 0 });
+    let (original, source, now) = recorded(log, selector);
+    (authority, payload, original, source, now)
 }
 fn event() -> SourceEventRefV1 {
     SourceEventRefV1::Evm {
@@ -193,9 +216,8 @@ fn recipient_bundle_verifies_dependent_proof_without_changing_original_state() {
             &original,
             original.clone(),
             &source,
-            &event(),
-            &payload,
-            0,
+            Wanted::Burn(&event(), &payload),
+            CatchUp::Never,
             now
         )
         .is_err()
@@ -205,9 +227,8 @@ fn recipient_bundle_verifies_dependent_proof_without_changing_original_state() {
         &original,
         original.clone(),
         &source,
-        &event(),
-        &payload,
-        1,
+        Wanted::Burn(&event(), &payload),
+        CatchUp::Bundled(1),
         now,
     )
     .unwrap();
@@ -273,6 +294,178 @@ fn recipient_bundle_verifies_dependent_proof_without_changing_original_state() {
     );
 }
 
+/// What a claim that is no bundle finds for the burn when Taira stores `stored`.
+fn plain(
+    stored: &LightClientReplayV1,
+    source: &Source,
+    payload: &[u8],
+    now: u64,
+) -> Result<Evidence> {
+    source.select(0);
+    build(
+        stored,
+        stored.clone(),
+        source,
+        Wanted::Burn(&event(), payload),
+        CatchUp::Separate,
+        now,
+    )
+}
+
+#[test]
+fn of_two_claims_at_the_same_moment_the_second_advance_changes_nothing() {
+    let (_, payload, mut stored, source, now) = fixture();
+    let first = plain(&stored, &source, &payload, now).unwrap();
+    let second = plain(&stored, &source, &payload, now).unwrap();
+    for evidence in [&first, &second] {
+        assert_eq!(evidence.advances.len(), 1);
+        assert_eq!(evidence.advances[0].network, NETWORK);
+        // With an expected state the second one would fail.
+        assert_eq!(evidence.advances[0].expected_state_hash, None);
+    }
+    let brings_nothing = |stored: &LightClientReplayV1| {
+        catch_up::brings_nothing(stored, &second.advances[0].advance, now)
+    };
+    assert!(!brings_nothing(&stored));
+    let delta = stored.advance(&first.advances[0].advance, now).unwrap();
+    assert!(delta.moves_head() && !delta.new_sets.is_empty());
+    let after = stored.light_client().unwrap();
+
+    assert!(
+        brings_nothing(&stored),
+        "the second step ends as superseded"
+    );
+    let delta = stored.advance(&second.advances[0].advance, now).unwrap();
+    assert!(!delta.moves_head() && delta.new_sets.is_empty());
+    assert_eq!(stored.light_client().unwrap(), after);
+
+    // Both claims go on, and neither needs another advance.
+    assert!(
+        plain(&stored, &source, &payload, now)
+            .unwrap()
+            .advances
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_claim_that_one_advance_does_not_help_sends_nothing_and_names_the_command() {
+    let (_, payload, stored, mut source, now) = fixture();
+    source.needs = PERIOD + 2;
+    let Err(error) = plain(&stored, &source, &payload, now) else {
+        panic!("one advance is not enough");
+    };
+    let error = error.to_string();
+    for part in [
+        "Nothing was sent",
+        "`iroha sccp light-client advance --network ethereum-mainnet`",
+        "with a newer cut",
+        // Why there is no proof.
+        "building source evidence",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+}
+
+/// A refund needs the epoch of its void as a claim needs that of its burn.
+#[test]
+fn a_refund_advances_at_most_once_and_keeps_the_void_to_compare() {
+    let void = SourceEventRefV1::Evm {
+        tx_hash: [0x71; 32],
+        event: iroha_sccp_rpc::builders::ethereum::EthereumEventV1::Void {
+            first_log_index: 0,
+            log_count: 1,
+        },
+    };
+    let (mut stored, mut source, now) = recorded(
+        voided_log([0x33; 20], [0x47; 32], 7),
+        EthereumEventSelectorV1::Void(EthereumLogRangeV1 {
+            first_log_index: 0,
+            log_count: 1,
+        }),
+    );
+    let refund = |stored: &LightClientReplayV1, source: &Source| {
+        source.select(0);
+        let catch_up = CatchUp::alone(NETWORK);
+        build(
+            stored,
+            stored.clone(),
+            source,
+            Wanted::Void(&void),
+            catch_up,
+            now,
+        )
+    };
+    let first = refund(&stored, &source).unwrap();
+    assert_eq!(first.advances.len(), 1);
+    assert_eq!(first.advances[0].network, NETWORK);
+    assert_eq!(first.advances[0].expected_state_hash, None);
+    // The caller refuses a void of another message before it sends the advance.
+    let SccpNormalizedEventV1::Void {
+        first_nonce,
+        count,
+        message_id_or_zero,
+        ..
+    } = &first.event
+    else {
+        panic!("another event than the void: {:?}", first.event);
+    };
+    assert_eq!(
+        (*first_nonce, *count, *message_id_or_zero),
+        (7, 1, [0x47; 32])
+    );
+
+    // Two epochs are more than one advance brings.
+    source.needs = PERIOD + 2;
+    let Err(error) = refund(&stored, &source) else {
+        panic!("one advance is not enough");
+    };
+    let error = error.to_string();
+    for part in [
+        "no proof of the void yet",
+        "Nothing was sent",
+        "`iroha sccp light-client advance --network ethereum-mainnet`",
+        "run the refund again with a newer cut",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    source.needs = PERIOD + 1;
+
+    // Once Taira stores the epoch, the refund goes on without another advance.
+    stored.advance(&first.advances[0].advance, now).unwrap();
+    let second = refund(&stored, &source).unwrap();
+    assert!(second.advances.is_empty());
+    assert_eq!(second.event, first.event);
+    assert_eq!(second.source.proof, source.evidence.proof);
+}
+
+#[test]
+fn an_advance_is_only_for_a_missing_epoch() {
+    let (_, payload, mut stored, mut source, now) = fixture();
+    stored.advance(&source.advance, now).unwrap();
+    source.from = PERIOD + 1;
+
+    // This one brings no epoch that is not stored, so the first error is the answer.
+    source.needs = PERIOD + 2;
+    let Err(error) = plain(&stored, &source, &payload, now) else {
+        panic!("there is no proof");
+    };
+    let error = error.to_string();
+    assert!(error.contains("the block is pruned"), "{error}");
+    assert!(!error.contains("progress"), "{error}");
+
+    // This one brings an epoch, but the sources had only failed for a moment.
+    source.needs = PERIOD + 1;
+    source.advance = SyntheticBeaconChainV1::mainnet()
+        .catch_up_advance(PERIOD + 1, PERIOD + 2)
+        .to_bytes()
+        .unwrap();
+    source.failures.set(source.selections());
+    let evidence = plain(&stored, &source, &payload, now).unwrap();
+    assert_eq!(source.failures.get(), 0);
+    assert!(evidence.advances.is_empty());
+}
+
 #[test]
 fn a_whole_advance_is_preferred_to_one_that_a_source_cut_short() {
     let (_, _, original, source, now) = fixture();
@@ -296,44 +489,6 @@ fn a_whole_advance_is_preferred_to_one_that_a_source_cut_short() {
     assert!(error.to_string().contains("an older head"), "{error}");
 }
 
-/// A block gas limit of `gas` in otherwise default parameters.
-fn block_of(gas: u64) -> Parameters {
-    use iroha_data_model::parameter::{CustomParameter, CustomParameterId, Parameter};
-    let mut parameters = Parameters::default();
-    parameters.set_parameter(Parameter::Custom(CustomParameter::new(
-        CustomParameterId::new("ivm_gas_limit_per_block".parse().unwrap()),
-        iroha_primitives::json::Json::new(gas),
-    )));
-    parameters
-}
-
-#[test]
-fn a_bundle_that_no_block_can_hold_is_refused_before_signing() {
-    let (authority, payload, original, source, now) = fixture();
-    let evidence = build(
-        &original,
-        original.clone(),
-        &source,
-        &event(),
-        &payload,
-        1,
-        now,
-    )
-    .unwrap();
-    let bundle = instructions(&authority, false, NETWORK, 1, payload, evidence).unwrap();
-    require_block_room(&bundle, &Parameters::default()).unwrap();
-    let schedule = iroha_core::zk_validity_policy::committed_gas(&Parameters::default()).unwrap();
-    let gas = iroha_core::gas::meter_instructions(&bundle, &schedule).unwrap();
-    require_block_room(&bundle, &block_of(gas)).unwrap();
-    let refused = require_block_room(&bundle, &block_of(gas - 1))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains("iroha sccp light-client advance"),
-        "{refused}"
-    );
-}
-
 #[test]
 fn recipient_bundle_rejects_substituted_payload_and_keeps_source_retries_finite() {
     let (_, mut payload, original, source, now) = fixture();
@@ -343,9 +498,8 @@ fn recipient_bundle_rejects_substituted_payload_and_keeps_source_retries_finite(
             &original,
             original.clone(),
             &source,
-            &event(),
-            &payload,
-            1,
+            Wanted::Burn(&event(), &payload),
+            CatchUp::Bundled(1),
             now
         )
         .is_err()

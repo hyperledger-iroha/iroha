@@ -2798,6 +2798,7 @@ dependencies = [
  "fastpq_xmss_kernel",
  "fiat_shamir_prover",
  "keccak256",
+ "keccak_gkr",
  "lean_xmss",
  "parallel",
  "pcs",
@@ -5693,6 +5694,7 @@ name = "iroha_sccp"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "blstrs",
+ "curve25519-dalek",
  "group 0.13.0",
  "halo2curves",
  "iroha_allocation",
@@ -5735,7 +5737,6 @@ name = "iroha_sccp_wallet"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "ed25519-dalek",
- "halo2curves",
  "hex",
  "iroha",
  "iroha_config",
@@ -5748,7 +5749,6 @@ dependencies = [
  "iroha_sccp_rpc",
  "norito",
  "rustix 1.1.6",
- "sha2 0.11.1",
  "tempfile",
  "zeroize",
 ]
@@ -6558,6 +6558,19 @@ dependencies = [
 name = "keccak256"
 version = "0.1.0"
 source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+
+[[package]]
+name = "keccak_gkr"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+dependencies = [
+ "fiat_shamir_prover",
+ "parallel",
+ "pcs",
+ "primitives",
+ "tracing",
+ "verifier",
+]
 
 [[package]]
 name = "kem"

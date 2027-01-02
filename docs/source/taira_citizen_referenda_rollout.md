@@ -268,11 +268,26 @@ can be repeated depends on the authorization that the owner writes.
 
 ## Path C: a new genesis
 
-The seating command selects `runtime_taira_public_foundation_v1` with or
-without a bridge operator. It registers the two fresh custody accounts of
-[point 2](#settle-first) and copies the voting asset, minimum stake, window
-span, minimum turnout and plain voting settings from the
-[canonical profile](../../configs/soranexus/taira/config.toml) to every validator.
+**Not possible with this release.** `deploy_taira.py` refuses `--replace-network`.
+The older network `2536F596…` keeps running. Do not stop its units.
+
+A genesis accepts one founding recipe. The seating command selects it:
+
+| `--sccp-operator-public-key` | `--citizen-referenda` | Recipe |
+| --- | --- | --- |
+| no | no | none |
+| yes | no | `runtime_sccp_foundation_v1` |
+| no | yes | `runtime_citizen_referenda_foundation_v1` |
+| yes | yes | `runtime_sccp_citizen_referenda_foundation_v1` |
+| yes, with `--sccp-testnets` | no | `runtime_sccp_testnets_foundation_v1` |
+| yes, with `--sccp-testnets` | yes | `runtime_sccp_testnets_citizen_referenda_foundation_v1` |
+| yes, with `--sccp-testnets --private-payments` | no | `runtime_sccp_testnets_private_payments_foundation_v1` |
+
+`--citizen-referenda` also registers the two fresh custody accounts of
+[point 2](#settle-first) and copies the voting rules of
+[the profile](../../configs/soranexus/taira/config.toml) to every validator: voting asset,
+minimum stake, window span, minimum turnout and plain voting. Without the option the
+output is the same as before.
 `--escrow-court-public-key` registers one court account without funds and grants it
 `CanResolveEscrowDispute`. A key that is published in this repository is refused.
 
@@ -305,28 +320,11 @@ span, minimum turnout and plain voting settings from the
    Then re-sign genesis as in the
    [seating example](../../configs/soranexus/taira/README.md#genesis-citizens).
 2. Check the command's report: `founding_recipe` is
-   `runtime_taira_public_foundation_v1`, `escrow_court` is the intended account,
+   `runtime_sccp_testnets_citizen_referenda_foundation_v1`, `escrow_court` is the intended account,
    and `bond_escrow_account`, `slash_receiver_account` and `citizenship_escrow_account` are
    three different new accounts. `prepare-public-inputs` checks the signed network again.
-3. Prepare the host as described in
-   [Replace the one approved network](taira_release.md#replace-the-one-approved-network).
-   **Owner OK** for each change on the host, also for the dispatcher transition, which
-   stops the validators.
-4. **Owner OK for the cutover itself.** The exception demands a separate go-ahead.
-
-   ```sh
-   python3 scripts/deploy_taira.py --replace-network NETWORK_ID \
-     --sccp-operator-public-key ed0120…
-   ```
-
-   **This command cannot pass the court key yet.** Using it before that change
-   would consume the exception on a network without a court member.
-5. Run the [checks](#check-the-result). Hand the citizen keys to distinct participants.
-6. The operator and court accounts start without funds. Claim their fees from the faucet.
-
-Rollback: up to the edge check the command restores the predecessor. See
-[Resume a rollback](taira_release.md#resume-a-rollback). Once the edge check has
-passed, the new network stays. The old ledger remains only as an archive.
+3. Run the [checks](#check-the-result). Hand the citizen keys to distinct participants.
+4. The operator and court accounts start without funds. Claim their fees from the faucet.
 
 ### Changes that path C still needs
 
@@ -344,7 +342,7 @@ selection.
 written and dated by the owner:
 
 > The replacement also founds citizen referenda with
-> `runtime_taira_public_foundation_v1`, appoints ACCOUNT as the first member of
+> `runtime_sccp_testnets_citizen_referenda_foundation_v1`, appoints ACCOUNT as the first member of
 > the escrow court, and gives ballot stakes and slashed stakes fresh accounts without a
 > key. The single use, the archive, the running original network and the separate
 > go-ahead for the cutover are unchanged.
@@ -389,6 +387,6 @@ citizen, so use a genesis citizen or fund the bond another way.
 - **One judge.** A single court key decides every dispute on the network.
 - **Genesis citizens.** The reset operator creates all sixteen keys and controls every
   vote until they are handed over.
-- **SoraFS authority services.** This release compiles none for a network that has selected
-  the SCCP accounting, which path C does. Such a network needs a later release for them.
-  Referenda alone do not have this limit.
+- **SoraFS authority services.** No path here selects them. A network adopts them later by
+  the separate governed addition `iroha.sorafs.authority_governance.v1`, which also fits a
+  network that has selected the SCCP accounting, as path C does.

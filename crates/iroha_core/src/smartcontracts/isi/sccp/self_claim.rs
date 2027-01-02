@@ -17,7 +17,7 @@ use super::{
         LightClientIngress, SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionView,
         SccpExemptClassV1, verification_refused,
     },
-    light_clients::admission_profiles,
+    light_clients::{WorldLightClientView, admission_profiles},
     store,
 };
 use crate::state::WorldReadOnly;
@@ -227,9 +227,9 @@ pub(super) fn eligible_from(
 /// keys (one pending self-claim per authority and per message id).
 ///
 /// A settle needs a `Pending` record. A proof needs a revision that accepts proofs, a message
-/// that is not yet proven, a proof that verifies against the light client at `view`'s
-/// committed time under the profiles active at `next_block_height`, and an event that binds
-/// the payload. `ingress` sees each frame's work before its signatures are checked.
+/// that is not yet proven, a proof that verifies against the light client under the profiles
+/// active at `next_block_height`, at the earliest Taira time of a block that can carry the
+/// transaction ([`super::admission::carrier_time_ms`]), and an event that binds the payload.
 ///
 /// # Errors
 ///
@@ -258,6 +258,12 @@ pub(crate) fn preverify(
         }
         Claim::Prove { submit, advances } => (submit, advances),
     };
+    // On an idle chain the committed tip lags behind the source chain; the claim's own block
+    // does not.
+    let carrier_time_ms = super::admission::carrier_time_ms(
+        view.committed_time_ms(),
+        transaction.payload().creation_time_ms,
+    );
     let payload = decode_payload(submit)?;
     let expected_payload_hash = payload_hash(&submit.payload);
     let message_id = compute_message_id(
@@ -307,7 +313,7 @@ pub(crate) fn preverify(
             .map_err(|error| SccpAdmissionRejectV1::from_attempt(error.into()))?;
     // The light client the bundled advances move is the route's source chain's.
     let network = submit.network.source_chain();
-    let original = view.attested_light_clients(world);
+    let original = WorldLightClientView(world);
     let mut total_work = iroha_sccp::light_client::SccpVerifierWorkV1::default();
     let mut reserve_work = |work: iroha_sccp::light_client::SccpVerifierWorkV1,
                             ingress: &mut dyn LightClientIngress|
@@ -342,7 +348,7 @@ pub(crate) fn preverify(
             .map_err(SccpAdmissionRejectV1::from_attempt)?;
         reserve_work(prepared.work(), ingress)?;
         let delta = prepared
-            .verify_advance(&profiles, &overlay, network, view.committed_time_ms())
+            .verify_advance(&profiles, &overlay, network, carrier_time_ms)
             .map_err(|error| verification_refused(error, ingress))?;
         deltas.push_reserved(delta);
     }
@@ -351,18 +357,13 @@ pub(crate) fn preverify(
         .map_err(SccpAdmissionRejectV1::from_attempt)?;
     reserve_work(prepared.work(), ingress)?;
     let verified = prepared
-        .verify_proof(
-            &profiles,
-            &overlay,
-            submit.network,
-            view.committed_time_ms(),
-        )
+        .verify_proof(&profiles, &overlay, submit.network, carrier_time_ms)
         .map_err(|error| verification_refused(error, ingress))?;
     super::reconciliation::check_cutoff(
         world,
         (submit.network, submit.revision),
         verified.finality,
-        view.committed_time_ms(),
+        carrier_time_ms,
         &SccpLcOverlayV1::new(
             &overlay,
             network,

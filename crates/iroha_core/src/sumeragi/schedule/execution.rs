@@ -459,7 +459,7 @@ impl StateBlock<'_> {
         };
         let budget = self.pipeline_ivm_prepared_cache.execution_budget();
         let params = ChainParamsRecord::from_parameters(self.world.parameters().sumeragi());
-        let (captured, pulse) = if height == genesis_height {
+        let (captured, pulse, governance) = if height == genesis_height {
             if !self.world.consensus_schedule().entries().is_empty() {
                 return Err(ScheduleError::Epoch(
                     "genesis cannot replace retained native authority".into(),
@@ -485,7 +485,7 @@ impl StateBlock<'_> {
             .map_err(ScheduleError::Epoch)?;
             let inputs = epoch_election::capture_continuation(&epoch, height, None, params, budget)
                 .map_err(ScheduleError::from)?;
-            (CapturedExecution::Ordinary(inputs), pulse)
+            (CapturedExecution::Ordinary(inputs), pulse, None)
         } else {
             let schedule = self.world.consensus_schedule();
             if schedule.tip().and_then(|tip| tip.checked_add(1)) != Some(height) {
@@ -495,6 +495,26 @@ impl StateBlock<'_> {
             let pq = current.authorization.beacon
                 == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1;
             let lease = successor.and_then(|original| original.pq_beacon.as_ref());
+            let opening = lease.and_then(|control| control.opening());
+            if opening.is_some()
+                != (pq && height.checked_add(1) == Some(current.authorization.last_height))
+            {
+                return Err(ScheduleError::Epoch("missing or misplaced PQ opening".into()).into());
+            }
+            let governance = opening.map(|word| {
+                let network = &current.network_id;
+                let session =
+                    iroha_data_model::governance::types::BeaconSessionId::for_network_v1(network);
+                (
+                    (session, height),
+                    crate::beacon::pq_governance_pulse_id_v1(network, height, word),
+                )
+            });
+            if let Some((slot, _)) = &governance {
+                if self.world.pq_governance_draws.get(slot).is_some() {
+                    return Err(ScheduleError::Epoch("duplicate PQ opening".into()).into());
+                }
+            }
             if pq != lease.is_some()
                 || lease.is_some_and(|lease| !lease.matches(height, expected_context))
             {
@@ -577,12 +597,15 @@ impl StateBlock<'_> {
                     .map_err(ScheduleError::from)?,
                 )
             };
-            (captured, pulse)
+            (captured, pulse, governance)
         };
         // All source/proof/custody and complete retained allocation checks preceded any write.
         // This consensus-native pulse is a mandatory original block-start effect. Stored here, it
         // is readable by later transactions of this same block (governance consumes it by its
         // own transition and never demands it); failure/drop discards its journal with the block.
+        if let Some((slot, id)) = governance {
+            self.world.pq_governance_draws.insert(slot, id);
+        }
         if let (Some(value), Some(link)) = (pulse.pulse(), pulse.link()) {
             let slot = (
                 iroha_data_model::governance::types::BeaconSessionId::for_network_v1(

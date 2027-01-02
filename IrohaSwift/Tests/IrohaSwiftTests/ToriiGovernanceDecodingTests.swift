@@ -645,7 +645,7 @@ final class ToriiGovernanceDecodingTests: XCTestCase {
             "set_destination_paused", "initialize_light_client", "install_trusted_checkpoint",
             "freeze_light_client", "set_parameters", "activate_light_client_profile",
             "attest_deployment_progress", "quarantine_revision", "open_reconciliation",
-            "set_fast_pause_suspended",
+            "set_fast_pause_suspended", "set_outbound_transfer_limit",
         ]
         for action in actions {
             let body = sccpProposalBody(actions: "[{\"action\":\"\(action)\",\"payload\":{}}]")

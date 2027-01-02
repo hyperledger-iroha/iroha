@@ -9,6 +9,10 @@ pub(in crate::stock_operator) struct Stream {
     policy: PathBuf,
     #[arg(long)]
     export: PathBuf,
+    /// Read PQ decisions from this export's archive/ instead. Genesis, local
+    /// votes and retained session rows still come from --export.
+    #[arg(long, value_name = "DIR")]
+    decision_export: Option<PathBuf>,
     /// Read only staged session-<hex>-<20-digit-height>.norito proofs from this
     /// directory. Each proof must match the independently verified archive.
     #[arg(long)]
@@ -63,6 +67,7 @@ impl Stream {
                 source: Prefix {
                     policy: self.policy.clone(),
                     export: self.export.clone(),
+                    decision_export: self.decision_export.clone(),
                     height,
                 },
                 session,

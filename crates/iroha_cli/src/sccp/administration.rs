@@ -191,17 +191,6 @@ impl Run for ControlCommand {
             super::flows::check_flow(&flow, &step)?;
             nonce = retained_control_nonce(&step, network, revision)?;
         }
-        if network == SccpNetworkV1::SolanaMainnet {
-            return super::solana::commands::Session::open(
-                context,
-                (&client, &original),
-                &flow,
-                revision,
-                &args.destination.rpc_url,
-                &args.key_file,
-            )?
-            .apply_control(context, nonce, &args.at);
-        }
         if network.is_ton() {
             let (destination, wallet) = super::ton_destination(
                 &context.sccp_config()?,
@@ -389,14 +378,6 @@ fn control_status(context: &mut impl RunContext, args: &DeploymentArgs) -> Resul
             &args.rpc_url,
         )?
         .control_observation(original.network, original.instance)?,
-        SccpDeploymentV1::Solana(_) => super::solana::commands::destination(
-            &context.sccp_config()?,
-            &client,
-            &original,
-            Some(args.revision),
-            &args.rpc_url,
-        )?
-        .control_observation(&original)?,
         SccpDeploymentV1::Ton(deployment) => {
             let destination = iroha_sccp::v1::proof::DestinationV1 {
                 network,
@@ -411,6 +392,17 @@ fn control_status(context: &mut impl RunContext, args: &DeploymentArgs) -> Resul
             )?
             .control_observation(original.network, original.instance)?
         }
+        SccpDeploymentV1::Solana(deployment) => super::solana::SolanaDestination::connect(
+            &context.sccp_config()?,
+            &args.rpc_url,
+            deployment,
+            iroha_sccp::v1::proof::DestinationV1 {
+                network,
+                route_revision: args.revision,
+                destination_word: revision.destination_word,
+            },
+        )?
+        .control_observation(&original)?,
     };
     context.print_data(&control_comparison(
         network,

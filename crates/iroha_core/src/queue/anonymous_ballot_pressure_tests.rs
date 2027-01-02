@@ -346,7 +346,7 @@ fn a_claimed_ballot_not_yet_resident_frees_no_ordinary_capacity() {
         queue
             .pending_ballots
             .lock()
-            .claim(identity, carrier, 1 << 20)
+            .claim(identity, carrier, 1 << 20, false)
     );
     assert_eq!(queue.ordinary_active_len(), 1);
     assert_eq!(queue.ordinary_retained_bytes(), ordinary_bytes);

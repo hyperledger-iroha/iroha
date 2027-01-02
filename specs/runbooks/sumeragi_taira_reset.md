@@ -1,5 +1,15 @@
 # Sumeragi Taira reset runbook
 
+**Stop. Nobody founds Taira by hand.** [`make deploy-taira`](../../docs/source/taira_release.md)
+creates the keys, genesis, state folders and first-boot tokens of the network in
+`/data/taira-kusd`, and its signed reset starts the units. Do not repeat the commands of
+sections 3 to 5 beside it. They explain what that program does.
+
+The same host runs two older networks. **Do not touch them.** Their folders are `/srv/taira`,
+`/var/lib/taira`, `/private/runtime/taira-public-reset` and `/srv/bpng-poc`, their units
+`iroha3d-taira-validator-*` and `taira-public-catalog8-validator-*`. No program stops you from
+putting a key there or from starting such a unit.
+
 **Scope** — A fresh network with signed reset authorization. This release
 cannot continue commissioned Taira's ledger across the account ID cutover.
 A replacement genesis creates a separate network.
@@ -71,7 +81,7 @@ Generate each validator's key on its own host, into an owner-only directory, and
 private key anywhere else:
 
 ```bash
-kagami keys --algorithm bls_normal --pop --out-dir /var/lib/taira/<role>/consensus-key
+kagami keys --algorithm bls_normal --pop --out-dir /data/taira-kusd/var/lib/taira/<role>/consensus-key
 # writes public.key, private.key (never printed) and pop.hex into a new owner-only directory
 ```
 
@@ -96,8 +106,8 @@ kagami sora-network generate --profile nexus --peers 4 \
   --chain-id fc56984b-2be7-431d-840e-21514d1883f0 \
   --chain-discriminant 369 \
   --bind-host 127.0.0.1 --public-host 127.0.0.1 \
-  --base-api-port 8080 --base-p2p-port 1337 \
-  --out-dir /private/runtime/taira-public-reset/REVIEWED_FRESH_RUN/network
+  --base-api-port 25880 --base-p2p-port 25337 \
+  --out-dir /data/taira-kusd/private/runtime/taira-public-reset/REVIEWED_FRESH_RUN/network
 ```
 
 This command generates private keys and signs genesis; run it only with the reset owner's
@@ -207,7 +217,7 @@ after a restoration, remove it before the start (§6).
 Every Taira validator unit rendered by `scripts/taira_validator_unit.py` (embedded in
 `iroha taira public-reset prepare-validator-units`; initial and beacon units alike) starts
 `iroha3d_taira --config … --sora` and adds `--sumeragi-assert-fresh-key` only when its launcher
-consumes the one-shot token `/var/lib/taira/<role>/sumeragi-first-boot`.
+consumes the one-shot token `/data/taira-kusd/var/lib/taira/<role>/sumeragi-first-boot`.
 `iroha taira public-reset apply` creates and syncs this empty root-owned, mode-0600 token
 with the fresh state's authorization markers during `Reset`. It refuses to arm over native
 record, installation-log or body-store history, or after any complete or partial durable
@@ -216,16 +226,16 @@ a consumed token after Start may have run.
 
 For independently authorized manual provisioning, the equivalent host steps are:
 
-1. Stop the validator and put the reset's fresh state root `/var/lib/taira/<role>` in place
-   (owned by root, writable by nobody else).
+1. Stop the validator and put the reset's fresh state root
+   `/data/taira-kusd/var/lib/taira/<role>` in place (owned by root, writable by nobody else).
 2. As root on the validator host, arm the first boot with the deployed revision's script (the
    bytes its signed source manifest binds and `prepare-validator-units` embeds):
    `python3 scripts/taira_validator_unit.py --arm-first-boot --role <role>`. It refuses unless the
    state root is as in step 1 and neither the configured `records_dir`
-   (`/var/lib/taira/<role>/sumeragi-records`) nor `installation_log`
-   (`/var/lib/taira/<role>/sumeragi-installation.log`) exists. It never replaces a token; it
+   (`/data/taira-kusd/var/lib/taira/<role>/sumeragi-records`) nor `installation_log`
+   (`/data/taira-kusd/var/lib/taira/<role>/sumeragi-installation.log`) exists. It never replaces a token; it
    creates an empty, root-owned, mode-0600 token and syncs it with its directory.
-3. Start the unit: `systemctl start iroha3d-<role>.service`.
+3. Start the unit of role `taira-validator-N`: `systemctl start taira-kusd-validator-N.service`.
 
 At every start the launcher looks for the token before it stages any signer descriptor:
 

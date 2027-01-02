@@ -456,7 +456,7 @@ mod tests {
                 let tip = chain.committed(chain.height());
                 let rows = chain
                     .state()
-                    .keyed_state_rows(&tip, &keys, &budget)
+                    .keyed_state_rows(chain.state().view(), &tip, &keys, &budget)
                     .unwrap();
                 norito::encode_canonical(&*rows).unwrap()
             };

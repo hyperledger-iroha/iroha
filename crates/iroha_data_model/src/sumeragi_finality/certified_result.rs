@@ -587,7 +587,7 @@ pub enum CertifiedResultError {
     /// C2: the header's network is not the network of the body's current epoch context.
     #[error("finality header network differs from the scheduled epoch context")]
     NetworkMismatch,
-    /// C3: an active header's committee root is not the root of the current context's keys.
+    /// C3: an active header's committee root is not the root of the current context's BLS keys.
     #[error("finality header committee root differs from the scheduled committee")]
     CommitteeRootMismatch,
     /// C4: the header's rotation and the body's boundary decision disagree about a key change.
@@ -605,8 +605,9 @@ pub enum CertifiedResultError {
 /// of `specs/sccp.md` §3.6).
 ///
 /// It is a structural reading, not an authentication: the SCCP fields of an active `X`
-/// (commitment root, message count, history, generation, validity, heartbeat rotations)
-/// cannot be derived from the body, and their only authority is the quorum signature over `R`.
+/// (commitment root, message count, history, generation, validity, heartbeat rotations, and the
+/// committee roots of ML-DSA-65 voters) cannot be derived from the body, and their only
+/// authority is the quorum signature over `R`.
 ///
 /// **Which values are checked.** [`Self::new`] and the `decode` family return a value only
 /// after C1–C4, the scope rule and the body bound hold, so such a value has a preimage and an
@@ -692,8 +693,9 @@ impl CertifiedResultV1 {
     /// C2–C4 need no argument besides the scope, because the body carries its own inputs: C2
     /// and C3 read the epoch context its schedule assigns to its height (`schedule.current`:
     /// the network and the committee keys), and C4 reads its boundary decision
-    /// (`schedule.boundary`, whose `next` context is the successor committee). C5 needs the
-    /// block and is [`Self::check_block`].
+    /// (`schedule.boundary`, whose `next` context is the successor committee). A committee that
+    /// votes with ML-DSA-65 does not carry the keys that destinations verify: C3 does not apply
+    /// to it, and C4 compares its voters. C5 needs the block and is [`Self::check_block`].
     ///
     /// # Errors
     /// The first failure, in this pinned order: the preimage length
@@ -847,29 +849,51 @@ fn check_binding(
         return Ok(());
     }
     let committee = header.committee_root();
-    if context_committee_root(current) != Some(committee) {
+    let announced = header.next_committee_root();
+    let header_changes_keys = header.is_rotation() && announced != committee;
+    if names_destination_keys(current) && context_committee_root(current) != Some(committee) {
         return Err(CertifiedResultError::CommitteeRootMismatch);
     }
-    let successor = commitment
-        .schedule
-        .boundary
-        .as_ref()
-        .map(|boundary| {
-            context_committee_root(&boundary.next).ok_or(CertifiedResultError::RotationMismatch)
-        })
-        .transpose()?;
-    let announced = header.next_committee_root();
-    let body_changes_keys = successor.is_some_and(|root| root != committee);
-    let header_changes_keys = header.is_rotation() && announced != committee;
-    // A key change on either side must be the same key change on both: a rotation to exactly
-    // the boundary's successor root. A heartbeat (`announced == committee`) and a boundary
-    // that retains the committee need nothing from each other.
-    if (body_changes_keys || header_changes_keys)
-        && (!header.is_rotation() || successor != Some(announced))
-    {
+    // A key change on either side must be the same key change on both. A heartbeat
+    // (`announced == committee`) and a boundary that retains the committee need nothing from
+    // each other.
+    let agrees = match commitment.schedule.boundary.as_ref() {
+        None => !header_changes_keys,
+        // A rotation to exactly the boundary's successor root.
+        Some(boundary) if names_destination_keys(&boundary.next) => {
+            let successor = context_committee_root(&boundary.next)
+                .ok_or(CertifiedResultError::RotationMismatch)?;
+            if successor == committee {
+                !header_changes_keys
+            } else {
+                header.is_rotation() && announced == successor
+            }
+        }
+        // The body names no key of the successor. Whether its voters keep the keys of the
+        // outgoing BLS voters is state of the chain.
+        Some(_) if names_destination_keys(current) => true,
+        // Each ML-DSA-65 voter has one key for the life of the chain and shares it with no
+        // other voter, so the keys change exactly when the voters do.
+        Some(boundary) => {
+            let current = current.committee.iter().map(|member| &member.validator);
+            let next = boundary
+                .next
+                .committee
+                .iter()
+                .map(|member| &member.validator);
+            header_changes_keys == current.ne(next)
+        }
+    };
+    if !agrees {
         return Err(CertifiedResultError::RotationMismatch);
     }
     Ok(())
+}
+
+// Whether the body itself names the keys that destinations verify. A BLS committee votes with
+// them. Those of an ML-DSA-65 committee are its genesis seats (`specs/sccp.md` §4.2.2 G0).
+fn names_destination_keys(context: &ValidatorEpochContextV1) -> bool {
+    context.validator_algorithm() != Ok(Algorithm::MlDsa)
 }
 
 #[cfg(test)]

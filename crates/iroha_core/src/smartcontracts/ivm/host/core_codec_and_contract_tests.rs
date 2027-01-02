@@ -993,7 +993,7 @@ fn install_contract_with_interface_and_lifecycle(
         customize_interface,
     )
 }
-fn install_contract_artifact_with_interface_and_lifecycle(
+pub(super) fn install_contract_artifact_with_interface_and_lifecycle(
     state: &State,
     authority: &AccountId,
     mut code: Vec<u8>,

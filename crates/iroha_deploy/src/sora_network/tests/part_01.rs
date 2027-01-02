@@ -121,6 +121,163 @@ fn parameter_overrides_preserve_original_staking_and_fee_authority() {
     }
 }
 
+/// Every crypto admission policy the original signed instruction source assigns, in order.
+fn signed_crypto_admission_policies(
+    block: &iroha_data_model::block::SignedBlock,
+) -> Vec<iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1> {
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+    let mut policies = Vec::new();
+    for transaction in block.external_transactions() {
+        let Executable::Instructions(batch) = transaction.instructions() else {
+            panic!("generated genesis carries explicit instructions only");
+        };
+        for instruction in batch {
+            if let Some(set) = instruction.as_any().downcast_ref::<SetParameter>()
+                && let Parameter::Custom(custom) = set.inner()
+                && custom.id() == &CryptoAdmissionPolicyV1::parameter_id()
+            {
+                policies.push(CryptoAdmissionPolicyV1::from_payload(custom.payload()).unwrap());
+            }
+        }
+    }
+    policies
+}
+
+#[test]
+fn nexus_geneses_admit_every_signing_algorithm_and_a_plain_one_the_general_four() {
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+    let (public_key, _) =
+        generate_genesis_key_pair(Some(b"generated-crypto-admission"), GENESIS_SEED).unwrap();
+    let raw = |chain_id: &str, profile: Option<SoraProfile>| {
+        let _guard =
+            known_chain_discriminant_for_chain_id(chain_id).map(ChainDiscriminantGuard::enter);
+        generate_raw_genesis(
+            profile,
+            &public_key,
+            SumeragiConsensusMode::Npos,
+            chain_id,
+            localnet_staking_policy(&public_key, profile, chain_id == PUBLIC_TAIRA_CHAIN_ID)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let taira = raw(PUBLIC_TAIRA_CHAIN_ID, Some(SoraProfile::Nexus));
+    assert_eq!(
+        taira.crypto_admission_policy().allowed_algorithms(),
+        Algorithm::ALL
+    );
+    // The checked-in Taira template and the generator state the same list.
+    let template: json::Value = json::from_str(include_str!(
+        "../../../../../configs/soranexus/taira/genesis.template.json"
+    ))
+    .unwrap();
+    let template: CryptoAdmissionPolicyV1 =
+        json::from_value(template["crypto_admission_policy"].clone()).unwrap();
+    assert_eq!(taira.crypto_admission_policy(), &template);
+
+    let general = [
+        Algorithm::Ed25519,
+        Algorithm::Secp256k1,
+        Algorithm::BlsNormal,
+        Algorithm::MlDsa,
+    ];
+    let voting = |genesis: &RawGenesisTransaction| {
+        genesis
+            .effective_parameters()
+            .unwrap()
+            .sumeragi
+            .key_allowed_algorithms
+            .clone()
+    };
+    for (chain_id, profile) in [
+        (DEFAULT_CHAIN_ID, None),
+        ("disposable-parent-localnet", None),
+        (PUBLIC_NEXUS_CHAIN_ID, Some(SoraProfile::Nexus)),
+    ] {
+        let other = raw(chain_id, profile);
+        assert_eq!(
+            other.crypto_admission_policy().allowed_algorithms(),
+            if profile.is_some() {
+                Algorithm::ALL
+            } else {
+                &general
+            },
+            "{chain_id}"
+        );
+        // Account signing algorithms never select the validator voting keys.
+        assert_eq!(voting(&other), voting(&taira), "{chain_id}");
+    }
+}
+
+#[test]
+fn signed_taira_genesis_assigns_the_complete_signing_policy_once_and_reproducibly() {
+    let temporary = crate::sora_network::localnet_test_helpers::private_tempdir().unwrap();
+    let signed = ["first", "second"].map(|name| {
+        let directory =
+            iroha_fs::PrivateDirectory::open_or_create(temporary.path().join(name).join("network"))
+                .unwrap();
+        generate_network_with_chain(
+            &canonical_taira_options(directory.path(), "taira-signing-algorithms"),
+            &mut BufWriter::new(Vec::new()),
+            Some(PUBLIC_TAIRA_CHAIN_ID),
+            None,
+        )
+        .expect("generate canonical Taira");
+        read_signed_genesis(&directory.path().join("genesis.signed.nrt")).unwrap()
+    });
+    let policies = signed.each_ref().map(signed_crypto_admission_policies);
+    assert_eq!(policies[0], policies[1]);
+    let [policy] = policies[0].as_slice() else {
+        panic!("signed genesis must assign the signing policy exactly once");
+    };
+    assert_eq!(policy.allowed_algorithms(), Algorithm::ALL);
+    // The native signed-genesis authenticator accepts the exact generated body.
+    for block in &signed {
+        iroha_data_model::sumeragi_finality::authenticated_genesis(block).unwrap();
+    }
+}
+
+#[test]
+fn taira_genesis_refuses_a_second_or_noncanonical_signing_policy() {
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+    let _guard = known_chain_discriminant_for_chain_id(PUBLIC_TAIRA_CHAIN_ID)
+        .map(ChainDiscriminantGuard::enter);
+    let (public_key, _) =
+        generate_genesis_key_pair(Some(b"generated-crypto-admission"), GENESIS_SEED).unwrap();
+    let raw = generate_raw_genesis(
+        Some(SoraProfile::Nexus),
+        &public_key,
+        SumeragiConsensusMode::Npos,
+        PUBLIC_TAIRA_CHAIN_ID,
+        localnet_staking_policy(&public_key, Some(SoraProfile::Nexus), true).unwrap(),
+    )
+    .unwrap();
+    for repeated in [
+        raw.crypto_admission_policy().clone(),
+        CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap(),
+    ] {
+        let error = raw
+            .clone()
+            .into_builder()
+            .append_parameter(repeated.into_parameter().unwrap())
+            .build_raw()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("authored only in crypto_admission_policy"),
+            "{error}"
+        );
+    }
+    let mut reversed = Algorithm::ALL.to_vec();
+    reversed.reverse();
+    let mut repeated = Algorithm::ALL.to_vec();
+    repeated.push(Algorithm::AigisSig2Sm3);
+    for invalid in [Vec::new(), reversed, repeated] {
+        assert!(CryptoAdmissionPolicyV1::new(invalid).is_err());
+    }
+}
+
 #[test]
 fn parent_admission_is_enabled_for_taira_and_disposable_global_roots() {
     let seed = b"localnet-private-root-admission";
@@ -548,6 +705,27 @@ fn canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs() {
         })
         .count();
     assert_eq!(movements, 14);
+    // Every founder bonds the same amount on each of the two public lanes, above the minimum.
+    let stakes: Vec<_> = manifest
+        .instructions()
+        .filter_map(|item| item.as_any().downcast_ref::<RegisterPublicLaneValidator>())
+        .map(|register| register.initial_stake.clone())
+        .collect();
+    assert_eq!(stakes, vec![Quantity::from(TAIRA_FOUNDER_BOND); 8]);
+    let npos = parameters
+        .custom()
+        .get(&SumeragiNposParameters::parameter_id())
+        .map(SumeragiNposParameters::from_custom_parameter)
+        .transpose()
+        .unwrap()
+        .flatten()
+        .expect("signed NPoS parameters");
+    assert_eq!(npos.min_self_bond(), &Quantity::from(TAIRA_MIN_SELF_BOND));
+    let staking = PublicLaneStakingPolicy::from_parameters(&parameters).unwrap();
+    assert_eq!(
+        staking.min_validator_stake,
+        Quantity::from(TAIRA_MIN_SELF_BOND)
+    );
     assert!(
         u32::try_from(movements).unwrap()
             <= iroha_data_model::parameter::FastpqSourcePolicyV1::bootstrap()
@@ -653,7 +831,56 @@ fn generated_taira_mldsa_roster_authenticates_all_four_seats_before_seating() {
     }
     let manifest = RawGenesisTransaction::from_path(output.join("genesis.json")).unwrap();
     assert!(!crate::genesis::sccp::is_enabled(&manifest));
+    // Each folder holds the key of the validator's own row. Its lasting place is not known yet,
+    // so no config names it.
+    let seats = peers
+        .iter()
+        .enumerate()
+        .map(|(index, peer)| {
+            let text = fs::read_to_string(output.join(format!("peer{index}.toml"))).unwrap();
+            let config: toml::Table = toml::from_str(&text).unwrap();
+            assert!(
+                !config["sumeragi"]
+                    .as_table()
+                    .unwrap()
+                    .contains_key("sccp_outbound_dir")
+            );
+            genesis_outbound::OutboundSeat {
+                validator: peer.public_key.clone(),
+                folder: output.join(format!("runtime/peer{index}/sccp-outbound")),
+            }
+        })
+        .collect::<Vec<_>>();
+    genesis_outbound::require_seats(&manifest, &seats).unwrap();
+    // The seating appends the initialization, which must find the rows.
+    let profiled = crate::genesis::sccp::append_profile(manifest.clone(), [7; 32]).unwrap();
+    genesis_outbound::require_seats(&profiled, &seats).unwrap();
     validate_localnet_crypto_policy(manifest, Algorithm::MlDsa).unwrap();
+    // No other file of the network repeats a private half.
+    let secrets = seats
+        .iter()
+        .map(|seat| fs::read(seat.folder.join("outbound.key")).unwrap())
+        .collect::<Vec<_>>();
+    let mut pending = vec![output];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if !path.ends_with("sccp-outbound/outbound.key") {
+                let bytes = fs::read(&path).unwrap();
+                for secret in &secrets {
+                    // The digits of the key itself, without the prefix of its algorithm.
+                    let digits = &secret[secret.len() - 64..];
+                    assert!(
+                        !bytes.windows(digits.len()).any(|window| window == digits),
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -769,14 +996,14 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     assert_ne!(client_key.public_key(), http_key.public_key());
     let manifest = RawGenesisTransaction::from_path(temp.path().join("genesis.json"))
         .expect("parse generated Taira genesis");
-    let public = iroha_core::runtime::catalog::taira_genesis_parameter_v1().unwrap();
-    assert_eq!(
+    // Seating selects the one founding recipe, so the generator must leave it open.
+    assert!(
         manifest
             .effective_parameters()
             .unwrap()
             .custom()
-            .get(public.id()),
-        Some(&public)
+            .keys()
+            .all(|id| !iroha_core::runtime::catalog::has_foundation_form(id))
     );
     assert_eq!(
         manifest.crypto_admission_policy(),
@@ -2809,6 +3036,40 @@ fn localnet_npos_validator_roster_and_quorum_match_peer_count() {
         );
     }
     assert_localnet_dataspace_catalog_quorum(temp.path(), peer_count);
+}
+#[test]
+fn taira_validators_bond_five_million_xor_and_other_localnets_keep_the_small_bond() {
+    for (chain_id, founder, bond, stake) in [
+        (
+            PUBLIC_TAIRA_CHAIN_ID,
+            Some(TAIRA_FOUNDER_BOND),
+            5_000_000_u64,
+            5_100_000_u64,
+        ),
+        (DEFAULT_CHAIN_ID, None, 1, LOCALNET_STAKE_AMOUNT),
+    ] {
+        let mut parameters = Parameters::default();
+        apply_localnet_npos_overrides(
+            &mut parameters,
+            &ChainId::from(chain_id),
+            NonZeroU16::new(4).unwrap(),
+        )
+        .unwrap();
+        let npos = parameters
+            .custom()
+            .get(&SumeragiNposParameters::parameter_id())
+            .map(SumeragiNposParameters::from_custom_parameter)
+            .transpose()
+            .unwrap()
+            .flatten()
+            .expect("generated NPoS parameters");
+        assert_eq!(npos.min_self_bond(), &Quantity::from(bond), "{chain_id}");
+        assert_eq!(
+            localnet_npos_stake_amount(&parameters, founder).unwrap(),
+            Quantity::from(stake),
+            "{chain_id}"
+        );
+    }
 }
 #[test]
 fn localnet_npos_election_ceiling_matches_generated_committee() {

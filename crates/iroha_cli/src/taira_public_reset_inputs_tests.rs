@@ -493,7 +493,8 @@ fn assembler_rejects_incomplete_topology_before_reading_runtime_inputs() {
     inventory.validators.pop();
     let inputs = LocalInputs {
         public_inputs: absent.join("public-inputs"),
-        beacon_inputs: absent.join("beacon-inputs.json"),
+        beacon_inputs: Some(absent.join("beacon-inputs.json")),
+        pq_seat: Vec::new(),
         beacon_validator_unit: VALIDATOR_SLUGS
             .iter()
             .map(|slug| absent.join(format!("{slug}.beacon.service")))
@@ -556,7 +557,8 @@ fn aggregate_timeout_budget_rejects_assembly_and_authorization_before_input_or_c
     }
     let local = || LocalInputs {
         public_inputs: absent.join("public-inputs"),
-        beacon_inputs: absent.join("beacon-inputs.json"),
+        beacon_inputs: Some(absent.join("beacon-inputs.json")),
+        pq_seat: Vec::new(),
         beacon_validator_unit: VALIDATOR_SLUGS
             .iter()
             .map(|slug| absent.join(format!("{slug}.beacon.service")))
@@ -768,6 +770,7 @@ fn topology_intent_forbids_generated_pins_and_plans() {
     assert!(decode_inventory(&bytes, "topology intent").is_err());
     for field in [
         "beacon_bootstrap",
+        "pq_bootstrap",
         "operator_public_key",
         "runtime_client_config_sha256",
         "next_genesis_hash",

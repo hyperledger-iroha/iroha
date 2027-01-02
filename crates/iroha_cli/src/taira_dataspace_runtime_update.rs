@@ -10,7 +10,7 @@ use iroha_crypto::Hash;
 const MAX_UPDATES: usize = 16;
 const CHAIN_SCHEMA: &str = "iroha.dataspace-runtime-update-chain-verification.v1";
 
-const BASE: &str = "/private/runtime/taira-public-reset";
+const BASE: &str = "/data/taira-kusd/private/runtime/taira-public-reset";
 const RECORDS: [&str; 7] = [
     "intent.json",
     "result.json",
@@ -868,8 +868,8 @@ fn validate_records(
             && text(result, "network_id")? == network.to_string()
             && text(deployment, "network_id")? == network.to_string()
             && text(deployment, "runtime_root")? == BASE
-            && text(deployment, "config_root")? == "/srv/taira"
-            && text(deployment, "state_root")? == "/var/lib/taira",
+            && text(deployment, "config_root")? == "/data/taira-kusd/srv/taira"
+            && text(deployment, "state_root")? == "/data/taira-kusd/var/lib/taira",
         "runtime update source, network or retained roots differ",
     )?;
     for name in [
@@ -1203,7 +1203,7 @@ fn metadata_value(meta: &fs::Metadata) -> Result<json::Value> {
 fn process(role: &str) -> Result<BTreeMap<String, String>> {
     let result = std::process::Command::new("/usr/bin/systemctl").args(["show", "--all",
         "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,SubState,MainPID,ControlPID,InvocationID,NRestarts,Job",
-        &format!("iroha3d-{role}.service")]).output()?;
+        &format!("{}.service", role.replacen("taira-validator-", "taira-kusd-validator-", 1))]).output()?;
     require(
         result.status.success() && result.stdout.len() <= 65536,
         "runtime process observation failed",
@@ -1632,7 +1632,10 @@ impl Verified {
                 let role = format!("taira-validator-{}", index + 1);
                 let unit = &rows(field(plan, "units")?)?[index];
                 let after = &final_rows[index];
-                let fragment = PathBuf::from(format!("/etc/systemd/system/iroha3d-{role}.service"));
+                let fragment = PathBuf::from(format!(
+                    "/etc/systemd/system/{}.service",
+                    role.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                ));
                 root_path(&fragment, false)?;
                 let raw = PublicInput::read(&fragment)?;
                 require(
@@ -1642,8 +1645,10 @@ impl Verified {
                         && digest(&raw.bytes) == text(unit, "after_sha256")?,
                     "installed runtime unit differs",
                 )?;
-                let target = PathBuf::from(format!("/srv/taira/{role}/releases/{release}"));
-                let selector = PathBuf::from(format!("/srv/taira/{role}/current"));
+                let target = PathBuf::from(format!(
+                    "/data/taira-kusd/srv/taira/{role}/releases/{release}"
+                ));
+                let selector = PathBuf::from(format!("/data/taira-kusd/srv/taira/{role}/current"));
                 require(
                     fs::symlink_metadata(&selector)?.uid() == 0
                         && fs::read_link(&selector)? == target
@@ -1655,7 +1660,10 @@ impl Verified {
                         == *field(after, "config_stamp")?,
                     "retained runtime config metadata changed",
                 )?;
-                let state = root_path(&PathBuf::from(format!("/var/lib/taira/{role}")), true)?;
+                let state = root_path(
+                    &PathBuf::from(format!("/data/taira-kusd/var/lib/taira/{role}")),
+                    true,
+                )?;
                 require(
                     json::to_value(&vec![state.dev(), state.ino()])?
                         == *field(after, "state_root_identity")?,
@@ -1750,7 +1758,7 @@ mod tests {
         for index in 1..=4 {
             let role = format!("taira-validator-{index}");
             let raw = format!(
-                "ExecStart={old} --config /srv/taira/{role}/current/config/beacon.toml --sora"
+                "ExecStart={old} --config /data/taira-kusd/srv/taira/{role}/current/config/beacon.toml --sora"
             );
             let changed = raw.replace(&old, &candidate);
             units.push(norito::json!({"role":(role.clone()),"before":(base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())),
@@ -1771,8 +1779,8 @@ mod tests {
         let intent = norito::json!({"schema":"taira.daemon-update.plan.v2","operation":(operation.clone()),"commit":SOURCE,
             "network_id":(network.to_string()),"secret_contents_read":false,"transaction_submission":false,
             "python_transaction_submission":false,"units":units,"artifacts":artifacts,
-            "deployment":{"runtime_root":BASE,"config_root":"/srv/taira","state_root":"/var/lib/taira",
-                "network_id":(network.to_string()),"genesis_manifest":"/srv/taira/genesis-manifest.json",
+            "deployment":{"runtime_root":BASE,"config_root":"/data/taira-kusd/srv/taira","state_root":"/data/taira-kusd/var/lib/taira",
+                "network_id":(network.to_string()),"genesis_manifest":"/data/taira-kusd/srv/taira/genesis-manifest.json",
                 "kura_hash_journal":"storage/kura/blocks/canonical/blocks.hashes",
                 "current":{"commit":PREVIOUS,"daemon":old}}});
         let result = norito::json!({"schema":"taira.daemon-update.result.v2","commit":SOURCE,"network_id":(network.to_string()),
@@ -1929,7 +1937,7 @@ mod tests {
             let mut units = Vec::new();
             for peer in 0..4 {
                 let role = format!("taira-validator-{}", peer + 1);
-                let raw = prior_records.as_ref().map_or_else(|| format!("ExecStart={old_daemon} --config /srv/taira/{role}/current/config/beacon.toml --sora\n").into_bytes(), |prior| base64::engine::general_purpose::STANDARD
+                let raw = prior_records.as_ref().map_or_else(|| format!("ExecStart={old_daemon} --config /data/taira-kusd/srv/taira/{role}/current/config/beacon.toml --sora\n").into_bytes(), |prior| base64::engine::general_purpose::STANDARD
                         .decode(
                             text(
                                 &rows(field(&prior["intent.json"], "units").unwrap()).unwrap()
@@ -2574,9 +2582,11 @@ mod tests {
         let mut installed_rows = Vec::new();
         for index in 0..4 {
             let role = format!("taira-validator-{}", index + 1);
-            let source = format!("/srv/taira/{role}/releases/{PREVIOUS}/config/beacon.toml");
-            let sibling =
-                format!("/srv/taira/{role}/releases/{PREVIOUS}/config/.beacon.toml.{operation}");
+            let source =
+                format!("/data/taira-kusd/srv/taira/{role}/releases/{PREVIOUS}/config/beacon.toml");
+            let sibling = format!(
+                "/data/taira-kusd/srv/taira/{role}/releases/{PREVIOUS}/config/.beacon.toml.{operation}"
+            );
             let before = norito::json!([1, (10 + index), 33152, 0, 0, 1, 100, 1000, 1000]);
             let staged = norito::json!([1, (20 + index), 33152, 0, 0, 1, 90, 2000, 2000]);
             let installed = norito::json!([1, (20 + index), 33152, 0, 0, 1, 90, 2000, 3000]);
@@ -3252,7 +3262,7 @@ mod tests {
         verify_artifact(&artifact, &"a".repeat(64), 2_000_000).unwrap();
         assert!(verify_artifact(&artifact, &"b".repeat(64), 2_000_000).is_err());
         assert!(verify_artifact(&artifact, &"a".repeat(64), 2_000_001).is_err());
-        let path = Path::new("/etc/systemd/system/iroha3d-taira-validator-1.service");
+        let path = Path::new("/etc/systemd/system/taira-kusd-validator-1.service");
         let observed = BTreeMap::from(
             [
                 ("LoadState", "loaded"),

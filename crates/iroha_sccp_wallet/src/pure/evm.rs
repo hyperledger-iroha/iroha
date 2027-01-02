@@ -21,9 +21,7 @@ use std::path::Path;
 
 use iroha_data_model::bridge::SccpNetworkV1;
 use iroha_sccp::v1::{
-    constants::{
-        BSC_CHAIN_ID, ETHEREUM_CHAIN_ID, MAX_TAIRA_ACCOUNT_BYTES, MAX_VOID_FROZEN_RANGE_EVM,
-    },
+    constants::{MAX_TAIRA_ACCOUNT_BYTES, MAX_VOID_FROZEN_RANGE_EVM},
     evm_abi::{
         TransferToTairaCallV1, apply_control_calldata as abi_apply_control,
         apply_control_from_checkpoint_calldata, finalize_from_checkpoint_calldata,
@@ -32,6 +30,7 @@ use iroha_sccp::v1::{
         void_frozen_calldata as abi_void_frozen,
     },
     hashes::keccak256,
+    network::evm_chain_id,
     signature::{self, SignatureError},
 };
 use zeroize::Zeroizing;
@@ -424,17 +423,13 @@ fn minimal(word: &[u8; 32]) -> &[u8] {
 // EIP-1559 transactions
 // ---------------------------------------------------------------------------------------------
 
-/// Chain id of the EIP-1559 networks (Ethereum and BSC).
+/// Chain id of the EIP-1559 networks (Ethereum mainnet and Sepolia, and BSC).
 ///
 /// # Errors
 ///
-/// Returns [`EvmError::UnsupportedNetwork`] for Taira and TON.
+/// Returns [`EvmError::UnsupportedNetwork`] for every other network.
 pub fn eip1559_chain_id(network: SccpNetworkV1) -> Result<u64, EvmError> {
-    match network {
-        SccpNetworkV1::EthereumMainnet => Ok(ETHEREUM_CHAIN_ID),
-        SccpNetworkV1::BscMainnet => Ok(BSC_CHAIN_ID),
-        other => Err(EvmError::UnsupportedNetwork(other)),
-    }
+    evm_chain_id(network).ok_or(EvmError::UnsupportedNetwork(network))
 }
 
 /// The most one EIP-1559 transaction may charge its payer on one network, in wei.
@@ -1236,7 +1231,11 @@ mod tests {
             ),
             Err(EvmError::ZeroGasLimit)
         );
-        for network in [SccpNetworkV1::SoraTaira, SccpNetworkV1::TonMainnet] {
+        for network in [
+            SccpNetworkV1::SoraTaira,
+            SccpNetworkV1::TonMainnet,
+            SccpNetworkV1::SolanaTestnet,
+        ] {
             assert_eq!(
                 eip1559_chain_id(network),
                 Err(EvmError::UnsupportedNetwork(network))
@@ -1244,6 +1243,10 @@ mod tests {
         }
         assert_eq!(eip1559_chain_id(SccpNetworkV1::EthereumMainnet), Ok(1));
         assert_eq!(eip1559_chain_id(SccpNetworkV1::BscMainnet), Ok(56));
+        assert_eq!(
+            eip1559_chain_id(SccpNetworkV1::EthereumSepolia),
+            Ok(11_155_111)
+        );
     }
 
     #[test]
@@ -1480,7 +1483,7 @@ mod tests {
             max_total_fee: 250_000_000_000_000_000,
         };
         let quoted = |priority: u128, base: u128, gas_limit: u64| Eip1559TransactionV1 {
-            chain_id: ETHEREUM_CHAIN_ID,
+            chain_id: 1,
             nonce: 0,
             max_priority_fee_per_gas: priority,
             max_fee_per_gas: base.saturating_mul(2).saturating_add(priority),

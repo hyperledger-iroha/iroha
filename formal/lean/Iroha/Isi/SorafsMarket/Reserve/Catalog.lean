@@ -6,6 +6,7 @@ namespace Iroha.Isi.SorafsMarket.Reserve
 
 isi "iroha.instruction.v1::sorafs::SetSorafsReservePolicy" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/sorafs_reserve.rs::impl Execute for SetSorafsReservePolicy",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn backs_privacy_pool(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs_reserve.rs::fn ensure_apr_rotation_has_no_debt(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs_reserve.rs::fn append_reserve_event_journal(",
     "crates/iroha_core/src/smartcontracts/isi/sorafs_reserve.rs::fn emit_reserve_policy_activation(",
@@ -21,7 +22,7 @@ isi "iroha.instruction.v1::sorafs::SetSorafsReservePolicy" where
   characterization := [SetPolicy.ok_iff]
   effects := [SetPolicy.within]
   authority := [SetPolicy.authority]
-  invariant := [SetPolicy.revision, Inv.set]
+  invariant := [SetPolicy.revision, SetPolicy.unpooled, Inv.set]
 
 isi "iroha.instruction.v1::sorafs::RegisterSorafsReserveAccount" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/sorafs_reserve.rs::impl Execute for RegisterSorafsReserveAccount",

@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use super::{SccpCommitteePinV1, SccpNetworkV1, word_u64, word_u128};
 use crate::v1::{hashes::keccak256, network::tag};
 
-/// Canonical keyless CREATE2 proxy, identical on Ethereum and BSC.
+/// Canonical keyless CREATE2 proxy, identical on Ethereum, Sepolia and BSC.
 pub const SCCP_EVM_DEPLOYER: [u8; 20] = [
     0x4e, 0x59, 0xb4, 0x48, 0x47, 0xb3, 0x79, 0x57, 0x85, 0x88, 0x92, 0x0c, 0xa7, 0x8f, 0xbf, 0x26,
     0xc0, 0xb4, 0x95, 0x6c,
@@ -49,7 +49,7 @@ pub struct ConstructorArgsV1 {
     pub taira_network_id: [u8; 32],
     /// Native consensus identity.
     pub consensus_instance: [u8; 32],
-    /// Destination profile; the constructor rejects profiles other than Ethereum and BSC.
+    /// Destination profile; the constructor rejects profiles other than Ethereum, Sepolia and BSC.
     pub network: SccpNetworkV1,
     /// Nonzero route revision.
     pub route_revision: u32,

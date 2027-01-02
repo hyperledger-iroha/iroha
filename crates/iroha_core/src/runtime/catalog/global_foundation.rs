@@ -9,7 +9,7 @@
 //! frozen. A later composition is another recipe under its own name.
 
 use super::*;
-use crate::runtime::vault_deposit_query;
+use crate::runtime::{ironwood, vault_deposit_query};
 use iroha_data_model::{
     parameter::{CustomParameter, CustomParameterId},
     runtime::axt_source_receipts,
@@ -23,7 +23,7 @@ struct Recipe {
     modules: &'static [&'static str],
     /// One wire of each native addition, which binds it to its own implementation. Those
     /// implementations give the marker its meaning, whichever predecessor the native code was
-    /// composed against. An addition that binds no wire is named by its verifier module.
+    /// composed against. A light-client verifier binds no wire, so its module stands for it.
     owners: &'static [&'static str],
 }
 
@@ -45,20 +45,43 @@ const SCCP: Recipe = Recipe {
     owners: &[additions::SCCP_RISK.instructions[0]],
 };
 
-/// The first verifier of Solana, whose events Taira's own validators attest. It binds no
-/// instruction, and no network has it from the baseline.
-const SOLANA_VERIFIER: &str = "iroha.sccp.light_client.solana-mainnet.v1";
+/// The Solana testnet light-client verifier. It binds no instruction.
+const SOLANA_TESTNET_VERIFIER: &str = "iroha.sccp.light_client.solana-testnet.v1";
 
-/// The additions of [`SCCP`] and the verifier of Solana. The verifier is what tells the two
-/// apart, so it marks this recipe.
-const SCCP_SOLANA: Recipe = Recipe {
-    name: "runtime_sccp_solana_foundation_v1",
+/// The Ethereum Sepolia light-client verifier. It binds no instruction.
+const ETHEREUM_SEPOLIA_VERIFIER: &str = "iroha.sccp.light_client.ethereum-sepolia.v1";
+
+/// The Ethereum mainnet light-client verifier that follows version one and reads the headers of
+/// the Gloas upgrade. It binds no instruction.
+const SECOND_ETHEREUM_MAINNET_VERIFIER: &str = "iroha.sccp.light_client.ethereum-mainnet.v2";
+
+/// The later testnet verifiers, which prove nothing until an action of the operator names one.
+/// A genesis that selects them prolongs its light clients without a runtime change.
+const SLEEPING_VERIFIERS: [&str; 5] = [
+    "iroha.sccp.light_client.ton-testnet.v3",
+    "iroha.sccp.light_client.ethereum-sepolia.v2",
+    "iroha.sccp.light_client.solana-testnet.v2",
+    "iroha.sccp.light_client.solana-testnet.v3",
+    "iroha.sccp.light_client.solana-testnet.v4",
+];
+
+/// The additions of [`SCCP`], the Solana testnet and Ethereum Sepolia verifiers and the Ethereum
+/// mainnet verifier that follows version one. Its genesis also provisions the escrows of the
+/// Solana testnet and Ethereum Sepolia routes.
+const SCCP_TESTNETS: Recipe = Recipe {
+    name: "runtime_sccp_testnets_foundation_v1",
     modules: &[
         additions::SCCP_RISK.module,
         SECOND_TON_TESTNET_VERIFIER,
-        SOLANA_VERIFIER,
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        SECOND_ETHEREUM_MAINNET_VERIFIER,
     ],
-    owners: &[additions::SCCP_RISK.instructions[0], SOLANA_VERIFIER],
+    owners: &[
+        additions::SCCP_RISK.instructions[0],
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+    ],
 };
 
 /// The SoraFS reliability rules, which rebind existing instructions and add none.
@@ -91,36 +114,137 @@ const SCCP_CITIZEN_REFERENDA: Recipe = Recipe {
     ],
 };
 
-/// The additions of [`SCCP_SOLANA`] followed by those of [`CITIZEN_REFERENDA`].
-const SCCP_SOLANA_CITIZEN_REFERENDA: Recipe = Recipe {
-    name: "runtime_sccp_solana_citizen_referenda_foundation_v1",
+/// The additions of [`SCCP_TESTNETS`] followed by those of [`CITIZEN_REFERENDA`].
+const SCCP_TESTNETS_CITIZEN_REFERENDA: Recipe = Recipe {
+    name: "runtime_sccp_testnets_citizen_referenda_foundation_v1",
     modules: &[
         additions::SCCP_RISK.module,
         SECOND_TON_TESTNET_VERIFIER,
-        SOLANA_VERIFIER,
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        SECOND_ETHEREUM_MAINNET_VERIFIER,
         additions::CITIZEN_REFERENDA.module,
     ],
     owners: &[
         additions::SCCP_RISK.instructions[0],
-        SOLANA_VERIFIER,
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
         additions::CITIZEN_REFERENDA.instructions[0],
     ],
 };
 
-/// The public Taira selection. Bridge governance roles are separate genesis parameters.
-const TAIRA_PUBLIC: Recipe = Recipe {
-    name: "runtime_taira_public_foundation_v1",
+/// The private payment pools of Ironwood, the additions of [`SCCP_TESTNETS`], account signing keys
+/// and the query that lets a contract read the transfer signed together with its call. Ironwood
+/// replaces the native bundle and no change set composes it onto a root with SCCP accounting, so
+/// it comes first and only a genesis can select the combination.
+///
+/// Every owner is composed against the Ironwood bundle and differs from its counterpart in the
+/// other recipes. The bundle itself is no owner: [`LOCAL_TIME_IRONWOOD`] publishes it too. The
+/// query binds no instruction and publishes one implementation per services profile, so the
+/// signing keys stand for both.
+const SCCP_TESTNETS_PRIVATE_PAYMENTS: Recipe = Recipe {
+    name: "runtime_sccp_testnets_private_payments_foundation_v1",
     modules: &[
+        ironwood::MODULE,
         additions::SCCP_RISK.module,
         SECOND_TON_TESTNET_VERIFIER,
-        SOLANA_VERIFIER,
-        additions::CITIZEN_REFERENDA.module,
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        SECOND_ETHEREUM_MAINNET_VERIFIER,
+        additions::ACCOUNT_SIGNING_KEYS.module,
+        vault_deposit_query::MODULE,
+    ],
+    owners: &[
+        additions::SCCP_RISK.instructions[0],
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        additions::ACCOUNT_SIGNING_KEYS.instructions[0],
+    ],
+};
+
+/// Replacement Taira signs its application ballot owner in addition to every
+/// private-payments owner. The strict superset identifies exactly this genesis,
+/// even after an older root adopts polls through governance. No Parliament
+/// attempt table, voting authority or custody permission is added.
+const SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS: Recipe = Recipe {
+    name: "runtime_sccp_testnets_private_payments_polls_foundation_v1",
+    modules: &[
+        ironwood::MODULE,
+        additions::SCCP_RISK.module,
+        SECOND_TON_TESTNET_VERIFIER,
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        SECOND_ETHEREUM_MAINNET_VERIFIER,
+        additions::ACCOUNT_SIGNING_KEYS.module,
+        vault_deposit_query::MODULE,
+        additions::APPLICATION_POLLS.module,
+    ],
+    owners: &[
+        additions::SCCP_RISK.instructions[0],
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        additions::ACCOUNT_SIGNING_KEYS.instructions[0],
+        additions::APPLICATION_POLLS.rebinds[0],
+    ],
+};
+
+/// The paid SCCP token registration in addition to every owner of
+/// [`SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS`]. The strict superset identifies exactly this genesis,
+/// also after a root with the smaller recipe adopts the registration through governance. The
+/// registration adds one instruction and one table and rebinds nothing.
+const SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS: Recipe = Recipe {
+    name: "runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1",
+    modules: &[
+        ironwood::MODULE,
+        additions::SCCP_RISK.module,
+        SECOND_TON_TESTNET_VERIFIER,
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        SECOND_ETHEREUM_MAINNET_VERIFIER,
+        additions::ACCOUNT_SIGNING_KEYS.module,
+        vault_deposit_query::MODULE,
+        additions::APPLICATION_POLLS.module,
         additions::SCCP_TOKEN_REGISTRATION.module,
     ],
     owners: &[
         additions::SCCP_RISK.instructions[0],
-        SOLANA_VERIFIER,
-        additions::CITIZEN_REFERENDA.instructions[0],
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        additions::ACCOUNT_SIGNING_KEYS.instructions[0],
+        additions::APPLICATION_POLLS.rebinds[0],
+        additions::SCCP_TOKEN_REGISTRATION.instructions[0],
+    ],
+};
+
+/// Taira founds with [`SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS`], but its poll owner demands
+/// validators and voters with ML-DSA-65 keys. Genesis refuses this recipe with any other
+/// committee, and no later change set can select or leave that owner. It also selects the
+/// [`SLEEPING_VERIFIERS`].
+const SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS: Recipe = Recipe {
+    name: "runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1",
+    modules: &[
+        ironwood::MODULE,
+        additions::SCCP_RISK.module,
+        SECOND_TON_TESTNET_VERIFIER,
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        SECOND_ETHEREUM_MAINNET_VERIFIER,
+        SLEEPING_VERIFIERS[0],
+        SLEEPING_VERIFIERS[1],
+        SLEEPING_VERIFIERS[2],
+        SLEEPING_VERIFIERS[3],
+        SLEEPING_VERIFIERS[4],
+        additions::ACCOUNT_SIGNING_KEYS.module,
+        vault_deposit_query::MODULE,
+        additions::MLDSA_THRESHOLD_POLLS.module,
+        additions::SCCP_TOKEN_REGISTRATION.module,
+    ],
+    owners: &[
+        additions::SCCP_RISK.instructions[0],
+        SOLANA_TESTNET_VERIFIER,
+        ETHEREUM_SEPOLIA_VERIFIER,
+        additions::ACCOUNT_SIGNING_KEYS.instructions[0],
+        additions::MLDSA_THRESHOLD_POLLS.rebinds[0],
         additions::SCCP_TOKEN_REGISTRATION.instructions[0],
     ],
 };
@@ -161,25 +285,40 @@ pub const LOCAL_TIME_IRONWOOD_PARAMETER: &str = "runtime_local_time_ironwood_fou
 /// Its three Ironwood instructions share one bound implementation.
 const LOCAL_TIME_IRONWOOD: Recipe = Recipe {
     name: LOCAL_TIME_IRONWOOD_PARAMETER,
-    modules: &["iroha.ironwood.v1", "trigger_lifecycle"],
+    modules: &[ironwood::MODULE, "trigger_lifecycle"],
     owners: &[iroha_data_model::isi::privacy::BootstrapPrivacyIronwoodPoolV1::WIRE_ID],
 };
 
 /// Every foundation of this release.
-const RECIPES: [Recipe; 12] = [
+const RECIPES: [Recipe; 15] = [
     PRIVATE_SWAP,
     SCCP,
-    SCCP_SOLANA,
     SORAFS_RELIABILITY,
     CITIZEN_REFERENDA,
     SCCP_CITIZEN_REFERENDA,
-    SCCP_SOLANA_CITIZEN_REFERENDA,
-    TAIRA_PUBLIC,
     NPOS_ELECTION,
     STAKING_COMMISSION,
     AXT_SOURCE_RECEIPTS,
     LOCAL_TIME_IRONWOOD,
+    SCCP_TESTNETS,
+    SCCP_TESTNETS_CITIZEN_REFERENDA,
+    SCCP_TESTNETS_PRIVATE_PAYMENTS,
+    SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS,
+    SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS,
+    SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS,
 ];
+
+/// The SCCP routes whose escrows a genesis provisions. Every replay repeats that genesis, so
+/// the routes of a published recipe are frozen like its selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SccpRouteInventory {
+    /// The four routes of the installed baseline.
+    Baseline,
+    /// The baseline routes and TON testnet KUSD.
+    TonTestnetKusd,
+    /// The routes of [`Self::TonTestnetKusd`], Solana testnet and Ethereum Sepolia.
+    Testnets,
+}
 
 /// Whether `id` has the form reserved for foundation recipes, global or child, also when this
 /// release publishes no such foundation. A genesis that signs one must be understood in full:
@@ -218,6 +357,12 @@ pub(crate) struct GlobalFoundation {
 }
 
 impl GlobalFoundation {
+    /// The original strict poll foundation, including the signed bridge inventory.
+    pub(crate) fn taira_cars(&self) -> bool {
+        self.parameter.id().name().as_ref()
+            == SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS.name
+    }
+
     /// This recipe is confined to the zero UUID used for disposable networks.
     pub(crate) fn local_time_ironwood(&self) -> bool {
         self.parameter.id().name().as_ref() == LOCAL_TIME_IRONWOOD.name
@@ -321,10 +466,11 @@ impl ReleaseCatalog {
             let compiled = |module: &str| {
                 self.additions.iter().any(|entry| entry.module == module)
                     || self.sccp_verifiers().any(|(name, _, _)| name == module)
-                    || (module == vault_deposit_query::MODULE
-                        && !self.vault_deposit_queries.is_empty())
                     || (module == axt_source_receipts::MODULE
                         && !self.axt_receipt_compositions.is_empty())
+                    || (module == vault_deposit_query::MODULE
+                        && !self.vault_deposit_queries.is_empty())
+                    || (module == ironwood::MODULE && self.ironwood.is_some())
             };
             let (selection, definitions) = if recipe.name == LOCAL_TIME_IRONWOOD.name {
                 self.build_local_time_ironwood()?
@@ -343,21 +489,8 @@ impl ReleaseCatalog {
                         .find(|binding| binding.wire_id == *owner)
                         .map(|binding| binding.implementation)
                         .or_else(|| {
-                            if *owner == vault_deposit_query::MODULE {
-                                return self
-                                    .vault_deposit_queries
-                                    .get(&selection.services_profile)
-                                    .copied()
-                                    .filter(|id| selection.active.binary_search(id).is_ok());
-                            }
-                            None
-                        })
-                        .or_else(|| {
-                            self.sccp_verifiers()
-                                .find(|(module, services, _)| {
-                                    module == owner && *services == selection.services_profile
-                                })
-                                .map(|(_, _, id)| id)
+                            self.selected_sccp_verifiers(&selection)
+                                .find(|id| self.native_module(id) == Some(*owner))
                         })
                         .filter(|id| !self.baseline_definitions.contains(id))
                         .ok_or_else(|| {
@@ -417,24 +550,37 @@ impl ReleaseCatalog {
         self.compiled_recipe(&SCCP)
     }
 
-    /// Whether the selection installed before genesis execution provisions the SCCP
-    /// route inventory, with or without Solana's verifier and citizen referenda.
-    pub(crate) fn is_sccp_foundation(
+    /// The founding selection of a bridge operator's network with private payments.
+    ///
+    /// # Errors
+    /// This release does not compile the recipe.
+    pub(crate) fn private_payments_foundation(&self) -> Result<&GlobalFoundation, CatalogError> {
+        self.compiled_recipe(&SCCP_TESTNETS_PRIVATE_PAYMENTS)
+    }
+
+    /// The SCCP routes that the selection installed before genesis execution provisions.
+    /// Only an exact recipe extends the baseline, with or without citizen referenda or private
+    /// payments.
+    pub(crate) fn sccp_route_inventory(
         &self,
         selection: &RootSelectionV1,
-    ) -> Result<bool, CatalogError> {
-        for recipe in [
-            &SCCP,
-            &SCCP_CITIZEN_REFERENDA,
-            &SCCP_SOLANA,
-            &SCCP_SOLANA_CITIZEN_REFERENDA,
-            &TAIRA_PUBLIC,
+    ) -> Result<SccpRouteInventory, CatalogError> {
+        use SccpRouteInventory::{Baseline, Testnets, TonTestnetKusd};
+        for (recipe, inventory) in [
+            (&SCCP, TonTestnetKusd),
+            (&SCCP_CITIZEN_REFERENDA, TonTestnetKusd),
+            (&SCCP_TESTNETS, Testnets),
+            (&SCCP_TESTNETS_CITIZEN_REFERENDA, Testnets),
+            (&SCCP_TESTNETS_PRIVATE_PAYMENTS, Testnets),
+            (&SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS, Testnets),
+            (&SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS, Testnets),
+            (&SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS, Testnets),
         ] {
             if selection == &self.compiled_recipe(recipe)?.selection {
-                return Ok(true);
+                return Ok(inventory);
             }
         }
-        Ok(false)
+        Ok(Baseline)
     }
 
     fn compiled_recipe(&self, recipe: &Recipe) -> Result<&GlobalFoundation, CatalogError> {
@@ -491,15 +637,78 @@ pub fn sccp_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
     genesis_parameter(&SCCP)
 }
 
-/// Canonical parameter for signing into an original global genesis to select everything that
-/// [`sccp_genesis_parameter_v1`] selects and the verifier of Solana. The verifier stays dormant
-/// until governance enacts Solana's first profile. It cannot activate or change a running
-/// network, which adopts the verifier through a governed change set.
+/// Canonical parameter for signing into an original global genesis to select the baseline
+/// plus everything that [`sccp_genesis_parameter_v1`] selects, the verifiers and route escrows
+/// of Solana testnet and Ethereum Sepolia, and the second Ethereum mainnet verifier, which reads
+/// the headers of the Gloas upgrade. No later change can add an escrow, so a network that shall
+/// ever serve one of these routes must be founded with it.
+/// It cannot activate or change a running network.
 ///
 /// # Errors
 /// Returns an error if the release cannot compile the closed foundation.
-pub fn sccp_solana_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
-    genesis_parameter(&SCCP_SOLANA)
+pub fn sccp_testnets_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&SCCP_TESTNETS)
+}
+
+/// Canonical parameter for signing into an original global genesis to select the baseline
+/// plus everything that [`sccp_testnets_genesis_parameter_v1`] selects and citizen referenda.
+/// It cannot activate or change a running network.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn sccp_testnets_citizen_referenda_genesis_parameter_v1()
+-> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&SCCP_TESTNETS_CITIZEN_REFERENDA)
+}
+
+/// Canonical parameter for signing into an original global genesis to select the private payment
+/// pools of Ironwood, everything that [`sccp_testnets_genesis_parameter_v1`] selects, account
+/// signing keys and the query with which a contract reads the transfer signed together with its
+/// call. No later change set adds the pools to a network with SCCP accounting. A network
+/// founded with it can still adopt the anonymous Parliament, keyless referenda and keyed State
+/// through governed change sets. It has no pool yet: a holder of `CanEnactGovernance` creates one
+/// per asset.
+/// It cannot activate or change a running network.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn sccp_testnets_private_payments_genesis_parameter_v1() -> Result<CustomParameter, CatalogError>
+{
+    genesis_parameter(&SCCP_TESTNETS_PRIVATE_PAYMENTS)
+}
+
+/// Signed genesis parameter for the testnet bridges, private payments, signing
+/// keys, vault receipts and native application polls from the first block.
+///
+/// # Errors
+/// The release cannot compile the complete selection.
+pub fn sccp_testnets_private_payments_polls_genesis_parameter_v1()
+-> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS)
+}
+
+/// Canonical parameter for signing into an original global genesis to select everything that
+/// [`sccp_testnets_private_payments_polls_genesis_parameter_v1`] selects and the paid SCCP token
+/// registration, so any account can register a token from the first block without a vote.
+/// It cannot activate or change a running network.
+///
+/// # Errors
+/// The release cannot compile the complete selection.
+pub fn sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+-> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS)
+}
+
+/// The same selection as [`sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1`]
+/// with the poll owner for a network that votes with ML-DSA-65: only accounts with an ML-DSA-65
+/// key can enroll. Genesis refuses it unless its authority and every validator have such a key,
+/// the network uses NPoS and the XMSS keys of all seats are signed for its beacon family.
+///
+/// # Errors
+/// The release cannot compile the complete selection.
+pub fn sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1()
+-> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS)
 }
 
 /// Canonical parameter for signing into an original global genesis to select the
@@ -536,27 +745,6 @@ pub fn sccp_citizen_referenda_genesis_parameter_v1() -> Result<CustomParameter, 
     genesis_parameter(&SCCP_CITIZEN_REFERENDA)
 }
 
-/// Canonical parameter for signing into an original global genesis to select everything that
-/// [`sccp_solana_genesis_parameter_v1`] selects and citizen referenda. It cannot activate or
-/// change a running network.
-///
-/// # Errors
-/// Returns an error if the release cannot compile the closed foundation.
-pub fn sccp_solana_citizen_referenda_genesis_parameter_v1() -> Result<CustomParameter, CatalogError>
-{
-    genesis_parameter(&SCCP_SOLANA_CITIZEN_REFERENDA)
-}
-
-/// Sign the public Taira selection into an original global genesis. It includes SCCP
-/// accounting, the TON and Solana verifiers, citizen referenda and paid permissionless
-/// SCCP token registration. A running root adopts additions through governance.
-///
-/// # Errors
-/// The release cannot compile the complete Taira selection.
-pub fn taira_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
-    genesis_parameter(&TAIRA_PUBLIC)
-}
-
 /// Sign this parameter into an original global genesis to select nomination-weighted
 /// Phragmén elections. A running network requires a governed runtime change set.
 ///
@@ -577,40 +765,124 @@ pub fn commission_only_genesis_parameter() -> Result<CustomParameter, CatalogErr
 }
 
 #[cfg(test)]
+pub(in crate::runtime) use tests::print_selection_identities;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Print the public identity vector for the installer and Uranai's checkpoint check.
     #[test]
-    fn signed_deposits_and_direct_poll_registration_share_the_anonymous_services_profile() {
-        // Compile the shared prerequisites without declaring a second public recipe.
+    fn application_poll_genesis_identities() {
+        print_poll_identities(
+            &SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS,
+            additions::APPLICATION_POLLS,
+        );
+    }
+
+    /// The same vector for the network that votes with ML-DSA-65. Its selection differs from the
+    /// one with the ordinary polls in the poll owner and the sleeping verifiers alone.
+    #[test]
+    fn mldsa_genesis_identities_for_application_polls() {
+        use crate::runtime::catalog::single_rebind::{
+            application_polls_enabled, threshold_poll_owner,
+        };
         let catalog = release_catalog().unwrap();
-        let (selection, definitions) = catalog
-            .build_foundation(&[
-                additions::PARLIAMENT_ANONYMOUS.module,
-                additions::ACCOUNT_SIGNING_KEYS.module,
-                additions::MLDSA_THRESHOLD_POLLS.module,
-                vault_deposit_query::MODULE,
-            ])
+        let strict = catalog
+            .compiled_recipe(&SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS)
             .unwrap();
-        selection.check_closure(&definitions).unwrap();
-        let query = catalog.vault_deposit_queries[&selection.services_profile];
-        assert!(definitions.contains_key(&query));
-        assert!(selection.active.binary_search(&query).is_ok());
-        assert!(single_rebind::threshold_poll_owner(&selection).unwrap());
-        assert!(crate::runtime::application_polls_enabled(&selection).unwrap());
+        let ordinary = catalog
+            .compiled_recipe(&SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS)
+            .unwrap();
+        assert!(threshold_poll_owner(&strict.selection).unwrap());
+        assert!(!threshold_poll_owner(&ordinary.selection).unwrap());
+        assert!(application_polls_enabled(&strict.selection).unwrap());
+        assert!(!crate::runtime::parliament_anonymous_installed(&strict.selection).unwrap());
+        let wire = additions::APPLICATION_POLLS.rebinds[0];
+        let at = |selection: &RootSelectionV1| {
+            let mut bindings = selection.bindings.iter();
+            bindings
+                .position(|binding| binding.wire_id == wire)
+                .unwrap()
+        };
+        let (mut same, place) = (strict.selection.clone(), at(&strict.selection));
+        let (before, after) = (&ordinary.selection.bindings[place], &same.bindings[place]);
+        assert_eq!(at(&ordinary.selection), place);
+        assert_eq!(before.interface, after.interface);
+        assert_ne!(before.implementation, after.implementation);
+        let implementations = (before.implementation, after.implementation);
+        same.bindings[place] = before.clone();
+        same.active.retain(|id| *id != implementations.1);
+        same.active.push(implementations.0);
+        same.active.sort_unstable();
+        let sleeping: BTreeSet<_> = catalog
+            .selected_sccp_verifiers(&strict.selection)
+            .filter(|id| !ordinary.selection.active.contains(id))
+            .collect();
         assert_eq!(
-            vault_deposit_query::access(&selection, 1),
-            vault_deposit_query::Access::Enabled
+            sleeping
+                .iter()
+                .map(|id| catalog.native_module(id).unwrap())
+                .collect::<BTreeSet<_>>(),
+            SLEEPING_VERIFIERS.into()
         );
-        assert_eq!(
-            vault_deposit_query::access(&catalog.baseline, 1),
-            vault_deposit_query::Access::Legacy
+        same.active.retain(|id| !sleeping.contains(id));
+        assert_eq!(same, ordinary.selection);
+        print_poll_identities(
+            &SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS,
+            additions::MLDSA_THRESHOLD_POLLS,
         );
-        assert!(!vault_deposit_query::preserves_reservation(
-            catalog,
-            &selection,
-            &catalog.baseline
-        ));
+    }
+
+    fn print_poll_identities(recipe: &Recipe, owner: additions::Addition) {
+        let catalog = release_catalog().unwrap();
+        let found = catalog.compiled_recipe(recipe).unwrap();
+        assert_eq!(found.identity, found.selection.id().unwrap());
+        let vault = catalog.vault_deposit_queries[&found.selection.services_profile];
+        assert!(found.selection.active.contains(&vault));
+        print_selection_identities(&found.selection, owner);
+    }
+
+    /// The identities that an application pins for one selection of a network.
+    pub(in crate::runtime) fn print_selection_identities(
+        root: &RootSelectionV1,
+        owner: additions::Addition,
+    ) {
+        let catalog = release_catalog().unwrap();
+        let vault = catalog
+            .vault_deposit_queries
+            .get(&root.services_profile)
+            .filter(|vault| root.active.contains(vault))
+            .map_or("none".to_owned(), |vault| hex::encode(vault.0));
+        println!("selection_id_hex={}", hex::encode(root.id().unwrap().0));
+        println!("services_profile={}", hex::encode(root.services_profile.0));
+        println!("signed_vault_deposit={vault}");
+        for (name, wire) in [
+            ("signing", "iroha.account.signing_key.set.v1"),
+            ("transfer", "iroha.transfer"),
+            ("poll", owner.rebinds[0]),
+            (
+                "token_registration",
+                additions::SCCP_TOKEN_REGISTRATION.instructions[0],
+            ),
+        ] {
+            let binding = root
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == wire)
+                .unwrap();
+            if name == "poll" {
+                assert_eq!(
+                    catalog.native_module(&binding.implementation),
+                    Some(owner.module)
+                );
+            }
+            println!("{name}_interface={}", hex::encode(binding.interface.0));
+            println!(
+                "{name}_implementation={}",
+                hex::encode(binding.implementation.0)
+            );
+        }
     }
 
     /// The genesis commitments derived from the pinned foundation catalog.
@@ -619,7 +891,7 @@ mod tests {
     /// on every start. Each new composition needs its own recipe.
     #[test]
     fn a_published_recipe_keeps_its_signed_bytes() {
-        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 10] = [
+        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 14] = [
             (
                 private_swap_genesis_parameter_v1,
                 "runtime_private_swap_foundation_v1",
@@ -646,16 +918,6 @@ mod tests {
                 "a4039daa02247fa81f99f2ea83c0433a88667ef07626aebee4433ad7cee8e1f7",
             ),
             (
-                sccp_solana_genesis_parameter_v1,
-                "runtime_sccp_solana_foundation_v1",
-                "52b4dd2a557c739f8c25ea2032947146a2b34c9427d568a10c37f7113ee580af",
-            ),
-            (
-                sccp_solana_citizen_referenda_genesis_parameter_v1,
-                "runtime_sccp_solana_citizen_referenda_foundation_v1",
-                "eb41937ea5c7c8730f23db9d1f45531c5a68857aaa0f6222d7c915b8288317a7",
-            ),
-            (
                 npos_election_genesis_parameter_v1,
                 "runtime_npos_election_foundation_v1",
                 "58d0567649d90c9d7c5343cc3f257b739705ac9d1d12babde0cae85241e6170f",
@@ -670,10 +932,38 @@ mod tests {
                 "runtime_axt_source_receipts_foundation_v1",
                 "9d1e75a1e63b2a76cfa365d40ea1ff54734b1d7103974bad92db683c8d45e727",
             ),
+            (
+                sccp_testnets_genesis_parameter_v1,
+                "runtime_sccp_testnets_foundation_v1",
+                "dceb099b1b23382ed578ebef3d0454d0b7f4ea62fbf3cb5bf7cb57b4effd9d75",
+            ),
+            (
+                sccp_testnets_citizen_referenda_genesis_parameter_v1,
+                "runtime_sccp_testnets_citizen_referenda_foundation_v1",
+                "7832ead18feb9f955dcf34b33962937b294924771c1a92426aa8fdd0e5a56d1f",
+            ),
+            (
+                sccp_testnets_private_payments_genesis_parameter_v1,
+                "runtime_sccp_testnets_private_payments_foundation_v1",
+                "7b61959bc0cc4903e41ca20a76ac1897956178747dc8714f910e0ca9decb9483",
+            ),
+            (
+                sccp_testnets_private_payments_polls_genesis_parameter_v1,
+                "runtime_sccp_testnets_private_payments_polls_foundation_v1",
+                "362d167901157c275f950a5a1a1475f6db8bf0c4def059984b903536cc800bcb",
+            ),
+            (
+                sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1,
+                "runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1",
+                "2e5b044c92a88d569dca54d82387d18168eb599475ca19e799c819799dc19e87",
+            ),
+            (
+                sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1,
+                "runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1",
+                "e4b5a5a11e02ed06b891fc37cf40dad7715f6785112c2f8458807ec7291c1ad3",
+            ),
         ];
-        // The local Ironwood and public Taira markers are checked against their
-        // respective independently reconstructed selections.
-        assert_eq!(recipes.len() + 2, RECIPES.len());
+        assert_eq!(recipes.len() + 1, RECIPES.len());
         let (marker, selection) = local_time_ironwood_genesis_v1().unwrap();
         let catalog = release_catalog().unwrap();
         let combined = catalog
@@ -698,65 +988,6 @@ mod tests {
         let pinned =
             recipes.map(|(_, name, selection)| (name.to_owned(), format!("\"{selection}\"")));
         assert_eq!(signed, pinned);
-    }
-
-    #[test]
-    fn public_taira_is_the_frozen_combined_selection_plus_paid_token_registration() {
-        let catalog = release_catalog().unwrap();
-        let prior = catalog
-            .compiled_recipe(&SCCP_SOLANA_CITIZEN_REFERENDA)
-            .unwrap();
-        let marker = taira_genesis_parameter_v1().unwrap();
-        assert_eq!(
-            marker.id().name().as_ref(),
-            "runtime_taira_public_foundation_v1"
-        );
-        let public = catalog.global_foundation(marker.id()).unwrap();
-        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
-            iroha_crypto::Hash::prehashed([0; 32]),
-        ));
-        let tokens = additions::SCCP_TOKEN_REGISTRATION;
-        let adopted = catalog
-            .activation(
-                tokens.module,
-                &prior.selection,
-                &prior.definitions,
-                network,
-                2,
-                [0x51; 32],
-            )
-            .unwrap()
-            .apply(&prior.selection, &prior.definitions)
-            .unwrap();
-        assert_eq!(adopted.selection, public.selection);
-        let mut published = prior.definitions.clone();
-        published.extend(adopted.published);
-        assert_eq!(published, public.definitions);
-        assert_eq!(
-            marker.payload().get(),
-            &format!("\"{}\"", hex::encode(adopted.selection.id().unwrap().0))
-        );
-        let registration = public
-            .selection
-            .bindings
-            .iter()
-            .find(|binding| binding.wire_id == tokens.instructions[0])
-            .unwrap();
-        assert_eq!(
-            catalog.native_module(&registration.implementation),
-            Some(tokens.module)
-        );
-        assert_eq!(
-            public.implementations,
-            &prior.implementations | &BTreeSet::from([registration.implementation])
-        );
-        assert_eq!(
-            public.selection.installed_storage.len(),
-            prior.selection.installed_storage.len() + 1
-        );
-        assert!(catalog.is_sccp_foundation(&public.selection).unwrap());
-        assert!(crate::runtime::citizen_referenda_enabled(&public.selection).unwrap());
-        assert_eq!(catalog.unsupported(&public.selection), None);
     }
 
     #[test]
@@ -819,7 +1050,10 @@ mod tests {
                 .axt_source_receipts_enabled(&found.selection)
                 .unwrap()
         );
-        assert!(!catalog.is_sccp_foundation(&found.selection).unwrap());
+        assert_eq!(
+            catalog.sccp_route_inventory(&found.selection).unwrap(),
+            SccpRouteInventory::Baseline
+        );
         assert_eq!(catalog.unsupported(&found.selection), None);
     }
 
@@ -842,70 +1076,143 @@ mod tests {
                 .baseline_definitions
                 .contains(&candidate.implementation)
         );
-        assert!(!catalog.is_sccp_foundation(&election.selection).unwrap());
+        assert_eq!(
+            catalog.sccp_route_inventory(&election.selection).unwrap(),
+            SccpRouteInventory::Baseline
+        );
     }
 
     #[test]
-    fn sccp_foundation_requires_exact_selections_and_every_consulted_recipe() {
+    fn sccp_routes_require_exact_selections_and_every_consulted_recipe() {
         let catalog = release_catalog().unwrap();
+        let routes = |selection: &RootSelectionV1| catalog.sccp_route_inventory(selection).unwrap();
         let sccp = catalog.sccp_foundation().unwrap();
         let combined = catalog.compiled_recipe(&SCCP_CITIZEN_REFERENDA).unwrap();
-        assert!(catalog.is_sccp_foundation(&sccp.selection).unwrap());
-        assert!(catalog.is_sccp_foundation(&combined.selection).unwrap());
+        for (recipe, inventory) in [
+            (&SCCP, SccpRouteInventory::TonTestnetKusd),
+            (&SCCP_CITIZEN_REFERENDA, SccpRouteInventory::TonTestnetKusd),
+            (&SCCP_TESTNETS, SccpRouteInventory::Testnets),
+            (
+                &SCCP_TESTNETS_CITIZEN_REFERENDA,
+                SccpRouteInventory::Testnets,
+            ),
+            (
+                &SCCP_TESTNETS_PRIVATE_PAYMENTS,
+                SccpRouteInventory::Testnets,
+            ),
+            (
+                &SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS,
+                SccpRouteInventory::Testnets,
+            ),
+            (
+                &SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS,
+                SccpRouteInventory::Testnets,
+            ),
+            (
+                &SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS,
+                SccpRouteInventory::Testnets,
+            ),
+        ] {
+            let found = catalog.compiled_recipe(recipe).unwrap();
+            assert_eq!(routes(&found.selection), inventory, "{}", recipe.name);
+        }
+        assert_eq!(routes(&catalog.baseline), SccpRouteInventory::Baseline);
         let mut changed = sccp.selection.clone();
         changed.bindings.pop().unwrap();
-        assert!(!catalog.is_sccp_foundation(&changed).unwrap());
+        assert_eq!(routes(&changed), SccpRouteInventory::Baseline);
 
         // The short circuit can skip the combined recipe only on an exact first match.
         let mut partial = (*catalog).clone();
         partial
             .global_foundations
             .retain(|entry| entry.parameter.id() != combined.parameter.id());
-        assert!(partial.is_sccp_foundation(&sccp.selection).unwrap());
-        assert!(partial.is_sccp_foundation(&catalog.baseline).is_err());
+        assert_eq!(
+            partial.sccp_route_inventory(&sccp.selection).unwrap(),
+            SccpRouteInventory::TonTestnetKusd
+        );
+        assert!(partial.sccp_route_inventory(&catalog.baseline).is_err());
         partial.global_foundations.push(combined.clone());
         partial
             .global_foundations
             .retain(|entry| entry.parameter.id() != sccp.parameter.id());
-        assert!(partial.is_sccp_foundation(&combined.selection).is_err());
+        assert!(partial.sccp_route_inventory(&combined.selection).is_err());
     }
 
-    /// A network founded with Solana's verifier runs what a network founded without it runs
-    /// after it adopted the verifier. Only the verifier tells the two foundings apart.
+    /// The testnets recipes add three verifiers to the published recipes. No other recipe names
+    /// one of them, and only the genesis of a testnets recipe can publish them without a change
+    /// set.
     #[test]
-    fn a_solana_recipe_is_an_sccp_foundation_that_adopted_the_verifier() {
-        let catalog = release_catalog().expect("release catalog");
-        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
-            iroha_crypto::Hash::prehashed([0; 32]),
-        ));
-        for (without, with) in [
-            (&SCCP, &SCCP_SOLANA),
-            (&SCCP_CITIZEN_REFERENDA, &SCCP_SOLANA_CITIZEN_REFERENDA),
+    fn the_testnets_recipes_add_exactly_their_verifiers() {
+        use super::super::sccp;
+        use iroha_data_model::bridge::SccpNetworkV1;
+        use iroha_sccp::light_client::profile::{SccpLcProfileCatalogV1, SccpLcProfileRefV1};
+
+        let catalog = release_catalog().unwrap();
+        let profiles = SccpLcProfileCatalogV1::compiled();
+        // The module, its network and version, and whether the recipe owns it.
+        let added = [
+            (
+                SOLANA_TESTNET_VERIFIER,
+                SccpNetworkV1::SolanaTestnet,
+                1,
+                true,
+            ),
+            (
+                ETHEREUM_SEPOLIA_VERIFIER,
+                SccpNetworkV1::EthereumSepolia,
+                1,
+                true,
+            ),
+            (
+                SECOND_ETHEREUM_MAINNET_VERIFIER,
+                SccpNetworkV1::EthereumMainnet,
+                2,
+                false,
+            ),
+        ]
+        .map(|(module, network, version, owned)| {
+            let profile = SccpLcProfileRefV1 {
+                version,
+                profile_hash: profiles.profile_hash(network, version).unwrap(),
+            };
+            (module, network, profile, owned)
+        });
+        for (smaller, larger) in [
+            (&SCCP, &SCCP_TESTNETS),
+            (&SCCP_CITIZEN_REFERENDA, &SCCP_TESTNETS_CITIZEN_REFERENDA),
         ] {
-            let founded = catalog.compiled_recipe(without).expect("compiled recipe");
-            let found = catalog.compiled_recipe(with).expect("compiled recipe");
-            let adopted = catalog
-                .activation(
-                    SOLANA_VERIFIER,
-                    &founded.selection,
-                    &founded.definitions,
-                    network,
-                    2,
-                    [0x51; 32],
-                )
-                .expect("an SCCP network can adopt the verifier")
-                .apply(&founded.selection, &founded.definitions)
-                .expect("the change set applies");
-            assert_eq!(adopted.selection, found.selection);
-            let markers: Vec<_> = found
-                .implementations
-                .difference(&founded.implementations)
-                .collect();
-            assert_eq!(markers.len(), 1);
-            assert!(!founded.definitions.contains_key(markers[0]));
-            assert!(founded.implementations.is_subset(&found.implementations));
-            assert!(catalog.is_sccp_foundation(&found.selection).unwrap());
-            assert_eq!(catalog.unsupported(&found.selection), None);
+            let before = catalog.compiled_recipe(smaller).unwrap();
+            let after = catalog.compiled_recipe(larger).unwrap();
+            let mut expected = before.selection.clone();
+            let mut implementations = before.implementations.clone();
+            let mut definitions = before.definitions.clone();
+            for (_, network, profile, owned) in added {
+                let id = sccp::descriptor(after.selection.services_profile, network, profile)
+                    .id()
+                    .unwrap();
+                assert!(!sccp::selected(&before.selection, network, profile));
+                assert!(sccp::selected(&after.selection, network, profile));
+                let at = expected.active.binary_search(&id).unwrap_err();
+                expected.active.insert(at, id);
+                assert!(!before.definitions.contains_key(&id));
+                definitions.insert(id, catalog.definitions[&id].clone());
+                if owned {
+                    implementations.insert(id);
+                }
+            }
+            assert_eq!(after.selection, expected);
+            assert_eq!(after.implementations, implementations);
+            assert_eq!(after.definitions, definitions);
+            assert_eq!(catalog.unsupported(&after.selection), None);
+        }
+        for (module, network, profile, _) in added {
+            for found in catalog.global_foundations() {
+                assert_eq!(
+                    sccp::selected(&found.selection, network, profile),
+                    found.modules.contains(&module)
+                );
+            }
+            assert!(!sccp::selected(&catalog.baseline, network, profile));
         }
     }
 
@@ -966,5 +1273,316 @@ mod tests {
             found.implementations,
             &sccp.implementations | &referenda.implementations
         );
+    }
+
+    /// The recipe is what a baseline root becomes when it adopts Ironwood, the additions of the
+    /// testnets recipe, the signing keys and the deposit query, in this order. A bridge network
+    /// cannot adopt Ironwood later, and the recipe keeps every later step of such a network open.
+    #[test]
+    fn the_private_payments_recipe_puts_ironwood_before_the_bridge_and_both_rules() {
+        use crate::runtime::{
+            citizen_referenda_enabled, keyed_state, trigger_lifecycle_enabled,
+            vault_deposit_query::{Access, access},
+        };
+        type Root = (
+            RootSelectionV1,
+            BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+        );
+
+        let catalog = release_catalog().expect("release catalog");
+        let found = catalog
+            .private_payments_foundation()
+            .expect("compiled recipe");
+        let testnets = catalog
+            .compiled_recipe(&SCCP_TESTNETS)
+            .expect("compiled recipe");
+        let payments = &catalog.ironwood.as_ref().expect("Ironwood").selection;
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0; 32]),
+        ));
+        let step = |(now, known): &Root, module: &str| -> Result<Root, CatalogError> {
+            let change = if module == ironwood::MODULE {
+                ironwood::activation_change_set_for_selection(network, 2, [0x51; 32], now, known)?
+            } else {
+                catalog.activation(module, now, known, network, 2, [0x51; 32])?
+            };
+            let applied = change
+                .apply(now, known)
+                .map_err(|error| failure(module, &error.to_string()))?;
+            assert_eq!(catalog.unsupported(&applied.selection), None, "{module}");
+            let mut known = known.clone();
+            known.extend(applied.published);
+            Ok((applied.selection, known))
+        };
+        let adopt = |start: &Root, modules: &[&str]| {
+            modules.iter().fold(start.clone(), |root, module| {
+                step(&root, module).unwrap_or_else(|error| panic!("{module}: {error}"))
+            })
+        };
+        let baseline: Root = (
+            catalog.baseline.clone(),
+            catalog
+                .baseline_definitions
+                .iter()
+                .map(|id| (*id, catalog.definitions[id].clone()))
+                .collect(),
+        );
+        let founded: Root = (found.selection.clone(), found.definitions.clone());
+        let modules = SCCP_TESTNETS_PRIVATE_PAYMENTS.modules;
+        assert_eq!(modules[0], ironwood::MODULE);
+        assert_eq!(&modules[1..6], SCCP_TESTNETS.modules);
+        let pair = [
+            additions::ACCOUNT_SIGNING_KEYS.module,
+            vault_deposit_query::MODULE,
+        ];
+        assert_eq!(modules[6..], pair);
+        assert_eq!(adopt(&baseline, modules), founded);
+        let bridge = adopt(&baseline, &modules[..6]);
+        assert_eq!(adopt(&bridge, &[pair[1], pair[0]]), founded);
+        // Nothing composes Ironwood onto the accounting, so only a genesis can combine them.
+        let without_payments = (testnets.selection.clone(), testnets.definitions.clone());
+        assert!(step(&without_payments, ironwood::MODULE).is_err());
+
+        // Beyond Ironwood: three instructions with their owners, four tables and five verifiers
+        // or queries. The kernel, services and commitment are those of Ironwood.
+        let selected = &found.selection;
+        assert_eq!(selected.bindings.len(), payments.bindings.len() + 3);
+        assert_eq!(
+            selected.installed_storage.len(),
+            payments.installed_storage.len() + 4
+        );
+        assert_eq!(
+            (
+                selected.kernel,
+                selected.services_profile,
+                selected.commitment_profile,
+                &selected.restrictions,
+            ),
+            (
+                payments.kernel,
+                payments.services_profile,
+                payments.commitment_profile,
+                &payments.restrictions,
+            )
+        );
+        assert!(ironwood::enabled(selected));
+        assert!(crate::smartcontracts::isi::sccp::risk::selected(selected));
+        assert!(!trigger_lifecycle_enabled(selected).expect("a complete selection"));
+        assert!(!citizen_referenda_enabled(selected).expect("a complete selection"));
+        let verifiers = |selection: &RootSelectionV1| {
+            catalog
+                .selected_sccp_verifiers(selection)
+                .map(|id| catalog.native_module(&id).expect("a module").to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(verifiers(selected).len(), 4);
+        assert_eq!(verifiers(selected), verifiers(&testnets.selection));
+        assert_eq!(found.implementations.len(), 4);
+        for other in catalog.global_foundations() {
+            let own = found.implementations.is_subset(&other.implementations);
+            assert_eq!(
+                other.implementations.is_disjoint(&found.implementations),
+                !own
+            );
+            // The rule holds from the first block, and only on a network founded with it.
+            assert_eq!(
+                access(&other.selection, 1) == Access::Enabled,
+                own,
+                "{}",
+                other.parameter.id()
+            );
+        }
+
+        // Later votes: the anonymous Parliament, keyless referenda and both keyed State steps.
+        // A root that takes the rules after Parliament reaches the same selection.
+        let later = [
+            additions::PARLIAMENT_ANONYMOUS.module,
+            additions::CITIZEN_REFERENDA_KEYLESS.module,
+        ];
+        let voted = adopt(&founded, &later);
+        assert_eq!(
+            adopt(&bridge, &[later[0], pair[0], later[1], pair[1]]).0,
+            voted.0
+        );
+        // Application polls are a separate decision on the already founded network.
+        // They must compose with the bridge, vault, ballot family and keyed State.
+        use crate::runtime::{application_polls_enabled, parliament_anonymous_installed};
+        assert!(!application_polls_enabled(selected).unwrap());
+        assert!(!parliament_anonymous_installed(selected).unwrap());
+        assert!(!application_polls_enabled(&voted.0).unwrap());
+        let polls = [additions::APPLICATION_POLLS.module];
+        let with_polls = catalog
+            .compiled_recipe(&SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS)
+            .unwrap();
+        let original = (with_polls.selection.clone(), with_polls.definitions.clone());
+        assert_eq!(adopt(&founded, &polls), original);
+        assert!(application_polls_enabled(&original.0).unwrap());
+        assert!(!parliament_anonymous_installed(&original.0).unwrap());
+        assert_eq!(original.0.installed_storage, selected.installed_storage);
+        assert_eq!(verifiers(&original.0), verifiers(selected));
+        assert_eq!(access(&original.0, 1), Access::Enabled);
+        assert_eq!(
+            with_polls.implementations.len(),
+            found.implementations.len() + 1
+        );
+        let polling = adopt(&voted, &polls);
+        assert_eq!(adopt(&original, &later).0, polling.0);
+        assert!(application_polls_enabled(&polling.0).unwrap());
+        assert!(parliament_anonymous_installed(&polling.0).unwrap());
+        crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
+            &polling.0,
+        )
+        .unwrap();
+        assert_eq!(verifiers(&polling.0), verifiers(selected));
+        assert_eq!(access(&polling.0, 2), Access::Enabled);
+        assert_eq!(polling.0.installed_storage, voted.0.installed_storage);
+        let mut bindings = polling.0.bindings.clone();
+        let at = bindings
+            .iter()
+            .position(|binding| binding.wire_id == additions::APPLICATION_POLLS.rebinds[0])
+            .unwrap();
+        assert_eq!(bindings[at].interface, voted.0.bindings[at].interface);
+        assert_ne!(
+            bindings[at].implementation,
+            voted.0.bindings[at].implementation
+        );
+        bindings[at] = voted.0.bindings[at].clone();
+        assert_eq!(bindings, voted.0.bindings);
+        // The next recipe is the polls recipe with the token registration. The registration keeps
+        // every binding, table and verifier, and every later vote reaches one selection whether
+        // it comes before or after the registration.
+        let tokens = additions::SCCP_TOKEN_REGISTRATION;
+        let with_tokens = catalog
+            .compiled_recipe(&SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS)
+            .unwrap();
+        let taira = (
+            with_tokens.selection.clone(),
+            with_tokens.definitions.clone(),
+        );
+        assert_eq!(adopt(&original, &[tokens.module]), taira);
+        assert_eq!(
+            with_tokens.modules.split_last().unwrap(),
+            (&tokens.module, with_polls.modules)
+        );
+        assert_eq!(taira.0.bindings.len(), original.0.bindings.len() + 1);
+        assert!(
+            original
+                .0
+                .bindings
+                .iter()
+                .all(|binding| taira.0.bindings.contains(binding))
+        );
+        let registration = taira
+            .0
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == tokens.instructions[0])
+            .unwrap();
+        assert_eq!(
+            catalog.native_module(&registration.implementation),
+            Some(tokens.module)
+        );
+        let mut tables = original.0.installed_storage.clone();
+        let table = catalog.world_storage["world.sccp_tokens"];
+        tables.insert(tables.binary_search(&table).unwrap_err(), table);
+        assert_eq!(taira.0.installed_storage, tables);
+        assert_eq!(
+            (
+                taira.0.kernel,
+                taira.0.services_profile,
+                taira.0.commitment_profile,
+                &taira.0.restrictions,
+            ),
+            (
+                original.0.kernel,
+                original.0.services_profile,
+                original.0.commitment_profile,
+                &original.0.restrictions,
+            )
+        );
+        assert_eq!(verifiers(&taira.0), verifiers(&original.0));
+        assert!(
+            with_tokens
+                .implementations
+                .is_superset(&with_polls.implementations)
+        );
+        assert_eq!(
+            with_tokens.implementations.len(),
+            with_polls.implementations.len() + 1
+        );
+        let governed = adopt(&taira, &later);
+        assert_eq!(adopt(&polling, &[tokens.module]).0, governed.0);
+        assert!(parliament_anonymous_installed(&governed.0).unwrap());
+        crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
+            &governed.0,
+        )
+        .unwrap();
+        // Citizen referenda need no Parliament before them.
+        let referenda_first = adopt(&taira, &[later[1], later[0]]);
+        assert_eq!(referenda_first.0, governed.0);
+        // Taira's recipe has the same later ways with the poll owner for ML-DSA-65.
+        let strict = catalog
+            .compiled_recipe(&SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS)
+            .unwrap();
+        let strict = (strict.selection.clone(), strict.definitions.clone());
+        let strict_voted = adopt(&strict, &later);
+        assert_eq!(adopt(&strict, &[later[1], later[0]]).0, strict_voted.0);
+        assert!(parliament_anonymous_installed(&strict_voted.0).unwrap());
+        crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
+            &strict_voted.0,
+        )
+        .unwrap();
+        assert_eq!(strict.0.installed_storage, taira.0.installed_storage);
+        assert_eq!(
+            strict_voted.0.installed_storage,
+            governed.0.installed_storage
+        );
+        for root in [&strict.0, &strict_voted.0] {
+            assert!(crate::runtime::catalog::single_rebind::threshold_poll_owner(root).unwrap());
+            assert!(application_polls_enabled(root).unwrap());
+            assert!(verifiers(root).is_superset(&verifiers(selected)));
+            assert_eq!(
+                verifiers(root).len(),
+                verifiers(selected).len() + SLEEPING_VERIFIERS.len()
+            );
+        }
+        for start in [
+            founded.clone(),
+            original,
+            voted,
+            polling,
+            taira,
+            governed,
+            strict,
+            strict_voted,
+        ] {
+            let expects_polls = application_polls_enabled(&start.0).unwrap();
+            let (keyed, _) = (0..2).fold(start, |(now, mut known), _| {
+                let step = keyed_state::next_change_set(network, &now, &known, 50, [1; 32])
+                    .expect("a keyed State step")
+                    .apply(&now, &known)
+                    .expect("the change set applies");
+                known.extend(step.published);
+                (step.selection, known)
+            });
+            assert!(keyed_state::selected(&keyed) && ironwood::enabled(&keyed));
+            assert_eq!(catalog.unsupported(&keyed), None);
+            assert_eq!(access(&keyed, 50), Access::Enabled);
+            assert_eq!(application_polls_enabled(&keyed).unwrap(), expects_polls);
+            keyed_state::schema_digest(&keyed).expect("a keyed schema");
+        }
+
+        // This release compiles these four for the services of the baseline only. A bridge network
+        // can adopt them, one with private payments has to wait for a release that carries them.
+        for addition in [
+            &additions::ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
+            &additions::SORAFS_REPAIR,
+            &additions::PRIVATE_SWAP,
+            &additions::KAGEMUSHA_REDEMPTION,
+        ] {
+            let module = addition.module;
+            assert!(step(&without_payments, module).is_ok(), "{module}");
+            assert!(step(&founded, module).is_err(), "{module}");
+        }
     }
 }

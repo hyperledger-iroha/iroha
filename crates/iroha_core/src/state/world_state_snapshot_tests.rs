@@ -2288,13 +2288,27 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
                     "B+P+K+R",
                     "Ironwood+P+K",
                     "Ironwood+P+K+R",
+                    "S+K",
+                    "S+K+R",
+                    "S+P",
+                    "S+P+R",
+                    "S+P+K",
+                    "S+P+K+R",
+                    "Ironwood+S+K",
+                    "Ironwood+S+K+R",
+                    "Ironwood+S+P+K",
+                    "Ironwood+S+P+K+R",
+                    "Ironwood+S+K+T",
+                    "Ironwood+S+K+R+T",
+                    "Ironwood+S+P+K+T",
+                    "Ironwood+S+P+K+R+T",
                 ]
                 .map(str::to_owned)
             )
             .collect::<Vec<_>>()
     );
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 27);
+    assert_eq!(family.len(), 41);
     assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
     for (_, selection) in &selections {
         selection.check_closure(&catalog.definitions).unwrap();
@@ -2492,7 +2506,7 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
 #[ignore = "native generator for portable schema literals"]
 fn print_qualified_native_world_schema_family_v1() {
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 27);
+    assert_eq!(family.len(), 41);
     println!("pub fn native_world_schema_family_v1() -> Vec<Hash> {{");
     println!("    vec![");
     for schema in family {
@@ -2507,7 +2521,8 @@ fn print_qualified_native_world_schema_family_v1() {
 fn native_schema_family_verifies_original_certified_cuts_for_each_supported_prefix() {
     use crate::runtime::catalog::additions::{
         ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, CITIZEN_REFERENDA_KEYLESS,
-        ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
+        ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, PARLIAMENT_ANONYMOUS,
+        SCCP_TOKEN_REGISTRATION, SORAFS_AUTHORITY,
     };
     use iroha_data_model::sumeragi_finality::{
         FinalityValidator, SumeragiFinalityVerifier, WorldStateSchemaPolicyV1 as _,
@@ -2546,6 +2561,14 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
     let sccp = crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap();
     let referenda = crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap();
     let both = crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap();
+    let payments =
+        crate::runtime::catalog::sccp_testnets_private_payments_genesis_parameter_v1().unwrap();
+    let polls =
+        crate::runtime::catalog::sccp_testnets_private_payments_polls_genesis_parameter_v1()
+            .unwrap();
+    let taira =
+        crate::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+            .unwrap();
     for (foundation, prefix, module, before, after) in [
         (
             None,
@@ -2614,7 +2637,147 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
             "B+A",
             "B+A+R",
         ),
-        (Some(sccp), vec![], CITIZEN_REFERENDA.module, "S", "S+R"),
+        (
+            Some(sccp.clone()),
+            vec![],
+            CITIZEN_REFERENDA.module,
+            "S",
+            "S+R",
+        ),
+        // Accounts of a bridge network register signing keys, before or after referenda.
+        (
+            Some(sccp.clone()),
+            vec![],
+            ACCOUNT_SIGNING_KEYS.module,
+            "S",
+            "S+K",
+        ),
+        (
+            Some(sccp.clone()),
+            vec![ACCOUNT_SIGNING_KEYS.module],
+            CITIZEN_REFERENDA.module,
+            "S+K",
+            "S+K+R",
+        ),
+        // It adopts Parliament before or after the keys, then keyless referenda.
+        (
+            Some(sccp.clone()),
+            vec![],
+            PARLIAMENT_ANONYMOUS.module,
+            "S",
+            "S+P",
+        ),
+        (
+            Some(sccp.clone()),
+            vec![PARLIAMENT_ANONYMOUS.module],
+            ACCOUNT_SIGNING_KEYS.module,
+            "S+P",
+            "S+P+K",
+        ),
+        (
+            Some(sccp.clone()),
+            vec![ACCOUNT_SIGNING_KEYS.module],
+            PARLIAMENT_ANONYMOUS.module,
+            "S+K",
+            "S+P+K",
+        ),
+        (
+            Some(sccp.clone()),
+            vec![PARLIAMENT_ANONYMOUS.module, ACCOUNT_SIGNING_KEYS.module],
+            CITIZEN_REFERENDA_KEYLESS.module,
+            "S+P+K",
+            "S+P+K+R",
+        ),
+        (
+            Some(sccp),
+            vec![
+                PARLIAMENT_ANONYMOUS.module,
+                CITIZEN_REFERENDA_KEYLESS.module,
+            ],
+            ACCOUNT_SIGNING_KEYS.module,
+            "S+P+R",
+            "S+P+K+R",
+        ),
+        (
+            Some(both.clone()),
+            vec![],
+            ACCOUNT_SIGNING_KEYS.module,
+            "S+R",
+            "S+K+R",
+        ),
+        // A bridge network founded with private payments adopts Parliament and referenda.
+        (
+            Some(payments.clone()),
+            vec![],
+            CITIZEN_REFERENDA.module,
+            "Ironwood+S+K",
+            "Ironwood+S+K+R",
+        ),
+        (
+            Some(payments.clone()),
+            vec![],
+            PARLIAMENT_ANONYMOUS.module,
+            "Ironwood+S+K",
+            "Ironwood+S+P+K",
+        ),
+        (
+            Some(payments),
+            vec![PARLIAMENT_ANONYMOUS.module],
+            CITIZEN_REFERENDA_KEYLESS.module,
+            "Ironwood+S+P+K",
+            "Ironwood+S+P+K+R",
+        ),
+        // Application polls add no table, so a network founded with them too has the same schemas.
+        (
+            Some(polls.clone()),
+            vec![],
+            CITIZEN_REFERENDA.module,
+            "Ironwood+S+K",
+            "Ironwood+S+K+R",
+        ),
+        (
+            Some(polls.clone()),
+            vec![],
+            PARLIAMENT_ANONYMOUS.module,
+            "Ironwood+S+K",
+            "Ironwood+S+P+K",
+        ),
+        (
+            Some(polls.clone()),
+            vec![PARLIAMENT_ANONYMOUS.module],
+            CITIZEN_REFERENDA_KEYLESS.module,
+            "Ironwood+S+P+K",
+            "Ironwood+S+P+K+R",
+        ),
+        // The token registration adds one table, at a later block or from the first one.
+        (
+            Some(polls),
+            vec![],
+            SCCP_TOKEN_REGISTRATION.module,
+            "Ironwood+S+K",
+            "Ironwood+S+K+T",
+        ),
+        (
+            Some(taira.clone()),
+            vec![],
+            CITIZEN_REFERENDA_KEYLESS.module,
+            "Ironwood+S+K+T",
+            "Ironwood+S+K+R+T",
+        ),
+        (
+            Some(taira.clone()),
+            vec![],
+            PARLIAMENT_ANONYMOUS.module,
+            "Ironwood+S+K+T",
+            "Ironwood+S+P+K+T",
+        ),
+        (
+            Some(taira),
+            vec![PARLIAMENT_ANONYMOUS.module],
+            CITIZEN_REFERENDA_KEYLESS.module,
+            "Ironwood+S+P+K+T",
+            "Ironwood+S+P+K+R+T",
+        ),
         // A network founded with them adopts another addition.
         (
             Some(referenda),
@@ -2735,6 +2898,166 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
         assert!(foreign.authenticate(&retained[1].1).is_err());
         assert_eq!(budget.reserved_bytes(), 0);
     }
+}
+
+/// A bridge network has the signing keys and the deposit query from its first block, or takes them
+/// later by change set, each at its own certified block, with or without Parliament. Only the
+/// first way also has private payments, with or without application polls, and later votes keep
+/// them. As above, the approved records are staged and every validator signs its support; this
+/// does not run a Parliament vote.
+#[test]
+fn a_bridge_network_has_or_takes_signing_keys_and_the_deposit_query_at_certified_blocks() {
+    use crate::runtime::{
+        catalog::additions::{
+            ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA_KEYLESS, PARLIAMENT_ANONYMOUS,
+        },
+        change_set::PublishedDefinitions,
+        vault_deposit_query::{Access, MODULE, access},
+    };
+    use iroha_data_model::{
+        runtime::lifecycle::ChangeSetStatusV1,
+        sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
+    };
+
+    let testnets = crate::runtime::catalog::sccp_testnets_genesis_parameter_v1().unwrap();
+    let payments =
+        crate::runtime::catalog::sccp_testnets_private_payments_genesis_parameter_v1().unwrap();
+    let polls =
+        crate::runtime::catalog::sccp_testnets_private_payments_polls_genesis_parameter_v1()
+            .unwrap();
+    let taira =
+        crate::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+            .unwrap();
+    let mut reached = Vec::new();
+    for (foundation, order) in [
+        (&payments, Vec::new()),
+        (&polls, Vec::new()),
+        (&taira, Vec::new()),
+        (&testnets, vec![ACCOUNT_SIGNING_KEYS.module, MODULE]),
+        (
+            &payments,
+            vec![
+                PARLIAMENT_ANONYMOUS.module,
+                CITIZEN_REFERENDA_KEYLESS.module,
+            ],
+        ),
+        (
+            &polls,
+            vec![
+                PARLIAMENT_ANONYMOUS.module,
+                CITIZEN_REFERENDA_KEYLESS.module,
+            ],
+        ),
+        (
+            &taira,
+            vec![
+                PARLIAMENT_ANONYMOUS.module,
+                CITIZEN_REFERENDA_KEYLESS.module,
+            ],
+        ),
+        (
+            &testnets,
+            vec![
+                PARLIAMENT_ANONYMOUS.module,
+                ACCOUNT_SIGNING_KEYS.module,
+                MODULE,
+                CITIZEN_REFERENDA_KEYLESS.module,
+            ],
+        ),
+    ] {
+        let (mut chain, _) = asset_chain_founded_with(Some(foundation.clone()));
+        {
+            let view = chain.state().view();
+            let selection = view.world().runtime_selection();
+            assert!(crate::smartcontracts::isi::sccp::risk::selected(selection));
+            assert_eq!(
+                crate::runtime::ironwood::enabled(selection),
+                foundation != &testnets
+            );
+            assert_eq!(
+                access(selection, 1) == Access::Enabled,
+                foundation != &testnets
+            );
+            assert_eq!(
+                crate::runtime::application_polls_enabled(selection).unwrap(),
+                [&polls, &taira].contains(&foundation)
+            );
+        }
+        let mut time_ms = 3_000;
+        for module in order {
+            let change = {
+                let view = chain.state().view();
+                assert_ne!(
+                    (
+                        module,
+                        access(view.world().runtime_selection(), chain.height())
+                    ),
+                    (MODULE, Access::Enabled),
+                    "the query is not active before its own change"
+                );
+                crate::runtime::release_catalog()
+                    .unwrap()
+                    .activation(
+                        module,
+                        view.world().runtime_selection(),
+                        &PublishedDefinitions(&view.world().runtime_definitions),
+                        chain.network_id(),
+                        chain.height() + 2,
+                        [0x71; 32],
+                    )
+                    .unwrap()
+            };
+            let (id, successor) = (change.id().unwrap(), change.successor);
+            let activation =
+                crate::runtime::ironwood::test_activation::schedule_change(&chain, time_ms, change);
+            chain.commit_at(time_ms, Vec::new());
+            chain.commit_at(time_ms + 1_000, Vec::new());
+            time_ms += 2_000;
+            assert_eq!(chain.height(), activation);
+            let view = chain.state().view();
+            assert_eq!(
+                view.world().runtime_change_sets().get(&id).unwrap().status,
+                ChangeSetStatusV1::Activated(activation),
+                "{module}"
+            );
+            assert_eq!(view.world().runtime_selection().id().unwrap(), successor);
+        }
+        let view = chain.state().view();
+        let selection = view.world().runtime_selection();
+        assert_eq!(access(selection, chain.height()), Access::Enabled);
+        assert!(crate::smartcontracts::isi::sccp::risk::selected(selection));
+        assert_eq!(
+            crate::runtime::ironwood::enabled(selection),
+            foundation != &testnets
+        );
+        assert_eq!(
+            crate::runtime::application_polls_enabled(selection).unwrap(),
+            [&polls, &taira].contains(&foundation)
+        );
+        reached.push(selection.id().unwrap());
+        let validators = chain
+            .validators()
+            .iter()
+            .map(|(peer, pop)| FinalityValidator {
+                public_key: peer.public_key().clone(),
+                proof_of_possession: pop.clone(),
+            })
+            .collect();
+        let mut verifier = SumeragiFinalityVerifier::new(
+            chain.genesis(),
+            chain.state().chain_id_ref().as_ref(),
+            validators,
+        )
+        .unwrap();
+        for height in 1..=chain.height() {
+            verifier
+                .verify(&crate::sumeragi::finality::build_proof(&view, height).unwrap())
+                .unwrap();
+        }
+    }
+    // Private payments keep the two ways apart, before and after the later votes.
+    let distinct: std::collections::BTreeSet<_> = reached.iter().collect();
+    assert_eq!(distinct.len(), reached.len());
 }
 
 #[test]

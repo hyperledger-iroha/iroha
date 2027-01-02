@@ -17,7 +17,7 @@
   "roles": "Current native PIPA-R, relation-specific Poseidon, PGC root binding and retained transcript roles re-read from their named source sites on 2026-10-12. Other roles retain their prior source review; anchored text is not a security proof.",
   "uses": "A consumer use states what the matching lines of sampled files of that consumer do; it is not a statement about every file. Where a role or the producer ledger covers a use, that record is the authority.",
   "producers": "Derived by the checker: every function of the ledger scopes whose own body calls a digest, with the primitives it calls, the domain literals it names and its return type. The role of each producer was assigned by reading the function.",
-  "scan": "2026-10-12 reconciliation audited file existence and primitive-name witnesses for each changed file, plus tree-unit primitive-set deltas; digest roles and consumer classifications were reviewed separately. On 2026-12-22 the matching lines of every file added or changed in the scan since then were read, and the consumer notes they fall under were corrected. On 2026-12-24 the same was done for every file added since then, chiefly the typed Kaigi calls, their payments and media route, and the CLI reward history."
+  "scan": "2026-10-12 reconciliation audited file existence and primitive-name witnesses for each changed file, plus tree-unit primitive-set deltas; digest roles and consumer classifications were reviewed separately. On 2026-12-22 the matching lines of every file added or changed in the scan since then were read, and the consumer notes they fall under were corrected. On 2026-12-24 the same was done for every file added since then, chiefly the typed Kaigi calls, their payments and media route, and the CLI reward history. On 2026-12-31 the matching lines of the rows added since then were read: the AXT pair catalog and system call, the canary frames of the Kaigi transport test, the adoption importer, the node launcher, the monitor, the derive tests and the Solana contract client. They add no digest role."
  },
  "digest_primitives": [
   {
@@ -5824,7 +5824,7 @@
    "IrohaSwift#other": ["blake2b", "blake2s", "blake3", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha3", "sm3"],
    "benchmarks#other": ["sha2-256"],
    "ci#other": ["sha2-256"],
-   "contracts#other": ["blake2b", "hkdf", "hmac", "keccak", "sha2-256"],
+   "contracts#other": ["blake2b", "hkdf", "hmac", "keccak", "sha2-256", "sha3"],
    "crates/connect_norito_bridge#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "sha2-256", "sha3"],
    "crates/iroha_aigis#other": ["sm3"],
@@ -5836,7 +5836,7 @@
    "crates/iroha_core_timed_ovn#other": ["iroha-hash", "sha2-256"],
    "crates/iroha_data_model#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "keccak", "lthash", "sha2-256", "sha3", "sm3"],
    "crates/iroha_data_model_derive#other": ["iroha-hash"],
-   "crates/iroha_deploy#other": ["blake3", "iroha-hash", "scrypt", "sha2-256"],
+   "crates/iroha_deploy#other": ["blake3", "iroha-hash", "scrypt", "sha2-256", "sm3"],
    "crates/iroha_executor_data_model#other": ["iroha-hash"],
    "crates/iroha_fold#other": ["sha2-256"],
    "crates/iroha_genesis#other": ["iroha-hash"],

@@ -173,10 +173,14 @@ def Check.valid (C : Crypto) (m : Check) : Bool :=
     m.expected.all (fun r => r.valid C.networkOk && r.network == m.network &&
       r.authority == m.authority && r.session == m.session && r.inventory == m.inventory)
 
-/-- `authenticate_musubi_pin_outbox_floor`: an earlier canonical block and its executed receipt. -/
+/-- `MAX_FLOOR_DISTANCE`. -/
+def maxFloorDistance : Nat := 256
+
+/-- `authenticate_musubi_pin_outbox_floor`: an earlier canonical block within the admitted distance
+and its executed receipt. -/
 def Floor.authentic (s : State) (f : Floor) : Bool :=
-  f.valid && decide (f.height < s.height) && s.hashes[f.height - 1]? == some f.hash &&
-    s.receipts[f.height - 1]? == some f.context
+  f.valid && decide (f.height < s.height) && decide (s.height - f.height ≤ maxFloorDistance) &&
+    s.hashes[f.height - 1]? == some f.hash && s.receipts[f.height - 1]? == some f.context
 
 def Check.guards (C : Crypto) (a : AccountId) (m : Check) (s : State) (o : Origin) : Guards :=
   originGuards s o (C.checkHash m) true a m.authority m.network ++
@@ -203,14 +207,15 @@ theorem Check.authority_signed {C a m} {w w' : W} (h : (Check.exec C a m).run w 
   simp only [Bool.and_eq_true, beq_iff_eq] at h0
   exact h0.1.1.1.1.1.1.1
 
-/-- Success means that the complete current row is the expected one. -/
+/-- Success means that the complete current row is the expected one, under a recent floor. -/
 theorem Check.exact {C a m} {w w' : W} (h : (Check.exec C a m).run w = .ok ((), w')) :
-    w.fam.rows.get a = m.expected ∧ w' = w ∧ m.floor.height < w.fam.height := by
+    w.fam.rows.get a = m.expected ∧ w' = w ∧ m.floor.height < w.fam.height ∧
+      w.fam.height - m.floor.height ≤ maxFloorDistance := by
   obtain ⟨o, _, hg, rfl⟩ := (ok_iff ..).1 h
   have h3 := hg.nth 3 rfl
   have h4 := hg.nth 4 rfl
   simp only [Floor.authentic, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h3 h4
-  exact ⟨h4.symm, rfl, h3.1.1.2⟩
+  exact ⟨h4.symm, rfl, h3.1.1.1.2, h3.1.1.2⟩
 
 /-! ## Reachability -/
 

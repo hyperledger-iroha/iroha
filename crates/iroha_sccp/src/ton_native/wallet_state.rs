@@ -178,10 +178,8 @@ pub fn authenticated_account(
     let state_hash = ton_parse_block(&header_boc, &header_hashes, header_root)
         .and_then(|block| block.new_state_hash)
         .ok_or(invalid)?;
-    let boc = parse_ton_boc_with(state_proof, memory).ok_or(invalid)?;
-    if boc.roots.is_empty() || boc.roots.len() > 2 {
-        return Err(invalid);
-    }
+    // The liteserver's proof bag: the shard block proof and the shard-state proof.
+    let boc = parse_ton_boc_with_root_slots(state_proof, memory, &mut [0; 2]).ok_or(invalid)?;
     let computed = ton_boc_cell_hashes_in_order_with(&boc, (0..boc.cells.len()).rev(), memory)
         .ok_or(invalid)?;
     let mut roots = boc
@@ -225,4 +223,157 @@ pub fn authenticated_account(
         as_of_s,
         last_lt,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::light_client::{
+        initialize_light_client_with_profiles,
+        profile::SccpChainProfilesV1,
+        state::SccpLcMemoryStateV1,
+        ton::wallet_state::{TonAccountStateProofV1, verify_wallet_state},
+    };
+    use iroha_data_model::sccp::light_client::{
+        SccpLcBootstrapV1, SccpLcInitExpectationV1, SccpLightClientParamsV1,
+    };
+
+    /// A real TON-testnet bootstrap and wallet account-state proof (`fixtures/sccp`).
+    struct Capture {
+        account: H256,
+        wallet_id: u32,
+        seqno: u32,
+        last_transaction: (u64, H256),
+        bootstrap: Vec<u8>,
+        bootstrap_ms: u64,
+        observed_ms: u64,
+        proof: TonAccountStateProofV1,
+    }
+
+    fn parse(bytes: &[u8], max_roots: usize) -> Option<TonBoc> {
+        parse_ton_boc_with_root_slots(bytes, &Memory::detached(), &mut [0; 2][..max_roots])
+    }
+
+    fn bytes(value: &norito::json::Value) -> Vec<u8> {
+        let text = value.as_str().unwrap().trim_start_matches("0x");
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Blocks before TON global version 19: an exotic state update.
+    const NATIVE_BLOCKS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/sccp/ton_testnet_wallet_state_v1.json"
+    ));
+    /// Blocks of TON global version 19: a compact state update.
+    const COMPACT_BLOCKS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/sccp/ton_testnet_wallet_state_compact_v1.json"
+    ));
+
+    fn capture(recording: &str) -> Capture {
+        let fixture: norito::json::Value = norito::json::from_str(recording).unwrap();
+        let last = &fixture["last_transaction"];
+        Capture {
+            account: bytes(&fixture["account"]).try_into().unwrap(),
+            wallet_id: u32::try_from(fixture["wallet_id"].as_u64().unwrap()).unwrap(),
+            seqno: u32::try_from(fixture["seqno"].as_u64().unwrap()).unwrap(),
+            last_transaction: (
+                last["lt"].as_str().unwrap().parse().unwrap(),
+                bytes(&last["hash"]).try_into().unwrap(),
+            ),
+            bootstrap: bytes(&fixture["bootstrap"]),
+            bootstrap_ms: fixture["bootstrap_ms"].as_u64().unwrap(),
+            observed_ms: fixture["observed_ms"].as_u64().unwrap(),
+            proof: norito::json::from_value(fixture["proof"].clone()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_real_testnet_wallet_proof_verifies_under_its_light_client() {
+        verify_capture(NATIVE_BLOCKS, false);
+    }
+
+    #[test]
+    fn a_real_testnet_wallet_proof_of_compact_blocks_verifies_under_its_light_client() {
+        verify_capture(COMPACT_BLOCKS, true);
+    }
+
+    fn verify_capture(recording: &str, compact: bool) {
+        let capture = capture(recording);
+        let crate::light_client::ton::TonMasterchainAnchorV1::Signed(signed) =
+            &capture.proof.masterchain
+        else {
+            panic!("the recordings are anchored in signed blocks");
+        };
+        for header in [&signed.header_proof, &capture.proof.shard.header_proof] {
+            let (boc, computed, root) = parse_canonical_single_root_boc(header).unwrap();
+            let block = ton_parse_block(&boc, &computed, root).unwrap();
+            assert_eq!(block.info.compact_state_update, compact);
+            assert!(block.new_state_hash.is_some());
+        }
+        let network = SccpNetworkV1::TonTestnet;
+        let profiles = SccpChainProfilesV1::latest();
+        let mut state = SccpLcMemoryStateV1::new();
+        let initial = initialize_light_client_with_profiles(
+            profiles,
+            &state,
+            network,
+            SccpLcInitExpectationV1::Absent,
+            &SccpLightClientParamsV1::defaults_for(network).unwrap(),
+            &SccpLcBootstrapV1 {
+                network,
+                bytes: capture.bootstrap.clone(),
+            },
+            capture.bootstrap_ms,
+        )
+        .expect("the captured bootstrap verifies at its clock");
+        state.install(network, &initial);
+        let verify = |account, wallet_id| {
+            verify_wallet_state(
+                profiles.ton_for(network).unwrap(),
+                &state,
+                &capture.proof,
+                account,
+                wallet_id,
+                capture.observed_ms,
+            )
+        };
+        assert_eq!(
+            verify(capture.account, capture.wallet_id).map(|wallet| wallet.seqno()),
+            Ok(capture.seqno)
+        );
+        assert!(verify(capture.account, capture.wallet_id + 1).is_err());
+        assert!(verify([0xe0; 32], capture.wallet_id).is_err());
+        // The watch lane reads its discovery cursor from the same liteserver bag; it names the
+        // wallet's last transaction as an independent indexer reports it.
+        let cursor =
+            crate::ton_watch::account_cursor(network, &capture.proof.state_proof, &capture.account)
+                .expect("cursor");
+        assert_eq!((cursor.lt, cursor.hash), capture.last_transaction);
+    }
+
+    #[test]
+    fn liteserver_bags_keep_their_roots_bounded_and_distinct() {
+        let bag = capture(NATIVE_BLOCKS).proof.state_proof;
+        assert!(
+            parse_ton_boc(&bag).is_none(),
+            "single-root callers stay strict"
+        );
+        assert!(parse(&bag, 1).is_none());
+        assert_eq!(parse(&bag, 2).map(|boc| boc.roots.len()), Some(2));
+        // Header: magic, flags and size width, offset width, cell/root/absent counts, total
+        // cell bytes, then the root list.
+        let size = usize::from(bag[4] & 0x07);
+        let roots_at = 6 + 3 * size + usize::from(bag[5]);
+        let second = roots_at + size..roots_at + 2 * size;
+        let mut duplicate = bag.clone();
+        duplicate.copy_within(roots_at..roots_at + size, second.start);
+        assert!(parse(&duplicate, 2).is_none(), "repeated root");
+        let mut outside = bag.clone();
+        outside.copy_within(6..6 + size, second.start);
+        assert!(parse(&outside, 2).is_none(), "root past the cells");
+    }
 }

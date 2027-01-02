@@ -144,7 +144,7 @@ No Taira observation or preflight was performed during milestones 3 or 4.
 Replacing twelve storage owners changes the complete World schema commitment even
 for unchanged reserve accounts, stream-token custody, provider records and aliases.
 `State::native_world_schema_hash_v1()` remains the frozen installation anchor. It
-must not pin the interpretation of all future proof heights. Core derives 27
+must not pin the interpretation of all future proof heights. Core derives 37
 distinct World schemas from explicit catalog paths. The portable verifier pins
 the same sorted set in `native_world_schema_family_v1()`. Installation metadata
 retains its wire shape. A foreign installation anchor remains a singleton.

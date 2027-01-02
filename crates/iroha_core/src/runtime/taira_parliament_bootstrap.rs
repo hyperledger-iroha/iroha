@@ -8,6 +8,10 @@
 //! enactment uses, and retains the certificate as the receipt. The first committed schedule
 //! consumes the owner authorization: no later certificate is accepted, even after a lapse.
 //!
+//! Networks 4978 and 2536 each have a recorded owner decision. A later network on the Taira chain
+//! has the operator its signed genesis fixed instead: that account sends the transaction and is
+//! the plan's runtime proposer.
+//!
 //! After the change set activates, and only on this chain and network, the retained
 //! certificate is the network-bootstrap production authority of anonymous runtime-upgrade
 //! attempts ([`ParliamentNetworkBootstrapV1`], bound to the plan identity), and its named
@@ -19,11 +23,14 @@ use iroha_crypto::PublicKey;
 use iroha_data_model::{
     NetworkId, ValidationFail,
     account::AccountId,
-    governance::anonymous_ballot::ParliamentNetworkBootstrapV1,
+    governance::anonymous_ballot::{
+        GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1, ParliamentNetworkBootstrapV1,
+    },
     isi::{
         error::InstructionExecutionError,
         taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
     },
+    parameter::sccp_operator,
     runtime::{
         lifecycle::{
             ChangeSetId, ChangeSetStatusV1, ChangeSetV1, RuntimeUpgradeActionV1,
@@ -40,7 +47,7 @@ use mv::storage::StorageReadOnly;
 
 use super::taira_activation::AdmittedSchedule;
 use crate::{
-    execution_attempt::{ExecutionAttemptError, ExecutionDeferred},
+    execution_attempt::{ExecutionAttemptError, ExecutionDeferred, json_decode_attempt_error},
     smartcontracts::Execute,
     state::{StateTransaction, WorldReadOnly},
 };
@@ -105,13 +112,25 @@ pub(super) fn validate_context(
         ));
     }
     // One certificate: its first committed schedule consumes the owner authorization, whatever
-    // became of the change set.
+    // became of the change set. Only the operator rule admits a new certificate after a lapse.
     if world
         .smart_contract_state()
         .get(&certificate_path())
         .is_some()
+        && !(plan.authorization_digest == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+            && retained_lapsed(world).map_err(ExecutionAttemptError::Deferred)?)
     {
         return Err(reject("the one certificate was already scheduled".into()));
+    }
+    // A later network may found with planned upgrades. This activation replaces the selection each
+    // of them starts from, so all of them would lapse for good.
+    if plan.authorization_digest == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+        && world
+            .runtime_change_sets()
+            .iter()
+            .any(|(_, record)| record.status == ChangeSetStatusV1::Scheduled)
+    {
+        return Err(reject("another change set is still scheduled".into()));
     }
     if world.accounts().get(&plan.runtime_proposer).is_none() {
         return Err(reject(
@@ -156,28 +175,110 @@ fn change_id(change: &ChangeSetV1) -> Result<Option<ChangeSetId>, ExecutionDefer
     }
 }
 
-/// Only Parliament has a second decision. The other original Taira schedules
-/// and the repair certificate stay limited to their original genesis.
+/// Did the retained attempt lapse? Then it selected nothing. A missing or unreadable record is no
+/// lapse.
+fn retained_lapsed(world: &impl WorldReadOnly) -> Result<bool, ExecutionDeferred> {
+    let Some(Some(old)) = verified(retained(world))? else {
+        return Ok(false);
+    };
+    let Some(id) = change_id(&old.plan.change_set)? else {
+        return Ok(false);
+    };
+    Ok(world
+        .runtime_change_sets()
+        .get(&id)
+        .is_some_and(|record| matches!(record.status, ChangeSetStatusV1::Lapsed(_))))
+}
+
+/// The two deployments with a recorded owner decision. The other original Taira schedules and the
+/// repair certificate stay limited to their original genesis.
 pub(super) fn is_deployment(chain_id: &ChainId, network: NetworkId) -> bool {
     super::taira_activation::is_taira(chain_id, network)
         || iroha_data_model::runtime::taira_parliament_bootstrap::is_taira_2536_parliament_deployment(chain_id, network)
 }
 
-/// Read the verified certificate from the authenticated universal root of its named Taira deployment.
+/// Who decides the one activation on a deployment.
+enum Decision {
+    /// The recorded owner decision of one of the two named deployments.
+    Owner,
+    /// The operator fixed by the signed genesis of a later network on the Taira chain.
+    GenesisOperator(AccountId),
+}
+
+impl Decision {
+    /// Whether the plan names this decision. The operator rule and the recorded decisions
+    /// exclude each other.
+    fn names(&self, plan: &TairaParliamentBootstrapPlanV1) -> bool {
+        let by_operator =
+            plan.authorization_digest == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
+        match self {
+            Self::Owner => !by_operator,
+            Self::GenesisOperator(operator) => by_operator && plan.runtime_proposer == *operator,
+        }
+    }
+}
+
+/// The decision this deployment accepts. Only genesis can write the operator parameter.
+fn decision(
+    world: &impl WorldReadOnly,
+    chain_id: &ChainId,
+    network: NetworkId,
+) -> Result<Option<Decision>, ExecutionDeferred> {
+    if is_deployment(chain_id, network) {
+        return Ok(Some(Decision::Owner));
+    }
+    if chain_id.as_str() != super::sorafs_repair::TAIRA_CHAIN {
+        return Ok(None);
+    }
+    let Some(parameter) = world
+        .parameters()
+        .custom()
+        .get(sccp_operator::parameter_id())
+    else {
+        return Ok(None);
+    };
+    match sccp_operator::account_id(parameter) {
+        Ok(operator) => Ok(Some(Decision::GenesisOperator(operator))),
+        Err(error) => match json_decode_attempt_error(error, |_| ()) {
+            ExecutionAttemptError::Deferred(original) => Err(original),
+            ExecutionAttemptError::Rejected(()) => Ok(None),
+        },
+    }
+}
+
+/// Whether `sender` may submit the certificate of `plan` on this deployment.
+pub(super) fn may_schedule(
+    world: &impl WorldReadOnly,
+    chain_id: &ChainId,
+    network: NetworkId,
+    plan: &TairaParliamentBootstrapPlanV1,
+    sender: &AccountId,
+) -> Result<bool, ExecutionDeferred> {
+    Ok(decision(world, chain_id, network)?.is_some_and(|decision| {
+        decision.names(plan)
+            && match decision {
+                Decision::Owner => true,
+                Decision::GenesisOperator(operator) => operator == *sender,
+            }
+    }))
+}
+
+/// Read the verified certificate from the authenticated universal root of its Taira deployment.
 fn scoped_plan(
     world: &impl WorldReadOnly,
     chain_id: &ChainId,
     network: NetworkId,
 ) -> Result<Option<TairaParliamentBootstrapPlanV1>, ExecutionDeferred> {
-    if !is_deployment(chain_id, network) {
+    let Some(decision) = decision(world, chain_id, network)? else {
         return Ok(None);
-    }
+    };
     let Some(certificate) = verified(retained(world))?.flatten() else {
         return Ok(None);
     };
     let plan = certificate.plan;
     if &plan.chain_id != chain_id
         || plan.network_id != network
+        || !decision.names(&plan)
         || crate::sumeragi::lanes::routing::read_routing_root_scope(world)?
             != Some(iroha_data_model::block::consensus::SumeragiRootScope::Global)
     {
@@ -402,5 +503,7 @@ pub(crate) fn retain_for_test(
     ParliamentNetworkBootstrapV1::taira_v1(certificate.plan.id().expect("fixture plan id"))
 }
 
+#[cfg(test)]
+mod operator_tests;
 #[cfg(test)]
 mod tests;

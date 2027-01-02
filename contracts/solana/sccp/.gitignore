@@ -1,1 +1,3 @@
-/target
+out/
+program/target/
+node_modules/

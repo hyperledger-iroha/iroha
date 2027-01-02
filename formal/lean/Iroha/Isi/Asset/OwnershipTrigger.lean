@@ -24,23 +24,51 @@ def proposed (s : State) (minting : Bool) (id : Nat) (q : UInt32) : Except Err E
     check (s.counter + 1 < 2^64) .arithmetic
   return ⟨c10,row,count⟩
 
-def Mint.native (_actor : AccountId) (id : Nat) (q : UInt32) : Prog State Unit := do
+/-- Repeats are growth, so the committed list must let the submitting account through. -/
+def Mint.admitted (s : State) (actor : AccountId) : Bool :=
+  Registry.TriggerPolicy.admitted s.registrars (s.height == 1) false actor
+
+/-- The list is asked after the enacted-payout test and before the row is looked up. -/
+def Mint.checked (s : State) (actor : AccountId) (id : Nat) (q : UInt32) : Except Err Edit := do
+  check (!(pinned s id))
+  check (Mint.admitted s actor) .unauthorized
+  proposed s true id q
+
+theorem Mint.checked_ok (s actor id q e) :
+    Mint.checked s actor id q = .ok e ↔ Mint.admitted s actor = true ∧ proposed s true id q = .ok e := by
+  cases hp : pinned s id <;> cases ha : Mint.admitted s actor <;>
+    simp [Mint.checked, proposed, select, check, hp, ha, Bind.bind, Except.bind]
+
+def Mint.native (actor : AccountId) (id : Nat) (q : UInt32) : Prog State Unit := do
   let w ← view
-  let e ← readResult (proposed w.fam true id q)
+  let e ← readResult (Mint.checked w.fam actor id q)
   setFam (writeRow w.fam w.authz id e.c10 e.row e.count false)
 
 theorem Mint.native_ok (actor id q w w') :
-    (Mint.native actor id q).run w = .ok ((),w') ↔ ∃ e, proposed w.fam true id q = .ok e ∧
+    (Mint.native actor id q).run w = .ok ((),w') ↔ Mint.admitted w.fam actor = true ∧
+      ∃ e, proposed w.fam true id q = .ok e ∧
       w' = {w with fam := writeRow w.fam w.authz id e.c10 e.row e.count false} := by
-  isi_ok [Mint.native, readResult_ok]
+  isi_ok [Mint.native, readResult_ok, Mint.checked_ok]
 
 theorem Mint.native_within (actor id q) : (Mint.native actor id q).Within Effects.tables := by
   unfold Mint.native
   effects [readResult_within]
 
-theorem Mint.native_permissionless (actor id q w e) (h : proposed w.fam true id q = .ok e) :
-    ∃ w', (Mint.native actor id q).run w = .ok ((),w') :=
-  ⟨_,(Mint.native_ok ..).2 ⟨_,h,rfl⟩⟩
+/-- The native handler itself has no owner check. Without a committed list it serves every account. -/
+theorem Mint.native_permissionless (actor id q w e) (open_ : w.fam.registrars = .absent)
+    (h : proposed w.fam true id q = .ok e) : ∃ w', (Mint.native actor id q).run w = .ok ((),w') :=
+  ⟨_,(Mint.native_ok ..).2 ⟨by simp [Mint.admitted,open_,Registry.TriggerPolicy.admitted_absent],_,h,rfl⟩⟩
+
+/-- With a committed list, after block 1, it refuses everybody who is not on it. -/
+theorem Mint.native_refuses (actor id q w w') (later : w.fam.height ≠ 1)
+    (installed : w.fam.registrars ≠ .absent) (other : ∀ l, w.fam.registrars = .listed l → actor ∉ l) :
+    (Mint.native actor id q).run w ≠ .ok ((),w') := by
+  intro h
+  have hp := ((Mint.native_ok ..).1 h).1
+  simp only [Mint.admitted,Registry.TriggerPolicy.admitted_iff,beq_iff_eq,later,installed,
+    Bool.false_eq_true,false_or] at hp
+  obtain ⟨l,hl,mem⟩ := hp
+  exact other l hl mem
 
 def Burn.after (w : World State) (id : Nat) (e : Edit) : World State :=
   {w with
@@ -79,7 +107,7 @@ def Burn.exec (actor : AccountId) (id : Nat) (q : UInt32) : Prog State Unit := d
   Burn.native actor id q
 
 theorem Mint.ok_iff (a id q w v) :
-    (Mint.exec a id q).run w = .ok ((),v) ↔ Authorized w a id ∧
+    (Mint.exec a id q).run w = .ok ((),v) ↔ Authorized w a id ∧ Mint.admitted w.fam a = true ∧
     ∃ e, proposed w.fam true id q = .ok e ∧
       v = {w with fam := writeRow w.fam w.authz id e.c10 e.row e.count false} := by
   isi_ok [Mint.exec,admit_ok,Mint.native_ok]
@@ -100,6 +128,12 @@ theorem Burn.within (a id q) : (Burn.exec a id q).Within removalEffects := by
 theorem Mint.authority {a id q w v} (h : (Mint.exec a id q).run w = .ok ((),v)) :
     Authorized w a id := ((Mint.ok_iff ..).mp h).1
 
+/-- After block 1 the submitting account must be let through by the committed list. Owning the trigger
+or holding `CanModifyTrigger` does not replace it. -/
+theorem Mint.listed {a id q w v} (h : (Mint.exec a id q).run w = .ok ((),v)) :
+    w.fam.height = 1 ∨ w.fam.registrars = .absent ∨ ∃ l, w.fam.registrars = .listed l ∧ a ∈ l := by
+  simpa [Mint.admitted,Registry.TriggerPolicy.admitted_iff] using ((Mint.ok_iff ..).mp h).2.1
+
 theorem Burn.authority {a id q w v} (h : (Burn.exec a id q).run w = .ok ((),v)) :
     Authorized w a id := ((Burn.ok_iff ..).mp h).1
 
@@ -113,6 +147,8 @@ theorem Burn.depleted_revokes (actor id q w w' e)
 
 isi "iroha.mint" / "TriggerRepetitions" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::impl Execute for Mint<u32, Trigger>",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(super) fn ensure_admitted(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_trigger_initial(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn advance_registration_generation(",
@@ -122,7 +158,7 @@ isi "iroha.mint" / "TriggerRepetitions" where
   model := Mint.exec
   characterization := [Mint.ok_iff]
   effects := [Mint.within]
-  authority := [Mint.authority]
+  authority := [Mint.authority, Mint.listed]
 
 isi "iroha.burn" / "TriggerRepetitions" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::impl Execute for Burn<u32, Trigger>",

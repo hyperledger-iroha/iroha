@@ -69,6 +69,49 @@ fn pq_beacon_pre_vote_requires_both_frames_and_binds_every_draw_field() {
         validate_control(scope, current, &proposal, &pulse_header, evidence),
         Ok(Some(draw))
     );
+    // The governance identifier survives native and portable restoration
+    // byte for byte. Freeze work and malformed/missing controls never qualify.
+    {
+        use crate::beacon::{
+            certified_pq_governance_id_v1, pq_governance_pulse_id_v1,
+            verified_pq_governance_pulse_v1,
+        };
+        use iroha_data_model::governance::types::BeaconSessionId;
+        let network = &current.network_id;
+        let slot = pulse.commitment().height;
+        let id = pq_governance_pulse_id_v1(network, slot, &draw.pulse());
+        assert_eq!(
+            certified_pq_governance_id_v1(parent.commitment(), Some(&freeze_header)),
+            Ok(None)
+        );
+        assert_eq!(
+            certified_pq_governance_id_v1(pulse.commitment(), Some(&pulse_header)),
+            Ok(Some(id))
+        );
+        assert!(certified_pq_governance_id_v1(pulse.commitment(), None).is_err());
+        assert!(certified_pq_governance_id_v1(pulse.commitment(), Some(&freeze_header)).is_err());
+        let key = (BeaconSessionId::for_network_v1(network), slot);
+        let mut world = crate::state::World::new();
+        world.pq_governance_draws = crate::state::rebuild_derived_storage_with_previous(
+            [(key, id)].into(),
+            Default::default(),
+        );
+        {
+            let view = world.view();
+            let (restored, seed) = verified_pq_governance_pulse_v1(&view, network, slot).unwrap();
+            assert_eq!(restored, id);
+            assert_ne!(seed, id);
+            assert_ne!(seed, draw.leader_seed());
+            assert_ne!(seed, draw.election_seed());
+            assert!(verified_pq_governance_pulse_v1(&view, network, slot - 1).is_none());
+            let foreign = NativeFinalityFixture::start("other").network_id();
+            assert!(verified_pq_governance_pulse_v1(&view, &foreign, slot).is_none());
+            assert_ne!(id, pq_governance_pulse_id_v1(&foreign, slot, &draw.pulse()));
+        }
+        let reverted = world.pq_governance_draws.block_and_revert();
+        use mv::storage::StorageReadOnly as _;
+        assert!(reverted.get(&key).is_none());
+    }
     let other = opening(&[1, 2]);
     let alternate = Some(PqEvidence::Opening {
         frozen: &frozen,

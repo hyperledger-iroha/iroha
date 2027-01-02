@@ -218,9 +218,9 @@ fn a_valid_change_set_can_contain_unexposed_staging_but_cannot_strand_new_exposu
         .unwrap()
         .selection;
     assert!(preserves_obligations(&*tx.world, &next));
-    risk::check_new_exposure(&mut tx, ETH, 1).unwrap();
+    risk::check_new_exposure(&mut tx, ETH, 1, 0).unwrap();
     *tx.world.runtime_selection.get_mut() = next;
-    let error = risk::check_new_exposure(&mut tx, ETH, 1).unwrap_err();
+    let error = risk::check_new_exposure(&mut tx, ETH, 1, 0).unwrap_err();
     assert!(
         error.to_string().contains("completion instructions"),
         "{error}"

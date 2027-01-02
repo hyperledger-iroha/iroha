@@ -204,7 +204,7 @@ theorem permissionless {who b : AccountId} {id : Nat} {ids : List Nat} {beacon h
   submit_permissionless_of (who := who) (b := b) (t := .consumeSortitionPulseBatch ids beacon h pulse) rfl (fun _ _ => rfl) hr
 
 isi "iroha.governance.parliament.transition.submit.v1" / "ConsumeSortitionPulseBatch" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1", "crates/iroha_core/src/governance/parliament/reducer_sortition.rs::pub fn consume_sortition_pulse_batch("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1", "crates/iroha_core/src/governance/parliament/reducer_sortition.rs::pub fn consume_sortition_pulse_batch(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn parliament_sortition_seed_v1(", "crates/iroha_core/src/beacon.rs::pub(crate) fn verified_pq_governance_pulse_v1("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

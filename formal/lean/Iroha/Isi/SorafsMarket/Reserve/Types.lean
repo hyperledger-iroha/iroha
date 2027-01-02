@@ -338,5 +338,8 @@ structure State where
   committed : Table Nat Nat
   /-- `HashOf` of a provider credit row. -/
   creditHash : Credit → Nat
+  /-- `backs_privacy_pool`: whether the account is the reserve of a private pool, which only that pool
+  can debit. `none` if the retained reserves are unreadable. -/
+  poolReserve : AccountId → Option Bool
 
 end Iroha.Isi.SorafsMarket.Reserve

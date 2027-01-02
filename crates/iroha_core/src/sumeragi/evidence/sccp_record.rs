@@ -116,7 +116,11 @@ pub(super) fn material_kind(raw: &str, budget: &AllocationBudget) -> Result<Mate
     let mut controls = budget
         .try_reserve_layouts([norito::core::DecodeBudgetContext::allocation_layout()])
         .map_err(Preparation::Admission)?;
-    let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
+    // At most the record's canonical decode bound, never the rest of the shared pool.
+    let available = budget
+        .limit_bytes()
+        .saturating_sub(budget.reserved_bytes())
+        .min(norito::canonical_decode_limits(raw.len()).max_total_allocated_bytes());
     let _allowance = budget
         .try_reserve_bytes(available)
         .map_err(Preparation::Admission)?;
@@ -340,7 +344,11 @@ pub(super) fn decode_json(
         .try_reserve_bytes(bytes)
         .map_err(Preparation::Admission)?;
     let shell = ChargedShared::reserve_from(&mut control).map_err(shared)?;
-    let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
+    // At most the record's canonical decode bound, never the rest of the shared pool.
+    let available = budget
+        .limit_bytes()
+        .saturating_sub(budget.reserved_bytes())
+        .min(norito::canonical_decode_limits(raw.len()).max_total_allocated_bytes());
     let allowance = budget
         .try_reserve_bytes(available)
         .map_err(Preparation::Admission)?;

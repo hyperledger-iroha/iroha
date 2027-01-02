@@ -612,7 +612,10 @@ impl PrepareTopologyIntent {
             let mut policy: Option<FaucetPolicyV1> = None;
             for index in 0..4 {
                 let slug = SLUGS[index];
-                let release = format!("/srv/taira/{slug}/releases/{}", revision.commit);
+                let release = format!(
+                    "/data/taira-kusd/srv/taira/{slug}/releases/{}",
+                    revision.commit
+                );
                 let client_observed =
                     observed.pin(&self.validator_client_config[index], Some(0o600), MAX_PROOF)?;
                 let client_pinned = reset::pin_owner_private_file(
@@ -665,7 +668,10 @@ impl PrepareTopologyIntent {
                 let unit = &self.initial_unit[index];
                 need(
                     unit.file_name()
-                        == Some(std::ffi::OsStr::new(&format!("iroha3d-{slug}.service"))),
+                        == Some(std::ffi::OsStr::new(&format!(
+                            "{}.service",
+                            slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                        ))),
                     "candidate initial validator unit order differs",
                 )?;
                 observed.pin(unit, Some(0o644), MAX_PROOF)?;
@@ -694,7 +700,10 @@ impl PrepareTopologyIntent {
                     artifact(
                         "validator_unit",
                         unit,
-                        format!("{release}/systemd/iroha3d-{slug}.service"),
+                        format!(
+                            "{release}/systemd/{}.service",
+                            slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                        ),
                     )?,
                 ]);
             }
@@ -812,7 +821,7 @@ mod tests {
     #[test]
     fn candidate_binaries_map_the_complete_import_to_the_validator_release() {
         let bins = Path::new("/private/import/artifacts/bin");
-        let release = "/srv/taira/taira-validator-1/releases/candidate";
+        let release = "/data/taira-kusd/srv/taira/taira-validator-1/releases/candidate";
         let binaries = candidate_binaries(bins, release).unwrap();
         assert_eq!(binaries.len(), RELEASE_BINARIES.len());
         for (entry, &(role, name, _)) in binaries.iter().zip(RELEASE_BINARIES) {

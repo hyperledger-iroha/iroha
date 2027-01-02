@@ -4002,6 +4002,120 @@ pub mod isi {
         state: &StateTransaction<'_, '_>,
         id: &AssetId,
     ) -> Result<(), Error> {
+        ensure_no_custody_owner(state, id, "KAGEMUSHA reserve overlaps game custody")
+    }
+    /// Reject a private pool reserve that something else pays from. The custody of a pool admits
+    /// its own withdrawals only and nothing ends it. The payouts of a bridge from a shared escrow
+    /// would stop for good, and so would every block with a slash from a shared stake escrow. An
+    /// account that already holds the asset is refused too, because its balance would be locked.
+    pub(crate) fn ensure_privacy_pool_reserve_available(
+        state: &StateTransaction<'_, '_>,
+        id: &AssetId,
+    ) -> Result<(), Error> {
+        ensure_no_custody_owner(state, id, "privacy pool reserve overlaps game custody")?;
+        let account = id.account();
+        let reason = if is_policy_account(state, account)? {
+            "is an account of a committed policy"
+        } else if crate::smartcontracts::code::is_historical_contract_subject(
+            &*state.world,
+            account,
+        ) {
+            "is the account of a contract"
+        } else if state
+            .world
+            .assets
+            .get(id)
+            .is_some_and(|balance| !balance.as_ref().is_zero())
+        {
+            "already holds the asset"
+        } else {
+            return Ok(());
+        };
+        Err(InstructionExecutionError::InvariantViolation(
+            format!("privacy pool reserve {id} {reason}").into(),
+        ))
+    }
+    /// Whether the protocol itself debits `account` under a committed policy. The accounts that
+    /// only the configuration of a node names cannot decide here, because validators with another
+    /// configuration would then disagree about a block.
+    fn is_policy_account(
+        state: &StateTransaction<'_, '_>,
+        account: &AccountId,
+    ) -> Result<bool, Error> {
+        let parameters = &state.world.parameters;
+        let monetary = [parameters.get_before_block(), parameters.get()]
+            .into_iter()
+            .any(|parameters| {
+                parameters.root_fees().is_some_and(|fees| {
+                    &fees.fee_sink_account_id == account
+                        || &fees.sponsor_vault_custody_account_id == account
+                }) || parameters.staking_policy().is_some_and(|staking| {
+                    &staking.stake_escrow_account_id == account
+                        || &staking.slash_sink_account_id == account
+                })
+            });
+        Ok(monetary
+            || crate::smartcontracts::isi::sorafs_reserve::is_reserve_treasury_account(
+                state.world(),
+                account,
+            )?
+            || crate::validation_fee::retained_enacted_validation_fee_account_reference(
+                state, account,
+            )
+            .is_some()
+            || crate::smartcontracts::isi::sorafs_moderation::retained_moderation_account_reference(
+                state.world(),
+                account,
+            )?
+            .is_some())
+    }
+    /// Whether `account` backs a private pool. Nothing but its pool can debit such an account, so
+    /// no policy may name it as custody afterwards.
+    pub(crate) fn backs_privacy_pool(
+        state: &StateTransaction<'_, '_>,
+        account: &AccountId,
+    ) -> Result<bool, Error> {
+        crate::privacy_state::load_privacy_public_reserve_custody_v1(
+            &state.world.privacy_commitments,
+        )
+        .map(|reserves| reserves.keys().any(|id| id.account() == account))
+        .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))
+    }
+    /// Record `id` as the empty reserve of an Orchard pool.
+    #[cfg(test)]
+    pub(crate) fn back_privacy_pool_for_test(state: &mut StateTransaction<'_, '_>, id: AssetId) {
+        use crate::privacy_state::{
+            PrivacyCommitmentKeyV1, PrivacyPublicReserveOwnerV1, PrivacyStateItemRecordV1,
+        };
+        use iroha_data_model::privacy::{
+            PrivacyNamespaceScopeV1, PrivacyOrchardPoolBootstrapDigestV1, PrivacyPoolIdV1,
+            PrivacyPoolNamespaceV1, PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1,
+        };
+        let owner = PrivacyPublicReserveOwnerV1::Orchard {
+            namespace: PrivacyRuntimeNamespaceV1::new(
+                PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1,
+                PrivacyNamespaceScopeV1::Pool(PrivacyPoolNamespaceV1 {
+                    pool_id: PrivacyPoolIdV1::new([0xD1; 32]),
+                }),
+            ),
+            bootstrap_digest: PrivacyOrchardPoolBootstrapDigestV1::new([0xD2; 32]),
+        };
+        let key = PrivacyCommitmentKeyV1::public_reserve_custody(owner.protocol_id(), &id)
+            .expect("reserve key");
+        state.world.privacy_commitments.insert(
+            key,
+            PrivacyStateItemRecordV1::PublicReserveCustody {
+                reserve_asset_id: id,
+                owner,
+                funded_allowance: Quantity::zero(),
+            },
+        );
+    }
+    fn ensure_no_custody_owner(
+        state: &StateTransaction<'_, '_>,
+        id: &AssetId,
+        game_overlap: &'static str,
+    ) -> Result<(), Error> {
         ensure_not_native_escrow_source(state, id)?;
         ensure_not_sorafs_reserve_custody_source(state, id)?;
         ensure_not_sccp_escrow_source(state, id)?;
@@ -4018,7 +4132,7 @@ pub mod isi {
             .is_some()
         {
             return Err(InstructionExecutionError::InvariantViolation(
-                "KAGEMUSHA reserve overlaps game custody".into(),
+                game_overlap.into(),
             ));
         }
         ensure_not_kagemusha_reserve_source(state.world(), id)

@@ -119,8 +119,9 @@ fn disposable_window_keeps_the_full_reservation_and_stamp() -> Result<()> {
     Ok(())
 }
 
-/// Commit candidate testing and finite windows in the positive disposable network's original genesis.
-pub(super) fn genesis(mut builder: NetworkBuilder) -> Result<NetworkBuilder> {
+/// Commit finite windows in the positive disposable network's original genesis, and the candidate
+/// policy if the ballots of this network are `testing` ones.
+pub(super) fn genesis(mut builder: NetworkBuilder, testing: bool) -> Result<NetworkBuilder> {
     let mut lifecycle = ParliamentLifecycleParametersV1::default();
     for sizing in &mut lifecycle.body_sizes {
         sizing.target_seats = 3;
@@ -154,11 +155,11 @@ pub(super) fn genesis(mut builder: NetworkBuilder) -> Result<NetworkBuilder> {
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos.into_custom_parameter(),
         )));
-    for value in [
-        ParliamentCandidateTestingPolicyV1::CANDIDATE_V1.to_custom_parameter()?,
+    let policy = ParliamentCandidateTestingPolicyV1::CANDIDATE_V1.to_custom_parameter()?;
+    for value in testing.then_some(policy).into_iter().chain([
         lifecycle.to_custom_parameter()?,
         ballot.to_custom_parameter()?,
-    ] {
+    ]) {
         builder = builder.with_genesis_instruction(SetParameter::new(Parameter::Custom(value)));
     }
     let escrow = AccountId::new(citizen(CITIZENS)?.public_key().clone());
@@ -183,6 +184,7 @@ pub(super) fn genesis(mut builder: NetworkBuilder) -> Result<NetworkBuilder> {
 pub(super) fn start_provisioned(
     builder: NetworkBuilder,
     context: &str,
+    testing: bool,
 ) -> Result<(
     integration_tests::sandbox::SerializedNetwork,
     tokio::runtime::Runtime,
@@ -219,7 +221,7 @@ pub(super) fn start_provisioned(
     );
     // The normal bootstrap funds Alice and the validators, but the ceremony carriers
     // and the quorum-authorized H5 installation are submitted by the genesis owner.
-    let builder = genesis(builder)?
+    let builder = genesis(builder, testing)?
         .with_genesis_keypair(owner.clone())
         .with_genesis_post_bootstrap_isi(vec![Mint::asset_quantity(1_000_000u32, fees).into()]);
     // Keep the network and its runtime in field order, including on early errors.
@@ -257,6 +259,7 @@ pub(super) fn start_provisioned(
 pub(super) fn start_provisioned(
     _: NetworkBuilder,
     _: &str,
+    _: bool,
 ) -> Result<(
     integration_tests::sandbox::SerializedNetwork,
     tokio::runtime::Runtime,
@@ -270,7 +273,7 @@ pub(super) fn start_provisioned(
 #[ignore = "requires the matching daemon, CLI, native DKG worker and disposable broker on loopback"]
 fn four_validators_publish_a_native_pulse_before_anonymous_activation() -> Result<()> {
     let label = "governed_activation_anonymous_native_beacon";
-    let (network, runtime, _dkg) = start_provisioned(super::builder(label)?, label)?;
+    let (network, runtime, _dkg) = start_provisioned(super::builder(label)?, label, true)?;
     runtime.block_on(network.shutdown_and_release());
     Ok(())
 }
@@ -793,6 +796,7 @@ fn authenticated_opening(
     network: &Network,
     voter: BallotBodyContextV1,
     proposal: &ProposalKind,
+    purpose: ParliamentBallotPurposeV1,
 ) -> Result<Opened> {
     let client = network.peers()[0].client();
     let proof = |h| {
@@ -867,7 +871,7 @@ fn authenticated_opening(
     check_open_board(
         &board,
         voter,
-        proposal,
+        (proposal, purpose),
         (anchor, &seal),
         (opening, &event),
         clock.ok_or_else(|| eyre!("missing certified casting clock"))?,
@@ -886,7 +890,7 @@ fn authenticated_opening(
 fn check_open_board(
     board: &ParliamentBallotBoardRecordV1,
     voter: BallotBodyContextV1,
-    proposal: &ProposalKind,
+    (proposal, purpose): (&ProposalKind, ParliamentBallotPurposeV1),
     (anchor, seal): (GovernanceAnchorV1, &SealedCredentialListPublishedV1),
     (opening, event): (GovernanceAnchorV1, &CastingOpenedV1),
     (at, clock): (BallotCastingClockV1, CastingClockEstablishedV1),
@@ -910,10 +914,7 @@ fn check_open_board(
             && seal.body_context == voter
             && event.body_context == voter
             && board.context.proposal_digest == digests::proposal_digest_v1(proposal)?
-            && board.purpose
-                == ParliamentBallotPurposeV1::CandidateTesting(
-                    ParliamentCandidateTestingPolicyV1::CANDIDATE_V1
-                )
+            && board.purpose == purpose
             && board.opening_at_ms == Some(event.opening_at_ms)
             && board.proposal_content_id
                 == iroha_data_model::governance::types::ProposalContentId::derive_checked_v1(
@@ -1021,11 +1022,13 @@ fn handled_retry_needs_a_certified_input_to_count_as_a_rejection() -> Result<()>
     Ok(())
 }
 
-/// Exercise the activated candidate with a separate runtime proposal bound to the same daemon.
+/// Exercise the activated family with a separate runtime proposal bound to the same daemon. Every
+/// board must carry `purpose`.
 pub(super) fn exercise(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     daemon_digest: [u8; 32],
+    purpose: ParliamentBallotPurposeV1,
 ) -> Result<()> {
     ensure!(
         network.validators().len() == 4
@@ -1131,7 +1134,7 @@ pub(super) fn exercise(
     let (mut seats, voter) = invitations(network, id, &clients, root, &examples)?;
     eprintln!("BALLOT_STAGE stage=registrations_checked accepted=3 refused=2");
     govern_to_opening(network, id, &clients)?;
-    let opened = authenticated_opening(network, voter, &proposal)?;
+    let opened = authenticated_opening(network, voter, &proposal, purpose)?;
     check_membership(&opened.board, &seats)?;
     // Keep the public cast order independent of the signed registration order.
     seats.shuffle(&mut rand::rng());
@@ -1463,7 +1466,12 @@ fn the_opening_binds_the_registered_assignments_and_successor_clock() -> Result<
         check_open_board(
             board,
             voter,
-            state.proposal(),
+            (
+                state.proposal(),
+                ParliamentBallotPurposeV1::CandidateTesting(
+                    ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
+                ),
+            ),
             (jury.sealed_at(), &seal),
             (opening, &opened),
             (at, clock),

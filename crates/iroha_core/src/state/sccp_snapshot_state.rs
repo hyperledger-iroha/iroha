@@ -290,31 +290,12 @@ fn inbound_face(record: &iroha_data_model::sccp::inbound::SccpInboundRecordV1) -
     (record.fee_due < burn.amount).then_some(burn.amount)
 }
 
-/// Return the ids of two ascending sequences in ascending order.
-fn merged(
-    first: impl Iterator<Item = [u8; 32]>,
-    second: impl Iterator<Item = [u8; 32]>,
-) -> impl Iterator<Item = [u8; 32]> {
-    let (mut first, mut second) = (first.peekable(), second.peekable());
-    std::iter::from_fn(move || match (first.peek(), second.peek()) {
-        (Some(a), Some(b)) if b < a => second.next(),
-        (Some(_), _) => first.next(),
-        (None, _) => second.next(),
-    })
-}
-
-/// Replay the latest block's gross releases from the touched inbound messages, and from the
-/// refunds of networks with attested events, which count like claims.
+/// Replay the latest block's gross releases from the touched inbound messages.
 /// Only deployments with a discharge need an admitted scratch row.
 /// A block with no payout for a deployment must leave its buckets alone, even
 /// when the liability clock has advanced by several days.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each table keeps its own original undo image"
-)]
 fn validate_release_history(
     inbound: &mut Storage<[u8; 32], iroha_data_model::sccp::inbound::SccpInboundRecordV1>,
-    outbound: &mut Storage<[u8; 32], iroha_data_model::sccp::outbound::SccpOutboundMessageRecordV1>,
     risk: &mut Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     records: &mut crate::smartcontracts::isi::sccp::reconciliation_store::Records,
     routes: &mut Storage<SccpNetworkV1, SccpRouteV1>,
@@ -324,12 +305,9 @@ fn validate_release_history(
 ) -> Result<(), SccpRestoreError> {
     use crate::smartcontracts::isi::sccp::{
         reconciliation_store::{Key, Mode, ReleaseTotals},
-        risk::{release_time, rotate},
-        solana_limits::daily_limit,
+        risk::rotate,
     };
-    use iroha_data_model::sccp::{
-        inbound::SccpInboundStatusV1 as Status, outbound::SccpOutboundStatusV1, risk::risk_key,
-    };
+    use iroha_data_model::sccp::{inbound::SccpInboundStatusV1 as Status, risk::risk_key};
 
     let mismatch = || {
         SccpRestoreError::from(invalid(
@@ -338,7 +316,6 @@ fn validate_release_history(
         ))
     };
     let inbound = inbound.history();
-    let outbound = outbound.history();
     let risk = risk.history();
     let records = records.history();
     let routes = routes.history();
@@ -383,8 +360,10 @@ fn validate_release_history(
             // A burn proven and settled in this block has a fresh, positive
             // grace period. Earlier enrollments retain their original unlock.
             let early = if before.is_some() {
-                lc < release_time(id, |key| unlocks.get_before_block(key).copied())
-                    .ok_or_else(mismatch)?
+                let mut encoded = [0; 64];
+                hex::encode_to_slice(id, &mut encoded).expect("fixed message id");
+                let hex = std::str::from_utf8(&encoded).expect("ASCII hex");
+                lc < *unlocks.get_before_block(hex).ok_or_else(mismatch)?
             } else {
                 true
             };
@@ -394,29 +373,6 @@ fn validate_release_history(
                     .checked_add(amount)
                     .ok_or_else(mismatch)?;
             }
-            block
-                .try_insert_admitted(key, total)
-                .map_err(|(_, error)| SccpRestoreError::Storage(error))?;
-        }
-        let refunded =
-            |status: &SccpOutboundStatusV1| matches!(status, SccpOutboundStatusV1::Refunded(_));
-        for (id, before) in outbound.revert_map().iter() {
-            let Some(after) = outbound.current().get(id).filter(|after| {
-                after.network.is_attested()
-                    && refunded(&after.status)
-                    && !before.as_ref().is_some_and(|old| refunded(&old.status))
-            }) else {
-                continue;
-            };
-            // A refund waits for at least a day, so its void was proven in an earlier block.
-            if release_time(id, |key| unlocks.get_before_block(key).copied())
-                .is_none_or(|unlock| lc < unlock)
-            {
-                return Err(mismatch());
-            }
-            let key = (after.network, after.revision);
-            let mut total = block.get(&key).copied().unwrap_or_default();
-            total.gross = total.gross.checked_add(after.amount).ok_or_else(mismatch)?;
             block
                 .try_insert_admitted(key, total)
                 .map_err(|(_, error)| SccpRestoreError::Storage(error))?;
@@ -443,19 +399,8 @@ fn validate_release_history(
             if let Some(total) = block.get(&key).filter(|total| total.gross != 0) {
                 expected = rotate(expected, lc).ok_or_else(mismatch)?;
                 // Within-block order is unavailable. Even if every early
-                // payout went first, it must fit the reduced allowance. A
-                // network with attested events never pays early, and all it
-                // pays must fit that allowance.
-                let attested = key.0.is_attested();
-                if attested && total.before_unlock != 0 {
-                    return Err(mismatch());
-                }
-                let limited = if attested {
-                    total.gross
-                } else {
-                    total.before_unlock
-                };
-                if limited != 0 {
+                // payout went first, it must fit the reduced allowance.
+                if total.before_unlock != 0 {
                     let cap = routes
                         .current()
                         .get(&key.0)
@@ -465,8 +410,8 @@ fn validate_release_history(
                     if expected
                         .released_previous
                         .checked_add(expected.released_today)
-                        .and_then(|used| used.checked_add(limited))
-                        .is_none_or(|used| used > daily_limit(cap))
+                        .and_then(|used| used.checked_add(total.before_unlock))
+                        .is_none_or(|used| used > cap / 10)
                     {
                         return Err(mismatch());
                     }
@@ -571,13 +516,6 @@ fn validate_pending_inbound(
         &[u8; 32],
         &iroha_data_model::sccp::inbound::SccpInboundRecordV1,
     )| { record.status.is_pending().then_some(*id) };
-    // A refund of a network with attested events waits like a claim.
-    let refund = |(id, record): (
-        &[u8; 32],
-        &iroha_data_model::sccp::outbound::SccpOutboundMessageRecordV1,
-    )| {
-        (record.network.is_attested() && record.status.is_refund_pending()).then_some(*id)
-    };
     let unlock = |(encoded, time): (&String, &u64)| {
         let mut id = [0_u8; 32];
         if *time == 0
@@ -595,18 +533,17 @@ fn validate_pending_inbound(
         old.as_ref()
             .zip(unlocks.current().get(key))
             .is_some_and(|(a, b)| a != b)
-    }) || !merged(
-        inbound.current().iter().filter_map(pending),
-        outbound.current().iter().filter_map(refund),
-    )
-    .map(Some)
-    .eq(unlocks.current().iter().map(unlock))
-        || !merged(
-            inbound.iter_before_block().filter_map(pending),
-            outbound.iter_before_block().filter_map(refund),
-        )
+    }) || !inbound
+        .current()
+        .iter()
+        .filter_map(pending)
         .map(Some)
-        .eq(unlocks.iter_before_block().map(unlock))
+        .eq(unlocks.current().iter().map(unlock))
+        || !inbound
+            .iter_before_block()
+            .filter_map(pending)
+            .map(Some)
+            .eq(unlocks.iter_before_block().map(unlock))
     {
         return Err(mismatch());
     }
@@ -938,7 +875,6 @@ fn validate_light_client_recovery(
                     return Err(mismatch());
                 }
             }
-            // Neither TON nor Solana stores checkpoints.
             if network.is_evm()
                 && lookup!(checkpoints, (network, point.source_height)).is_none_or(|pin| {
                     pin.origin != SccpLcCheckpointOriginV1::Parliament
@@ -1153,12 +1089,10 @@ fn validate_revision_obligations(
                     && revision.activation == SccpRouteActivationV1::Bidirectional)
                 || !revision.deployment.fits_network(network)
                 || revision.destination_word != revision.deployment.destination_word()
-                || iroha_sccp::v1::amount::check_lane_amount(
-                    revision.max_wrapped_supply,
-                    SccpNetworkV1::SoraTaira,
-                    network,
-                )
-                .is_err()
+                || revision.max_wrapped_supply == 0
+                || network
+                    .amount_bound()
+                    .is_some_and(|bound| revision.max_wrapped_supply >= bound)
                 || floor < initial.generation
                 || (!before
                     && routes
@@ -2020,7 +1954,6 @@ impl SnapshotSccpState {
             )?;
             validate_release_history(
                 &mut inbound_messages,
-                &mut outbound_messages,
                 &mut world.sccp_risk,
                 &mut reconciliations,
                 &mut routes,

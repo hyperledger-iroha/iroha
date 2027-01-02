@@ -171,6 +171,8 @@ mod tests {
             SccpNetworkV1::EthereumMainnet,
             SccpNetworkV1::TonTestnet,
             SccpNetworkV1::TonTestnetKusd,
+            SccpNetworkV1::SolanaTestnet,
+            SccpNetworkV1::EthereumSepolia,
         ] {
             check_verified_heights(route);
         }

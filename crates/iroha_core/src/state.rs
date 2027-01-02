@@ -1904,6 +1904,7 @@ macro_rules! with_world_overlay_fields {
             global_beacon_latest_pulse,
             global_beacon_pulses,
             global_beacon_pulse_slots,
+            pq_governance_draws,
             merge_hint_roots,
             merge_global_state_root,
             sccp_parameters,
@@ -4616,7 +4617,9 @@ mod parameter_acquisition;
 mod parameter_cell;
 mod parameter_publication;
 pub(crate) use parameter_cell::ParameterCellRestoreError;
-pub(crate) use parameter_publication::{PreparedParameterChange, parameter_ingress_attempt_error};
+pub(crate) use parameter_publication::{
+    ParameterChangeError, PreparedParameterChange, parameter_ingress_attempt_error,
+};
 
 impl std::ops::Deref for World {
     type Target = WorldData;
@@ -5569,6 +5572,9 @@ pub struct WorldData {
     /// Derived unique pulse id keyed by the authoritative logical-beacon height slot.
     #[norito(skip)]
     pub(crate) global_beacon_pulse_slots: Storage<(BeaconSessionId, u64), [u8; 32]>,
+    /// Exact PQ openings derived only from verified native controls, including on restore.
+    #[norito(skip)]
+    pub(crate) pq_governance_draws: Storage<(BeaconSessionId, u64), [u8; 32]>,
     // SCCP v1 state (`specs/sccp.md` §4); persisted by the SCCP snapshot envelope.
     /// SCCP v1 consensus parameters; SCCP exists iff present (`specs/sccp.md` §4.1).
     #[norito(skip)]
@@ -6824,6 +6830,9 @@ pub struct WorldBlockFields<'world> {
     /// Derived unique pulse id keyed by the authoritative logical-beacon height slot.
     #[norito(skip)]
     pub(crate) global_beacon_pulse_slots: StorageField<'world, (BeaconSessionId, u64), [u8; 32]>,
+    /// Exact PQ openings derived only from verified native controls, including on restore.
+    #[norito(skip)]
+    pub(crate) pq_governance_draws: StorageField<'world, (BeaconSessionId, u64), [u8; 32]>,
     /// Retained canonical merge-hint values visible in this block.
     pub(crate) merge_hint_roots: CellField<'world, Vec<Hash>>,
     /// Retained canonical reduced merge-root value visible in this block.
@@ -7666,6 +7675,7 @@ impl WorldBlock<'_> {
             global_beacon_latest_pulse,
             global_beacon_pulses,
             global_beacon_pulse_slots,
+            pq_governance_draws,
         );
         // SCCP v1 state is consensus-visible like every other World store.
         out.extend_from_slice(&self.sccp_execution_write_set_bytes());
@@ -8831,6 +8841,8 @@ pub struct WorldTransaction<'block, 'world> {
     >,
     pub(crate) global_beacon_pulse_slots:
         WorldMap<'block, 'world, (BeaconSessionId, u64), [u8; 32]>,
+    /// Exact PQ openings derived only from verified native controls, including on restore.
+    pub(crate) pq_governance_draws: WorldMap<'block, 'world, (BeaconSessionId, u64), [u8; 32]>,
     /// Retained canonical merge-hint values in this transaction scope.
     pub(crate) merge_hint_roots: CellTransaction<'block, 'world, Vec<Hash>>,
     /// Retained canonical reduced merge-root value in this transaction scope.
@@ -11425,6 +11437,8 @@ pub struct WorldView<'world> {
     >,
     /// Derived unique pulse id keyed by the authoritative logical-beacon height slot.
     pub(crate) global_beacon_pulse_slots: StorageView<'world, (BeaconSessionId, u64), [u8; 32]>,
+    /// Exact PQ openings derived only from verified native controls, including on restore.
+    pub(crate) pq_governance_draws: StorageView<'world, (BeaconSessionId, u64), [u8; 32]>,
 }
 
 /// Exact public-map counts bound by the non-shipping private-settlement state
@@ -14869,6 +14883,9 @@ pub struct StateBlockFields<'state> {
     /// rows ahead of every execution row.
     governance_start_outputs:
         Option<iroha_data_model::block::output_budget::GovernanceStartOutputBudgetV1>,
+    /// True only after the global ordinary block start observed the selected poll owner.
+    /// This transient carrier permission never creates a Parliament output partition.
+    application_poll_carrier: bool,
     /// `governance_due_applied` of this block's pass (`specs/sccp.md` §4.7.2): it
     /// established a casting clock or processed a positioned item.
     governance_due_applied: bool,
@@ -16455,6 +16472,8 @@ pub struct StateTransaction<'block, 'state> {
         Option<crate::private_swap::carrier::PrivateSwapCarrierBindingV1>,
     /// Private-swap events of this transaction, in execution order.
     pub(crate) private_swap_events: Vec<private_swap_execution::PrivateSwapJournalEntryV1>,
+    /// Consumed only by the sole signed application poll enrollment instruction.
+    pub(crate) direct_application_enrollment: bool,
     /// Original block entrypoint index for the current transaction, when known.
     pub(crate) current_entrypoint_index: Option<u64>,
     /// One-use ordinal of a directly signed role-11 instruction, absent for nested effects.
@@ -24132,6 +24151,9 @@ macro_rules! world_ro_accessors {
             /// Derived unique pulse id keyed by the authoritative logical-beacon height slot.
             storage global_beacon_pulse_slots:
                 (BeaconSessionId, u64) => [u8; 32];
+            /// Exact PQ openings derived only from verified native controls, including on restore.
+            storage pq_governance_draws:
+                (BeaconSessionId, u64) => [u8; 32];
         );
     };
     (sccp, $mode:ident) => {
@@ -27898,6 +27920,7 @@ impl WorldTransaction<'_, '_> {
             global_beacon_latest_pulse: _,
             global_beacon_pulses: _,
             global_beacon_pulse_slots: _,
+            pq_governance_draws: _,
             consensus_evidence: _,
             external_event_sink: _,
             external_event_buf: _,
@@ -28142,6 +28165,7 @@ impl WorldTransaction<'_, '_> {
             self.global_beacon_latest_pulse.apply_in_place();
             self.global_beacon_pulses.apply_in_place();
             self.global_beacon_pulse_slots.apply_in_place();
+            self.pq_governance_draws.apply_in_place();
             self.tx_sequences.apply_in_place();
             self.oracle_disputes.apply_in_place();
             self.oracle_changes.apply_in_place();
@@ -40459,6 +40483,8 @@ pub(crate) fn consensus_owned_custom_parameter_ids()
         RootFeePolicy::parameter_id(),
         PublicLaneStakingPolicy::parameter_id(),
         iroha_data_model::parameter::sccp_operator::parameter_id().clone(),
+        iroha_data_model::parameter::sccp_transfer_limits::parameter_id().clone(),
+        iroha_data_model::parameter::trigger_registration::parameter_id().clone(),
         iroha_data_model::governance::anonymous_ballot::ParliamentCandidateTestingPolicyV1::parameter_id()
             .clone(),
         iroha_data_model::parameter::ParliamentBallotParametersV1::parameter_id().clone(),
@@ -40513,6 +40539,8 @@ pub(crate) fn is_consensus_owned_custom_parameter(
             RootFeePolicy::PARAMETER_ID_STR,
             PublicLaneStakingPolicy::PARAMETER_ID_STR,
             iroha_data_model::parameter::sccp_operator::PARAMETER_ID_STR,
+            iroha_data_model::parameter::sccp_transfer_limits::PARAMETER_ID_STR,
+            iroha_data_model::parameter::trigger_registration::PARAMETER_ID_STR,
             "parliament_candidate_testing_v1",
             iroha_data_model::parameter::ParliamentBallotParametersV1::PARAMETER_ID_STR,
             iroha_data_model::parameter::ParliamentLifecycleParametersV1::PARAMETER_ID_STR,
@@ -40583,6 +40611,7 @@ mod consensus_owned_parameter_tests {
             "parliament_candidate_testing_v1",
             "parliament_ballot_v1",
             "parliament_lifecycle_v1",
+            "sccp_outbound_transfer_limits",
         ] {
             let id: CustomParameterId = name.parse().expect("parameter identifier");
             assert!(is_consensus_owned_custom_parameter(&id), "{name}");
@@ -42757,6 +42786,7 @@ impl<'state> StateBlock<'state> {
             private_settlement_carrier_binding: None,
             private_swap_carrier_binding: None,
             private_swap_events: Vec::new(),
+            direct_application_enrollment:false,
             current_entrypoint_index: None,
             current_direct_stream_token_instruction_index: None,
             current_direct_stream_token_gateway_instruction_index: None,

@@ -16,7 +16,20 @@ const COMMITTEE: usize = 512;
 const KEYS_PER_JOB: usize = 16;
 /// Compressed public key.
 type Key = [u8; 48];
+/// IETF BLS min-pk ciphersuite DST under which a key signs its own proof of possession.
+const BLS_POP_PROOF_DST: &[u8] = b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
+/// Validate one compressed Ethereum BLS min-pk public key.
+///
+/// The rules are those of [`ethereum_bls_pop_validate_public_keys`].
+///
+/// # Errors
+///
+/// Returns an error when the key is non-canonical, is not a valid subgroup point, or encodes the
+/// identity.
+pub fn ethereum_bls_pop_validate_public_key(public_key: &Key) -> Result<(), Error> {
+    parse_public_key(public_key).map(|_| ())
+}
 /// Validate compressed Ethereum BLS min-pk public keys.
 ///
 /// Validation checks the canonical 48-byte encoding, curve membership,
@@ -153,6 +166,31 @@ fn verify_aggregate(
         Err(Error::BadSignature)
     }
 }
+/// Verify that the holder of a BLS min-pk `public_key` signed `message` as its proof of possession.
+///
+/// A key must pass this check before [`ethereum_bls_pop_fast_aggregate_verify`] may use it: without
+/// it, a key chosen from other signers' keys could forge their part of an aggregate. The IETF
+/// scheme signs the key itself; protocols such as Solana's sign a message that also names the
+/// key's account, so the caller builds the message.
+///
+/// # Errors
+///
+/// Returns [`Error::BadSignature`] when the key or the proof is malformed, outside its subgroup or
+/// the identity, or the proof does not verify for `message`.
+pub fn bls_pop_verify_possession(
+    public_key: &[u8; 48],
+    message: &[u8],
+    proof: &[u8; 96],
+) -> Result<(), Error> {
+    let public_key = parse_public_key(public_key)?;
+    let proof = parse_signature(proof)?;
+    let message_point = G2Projective::hash_to_curve(message, BLS_POP_PROOF_DST, &[]).to_affine();
+    if StackPairing::verify_normal(BLS_POP_PROOF_DST, &public_key, &message_point, &proof) {
+        Ok(())
+    } else {
+        Err(Error::BadSignature)
+    }
+}
 fn parse_public_key(bytes: &[u8; 48]) -> Result<G1Affine, Error> {
     let Some(point) = G1Affine::from_compressed(bytes).into_option() else {
         return Err(Error::BadSignature);
@@ -191,6 +229,28 @@ mod tests {
         let signature = (signature_a + signature_b).to_affine().to_compressed();
         ethereum_bls_pop_fast_aggregate_verify(&[public_key_a, public_key_b], message, &signature)
             .expect("valid standard-DST aggregate");
+    }
+    #[test]
+    fn possession_is_bound_to_the_key_the_message_and_its_own_ciphersuite() {
+        let message = b"ALPENGLOW vote account and key";
+        let prove = |secret: u64, dst: &[u8]| {
+            (G2Projective::hash_to_curve(message, dst, &[]) * Scalar::from(secret))
+                .to_affine()
+                .to_compressed()
+        };
+        let (public_key, _) = key_and_signature(7, message);
+        let (other_key, _) = key_and_signature(11, message);
+        let proof = prove(7, BLS_POP_PROOF_DST);
+        bls_pop_verify_possession(&public_key, message, &proof).expect("proof of possession");
+        assert!(bls_pop_verify_possession(&other_key, message, &proof).is_err());
+        assert!(bls_pop_verify_possession(&public_key, b"other", &proof).is_err());
+        assert!(
+            bls_pop_verify_possession(&public_key, message, &prove(7, ETHEREUM_BLS_POP_DST))
+                .is_err(),
+            "a vote is not a proof of possession"
+        );
+        assert!(bls_pop_verify_possession(&[0xff; 48], message, &proof).is_err());
+        assert!(bls_pop_verify_possession(&public_key, message, &[0xff; 96]).is_err());
     }
     #[test]
     fn repeated_committee_positions_are_not_deduplicated() {

@@ -10,6 +10,7 @@
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     NetworkId, ValidationFail,
+    account::AccountId,
     isi::{
         error::InstructionExecutionError,
         parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
@@ -120,6 +121,7 @@ impl<'a> Schedule<'a> {
 
     fn validate(
         self,
+        sender: &AccountId,
         world: &impl WorldReadOnly,
         chain: &ChainId,
         network: NetworkId,
@@ -171,9 +173,18 @@ impl<'a> Schedule<'a> {
                 .map(AdmittedSchedule::ParliamentCandidate)
             }
             Self::ParliamentBootstrap(schedule) => {
-                if !super::taira_parliament_bootstrap::is_deployment(chain, network) {
+                if !super::taira_parliament_bootstrap::may_schedule(
+                    world,
+                    chain,
+                    network,
+                    &schedule.certificate.plan,
+                    sender,
+                )
+                .map_err(ExecutionAttemptError::Deferred)?
+                {
                     return Err(rejected(
-                        "Parliament bootstrap authority requires the exact Taira deployment",
+                        "Parliament bootstrap authority requires the exact Taira deployment and \
+                         its decision",
                     )
                     .into());
                 }
@@ -331,6 +342,7 @@ pub(crate) fn queue_admits(view: &StateView<'_>, signed: &SignedTransaction) -> 
         .collect();
     schedule
         .validate(
+            signed.authority(),
             view.world(),
             &view.chain_id,
             view.network_id,
@@ -371,6 +383,7 @@ pub(crate) fn prepare_signed_boundary(
             .collect();
         schedule
             .validate(
+                signed.authority(),
                 &*state.world,
                 &state.chain_id,
                 state.network_id,

@@ -56,7 +56,7 @@ CHUNK = 1024**2
 RESERVE = 256 * 1024**2
 RETIRE_GUEST_RESERVE = 32 * 1024**2
 TIMEOUT = 3600
-DEPLOYMENT_STATE_ROOT = Path("/var/lib/taira-deployment")
+DEPLOYMENT_STATE_ROOT = Path("/data/taira-kusd/var/lib/taira-deployment")
 
 
 class RetainedReleaseError(ValueError):
@@ -276,7 +276,7 @@ def validate_plan(plan):
     need(isinstance(plan["units"], list) and len(plan["units"]) == 4, "four current unit pins required")
     for index, unit in enumerate(plan["units"], 1):
         reference(unit)
-        need(unit["path"] == f"/etc/systemd/system/iroha3d-taira-validator-{index}.service", "canonical current unit path required")
+        need(unit["path"] == f"/etc/systemd/system/taira-kusd-validator-{index}.service", "canonical current unit path required")
     need(isinstance(plan["releases"], list) and 1 <= len(plan["releases"]) <= MAX_RELEASES,
          f"1 to {MAX_RELEASES} explicit retained releases required")
     seen = set()

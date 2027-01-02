@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import sumeragi_pq_relay as relay
@@ -199,6 +200,53 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             put(self.local, "decision-00000000000000000003.norito", b"local")
         self.assertIsNone(relay.read_vote(self.archive, 2))
         self.assertIsNone(relay.read_vote(self.archive, 3))
+
+    async def test_quorum_only_seat_follows_three_heights_and_restarts_at_first_gap(self):
+        def mark(height):
+            put(self.local, f"quorum-{height:020}.norito", b"local quorum")
+
+        origin = AsyncMock(spec=relay.Origin)
+        origin.fetch.side_effect = lambda h: str(h).encode()
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            tasks.create_task(relay.follow(self.archive, self.target, origin, through=4))
+            for height in (2, 3, 4):
+                while relay.read_vote(self.target, height) != str(height).encode():
+                    await asyncio.sleep(0.01)
+                self.assertIsNone(relay.read_vote(self.target, height + 1))
+                mark(height)
+
+        # Fresh follower, no in-memory cursor. A later local quorum cannot
+        # cover a gap. Height five completes while its fetch is in flight.
+        mark(6)
+
+        def finish(height):
+            self.assertEqual(height, 5)
+            mark(height)
+            return b"late"
+
+        restarted = AsyncMock(spec=relay.Origin)
+        restarted.fetch.side_effect = finish
+        async with asyncio.timeout(5):
+            await relay.follow(self.archive, self.target, restarted, through=6)
+        restarted.fetch.assert_awaited_once_with(5)
+        self.assertIsNone(relay.read_vote(self.target, 5))
+        self.assertFalse(list(self.local.glob("decision-*")))
+
+    async def test_unsafe_local_cursors_are_refused_even_with_another_marker(self):
+        quorum = "quorum-00000000000000000002.norito"
+        decision = "decision-00000000000000000002.norito"
+        put(self.local, decision, b"local")
+        origin = AsyncMock(spec=relay.Origin)
+        for data in (b"", bytes(relay.MAX_QUORUM + 1)):
+            put(self.local, quorum, data)
+            with self.assertRaisesRegex(ValueError, "unsafe public file"):
+                await relay.follow(self.archive, self.target, origin, through=2)
+        put(self.local, quorum, b"local")
+        (self.local / decision).unlink()
+        (self.local / decision).symlink_to(self.local / quorum)
+        with self.assertRaisesRegex(ValueError, "unsafe public file"):
+            await relay.follow(self.archive, self.target, origin, through=2)
+        origin.fetch.assert_not_awaited()
 
     async def test_follows_local_progress_and_replaces_invalid_peer_input(self):
         # A local decision from before restart is sufficient to skip the old URL.

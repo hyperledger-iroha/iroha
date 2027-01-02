@@ -272,7 +272,7 @@ pub fn settle_inbound(
             false,
         );
     }
-    if !super::risk::release_allowed(state_transaction, (network, revision), amount, message_id)? {
+    if !super::risk::release_allowed(state_transaction, &record, amount, message_id)? {
         return hold_inbound(
             state_transaction,
             message_id,
@@ -482,9 +482,10 @@ fn bounce_inbound(
         amount,
         state_transaction.block_unix_timestamp_ms(),
     );
-    // Moving coverage to another deployment creates exposure on that revision.
+    // Moving coverage to another deployment creates exposure on that revision. The locked value
+    // itself is already counted on the revision it leaves.
     let bounce_revision = if candidate != revision {
-        match super::risk::check_new_exposure(state_transaction, network, candidate) {
+        match super::risk::check_new_exposure(state_transaction, network, candidate, 0) {
             Ok(()) => candidate,
             Err(error) if state_transaction.is_execution_deferred() => return Err(error),
             Err(_) => revision,
@@ -682,8 +683,7 @@ fn hold_refund(
 ///
 /// A refund proceeds when SCCP is enabled, the revision settles, and no Taira hold applies;
 /// otherwise it waits
-/// for `SettleSccpV1::Refund`. On a network with attested events it also waits for the release
-/// delay and counts toward the daily limit, because a false void would return a minted transfer.
+/// for `SettleSccpV1::Refund`.
 ///
 /// # Errors
 ///
@@ -768,18 +768,6 @@ pub(super) fn refund(
             false,
         );
     }
-    // The whole lock counts, even when an insolvent pool pays less.
-    if network.is_attested()
-        && !super::risk::release_allowed(state_transaction, (network, revision), face, message_id)?
-    {
-        return hold_refund(
-            state_transaction,
-            message_id,
-            record,
-            SccpPendingReasonV1::Held,
-            false,
-        );
-    }
     let target = if amount == 0 || escrow::is_escrow(world, &record.sender) {
         None
     } else {
@@ -858,12 +846,6 @@ pub(super) fn refund(
         }));
         SccpRefundOutcomeV1::Stranded
     };
-    if network.is_attested() {
-        super::risk::discharged(state_transaction, message_id)?;
-        if outcome == SccpRefundOutcomeV1::Refunded {
-            super::risk::record_release(state_transaction, network, revision, face)?;
-        }
-    }
     debit_liability(state_transaction, network, revision, amount)?;
     adjust_pending(state_transaction, (network, revision), 0, -1)?;
     reconciliation_store::sub_pending_refund(state_transaction, (network, revision), face)?;

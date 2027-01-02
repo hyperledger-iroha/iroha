@@ -10,10 +10,13 @@ use crate::{
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
-use iroha_data_model::sccp::{
-    generation::SccpGenerationCauseV1,
-    outbound::{SccpOutboundMessageRecordV1, SccpOutboundStatusV1},
-    params::SccpParametersV1,
+use iroha_data_model::{
+    sccp::{
+        generation::SccpGenerationCauseV1,
+        outbound::{SccpOutboundMessageRecordV1, SccpOutboundStatusV1},
+        params::SccpParametersV1,
+    },
+    sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES,
 };
 use iroha_sccp::v1::{
     finality::verify_certificate,
@@ -33,6 +36,13 @@ pub(super) fn control(stop: &AtomicBool) -> SccpNativeReadControl<'_> {
         deadline: Instant::now() + Duration::from_secs(60),
         stop,
     }
+}
+
+fn waiter(pool: &AllocationBudget) -> StateViewWaiter {
+    let mut reservation = pool
+        .try_reserve(StateViewWaiter::allocation_layout())
+        .unwrap();
+    StateViewWaiter::for_current_thread(&mut reservation).unwrap()
 }
 
 /// Signed `NPoS` genesis initializes SCCP through its real instruction and output seal.
@@ -388,20 +398,20 @@ fn selectors_scope_cancellation_and_admission_are_separate_from_source_failures(
         Err(SccpNativeReadError::Deadline)
     ));
     drop(view);
-    assert!(with_state_view(chain.state(), control(&stop), |v| Ok(v.height())).unwrap() >= 2);
-    chain
-        .state()
-        .with_held_view_publication_for_reader_test(|_| {
-            assert!(matches!(
-                with_state_view(chain.state(), control(&stop), |_| Ok(())),
-                Err(SccpNativeReadError::View(StateViewError::Busy(_)))
-            ));
-        });
+    let waiters = AllocationBudget::new(4096);
+    let mut waiter = waiter(&waiters);
+    let height = with_state_view(chain.state(), control(&stop), &mut waiter, |v| {
+        Ok(v.height())
+    });
+    assert!(height.unwrap() >= 2);
     stop.store(true, Ordering::Release);
     assert!(matches!(
-        with_state_view(chain.state(), control(&stop), |_| -> Result<()> {
-            panic!("cancelled callback must not run")
-        }),
+        with_state_view(
+            chain.state(),
+            control(&stop),
+            &mut waiter,
+            |_| -> Result<()> { panic!("cancelled callback must not run") }
+        ),
         Err(SccpNativeReadError::Cancelled)
     ));
     stop.store(false, Ordering::Release);
@@ -418,6 +428,88 @@ fn selectors_scope_cancellation_and_admission_are_separate_from_source_failures(
         },
     );
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Everyone who opens the bridge page reads at the same moment as somebody else.
+#[test]
+fn simultaneous_readers_wait_for_each_other_instead_of_refusing() {
+    const READERS: usize = 16;
+    let chain = active_chain();
+    let state = chain.state();
+    let expected = state.view().height();
+    let stop = AtomicBool::new(false);
+    let waiters = AllocationBudget::new(1 << 20);
+    let start = std::sync::Barrier::new(READERS);
+    std::thread::scope(|scope| {
+        for _ in 0..READERS {
+            scope.spawn(|| {
+                let mut waiter = waiter(&waiters);
+                start.wait();
+                for read in 0..200 {
+                    let height =
+                        with_state_view(state, control(&stop), &mut waiter, |v| Ok(v.height()));
+                    assert_eq!(height.unwrap(), expected, "read {read}");
+                }
+            });
+        }
+    });
+    assert_eq!(waiters.reserved_bytes(), 0);
+}
+
+#[test]
+fn a_reader_waits_out_a_publication_but_never_its_deadline_or_stop_flag() {
+    let chain = active_chain();
+    let state = chain.state();
+    let stop = AtomicBool::new(false);
+    let waiters = AllocationBudget::new(1 << 20);
+    let (reader, waited) = std::thread::scope(|scope| {
+        let (reader, waited) = state.with_held_view_publication_for_reader_test(|_| {
+            let reader = scope.spawn(|| {
+                let mut waiter = waiter(&waiters);
+                with_state_view(state, control(&stop), &mut waiter, |v| Ok(v.height()))
+                    .map_err(|error| error.to_string())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let waited = !reader.is_finished();
+            (reader, waited)
+        });
+        (reader.join().unwrap(), waited)
+    });
+    assert!(waited, "a held publication is waited out, not refused");
+    assert_eq!(reader, Ok(state.view().height()));
+
+    let mut waiter = waiter(&waiters);
+    let wait = Duration::from_millis(150);
+    state.with_held_view_publication_for_reader_test(|expected| {
+        // This thread holds the publication, so only the deadline can end the wait.
+        let started = Instant::now();
+        let deadline = SccpNativeReadControl {
+            deadline: started + wait,
+            stop: &stop,
+        };
+        let refused = with_state_view(state, deadline, &mut waiter, |_| Ok(()));
+        let Err(SccpNativeReadError::View(StateViewError::Busy(original))) = refused else {
+            panic!("an expired wait keeps the publisher's original Busy release");
+        };
+        assert_eq!(original, expected);
+        assert!(started.elapsed() >= wait);
+    });
+    // A client that hangs up ends the wait too.
+    let cancelled = std::thread::scope(|scope| {
+        state.with_held_view_publication_for_reader_test(|_| {
+            let reader = scope.spawn(|| {
+                let mut waiter = self::waiter(&waiters);
+                with_state_view(state, control(&stop), &mut waiter, |_| Ok(()))
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Release);
+            reader.thread().unpark();
+            reader.join().unwrap()
+        })
+    });
+    assert!(matches!(cancelled, Err(SccpNativeReadError::Cancelled)));
+    drop(waiter);
+    assert_eq!(waiters.reserved_bytes(), 0);
 }
 
 #[test]
@@ -441,7 +533,7 @@ fn inactive_original_and_corrupt_original_are_never_replaced_with_fabricated_cer
 }
 
 #[test]
-fn original_projection_checks_the_sccp_preimage_limit_before_scratch_admission() {
+fn original_projection_checks_the_native_preimage_limit_before_scratch_admission() {
     let mut chain = active_chain();
     chain.commit_at(2_000, Vec::new());
     let view = chain.state().view();
@@ -454,7 +546,7 @@ fn original_projection_checks_the_sccp_preimage_limit_before_scratch_admission()
     let no_scratch = AllocationBudget::new(0);
     let project = |candidate: &SumeragiCommitCertificateV1| {
         project_original(
-            view.world(),
+            &view,
             height,
             source,
             candidate,
@@ -465,16 +557,19 @@ fn original_projection_checks_the_sccp_preimage_limit_before_scratch_admission()
     };
 
     // Padded bytes test admission order only. Neither input should reach decoding.
-    raw.result_preimage.resize(65_536, 0);
-    assert!(matches!(
-        project(&raw),
-        Err(SccpNativeReadError::Allocation(_))
-    ));
+    // A result above 64 KiB, such as three rosters of seven ML-DSA-65 keys, is an ordinary one.
+    for length in [65_537, MAX_RESULT_PREIMAGE_BYTES] {
+        raw.result_preimage.resize(length, 0);
+        assert!(matches!(
+            project(&raw),
+            Err(SccpNativeReadError::Allocation(_))
+        ));
+    }
     raw.result_preimage.push(0);
     assert!(matches!(
         project(&raw),
         Err(SccpNativeReadError::Invalid(
-            "original result exceeds the SCCP V1 preimage bound"
+            "original certificate component extent"
         ))
     ));
     assert_eq!(no_scratch.reserved_bytes(), 0);
@@ -493,7 +588,7 @@ fn original_projection_rejects_bare_body_wrong_scope_identity_and_qc_substitutio
     let original = owner.certificate();
     assert!(
         project_original(
-            view.world(),
+            &view,
             height,
             source,
             original,
@@ -507,7 +602,7 @@ fn original_projection_rejects_bare_body_wrong_scope_identity_and_qc_substitutio
     bare.result_preimage.drain(..X_LEN);
     assert!(matches!(
         project_original(
-            view.world(),
+            &view,
             height,
             source,
             &bare,
@@ -521,7 +616,7 @@ fn original_projection_rejects_bare_body_wrong_scope_identity_and_qc_substitutio
     foreign.instance.0[0] ^= 1;
     assert!(matches!(
         project_original(
-            view.world(),
+            &view,
             height,
             foreign,
             original,
@@ -539,7 +634,7 @@ fn original_projection_rejects_bare_body_wrong_scope_identity_and_qc_substitutio
     ] {
         assert!(matches!(
             project_original(
-                view.world(),
+                &view,
                 requested,
                 selected_source,
                 original,
@@ -572,7 +667,7 @@ fn original_projection_rejects_bare_body_wrong_scope_identity_and_qc_substitutio
         assert!(
             matches!(
                 project_original(
-                    view.world(),
+                    &view,
                     height,
                     source,
                     &changed,
@@ -588,7 +683,7 @@ fn original_projection_rejects_bare_body_wrong_scope_identity_and_qc_substitutio
     let resource =
         norito::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), || {
             project_original(
-                view.world(),
+                &view,
                 height,
                 source,
                 original,

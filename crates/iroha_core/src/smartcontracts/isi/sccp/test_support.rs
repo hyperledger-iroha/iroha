@@ -5,7 +5,9 @@
 use crate::{
     kura::Kura,
     query::store::LiveQueryStore,
-    state::{RetainedEvidenceRecord, State, World, WorldBlock},
+    state::{
+        RetainedEvidenceRecord, State, StateTransaction, World, WorldBlock, WorldReadOnly as _,
+    },
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::sccp::{
@@ -52,6 +54,36 @@ use iroha_data_model::{
 use iroha_model_base::peer::PeerId;
 use iroha_primitives::numeric::Numeric;
 use std::num::NonZeroU64;
+
+/// Select the verifier of one light-client profile, as a founding recipe or a governed runtime
+/// change does.
+pub fn select_verifier(
+    stx: &mut StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    profile: iroha_sccp::light_client::profile::SccpLcProfileRefV1,
+) {
+    let descriptor = crate::runtime::catalog::sccp::descriptor(
+        stx.world.runtime_selection().services_profile,
+        network,
+        profile,
+    );
+    let id = descriptor.id().unwrap();
+    stx.world.runtime_definitions.insert(id, descriptor);
+    let active = &mut stx.world.runtime_selection.get_mut().active;
+    active.push(id);
+    active.sort_unstable();
+}
+
+/// Select what a chain outside the baseline needs before its first light client.
+pub fn select_first_verifier(stx: &mut StateTransaction<'_, '_>, network: SccpNetworkV1) {
+    let profile = iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled()
+        .genesis()
+        .get(network)
+        .expect("compiled profile");
+    if crate::runtime::catalog::sccp::requires_selection(network, profile.version) {
+        select_verifier(stx, network, profile);
+    }
+}
 
 /// Return a blank test State with explicit ordinary crypto authoring only.
 pub fn blank_state() -> State {
@@ -684,6 +716,36 @@ pub(crate) fn signed_sccp_chain(
     cadence: NonZeroU64,
     configure_identity: impl FnOnce(&mut crate::sumeragi::test_chain::TestChainConfig),
 ) -> crate::sumeragi::test_chain::CertifiedTestChain {
+    signed_chain_of(cadence, super::forgery::tests::keys(), configure_identity)
+}
+
+/// The same genesis signed and voted with ML-DSA-65: each voter has a BLS seat and an XMSS key.
+pub(crate) fn signed_mldsa_sccp_chain(
+    cadence: NonZeroU64,
+    configure_identity: impl FnOnce(&mut crate::sumeragi::test_chain::TestChainConfig),
+) -> crate::sumeragi::test_chain::CertifiedTestChain {
+    use super::forgery::tests::{keys, ml_dsa_voters, seats};
+    use iroha_data_model::{parameter::Parameter, sumeragi_finality::xmss_parameter_v1};
+
+    let voters = ml_dsa_voters();
+    let roster = [[1; 40], [2; 40], [3; 40], [4; 40]];
+    let parameters = [
+        seats(&voters, &keys()),
+        Parameter::Custom(xmss_parameter_v1(&roster).unwrap()),
+    ];
+    signed_chain_of(cadence, voters, |config| {
+        config.genesis_key =
+            iroha_crypto::KeyPair::from_seed(vec![0xA5; 32], iroha_crypto::Algorithm::MlDsa);
+        config.genesis_parameters.extend(parameters);
+        configure_identity(config);
+    })
+}
+
+fn signed_chain_of(
+    cadence: NonZeroU64,
+    keys: Vec<iroha_crypto::KeyPair>,
+    configure_identity: impl FnOnce(&mut crate::sumeragi::test_chain::TestChainConfig),
+) -> crate::sumeragi::test_chain::CertifiedTestChain {
     use crate::{
         state::WorldReadOnly as _,
         sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
@@ -720,7 +782,6 @@ pub(crate) fn signed_sccp_chain(
     staking.unbonding_delay_ms = SCCP_UNBONDING_DELAY_MS;
     staking.max_slash_bps = 1;
     super::forgery::tests::replace_original_staking_parameter(&mut config, &staking);
-    let keys = super::forgery::tests::keys();
     config.validator_keys = Some(keys.clone());
     super::forgery::tests::register_genesis_members(&mut config, &keys, &staking);
     config
@@ -953,8 +1014,8 @@ pub fn funded_xor_state_with_network(
 /// Register the component's protocol escrows inside its initial genesis transaction.
 pub(crate) fn create_empty_routes(stx: &mut crate::state::StateTransaction<'_, '_>) {
     super::store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-    super::escrow::create_escrows_for(stx, &super::escrow::FOUNDATION_ROUTES)
-        .expect("register all five component fixture escrows");
+    super::escrow::create_escrows_for(stx, &super::escrow::TESTNETS_FOUNDATION_ROUTES)
+        .expect("register all component fixture escrows");
 }
 
 /// Register protocol accounts at genesis for tests that add revisions in later blocks.
@@ -1336,6 +1397,87 @@ pub fn install_exposure_with_bond(
     store::committee_current::set(stx, 1);
     let chain = network.source_chain();
     store::light_clients::insert(stx, chain, exposure_client(chain)).expect("fixture client");
+}
+
+/// ML-DSA-65 voters in descending order. Seated on ascending BLS keys, a rule that confuses the
+/// order of the voters with the order of their keys names the wrong seat.
+pub fn ml_dsa_voters(count: usize) -> Vec<PeerId> {
+    let mut voters = (0xA0_u8..)
+        .take(count)
+        .map(|seed| {
+            let pair = KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa);
+            PeerId::new(pair.public_key().clone())
+        })
+        .collect::<Vec<_>>();
+    voters.sort_unstable_by(|left, right| right.cmp(left));
+    voters
+}
+
+/// Commit the genesis seats that bind each of `voters` to the BLS key at its place in `keys`.
+pub fn install_seats(stx: &mut StateTransaction<'_, '_>, voters: &[PeerId], keys: &[[u8; 48]]) {
+    use iroha_data_model::parameter::{
+        Parameter,
+        sccp_outbound_seats::{SccpOutboundSeatV1, custom_parameter},
+    };
+    assert_eq!(voters.len(), keys.len());
+    let rows = voters
+        .iter()
+        .zip(keys)
+        .map(|(voter, key)| SccpOutboundSeatV1 {
+            validator: voter.clone(),
+            key: *key,
+            // Admission checks the proof; the committed seats are read without it.
+            proof_of_possession: [0; 96],
+        });
+    let parameter = custom_parameter(rows.collect()).expect("canonical fixture seats");
+    stx.world
+        .set_parameter_for_testing(Parameter::Custom(parameter))
+        .expect("fixture seats");
+}
+
+/// Original signed genesis context of four BLS voters.
+pub fn original_genesis_context() -> iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1 {
+    use iroha_data_model::{
+        parameter::system::SumeragiConsensusMode,
+        sumeragi_finality::{authenticated_genesis, test_fixtures::NativeFinalityFixture},
+    };
+    let fixture = NativeFinalityFixture::start_with_mode(
+        "sccp-init-original-context",
+        SumeragiConsensusMode::Npos,
+    );
+    authenticated_genesis(fixture.genesis())
+        .expect("signed genesis")
+        .into_parts()
+        .0
+}
+
+/// [`original_genesis_context`] founded by four ML-DSA-65 voters instead.
+pub fn ml_dsa_genesis_context() -> iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1 {
+    use iroha_data_model::sumeragi::epoch::{
+        ValidatorCommitteeMemberV1, ValidatorEpochAuthorizationV1,
+    };
+    let mut context = original_genesis_context();
+    context.committee = (0xC0_u8..)
+        .take(context.committee.len())
+        .map(|seed| {
+            let pair = KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa);
+            ValidatorCommitteeMemberV1 {
+                validator: PeerId::new(pair.public_key().clone()),
+                proof_of_possession: iroha_crypto::consensus_pop_prove(pair.private_key())
+                    .expect("fixture voter"),
+            }
+        })
+        .collect();
+    context
+        .committee
+        .sort_by(|left, right| left.validator.cmp(&right.validator));
+    context.authorization = ValidatorEpochAuthorizationV1::genesis(
+        &context.generation(),
+        context.authorization.last_height,
+    )
+    .expect("fixture authorization");
+    context.validate().expect("ML-DSA-65 genesis context");
+    context
 }
 
 /// Synthetic freshness input only. No source proof verifies against this head.

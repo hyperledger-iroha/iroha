@@ -8,6 +8,7 @@ Other egress policies require operator review. The node continues to reject
 the retired settings.
 
 The updater accepts two exact retained non-provider profiles for expansion.
+A new network starts with a 20 GiB profile of its own and needs no expansion.
 The Kura limit covers blocks and FASTPQ records together. Exhausting it can
 stall an append even on a host with free space.
 
@@ -64,9 +65,9 @@ release.
 
 A validator executes a registered RAM-LFE program only when its config holds
 that program's `[[torii.ram_lfe.programs]]` entry. To provision them, write the
-whole table to `/srv/taira/ram-lfe-programs.toml` as a root-owned 0600 file on
-the validator host before an update. The file holds one `programs` array and
-nothing else. Each entry has `program_id`, `secret_hex`, `hidden_program_hex`,
+whole table to `/data/taira-kusd/srv/taira/ram-lfe-programs.toml` as a root-owned
+0600 file on the validator host before an update. The file holds one `programs`
+array and nothing else. Each entry has `program_id`, `secret_hex`, `hidden_program_hex`,
 an ML-DSA-87 `signer_private_key` matching the policy's resolver key, and
 `receipt_ttl_ms` between 1 and 120000. These are private resolver values: keep
 them out of Git, logs and command arguments.

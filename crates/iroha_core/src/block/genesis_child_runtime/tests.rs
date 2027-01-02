@@ -528,16 +528,22 @@ fn signed_local_time_ironwood_rejects_a_nonlocal_chain_before_publication() {
 }
 
 /// The unrestricted universal foundations, by the marker each release tool signs.
-fn markers() -> [CustomParameter; 11] {
+fn markers() -> [CustomParameter; 14] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
-        crate::runtime::catalog::sccp_solana_genesis_parameter_v1().unwrap(),
-        crate::runtime::catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap(),
-        crate::runtime::catalog::taira_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_testnets_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_testnets_citizen_referenda_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_testnets_private_payments_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_testnets_private_payments_polls_genesis_parameter_v1()
+            .unwrap(),
+        crate::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+            .unwrap(),
+        crate::runtime::catalog::sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1()
+            .unwrap(),
         crate::runtime::catalog::npos_election_genesis_parameter_v1().unwrap(),
         crate::runtime::commission_only_genesis_parameter().unwrap(),
         crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
@@ -775,6 +781,38 @@ fn an_sccp_network_can_also_be_founded_with_citizen_referenda() {
 }
 
 #[test]
+fn private_payments_installation_is_pristine_scoped_and_rollback_safe() {
+    use crate::{
+        runtime::{
+            ironwood,
+            vault_deposit_query::{Access, access},
+        },
+        smartcontracts::isi::sccp::risk,
+    };
+    let parameter =
+        crate::runtime::catalog::sccp_testnets_private_payments_genesis_parameter_v1().unwrap();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    // The three instructions of Ironwood, the two proofs of SCCP and the instruction that sets a
+    // signing key. Ironwood replaces its tables and adds none.
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 6
+    );
+    assert_eq!(
+        found.selection.installed_storage.len(),
+        catalog.baseline.installed_storage.len() + 4
+    );
+    assert!(risk::selected(&found.selection));
+    assert!(!ironwood::enabled(&catalog.baseline));
+    assert!(ironwood::enabled(&found.selection));
+    assert!(!crate::runtime::trigger_lifecycle_enabled(&found.selection).unwrap());
+    assert_eq!(access(&catalog.baseline, 1), Access::Legacy);
+    assert_eq!(access(&found.selection, 1), Access::Enabled);
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
 fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
     let [.., parameter, _, _] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
@@ -782,6 +820,68 @@ fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
     assert!(!crate::runtime::nomination_weighted_election(&catalog.baseline).unwrap());
     assert!(crate::runtime::nomination_weighted_election(&found.selection).unwrap());
     global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+/// The signed recipe itself asks for the committee, and only the recipe with the strict polls.
+#[test]
+fn a_genesis_with_bls_validators_cannot_select_the_strict_application_polls() {
+    use crate::runtime::catalog;
+    for (marker, strict) in [
+        (
+            catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1(),
+            false,
+        ),
+        (
+            catalog::sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1(),
+            true,
+        ),
+    ] {
+        let block = signed_source(SumeragiRootScope::Global, &[marker.unwrap()]);
+        let source =
+            authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+        match source.initial_runtime_foundation(&block) {
+            Ok(found) => assert!(found.is_some() && !strict),
+            Err(error) => {
+                assert!(strict, "{error}");
+                assert!(
+                    error.to_string().contains("strict polls require"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn application_polls_are_installed_by_the_original_signed_global_genesis() {
+    use crate::{
+        runtime,
+        state::WorldReadOnly as _,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    let smaller =
+        runtime::catalog::sccp_testnets_private_payments_polls_genesis_parameter_v1().unwrap();
+    global_installation_is_pristine_scoped_and_rollback_safe(smaller);
+    let parameter =
+        runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+            .unwrap();
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter.clone());
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config.genesis_parameters.push(Parameter::Custom(parameter));
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    for height in 1..=2 {
+        if height == 2 {
+            chain.commit_at(2_000, vec![]);
+        }
+        let view = chain.state().world_view();
+        assert!(runtime::application_polls_enabled(view.runtime_selection()).unwrap());
+        assert!(crate::tx::anonymous_ballot_entrypoint_installed(&view));
+        assert!(!runtime::parliament_anonymous_installed(view.runtime_selection()).unwrap());
+        let empty =
+            crate::governance::application_poll::project(&view, [0; 32], height * 1000, height)
+                .unwrap();
+        assert!(empty.get("poll").unwrap().is_null());
+    }
 }
 
 #[test]
@@ -859,8 +959,10 @@ fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomPar
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert_ne!(found.identity, catalog.baseline_id);
+    let services = found.selection.services_profile;
+    let ironwood = &catalog.ironwood.as_ref().unwrap().selection;
     assert_eq!(
-        found.selection.services_profile != catalog.baseline.services_profile,
+        services != catalog.baseline.services_profile && services != ironwood.services_profile,
         catalog
             .axt_source_receipts_enabled(&found.selection)
             .unwrap()
@@ -952,12 +1054,14 @@ fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomPar
 }
 
 #[test]
-fn threshold_poll_roster_is_authenticated_from_signed_genesis() {
+fn strict_poll_roster_is_authenticated_from_signed_genesis() {
     use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
 
     let keys = [[1; 40], [2; 40], [3; 40], [4; 40]];
     let enrolled = NativeFinalityFixture::start_pq_xmss_at("application-polls", 1, &keys);
     require_poll_roster(enrolled.genesis()).unwrap();
+    let pq = NativeFinalityFixture::start_pq_beacon_xmss_at("application-polls", 1, &keys);
+    require_poll_roster(pq.genesis()).unwrap();
     let missing = NativeFinalityFixture::start_mldsa_npos("application-polls");
     assert!(require_poll_roster(missing.genesis()).is_err());
     let other = NativeFinalityFixture::start_pq_beacon("application-polls");

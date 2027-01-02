@@ -594,6 +594,7 @@ def check_module_wiring():
         ("crates/iroha_core/src/runtime.rs", "pub(crate) mod native_amx_capture;"),
         ("crates/iroha_core/src/runtime.rs", "pub(crate) mod vault_deposit_query;"),
         ("crates/iroha_core/src/runtime.rs", "pub mod catalog;"),
+        ("crates/iroha_core/src/runtime.rs", "pub(crate) mod vault_deposit_query;"),
         ("crates/iroha_core/src/runtime/catalog.rs", "pub(crate) mod private_sponsorship;"),
         ("crates/iroha_data_model/src/lib.rs", "pub mod runtime;"),
         ("crates/iroha_data_model/src/runtime/mod.rs", "pub mod lifecycle;"),

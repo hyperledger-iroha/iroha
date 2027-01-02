@@ -3248,6 +3248,20 @@ pub mod runtime_governance {
     .with_feature_gate(FeatureGate::Feature("app_api"))
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
+    /// Submit one anonymous application ballot with its separate ingress quota.
+    pub const GOV_ANONYMOUS_BALLOT_POLL_SUBMIT: RouteDescriptor = RouteDescriptor::new(
+        "governance.application_poll.submit",
+        HttpMethod::Post,
+        "/v1/gov/anonymous-ballots/polls",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::Mutation,
+        AdmissionPolicy::AnonymousBallotProof,
+    )
+    .with_authentication(AuthenticationPolicy::Unauthenticated)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::NONE)
+    .with_cors_options(true);
     /// Read the public board of one anonymous-ballot scope: its sealed context, casting
     /// window and corpus, as canonical Norito bytes. A wallet builds its proof context from
     /// the whole board and confirms acceptance from the whole corpus; no route answers for
@@ -3263,25 +3277,11 @@ pub mod runtime_governance {
     )
     .with_feature_gate(FeatureGate::Feature("app_api"))
     .with_projections(RouteProjections::OPENAPI_AND_SDK);
-    /// Submit a canonical signerless application ballot under the global ingress limits.
-    pub const GOV_APPLICATION_POLL_SUBMIT: RouteDescriptor = RouteDescriptor::new(
-        "governance.application_poll.submit",
-        HttpMethod::Post,
-        "/v1/gov/anonymous-ballots/polls",
-        ApiSurface::Public,
-        Listener::Torii,
-        RouteEffect::Mutation,
-        AdmissionPolicy::AnonymousBallotProof,
-    )
-    .with_authentication(AuthenticationPolicy::Unauthenticated)
-    .with_feature_gate(FeatureGate::Feature("app_api"))
-    .with_projections(RouteProjections::NONE)
-    .with_cors_options(true);
-    /// Read a bounded, ordered page of accepted frames from canonical block history.
-    pub const GOV_APPLICATION_POLL_PAGE: RouteDescriptor = RouteDescriptor::new(
-        "governance.application_poll.page",
+    /// Read the compact result and commitment for an application poll at one height.
+    pub const GOV_ANONYMOUS_BALLOT_POLL_READ: RouteDescriptor = RouteDescriptor::new(
+        "governance.application_poll.read",
         HttpMethod::Get,
-        "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
+        "/v1/gov/anonymous-ballots/polls/{session}",
         ApiSurface::Public,
         Listener::Torii,
         RouteEffect::ReadOnly,
@@ -3289,11 +3289,11 @@ pub mod runtime_governance {
     )
     .with_feature_gate(FeatureGate::Feature("app_api"))
     .with_projections(RouteProjections::NONE);
-    /// Read the public commitments and accepted receipts at one height.
-    pub const GOV_ANONYMOUS_BALLOT_POLL_READ: RouteDescriptor = RouteDescriptor::new(
-        "governance.application_poll.read",
+    /// Read one ordered history page for an application poll at one height.
+    pub const GOV_ANONYMOUS_BALLOT_POLL_PAGE_READ: RouteDescriptor = RouteDescriptor::new(
+        "governance.application_poll.page.read",
         HttpMethod::Get,
-        "/v1/gov/anonymous-ballots/polls/{session}",
+        "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
         ApiSurface::Public,
         Listener::Torii,
         RouteEffect::ReadOnly,
@@ -3550,10 +3550,10 @@ pub mod runtime_governance {
         GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT,
         GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT,
         GOV_ANONYMOUS_BALLOT_SUBMIT,
+        GOV_ANONYMOUS_BALLOT_POLL_SUBMIT,
         GOV_ANONYMOUS_BALLOT_BOARD_READ,
         GOV_ANONYMOUS_BALLOT_POLL_READ,
-        GOV_APPLICATION_POLL_SUBMIT,
-        GOV_APPLICATION_POLL_PAGE,
+        GOV_ANONYMOUS_BALLOT_POLL_PAGE_READ,
         GOV_ANONYMOUS_BALLOT_ATTEMPT_READ,
         VALIDATION_FEE_CURRENT_POLICY_PROOF,
         VALIDATION_FEE_RETAIL_QUOTE,
@@ -5137,18 +5137,6 @@ pub mod sccp {
     /// Read one paid SCCP token registration by asset definition ID.
     pub const TOKEN: RouteDescriptor =
         public_get("sccp.token.read", "/v1/sccp/tokens/{definition_id}");
-    /// Have the committee sign a Solana record or clock. The request changes no State.
-    pub const SOLANA_ATTESTATIONS: RouteDescriptor = RouteDescriptor::new(
-        "sccp.solana.attestations",
-        HttpMethod::Post,
-        "/v1/sccp/solana/attestations",
-        ApiSurface::Public,
-        Listener::Torii,
-        RouteEffect::ReadOnly,
-        AdmissionPolicy::Public,
-    )
-    .with_projections(RouteProjections::OPENAPI)
-    .with_cors_options(true);
     /// Read effective forgery holds, quarantine and reconciliation accounting.
     pub const FORGERY_HOLD: RouteDescriptor =
         public_get("sccp.forgery_hold.read", "/v1/sccp/forgery-hold");
@@ -5239,7 +5227,6 @@ pub mod sccp {
         LIGHT_CLIENT_CHECKPOINTS,
         REGISTRY,
         TOKEN,
-        SOLANA_ATTESTATIONS,
         FORGERY_HOLD,
         FAST_PAUSE,
         EVIDENCE_ANCHOR,

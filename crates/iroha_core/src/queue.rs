@@ -5,6 +5,7 @@
 //! queue can expose the actual Nexus assignments instead of single-lane
 //! placeholders.
 mod anonymous_ballots;
+pub use anonymous_ballots::BallotAdmission;
 mod payload_leases;
 mod pending_order;
 mod sumeragi_wake;
@@ -2188,14 +2189,14 @@ impl Queue {
             let Some(queued) = self.txs.get(&hash) else {
                 return false;
             };
-            let Some(signed) = Self::sccp_signed_transaction(queued.as_accepted().entrypoint())
-            else {
+            // Only a carrier that a proposer may choose supplies the due work.
+            let Some(payload) = keepalive::proposable(queued.as_accepted().entrypoint()) else {
                 return false;
             };
-            let Some(candidate) = signed.payload().creation_time_ms.checked_add(1) else {
+            let Some(candidate) = payload.creation_time_ms.checked_add(1) else {
                 return false;
             };
-            signed.payload().creation_time_ms <= wall_ms
+            payload.creation_time_ms <= wall_ms
                 && !keepalive::needs_fresh_carrier(candidate, wall_ms, clock.due_work_max_lag_ms)
                 && keepalive::due(
                     view.world(),
@@ -2510,16 +2511,14 @@ impl Queue {
     }
 
     /// Map a refused SCCP pending claim onto the queue's admission errors: a transaction that
-    /// adds nothing new is a duplicate, and a held pending limit is an admission refusal.
+    /// adds nothing new is a duplicate, and a held pending limit is a full per-user share of the
+    /// queue, which the next block frees.
     fn sccp_pending_claim_error(error: SccpPendingClaimErrorV1) -> Error {
         match error {
             SccpPendingClaimErrorV1::EntrypointClaimed | SccpPendingClaimErrorV1::NothingNew => {
                 Error::IsInQueue
             }
-            SccpPendingClaimErrorV1::ExclusiveHeld { .. } => Error::NexusFeeAdmissionRejected {
-                code: FeeRejectionCode::OperationNotAllowed,
-                reason: format!("SCCP exempt admission rejected: {error}"),
-            },
+            SccpPendingClaimErrorV1::ExclusiveHeld { .. } => Error::MaximumTransactionsPerUser,
         }
     }
 
@@ -6031,9 +6030,12 @@ impl Queue {
                     return Err(Self::refused(err, checked));
                 }
                 // Every fallible policy/capacity decision precedes the original index publication.
+                let application = partition == ResidentPartition::Ballot
+                    && self.pending_ballots.lock().is_application(&hash);
                 if !self.insert_pending_order_locked(
                     incarnation,
                     PendingOrderEntry {
+                        application,
                         hash,
                         enqueued_at_ms,
                         expires_at,
@@ -11294,7 +11296,10 @@ pub mod tests {
             account::AccountAddress,
             bridge::SccpNetworkV1,
             isi::sccp::SettleSccpV1,
-            sccp::{inbound::SccpSourceLocatorV1, registry::SccpRouteActivationV1},
+            sccp::{
+                inbound::SccpSourceLocatorV1,
+                registry::{SCCP_SOURCE_CHAINS_V1, SccpRouteActivationV1},
+            },
         };
         use iroha_sccp::v1::payload::SccpTransferPayloadV1;
 
@@ -11332,8 +11337,10 @@ pub mod tests {
                 route.revisions.get_mut(&1).expect("revision").liability = 100 * ONE_XOR;
                 store::routes::insert(&mut stx, network, route).expect("backing liability");
                 let mut parameters = (*store::parameters::get(&*stx.world)).expect("SCCP");
+                // The fixture serves every source chain. Beside the keepalive, the evidence and
+                // one advance per chain, the cap leaves room for one self-claim.
                 parameters.max_exempt_transactions_per_block =
-                    iroha_data_model::sccp::params::SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1 + 1;
+                    2 + u32::try_from(SCCP_SOURCE_CHAINS_V1.len()).expect("few chains") + 1;
                 parameters.enabled = false;
                 store::parameters::set(&mut stx, Some(parameters));
                 for (nonce, signer) in recipients.iter().enumerate() {
@@ -11496,10 +11503,7 @@ pub mod tests {
         let holder = HashOf::from_untyped_unchecked(Hash::prehashed([7; 32]));
         assert!(matches!(
             Queue::sccp_pending_claim_error(SccpPendingClaimErrorV1::ExclusiveHeld { holder }),
-            Error::NexusFeeAdmissionRejected {
-                code: FeeRejectionCode::OperationNotAllowed,
-                ..
-            }
+            Error::MaximumTransactionsPerUser
         ));
     }
     #[test]

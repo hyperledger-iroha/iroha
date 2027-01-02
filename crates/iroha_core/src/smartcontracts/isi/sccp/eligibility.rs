@@ -43,7 +43,7 @@ pub trait EligibilityRead {
         &self,
         key: (SccpNetworkV1, u32),
         id: &[u8; 32],
-        cap: u128,
+        backing: super::risk::ReleaseBacking,
         amount: u128,
     ) -> bool;
     /// Original retained pause; no DTO clone or replacement credit is introduced.
@@ -120,15 +120,14 @@ impl<W: WorldReadOnly + ?Sized> EligibilityRead for Current<'_, W> {
         &self,
         key: (SccpNetworkV1, u32),
         id: &[u8; 32],
-        cap: u128,
+        backing: super::risk::ReleaseBacking,
         amount: u128,
     ) -> bool {
-        super::risk::permits_on(
-            key.0,
+        super::risk::permits(
             super::risk::get(self.0, key),
             *store::liability_clock::get(self.0),
             super::risk::release_time(id, |key| self.0.sccp_release_at().get(key).copied()),
-            cap,
+            backing,
             amount,
         )
     }
@@ -235,7 +234,7 @@ macro_rules! parent_read {
                 &self,
                 key: (SccpNetworkV1, u32),
                 id: &[u8; 32],
-                cap: u128,
+                backing: super::risk::ReleaseBacking,
                 amount: u128,
             ) -> bool {
                 let risk = self
@@ -244,14 +243,13 @@ macro_rules! parent_read {
                     .get_before_block(&iroha_data_model::sccp::risk::risk_key(key.0, key.1))
                     .copied()
                     .unwrap_or_default();
-                super::risk::permits_on(
-                    key.0,
+                super::risk::permits(
                     risk,
                     *self.0.sccp_liability_clock.get_before_block(),
                     super::risk::release_time(id, |key| {
                         self.0.sccp_release_at.get_before_block(key).copied()
                     }),
-                    cap,
+                    backing,
                     amount,
                 )
             }
@@ -296,7 +294,7 @@ pub fn inbound_may_progress(
                                 && source.permits_release(
                                     (record.network, record.revision),
                                     message_id,
-                                    r.max_wrapped_supply,
+                                    super::risk::ReleaseBacking::of(r),
                                     amount,
                                 )
                                 && !r.forgery_held(source.forgery_max_generation())
@@ -317,7 +315,7 @@ pub fn inbound_may_progress(
                                     && source.permits_release(
                                         (record.network, record.revision),
                                         message_id,
-                                        r.max_wrapped_supply,
+                                        super::risk::ReleaseBacking::of(r),
                                         payout,
                                     )
                             })

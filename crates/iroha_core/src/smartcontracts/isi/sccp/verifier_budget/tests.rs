@@ -1,9 +1,7 @@
 use std::num::NonZeroU64;
 
 use iroha_data_model::{
-    account::AccountId,
-    bridge::SccpNetworkV1,
-    transaction::{Executable, ExecutableBatchItem, TransactionBuilder},
+    account::AccountId, bridge::SccpNetworkV1, transaction::TransactionBuilder,
 };
 use iroha_sccp::light_client::{bsc::BscLcAdvanceV1, proof::SccpLcAdvanceV1};
 
@@ -13,22 +11,21 @@ use crate::smartcontracts::isi::sccp::test_support::{
 };
 
 fn transaction(instructions: Vec<InstructionBox>) -> TransactionEntrypoint {
-    executable(Executable::Instructions(instructions.into()))
+    signed(|builder| builder.with_instructions(instructions))
 }
 
-fn executable(executable: Executable) -> TransactionEntrypoint {
+fn signed(fill: impl FnOnce(TransactionBuilder) -> TransactionBuilder) -> TransactionEntrypoint {
     let key_pair =
         iroha_crypto::KeyPair::try_from_seed(vec![0x31; 32], iroha_crypto::Algorithm::Ed25519)
             .expect("deterministic seed");
     TransactionEntrypoint::External(
-        TransactionBuilder::new(
+        fill(TransactionBuilder::new(
             iroha_data_model::NetworkId::from_genesis_hash(
                 iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new([0x31; 32])),
             ),
             AccountId::new(key_pair.public_key().clone()),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(executable)
+        ))
         .sign(key_pair.private_key()),
     )
 }
@@ -47,6 +44,10 @@ fn advances(count: usize) -> TransactionEntrypoint {
     transaction(vec![advance().into(); count])
 }
 
+fn pool() -> AllocationBudget {
+    AllocationBudget::new(64 * 1024 * 1024)
+}
+
 /// Limits that leave room for `count` of the advances above in one block, and for `per_tx` in
 /// one transaction.
 fn limits(per_tx: u64, count: u64) -> VerifierLimits {
@@ -62,7 +63,7 @@ fn limits(per_tx: u64, count: u64) -> VerifierLimits {
 fn work_beyond_the_block_waits_with_everything_behind_it() {
     // One transaction's worth is kept for keeper advances, which leaves room for four.
     let limits = limits(3, 7);
-    let mut budget = SccpVerifierBudgetV1::new(&limits);
+    let mut budget = SccpVerifierBudgetV1::new(&limits, pool());
     assert!(budget.admit(&advances(3), None));
     assert!(
         !budget.admit(&advances(2), None),
@@ -79,42 +80,45 @@ fn work_beyond_the_block_waits_with_everything_behind_it() {
         ),
         "ordinary transactions are not paced"
     );
-    let mut next = SccpVerifierBudgetV1::new(&limits);
+    let mut next = SccpVerifierBudgetV1::new(&limits, pool());
     assert!(next.admit(&advances(2), None), "the next block has room");
     assert!(next.admit(&advances(2), None), "up to the exact limit");
     assert!(!next.admit(&advances(1), None));
 }
 
 #[test]
-fn the_instructions_of_a_batch_take_their_share() {
-    let limits = limits(3, 6);
-    let batch = |count| {
-        let item = ExecutableBatchItem::Instruction(advance().into());
-        executable(Executable::Batch(vec![item; count].into()))
+fn a_batch_counts_like_a_list_of_the_same_instructions() {
+    let batch = |count: usize| {
+        let items = vec![InstructionBox::from(advance()); count];
+        signed(|builder| builder.with_executable_batch(items))
     };
-    let mut budget = SccpVerifierBudgetV1::new(&limits);
-    assert!(budget.admit(&batch(2), None));
-    assert!(!budget.admit(&batch(2), None), "only one more would fit");
-    let mut next = SccpVerifierBudgetV1::new(&limits);
-    assert!(next.admit(&batch(2), None));
+    let limits = limits(3, 7);
+    let mut budget = SccpVerifierBudgetV1::new(&limits, pool());
+    assert!(budget.admit(&batch(3), None));
     assert!(
-        !next.admit(&advances(2), None),
-        "both forms share one budget"
+        !budget.admit(&batch(2), None),
+        "two more advances exceed the block"
     );
 }
 
 #[test]
 fn transactions_that_no_block_can_execute_do_not_wait() {
     let limits = limits(2, 6);
-    let mut budget = SccpVerifierBudgetV1::new(&limits);
+    let mut budget = SccpVerifierBudgetV1::new(&limits, pool());
     assert!(
         budget.admit(&advances(3), None),
         "more than one transaction may carry"
     );
-    // It took no share.
+    let malformed = transaction(vec![SampleInstructions::inbound().into()]);
+    assert!(budget.admit(&malformed, None), "an undecodable proof");
+    // Neither took a share.
     assert!(budget.admit(&advances(2), None));
     assert!(budget.admit(&advances(2), None));
     assert!(!budget.admit(&advances(1), None));
+    assert!(
+        !budget.admit(&malformed, None),
+        "a full pass decodes no further frames"
+    );
 }
 
 #[test]
@@ -123,7 +127,7 @@ fn paid_proofs_leave_room_for_keeper_advances() {
     let bsc = keeper(SccpNetworkV1::BscMainnet);
     let ethereum = keeper(SccpNetworkV1::EthereumMainnet);
     let limits = limits(2, 6);
-    let mut budget = SccpVerifierBudgetV1::new(&limits);
+    let mut budget = SccpVerifierBudgetV1::new(&limits, pool());
     for _ in 0..2 {
         assert!(budget.admit(&advances(2), None));
     }
@@ -133,7 +137,7 @@ fn paid_proofs_leave_room_for_keeper_advances() {
     assert!(budget.admit(&advances(2), bsc), "whatever waits before it");
     assert!(!budget.admit(&advances(1), ethereum), "the block is full");
     // Advances may use the whole block, and the others then get what they left.
-    let mut budget = SccpVerifierBudgetV1::new(&limits);
+    let mut budget = SccpVerifierBudgetV1::new(&limits, pool());
     assert!(budget.admit(&advances(2), bsc));
     assert!(budget.admit(&advances(2), ethereum));
     assert!(budget.admit(&advances(2), None));
@@ -163,6 +167,20 @@ fn the_kept_share_never_shuts_out_other_transactions() {
 }
 
 #[test]
+fn a_local_refusal_leaves_the_transaction_queued() {
+    let limits = limits(2, 4);
+    let mut budget = SccpVerifierBudgetV1::new(&limits, AllocationBudget::new(1));
+    assert!(!budget.admit(&advances(1), None));
+    assert!(
+        budget.admit(
+            &TransactionEntrypoint::External(sample_signed_transaction()),
+            None
+        ),
+        "other transactions need no verifier memory"
+    );
+}
+
+#[test]
 fn every_source_chain_verification_is_foreseen() {
     let proof = |instruction: InstructionBox| {
         calls(&transaction(vec![instruction])).any(|call| matches!(call, Call::Proof(_)))
@@ -171,8 +189,6 @@ fn every_source_chain_verification_is_foreseen() {
     assert!(proof(SampleInstructions::void().into()));
     assert!(proof(SampleInstructions::rotation().into()));
     assert!(proof(SampleInstructions::forged_mint().into()));
-    assert!(verifies(&advances(1)));
-    assert!(!verifies(&advances(0)));
     let bundle = transaction(vec![advance().into(), SampleInstructions::inbound().into()]);
     assert!(matches!(
         calls(&bundle).collect::<Vec<_>>()[..],

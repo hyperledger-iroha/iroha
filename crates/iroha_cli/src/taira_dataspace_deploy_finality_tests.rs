@@ -63,6 +63,40 @@ fn deployment_committee_preflight_checks_exact_role_pop_and_both_activation_heig
 }
 
 #[test]
+fn deployment_committee_preflight_accepts_a_parent_that_votes_with_mldsa() {
+    use iroha_data_model::consensus::{
+        ConsensusKeyId, ConsensusKeyRecord, ConsensusKeyRole, ConsensusKeyStatus,
+    };
+    let mut authority = test_trust().authority(test_network_id()).unwrap();
+    for (seed, validator) in (1_u8..).zip(&mut authority.validators) {
+        let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap();
+        validator.public_key = key.public_key().clone();
+        validator.proof_of_possession =
+            iroha_crypto::consensus_pop_prove(key.private_key()).unwrap();
+    }
+    let mut records: Vec<_> = authority
+        .validators
+        .iter()
+        .enumerate()
+        .map(|(index, validator)| ConsensusKeyRecord {
+            id: ConsensusKeyId::new(ConsensusKeyRole::Committee, format!("parent-{index}")),
+            public_key: validator.public_key.clone(),
+            pop: Some(validator.proof_of_possession.clone()),
+            activation_height: 1,
+            expiry_height: None,
+            replaces: None,
+            status: ConsensusKeyStatus::Active,
+        })
+        .collect();
+    validate_committee_snapshot(&authority, &records, 10).unwrap();
+    // A proof made by another seat proves nothing, also when both lists agree on it.
+    let foreign = authority.validators[1].proof_of_possession.clone();
+    authority.validators[0].proof_of_possession = foreign.clone();
+    records[0].pop = Some(foreign);
+    assert!(validate_committee_snapshot(&authority, &records, 10).is_err());
+}
+
+#[test]
 fn deployment_committee_observation_refreshes_after_proof_replay_and_bounds_head_races() {
     use iroha_data_model::consensus::{
         ConsensusKeyId, ConsensusKeyRecord, ConsensusKeyRole, ConsensusKeyStatus,

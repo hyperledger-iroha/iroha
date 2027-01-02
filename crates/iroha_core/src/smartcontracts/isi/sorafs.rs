@@ -3205,7 +3205,6 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
             reliability::check_location_retirement(
                 state_transaction.world(),
                 location,
-                indexed,
                 retired_epoch,
                 record.policy.retention_epoch,
             )?;

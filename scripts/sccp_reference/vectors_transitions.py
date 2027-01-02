@@ -110,7 +110,6 @@ SELECTORS = (
     ("tairaNetworkId", "tairaNetworkId()", "6b91d731"),
     ("routeRevision", "routeRevision()", "1818891a"),
     ("maxWrappedSupply", "maxWrappedSupply()", "d8bc4dcd"),
-    ("contractURI", "contractURI()", "e8a3d485"),
 )
 
 # §5.2.2 error table: EVM error name → TON exit code (None: EVM only).

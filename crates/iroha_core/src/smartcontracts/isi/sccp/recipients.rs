@@ -2,9 +2,10 @@
 //! Owner: ws32.
 //!
 //! A codec-3 recipient decodes as an `AccountAddress`. It can never be credited when it is an
-//! SCCP escrow, when its controller uses an algorithm account admission refuses, or when it is
-//! absent and `Register<Account>` refuses its identity (`domain::isi::precheck_register_account`,
-//! the check `Register<Account>` itself runs first, so the two cannot drift); such inbound
+//! SCCP escrow or the reserve of a private pool, which pays out only what entered the pool,
+//! when its controller uses an algorithm account admission refuses, or when it is absent and
+//! `Register<Account>` refuses its identity (`domain::isi::precheck_register_account`, the check
+//! `Register<Account>` itself runs first, so the two cannot drift); such inbound
 //! messages bounce and such refunds strand. Every other recipient is creditable: an absent one
 //! is registered with the effect and fee classification of `Register<Account>`, and settlement
 //! then prechecks the release movement itself ([`escrow::precheck_release`]), holding the
@@ -22,6 +23,7 @@ use crate::{
         Execute,
         isi::{
             account_admission::ensure_clear_curve_admitted,
+            asset::isi::backs_privacy_pool,
             domain::isi::{RegistrationRecordGas, precheck_register_account, register_account},
         },
     },
@@ -118,8 +120,9 @@ fn classify_recipient_attempt(
 
 /// Classify the identity of `account` as the recipient of an XOR credit (§4.12.3 step 3).
 ///
-/// It can never be credited when it is an SCCP escrow, when its controller uses a signing
-/// algorithm or curve that account admission refuses, or when it is absent and
+/// It can never be credited when it is an SCCP escrow or the reserve of a private pool, when its
+/// controller uses a signing algorithm or curve that account admission refuses, or when it is
+/// absent and
 /// `Register<Account>(Account::new(account))` refuses its identity. Refusals that depend on
 /// the movement (transfer control, holding limit, custody, usage policy) are not permanent and
 /// are left to the release precheck.
@@ -174,7 +177,9 @@ fn classify(
         .map_err(|message| Error::InvariantViolation(message.into()))?;
     let world = &*state_transaction.world;
     let registered = world.account(&account).is_ok();
-    let reason = if escrow::is_escrow(world, &account) {
+    let protected =
+        escrow::is_escrow(world, &account) || backs_privacy_pool(state_transaction, &account)?;
+    let reason = if protected {
         Some(SccpBounceReasonV1::EscrowRecipient)
     } else if account.class() == AccountClass::SingleKey
         && ensure_clear_curve_admitted(&account, policy).is_err()

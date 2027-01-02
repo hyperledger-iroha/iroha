@@ -276,3 +276,42 @@ fn original_backing_allocator_refusal_keeps_seed_and_refunds_only_unallocated_sl
     assert_eq!(budget.reserved_bytes(), baseline);
     assert_eq!(Arc::strong_count(&source), source_references - 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_producer_ends_the_ticks_of_its_worker() {
+    let state = original_state();
+    let budget = state.ivm_execution_budget();
+    let original_limit = budget.limit_bytes();
+    // A fixed bound stops this producer on its first turn, as a full store does later.
+    budget.set_limit_bytes(size_of::<Producer>() - 1);
+    let policy = FastpqProducer {
+        poll_interval: std::time::Duration::from_millis(1),
+        ..FastpqProducer::default()
+    };
+    let owner = WorkerProducer::new(Arc::clone(&state), policy, None);
+    let turns = Arc::clone(&owner.turns);
+    let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+    let shutdown = ShutdownSignal::new();
+    let task = spawn_worker(
+        receiver,
+        Arc::new(AtomicBool::new(false)),
+        Some(owner),
+        Arc::new(FastpqLaneGenerationLease { generation: 0 }),
+        shutdown.clone(),
+        None,
+        || Some(Arc::new(NoProof)),
+    );
+    let observed = tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, async {
+        while turns.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // Two hundred further poll intervals give an active worker ample turns.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        turns.load(Ordering::SeqCst)
+    })
+    .await;
+    shutdown.send();
+    task.await.unwrap();
+    budget.set_limit_bytes(original_limit);
+    assert_eq!(observed.expect("the worker runs its first turn"), 1);
+}

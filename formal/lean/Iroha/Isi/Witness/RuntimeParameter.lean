@@ -32,7 +32,9 @@ def voting : VotingInputs where
 
 def env : Env :=
   ⟨fun _ => true, fun _ => true, fun _ _ => true, fun _ _ => true, fun _ => none, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun p => if p = 5 then some ⟨8⟩ else none,
+    fun _ => none, fun _ => none, fun p => if p = 5 then some ⟨1, 7⟩ else none,
+    fun p => if p = 5 then some (⟨6⟩, ⟨7⟩) else none, fun p => if p = 5 then some ⟨8⟩ else none,
+    fun p => if p = 5 then some [⟨8⟩] else if p = 6 then some [] else if p = 7 then some [⟨8⟩, ⟨8⟩] else none,
     fun p => if p = 5 then some (⟨2⟩, ⟨8⟩, ⟨9⟩) else none,
     fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true,
     fun _ p => p, voting, fun _ => none⟩
@@ -43,7 +45,7 @@ def state : State :=
     custom := fun _ => none, sccp := false, layoutMax := 8388608, pipelineTriggers := 0, timeTriggers := 0,
     locksFit := fun _ => true, uploads := [], feeScope := none, childFounded := false, genesisChild := none,
     lifecycleInstalled := false, recognized := [], candidate := none, callback := false,
-    beneficial := fun _ _ => true }
+    beneficial := fun _ _ => true, poolReserve := fun _ => some false }
 
 def world : World State := ⟨ledger, authz, state⟩
 
@@ -97,14 +99,31 @@ theorem custom_succeeds : (setCustom env ⟨1⟩ "demo_parameter" 5).succeeds wo
 witness "iroha.set_parameter" / "Custom" := custom_succeeds
 
 /-- A staking policy is stored when both accounts can take part in a slash. An unregistered or
-unenrolled slash sink, or an undecodable payload, refuses it after genesis and not during genesis. -/
+unenrolled slash sink refuses it after genesis and not during genesis, an undecodable payload always. -/
 theorem staking_custody_admission :
     let set := fun (p : Nat) (w : World State) => (setCustom env ⟨1⟩ stakingId p).succeeds w
     let genesis := fun (w : World State) => { w with fam := { w.fam with height := 1, noHistory := true } }
     let absent := { world with ledger := { ledger with account := fun a => a != ⟨9⟩ } }
     let disabled := { world with fam := { state with beneficial := fun _ a => a != ⟨9⟩ } }
     set 5 world = true ∧ set 6 world = false ∧ set 5 absent = false ∧ set 5 disabled = false ∧
-      set 5 (genesis absent) = true ∧ set 5 (genesis disabled) = true := by
+      set 5 (genesis absent) = true ∧ set 5 (genesis disabled) = true ∧ set 6 (genesis world) = false := by
+  decide +kernel
+
+/-- Neither account of a fee or staking policy may be the reserve of a private pool, in genesis and
+after it, and an unreadable reserve index admits none. Other parameters stay open. -/
+theorem pool_reserve_admission :
+    let pools := fun (b : AccountId → Option Bool) (w : World State) =>
+      { w with fam := { w.fam with poolReserve := b, feeScope := some 1 } }
+    let genesis := fun (w : World State) => { w with fam := { w.fam with height := 1, noHistory := true } }
+    let set := fun (id : String) (b : AccountId → Option Bool) =>
+      ((setCustom env ⟨1⟩ id 5).succeeds (pools b (genesis world)),
+        (setCustom env ⟨1⟩ id 5).succeeds (pools b world))
+    [6, 7].map (fun x => set feesId (fun a => some (a == ⟨x⟩))) = [(false, false), (false, false)] ∧
+      [8, 9].map (fun x => set stakingId (fun a => some (a == ⟨x⟩))) = [(false, false), (false, false)] ∧
+      [feesId, stakingId].map (fun id => set id (fun _ => none)) = [(false, false), (false, false)] ∧
+      set feesId (fun a => some (a == ⟨9⟩)) = (true, true) ∧
+      set stakingId (fun a => some (a == ⟨7⟩)) = (true, true) ∧
+      set "demo_parameter" (fun _ => none) = (true, true) := by
   decide +kernel
 
 def operatorGenesis : World State :=
@@ -134,6 +153,27 @@ theorem protected_namespaces_admission :
     (write protectedNamespacesId 5).succeeds operatorGenesis = true ∧
     (write protectedNamespacesId 6).succeeds operatorGenesis = false ∧
     (write "demo_parameter" 6).succeeds world = true := by
+  decide +kernel
+
+/-- Token 5 is a list with account 8, token 6 the empty list and token 7 names one account twice. Genesis
+installs a readable list, also the empty one. Later a network without the list cannot get one, and an
+installed list is replaced by readable values only. -/
+theorem trigger_registrars_admission :
+    let write := fun (p : Nat) (w : World State) => (setCustom env ⟨1⟩ registrarsId p).succeeds w
+    let installed : World State := { world with fam := withCustom env registrarsId 5 state }
+    [5, 6, 7, 8].map (fun p => write p operatorGenesis) = [true, true, false, false] ∧
+    [5, 6, 7, 8].map (fun p => write p world) = [false, false, false, false] ∧
+    [5, 6, 7, 8].map (fun p => write p installed) = [true, true, false, false] ∧
+    (setCustom env ⟨2⟩ registrarsId 6).succeeds installed = false := by
+  decide +kernel
+
+/-- What the trigger instructions read from these values. -/
+theorem trigger_registrars_read :
+    committedRegistrars env state = .absent ∧
+    committedRegistrars env (withCustom env registrarsId 5 state) = .listed [⟨8⟩] ∧
+    committedRegistrars env (withCustom env registrarsId 6 state) = .listed [] ∧
+    committedRegistrars env (withCustom env registrarsId 7 state) = .unreadable ∧
+    committedRegistrars env (withCustom env registrarsId 8 state) = .unreadable := by
   decide +kernel
 
 def priorOrder (raw : Nat) : World State :=
@@ -180,6 +220,20 @@ theorem operator_genesis_admission :
     (setCustom env ⟨1⟩ operatorId 6).succeeds operatorGenesis = false ∧
     (setCustom env ⟨1⟩ operatorId 5).succeeds
       { operatorGenesis with fam := withCustom env operatorId 5 operatorGenesis.fam } = false := by
+  decide +kernel
+
+/-- The SCCP seats need the signed Global genesis and a vacant slot. The XMSS keys need genesis. -/
+theorem founding_seat_admission :
+    (setCustom env ⟨1⟩ outboundSeatsId 5).succeeds operatorGenesis = true ∧
+    (setCustom env ⟨1⟩ outboundSeatsId 5).succeeds
+      { operatorGenesis with fam := { operatorGenesis.fam with authenticatedGlobalInput := false } } = false ∧
+    (setCustom env ⟨1⟩ outboundSeatsId 5).succeeds
+      { operatorGenesis with fam := withCustom env outboundSeatsId 5 operatorGenesis.fam } = false ∧
+    (setCustom env ⟨1⟩ outboundSeatsId 5).succeeds
+      { operatorGenesis with fam := { operatorGenesis.fam with height := 2 } } = false ∧
+    (setCustom env ⟨1⟩ xmssId 5).succeeds operatorGenesis = true ∧
+    (setCustom env ⟨1⟩ xmssId 5).succeeds
+      { operatorGenesis with fam := { operatorGenesis.fam with height := 2 } } = false := by
   decide +kernel
 
 end Native

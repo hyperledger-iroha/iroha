@@ -1,13 +1,15 @@
 //! Governed, read-only receipt and own global balance for an authorized root.
 //! The self-balance capability also covers initial binding without a receipt.
 //! Publishing a descriptor does not reserve the name. Selecting it does.
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::{CatalogError, ReleaseCatalog, catalog::addition_digest, release_catalog};
 use crate::executor::signed_vault_deposit::INPUT;
 use iroha_data_model::{
     NetworkId,
     runtime::{
         definition::{
-            DefinitionDescriptorV1 as Descriptor, DefinitionLookup, EntrypointV1,
+            DefinitionDescriptorV1 as Descriptor, DefinitionId, DefinitionLookup, EntrypointV1,
             ImplementationCodeV1, ImplementationDescriptorV1, ResourceLimitsV1, RootSelectionV1,
         },
         lifecycle::{ChangeSetV1, RootScopeV1, SelectionTransitionV1},
@@ -22,6 +24,42 @@ fn fail(reason: String) -> CatalogError {
         module: MODULE.into(),
         reason,
     }
+}
+
+/// The tables among `reads` that Ironwood (private payments) defines anew, as baseline
+/// definition and Ironwood definition, with the services profiles whose native owners use the
+/// new one. A selection installs one definition of each table, and every implementation has to
+/// name exactly that one.
+fn ironwood_reads(
+    catalog: &ReleaseCatalog,
+    reads: &[DefinitionId],
+) -> (
+    BTreeMap<DefinitionId, DefinitionId>,
+    BTreeSet<(DefinitionId, DefinitionId)>,
+) {
+    let successors: BTreeMap<_, _> = catalog
+        .ironwood
+        .iter()
+        .flat_map(|ironwood| &ironwood.world_storage)
+        .filter_map(|(field, successor)| Some((*catalog.world_storage.get(field)?, *successor)))
+        .filter(|(original, _)| reads.contains(original))
+        .collect();
+    let used = catalog
+        .definitions
+        .values()
+        .filter_map(|descriptor| match descriptor {
+            Descriptor::Implementation(owner) => Some(owner),
+            _ => None,
+        })
+        .flat_map(|owner| {
+            [&owner.reads, &owner.writes, &owner.scans]
+                .into_iter()
+                .flat_map(|tables| tables.iter())
+                .filter(|table| successors.values().any(|successor| successor == *table))
+                .map(move |table| (owner.services_profile, *table))
+        })
+        .collect();
+    (successors, used)
 }
 
 /// Compile after all historical selections and service profiles have been built.
@@ -39,7 +77,7 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
     // a missing subject. Host query validation consults executor policy.
     // FindAssetById also projects retail balances, including policy, enrollment
     // and protected reserves. These are reads even when the result is absent.
-    let mut reads = [
+    let reads = [
         "world.accounts",
         "world.assets",
         "world.asset_definitions",
@@ -59,8 +97,19 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
     })
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
-    reads.sort_unstable();
+    let (successors, used) = ironwood_reads(catalog, &reads);
     for services_profile in profiles {
+        let mut reads: Vec<_> = reads
+            .iter()
+            .map(|table| {
+                successors
+                    .get(table)
+                    .filter(|successor| used.contains(&(services_profile, **successor)))
+                    .copied()
+                    .unwrap_or(*table)
+            })
+            .collect();
+        reads.sort_unstable();
         let id = catalog.publish(Descriptor::Implementation(ImplementationDescriptorV1 {
             entrypoint: EntrypointV1::Query(INPUT.into()),
             code: ImplementationCodeV1::Native {
@@ -73,7 +122,7 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
                     ],
                 ),
             },
-            reads: reads.clone().into(),
+            reads: reads.into(),
             writes: Default::default(),
             scans: Default::default(),
             events: Default::default(),
@@ -248,6 +297,73 @@ pub(crate) fn access(selection: &RootSelectionV1, height: u64) -> Access {
     Access::Enabled
 }
 
+/// Submitted changes that a proposer can assemble without the draft API: each root with the
+/// change that starts from it and whether this release may execute it.
+#[cfg(test)]
+pub(super) fn submitted_changes_for_testing(
+    network: NetworkId,
+    effective_height: u64,
+) -> [(RootSelectionV1, ChangeSetV1, bool); 3] {
+    use iroha_data_model::runtime::lifecycle::RestrictionKindV1;
+
+    let catalog = release_catalog().unwrap();
+    let base = catalog.baseline.clone();
+    let id = catalog.vault_deposit_queries[&base.services_profile];
+    let published = crate::runtime::founded_definitions().unwrap();
+    let addition = activation(
+        catalog,
+        &base,
+        &super::change_set::PublishedDefinitions(&published.view()),
+        network,
+        effective_height,
+        [0x76; 32],
+    )
+    .unwrap();
+    let mut on_2536 = addition.clone();
+    on_2536.network = "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5"
+        .parse()
+        .unwrap();
+    let mut selected = base.clone();
+    selected.active.push(id);
+    selected.active.sort_unstable();
+    let removal = ChangeSetV1 {
+        predecessor: addition.successor,
+        successor: addition.predecessor,
+        publish: Vec::new(),
+        transitions: vec![
+            SelectionTransitionV1::Restrict {
+                definition: id,
+                restriction: RestrictionKindV1::Disabled,
+            },
+            SelectionTransitionV1::Deactivate(id),
+        ],
+        ..addition.clone()
+    };
+    [
+        (base.clone(), addition, true),
+        (base, on_2536, false),
+        (selected, removal, false),
+    ]
+}
+
+/// Install the root a submitted change starts from, with every definition it relies on.
+#[cfg(test)]
+pub(super) fn install_root_for_testing(world: &crate::state::World, root: &RootSelectionV1) {
+    use mv::storage::StorageReadOnly as _;
+
+    let catalog = release_catalog().unwrap();
+    let mut definitions = world.runtime_definitions.block();
+    for id in &root.active {
+        if definitions.get(id).is_none() {
+            definitions.insert(*id, catalog.definitions[id].clone());
+        }
+    }
+    definitions.commit();
+    let mut selection = world.runtime_selection.block();
+    *selection.get_mut() = root.clone();
+    selection.commit();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +380,25 @@ mod tests {
         "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5"
             .parse()
             .unwrap()
+    }
+
+    #[test]
+    fn taira_2536_is_refused_when_drafted_and_when_submitted_directly() {
+        let catalog = release_catalog().unwrap();
+        let base = &catalog.baseline;
+        let draft =
+            |network| catalog.activation(MODULE, base, &catalog.definitions, network, 12, [1; 32]);
+        assert!(draft(taira_2536()).is_err());
+        // A proposer can assemble the same change without the draft API.
+        let mut change = draft(network()).unwrap();
+        change.network = taira_2536();
+        let next = change.apply(base, &catalog.definitions).unwrap().selection;
+        assert!(validate_transition(catalog, &change, base, &next).is_err());
+        change.network = network();
+        assert_eq!(validate_transition(catalog, &change, base, &next), Ok(()));
+        // Nothing may drop the query again, on any network.
+        assert!(validate_transition(catalog, &change, &next, base).is_err());
+        assert_eq!(validate_transition(catalog, &change, &next, &next), Ok(()));
     }
 
     #[test]
@@ -330,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_vault_deposit_rejects_ironwood_even_with_supported_signing_keys() {
+    fn taira_2536_refuses_the_signed_vault_deposit_after_ironwood() {
         use crate::runtime::{catalog::additions::ACCOUNT_SIGNING_KEYS, ironwood};
 
         let c = release_catalog().unwrap();
@@ -356,47 +491,17 @@ mod tests {
         assert_ne!(before.interface, after.interface);
         assert_ne!(before.implementation, after.implementation);
 
-        // Ironwood replaced storage definitions the deposit query reads.
-        // The ordinary activation path must reject the incomplete closure.
-        use iroha_data_model::runtime::{definition::SelectionError, lifecycle::ChangeSetError};
+        // The query reads the tables that Ironwood defined anew, so its closure is complete.
+        // Only the fixed order of Taira 2536 refuses it there.
         assert!(
             c.activation(MODULE, &root, &published, taira_2536(), 16000, [3; 32])
                 .is_err()
         );
-        assert!(activation(c, &root, &published, taira_2536(), 16000, [3; 32]).is_err());
-        let id = c.vault_deposit_queries[&root.services_profile];
-        let Descriptor::Implementation(query) = &c.definitions[&id] else {
-            panic!("expected the deposit implementation");
-        };
-        let mut next = root.clone();
-        next.active.push(id);
-        next.active.sort_unstable();
-        let direct = ChangeSetV1 {
-            network: taira_2536(),
-            root: RootScopeV1::Universal,
-            predecessor: root.id().unwrap(),
-            successor: next.id().unwrap(),
-            effective_height: 16000,
-            publish: if published.definition(&id).is_none() {
-                vec![c.definitions[&id].clone()]
-            } else {
-                Vec::new()
-            },
-            transitions: vec![SelectionTransitionV1::Activate(id)],
-            qualification: [3; 32],
-        };
-        assert!(matches!(
-            direct.apply(&root, &published),
-            Err(ChangeSetError::Selection(SelectionError::MissingDependency {
-                dependent,
-                missing,
-            })) if dependent == id
-                && query.reads.contains(&missing)
-                && root.installed_storage.binary_search(&missing).is_err()
-                && ["world.smart_contract_state", "world.privacy_commitments"]
-                    .iter().any(|field| c.world_storage[*field] == missing)
-        ));
+        let direct = activation(c, &root, &published, taira_2536(), 16000, [3; 32]).unwrap();
+        let next = direct.apply(&root, &published).unwrap().selection;
+        assert_eq!(access(&next, 16000), Access::Enabled);
 
+        // Exercise the independent Taira guard on the proposed pair.
         // Exercise the independent Taira guard on the proposed pair only.
         // No successful application or valid successor is assumed here.
         assert_eq!(next.bindings, root.bindings);
@@ -863,6 +968,137 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// Every services profile has its query, and the query names the same definition of a table
+    /// as the native owners under these services.
+    #[test]
+    fn every_services_profile_has_a_query_over_the_tables_of_its_native_owners() {
+        let catalog = release_catalog().unwrap();
+        let queries = &catalog.vault_deposit_queries;
+        for (id, descriptor) in &catalog.definitions {
+            if matches!(descriptor, Descriptor::ServicesProfile(_)) {
+                assert!(queries.contains_key(id), "no query under services {id:?}");
+            }
+        }
+        let ironwood = &catalog.ironwood.as_ref().unwrap().world_storage;
+        let (mut baseline, mut renewed) = (0, 0);
+        for field in ["world.privacy_commitments", "world.smart_contract_state"] {
+            let (original, successor) = (catalog.world_storage[field], ironwood[field]);
+            for (id, descriptor) in &catalog.definitions {
+                let Descriptor::Implementation(owner) = descriptor else {
+                    continue;
+                };
+                if !catalog
+                    .native_module(id)
+                    .is_some_and(|module| NATIVE_BUNDLES.contains(&module))
+                {
+                    continue;
+                }
+                let query = &catalog.definitions[&queries[&owner.services_profile]];
+                let Descriptor::Implementation(query) = query else {
+                    unreachable!("a query is an implementation");
+                };
+                for (table, seen) in [(original, &mut baseline), (successor, &mut renewed)] {
+                    if owner.reads.contains(&table) {
+                        *seen += 1;
+                        assert!(query.reads.contains(&table), "{field} under {id:?}");
+                    }
+                }
+                assert_ne!(
+                    query.reads.contains(&original),
+                    query.reads.contains(&successor)
+                );
+            }
+        }
+        assert!(baseline > 0 && renewed > 0, "{baseline} {renewed}");
+    }
+
+    const NATIVE_BUNDLES: [&str; 3] = [
+        crate::runtime::catalog::BASELINE_MODULE,
+        crate::runtime::catalog::LIFECYCLE_MODULE,
+        "iroha.ironwood.v1",
+    ];
+
+    /// Private payments replace two of the tables that the query reads. The query can still be
+    /// added beside them, with and without the bridges and the trigger lifecycle.
+    #[test]
+    fn signed_vault_deposit_can_join_private_payments_and_bridges() {
+        use crate::runtime::{catalog::additions::SCCP_RISK, ironwood};
+
+        let catalog = release_catalog().unwrap();
+        let base = &catalog.baseline;
+        let private = ironwood::activation_change_set_for_selection(
+            network(),
+            12,
+            [1; 32],
+            base,
+            &catalog.definitions,
+        )
+        .unwrap()
+        .apply(base, &catalog.definitions)
+        .unwrap()
+        .selection;
+        let add = |module: &str, current: &RootSelectionV1| {
+            let next = catalog
+                .activation(
+                    module,
+                    current,
+                    &catalog.definitions,
+                    network(),
+                    12,
+                    [1; 32],
+                )
+                .unwrap_or_else(|error| panic!("{module}: {error}"))
+                .apply(current, &catalog.definitions)
+                .unwrap()
+                .selection;
+            assert_eq!(catalog.unsupported(&next), None, "{module}");
+            next
+        };
+        let bridges = [
+            SCCP_RISK.module,
+            "iroha.sccp.light_client.ton-testnet.v2",
+            "iroha.sccp.light_client.solana-testnet.v1",
+            "iroha.sccp.light_client.ethereum-sepolia.v1",
+            "iroha.sccp.light_client.ethereum-mainnet.v2",
+            "iroha.sccp.light_client.ton-testnet.v3",
+            "iroha.sccp.light_client.ethereum-sepolia.v2",
+            "iroha.sccp.light_client.solana-testnet.v2",
+            "iroha.sccp.light_client.solana-testnet.v3",
+            "iroha.sccp.light_client.solana-testnet.v4",
+        ];
+        let bridged = bridges
+            .iter()
+            .fold(private.clone(), |current, module| add(module, &current));
+        let timed = catalog.clone().lifecycle_successor(&private).unwrap();
+        for root in [&private, &bridged, &timed] {
+            assert_eq!(access(root, 12), Access::Legacy);
+            let selected = add(MODULE, root);
+            assert_eq!(access(&selected, 12), Access::Enabled);
+            assert!(ironwood::enabled(&selected));
+            assert!(preserves_reservation(catalog, root, &selected));
+        }
+        // The bridges may also follow the query.
+        let last = bridges
+            .iter()
+            .fold(add(MODULE, &private), |current, module| {
+                add(module, &current)
+            });
+        assert_eq!(last, add(MODULE, &bridged));
+        // A root that starts with the query gets no draft for either of them later.
+        let first = add(MODULE, base);
+        assert!(
+            ironwood::activation_change_set_for_selection(
+                network(),
+                12,
+                [1; 32],
+                &first,
+                &catalog.definitions,
+            )
+            .is_err()
+        );
+        assert!(catalog.clone().lifecycle_successor(&first).is_err());
     }
 
     #[test]

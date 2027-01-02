@@ -20,9 +20,9 @@ import sys
 
 import taira_update_guest as guest
 
-RUNTIME = Path("/private/runtime/taira-public-reset")
-CONFIG = Path("/srv/taira")
-STATE = Path("/var/lib/taira")
+RUNTIME = Path("/data/taira-kusd/private/runtime/taira-public-reset")
+CONFIG = Path("/data/taira-kusd/srv/taira")
+STATE = Path("/data/taira-kusd/var/lib/taira")
 UNITS = Path("/etc/systemd/system")
 ROLES = tuple(f"taira-validator-{index}" for index in range(1, 5))
 CATALOG_ROOT = Path("/srv/bpng-poc/network-candidates")
@@ -32,7 +32,7 @@ CATALOG_UNITS = tuple(f"taira-public-catalog8-validator-{index}.service" for ind
 CATALOG_BASE_PORT = 18880
 JOURNALS = ("storage/blocks/canonical/blocks.hashes", "storage/kura/blocks/canonical/blocks.hashes")
 # Other applications already occupy ports 8081 through 8083 on this host.
-OVH_BASE_PORT = 28880
+OVH_BASE_PORT = 25880
 
 
 def api_ports(base_port):
@@ -63,7 +63,7 @@ def private_dir(path):
 
 
 def unit_path(role):
-    return UNITS / f"iroha3d-{role}.service"
+    return UNITS / (role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
 
 
 def require_catalog8_absent():
@@ -318,6 +318,11 @@ def require_retained_routes(capability, custody):
 def vacant():
     """Only independently provisioned, empty seats can enter fresh genesis."""
     require_catalog8_absent()
+    require_empty_seats()
+
+
+def require_empty_seats():
+    """Verify all four isolated service, data, guard and systemd paths."""
     private_dir(RUNTIME / "authority")
     for role in ROLES:
         state = STATE / role
@@ -373,6 +378,7 @@ def completed_cutover(manifest, release, ports):
     nonce = inventory["authorization_nonce"]
     guest.need(inventory["schema"] == "iroha.taira.public-reset.executor-inventory.v1"
                and inventory["qualification_scope"] == "full_inrou"
+               and inventory["beacon_bootstrap"] is None and inventory["pq_bootstrap"] is not None
                and inventory["chain_id"] == constants.CHAIN_ID
                and inventory["chain_discriminant"] == constants.CHAIN_DISCRIMINANT
                and inventory["revision"]["commit"] == release
@@ -391,7 +397,7 @@ def completed_cutover(manifest, release, ports):
                        and other["authorization_nonce"] != nonce, "ambiguous Taira commissioning")
     genesis = inventory["next_genesis_hash"]
     network = constants.network_id_from_genesis_hash(genesis)
-    retained = inventory["beacon_bootstrap"]["genesis_manifest"]
+    retained = inventory["pq_bootstrap"]["genesis_manifest"]
     guest.need(native.public_record(attempt / "network/genesis.expected_hash", owner=0, limit=75)
                == (network + "\n").encode()
                and isinstance(retained, list) and native.public_record(manifest, owner=0) == bytes(retained),
@@ -410,7 +416,6 @@ def commissioning(manifest, release, ports, journal, units, plan):
     proof, inventory = completed_cutover(manifest, release, ports)
     network = proof["network_id"]
     genesis = inventory["next_genesis_hash"]
-    final_units = inventory["beacon_bootstrap"]["final_units"]
     active_commit = release
     daemon = None
     if plan is not None:
@@ -427,8 +432,8 @@ def commissioning(manifest, release, ports, journal, units, plan):
     guest.ROLES, guest.PORTS, guest.NETWORK = ROLES, tuple(ports), network
     guest.STATE_ROOT, guest.KURA_HASH_JOURNAL = STATE, journal
     heights = []
-    for i, (role, row, final, raw) in enumerate(zip(
-            ROLES, inventory["validators"], final_units, units, strict=True)):
+    for i, (role, row, seat, raw) in enumerate(zip(
+            ROLES, inventory["validators"], inventory["pq_bootstrap"]["seats"], units, strict=True)):
         selected = CONFIG / role / "releases" / release
         current = CONFIG / role / "current"
         unit = unit_path(role)
@@ -439,10 +444,16 @@ def commissioning(manifest, release, ports, journal, units, plan):
                        and plan["units"][i]["after_sha256"] == hashlib.sha256(raw).hexdigest(),
                        "updated Taira unit differs from the completed update")
             original = raw.replace(os.fsencode(daemon), os.fsencode(current / "bin/iroha3d_taira"))
-        guest.need(row["slug"] == final["validator"] == role and row["service_root"] == str(current.parent)
+        guest.need(row["slug"] == seat["validator"] == role and row["service_root"] == str(current.parent)
                    and row["state_root"] == str(STATE / role) and row["systemd_unit"] == unit.name
-                   and hashlib.sha256(original).hexdigest() == final["sha256"],
+                   and hashlib.sha256(original).hexdigest() == row["systemd_unit_sha256"],
                    f"{role} does not match the commissioned Taira validator")
+        # The installer moved the keys of the validator. They exist once, and none is left in the attempt.
+        kept = STATE / role / "pq-finality"
+        private_dir(kept)
+        guest.need(not os.path.lexists(seat["source_path"])
+                   and guest.native_digest(kept / "pins.norito") == seat["pins_sha256"],
+                   f"{role} has other keys than the commissioned Taira validator, or a second copy of them")
         artifacts = {item["role"]: item for item in row["artifacts"]}
         guest.need(len(artifacts) == len(row["artifacts"]), "ambiguous commissioning artifacts")
         for name, path in (("iroha3d", selected / "bin/iroha3d_taira"),
@@ -492,7 +503,7 @@ def installation(network_id, ports, renderer_sha256):
         cmd = guest.unit_command(raw)
         guest.need(len(cmd) == 4 and cmd[1] == "--config" and cmd[3] == "--sora"
                    and Path(cmd[2]).parent == current / "config"
-                   and Path(cmd[2]).name in ("beacon.toml", "config.toml"), "unknown Taira service command")
+                   and Path(cmd[2]).name == "config.toml", "unknown Taira service command")
         journals = [name for name in JOURNALS if os.path.lexists(STATE / role / name)]
         guest.need(len(journals) == 1, f"{role} lacks a unique retained Kura journal")
         guest.stamp(STATE / role / journals[0])
@@ -545,50 +556,8 @@ def installation(network_id, ports, renderer_sha256):
     return {"action": "adopt", "deployment": base, **evidence}
 
 
-def validate_public_receipt(report, network_id, algorithms):
-    """Bind the native Applied receipts to every algorithm the validators admit."""
-    guest.need(isinstance(algorithms, list) and algorithms and all(isinstance(a, str) and a for a in algorithms)
-               and len(set(algorithms)) == len(algorithms), "missing or repeated public signing algorithms")
-    guest.need(isinstance(report, dict) and report.get("network_id") == network_id and report.get("account"),
-               "public verification used the wrong network or omitted its account")
-    token, contract = report.get("token"), report.get("contract")
-    guest.need(isinstance(token, dict) and token.get("definition")
-               and type(token.get("registration_height")) is int and token["registration_height"] > 0
-               and isinstance(token.get("transfers"), dict) and set(token["transfers"]) == set(algorithms),
-               "incomplete token, SCCP or signing evidence")
-    guest.need(isinstance(contract, dict) and contract.get("address") and type(contract.get("read")) is int
-               and contract["read"] > 0, "missing contract state readback")
-    hashes = [*token["transfers"].values(), token.get("create"), token.get("mint"), token.get("sccp"),
-              contract.get("deploy"), contract.get("call")]
-    guest.need(all(isinstance(h, str) and h.strip() for h in hashes) and len(set(hashes)) == len(hashes),
-               "missing or reused public transaction hash")
-
-
-def verify_public(cli, network_id):
-    """Use the verified Linux CLI without a client file, signing key, or inherited credentials."""
-    algorithms = None
-    for i, role in enumerate(ROLES):
-        caps = guest.public_get(i, "/v1/accounts/capabilities")
-        names = caps.get("allowed_signing")
-        guest.need(caps.get("network_id") == network_id and caps.get("network_prefix") == 369
-                   and isinstance(names, list) and names and all(isinstance(a, str) and a for a in names)
-                   and (algorithms is None or sorted(algorithms) == sorted(names)),
-                   f"public account policy differs on {role}")
-        algorithms = names
-    # stderr goes to the controller's private verify.stderr, including the failed operation.
-    # Never retry a write after an ambiguous reply. A new run uses entirely new accounts.
-    child = subprocess.run([str(cli), "taira", "verify-public", "--network-id", network_id,
-                            "--public-root", guest.public_origin(network_id)],
-                           cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           env=guest.ENV, timeout=900, check=True)
-    guest.need(len(child.stdout) <= 65_536, "public verification receipt exceeds bound")
-    report = json.loads(child.stdout)
-    validate_public_receipt(report, network_id, algorithms)
-    return {"algorithms": algorithms, "public_nexus": report}
-
-
 def verify_running(network_id, ports, renderer_sha256, commit, digests):
-    """Verify every installed program, the running cohort and the public user experience."""
+    """Prove a repeat deployment is already current, including its companion programs."""
     request = {"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}
     with guest.deployment_locks(request):
         observed = installation(network_id, ports, renderer_sha256)
@@ -623,12 +592,41 @@ def verify_running(network_id, ports, renderer_sha256, commit, digests):
             guest.public_identity(i, expected_commit=commit, minimum_height=deployment["replay_floor"])
             guest.public_probe(i, "/readyz")
             guest.need(state == guest.systemd(unit), f"{role} changed during verification")
-        public = verify_public(directories[0] / "iroha", network_id)
-        return {"commit": commit, "network_id": network_id, "verified": True, **public}
+        return {"commit": commit, "network_id": network_id, "verified": True}
 
 
-def inspect_host(network_id, ports, renderer_sha256, commit):
+def inspect_host(network_id, ports, renderer_sha256, commit, commission=None, resume=None, reconcile=False):
     """Hold deployment locks for the entire selection, including vacancy checks."""
+    import taira_kusd_commission as dual
+    guest.need(ports == dual.PORTS and network_id not in (guest.ORIGINAL_TAIRA, guest.REPLACEABLE_TAIRA),
+               "the approved isolated profile is required")
+    if commission is not None:
+        guest.need(network_id is None, "an installed ledger cannot use commissioning")
+        build = json.loads(commission["raw"])["observation"]["plan"]["build_receipt_sha256"]
+        with guest.deployment_locks({"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}):
+            before = dual.inspect(commission, commit, build)
+            selection = dual.packet(commission, commit, build)
+            if reconcile:
+                guest.need(resume is not None, "reconciliation requires a previous attempt")
+                require_empty_seats()
+                check_free_ports(ports, 25337)
+                result = dual.negative(selection, resume, RUNTIME)
+                dual.recheck(commission, commit, build, before)
+                require_empty_seats()
+                guest.need(result == dual.negative(selection, resume, RUNTIME), "attempt changed")
+                return result
+            if resume is not None:
+                guest.need(all(os.path.lexists(CONFIG / role / "current") for role in ROLES),
+                           "incomplete commissioning. Reconcile using the native journal only")
+                record = installation(None, ports, renderer_sha256)
+                dual.validate_recovery(record, selection, commit, resume)
+                dual.recheck(commission, commit, build, before)
+                return record
+            dual.start_only(selection)
+            require_empty_seats()
+            check_free_ports(ports, 25337)
+            return {"action": "initialize"}
+    guest.need(network_id is not None and resume is None, "unanchored seats require a bound attempt")
     # Catalog8 predates the lock directories. A complete set of native
     # selectors permits locked inspection on a shared host, never a reset.
     catalog8 = any(os.path.lexists(UNITS / name) for name in CATALOG_UNITS)
@@ -650,6 +648,24 @@ def inspect_host(network_id, ports, renderer_sha256, commit):
                 guest.need(proof and proof[0] > 0, f"{role} has no native positive-height checkpoint")
                 deployment["replay_floor"] = min(deployment["replay_floor"], proof[0])
         return observed
+
+
+def retire_rollback(ports, commit, commission, resume):
+    """Clear the seats of one applied attempt that the native program rolled back completely."""
+    import taira_deploy_reset as reset
+    import taira_kusd_commission as dual
+    guest.need(ports == dual.PORTS and commission and resume, "the approved isolated profile is required")
+    build = json.loads(commission["raw"])["observation"]["plan"]["build_receipt_sha256"]
+    with guest.deployment_locks({"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}):
+        before = dual.inspect(commission, commit, build)
+        selection = dual.packet(commission, commit, build)
+        inventory, journal, result = dual.rolled_back(selection, resume, RUNTIME)
+        reset.retire_rolled_back(inventory, journal, RUNTIME / resume["operation"])
+        require_empty_seats()
+        check_free_ports(ports, 25337)
+        dual.recheck(commission, commit, build, before)
+        guest.need((inventory, journal, result) == dual.rolled_back(selection, resume, RUNTIME), "attempt changed")
+        return result
 
 
 def validate_replacement(plan, decision, commit, result_sha, digests):
@@ -789,16 +805,57 @@ def catalog8_undisturbed(neighbors):
         return False
 
 
+def imported_release(commit, result_sha, digests):
+    """Check the transferred programs and source again. Python orchestration comes only from there afterwards."""
+    imported = RUNTIME / f"release-import-{commit}-{result_sha}"
+    source, bins = imported / "source/source", imported / "artifacts/bin"
+    guest.stamp(imported / "completed.json")
+    guest.need(set(digests) == {name for name, _ in guest.UPDATE_BINARIES}, "incomplete signed release")
+    for name, digest in digests.items():
+        guest.need(guest.native_digest(bins / name) == digest, f"imported {name} changed after transfer")
+    # The release controller already verified the imported Git graph. Recheck
+    # its commit and the worktree before importing its Python orchestration.
+    # The import leaves an index without sizes and times, so this status reads every file again.
+    git = ["/usr/bin/git", "--no-replace-objects", "-C", source]
+    guest.need(guest.command([*git, "rev-parse", "HEAD"]).strip() == commit.encode()
+               and not guest.command([*git, "status", "--porcelain", "--untracked-files=all"], timeout=300),
+               "imported signed source changed after transfer")
+    os.chdir(source)
+    sys.path.insert(0, str(source / "scripts"))
+
+
+def ready(commit, result_sha, digests, base_port, commission):
+    """Everything that can refuse a founding before its genesis. It reads only.
+
+    The controller asks for it right before it records the attempt, when a refusal still costs nothing. The worker
+    asks for it again, because nothing holds the host between the two.
+    """
+    import taira_kusd_commission as dual
+    ports = api_ports(base_port)
+    with guest.deployment_locks({"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}):
+        selection = dual.packet(commission, commit, result_sha)
+        imported_release(commit, result_sha, digests)
+        from taira_deploy_reset import check_programs, check_vacant, check_vote_carriers
+        check_programs(RUNTIME / f"release-import-{commit}-{result_sha}/artifacts/bin")
+        check_vote_carriers()
+        initial = dual.inspect(commission, commit, result_sha)
+        require_empty_seats()
+        check_vacant(RUNTIME / "authority", ports, selection)
+        check_free_ports(ports, 25337)
+    return initial
+
+
 def initialize(commit, result_sha, operation, digests, decision=None, base_port=OVH_BASE_PORT,
-               replacement=None):
-    """Initialize verified vacant seats, or replace the one network the owner approved."""
+               replacement=None, commission=None):
+    """The additional controller never installs over an occupied network."""
+    import taira_kusd_commission as dual
+    guest.need(replacement is None and decision is None and commission is not None and
+               base_port == OVH_BASE_PORT, "new reviewed sidecar seats only")
+    selection = dual.packet(commission, commit, result_sha)
     guest.need(decision is None, "replay incompatibility cannot authorize empty genesis")
-    # Only a genesis can seat these accounts. The FHE governor is optional.
-    seats = {} if replacement is None else {key: replacement[key] for key in ("sccp_operator", "fhe_governor")
-                                            if key in replacement}
-    guest.need(replacement is None or set(replacement) == {"network_id", "sccp_operator", "commit", *seats}
+    guest.need(replacement is None or set(replacement) == {"network_id", "sccp_operator", "commit"}
                and replacement["commit"] == commit
-               and all(re.fullmatch("ed0120[0-9A-F]{64}", key) for key in seats.values()),
+               and re.fullmatch("ed0120[0-9A-F]{64}", replacement["sccp_operator"]),
                "invalid approved Taira replacement")
     ports = api_ports(base_port)
     origins = guest.RESET_VALIDATOR_ORIGINS if base_port == OVH_BASE_PORT else None
@@ -811,51 +868,48 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
     custody = RUNTIME / "authority"
     guest.require_ovh_host({"provider": "ovh"})
     private_dir(RUNTIME)
-    guest.stamp(imported / "completed.json")
-    guest.need(set(digests) == {name for name, _ in guest.UPDATE_BINARIES}, "incomplete signed release")
-    for name, digest in digests.items():
-        guest.need(guest.native_digest(bins / name) == digest, f"imported {name} changed after transfer")
-    # The release controller already verified the imported Git graph. Recheck
-    # its commit and the worktree before importing its Python orchestration.
-    git = ["/usr/bin/git", "--no-replace-objects", "-C", source]
-    guest.need(guest.command([*git, "rev-parse", "HEAD"]).strip() == commit.encode()
-               and not guest.command([*git, "status", "--porcelain", "--untracked-files=all"]),
-               "imported signed source changed after transfer")
-    os.chdir(source)
-    sys.path.insert(0, str(source / "scripts"))
-    from taira_deploy_genesis import ALTERNATE_P2P_PORT, prepare_genesis
-    from taira_deploy_reset import check_occupied, check_vacant, deploy_reset
-
-    deployment = None
-    if replacement is None:
-        vacant()
-        check_vacant(custody, ports)
-    else:
-        from taira_deploy_history import capture, verify_archive
-        from taira_retry import write_public
-        renderer = hashlib.sha256((source / "scripts/taira_validator_unit.py").read_bytes()).hexdigest()
-        deployment, decision, neighbors = approved_predecessor(replacement, ports, renderer)
-        guest.need(commit != deployment["current"]["commit"], "this release already runs on Taira")
-        capability, *_ = check_occupied(custody, deployment)
-        require_retained_routes(capability, custody)
-    output.mkdir(mode=0o700)
-    if replacement is not None:
-        # The controller asks for this operation again if its connection ends early.
-        write_public(output / "owner-decision.json", dict(decision=decision, catalog8=neighbors))
     manifest = output / "source-manifest.json"
-    with (output / "deployment.log").open("x") as log, contextlib.redirect_stdout(log):
-        # The kernel drops this lock with the process. `replacement_outcome` asks for it.
-        fcntl.flock(log, fcntl.LOCK_EX)
+    with contextlib.ExitStack() as handles:
+        # The folder and its log come before every check. The worker holds the log to its end, so a refusal below is a
+        # stop that reconciliation can prove. Without a folder, only the end of the review would prove it.
+        # The locks serialize this start with terminal nonapplication. A late transport must revalidate expiry here.
+        with guest.deployment_locks({"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}):
+            dual.start_founding(selection)
+            output.mkdir(mode=0o700)
+            log = handles.enter_context((output / "deployment.log").open("x"))
+            fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handles.enter_context(contextlib.redirect_stdout(log))
+        deployment = None
+        if replacement is None:
+            initial = ready(commit, result_sha, digests, base_port, commission)
+        else:
+            imported_release(commit, result_sha, digests)
+            from taira_deploy_history import capture, verify_archive
+            from taira_deploy_reset import check_occupied
+            renderer = hashlib.sha256((source / "scripts/taira_validator_unit.py").read_bytes()).hexdigest()
+            deployment, decision, neighbors = approved_predecessor(replacement, ports, renderer)
+            guest.need(commit != deployment["current"]["commit"], "this release already runs on Taira")
+            capability, *_ = check_occupied(custody, deployment)
+            require_retained_routes(capability, custody)
+        from taira_deploy_genesis import ALTERNATE_P2P_PORT, prepare_genesis
+        from taira_deploy_reset import deploy_reset
         with manifest.open("xb") as out, (output / "source-manifest.stderr").open("xb") as err:
             subprocess.run([bins / "iroha", "taira", "public-reset", "source-manifest", "--source-root", source],
                            cwd=source, stdin=subprocess.DEVNULL, stdout=out, stderr=err, check=True)
-        genesis = prepare_genesis(output, bins, commit, Path("/private/runtime/taira-inrou-canary"), manifest,
-                                  base_port=base_port, public_origins=origins, **seats)
+        genesis = prepare_genesis(output, bins, commit, Path("/data/taira-kusd/private/runtime/taira-inrou-canary"), manifest,
+                                  base_port=base_port, public_origins=origins,
+                                  sccp_operator=selection["sccp_operator"])
         # Genesis preparation can outlast the original systemd observation.
         if deployment is None:
-            require_catalog8_absent()
-            check_free_ports(ports, 1337 if base_port == 8080 else ALTERNATE_P2P_PORT)
-            report = deploy_reset(output, bins, commit, genesis, manifest, custody, apply=True)
+            guest.need(genesis["network_id"] not in (guest.ORIGINAL_TAIRA, guest.REPLACEABLE_TAIRA),
+                       "new genesis cannot be either existing network")
+            guest.need(ALTERNATE_P2P_PORT == 25337, "wrong P2P range")
+            dual.recheck(commission, commit, result_sha, initial)
+            require_empty_seats()
+            check_free_ports(ports, ALTERNATE_P2P_PORT)
+            report = deploy_reset(output, bins, commit, genesis, manifest, custody, apply=True,
+                                  selection=selection, prior=initial, commission=commission)
+            dual.recheck(commission, commit, result_sha, initial)
         else:
             guest.need(genesis["network_id"] != deployment["network_id"], "genesis identity did not change")
             retained = capture(output, deployment, decision)

@@ -247,7 +247,7 @@ fun parseExitOn(profile: SccpTonProfile, payload: cell): int {
 get fun `test every raw refused payload has its exact TON destination error`() {
     // both directions of the three TON profiles
     expect(VEC_ALL_PAYLOAD_DIRECTIONS).toEqual(6);
-    expect(VEC_ALL_PAYLOAD_REJECTIONS).toEqual(35);
+    expect(VEC_ALL_PAYLOAD_REJECTIONS).toEqual(38);
     var row = 0;
     repeat (VEC_ALL_PAYLOAD_REJECTIONS) {
         val n = vecRejectedPayload(row);
@@ -268,7 +268,7 @@ get fun `test every raw refused payload has its exact TON destination error`() {
         expect(parseExitOn(kusdProfile(), payload)).toEqual(foreign);
         row += 1;
     }
-    expect(row).toEqual(35);
+    expect(row).toEqual(38);
 }
 
 get fun `test every POP signature and fast aggregate fixture through the TON opcode`() {
