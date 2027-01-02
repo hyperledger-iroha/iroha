@@ -1,14 +1,14 @@
 {
   "version": 2,
-  "generated_unix_ms": 1798872007000,
-  "generator_commit": "a860dc53f011b90f78a70d909cb35587add9da56",
+  "generated_unix_ms": 1798880238000,
+  "generator_commit": "453cd8c5036d1f96e35de70013efd2e9cc0c12f4",
   "generator_dirty": false,
-  "generator_source_sha256_hex": "96996f064c46a075a7f66fda42d45cbac0848b45a425b696779fa6383e3ae879",
+  "generator_source_sha256_hex": "667388bb1c7f8b520901f53be9fc229152c4bed80ca77caf90eddd76fcf7d469",
   "artifact": {
     "path": "torii.json",
-    "bytes": 5062781,
-    "sha256_hex": "6d640c8c6f5030a6346e6b78fb745072b020341ba72154b6d1720eda63e526af",
-    "blake3_hex": "abc3d262d94148a21011d5f8723c68e2c9e4693ad9531b18b1ff9d2cd4c65736",
+    "bytes": 5062784,
+    "sha256_hex": "ccfa62fc62f6e4d96c7156263b5b7a43b0eb36c3f216acc0359b2a90f9ba09af",
+    "blake3_hex": "af27158c19b18c2004db992a91fb984f36a67fe4e5e99b9a35083f90bcee71cf",
     "signature": null
   }
 }
