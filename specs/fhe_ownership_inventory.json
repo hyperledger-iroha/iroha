@@ -9449,12 +9449,15 @@
    "component": "iroha and iroha_cli",
    "role": "consumer",
    "tasks": ["R.3", "R.7", "C.3"],
-   "summary": "Rust client and Taira CLI for the public affine challenge. The Rust client also signs BFV ciphertext requests and verifies signed receipts against the supplied program and configured genesis.",
+   "summary": "The Taira CLI uses the Rust client for the public affine challenge. The deployment scripts check the reported network, profile and output. The Rust client also signs BFV ciphertext requests and verifies signed receipts against the supplied program and configured genesis.",
    "files": [
     {"path": "crates/iroha/src/client.rs", "patterns": ["bfv", "ram_lfe"]},
     {"path": "crates/iroha/src/client/taira_affine.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha/src/client/taira_bfv.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]}
+    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_cli/src/taira_verify_public.rs", "patterns": ["ram_lfe"]},
+    {"path": "scripts/taira_deploy_host.py", "patterns": ["ram_lfe"]},
+    {"path": "scripts/tests/taira_kusd/test_later_runs.py", "patterns": ["ram_lfe"], "test_only": true}
    ]
   },
   {
