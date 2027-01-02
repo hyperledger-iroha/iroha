@@ -1,8 +1,8 @@
 import Iroha.Isi.Privacy.Protocol
 
 /-! The direct `Execute` body rejects every request. The signed-attachment route first checks
-the original transaction binding and then reaches the closed X.509 consensus-security gate.
-Neither production path reaches the component verifier or its nullifier write. -/
+the original transaction binding and then reaches the closed X.509 profile gate: no native
+X.509 engine exists. Neither production path writes State. -/
 namespace Iroha.Isi.Privacy.X509Submission
 
 structure State where
@@ -60,8 +60,7 @@ isi "iroha.privacy.submit_zk_x509_certificate.v1" where
     "crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs::pub fn execute_x509_submission(",
     "crates/iroha_core/src/executor/attachment_custody/x509.rs::pub(crate) fn require_original_execution(",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
-    "crates/iroha_core_privacy/src/privacy_profiles.rs::fn compiled_zk_x509_profile_v1(",
-    "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs::pub(crate) fn require_consensus_security_v1("]
+    "crates/iroha_core_privacy/src/privacy_profiles.rs::pub fn compiled_privacy_profile_v1("]
   model := exec
   refusal := [refusal]
   effects := [within]

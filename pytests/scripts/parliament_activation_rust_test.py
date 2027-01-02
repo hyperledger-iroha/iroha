@@ -138,19 +138,7 @@ def test_private_sponsorship_must_check_the_successor_and_lapse_on_refusal(gate)
             gate.generate(mutate(items, "activate", guard, replacement))
 
 
-def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
-    items = gate.read_items()
-    body = items["activate"]
-    start = body.index("if !crate::smartcontracts::isi::sccp::risk::preserves_obligations")
-    guard = body[start:body.index("}", start) + 1]
-    common = "let stranded = super::obligations::stranded("
-    assert body.index(common) < body.index("ReleaseSupport::Supported") < start
-    moved = body.replace(guard, "").replace(common, guard + "\n" + common)
-    with pytest.raises(subprocess.CalledProcessError):
-        gate.generate({**items, "activate": moved})
-
-
-def test_vault_deposit_binds_the_scheduled_transition_and_lapses_on_rejection(gate):
+def test_vault_deposit_must_check_the_scheduled_transition_and_lapse_on_refusal(gate):
     items = gate.read_items()
     body = items["activate"]
     start = body.index("if let Err(reason) = super::vault_deposit_query::validate_transition(")
@@ -170,13 +158,25 @@ def test_vault_deposit_binds_the_scheduled_transition_and_lapses_on_rejection(ga
             gate.generate(mutate(items, "activate", guard, replacement))
 
 
-@pytest.mark.parametrize(("module", "declaration"), [
+def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
+    items = gate.read_items()
+    body = items["activate"]
+    start = body.index("if !crate::smartcontracts::isi::sccp::risk::preserves_obligations")
+    guard = body[start:body.index("}", start) + 1]
+    common = "let stranded = super::obligations::stranded("
+    assert body.index(common) < body.index("ReleaseSupport::Supported") < start
+    moved = body.replace(guard, "").replace(common, guard + "\n" + common)
+    with pytest.raises(subprocess.CalledProcessError):
+        gate.generate({**items, "activate": moved})
+
+
+@pytest.mark.parametrize(("owner", "declaration"), [
     ("runtime/catalog.rs", "pub(crate) mod private_sponsorship;"),
     ("runtime.rs", "pub(crate) mod vault_deposit_query;"),
 ])
-def test_cannot_redirect_the_native_module(gate, monkeypatch, module, declaration):
+def test_activation_cannot_redirect_the_native_module(gate, monkeypatch, owner, declaration):
     gate.check_module_wiring()
-    path = gate.ROOT / "crates/iroha_core/src" / module
+    path = gate.ROOT / "crates/iroha_core/src" / owner
     source = path.read_text()
     assert source.count(declaration) == 1
     changed = source.replace(declaration, '#[path = "other.rs"]\n' + declaration)

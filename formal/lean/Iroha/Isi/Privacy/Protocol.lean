@@ -62,8 +62,8 @@ def ProtocolPolicy.validAt (row : ProtocolPolicy) (h : Nat) : Bool :=
     | some u => validUpdate row.current u && decide (u.scheduled ≤ h ∧ h < u.effective)
 
 /-- Profile construction can fail on cryptographic parameter or schema material. The selected
-profile's limit vector is the compiled constant. ACE and Vega have no released engine.
-The ZK-AMS receipt capability audit and the X509 joint security gate also refuse before policy. -/
+profile's limit vector is the compiled constant. ACE has no released engine, and Vega,
+ZK-AMS and X509 have no native engine at all; each refuses before policy. -/
 def admitted (material : Protocol → Bool) (rows : Protocol → Option ProtocolPolicy)
     (p : Protocol) (height : Nat) : Bool :=
   !(p == .ace || p == .vega || p == .x509 || p == .ams) && material p &&

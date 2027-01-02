@@ -10,10 +10,9 @@ The role vault accepts a mutable wrapping key as a raw pipe suffix. It exposes
 public profiles and accounts. Command 19 constructs unsigned setup instructions
 for the selected public pool or credential record.
 
-This IPWW controller preserves the eleven generic protocols and adds the explicitly
-selected Ironwood profile and purpose-separated atomic private-settlement commands. ZK-X509 uses its
-separately authenticated, profile-owned worker transport and is intentionally
-rejected here rather than routed through a generic bundle.
+This IPWW controller preserves the nine generic protocols and adds the explicitly
+selected Ironwood profile and purpose-separated atomic private-settlement commands.
+ZK-AMS, Vega and ZK-X509 have no native prover, so their credentials are rejected here.
 
 Release qualification must also reject any wheel that still exposes a direct
 ``execution_bundle`` PyO3 transaction-builder argument.  This controller does
@@ -67,12 +66,10 @@ _MAX_WORKER_BINARY_BYTES_V1 = 512 * 1_024 * 1_024
 _U64_MAX = (1 << 64) - 1
 
 
-PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1: dict[str, str] = {
+PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1: dict[str, str] = {
     "zk-ace-pq-authorization-v1": "zk_ace_authorization_action_v1",
     "anonymous-pgc-k-out-of-n-v1": "anonymous_pgc_payment_action_v1",
     "verange-transparent-range-v1": "verange_range_proof_v1",
-    "iroha-zk-ams-v1": "zk_ams_admission_and_provisioning_v1",
-    "vega-existing-credential-zk-v1": "vega_credential_presentation_v1",
     "iroha-jindo-polynomial-commitment-v1": "jindo_polynomial_evaluation_v1",
     "iroha-bootle-lantern-anoncred-v1": "bootle_lantern_credential_presentation_v1",
     "orchard-halo2-actions-v1": "orchard_note_action_v1",
@@ -83,7 +80,7 @@ PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1: dict[str, str] = {
 
 
 PRIVACY_WORKER_OPERATION_SCHEMAS_V1 = {
-    **PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1,
+    **PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1,
     "ironwood-halo2-actions-v1": "ironwood_note_action_v1",
 }
 
@@ -1694,7 +1691,7 @@ __all__ = [
     "PRIVACY_WORKER_OPERATION_SCHEMAS_V1",
     "ironwood_deposit_public_action_v1",
     "ATOMIC_PRIVATE_SETTLEMENT_PROTOCOL_LABEL_V1",
-    "PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1",
+    "PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1",
     "PRIVACY_WALLET_WORKER_MAX_EXECUTION_PLAN_BYTES_V1",
     "PRIVACY_WALLET_WORKER_MAX_FRAME_BYTES_V1",
     "PRIVACY_WALLET_WORKER_MAX_PUBLIC_INTENT_BYTES_V1",

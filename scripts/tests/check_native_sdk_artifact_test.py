@@ -707,30 +707,6 @@ def test_wallet_prover_inventory_covers_native_owners_and_consumable_jobs() -> N
 
 
 
-def test_x509_signing_preparation_requires_both_current_native_exports() -> None:
-    """A current mobile artifact cannot omit the C or JNI signing-preparation path."""
-    c_symbol = "connect_norito_zk_x509_prepare_ownership_signing_v1"
-    jni_symbol = "Java_org_hyperledger_iroha_sdk_privacy_ZkX509SigningPreparationNative_prepare"
-    required = MODULE.REQUIRED_SYMBOLS["c-jni"]
-    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text(encoding="utf-8")
-    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/zk_x509_holder_ffi.rs").read_text(encoding="utf-8")
-    jni = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/zk_x509_holder.rs").read_text(encoding="utf-8")
-    assert re.search(r"\b" + c_symbol + r"\s*\(", header)
-    assert re.search(r"\bfn\s+" + c_symbol + r"\s*\(", owner)
-    assert re.search(r"\bfn\s+" + jni_symbol + r"\s*\(", jni)
-    assert "iroha_zk_x509_prepare_ownership_signing_v1" not in header + owner
-    for missing in (c_symbol, jni_symbol):
-        assert missing in required
-        library = types.SimpleNamespace(**{symbol: object() for symbol in required if symbol != missing})
-        with mock.patch.object(MODULE.ctypes, "CDLL", return_value=library):
-            try:
-                MODULE.probe_c_abi(Path("test-only-library"), required)
-            except MODULE.ArtifactContractError as error:
-                assert "missing required symbols" in str(error)
-                assert missing in str(error)
-            else:
-                raise AssertionError(f"mobile artifact without {missing} was accepted")
-
 def test_csharp_wallet_inventory_matches_actual_native_imports() -> None:
     """Every managed wallet P/Invoke is a mandatory packaged C# export."""
     source = (REPO_ROOT / "csharp/src/Hyperledger.Iroha.Sdk/Privacy/ConfidentialWalletNative.cs").read_text(encoding="utf-8")
@@ -1345,27 +1321,3 @@ def test_native_abi_rejects_all_retired_timed_ovn_exports() -> None:
                 assert "retired protocol symbols" in str(error)
             else:
                 raise AssertionError(f"ABI 34 accepted retired symbol: {symbol}")
-
-
-def test_csharp_x509_owner_exports_are_required_and_match_actual_imports() -> None:
-    """Omitting any opaque-owner operation must fail the packaged native contract."""
-    source = (REPO_ROOT / "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyX509PreparedTransactionV1.cs").read_text(encoding="utf-8")
-    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text(encoding="utf-8")
-    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs").read_text(encoding="utf-8")
-    imports = set(re.findall(r'EntryPoint = "([^"]+)"', source))
-    required = MODULE.REQUIRED_SYMBOLS["csharp"]
-    assert len(MODULE.ZK_X509_TRANSACTION_C_EXPORTS) == 4
-    assert imports <= set(required)
-    for symbol in MODULE.ZK_X509_TRANSACTION_C_EXPORTS:
-        assert symbol in imports
-        assert re.search(r"\b" + symbol + r"\s*\(", header)
-        assert re.search(r"\bfn\s+" + symbol + r"\s*\(", owner)
-        library = types.SimpleNamespace(**{name: object() for name in required if name != symbol})
-        with mock.patch.object(MODULE.ctypes, "CDLL", return_value=library):
-            try:
-                MODULE.probe_c_abi(Path("test-owned-library"), required)
-            except MODULE.ArtifactContractError as error:
-                assert "missing required symbols" in str(error)
-                assert symbol in str(error)
-            else:
-                raise AssertionError(f"C# native artifact accepted without {symbol}")

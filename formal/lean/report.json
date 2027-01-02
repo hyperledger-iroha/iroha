@@ -38902,9 +38902,7 @@
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for BootstrapPrivacyZkAmsRegistryV1",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkAmsRegistryBootstrapV1",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1",
-    "crates/iroha_core_privacy/src/privacy_profiles.rs::fn compiled_zk_ams_profile_v1(",
-    "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs::pub fn zk_ams_mkhe_readiness_v1(",
-    "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/receipt_capability_audit.rs::pub(super) fn zk_ams_mkhe_receipt_capability_audit_v1(",
+    "crates/iroha_core_privacy/src/privacy_profiles.rs::pub fn compiled_privacy_profile_v1(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
@@ -41866,8 +41864,7 @@
     "crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs::pub fn execute_x509_submission(",
     "crates/iroha_core/src/executor/attachment_custody/x509.rs::pub(crate) fn require_original_execution(",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
-    "crates/iroha_core_privacy/src/privacy_profiles.rs::fn compiled_zk_x509_profile_v1(",
-    "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs::pub(crate) fn require_consensus_security_v1("
+    "crates/iroha_core_privacy/src/privacy_profiles.rs::pub fn compiled_privacy_profile_v1("
    ],
    "obligations": [
     {
@@ -47695,10 +47692,10 @@
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/governance/application_poll.rs::fn available(",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn enroll(",
-    "crates/iroha_core/src/governance/application_poll.rs::fn registration(",
     "crates/iroha_core/src/governance/application_poll.rs::fn threshold(",
-    "crates/iroha_core/src/governance/application_poll/history.rs::const DAY_MS:",
+    "crates/iroha_core/src/governance/application_poll/history.rs::const DAY_MS: u64",
     "crates/iroha_core/src/governance/application_poll/history.rs::pub(super) fn valid_window(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn registration(",
     "crates/iroha_core/src/governance/application_poll.rs::fn digest(",
     "crates/iroha_core/src/governance/application_poll.rs::fn key(",
     "crates/iroha_core/src/governance/application_poll.rs::impl Poll {",
@@ -47873,6 +47870,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.Metadata.Poll.registration_window",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State}\n  {r : Iroha.Isi.Registry.Metadata.Poll.Request},\n  w.fam.polls.enabled = true →\n    (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n        Except.ok ((), w') →\n      Iroha.Isi.Registry.Metadata.Poll.requested w.fam.polls v = some r →\n        w.fam.polls.threshold = some false ∨\n          w.fam.polls.threshold = some true ∧\n            w.fam.polls.now < r.opens ∧\n              r.opens < r.closes ∧\n                r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * Iroha.Isi.Registry.Metadata.Poll.dayMs ∧\n                  r.closes.toNat - r.opens.toNat ≤ 90 * Iroha.Isi.Registry.Metadata.Poll.dayMs",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Registry.Metadata.Poll.fresh_seat",
      "kind": "property",
      "status": "proved",
@@ -47919,20 +47930,6 @@
      "kind": "property",
      "status": "proved",
      "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State},\n  w.fam.polls.enabled = true →\n    w.fam.polls.strict = some true →\n      (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n          Except.ok ((), w') →\n        ∃ e,\n          w.fam.polls.epoch = some e ∧\n            e.sameNetwork = true ∧\n              (w.fam.polls.threshold = some false ∧\n                  e.mldsa.head? = some true ∧\n                    (e.npos = false ∨ e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.pqV1) ∨\n                w.fam.polls.threshold = some true ∧\n                  e.npos = true ∧\n                    (e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.bootstrap ∨\n                        e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.installed) ∧\n                      e.mldsa ≠ [] ∧ ∀ (seat : Bool), seat ∈ e.mldsa → seat = true)",
-     "location": null,
-     "axioms": [
-      "Classical.choice",
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Registry.Metadata.Poll.enrollment_window",
-     "kind": "property",
-     "status": "proved",
-     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State}\n  {r : Iroha.Isi.Registry.Metadata.Poll.Request},\n  w.fam.polls.enabled = true →\n    (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n        Except.ok ((), w') →\n      Iroha.Isi.Registry.Metadata.Poll.requested w.fam.polls v = some r →\n        w.fam.polls.threshold = some false ∨\n          w.fam.polls.threshold = some true ∧\n            w.fam.polls.now < r.opens ∧\n              r.opens < r.closes ∧\n                r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * Iroha.Isi.Registry.Metadata.Poll.dayMs ∧\n                  r.closes.toNat - r.opens.toNat ≤ 90 * Iroha.Isi.Registry.Metadata.Poll.dayMs",
      "location": null,
      "axioms": [
       "Classical.choice",

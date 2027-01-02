@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Hyperledger.Iroha.Norito;
@@ -326,6 +327,13 @@ public sealed class PrivacyExact12CapabilityManifestV1Tests
             PrivacyExact12CapabilityManifestCodecV1.DecodeValidated(
                 legacyAssurance.Manifest,
                 legacyAssurance.Catalog));
+    }
+
+    [Fact]
+    public void UninitializedAdmissionCannotAuthorizeConstruction()
+    {
+        var forged = (PrivacyExact12CapabilityTupleAdmissionV1)RuntimeHelpers.GetUninitializedObject(typeof(PrivacyExact12CapabilityTupleAdmissionV1));
+        Assert.Throws<InvalidOperationException>(() => forged.RequireAuthentic(PrivacyProtocolIdV1.IrohaZkX509StarkP256V1, NetworkId.FromBytes(Enumerable.Repeat((byte)0xd1, 32).ToArray())));
     }
 
     [Fact]

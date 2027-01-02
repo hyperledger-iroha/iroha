@@ -136,10 +136,8 @@ impl Book {
         let row = batch
             .applications
             .iter()
-            .find(|row| {
-                let same_title = row.receipt == c.title;
-                row.order == c.order && same_title && row.producer == producer
-            })
+            .filter(|row| row.order == c.order)
+            .find(|row| row.receipt == c.title && row.producer == producer)
             .ok_or(R::Evidence)?;
         Ok(row.priority == guidance::PriorityV1::Plant)
     }

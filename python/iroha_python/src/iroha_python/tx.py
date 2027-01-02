@@ -28,12 +28,9 @@ from .crypto import (
     Ed25519KeyPair,
     Instruction,
     NetworkId,
-    PrivacyExact12CapabilityManifestV1,
-    PrivacyX509PreparedTransactionV1,
     SignedTransactionEnvelope,
     TransactionBuilder,
     TransactionExecutableEntry,
-    _is_native_crypto_instance,
     _normalize_lane_privacy_attachment,
     _require_chain_discriminant,
     _require_network_id,
@@ -399,9 +396,6 @@ class TransactionDraft:
         self._entries: List[TransactionExecutableEntry] = []
         self._explicit_batch = False
         self._lane_privacy_attachments: List[Mapping[str, Any]] = []
-        self._privacy_capability_manifest: Optional[
-            PrivacyExact12CapabilityManifestV1
-        ] = None
 
     @property
     def config(self) -> TransactionConfig:
@@ -567,29 +561,6 @@ class TransactionDraft:
         """Remove any staged lane privacy attachments."""
 
         self._lane_privacy_attachments.clear()
-
-    def bind_privacy_exact12_capability_manifest_v1(
-        self,
-        manifest: PrivacyExact12CapabilityManifestV1,
-    ) -> TransactionDraft:
-        """Bind one native-validated Torii manifest to every build of this draft.
-
-        Native privacy construction remains closed until this binding exists;
-        it then requires the selected row to be active and its complete
-        compiled profile to equal the executing binary. The native manifest must
-        come from :meth:`ToriiClient.privacy_capabilities_v1` and be bound to this
-        draft's exact network. Offline decoded archives cannot grant admission.
-        """
-
-        if not _is_native_crypto_instance(manifest, "PrivacyExact12CapabilityManifestV1"):
-            raise TypeError(
-                "manifest must be a native PrivacyExact12CapabilityManifestV1"
-            )
-        if self._privacy_capability_manifest is not None:
-            raise ValueError("transaction draft already has an Exact12 manifest binding")
-        manifest.require_transaction_network(self._config.network_id)
-        self._privacy_capability_manifest = manifest
-        return self
 
     # ------------------------------------------------------------------
     # High-level helpers for common instruction families
@@ -1568,31 +1539,6 @@ class TransactionDraft:
             lane_privacy_attachments=self._lane_privacy_attachments,
         )
 
-    def prepare_privacy_zk_x509_identity_presentation_action_v1(
-        self,
-        *,
-        canonical_request_archive: bytes,
-    ) -> PrivacyX509PreparedTransactionV1:
-        """Freeze one proof-free request and return its native immutable owner.
-
-        Give ``materialized_statement_norito`` to the holder prover, then call
-        the returned owner's ``sign(private_key, credential_proof)``. Network,
-        authority, creation time, nonce, fee intent, metadata and occurrence
-        remain the original captured values even if this draft later changes.
-        Preparation and signing both require the authenticated selected native
-        capability; an incomplete joint security construction remains unavailable.
-        """
-        if type(canonical_request_archive) is not bytes:
-            raise TypeError("canonical_request_archive must be exact immutable bytes")
-        if self._explicit_batch or self._entries or self._lane_privacy_attachments:
-            raise ValueError(
-                "native ZK-X509 presentation action requires an otherwise "
-                "empty transaction draft"
-            )
-        return self.to_builder().prepare_privacy_zk_x509_identity_presentation_action_v1(
-            canonical_request_archive,
-        )
-
     def sign_with_keypair(
         self,
         keypair: Ed25519KeyPair,
@@ -1696,10 +1642,6 @@ class TransactionDraft:
             json.dumps(_thaw_json(self._config.fee_payment), separators=(",", ":")),
             chain_discriminant=self._config.chain_discriminant,
         )
-        if self._privacy_capability_manifest is not None:
-            builder.bind_privacy_exact12_capability_manifest_v1(
-                self._privacy_capability_manifest
-            )
         builder.set_creation_time_ms(self._creation_time_ms)
         if self._config.ttl_ms is not None:
             builder.set_ttl_ms(int(self._config.ttl_ms))

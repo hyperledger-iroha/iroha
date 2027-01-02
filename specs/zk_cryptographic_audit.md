@@ -1067,12 +1067,10 @@ has the same gap at the same parameters. Its only consumers are the
 classed-race reference proof, whose profile is not registered, and the
 unfinished IVM step chips, so no admission path reaches it. It must receive the
 same check before either is registered, and its constant comment still
-describes an out-of-domain query that its verifier does not perform. The two
-zk-X509 callers are test-only segment verifiers.
+describes an out-of-domain query that its verifier does not perform.
 
-The production zk-X509 main and CA-accumulator verifiers, ZK-ACE and the
-registered race engine (`iroha_execution_stark`) each evaluate their relation
-at the out-of-domain point. The `stark/fri` backend in `iroha_core_zk` uses no
+ZK-ACE and the registered race engine (`iroha_execution_stark`) each evaluate
+their relation at the out-of-domain point. The `stark/fri` backend in `iroha_core_zk` uses no
 out-of-domain point and was not assessed here. Independent review of the joint
 round-by-round and Fiat--Shamir argument remains required.
 

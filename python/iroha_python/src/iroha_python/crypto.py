@@ -169,7 +169,6 @@ __all__ = [
     "ContractCall",
     "NetworkId",
     "TransactionExecutableEntry",
-    "PrivacyX509PreparedTransactionV1",
     "PrivacyExact12CapabilityManifestV1",
     "SignedTransactionEnvelope",
     "TransactionBuilder",
@@ -255,7 +254,6 @@ __all__ = [
     "ram_lfe_statement_commitments_v1",
     "verify_account_onboarding_receipt_v1",
     "inspect_privacy_exact12_action_driver_transaction_context_v1",
-    "privacy_vega_device_authentication_digest_v1",
     "inspect_signed_privacy_zk_ace_transfer_action_v1",
     "inspect_signed_privacy_bootle_lantern_presentation_action_v1",
     "inspect_signed_privacy_jindo_action_v1",
@@ -504,7 +502,6 @@ if TYPE_CHECKING:
 
         def to_json(self) -> str: ...
 
-    PrivacyX509PreparedTransactionV1: TypeAlias = Any
     PrivacyExact12CapabilityManifestV1: TypeAlias = Any
     SignedTransactionEnvelope: TypeAlias = Any
     TransactionBuilder: TypeAlias = Any
@@ -633,7 +630,6 @@ else:
                 expiration_epoch,
             )
 
-    PrivacyX509PreparedTransactionV1 = _crypto.PrivacyX509PreparedTransactionV1
     PrivacyExact12CapabilityManifestV1 = _crypto.PrivacyExact12CapabilityManifestV1
     SignedTransactionEnvelope = _crypto.SignedTransactionEnvelope
     TransactionBuilder = _crypto.TransactionBuilder
@@ -3020,76 +3016,6 @@ def inspect_privacy_exact12_action_driver_transaction_context_v1(
         raise ValueError("invalid Exact12 action-driver transaction context") from None
     if not isinstance(result, Mapping):
         raise RuntimeError("native Exact12 action-driver context inspector returned malformed data")
-    return result
-
-
-def privacy_vega_device_authentication_digest_v1(
-    network_id: NetworkId,
-    transaction_intent_digest: bytes | bytearray | memoryview,
-    issuer_id: bytes | bytearray | memoryview,
-    issuer_record_epoch: int,
-    issuer_record_digest: bytes | bytearray | memoryview,
-    issuer_public_key: bytes | bytearray | memoryview,
-    presentation_year: int,
-    presentation_month: int,
-    presentation_day: int,
-    minimum_age_years: int,
-    reader_challenge: bytes | bytearray | memoryview,
-    session_transcript_digest: bytes | bytearray | memoryview,
-) -> bytes:
-    """Request Vega ``H_dev`` for an explicit prepared transaction intent.
-
-    This public entry point fails closed while the binary has no exact
-    governance-available compiled Vega profile. In that state, otherwise-valid
-    inputs raise :class:`RuntimeError`; candidate or placeholder profile material
-    is never used. If the compiled profile becomes available, the native
-    derivation fixes the ISO 18013-5 document profile, action index, governed
-    Vega artifacts, exact NetworkId, date, threshold, reader challenge, session
-    transcript, and canonical nonzero transaction intent. This helper handles
-    public binding data only; generic Vega construction and every
-    credential-bearing operation must use :class:`PrivacyWalletWorkerControllerV1`.
-    """
-
-    network_id = _require_network_id(network_id)
-    byte_inputs = (
-        (transaction_intent_digest, "transaction_intent_digest"),
-        (issuer_id, "issuer_id"),
-        (issuer_record_digest, "issuer_record_digest"),
-        (issuer_public_key, "issuer_public_key"),
-        (reader_challenge, "reader_challenge"),
-        (session_transcript_digest, "session_transcript_digest"),
-    )
-    for value, field in byte_inputs:
-        if not isinstance(value, (bytes, bytearray, memoryview)):
-            raise TypeError(f"{field} must be bytes-like")
-    try:
-        result = _crypto.privacy_vega_device_authentication_digest_v1(
-            network_id,
-            bytes(transaction_intent_digest),
-            bytes(issuer_id),
-            issuer_record_epoch,
-            bytes(issuer_record_digest),
-            bytes(issuer_public_key),
-            presentation_year,
-            presentation_month,
-            presentation_day,
-            minimum_age_years,
-            bytes(reader_challenge),
-            bytes(session_transcript_digest),
-        )
-    except AttributeError as exc:
-        raise RuntimeError(
-            "iroha_native._crypto is missing "
-            "privacy_vega_device_authentication_digest_v1; rebuild the extension"
-        ) from exc
-    except RuntimeError:
-        # Compiled-profile/engine unavailability is a public fail-closed state,
-        # not an invalid statement. Preserve the native exception and detail.
-        raise
-    except Exception:
-        raise ValueError("invalid Vega device-authentication statement") from None
-    if not isinstance(result, bytes) or len(result) != 32 or result == bytes(32):
-        raise RuntimeError("native Vega device-authentication derivation returned invalid bytes")
     return result
 
 

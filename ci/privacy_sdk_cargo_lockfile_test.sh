@@ -1921,7 +1921,7 @@ prepare_python_guard_root() {
   install -m 600 "${SOURCE_ROOT}/.cargo/config.toml" "${root}/.cargo/config.toml"
   write_test_rust_toolchain "${root}"
   printf '%s\n' "sealed checkout native extension fixture" >"${root}/python/iroha_python/src/iroha_python/_crypto.abi3.so"
-  for relative in scripts/check_privacy_python_witness_boundary.py scripts/zk_rust_lexical_index.py python/iroha_python/iroha_python_rs/src/lib.rs python/iroha_python/iroha_python_rs/src/privacy_x509_transaction.rs python/iroha_python/iroha_python_rs/src/privacy_native_actions.rs python/iroha_python/iroha_python_rs/src/privacy_wallet_worker.rs python/iroha_python/src/iroha_python/tx.py python/iroha_python/src/iroha_python/privacy_wallet_worker.py python/iroha_python/src/iroha_python/crypto.py python/iroha_python/src/iroha_python/__init__.py; do
+  for relative in scripts/check_privacy_python_witness_boundary.py scripts/zk_rust_lexical_index.py python/iroha_python/iroha_python_rs/src/lib.rs python/iroha_python/iroha_python_rs/src/privacy_native_actions.rs python/iroha_python/iroha_python_rs/src/privacy_wallet_worker.rs python/iroha_python/src/iroha_python/tx.py python/iroha_python/src/iroha_python/privacy_wallet_worker.py python/iroha_python/src/iroha_python/crypto.py python/iroha_python/src/iroha_python/__init__.py; do
     mkdir -p "${root}/$(dirname "${relative}")"
     cp "${SOURCE_ROOT}/${relative}" "${root}/${relative}"
   done
@@ -4295,7 +4295,7 @@ if arguments(13) != [
     "tests/package_import_fallback_test.py",
     "tests/privacy_native_registry_test.py",
     "tests/privacy_native_integration_test.py", "tests/privacy_wallet_worker_controller_test.py",
-    "tests/privacy_zk_x509_transport_test.py",
+    "tests/privacy_capability_transport_test.py",
     "tests/proof_attachment_contract_test.py",
     "tests/crypto_algorithms_test.py",
     "tests/governance_tally_test.py",

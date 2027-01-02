@@ -47,7 +47,6 @@ mod kagemusha_wallet_suffix;
 mod native_payment;
 mod privacy_intent;
 mod privacy_x509_request;
-mod zk_x509_holder;
 
 include!("platform_jni/part_1.rs");
 include!("platform_jni/part_2.rs");

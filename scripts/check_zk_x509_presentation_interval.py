@@ -8,9 +8,7 @@ Vectors. This script is an independent oracle. It derives every expected
 admission from the per-interval predicates (each certificate and the CRL
 checked on its own) and separately from the earliest/latest bounds, and
 refuses to emit a vector on which the two formulations disagree. Rust tests
-then check the canonical definition, the native reference relation and the
-in-relation numeric rows against the tracked file; SDK statement builders
-consume the same file.
+then check the canonical definition against the tracked file.
 
 Sites. `specs/zk_x509_presentation_interval_sites.json` classifies every
 source file that uses one of the identifier spellings in `SITE_PATTERN`: the
@@ -19,18 +17,14 @@ ceilings and the canonical Rust API. A file that starts using one (for example
 a new SDK statement builder) fails this check until it is classified.
 
 This is a name tripwire, not a proof of absence: code that computes a window
-under other names is not found here. The shared vectors and each builder's
-conformance tests are the control for that.
+under other names is not found here. The shared vectors are the control for
+that.
 
 Roles are reviewed classifications. The check enforces what is mechanical:
 every scanned file is classified and no entry is stale; a `canonical` site
-calls the canonical API and a non-test site that calls it is `canonical`; an
-`in-relation` site lives in the zk-X509 engine; a `record` lives under
-`specs/`, `fixtures/`, `scripts/` or in the Python SDK README. A test file carries `test`. `transport`
-and `definition` are exclusive; every `deferred` site is pinned to the exact
-hand-written source lines it was reviewed against, so an edit there fails
-until the site is re-reviewed or migrated; and every recorded build gate is
-still declared in the source.
+calls the canonical API and a non-test site that calls it is `canonical`; a
+`record` lives under `specs/`, `fixtures/`, `scripts/` or in the Python SDK
+README. A test file carries `test`. Every role is exclusive.
 
 Prerequisites: Python 3.10+ standard library and `git` on `PATH`, run from a
 checkout. No environment variables are read.
@@ -87,18 +81,12 @@ CANONICAL_API_PATTERN = (
 SITE_ROLES = (
     "definition",
     "canonical",
-    "in-relation",
-    "deferred",
     "transport",
     "test",
     "record",
 )
-IN_RELATION_PREFIX = "crates/iroha_core_privacy/src/privacy_engines/zk_x509/"
 RECORD_PREFIXES = ("specs/", "fixtures/", "scripts/")
 HASH_COMMENT_SUFFIXES = (".py", ".sh", ".toml", ".yml", ".yaml")
-DEFERRED_KEYS = ("name", "owner", "equals", "todo", "source", "transcribed")
-DEFERRED_TEST_KEYS = ("path", "name")
-BUILD_GATE_KEYS = ("declared_in", "declaration", "note")
 
 MAX_CRL_AGE_SECONDS = 300
 MAX_PRESENTATION_WINDOW_SECONDS = 300
@@ -650,11 +638,6 @@ def code_lines(path: str, text: str) -> list[str]:
     return [line for line in text.splitlines() if not is_comment_line(path, line)]
 
 
-def collapse(text: str) -> str:
-    """Whitespace-insensitive form used to compare pinned source lines."""
-    return "".join(text.split())
-
-
 def role_problems(path: str, roles: list[str], text: str, definition: str) -> list[str]:
     """Mechanical evidence that a reviewed classification still fits its file."""
     problems = []
@@ -668,8 +651,6 @@ def role_problems(path: str, roles: list[str], text: str, definition: str) -> li
         problems.append(f"{path}: `canonical` site does not call the canonical definition")
     if calls_definition and not chosen & {"definition", "canonical", "test", "record"}:
         problems.append(f"{path}: calls the canonical definition but is not `canonical`")
-    if "in-relation" in chosen and not path.startswith(IN_RELATION_PREFIX):
-        problems.append(f"{path}: `in-relation` site is outside {IN_RELATION_PREFIX}")
     record_path = path.startswith(RECORD_PREFIXES) or path == "python/iroha_python/README.md"
     if "record" in chosen and (chosen != {"record"} or not record_path):
         problems.append(f"{path}: `record` is exclusive to {RECORD_PREFIXES} and the Python SDK README")
@@ -677,70 +658,9 @@ def role_problems(path: str, roles: list[str], text: str, definition: str) -> li
         problems.append(f"{path}: `transport` is exclusive")
     if is_test_path(path) and "test" not in chosen and "record" not in chosen:
         problems.append(f"{path}: a test file must carry `test`")
-    if "test" in chosen and not chosen <= {"test", "deferred"}:
-        problems.append(f"{path}: `test` combines only with `deferred`")
+    if "test" in chosen and chosen != {"test"}:
+        problems.append(f"{path}: `test` is exclusive")
     return problems
-
-
-def deferred_problems(path: str, entries, text: str, test_text: str) -> list[str]:
-    """A deferred site must still contain the exact lines it was reviewed against.
-
-    `source` pins the reviewed lines of the site. Each `transcribed` fragment
-    must appear both in the site and in the boundary-grid test that compares
-    the hand-written formula with the canonical definition, so the test cannot
-    drift from the source it stands for.
-    """
-    if not isinstance(entries, list) or not entries:
-        return [f"{path}: deferred site has no pinned entry"]
-    problems = []
-    source = collapse(text)
-    test_source = collapse(test_text)
-    for entry in entries:
-        if not isinstance(entry, dict) or tuple(entry) != DEFERRED_KEYS:
-            problems.append(f"{path}: deferred entry must have exactly the keys {DEFERRED_KEYS}")
-            continue
-        label = f"{path}: deferred `{entry['name']}`"
-        if not all(isinstance(entry[key], str) and entry[key] for key in DEFERRED_KEYS[:4]):
-            problems.append(f"{label} has an empty field")
-        if "TODO" not in entry["todo"]:
-            problems.append(f"{label} carries no TODO")
-        pinned = entry["source"]
-        if not isinstance(pinned, list) or not pinned:
-            problems.append(f"{label} pins no source lines")
-        elif collapse("".join(pinned)) not in source:
-            problems.append(
-                f"{label} no longer matches its pinned source; re-review the site and "
-                "either migrate it to the canonical definition or update the pin"
-            )
-        transcribed = entry["transcribed"]
-        if not isinstance(transcribed, list) or not transcribed:
-            problems.append(f"{label} names no transcribed fragment")
-            continue
-        for fragment in transcribed:
-            if collapse(fragment) not in source:
-                problems.append(f"{label} fragment is not in the site: {fragment}")
-            if collapse(fragment) not in test_source:
-                problems.append(f"{label} fragment is not in the boundary-grid test: {fragment}")
-    return problems
-
-
-def build_gate_problems(path: str, gate, read) -> list[str]:
-    """A recorded build gate must still be declared exactly as recorded."""
-    if not isinstance(gate, dict) or tuple(gate) != BUILD_GATE_KEYS:
-        return [f"{path}: build gate must have exactly the keys {BUILD_GATE_KEYS}"]
-    declaration = gate["declaration"]
-    if not isinstance(declaration, list) or not declaration:
-        return [f"{path}: build gate records no declaration"]
-    try:
-        declared = collapse(read(gate["declared_in"]))
-    except OSError:
-        return [f"{path}: build gate declaring file {gate['declared_in']} is unreadable"]
-    if collapse("".join(declaration)) not in declared:
-        return [
-            f"{path}: build gate changed in {gate['declared_in']}; update the inventory "
-            "and specs/zk_x509_presentation_interval.md"
-        ]
-    return []
 
 
 def site_problems(found: list[str], inventory: dict, read=read_site) -> list[str]:
@@ -756,22 +676,6 @@ def site_problems(found: list[str], inventory: dict, read=read_site) -> list[str
         problems.append("site inventory role descriptions do not match the role set")
     definition = inventory.get("definition")
     sites = inventory.get("sites", {})
-    deferred = inventory.get("deferred", {})
-    gates = inventory.get("build_gates", {})
-    deferred_test = inventory.get("deferred_test")
-    test_text = ""
-    if not isinstance(deferred_test, dict) or tuple(deferred_test) != DEFERRED_TEST_KEYS:
-        problems.append(f"deferred_test must have exactly the keys {DEFERRED_TEST_KEYS}")
-    else:
-        try:
-            test_text = read(deferred_test["path"])
-        except OSError:
-            problems.append(f"deferred boundary-grid test file {deferred_test['path']} is unreadable")
-        if f"fn {deferred_test['name']}()" not in test_text:
-            problems.append(
-                f"boundary-grid test `{deferred_test['name']}` is missing from "
-                f"{deferred_test['path']}"
-            )
     for path in found:
         if path not in sites:
             problems.append(f"unclassified presentation-interval site: {path}")
@@ -793,20 +697,7 @@ def site_problems(found: list[str], inventory: dict, read=read_site) -> list[str
         if path not in found:
             problems.append(f"stale site inventory entry: {path}")
             continue
-        text = read(path)
-        problems.extend(role_problems(path, roles, text, definition))
-        if ("deferred" in roles) != (path in deferred):
-            problems.append(f"{path}: `deferred` role and pinned entries must agree")
-        elif path in deferred:
-            problems.extend(deferred_problems(path, deferred[path], text, test_text))
-    for path in deferred:
-        if path not in sites:
-            problems.append(f"deferred entry for unclassified site: {path}")
-    for path, gate in gates.items():
-        if path not in sites:
-            problems.append(f"build gate for unclassified site: {path}")
-        else:
-            problems.extend(build_gate_problems(path, gate, read))
+        problems.extend(role_problems(path, roles, read(path), definition))
     if definitions != 1:
         problems.append("exactly one site must be the canonical definition")
     if list(sites) != sorted(sites):

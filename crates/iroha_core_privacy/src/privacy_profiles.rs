@@ -152,24 +152,6 @@ use crate::privacy_engines::{
         VERANGE_TYPE1_PROOF_VERSION_V1, VERANGE_TYPE1_SOURCE_PROFILE_V1, VERANGE_TYPE1_SUITE_V1,
         VeRangeBitLengthV1, VeRangeParametersV1,
     },
-    zk_ams::{
-        MAX_ZK_AMS_ADMISSION_POSSESSION_PROOF_BYTES_V1, MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1,
-        MAX_ZK_AMS_LSAG_PROOF_BYTES_V1, ZK_AMS_ADMISSION_POSSESSION_PROOF_VERSION_V1,
-        ZK_AMS_ADMISSION_POSSESSION_SUITE_V1, ZK_AMS_BATCH_ADMISSION_PROOF_VERSION_V1,
-        ZK_AMS_LSAG_DECODE_ALLOCATION_BYTES_V1, ZK_AMS_LSAG_PROOF_VERSION_V1, ZK_AMS_LSAG_SUITE_V1,
-        ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1, ZK_AMS_RING_SIZES_V1, ZK_AMS_SOURCE_PROFILE_V1,
-        zk_ams_generator_digest_v1,
-    },
-    zk_x509::{
-        engine::construct_zk_x509_compiled_profile_v1,
-        profile::{
-            ZK_X509_MAX_PROOF_BYTES_V1, ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1,
-            ZK_X509_PROOF_VERSION_V1, ZK_X509_SOURCE_PROFILE_V1,
-            ZK_X509_STARK_PROFILE_DESCRIPTOR_V1, ZK_X509_SUITE_V1, ZkX509ProfileErrorV1,
-            require_consensus_security_v1, validate_profile_v1 as validate_zk_x509_profile_v1,
-        },
-        stark::{ZK_X509_MAIN_PROOF_DESCRIPTOR_V1, ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1},
-    },
 };
 use iroha_data_model::privacy::ZkAcePqAuthorizationStatementV1;
 use iroha_data_model::privacy::{
@@ -181,8 +163,7 @@ use iroha_data_model::privacy::{
     BootleLanternIssuerPolicyV1, FCMP_MAX_INPUTS_V1, FCMP_MAX_OUTPUTS_V1, FcmpLimitsV1,
     IVM_PRIVATE_NOTE_MAX_INPUTS_V1, IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1,
     IrohaBootleLanternAnoncredStatementV1, IrohaIvmPrivateNoteStarkStatementV1,
-    IrohaJindoPolynomialCommitmentStatementV1, IrohaZkAmsStatementV1,
-    IrohaZkX509StarkP256StatementV1, IvmPrivateNoteLimitsV1, JindoLimitsV1,
+    IrohaJindoPolynomialCommitmentStatementV1, IvmPrivateNoteLimitsV1, JindoLimitsV1,
     MoneroFcmpPlusPlusStatementV1, ORCHARD_MAX_ACTIONS_V1 as ORCHARD_MODEL_MAX_ACTIONS_V1,
     OrchardHalo2ActionsStatementV1, OrchardLimitsV1, PQ_MASP_MAX_INPUTS_V1, PQ_MASP_MAX_OUTPUTS_V1,
     PRIVACY_CAPABILITY_SNAPSHOT_VERSION_V1, PRIVACY_COMPILED_PROFILE_CATALOG_VERSION_V1,
@@ -203,21 +184,10 @@ use iroha_data_model::privacy::{
     PrivacyRuntimeProtocolLimitsV1, PrivacyStatementSchemaDigestV1, PrivacyVerifierDigestV1,
     TAIRA_PRIVACY_MAX_COMMITMENTS_PER_ACTION_V1, TAIRA_PRIVACY_MAX_NULLIFIERS_PER_ACTION_V1,
     TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1, VERANGE_HARD_MAX_AGGREGATION_COUNT_V1,
-    VeRangeLimitsV1, VeRangeTransparentRangeStatementV1, ZK_AMS_MAX_BATCH_SIZE_V1,
-    ZK_AMS_MAX_RING_SIZE_V1, ZK_AMS_RING_SIZES_V1 as ZK_AMS_MODEL_RING_SIZES_V1, ZkAmsLimitsV1,
+    VeRangeLimitsV1, VeRangeTransparentRangeStatementV1,
     validate_privacy_compiled_profile_catalog_archive_v1,
 };
 use iroha_schema::{FloatMode, IntMode, IntoSchema, MetaMap, Metadata};
-use iroha_zkp_halo2::vega::{
-    MAX_ZK_AMS_ADMISSION_RELATION_PROOF_BYTES_V1, ZK_AMS_ADMISSION_PUBLIC_INPUTS_V1,
-    ZK_AMS_PHC_CANONICAL_PAYLOAD_BYTES_V1, zk_ams_admission_relation_dimensions_v1,
-    zk_ams_compiled_profile_digest_v1, zk_ams_mkhe_readiness_v1, zk_ams_t256_generator_digest_v1,
-};
-#[cfg(test)]
-use iroha_zkp_halo2::vega::{
-    VEGA_MDL_CANONICAL_VERIFIER_DIGEST_V1, vega_mdl_canonical_relation_digest_v1,
-    vega_mdl_compiled_profile_digest_v1, vega_mdl_verifier_digest_v1,
-};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::OnceLock};
 use thiserror::Error;
@@ -311,28 +281,9 @@ const PQ_MASP_RUNTIME_CONTEXT_SCHEMA_V1: &[u8] = b"stark-public-input:privacy-sh
 const PQ_MASP_FRONTIER_SCHEMA_V1: &[u8] = b"namespace:norito|bootstrap-digest:32|root-role:note-commitment-anchor|epoch:u64|root:sha256-depth32|tree-size:u64|frontier[ordered-option<node32>]";
 const PQ_MASP_AUTHORIZATION_SCHEMA_V1: &[u8] = b"authorization-context:pq-masp-stark-v1|message:sha256-domain+statement-digest32+native-consensus-binding-digest32+inner-length-u64be+inner-sha256|authorization-key-digest:statement-bound+derived-from-canonical-pk1952|mldsa65:canonical-pk1952+canonical-signature3309|outer-wire:PQA1+u32be-inner-len+pk+signature+PQS1";
 const PQ_MASP_VERIFIED_EFFECT_SCHEMA_V1: &[u8] = b"namespace:norito|bootstrap-digest:32|asset-definition-id:norito|current-root:32|current-epoch:u64|next-root:32|next-epoch:u64|transition:pq-masp{ordered-nullifiers[32]+ordered-output-commitments[32]+validator-derived-successor-frontier}|value-balance:none";
-const ZK_AMS_PROTOCOL_LABEL_V1: &[u8] = b"iroha-zk-ams-v1";
-const ZK_AMS_PARAMETER_SET_LABEL_V1: &[u8] =
-    b"zk-ams-v2-masked-relaxed-spartan-t256-lsag-ristretto255-v1";
-const ZK_AMS_BATCH_PROOF_WIRE_LABEL_V1: &[u8] =
-    b"norito:zk-ams-batch-admission:version-u8+masked-relaxed-spartan-bytes+possession-count-u8+fixed-possession-slots8{version-u8+commitment32+response32}+all-zero-unused-tail:strict-exact:v1";
-const ZK_AMS_PROVISION_PROOF_WIRE_LABEL_V1: &[u8] =
-    b"norito:zk-ams-provision-account:lsag-ristretto255:strict-exact:v1";
-const ZK_AMS_IMPLEMENTATION_PROVENANCE_V1: &[u8] =
-    b"iroha-native-rust:clean-room:arxiv-2602.16130v2:algorithms-1-4:appendices-a-c:closed-phase-v:v1";
-const ZK_AMS_BATCH_EFFECT_SCHEMA_V1: &[u8] = b"issuer_id:32|registry_id:32|prior_root:32|prior_epoch:u64|next_root:32|next_epoch:u64|ordered_anchors[seed_key:32,link_tag:32]";
-const ZK_AMS_PROVISION_EFFECT_SCHEMA_V1: &[u8] = b"issuer_id:32|registry_id:32|current_root:32|current_epoch:u64|ring[seed_key:32]|account_id:norito|key_image:32";
 const ZK_ACE_PROTOCOL_LABEL_V1: &[u8] = b"zk-ace-pq-authorization-v1";
 const ZK_ACE_PARAMETER_SET_LABEL_V1: &[u8] =
     b"goldilocks-sha3-384-fp4-binary-fri8-q136+poseidon-x7-identity-zk-ace-v1";
-const ZK_X509_PARAMETER_SET_LABEL_V1: &[u8] =
-    b"goldilocks-fp4-outer-sha3-384-sha256-p256-rfc5280-fixed-capacity-v1";
-const ZK_X509_PROOF_WIRE_LABEL_V1: &[u8] =
-    b"X5S1:exact-one-X5M1-main+exact-one-X5C1-compact-ca:strict-exact:no-legacy:v1";
-const ZK_X509_IMPLEMENTATION_PROVENANCE_V1: &[u8] =
-    b"iroha-native-rust:original-transparent-x509-p256-sha256-stark:outer-sha3-384:first-release:no-trusted-setup:no-legacy:v1";
-const ZK_X509_RUNTIME_STATE_SCHEMA_V1: &[u8] =
-    b"trusted-state:active-self-digested-trust-anchor-revision+active-self-digested-certificate-policy-revision+active-current-complete-signed-crl-revision+current-retained-ca-membership-root-head+certificate-nullifier-replay-set|trusted-block-time+taira-consensus-limits|verifier-owned-rfc-public-input";
 const ANONYMOUS_PGC_ACCOUNT_ROOT_SCHEMA_V1: &[u8] = b"namespace_len:u64le|namespace:norito|epoch:u64le|total_supply:u32le|account_count:u32le|accounts[public_key:33,cipher_left:33,cipher_right:33]";
 const ANONYMOUS_PGC_VERIFIED_EFFECT_SCHEMA_V1: &[u8] = b"namespace:norito|total_supply:u32|current_root:32|current_epoch:u64|next_root:32|next_epoch:u64|complete_accounts[public_key:33,cipher_left:33,cipher_right:33]";
 /// Exact compiled bindings for one native privacy protocol.
@@ -534,9 +485,8 @@ pub fn committed_privacy_capability_snapshot_v1(
 ///
 /// Returns [`CompiledPrivacyProfileErrorV1::EngineUnavailable`] for a protocol whose complete
 /// end-to-end verifier is not compiled, or
-/// [`CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete`] when the X509 joint
-/// security construction is incomplete,
-/// or [`CompiledPrivacyProfileErrorV1::ProfileInitializationFailed`] if fixed transparent
+/// [`CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete`] for X.509, which has no
+/// native engine, or [`CompiledPrivacyProfileErrorV1::ProfileInitializationFailed`] if fixed transparent
 /// parameters cannot be derived, or [`CompiledPrivacyProfileErrorV1::StatementSchemaInvalid`] when
 /// the emitted schema is ambiguous or internally unresolved.
 pub fn compiled_privacy_profile_v1(
@@ -546,12 +496,14 @@ pub fn compiled_privacy_profile_v1(
         PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1 => compiled_zk_ace_profile_v1(),
         PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1 => compiled_anonymous_pgc_profile_v1(),
         PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1 => compiled_verange_profile_v1(),
-        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1 => compiled_zk_ams_profile_v1(),
         PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1 => compiled_jindo_profile_v1(),
         PrivacyRuntimeProtocolIdV1::IrohaBootleLanternAnoncredV1 => {
             compiled_bootle_lantern_profile_v1()
         }
-        PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => {
+        // No native engine exists for these protocols. The exact errors are part of committed
+        // rejection reasons, so they stay fixed while the protocol ids exist on chain.
+        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
+        | PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => {
             Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id })
         }
         PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1 => compiled_orchard_profile_v1(),
@@ -561,134 +513,10 @@ pub fn compiled_privacy_profile_v1(
             compiled_ivm_private_note_profile_v1()
         }
         PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => compiled_pq_masp_profile_v1(),
-        PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => compiled_zk_x509_profile_v1(),
-    }
-}
-fn compiled_zk_x509_profile_v1() -> Result<CompiledPrivacyProfileV1, CompiledPrivacyProfileErrorV1>
-{
-    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
-    match require_consensus_security_v1() {
-        Ok(()) => zk_x509_profile_material_v1(),
-        Err(ZkX509ProfileErrorV1::JointSecurityReductionIncomplete) => {
+        PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
             Err(CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete { protocol_id })
         }
-        Err(_) => Err(CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id }),
     }
-}
-fn zk_x509_profile_material_v1() -> Result<CompiledPrivacyProfileV1, CompiledPrivacyProfileErrorV1>
-{
-    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
-    validate_zk_x509_profile_v1()
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    let compiled_profile_digest = construct_zk_x509_compiled_profile_v1()
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?
-        .digest();
-    let proof_version = ZK_X509_PROOF_VERSION_V1.to_be_bytes();
-    let proof_bytes = ZK_X509_MAX_PROOF_BYTES_V1.to_be_bytes();
-    let maximum_x5s1_bytes = ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1.to_be_bytes();
-    let global_proof_cap = TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1.to_be_bytes();
-    if compiled_profile_digest == [0; 32]
-        || ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1 > ZK_X509_MAX_PROOF_BYTES_V1
-        || ZK_X509_MAX_PROOF_BYTES_V1 > TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1
-    {
-        return Err(CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id });
-    }
-    let parameter_id = digest_fields_v1(
-        PARAMETER_ID_DOMAIN_V1,
-        &[
-            ZK_X509_SUITE_V1,
-            ZK_X509_PARAMETER_SET_LABEL_V1,
-            ZK_X509_SOURCE_PROFILE_V1,
-            TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1,
-            ZK_X509_STARK_PROFILE_DESCRIPTOR_V1,
-            ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1,
-            &compiled_profile_digest,
-            &proof_version,
-            &proof_bytes,
-            &maximum_x5s1_bytes,
-        ],
-    );
-    let parameter_digest = digest_fields_v1(
-        PARAMETER_DIGEST_DOMAIN_V1,
-        &[
-            ZK_X509_SUITE_V1,
-            ZK_X509_PARAMETER_SET_LABEL_V1,
-            ZK_X509_SOURCE_PROFILE_V1,
-            TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1,
-            ZK_X509_STARK_PROFILE_DESCRIPTOR_V1,
-            ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1,
-            ZK_X509_MAIN_PROOF_DESCRIPTOR_V1,
-            &compiled_profile_digest,
-            &proof_version,
-            &proof_bytes,
-            &maximum_x5s1_bytes,
-        ],
-    );
-    let statement_schema_digest = canonical_schema_digest_v1::<IrohaZkX509StarkP256StatementV1>()
-        .map_err(|source| {
-        CompiledPrivacyProfileErrorV1::StatementSchemaInvalid {
-            protocol_id,
-            source,
-        }
-    })?;
-    let verifier_digest = digest_fields_v1(
-        VERIFIER_DIGEST_DOMAIN_V1,
-        &[
-            ZK_X509_SUITE_V1,
-            ZK_X509_IMPLEMENTATION_PROVENANCE_V1,
-            ZK_X509_PARAMETER_SET_LABEL_V1,
-            ZK_X509_SOURCE_PROFILE_V1,
-            TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1,
-            ZK_X509_PROOF_WIRE_LABEL_V1,
-            ZK_X509_STARK_PROFILE_DESCRIPTOR_V1,
-            ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1,
-            ZK_X509_MAIN_PROOF_DESCRIPTOR_V1,
-            ZK_X509_RUNTIME_STATE_SCHEMA_V1,
-            &compiled_profile_digest,
-            &proof_version,
-            &proof_bytes,
-            &maximum_x5s1_bytes,
-            &statement_schema_digest,
-            &global_proof_cap,
-        ],
-    );
-    let engine_manifest_digest = digest_fields_v1(
-        ENGINE_MANIFEST_DIGEST_DOMAIN_V1,
-        &[
-            ZK_X509_SUITE_V1,
-            ZK_X509_IMPLEMENTATION_PROVENANCE_V1,
-            b"proof-system:stark-fri-sha3-384-goldilocks-v1",
-            b"engine:native-goldilocks-sha3-384-stark-fri-v1",
-            ZK_X509_PARAMETER_SET_LABEL_V1,
-            ZK_X509_SOURCE_PROFILE_V1,
-            TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1,
-            ZK_X509_PROOF_WIRE_LABEL_V1,
-            ZK_X509_STARK_PROFILE_DESCRIPTOR_V1,
-            ZK_X509_SEGMENTED_STARK_DESCRIPTOR_V1,
-            ZK_X509_MAIN_PROOF_DESCRIPTOR_V1,
-            ZK_X509_RUNTIME_STATE_SCHEMA_V1,
-            &compiled_profile_digest,
-            &proof_version,
-            &proof_bytes,
-            &maximum_x5s1_bytes,
-            &parameter_id,
-            &parameter_digest,
-            &verifier_digest,
-            &statement_schema_digest,
-            &global_proof_cap,
-        ],
-    );
-    Ok(CompiledPrivacyProfileV1 {
-        protocol_id,
-        proof_system_id: PrivacyProofSystemIdV1::StarkFriSha3_384Goldilocks,
-        engine_id: PrivacyEngineIdV1::NativeGoldilocksSha3_384StarkFri,
-        parameter_id: PrivacyParameterIdV1::new(parameter_id),
-        parameter_digest: PrivacyParameterDigestV1::new(parameter_digest),
-        verifier_digest: PrivacyVerifierDigestV1::new(verifier_digest),
-        statement_schema_digest: PrivacyStatementSchemaDigestV1::new(statement_schema_digest),
-        engine_manifest_digest: PrivacyEngineManifestDigestV1::new(engine_manifest_digest),
-        protocol_limits: PrivacyRuntimeProtocolLimitsV1::IrohaZkX509StarkP256V1,
-    })
 }
 fn compiled_ivm_private_note_profile_v1()
 -> Result<CompiledPrivacyProfileV1, CompiledPrivacyProfileErrorV1> {
@@ -1770,211 +1598,6 @@ fn compiled_zk_ace_profile_v1() -> Result<CompiledPrivacyProfileV1, CompiledPriv
         statement_schema_digest: PrivacyStatementSchemaDigestV1::new(statement_schema_digest),
         engine_manifest_digest: PrivacyEngineManifestDigestV1::new(engine_manifest_digest),
         protocol_limits: PrivacyRuntimeProtocolLimitsV1::ZkAcePqAuthorizationV1,
-    })
-}
-fn compiled_zk_ams_profile_v1() -> Result<CompiledPrivacyProfileV1, CompiledPrivacyProfileErrorV1> {
-    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1;
-    let readiness = zk_ams_mkhe_readiness_v1()
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    if !readiness.is_ready() {
-        return Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id });
-    }
-    let compiled_relation_digest = zk_ams_compiled_profile_digest_v1()
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    zk_ams_profile_material_v1(compiled_relation_digest)
-}
-fn zk_ams_profile_material_v1(
-    compiled_relation_digest: [u8; 32],
-) -> Result<CompiledPrivacyProfileV1, CompiledPrivacyProfileErrorV1> {
-    let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1;
-    if ZK_AMS_RING_SIZES_V1 != [16, 32, 64]
-        || ZK_AMS_MODEL_RING_SIZES_V1 != [16, 32, 64]
-        || ZK_AMS_MAX_RING_SIZE_V1 != 64
-        || ZK_AMS_MAX_BATCH_SIZE_V1 != 8
-        || u32::try_from(ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1) != Ok(ZK_AMS_MAX_BATCH_SIZE_V1)
-    {
-        return Err(CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id });
-    }
-    let dimensions = zk_ams_admission_relation_dimensions_v1()
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    let encode_usize = |value: usize| {
-        u64::try_from(value)
-            .map(u64::to_be_bytes)
-            .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })
-    };
-    let variable_count = encode_usize(dimensions.variable_count)?;
-    let constraint_count = encode_usize(dimensions.constraint_count)?;
-    let public_input_count = encode_usize(dimensions.public_input_count)?;
-    let witness_commitment_points = encode_usize(dimensions.witness_commitment_points)?;
-    let error_commitment_points = encode_usize(dimensions.error_commitment_points)?;
-    let outer_sumcheck_rounds = encode_usize(dimensions.outer_sumcheck_rounds)?;
-    let inner_sumcheck_rounds = encode_usize(dimensions.inner_sumcheck_rounds)?;
-    let declared_public_input_count = encode_usize(ZK_AMS_ADMISSION_PUBLIC_INPUTS_V1)?;
-    if public_input_count != declared_public_input_count {
-        return Err(CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id });
-    }
-    let phc_payload_bytes = encode_usize(ZK_AMS_PHC_CANONICAL_PAYLOAD_BYTES_V1)?;
-    let relation_proof_cap_value = u64::try_from(MAX_ZK_AMS_ADMISSION_RELATION_PROOF_BYTES_V1)
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    let batch_proof_cap_value = u64::try_from(MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1)
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    let possession_proof_cap_value = u64::try_from(MAX_ZK_AMS_ADMISSION_POSSESSION_PROOF_BYTES_V1)
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    let provision_proof_cap_value = u64::try_from(MAX_ZK_AMS_LSAG_PROOF_BYTES_V1)
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    let lsag_decode_allocation_value = u64::try_from(ZK_AMS_LSAG_DECODE_ALLOCATION_BYTES_V1)
-        .map_err(|_| CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id })?;
-    let global_proof_cap_value = u64::from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1);
-    if batch_proof_cap_value > global_proof_cap_value
-        || provision_proof_cap_value > global_proof_cap_value
-    {
-        return Err(CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id });
-    }
-    let relation_proof_cap = relation_proof_cap_value.to_be_bytes();
-    let batch_proof_cap = batch_proof_cap_value.to_be_bytes();
-    let possession_proof_cap = possession_proof_cap_value.to_be_bytes();
-    let provision_proof_cap = provision_proof_cap_value.to_be_bytes();
-    let lsag_decode_allocation = lsag_decode_allocation_value.to_be_bytes();
-    let global_proof_cap = global_proof_cap_value.to_be_bytes();
-    let max_batch_size = ZK_AMS_MAX_BATCH_SIZE_V1.to_be_bytes();
-    let ring_size_16 = ZK_AMS_MODEL_RING_SIZES_V1[0].to_be_bytes();
-    let ring_size_32 = ZK_AMS_MODEL_RING_SIZES_V1[1].to_be_bytes();
-    let ring_size_64 = ZK_AMS_MODEL_RING_SIZES_V1[2].to_be_bytes();
-    let admission_possession_version = [ZK_AMS_ADMISSION_POSSESSION_PROOF_VERSION_V1];
-    let batch_admission_version = [ZK_AMS_BATCH_ADMISSION_PROOF_VERSION_V1];
-    let lsag_version = [ZK_AMS_LSAG_PROOF_VERSION_V1];
-    let t256_generator_digest = zk_ams_t256_generator_digest_v1();
-    let combined_generator_digest = zk_ams_generator_digest_v1();
-    if compiled_relation_digest == [0; 32]
-        || t256_generator_digest == [0; 32]
-        || combined_generator_digest == [0; 32]
-    {
-        return Err(CompiledPrivacyProfileErrorV1::ProfileInitializationFailed { protocol_id });
-    }
-    let parameter_id = digest_fields_v1(
-        PARAMETER_ID_DOMAIN_V1,
-        &[
-            ZK_AMS_PROTOCOL_LABEL_V1,
-            ZK_AMS_PARAMETER_SET_LABEL_V1,
-            ZK_AMS_SOURCE_PROFILE_V1,
-            &compiled_relation_digest,
-            &t256_generator_digest,
-            &combined_generator_digest,
-        ],
-    );
-    let parameter_digest = digest_fields_v1(
-        PARAMETER_DIGEST_DOMAIN_V1,
-        &[
-            ZK_AMS_PROTOCOL_LABEL_V1,
-            ZK_AMS_PARAMETER_SET_LABEL_V1,
-            ZK_AMS_SOURCE_PROFILE_V1,
-            ZK_AMS_LSAG_SUITE_V1,
-            ZK_AMS_ADMISSION_POSSESSION_SUITE_V1,
-            &compiled_relation_digest,
-            &t256_generator_digest,
-            &combined_generator_digest,
-            &variable_count,
-            &constraint_count,
-            &public_input_count,
-            &witness_commitment_points,
-            &error_commitment_points,
-            &outer_sumcheck_rounds,
-            &inner_sumcheck_rounds,
-            &phc_payload_bytes,
-            &max_batch_size,
-            &ring_size_16,
-            &ring_size_32,
-            &ring_size_64,
-        ],
-    );
-    let statement_schema_digest =
-        canonical_schema_digest_v1::<IrohaZkAmsStatementV1>().map_err(|source| {
-            CompiledPrivacyProfileErrorV1::StatementSchemaInvalid {
-                protocol_id,
-                source,
-            }
-        })?;
-    let verifier_digest = digest_fields_v1(
-        VERIFIER_DIGEST_DOMAIN_V1,
-        &[
-            ZK_AMS_PROTOCOL_LABEL_V1,
-            ZK_AMS_IMPLEMENTATION_PROVENANCE_V1,
-            ZK_AMS_SOURCE_PROFILE_V1,
-            ZK_AMS_PARAMETER_SET_LABEL_V1,
-            ZK_AMS_BATCH_PROOF_WIRE_LABEL_V1,
-            ZK_AMS_PROVISION_PROOF_WIRE_LABEL_V1,
-            ZK_AMS_LSAG_SUITE_V1,
-            ZK_AMS_ADMISSION_POSSESSION_SUITE_V1,
-            &admission_possession_version,
-            &batch_admission_version,
-            &lsag_version,
-            &compiled_relation_digest,
-            &t256_generator_digest,
-            &combined_generator_digest,
-            &variable_count,
-            &constraint_count,
-            &public_input_count,
-            &witness_commitment_points,
-            &error_commitment_points,
-            &outer_sumcheck_rounds,
-            &inner_sumcheck_rounds,
-            &phc_payload_bytes,
-            &relation_proof_cap,
-            &possession_proof_cap,
-            &batch_proof_cap,
-            &provision_proof_cap,
-            &lsag_decode_allocation,
-            &max_batch_size,
-            &ring_size_16,
-            &ring_size_32,
-            &ring_size_64,
-            ZK_AMS_BATCH_EFFECT_SCHEMA_V1,
-            ZK_AMS_PROVISION_EFFECT_SCHEMA_V1,
-            &statement_schema_digest,
-            &global_proof_cap,
-        ],
-    );
-    let engine_manifest_digest = digest_fields_v1(
-        ENGINE_MANIFEST_DIGEST_DOMAIN_V1,
-        &[
-            ZK_AMS_PROTOCOL_LABEL_V1,
-            ZK_AMS_IMPLEMENTATION_PROVENANCE_V1,
-            b"proof-system:zk-ams-masked-relaxed-spartan-t256-ristretto255-sha3-512",
-            b"engine:native-zk-ams-masked-relaxed-spartan-t256-ristretto255",
-            ZK_AMS_PARAMETER_SET_LABEL_V1,
-            ZK_AMS_BATCH_PROOF_WIRE_LABEL_V1,
-            ZK_AMS_PROVISION_PROOF_WIRE_LABEL_V1,
-            ZK_AMS_BATCH_EFFECT_SCHEMA_V1,
-            ZK_AMS_PROVISION_EFFECT_SCHEMA_V1,
-            &compiled_relation_digest,
-            &t256_generator_digest,
-            &combined_generator_digest,
-            &parameter_id,
-            &parameter_digest,
-            &verifier_digest,
-            &statement_schema_digest,
-            &relation_proof_cap,
-            &possession_proof_cap,
-            &batch_proof_cap,
-            &provision_proof_cap,
-            &lsag_decode_allocation,
-            CURVE_PROVER_RANDOMNESS_POLICY_V1,
-            &global_proof_cap,
-        ],
-    );
-    Ok(CompiledPrivacyProfileV1 {
-        protocol_id,
-        proof_system_id: PrivacyProofSystemIdV1::ZkAmsMaskedRelaxedSpartanT256Ristretto255Sha3_512,
-        engine_id: PrivacyEngineIdV1::NativeZkAmsMaskedRelaxedSpartanT256Ristretto255,
-        parameter_id: PrivacyParameterIdV1::new(parameter_id),
-        parameter_digest: PrivacyParameterDigestV1::new(parameter_digest),
-        verifier_digest: PrivacyVerifierDigestV1::new(verifier_digest),
-        statement_schema_digest: PrivacyStatementSchemaDigestV1::new(statement_schema_digest),
-        engine_manifest_digest: PrivacyEngineManifestDigestV1::new(engine_manifest_digest),
-        protocol_limits: PrivacyRuntimeProtocolLimitsV1::IrohaZkAmsV1(ZkAmsLimitsV1 {
-            max_batch_size: ZK_AMS_MAX_BATCH_SIZE_V1,
-            max_ring_size: ZK_AMS_MAX_RING_SIZE_V1,
-        }),
     })
 }
 fn compiled_anonymous_pgc_profile_v1()

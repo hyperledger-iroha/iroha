@@ -217,8 +217,8 @@ theorem activation_checked_ballot_capacity {b id r s x row}
   cases hs : x.support <;> cases hp : x.native .ballotCapacity <;>
     simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
 
-/-- Every activation passed the release catalog's vault deposit query check on the
-scheduled change, current selection and applied successor. -/
+/-- Every activation passed the signed vault deposit query check on the scheduled
+change, current selection and applied successor using the release catalog. -/
 theorem activation_checked_vault_deposit {b id r s x row}
     (ok : runRow b id r s x = some row) (activated : row.outcome = .activated) :
     x.native .vaultDeposit = true := by

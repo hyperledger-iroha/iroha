@@ -13,8 +13,8 @@ replace first-release designs directly; complete RAM-LFE with all three program
 classes and proven opening/threshold behavior; and ship native ISIs with one-call
 SDK operations for every supported algorithm.
 
-The [task graph](zk_delivery_graph.json) contains 91 implementation/evidence
-tasks and 32 named deliveries. The
+The [task graph](zk_delivery_graph.json) contains 86 implementation/evidence
+tasks and 29 named deliveries. The
 [source reconciliation](zk_delivery_reconciliation.json) preserves 119 verbatim
 revision-6 requirement units, all 23 revision-6 findings, all 133 earlier report IDs
 and all 52 original graph tasks, with exact mappings and dispositions. Original
@@ -57,7 +57,7 @@ cannot postpone a completed capability's SDK surface.
 Start in parallel at **F.1, F.2, F.3, F.4, C.1, R.1, X.1, H.1, V.1, B.1, G.1, M.1, R.0, T.1, E.1**.
 These are the graph's actual roots. Prioritize the shared arithmetic and affine
 RAM-LFE path while the shared proof backend, WG prototypes, IVM coverage and X509
-temporal/holder work proceed. Named staffing and external review are not prerequisites.
+temporal work proceed. Named staffing and external review are not prerequisites.
 An edge means a concrete output is needed to complete the dependent task; preliminary
 design can proceed against a defined interface sooner.
 
@@ -134,9 +134,9 @@ syscall in complete IVM proof coverage; there is no default exclusion list.
 B.1–B.3 build one reusable FASTPQ field/AIR/composition/DEEP/masking/commitment/FRI/
 transcript/grinding/allocation/acceleration owner. Preserve the explicit r6 caller
 inventory: ordinary effects and AXT, RaceV1/classed RaceV1, all IVM chips, generic
-semantic verification, SoraCloud key/BFV checks, X509 MAIN/CA, private notes,
-PQ-MASP, settlement, ZK-ACE and ZK-AMS qPCS if that PCS uses FASTPQ. Distinct Halo2,
-Bulletproofs, lattice PCS and Spartan/Nova families retain their mathematical roles.
+semantic verification, SoraCloud key/BFV checks, private notes, PQ-MASP, settlement
+and ZK-ACE. Distinct Halo2, Bulletproofs and lattice PCS families retain their
+mathematical roles.
 VOLE-in-the-head is a further distinct mathematical family with exactly one reusable
 owner crate, `crates/iroha_zkp_vole`. Its experimental consumers are the
 Parliament ballot relations, [RAM-LFE input encryption and affine execution](ram_lfe_execution_proof.md#private-affine-projections)
@@ -268,10 +268,8 @@ as a real shared boundary, with acyclic dependencies and coherent manifests/lock
 RNS-BGV is the concrete starting candidate; cost full lowering, equality, packing,
 noise, sanitization and proof work rather than renaming old exact-lift BFV.
 
-ZK-AMS retains distinct BGV/MKHE collective semantics/wire while adopting shared
-production arithmetic. Inventory test-only references separately; preserve independent
-small oracles. Complete native40 source correspondence, full-size eight-party replay,
-phases II/III, account provisioning and a PCS within fixed resources.
+Inventory test-only references separately from production arithmetic and preserve
+independent small oracles.
 
 Shared bootstrap arithmetic/proof and threshold primitives live below applications.
 SoraCloud add/multiply/rotate ships independently; full-bootstrap and threshold jobs
@@ -286,8 +284,10 @@ have authenticated bounded custody; incidental cache absence cannot decide valid
 
 Preserve the complete twelve-protocol inventory and additional confidential assets,
 Kaigi, voting and atomic settlement. Each has an independent typed native/Kotodama/SDK
-delivery with real maximum proofs and lifecycle tests. The task contracts retain
-PGC bootstrap and payment, Vega Figure9/age proofs, Bootle/Lantern issuer lifecycle,
+delivery with real maximum proofs and lifecycle tests, except ZK-AMS, Vega and
+ZK-X509. Those three have no native engine: their identities, instructions and
+records stay on chain and every use gets a typed refusal until governance retires
+them. The task contracts retain PGC bootstrap and payment, Bootle/Lantern issuer lifecycle,
 Jindo's extractor/count bounds, VeRange composition, Orchard turnstiles, complete
 FCMP++ wallets, and full Kaigi authorization/usage and election ballot/tally semantics.
 
@@ -305,7 +305,7 @@ ledger checks with test-only verifier-fault harnesses, never a node bypass.
 Preserve PQ-MASP ML-KEM and distinguish IVM-note X25519 from the settlement hybrid
 audit wrap; label security by the weakest actual claimed property.
 
-## X509 transport holder custody and time
+## Maximum-proof transport and X509 time
 
 Select a 16 MiB block payload default, coordinated with genesis/committed parameters,
 signed RS16 layout, transport/frame/sync/storage/proposer limits. Retain the
@@ -325,17 +325,10 @@ permitted proof attachment (`max_proof_bytes_per_action` by default) within
 account binding that repeats the transaction authority consumes additional
 frame space outside this minimum reservation.
 
-The X.509 ownership projection hashes the fixed-width wallet account commitment.
 The transaction witness carries the multisig policy. The signed transport tests
-cover the largest supported signer encoding with proof-sized bytes.
-For an offline native proof with the maximum certificate, CRL and disclosure
-shape and sixteen ML-DSA-87 signers, run
-`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers -- --ignored --nocapture`.
-It derives the ordered intent before proving and verifies the decoded attachment
-against that intent. Consensus activation, resource qualification and network
-finality have separate gates. The four-validator policy test funds the local
-HTTP read of full transaction details with the same finite 24 MiB query phase
-as the X.509 network test. This leaves the signed byte limits unchanged.
+cover the largest supported signer encoding with proof-sized bytes. The
+four-validator policy test funds the local HTTP read of full transaction details
+with a finite 24 MiB query phase. This leaves the signed byte limits unchanged.
 
 At the default action cap and 16 signers the transaction cap must be at least
 9,900,189 bytes. Check current,
@@ -347,20 +340,8 @@ the affected history, including rejected results. A snapshot after those blocks
 cannot establish that replay matches.
 
 All proof bytes travel in the canonical signed transaction and `SignedBlockWire`
-availability path. X.4 exercises maximum proofs via direct/prepared and Kotodama
-attachment-backed routes to finality, cold restart and independent exact-byte replay.
-
-Retain complete MAIN/CA semantics, ECDSA/DER binding, differential fuzzing,
-correlated-opening hiding and joint transcript analysis. Preserve q=136 unless a
-full joint reduction updates every dependent descriptor, mask, degree, byte maximum
-and fixture. P-256 authentication remains classical. Keep the 300-second target/CRL
-age, 12 GiB server RSS and literal enforced 32 GiB address-space limits. The recorded
-1,437-second maximum is a failure of its time target, not a current success claim.
-
-Ship holder-controlled mobile/desktop/server proving with the subject signing key
-kept in the wallet, paired-host enrollment, mutually authenticated encrypted handoff,
-exact job binding, local verification, host revocation and witness erasure. Test
-MITM, host substitution, replay and tampering and document compromised-host disclosure.
+availability path. Each product exercises its maximum proof via its direct/prepared
+and Kotodama routes to finality, cold restart and independent exact-byte replay.
 
 Presentation start is at least the latest chain `notBefore`; presentation end is
 at most the earliest chain `notAfter` and strictly before each applicable CRL's
@@ -369,12 +350,9 @@ formula; do not discard its broader cadence requirements.
 
 Implement newest-eligible selection across merged CRL/policy/anchor events, actual
 publication spacing, skipped fast-issued CRLs, withholding, supersession and immediate
-revocation. Budget the complete observe/prepare/prove/publish/submit/inclusion/clock
-path. Resolve quiet-chain time semantics explicitly: blocktime and wallet TTL alone
+revocation. Resolve quiet-chain time semantics explicitly: blocktime and wallet TTL alone
 cannot guarantee 300-second wall-clock freshness under a Byzantine proposer.
-No empty blocks or unsupported freshness claim. X.4 owns final-candidate idle/advancing
-four-peer measurements, at least 100 rotations/maximum-proof submissions and three
-successful rollover cycles, including ordering/restart/livelock and permission cases.
+No empty blocks or unsupported freshness claim.
 
 ## Evidence and development completion
 
@@ -429,11 +407,10 @@ Owners are accountable disciplines, not signature authorities.
 | I.4 | Deterministic charging and receipt correlation | IVM and transaction runtime | I.3, F.2 |
 | I.5 | ABI V1 and typed Kotodama regeneration | IVM ABI and Kotodama | I.3, I.4 |
 | I.6 | Atomic native and Kotodama composition | Core integration | I.5, P.1, P.5 |
-| C.1 | FHE and plaintext consumer ownership map | Crypto and ZK-AMS owners | — |
+| C.1 | FHE and plaintext consumer ownership map | Crypto owners | — |
 | C.2 | Shared deterministic FHE arithmetic | Crypto and acceleration owners | C.1 |
 | C.3 | Secure RNS-BGV candidate and cost model | FHE cryptography owners | C.1, C.2, F.2, E.1 |
 | C.4 | Threshold key and share protocol | Threshold cryptography and custody | C.2, C.3 |
-| C.5 | ZK-AMS native40 and MKHE completion | ZK-AMS and qPCS owners | C.2, C.4, B.2, F.2, I.5, S.1 |
 | C.6 | SoraCloud full-bootstrap delivery | SoraCloud and FHE owners | C.8, F.4, I.5, S.1, C.9 |
 | C.7 | SoraCloud threshold opening delivery | SoraCloud and threshold owners | C.4, B.2, F.2, F.4, I.5, S.1, S.2 |
 | R.1 | Provider-backed phone-control contract | Identity and SDK owners | — |
@@ -447,11 +424,9 @@ Owners are accountable disciplines, not signature authorities.
 | P.3 | Common private economic test contract | Value-bearing privacy protocol owners | F.3, P.1, B.1 |
 | P.4 | Typed credential and proof composition contract | Credential and authorization owners | P.1, B.1, F.2, F.5 |
 | P.5 | Remove activation and review predicates | Core, Torii and SDK | F.4, P.1 |
-| P.6 | Exact12 and additional-product reconciliation | Privacy integration | P.2, P.3, P.4, P.5, C.5, X.4, P.7, P.8, P.9, P.10, P.11, P.12, P.13, P.14, P.15, P.16, P.17, P.18, P.19, P.20 |
-| X.1 | Certificate and CRL interval semantics | X509 relation and SDK | — |
-| X.2 | Implement canonical maximum-proof transport | Consensus, configuration and X509 | F.2, P.1 |
-| X.3 | Complete bounded joint X509 construction | X509 cryptography and performance | X.1, B.2, F.2, E.1 |
-| X.4 | Maximum X509 usable delivery | X509 and four-peer integration | X.2, X.3, X.5, X.6, I.5, S.1, P.5 |
+| P.6 | Exact12 and additional-product reconciliation | Privacy integration | P.2, P.3, P.4, P.5, X.2, X.6, P.7, P.8, P.9, P.10, P.11, P.12, P.13, P.15, P.16, P.17, P.18, P.19, P.20 |
+| X.1 | Certificate and CRL interval semantics | Data model and State | — |
+| X.2 | Implement canonical maximum-proof transport | Consensus and configuration | F.2, P.1 |
 | H.1 | Primitive candidate and workload specification | Cryptographic profile and benchmark owners | — |
 | H.2 | Freeze semantic profiles before final measurements | Cryptographic profile owners | H.1, B.1 |
 | H.3 | Final frozen-candidate measurements | Performance and hardware owners | H.2, G.3, E.1 |
@@ -464,16 +439,16 @@ Owners are accountable disciplines, not signature authorities.
 | S.3 | Kotlin Java and Android delivery | Kotlin SDK and Android owners | S.1, S.2, I.5 |
 | S.4 | Swift and C# delivery | Swift, C# and bridge owners | S.1, S.2, I.5 |
 | S.5 | JavaScript and Python delivery | JavaScript, Python and native owners | S.1, S.2, I.5 |
-| S.6 | Aggregate SDK conformance evidence | All SDK and integration owners | S.3, S.4, S.5, P.6, X.4, R.5, R.7, R.9, R.10, C.6, C.7, C.9, A.3, M.3, G.5 |
+| S.6 | Aggregate SDK conformance evidence | All SDK and integration owners | S.3, S.4, S.5, P.6, R.5, R.7, R.9, R.10, C.6, C.7, C.9, A.3, M.3, G.5 |
 | V.1 | Plan source coverage and graph checks | Planning and tooling owners | — |
 | V.2 | Four-peer atomic execution and recovery | Integration and runtime owners | I.6, S.1, P.5, A.3, T.1 |
-| V.3 | Complete proof and relation evidence | Protocol testing owners | P.6, C.5, X.3, A.2, A.3, M.3, R.9, R.10, B.2 |
+| V.3 | Complete proof and relation evidence | Protocol testing owners | P.6, A.2, A.3, M.3, R.9, R.10, B.2 |
 | V.4 | Independent security and hardware evidence | Independent reviewers and platform owners | V.3, H.3, C.2 |
-| V.5 | Integrated product and retirement evidence | SDK, runtime and release owners | S.6, V.2, X.4, R.6, A.4, G.5, C.9, T.1 |
+| V.5 | Integrated product and retirement evidence | SDK, runtime and release owners | S.6, V.2, R.6, A.4, G.5, C.9, T.1 |
 | V.6 | Candidate evidence and documentation reconciliation | Release and documentation owners | V.3, V.4, V.5, V.1 |
 | B.1 | Reusable FASTPQ AIR interface and migration inventory | Proof backend | — |
 | B.2 | Shared STARK engine and checked security accounting | Proof backend | B.1, H.2, F.2, E.1, F.5 |
-| B.3 | Exhaustive shared-backend consumer replacement | Proof backend and all consumers | B.2, A.3, M.2, X.3, R.9, C.9, C.6, P.15, P.18, P.19, P.20, C.5, C.7, R.10 |
+| B.3 | Exhaustive shared-backend consumer replacement | Proof backend and all consumers | B.2, A.3, M.2, R.9, C.9, C.6, P.15, P.18, P.19, P.20, C.7, R.10 |
 | G.1 | Complete authenticated State and root contract | State, Kura and Sumeragi | — |
 | G.2 | Measure native and in-circuit State candidates | State and proof backend | G.1, B.1, E.1 |
 | G.3 | Selected State commitment and publication | State, Kura and Sumeragi | G.2, F.4 |
@@ -491,7 +466,6 @@ Owners are accountable disciplines, not signature authorities.
 | R.10 | RAM-LFE threshold opening delivery | RAM-LFE threshold and SDK | C.4, R.8, R.12, S.2 |
 | C.8 | Shared bootstrap arithmetic and complete proof | FHE and proof backend | C.2, C.3, B.2, E.1 |
 | C.9 | SoraCloud add multiply rotate and role integration | SoraCloud, model and SDK | C.2, C.3, B.2, I.5, S.1, F.4, T.1 |
-| X.5 | Shipping holder-controlled X509 prover | Credentials and native SDK | X.1, S.1 |
 | X.6 | X509 CRL publication and temporal lifecycle | Credentials, State and consensus | X.1, F.4, E.1 |
 | T.1 | First-release history and coherent cutover | Core, genesis, SDK and deployment | — |
 | E.1 | Reproducible phase and resource harness | Performance and tooling | — |
@@ -502,7 +476,6 @@ Owners are accountable disciplines, not signature authorities.
 | P.11 | VeRange ledger composition delivery | Range proofs and ledger | P.1, P.4, I.5, S.1, P.5 |
 | P.12 | Jindo polynomial commitment delivery | Jindo and ledger | P.1, P.4, I.5, S.1, P.5 |
 | P.13 | Bootle Lantern credential delivery | Lattice credentials | P.1, P.4, I.5, S.1, P.5 |
-| P.14 | Vega Figure 9 credential delivery | Vega and credentials | P.1, P.4, I.5, S.1, P.5 |
 | P.15 | ZK-ACE authorization delivery | ZK-ACE and proof backend | P.4, B.2, I.5, S.1, P.5 |
 | P.16 | Orchard shield transfer unshield delivery | Orchard and wallets | P.1, P.2, P.3, I.5, S.1, P.5 |
 | P.17 | FCMP++ wallet transfer delivery | FCMP++ and wallets | P.1, P.2, P.3, I.5, S.1, P.5 |
@@ -523,14 +496,11 @@ Owners are accountable disciplines, not signature authorities.
 | D.CLOUD_BASIC | SoraCloud add multiply rotate | C.9 |
 | D.CLOUD_BOOTSTRAP | SoraCloud full bootstrap | C.6 |
 | D.CLOUD_THRESHOLD | SoraCloud threshold opening | C.7 |
-| D.X509 | Maximum X509 through holder prover and finality | X.4 |
 | D.AXT | Anchored AXT with current issuer authority | A.3 |
 | D.IVM_PROOF | Complete proved IVM invocation | M.2, M.3 |
 | D.ACE | ZK-ACE authorization | P.15 |
 | D.PGC | Anonymous PGC bootstrap and payment | P.10 |
 | D.RANGE | VeRange verification and ledger composition | P.11 |
-| D.AMS | ZK-AMS native40 and composite use | C.5 |
-| D.VEGA | Vega Figure 9 credentials | P.14 |
 | D.JINDO | Jindo polynomial commitment use | P.12 |
 | D.BOOTLE | Bootle Lantern issue and present | P.13 |
 | D.ORCHARD | Orchard monetary operations | P.16 |
@@ -562,7 +532,7 @@ Acceptance: Every retained source requirement and historical finding has a task 
 
 Deliverable: Define proof, signed attachments, transaction, block, RS16, transport, VM handles, decoded scratch, retained queued effects and deterministic work budgets including Norito overhead.
 
-Acceptance: Actual maximum paths and exact/one-over tests agree across SDK admission, VM, proposer and follower. Missing local resources defer without rejection/vote; malformed carried evidence rejects deterministically. Derive RAM-LFE budgets from its full workload; preserve separately fixed X509 bounds and distinguish engineering time targets.
+Acceptance: Actual maximum paths and exact/one-over tests agree across SDK admission, VM, proposer and follower. Missing local resources defer without rejection/vote; malformed carried evidence rejects deterministically. Derive RAM-LFE budgets from its full workload; preserve the fixed X509 validity bounds and distinguish engineering time targets.
 
 ### F.3 Protocol economic invariant matrix
 
@@ -610,7 +580,7 @@ Acceptance: Remain ABI V1. Update abi_syscall_list order and number goldens if c
 
 Deliverable: Deliver several privacy actions mixed with ordinary ISIs in one signed atomic transaction, both directly and through typed Kotodama attachment handles.
 
-Acceptance: Genuine proofs exercise exact intent/authority binding, nested invocation scopes, queued result semantics, duplicate/unconsumed actions and later-failure rollback on four validators. Large-payload coverage is owned by X.4; each product delivery extends this same contract rather than a new execution route.
+Acceptance: Genuine proofs exercise exact intent/authority binding, nested invocation scopes, queued result semantics, duplicate/unconsumed actions and later-failure rollback on four validators. Large-payload transport coverage is owned by X.2; each product delivery extends this same contract rather than a new execution route.
 
 ### C.1 FHE and plaintext consumer ownership map
 
@@ -655,12 +625,6 @@ epoch or opening request. C.4 remains incomplete: distributed masked and proven
 ciphertext-bound contributions, malicious-party verification, authenticated
 custody, authorization and replay/retry behavior are still required. The local
 operation supplies no production network route or parameter qualification.
-
-### C.5 ZK-AMS native40 and MKHE completion
-
-Deliverable: Migrate shared production RNS/NTT/key-switch arithmetic while retaining distinct BGV/MKHE wire and collective semantics; complete native40 source correspondence, bounded qPCS, production composite verifier, phases II/III and account provisioning.
-
-Acceptance: Genuine full-size eight-party replay, malicious collective keys/shares, full source/proof pairs and resource controls satisfy operation-v1. Preserve independent test-only oracles and distinguish them from production. Choose a PCS within unchanged whole-proof bounds; fixture proofs and arbitrary key uploads cannot substitute.
 
 ### C.6 SoraCloud full-bootstrap delivery
 
@@ -742,15 +706,15 @@ Acceptance: Transaction validity still enforces supported canonical profile, val
 
 ### P.6 Exact12 and additional-product reconciliation
 
-Deliverable: Reconcile exact twelve registered protocols plus confidential assets, Kaigi, voting and settlement against their independently delivered operation-v1 flows.
+Deliverable: Reconcile exact twelve registered protocols plus confidential assets, Kaigi, voting and settlement against their independently delivered operation-v1 flows. ZK-AMS, Vega and ZK-X509 have no native engine: reconcile their on-chain identity, records and typed refusals instead.
 
-Acceptance: Every listed product has genuine positive, maximum, mutation, authorization, stale-context, replay and rollback evidence. Missing engines/platforms remain failures or unexecuted work; inventory completion never controls availability of another finished product.
+Acceptance: Every listed product with a native engine has genuine positive, maximum, mutation, authorization, stale-context, replay and rollback evidence. Missing engines/platforms remain failures or unexecuted work; inventory completion never controls availability of another finished product.
 
 ### X.1 Certificate and CRL interval semantics
 
 Deliverable: Align presentation bounds with every certificate and the existing CRL freshness predicates.
 
-Acceptance: Test earliest expiry at leaf/intermediate/root, certificate boundary equality, one-unit overflow, CRL nextUpdate exclusion and builder/verifier agreement. Treat acceptance of expired credentials as a security defect.
+Acceptance: Test earliest expiry at leaf/intermediate/root, certificate boundary equality, one-unit overflow, CRL nextUpdate exclusion and agreement with an independent oracle. Treat acceptance of expired credentials as a security defect.
 
 ### X.2 Implement canonical maximum-proof transport
 
@@ -758,23 +722,11 @@ Deliverable: Implement the selected 16 MiB block payload default with committed 
 
 Acceptance: Measure maximum complete canonical envelopes with supported signatures and framing. The remaining 1 MiB over the proof ceiling must contain all required context; reject oversize atomically. If it cannot fit, redesign the canonical envelope or make an explicit documented parameter change rather than silently raising caps. Exact/one-over and inconsistent-parameter tests agree across peers.
 
-### X.3 Complete bounded joint X509 construction
-
-Deliverable: Complete MAIN/CA ECDSA-to-DER/RFC semantics, correlated-opening hiding, joint transcript reduction, holder linkability/nullifiers and certificate leakage; optimize actual maximum proof generation without reducing coverage.
-
-Acceptance: Retain q=136 unless a full joint reduction coherently updates masks/descriptors/DER degrees/IO inequalities/CA digests/fixtures. Distinguish classical-ROM/qROM and work-normalized/absolute claims; P-256 is classical. Preserve proof 9,437,184 bytes, 300-second target/CRL age, server RSS 12 GiB and enforced address space 32 GiB; measure worker counts and full phase attribution.
-
-### X.4 Maximum X509 usable delivery
-
-Deliverable: Deliver maximum supported credentials through the shipping holder-controlled prover, signed attachment-based Kotodama/direct/prepared ISIs and all SDKs to four-validator finality, canonical persistence, cold restart and replay.
-
-Acceptance: Operation-v1 verifies exact proof/statement after restart, wrong genesis/nonce/corruption and over-limit rejection without effects, recording proof/transaction/block sizes separately. On the final candidate run idle/advancing four-peer temporal cases, same-block order/restart/permission/livelock, at least 100 rotations and maximum-proof submissions and 3 successful rollover cycles; measure real supersession/deadline and privacy results without activation artifacts or external proof fetch.
-
 ### H.1 Primitive candidate and workload specification
 
 Deliverable: Inventory native versus in-circuit digests and define exploratory security/cost comparisons for shared proofs and product-specific roles; WG candidate measurement is explicitly owned by G.2.
 
-Acceptance: Select canonical native commitments consistently across catalog, Kaigi, spentness, MKHE, SDKs and fixtures; retain mathematically distinct families where needed. BN254 Poseidon and PQ dependency repairs get vectors. Exploratory measurements may guide choices and never count as final candidate qualification.
+Acceptance: Select canonical native commitments consistently across catalog, Kaigi, spentness, SDKs and fixtures; retain mathematically distinct families where needed. BN254 Poseidon and PQ dependency repairs get vectors. Exploratory measurements may guide choices and never count as final candidate qualification.
 
 ### H.2 Freeze semantic profiles before final measurements
 
@@ -888,7 +840,7 @@ Acceptance: An evidence record states what is implemented, tested, failed and un
 
 Deliverable: Expose typed semantic AIR, field, public-IO, work-limit and observer interfaces over the current q77 engine; enumerate every production consumer and duplicate owner.
 
-Acceptance: Inventory ordinary/AXT, RaceV1/classed RaceV1, all IVM step chips, generic verification, SoraCloud VK/BFV, X509 MAIN/CA, notes/PQ-MASP/settlement/ZK-ACE and conditional ZK-AMS qPCS. Keep Halo2, Bulletproofs, lattice PCS and Spartan/Nova distinct.
+Acceptance: Inventory ordinary/AXT, RaceV1/classed RaceV1, all IVM step chips, generic verification, SoraCloud VK/BFV and notes/PQ-MASP/settlement/ZK-ACE. Keep Halo2, Bulletproofs and lattice PCS distinct.
 
 ### B.2 Shared STARK engine and checked security accounting
 
@@ -1033,17 +985,11 @@ Deliverable: Ship genuine add/multiply/rotate with ordinary input-admission/publ
 
 Acceptance: Operation-v1 covers ordinary job input/output/keys/profile/effects and model/Core/Torii/restored-State with a regenerated refusal census. Role substitution/public-padding proofs reject. Bootstrap-specific success/restore closure belongs to C.6 and does not delay this slice. Validator work is deterministic/bounded; offload needs genuine proof, and bounded key custody is cache-independent.
 
-### X.5 Shipping holder-controlled X509 prover
-
-Deliverable: Provide wallet/mobile/desktop/server proving with subject signing key retained by the wallet, paired-host enrollment, mutually authenticated encrypted handoff, exact job binding and local verification.
-
-Acceptance: Test host substitution, MITM, replay/tampering, host revocation and witness erasure; document compromised authorized-host leakage. Measure actual supported-device memory and server worker configurations. A shipping holder-controlled path is part of X.4, not an optional benchmark tool.
-
 ### X.6 X509 CRL publication and temporal lifecycle
 
-Deliverable: Implement deterministic newest-eligible CRL selection and supersession across merged CRL/policy/anchor events; derive end-to-end deadlines from signed CA times, earliest certificate expiry and public presentation window.
+Deliverable: Implement deterministic newest-eligible CRL selection and supersession across merged CRL/policy/anchor events.
 
-Acceptance: Budget observation/preparation/proving/publication jitter/submission/clock margin; test deterministic sequential/overlapped selection, spacing/skipped CRLs, withholding, slow issuers, near expiry and merged-event starvation. Resolve quiet-chain semantics: no empty blocks or claimed 300-second wall-clock freshness from blocktime/wallet TTL alone. Native temporal controls cover date boundaries, same-block order, revocation precedence and permissions; X.4 owns final maximum-proof/rollover network measurements.
+Acceptance: Test deterministic sequential/overlapped selection, spacing/skipped CRLs, withholding, slow issuers, near expiry and merged-event starvation. Resolve quiet-chain semantics: no empty blocks or claimed 300-second wall-clock freshness from blocktime/wallet TTL alone. Native temporal controls cover date boundaries, same-block order, revocation precedence and permissions.
 
 ### T.1 First-release history and coherent cutover
 
@@ -1099,12 +1045,6 @@ Deliverable: Complete specialization reduction, parameter/sampling construction 
 
 Acceptance: Test malicious samples/keys/issuers, credential binding, stale revocation, replay, custody and privacy. Registration creates immediately usable valid policy state; independent reduction/review evidence does not become a runtime activation switch.
 
-### P.14 Vega Figure 9 credential delivery
-
-Deliverable: Complete governed credential keys, rotation, independent vectors and full Figure 9/age-proof behavior with typed issuance/presentation. Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.
-
-Acceptance: Use authentic key/credential/proof vectors at maximum supported shape and test age/range/issuer/policy/context substitution, revocation, replay and private witness erasure. Scope security labels to the actual weakest property.
-
 ### P.15 ZK-ACE authorization delivery
 
 Deliverable: Move every authorization caller to the shared FASTPQ adapter, complete qROM/multi-target derivation and select identity/replay in-circuit digests from actual server/device cost and security analysis. Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.
@@ -1157,7 +1097,7 @@ qualification of the rotated profiles remain open.
 
 ### F.5 Canonical crypto primitives and dependency replacement
 
-Deliverable: Implement the selected canonical native digest consistently across catalog commitments, Kaigi authorization, confidential spentness, MKHE proof hashes, schemas, SDKs and fixtures; complete BN254 Poseidon parameter correction and replace obsolete PQ-library dependencies.
+Deliverable: Implement the selected canonical native digest consistently across catalog commitments, Kaigi authorization, confidential spentness, schemas, SDKs and fixtures; complete BN254 Poseidon parameter correction and replace obsolete PQ-library dependencies.
 
 Acceptance: Independent deterministic vectors and role/context substitution tests cover actual consumers; update manifests/lockfile together and remove superseded implementations directly. Security labels reflect each actual weakest composition. Digest choice remains semantic committed profile data, never a source-file identity.
 

@@ -124,8 +124,9 @@ fn verange_binding_v1(
 ) -> Result<TranscriptBindingV1<'static>, PrivacyReleaseEvidenceErrorClassV1> {
     let parameters = VeRangeParametersV1::for_profile(profile)
         .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let compiled = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
+    let compiled =
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
+            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
     if compiled.parameter_digest.as_bytes() != &parameters.parameter_digest() {
         return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
     }
@@ -194,13 +195,13 @@ pub const fn privacy_release_protocol_descriptor_v1(
             "verange-transparent-range-v1; prover=verange::prove_batch; verifier=verange::verify_batch_encoded; max-primary=8 commitments; max-secondary=64 range bits; max-depth=8 Figure-1 matrix rows; proof-cap=MAX_VERANGE_TYPE1_BATCH_PROOF_BYTES_V1"
         }
         PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1 => {
-            "iroha-zk-ams-v1; prover=zk_ams::prove_zk_ams_batch_admission_v1+zk_ams::sign_zk_ams_provision_statement_v1; verifier=privacy_verifier::verify_privacy_envelope_v1; native-verifier=zk_ams::verify_zk_ams_batch_admission_v1+zk_ams::verify_zk_ams_provision_statement_v1; batch-wire=independent-version+exact-count+fixed-eight-slots+canonical-zero-unused-tail; batch-relation=homogeneous-issuer-policy-registry-epoch-lineage+unique-credential-digests+unique-seed-public-keys+ordered-root-chain; all-case-artifact-order=batch8-admission,successor-root-provisioning; lineage=two-sequential-single-action-transactions+distinct-intent-digests+authoritative-prestate-record-digest-to-batch-successor-record-digest-to-full-admitted-ring; max-primary=64 admitted ring members; max-secondary=8 ordered admission anchors; max-depth=64 LSAG cyclic responses; artifact-caps=MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1,MAX_ZK_AMS_LSAG_PROOF_BYTES_V1"
+            "iroha-zk-ams-v1; engine=none; activation=unavailable"
         }
         PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => {
-            "vega-existing-credential-zk-v1; prover=vega::prove_mdl_figure9_v1; verifier=privacy_verifier::verify_privacy_envelope_v1; verifier-state=privacy_verifier::validate_vega_authoritative_issuer_binding_v1+vega::verify_mdl_figure9_v1; canonical-profile=Microsoft-Vega_MC-Figure9@c0ee259053cd12eaf43ed71b5cde375452b3ee4d; wire=canonical-mc-2-plus-6-sha256-steps; signature-preflight=P1363-nonzero-scalars+low-S-required+reject-high-S-without-normalization+verify-prehash-before-inverse; fixed-primary=2359296 total application constraints; fixed-secondary=1048576 maximum circuit variables; fixed-public-inputs=14; fixed-depth=21 relaxed sumcheck rounds; proof-cap=524288 canonical bytes; issuer-state=current active self-digested append-only revision+permanent-global-p256-key-ownership+retired-p256-key-never-reactivated"
+            "vega-existing-credential-zk-v1; engine=none; activation=unavailable"
         }
         PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
-            "iroha-zk-x509-stark-p256-v1; prover=zk_x509::engine::prove_zk_x509_credential_proof_v1_with_rng; verifier=privacy_verifier::verify_privacy_envelope_v1; native-verifier=zk_x509::engine::verify_zk_x509_credential_proof_v1; wire=X5S1-containing-exactly-one-X5M1-main-and-one-X5C1-compact-ca-no-legacy; trusted-state=active-trust-anchor+active-certificate-policy+current-complete-signed-crl+current-retained-ca-root+certificate-nullifier-replay; max-primary=3 certificate-chain members; max-secondary=4 disclosed subject attributes; max-depth=64 complete-CRL entries; fixed-main=49 logical registrations across six native groups joined under one base and one auxiliary root; projected-X5S1-maximum=9436144 bytes; outer-action-proof-cap=9437184 bytes; activation=unavailable-qualification; process-cap=300000ms+12884901888-byte-peak-rss+34359738368-byte-address-space"
+            "iroha-zk-x509-stark-p256-v1; engine=none; activation=unavailable"
         }
         PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1 => {
             "iroha-jindo-polynomial-commitment-v1; prover-state=jindo::prepare_jindo_privacy_action_with_rng_v1; verifier=privacy_verifier::verify_privacy_envelope_v1; native-verifier=jindo::verify_batched_evaluation_v1; exact-primary=4 polynomials; max-secondary=256 coefficients each; fixed-depth=1024 ring degree; phases=PiSplit+32x(PiAgg+PiQuad); challenge=32-independent-uniform-signed-monomials-per-phase-cardinality2048; extraction=all-distinct-signed-monomial-differences-machine-checked-units-in-four-compiled-RNS-factors; qrom-production-certificate=unavailable-pending-pinned-parallel-fiat-shamir-extractor-loss-theorem; split-challenge=uniform-nonzero-Fp-star; wire=IJP3-no-IJP1-no-IJP2; proof-cap=7159944-exact-bytes"

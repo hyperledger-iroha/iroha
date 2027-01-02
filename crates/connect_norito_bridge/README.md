@@ -310,19 +310,6 @@ blocks still require their authenticated `WorldStateSnapshotV1`. There is no
 try-one-then-the-other decoder. The schema bundle is caller-supplied;
 `/v1/runtime/release` only reports identities/support and cannot supply it.
 
-### X.509 ownership-signing preparation
-
-`connect_norito_zk_x509_prepare_ownership_signing_v1` and its Kotlin JNI adapter accept
-one bounded canonical Norito `PrivacyStatementV1::IrohaZkX509StarkP256V1` and
-return the ordinary native holder's exact public signing message and SHA-256
-digest. A P-256/SHA-256 message signer signs the message; a prehash signer signs
-the digest. Signing the digest with a message signer hashes twice and fails
-ownership verification. Normalize the signature to low-s fixed 64-byte `r || s`
-for the witness constructor. The subject signing key stays with the caller.
-Both C output buffers use `iroha_privacy_free_buffer`; failure publishes neither.
-This signing preparation does not authenticate governance State or provide
-proving, paired-host transport, transaction submission, or release qualification.
-
 ### Retail fee assessment markers
 
 The assessment carries a 50-byte account ID commitment. Multisig members

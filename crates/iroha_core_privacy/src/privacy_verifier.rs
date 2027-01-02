@@ -12,7 +12,10 @@
 //! caller-controlled bytes.
 use crate::privacy_engines::zk_ace::{ZkAceNativeErrorV1, verify_zk_ace_privacy_v1};
 use crate::{
-    privacy_dispatch::{PrivacyUnsupportedOperationV1, require_supported_privacy_action_role_v1},
+    privacy_dispatch::{
+        PrivacyRoleLimitationV1, PrivacyUnsupportedOperationV1,
+        require_supported_privacy_action_role_v1,
+    },
     privacy_engines::{
         anonymous_pgc::{
             AnonymousPgcParametersV1, AnonymousPgcPoolInvariantV1, AnonymousPgcReadError,
@@ -47,17 +50,10 @@ use crate::{
             },
         },
         proof_managed_note_stark::ProofManagedNoteStarkErrorV1,
-        vega::{VegaMdlConsensusBindingV1, VegaMdlError, verify_mdl_figure9_v1},
         verange::{
             VeRangeBitLengthV1, VeRangeError, VeRangeParametersV1, VeRangeType1BatchStatementV1,
             verify_batch_encoded,
         },
-        zk_ams::{
-            VerifiedZkAmsBatchAdmissionV1, VerifiedZkAmsProvisionAccountV1, ZkAmsErrorV1,
-            verify_zk_ams_batch_admission_v1, verify_zk_ams_provision_statement_v1,
-            zk_ams_generator_digest_v1,
-        },
-        zk_x509::engine::{ZkX509EngineErrorV1, verify_zk_x509_credential_proof_v1},
     },
     privacy_profiles::{
         CompiledPrivacyProfileValidationErrorV1, validate_compiled_privacy_profile_v1,
@@ -65,8 +61,7 @@ use crate::{
     privacy_state::{
         PrivacyFcmpAccumulatorStateV1, PrivacyOrchardPoolSnapshotV1, PrivacyOrchardPoolStateV1,
         PrivacyProofManagedAccumulatorStateV1, PrivacyProofManagedPoolSnapshotV1,
-        PrivacyZkX509AuthoritativeStateV1, derive_privacy_pgc_account_state_root_v1,
-        validate_privacy_zk_x509_statement_state_v1,
+        derive_privacy_pgc_account_state_root_v1,
     },
 };
 use iroha_data_model::zk::ZkAcePrivacyPublicInputsV1;
@@ -78,20 +73,18 @@ use iroha_data_model::{
         AnonymousPgcKOutOfNStatementV1, BootleLanternIssuerPolicyLifecycleV1,
         BootleLanternIssuerPolicyV1, IrohaBootleLanternAnoncredStatementV1,
         IrohaIvmPrivateNoteStarkStatementV1, IrohaJindoPolynomialCommitmentStatementV1,
-        IrohaZkAmsStatementV1, MoneroFcmpPlusPlusStatementV1, OrchardHalo2ActionsStatementV1,
-        PqMaspStarkStatementV1, PrivacyActionRoleV1, PrivacyCommitmentV1,
-        PrivacyCompiledProfileSnapshotV1, PrivacyConsensusLimitsV1, PrivacyFcmpKeyImageV1,
-        PrivacyFcmpOutputTupleV1, PrivacyNativeConsensusBindingV1,
-        PrivacyNativeConsensusBindingValidationErrorV1, PrivacyNullifierV1,
-        PrivacyP256CiphertextV1, PrivacyP256PointV1, PrivacyPgcAccountBootstrapDigestV1,
-        PrivacyPgcAccountV1, PrivacyPgcBootstrapProofDigestV1, PrivacyPolicyDigestV1,
-        PrivacyPolicyIdV1, PrivacyProofBytesV1, PrivacyProofEnvelopeValidationError,
-        PrivacyRootRoleV1, PrivacyRootV1, PrivacyRuntimeNamespaceV1, PrivacyRuntimeProofEnvelopeV1,
-        PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1, PrivacyRuntimeStatementV1,
-        PrivacyStatementDigestV1, PrivacyValueBalanceDirectionV1, PrivacyValueBalanceV1,
-        PrivacyVeRangeBitLengthV1, PrivacyVegaIssuerRecordLifecycleV1, PrivacyVegaIssuerRecordV1,
-        PrivacyZkAceIdentityCommitmentV1, PrivacyZkAceReplayNullifierV1, PrivacyZkAmsActionV1,
-        VegaExistingCredentialStatementV1,
+        MoneroFcmpPlusPlusStatementV1, OrchardHalo2ActionsStatementV1, PqMaspStarkStatementV1,
+        PrivacyActionRoleV1, PrivacyCommitmentV1, PrivacyCompiledProfileSnapshotV1,
+        PrivacyConsensusLimitsV1, PrivacyFcmpKeyImageV1, PrivacyFcmpOutputTupleV1,
+        PrivacyNativeConsensusBindingV1, PrivacyNativeConsensusBindingValidationErrorV1,
+        PrivacyNullifierV1, PrivacyP256CiphertextV1, PrivacyP256PointV1,
+        PrivacyPgcAccountBootstrapDigestV1, PrivacyPgcAccountV1, PrivacyPgcBootstrapProofDigestV1,
+        PrivacyPolicyDigestV1, PrivacyPolicyIdV1, PrivacyProofBytesV1,
+        PrivacyProofEnvelopeValidationError, PrivacyRootRoleV1, PrivacyRootV1,
+        PrivacyRuntimeNamespaceV1, PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProtocolIdV1,
+        PrivacyRuntimeProtocolLimitsV1, PrivacyRuntimeStatementV1, PrivacyStatementDigestV1,
+        PrivacyValueBalanceDirectionV1, PrivacyValueBalanceV1, PrivacyVeRangeBitLengthV1,
+        PrivacyZkAceIdentityCommitmentV1, PrivacyZkAceReplayNullifierV1,
     },
 };
 use thiserror::Error;
@@ -119,18 +112,6 @@ pub struct PrivacyPgcVerificationStateV1<'a> {
     pub retained_current_root: Option<(u64, PrivacyRootV1)>,
     /// Complete account table in strict public-key order.
     pub accounts: &'a [PrivacyPgcAccountV1],
-}
-/// Trusted X.509 governance/root snapshot and replay status selected by core.
-///
-/// The replay bit is derived from the role-separated nullifier map before native proof
-/// verification, so an already consumed certificate cannot force another H20 proof verification.
-#[derive(Clone, Copy, Debug)]
-#[doc(hidden)]
-pub struct PrivacyZkX509VerificationStateV1<'a> {
-    /// Fully joined active trust-anchor, policy, CRL, and root-head state.
-    pub authoritative_state: &'a PrivacyZkX509AuthoritativeStateV1,
-    /// Whether the exact policy-scoped certificate nullifier already exists.
-    pub certificate_nullifier_consumed: bool,
 }
 /// Consensus context not supplied by the proof submitter.
 #[derive(Clone, Copy, Debug)]
@@ -161,12 +142,8 @@ pub struct PrivacyVerificationContextV1<'a> {
     pub orchard_state: Option<&'a PrivacyOrchardPoolSnapshotV1>,
     /// Complete trusted FCMP++/IVM/PQ pool state.
     pub proof_managed_state: Option<&'a PrivacyProofManagedPoolSnapshotV1>,
-    /// Complete trusted X.509 state and pre-proof replay lookup.
-    pub zk_x509_state: Option<PrivacyZkX509VerificationStateV1<'a>>,
     /// Exact current governed Bootle/Lantern issuer policy.
     pub bootle_lantern_policy: Option<&'a BootleLanternIssuerPolicyV1>,
-    /// Exact current governed Vega issuer-key/policy revision.
-    pub vega_issuer_record: Option<&'a PrivacyVegaIssuerRecordV1>,
 }
 /// Complete successor account-table transition derived by the native verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,30 +215,6 @@ pub struct VerifiedZkAceAuthorizationV1 {
     pub public_balance_scope: AssetBalanceScope,
     pub amount: u128,
     pub replay_nullifier: PrivacyZkAceReplayNullifierV1,
-}
-/// Exact durable replay effect authorized by one native X.509 proof.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-#[non_exhaustive]
-pub struct VerifiedZkX509CertificateEffectV1 {
-    /// Exact trust-anchor/policy namespace selected by trusted state.
-    pub namespace: PrivacyRuntimeNamespaceV1,
-    /// Certificate-and-policy-derived nonzero replay nullifier.
-    pub certificate_nullifier: PrivacyNullifierV1,
-    /// Exact authoritative trust-anchor revision used by verification.
-    pub trust_anchor_record_digest:
-        iroha_data_model::privacy::PrivacyZkX509TrustAnchorRecordDigestV1,
-    /// Exact authoritative trust-anchor revision epoch.
-    pub trust_anchor_record_epoch: u64,
-    /// Exact authoritative certificate-policy revision used by verification.
-    pub certificate_policy_record_digest:
-        iroha_data_model::privacy::PrivacyZkX509CertificatePolicyRecordDigestV1,
-    /// Exact authoritative certificate-policy revision epoch.
-    pub certificate_policy_record_epoch: u64,
-    /// Exact authoritative signed-CRL revision used by verification.
-    pub crl_record_digest: iroha_data_model::privacy::PrivacyZkX509CrlRecordDigestV1,
-    /// Exact authoritative signed-CRL revision epoch.
-    pub crl_record_epoch: u64,
 }
 /// Complete Orchard state transition and public bridge authorized by one proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -499,14 +452,8 @@ pub enum VerifiedPrivacyLedgerEffectsV1 {
     OrchardActions(VerifiedOrchardLedgerEffectV1),
     /// Atomic FCMP++/private-IVM/PQ-MASP nullifier, commitment, and root transition.
     ProofManagedPool(VerifiedProofManagedPoolLedgerEffectV1),
-    /// Atomic ZK-AMS PHC/seed admission and `AccountRegistry` successor.
-    ZkAmsBatchAdmission(VerifiedZkAmsBatchAdmissionV1),
-    /// Atomic ZK-AMS provisioning key image and fresh account creation.
-    ZkAmsProvisionAccount(VerifiedZkAmsProvisionAccountV1),
     /// Atomic policy-scoped replay insertion and transparent asset transfer.
     ZkAceAuthorization(VerifiedZkAceAuthorizationV1),
-    /// Atomic policy-scoped certificate-nullifier insertion.
-    ZkX509Certificate(VerifiedZkX509CertificateEffectV1),
 }
 /// Fully verified, statement-derived effects ready for atomic admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -732,14 +679,25 @@ fn verify_privacy_envelope_after_compiled_profile_v1(
             })?;
             VerifiedPrivacyLedgerEffectsV1::None
         }
-        PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement) => {
-            verify_zk_ams_v1(statement, proof, envelope, context)?
+        // No native verifier exists for these three protocols. The registry refused their roles
+        // above; each arm repeats its own refusal so that none of them can ever be accepted.
+        PrivacyRuntimeStatementV1::IrohaZkAmsV1(_) => {
+            return Err(unsupported_operation_v1(
+                role,
+                PrivacyRoleLimitationV1::ZkAmsCompositeVerifierIncomplete,
+            ));
         }
-        PrivacyRuntimeStatementV1::VegaExistingCredentialZkV1(statement) => {
-            verify_vega_existing_credential_v1(statement, proof, context)?
+        PrivacyRuntimeStatementV1::VegaExistingCredentialZkV1(_) => {
+            return Err(unsupported_operation_v1(
+                role,
+                PrivacyRoleLimitationV1::VegaFigure9RelationIncomplete,
+            ));
         }
-        PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement) => {
-            verify_zk_x509_certificate_v1(statement, proof.as_bytes(), context)?
+        PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(_) => {
+            return Err(unsupported_operation_v1(
+                role,
+                PrivacyRoleLimitationV1::ZkX509JointSecurityReductionIncomplete,
+            ));
         }
         PrivacyRuntimeStatementV1::IrohaJindoPolynomialCommitmentV1(statement) => {
             verify_jindo_batched_evaluation_v1(statement, proof, envelope, context)?
@@ -768,6 +726,15 @@ fn verify_privacy_envelope_after_compiled_profile_v1(
         encoded_action_bytes,
         ledger,
     )
+}
+/// The typed refusal of a role that has no native verifier.
+fn unsupported_operation_v1(
+    role: PrivacyActionRoleV1,
+    limitation: PrivacyRoleLimitationV1,
+) -> PrivacyVerificationErrorV1 {
+    PrivacyVerificationErrorV1::UnsupportedOperation(Box::new(PrivacyUnsupportedOperationV1::new(
+        role, limitation,
+    )))
 }
 /// Check the actual executing network, committed genesis and privacy-action ordinal.
 fn validate_privacy_execution_context_v1(
@@ -813,59 +780,6 @@ fn validate_privacy_execution_context_v1(
     Ok(())
 }
 
-fn verify_zk_x509_certificate_v1(
-    statement: &iroha_data_model::privacy::IrohaZkX509StarkP256StatementV1,
-    proof: &[u8],
-    context: &PrivacyVerificationContextV1<'_>,
-) -> Result<VerifiedPrivacyLedgerEffectsV1, PrivacyVerificationErrorV1> {
-    let verification_state = context
-        .zk_x509_state
-        .ok_or_else(|| zk_x509_state_error(PrivacyZkX509StateFailureCodeV1::MissingTrustedState))?;
-    validate_privacy_zk_x509_statement_state_v1(
-        statement,
-        verification_state.authoritative_state,
-        context.block_timestamp_ms,
-        context.consensus_limits,
-    )
-    .map_err(|_| {
-        zk_x509_state_error(PrivacyZkX509StateFailureCodeV1::AuthoritativeStateMismatch)
-    })?;
-    if verification_state.certificate_nullifier_consumed {
-        return Err(zk_x509_state_error(
-            PrivacyZkX509StateFailureCodeV1::DuplicateCertificateNullifier,
-        ));
-    }
-    verify_zk_x509_credential_proof_v1(
-        statement,
-        verification_state.authoritative_state,
-        context.genesis_hash,
-        proof,
-    )
-    .map_err(|source| {
-        PrivacyVerificationErrorV1::NativeZkX509(Box::new(PrivacyZkX509VerificationFailureV1 {
-            source,
-        }))
-    })?;
-    let authoritative_state = verification_state.authoritative_state;
-    let trust_anchor = authoritative_state.trust_anchor();
-    let certificate_policy = authoritative_state.certificate_policy();
-    let crl = authoritative_state.crl_record();
-    Ok(VerifiedPrivacyLedgerEffectsV1::ZkX509Certificate(
-        VerifiedZkX509CertificateEffectV1 {
-            namespace: authoritative_state.namespace(),
-            certificate_nullifier: statement.certificate_nullifier,
-            trust_anchor_record_digest: trust_anchor.record_digest,
-            trust_anchor_record_epoch: trust_anchor.record_epoch,
-            certificate_policy_record_digest: certificate_policy.record_digest,
-            certificate_policy_record_epoch: certificate_policy.record_epoch,
-            crl_record_digest: crl.record_digest,
-            crl_record_epoch: crl.record_epoch,
-        },
-    ))
-}
-fn zk_x509_state_error(code: PrivacyZkX509StateFailureCodeV1) -> PrivacyVerificationErrorV1 {
-    PrivacyVerificationErrorV1::ZkX509State(Box::new(PrivacyZkX509StateFailureV1 { code }))
-}
 fn verify_bootle_lantern_presentation_v1(
     statement: &IrohaBootleLanternAnoncredStatementV1,
     proof: &PrivacyProofBytesV1,
@@ -1547,113 +1461,6 @@ fn verify_orchard_actions_v1(
         },
     ))
 }
-fn verify_zk_ams_v1(
-    statement: &IrohaZkAmsStatementV1,
-    proof: &PrivacyProofBytesV1,
-    envelope: &PrivacyRuntimeProofEnvelopeV1,
-    context: &PrivacyVerificationContextV1<'_>,
-) -> Result<VerifiedPrivacyLedgerEffectsV1, PrivacyVerificationErrorV1> {
-    let binding = TranscriptBindingV1 {
-        network_id: context.network_id.as_bytes(),
-        genesis_hash: context.genesis_hash,
-        action_index: context.expected_action_index,
-        statement_digest: *envelope.statement_digest.as_bytes(),
-        parameter_id: *envelope.parameter_id.as_bytes(),
-        parameter_digest: *envelope.parameter_digest.as_bytes(),
-        verifier_digest: *envelope.verifier_digest.as_bytes(),
-        statement_schema_digest: *envelope.statement_schema_digest.as_bytes(),
-        engine_manifest_digest: *envelope.engine_manifest_digest.as_bytes(),
-        generator_digest: zk_ams_generator_digest_v1(),
-    };
-    match &statement.action {
-        PrivacyZkAmsActionV1::BatchAdmission(_) => {
-            verify_zk_ams_batch_admission_v1(statement, &binding, proof.as_bytes())
-                .map(VerifiedPrivacyLedgerEffectsV1::ZkAmsBatchAdmission)
-        }
-        PrivacyZkAmsActionV1::ProvisionAccount(_) => {
-            verify_zk_ams_provision_statement_v1(statement, &binding, proof.as_bytes())
-                .map(VerifiedPrivacyLedgerEffectsV1::ZkAmsProvisionAccount)
-        }
-    }
-    .map_err(|source| {
-        PrivacyVerificationErrorV1::NativeZkAms(Box::new(PrivacyZkAmsVerificationFailureV1 {
-            source,
-        }))
-    })
-}
-fn verify_vega_existing_credential_v1(
-    statement: &VegaExistingCredentialStatementV1,
-    proof: &PrivacyProofBytesV1,
-    context: &PrivacyVerificationContextV1<'_>,
-) -> Result<VerifiedPrivacyLedgerEffectsV1, PrivacyVerificationErrorV1> {
-    let record = context
-        .vega_issuer_record
-        .ok_or_else(|| vega_state_error(PrivacyVegaStateFailureCodeV1::MissingTrustedIssuer))?;
-    validate_vega_authoritative_issuer_binding_v1(statement, record).map_err(vega_state_error)?;
-    let binding = VegaMdlConsensusBindingV1::from_context(&statement.context, context.genesis_hash);
-    verify_mdl_figure9_v1(
-        statement,
-        &binding,
-        context.block_timestamp_ms,
-        proof.as_bytes(),
-    )
-    .map_err(|source| {
-        PrivacyVerificationErrorV1::NativeVega(Box::new(PrivacyVegaVerificationFailureV1 {
-            source,
-        }))
-    })?;
-    Ok(VerifiedPrivacyLedgerEffectsV1::None)
-}
-/// Validate the exact current Vega issuer revision selected by a statement.
-///
-/// This is the production trusted-state boundary shared by ledger admission and the non-shipping
-/// release-evidence harness. It deliberately performs no proof work: malformed, revoked, stale, or
-/// policy-substituted authoritative state must fail before the native verifier is invoked.
-#[doc(hidden)]
-pub fn validate_vega_authoritative_issuer_binding_v1(
-    statement: &VegaExistingCredentialStatementV1,
-    record: &PrivacyVegaIssuerRecordV1,
-) -> Result<(), PrivacyVegaStateFailureCodeV1> {
-    record
-        .validate()
-        .map_err(|_| PrivacyVegaStateFailureCodeV1::InvalidTrustedIssuer)?;
-    CompressedPointV1::from_slice(record.issuer_public_key.as_bytes())
-        .map_err(|_| PrivacyVegaStateFailureCodeV1::InvalidTrustedIssuer)?;
-    if record.lifecycle != PrivacyVegaIssuerRecordLifecycleV1::Active {
-        return Err(PrivacyVegaStateFailureCodeV1::IssuerRevoked);
-    }
-    if statement.issuer_id != record.issuer_id {
-        return Err(PrivacyVegaStateFailureCodeV1::IssuerIdMismatch);
-    }
-    if statement.issuer_record_epoch != record.record_epoch {
-        return Err(PrivacyVegaStateFailureCodeV1::IssuerEpochMismatch);
-    }
-    if statement.issuer_record_digest != record.record_digest {
-        return Err(PrivacyVegaStateFailureCodeV1::IssuerRecordDigestMismatch);
-    }
-    if statement.issuer_public_key != record.issuer_public_key {
-        return Err(PrivacyVegaStateFailureCodeV1::IssuerPublicKeyMismatch);
-    }
-    if statement.document_type != record.document_type {
-        return Err(PrivacyVegaStateFailureCodeV1::DocumentPolicyMismatch);
-    }
-    if statement.namespace != record.namespace {
-        return Err(PrivacyVegaStateFailureCodeV1::NamespacePolicyMismatch);
-    }
-    if statement.digest_algorithm != record.digest_algorithm {
-        return Err(PrivacyVegaStateFailureCodeV1::DigestAlgorithmPolicyMismatch);
-    }
-    if statement.issuer_authentication_algorithm != record.issuer_authentication_algorithm {
-        return Err(PrivacyVegaStateFailureCodeV1::IssuerAuthenticationPolicyMismatch);
-    }
-    if statement.device_authentication_algorithm != record.device_authentication_algorithm {
-        return Err(PrivacyVegaStateFailureCodeV1::DeviceAuthenticationPolicyMismatch);
-    }
-    Ok(())
-}
-fn vega_state_error(code: PrivacyVegaStateFailureCodeV1) -> PrivacyVerificationErrorV1 {
-    PrivacyVerificationErrorV1::VegaState(Box::new(PrivacyVegaStateFailureV1 { code }))
-}
 fn verify_jindo_batched_evaluation_v1(
     statement: &IrohaJindoPolynomialCommitmentStatementV1,
     proof: &PrivacyProofBytesV1,
@@ -1868,9 +1675,6 @@ pub enum PrivacyVerificationErrorV1 {
     /// Typed envelope, canonical profile or resource-policy validation failed.
     #[error(transparent)]
     Envelope(Box<PrivacyEnvelopeFailureV1>),
-    /// The canonical signed-attachment X.509 request or its materialized statement is invalid.
-    #[error(transparent)]
-    AttachedZkX509(Box<iroha_data_model::isi::privacy::PrivacyZkX509RequestErrorV1>),
     /// The selected role has no usable native verification in this source tree.
     ///
     /// This typed refusal carries the role and its concrete limitation. It is
@@ -1886,24 +1690,9 @@ pub enum PrivacyVerificationErrorV1 {
     /// Native Jindo decoding or verification failed.
     #[error(transparent)]
     NativeJindo(Box<PrivacyJindoVerificationFailureV1>),
-    /// Trusted Vega issuer-key/policy state was absent or inconsistent.
-    #[error(transparent)]
-    VegaState(Box<PrivacyVegaStateFailureV1>),
-    /// Native Vega decoding or verification failed.
-    #[error(transparent)]
-    NativeVega(Box<PrivacyVegaVerificationFailureV1>),
     /// Direct native ZK-ACE decoding or verification failed.
     #[error(transparent)]
     NativeZkAce(Box<PrivacyZkAceVerificationFailureV1>),
-    /// Native ZK-AMS decoding or verification failed.
-    #[error(transparent)]
-    NativeZkAms(Box<PrivacyZkAmsVerificationFailureV1>),
-    /// Trusted X.509 governance/root/replay state was absent or inconsistent.
-    #[error(transparent)]
-    ZkX509State(Box<PrivacyZkX509StateFailureV1>),
-    /// Native canonical X5S1 proof decoding or verification failed.
-    #[error(transparent)]
-    NativeZkX509(Box<PrivacyZkX509VerificationFailureV1>),
     /// Trusted persisted Orchard state was absent or inconsistent with the statement.
     #[error(transparent)]
     OrchardState(Box<PrivacyOrchardStateFailureV1>),
@@ -2013,77 +1802,10 @@ pub struct PrivacyVeRangeVerificationFailureV1 {
 pub struct PrivacyJindoVerificationFailureV1 {
     source: JindoErrorV1,
 }
-/// Stable trusted-state failure detected before native Vega proof verification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum PrivacyVegaStateFailureCodeV1 {
-    /// The submit path did not resolve a governed issuer lineage.
-    MissingTrustedIssuer,
-    /// Persisted issuer bytes or P-256 key failed canonical validation.
-    InvalidTrustedIssuer,
-    /// The current issuer lineage is terminal-revoked.
-    IssuerRevoked,
-    /// The statement selected a different stable issuer identity.
-    IssuerIdMismatch,
-    /// The statement selected a stale or future issuer revision.
-    IssuerEpochMismatch,
-    /// The statement substituted the authoritative revision self-digest.
-    IssuerRecordDigestMismatch,
-    /// The statement substituted the authoritative P-256 issuer key.
-    IssuerPublicKeyMismatch,
-    /// The statement selected a different credential document policy.
-    DocumentPolicyMismatch,
-    /// The statement selected a different mDL namespace policy.
-    NamespacePolicyMismatch,
-    /// The statement selected a different digest algorithm policy.
-    DigestAlgorithmPolicyMismatch,
-    /// The statement selected a different issuer-authentication policy.
-    IssuerAuthenticationPolicyMismatch,
-    /// The statement selected a different device-authentication policy.
-    DeviceAuthenticationPolicyMismatch,
-}
-#[derive(Debug, Error, Clone, Copy)]
-#[error("trusted Vega issuer state failed validation: {code:?}")]
-pub struct PrivacyVegaStateFailureV1 {
-    /// Exact stable failure category.
-    pub code: PrivacyVegaStateFailureCodeV1,
-}
-#[derive(Debug, Error, Clone, Copy)]
-#[error("native Vega verification failed: {source}")]
-pub struct PrivacyVegaVerificationFailureV1 {
-    source: VegaMdlError,
-}
 #[derive(Debug, Error)]
 #[error("native ZK-ACE verification failed: {source}")]
 pub struct PrivacyZkAceVerificationFailureV1 {
     source: ZkAceNativeErrorV1,
-}
-#[derive(Debug, Error, Clone, Copy)]
-#[error("native ZK-AMS verification failed: {source}")]
-pub struct PrivacyZkAmsVerificationFailureV1 {
-    source: ZkAmsErrorV1,
-}
-/// Stable trusted-state failure detected before native X.509 proof verification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum PrivacyZkX509StateFailureCodeV1 {
-    /// The submit path did not supply the fully joined authoritative snapshot.
-    MissingTrustedState,
-    /// Statement revisions, roots, predicates, or trusted time differ from state.
-    AuthoritativeStateMismatch,
-    /// The exact policy-scoped certificate nullifier was already consumed.
-    DuplicateCertificateNullifier,
-}
-#[derive(Debug, Error, Clone, Copy)]
-#[error("trusted X.509 state failed validation: {code:?}")]
-pub struct PrivacyZkX509StateFailureV1 {
-    /// Exact stable failure category.
-    pub code: PrivacyZkX509StateFailureCodeV1,
-}
-#[derive(Debug, Error)]
-#[error("native X.509 verification failed: {source}")]
-pub struct PrivacyZkX509VerificationFailureV1 {
-    source: ZkX509EngineErrorV1,
 }
 /// Stable trusted-state failure detected before or after native Orchard proof verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2341,10 +2063,7 @@ pub struct PrivacyBootleLanternVerificationFailureV1 {
 pub struct PrivacyCanonicalEncodingFailureV1;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
-pub use test_fixtures::{
-    FcmpRuntimeFixtureForTest, ZkAmsRuntimeFixtureForTest, fcmp_runtime_fixture_for_test,
-    zk_ams_runtime_fixture_for_test,
-};
+pub use test_fixtures::{FcmpRuntimeFixtureForTest, fcmp_runtime_fixture_for_test};
 #[cfg(test)]
 mod tests {
     type FcmpStatementMutation = (&'static str, fn(&mut MoneroFcmpPlusPlusStatementV1));
@@ -2640,9 +2359,7 @@ mod tests {
                 pgc_state: None,
                 orchard_state: None,
                 proof_managed_state: None,
-                zk_x509_state: None,
                 bootle_lantern_policy: None,
-                vega_issuer_record: None,
             }
         }
     }
@@ -2820,9 +2537,7 @@ mod tests {
                 pgc_state: None,
                 orchard_state: None,
                 proof_managed_state: None,
-                zk_x509_state: None,
                 bootle_lantern_policy: Some(&self.policy),
-                vega_issuer_record: None,
             }
         }
     }
@@ -2975,9 +2690,7 @@ mod tests {
                 pgc_state: None,
                 orchard_state: Some(&self.snapshot),
                 proof_managed_state: None,
-                zk_x509_state: None,
                 bootle_lantern_policy: None,
-                vega_issuer_record: None,
             }
         }
     }
@@ -3123,9 +2836,7 @@ mod tests {
                 pgc_state: None,
                 orchard_state: Some(&self.snapshot),
                 proof_managed_state: None,
-                zk_x509_state: None,
                 bootle_lantern_policy: None,
-                vega_issuer_record: None,
             }
         }
     }
@@ -3486,9 +3197,7 @@ mod tests {
                 pgc_state: Some(self.pgc_state(&self.accounts)),
                 orchard_state: None,
                 proof_managed_state: None,
-                zk_x509_state: None,
                 bootle_lantern_policy: None,
-                vega_issuer_record: None,
             }
         }
         fn pgc_state<'a>(
@@ -3529,9 +3238,7 @@ mod tests {
             pgc_state: None,
             orchard_state: None,
             proof_managed_state: None,
-            zk_x509_state: None,
             bootle_lantern_policy: None,
-            vega_issuer_record: None,
         }
     }
     fn verange_statement_mut(
@@ -3596,110 +3303,6 @@ mod tests {
                 }
             )
         );
-    }
-    #[test]
-    #[ignore = "release gate: generates and verifies a full masked ZK-AMS batch proof"]
-    fn zk_ams_production_dispatch_covers_batch_and_successor_provisioning() {
-        let fixture = zk_ams_runtime_fixture_for_test();
-        let context = |expected_action_index| PrivacyVerificationContextV1 {
-            profile: &fixture.profile,
-            protocol_limits: &fixture.profile.protocol_limits,
-            consensus_limits: &TEST_CONSENSUS_LIMITS,
-            network_id: &fixture.network_id,
-            genesis_hash: fixture.genesis_hash,
-            current_height: fixture.current_height,
-            expected_action_index,
-            block_timestamp_ms: fixture.block_timestamp_ms,
-            pgc_state: None,
-            orchard_state: None,
-            proof_managed_state: None,
-            zk_x509_state: None,
-            bootle_lantern_policy: None,
-            vega_issuer_record: None,
-        };
-        let batch_effects = verify_privacy_envelope_v1(&fixture.batch_envelope, &context(0))
-            .expect("native ZK-AMS batch dispatch");
-        let PrivacyRuntimeStatementV1::IrohaZkAmsV1(batch_statement) =
-            &fixture.batch_envelope.statement
-        else {
-            unreachable!("ZK-AMS batch fixture")
-        };
-        let PrivacyZkAmsActionV1::BatchAdmission(batch) = &batch_statement.action else {
-            unreachable!("ZK-AMS batch action")
-        };
-        let VerifiedPrivacyLedgerEffectsV1::ZkAmsBatchAdmission(effect) = batch_effects.ledger()
-        else {
-            panic!("ZK-AMS batch dispatch returned the wrong ledger effect")
-        };
-        assert_eq!(effect.current_root, batch.account_registry_root);
-        assert_eq!(effect.current_epoch, batch.account_registry_root_epoch);
-        assert_eq!(effect.next_root, batch.next_account_registry_root);
-        assert_eq!(effect.next_epoch, batch.next_account_registry_root_epoch);
-        assert_eq!(effect.anchors, batch.anchors);
-        assert_eq!(
-            effect.registry_record_digest,
-            batch_statement.registry_record_digest
-        );
-        let provision_effects =
-            verify_privacy_envelope_v1(&fixture.provision_envelope, &context(0))
-                .expect("native ZK-AMS provision dispatch");
-        let PrivacyRuntimeStatementV1::IrohaZkAmsV1(provision_statement) =
-            &fixture.provision_envelope.statement
-        else {
-            unreachable!("ZK-AMS provision fixture")
-        };
-        let PrivacyZkAmsActionV1::ProvisionAccount(provision) = &provision_statement.action else {
-            unreachable!("ZK-AMS provision action")
-        };
-        let VerifiedPrivacyLedgerEffectsV1::ZkAmsProvisionAccount(effect) =
-            provision_effects.ledger()
-        else {
-            panic!("ZK-AMS provision dispatch returned the wrong ledger effect")
-        };
-        assert_eq!(effect.current_root, batch.next_account_registry_root);
-        assert_eq!(effect.current_epoch, batch.next_account_registry_root_epoch);
-        assert_eq!(effect.ring, provision.admitted_seed_key_ring);
-        assert_eq!(effect.account_id, provision.account_id);
-        assert_eq!(effect.key_image, provision.key_image);
-        assert_eq!(
-            effect.registry_record_digest,
-            provision_statement.registry_record_digest
-        );
-        let mut corrupt_batch = fixture.batch_envelope.clone();
-        let PrivacyRuntimeProofV1::IrohaZkAmsV1(proof) = &mut corrupt_batch.proof else {
-            unreachable!("ZK-AMS batch proof")
-        };
-        let proof = proof.bytes_mut();
-        let middle = proof.bytes.len() / 2;
-        proof.bytes[middle] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&corrupt_batch, &context(0)),
-            Err(PrivacyVerificationErrorV1::NativeZkAms(_))
-        ));
-        let mut rebound = fixture.provision_envelope.clone();
-        let PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement) = &mut rebound.statement else {
-            unreachable!("ZK-AMS provision fixture")
-        };
-        let PrivacyZkAmsActionV1::ProvisionAccount(provision) = &mut statement.action else {
-            unreachable!("ZK-AMS provision action")
-        };
-        let mut changed_root = *provision.account_registry_root.as_bytes();
-        changed_root[0] ^= 1;
-        provision.account_registry_root = PrivacyRootV1::new(changed_root);
-        rebound.statement_digest = rebound
-            .statement
-            .digest()
-            .expect("mutated ZK-AMS statement remains canonical");
-        assert!(matches!(
-            verify_privacy_envelope_v1(&rebound, &context(0)),
-            Err(PrivacyVerificationErrorV1::NativeZkAms(_))
-        ));
-        let mut wrong_action_proof = fixture.batch_envelope.clone();
-        wrong_action_proof.proof = fixture.provision_envelope.proof.clone();
-        assert!(matches!(
-            verify_privacy_envelope_v1(&wrong_action_proof, &context(0)),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
     }
     #[test]
     fn verified_verange_effects_are_exact_and_non_mutating() {
@@ -3874,9 +3477,6 @@ mod tests {
             VerifiedPrivacyLedgerEffectsV1::None => panic!("missing PGC ledger effect"),
             VerifiedPrivacyLedgerEffectsV1::OrchardActions(_)
             | VerifiedPrivacyLedgerEffectsV1::ProofManagedPool(_)
-            | VerifiedPrivacyLedgerEffectsV1::ZkX509Certificate(_)
-            | VerifiedPrivacyLedgerEffectsV1::ZkAmsBatchAdmission(_)
-            | VerifiedPrivacyLedgerEffectsV1::ZkAmsProvisionAccount(_)
             | VerifiedPrivacyLedgerEffectsV1::ZkAceAuthorization(_) => {
                 panic!("unexpected non-PGC ledger effect")
             }
@@ -4123,9 +3723,6 @@ mod tests {
             VerifiedPrivacyLedgerEffectsV1::None
             | VerifiedPrivacyLedgerEffectsV1::AnonymousPgcPayment(_)
             | VerifiedPrivacyLedgerEffectsV1::ProofManagedPool(_)
-            | VerifiedPrivacyLedgerEffectsV1::ZkX509Certificate(_)
-            | VerifiedPrivacyLedgerEffectsV1::ZkAmsBatchAdmission(_)
-            | VerifiedPrivacyLedgerEffectsV1::ZkAmsProvisionAccount(_)
             | VerifiedPrivacyLedgerEffectsV1::ZkAceAuthorization(_) => {
                 panic!("missing Orchard ledger effect")
             }
@@ -5121,9 +4718,7 @@ mod tests {
             pgc_state: None,
             orchard_state: None,
             proof_managed_state: Some(&fixture.snapshot),
-            zk_x509_state: None,
             bootle_lantern_policy: None,
-            vega_issuer_record: None,
         };
         // A valid PQA1 wrapper around non-PQS1 bytes reaches and is rejected
         // by the inner native STARK verifier.
@@ -6427,28 +6022,15 @@ mod tests {
 #[doc(hidden)]
 pub mod test_fixtures {
     use super::*;
-    use crate::privacy_engines::{
-        fcmp_plus_plus::{
-            FcmpInputRerandomizationV1, FcmpProverInputV1, FcmpWalletNoteV1,
-            build_fcmp_frontier_v1, encrypt_fcmp_wallet_note_v1, fcmp_recipient_public_key_v1,
-            fcmp_test_spendable_output_v1, prove_fcmp_plus_plus_v1,
-        },
-        zk_ams::{
-            ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1, ZK_AMS_MIN_RING_SIZE_V1,
-            ZkAmsBatchCredentialWitnessV1, ZkAmsSeedSecretV1, prove_zk_ams_batch_admission_v1,
-            sign_zk_ams_provision_statement_v1, zk_ams_generator_digest_v1, zk_ams_key_image_v1,
-            zk_ams_registry_transition_root_v1, zk_ams_seed_public_key_v1,
-        },
+    use crate::privacy_engines::fcmp_plus_plus::{
+        FcmpInputRerandomizationV1, FcmpProverInputV1, FcmpWalletNoteV1, build_fcmp_frontier_v1,
+        encrypt_fcmp_wallet_note_v1, fcmp_recipient_public_key_v1, fcmp_test_spendable_output_v1,
+        prove_fcmp_plus_plus_v1,
     };
     use crate::privacy_profiles::compiled_privacy_profile_v1;
-    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+    use iroha_crypto::{Hash, HashOf};
     use iroha_data_model::{NetworkId, asset::AssetDefinitionId, block::BlockHeader, privacy::*};
     use iroha_model_base::{domain::DomainId, name::Name};
-    use iroha_zkp_halo2::vega::ZkAmsMaskedProverConfigV1;
-    use p256::ecdsa::{
-        Signature as P256Signature, SigningKey as P256SigningKey,
-        signature::hazmat::PrehashSigner as _,
-    };
     use sha2::{Digest, Sha256};
     use std::{str::FromStr as _, sync::OnceLock};
     const TEST_CONSENSUS_LIMITS: PrivacyConsensusLimitsV1 =
@@ -6681,9 +6263,7 @@ pub mod test_fixtures {
                 pgc_state: None,
                 orchard_state: None,
                 proof_managed_state: Some(&snapshot),
-                zk_x509_state: None,
                 bootle_lantern_policy: None,
-                vega_issuer_record: None,
             };
             let runtime_context = fcmp_runtime_context_hash_v1(&envelope, &verification_context);
             let output_openings = output_notes
@@ -6728,9 +6308,7 @@ pub mod test_fixtures {
                 pgc_state: None,
                 orchard_state: None,
                 proof_managed_state: snapshot,
-                zk_x509_state: None,
                 bootle_lantern_policy: None,
-                vega_issuer_record: None,
             }
         }
     }
@@ -6763,338 +6341,4 @@ pub mod test_fixtures {
             block_timestamp_ms: 1_800_000_000_000,
         }
     }
-    #[doc(hidden)]
-    pub struct ZkAmsRuntimeFixtureForTest {
-        pub batch_envelope: PrivacyRuntimeProofEnvelopeV1,
-        pub provision_envelope: PrivacyRuntimeProofEnvelopeV1,
-        pub profile: PrivacyCompiledProfileSnapshotV1,
-        pub network_id: NetworkId,
-        pub genesis_hash: [u8; 32],
-        pub current_height: u64,
-        pub block_timestamp_ms: u64,
-        pub bootstrap: PrivacyZkAmsRegistryBootstrapV1,
-        pub prestate_anchors: Vec<PrivacyZkAmsAdmissionAnchorV1>,
-        pub prestate_statement_digest: PrivacyStatementDigestV1,
-        pub current_root: PrivacyRootV1,
-        pub current_epoch: u64,
-    }
-    #[doc(hidden)]
-    pub fn zk_ams_runtime_fixture_for_test() -> ZkAmsRuntimeFixtureForTest {
-        static FIXTURE: OnceLock<ZkAmsRuntimeFixtureForTest> = OnceLock::new();
-        let fixture = FIXTURE.get_or_init(|| {
-            let compiled = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1)
-                .expect("compiled ZK-AMS profile");
-            let profile = compiled.snapshot();
-            let network_id = network_id(0xA7);
-            let genesis_hash = [0xA7; 32];
-            let issuer_signing_key = P256SigningKey::from_bytes((&[7_u8; 32]).into())
-                .expect("ZK-AMS issuer signing key");
-            let issuer_public_key = {
-                let encoded = issuer_signing_key.verifying_key().to_sec1_point(true);
-                PrivacyP256PointV1::new(
-                    encoded
-                        .as_bytes()
-                        .try_into()
-                        .expect("compressed P-256 issuer key"),
-                )
-            };
-            let bootstrap = PrivacyZkAmsRegistryBootstrapV1 {
-                issuer_id: PrivacyIssuerIdV1::new([0x31; 32]),
-                registry_id: PrivacyZkAmsRegistryIdV1::new([0x33; 32]),
-                policy_id: PrivacyPolicyIdV1::new([0x35; 32]),
-                issuer_public_key,
-                policy_digest: PrivacyPolicyDigestV1::new([0x36; 32]),
-                initial_registry_root: PrivacyRootV1::new([0x37; 32]),
-                initial_registry_epoch: ZK_AMS_REGISTRY_BOOTSTRAP_INITIAL_EPOCH_V1,
-            };
-            bootstrap.validate().expect("canonical ZK-AMS bootstrap");
-            let mut ring = (1..=ZK_AMS_MIN_RING_SIZE_V1)
-                .map(|index| {
-                    let mut bytes = [0_u8; 32];
-                    bytes[0] = u8::try_from(index).expect("bounded ZK-AMS ring index");
-                    let secret = ZkAmsSeedSecretV1::from_bytes(bytes).expect("ZK-AMS seed secret");
-                    (zk_ams_seed_public_key_v1(&secret), secret)
-                })
-                .collect::<Vec<_>>();
-            ring.sort_by_key(|(public, _)| *public);
-            let credentials = ring
-                .iter()
-                .enumerate()
-                .map(|(index, (public, _))| {
-                    let index = u8::try_from(index).expect("bounded ZK-AMS credential index");
-                    PrivacyZkAmsPersonhoodCredentialV1 {
-                        version: ZK_AMS_PHC_VERSION_V1,
-                        issuer_id: bootstrap.issuer_id,
-                        policy_id: bootstrap.policy_id,
-                        subject_commitment: PrivacyZkAmsSubjectCommitmentV1::new(
-                            [0x41_u8.checked_add(index).expect("bounded subject byte"); 32],
-                        ),
-                        seed_public_key: PrivacyZkAmsSeedPublicKeyV1::new(*public),
-                        credential_nonce: PrivacyZkAmsCredentialNonceV1::new(
-                            [0x51_u8.checked_add(index).expect("bounded nonce byte"); 32],
-                        ),
-                    }
-                })
-                .collect::<Vec<_>>();
-            let anchors = credentials
-                .iter()
-                .map(|credential| PrivacyZkAmsAdmissionAnchorV1 {
-                    phc_hash: credential.digest(),
-                    seed_public_key: credential.seed_public_key,
-                })
-                .collect::<Vec<_>>();
-            let batch_start = anchors
-                .len()
-                .checked_sub(ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1)
-                .expect("minimum ZK-AMS ring exceeds one admission batch");
-            let prestate_anchors = anchors[..batch_start].to_vec();
-            let batch_anchors = anchors[batch_start..].to_vec();
-            let current_epoch = bootstrap
-                .initial_registry_epoch
-                .checked_add(1)
-                .expect("ZK-AMS prestate epoch");
-            let prestate_batch_size =
-                u32::try_from(prestate_anchors.len()).expect("prestate batch size");
-            let current_root = prestate_anchors.iter().copied().enumerate().fold(
-                bootstrap.initial_registry_root,
-                |prior_root, (index, anchor)| {
-                    zk_ams_registry_transition_root_v1(
-                        bootstrap.registry_id,
-                        prior_root,
-                        bootstrap.initial_registry_epoch,
-                        current_epoch,
-                        prestate_batch_size,
-                        u32::try_from(index).expect("prestate anchor index"),
-                        anchor,
-                    )
-                },
-            );
-            let prestate_statement_digest = PrivacyStatementDigestV1::new([0xE1; 32]);
-            let batch_next_epoch = current_epoch.checked_add(1).expect("batch successor epoch");
-            let batch_size = u32::try_from(batch_anchors.len()).expect("batch anchor count");
-            let batch_next_root = batch_anchors.iter().copied().enumerate().fold(
-                current_root,
-                |prior_root, (index, anchor)| {
-                    zk_ams_registry_transition_root_v1(
-                        bootstrap.registry_id,
-                        prior_root,
-                        current_epoch,
-                        batch_next_epoch,
-                        batch_size,
-                        u32::try_from(index).expect("batch anchor index"),
-                        anchor,
-                    )
-                },
-            );
-            let statement_context = |transaction_intent_byte: u8| PrivacyStatementContextV1 {
-                network_id,
-                action_index: 0,
-                transaction_intent_digest: PrivacyTransactionIntentDigestV1::new(
-                    [transaction_intent_byte; 32],
-                ),
-                parameter_id: compiled.parameter_id,
-                parameter_digest: compiled.parameter_digest,
-                verifier_digest: compiled.verifier_digest,
-                statement_schema_digest: compiled.statement_schema_digest,
-                engine_manifest_digest: compiled.engine_manifest_digest,
-            };
-            let batch_statement = IrohaZkAmsStatementV1 {
-                context: statement_context(0x21),
-                issuer_id: bootstrap.issuer_id,
-                issuer_public_key: bootstrap.issuer_public_key,
-                issuer_policy_record_digest: bootstrap.issuer_policy_record_digest(),
-                registry_id: bootstrap.registry_id,
-                registry_record_digest: zk_ams_registry_record_digest_v1(
-                    bootstrap.issuer_id,
-                    bootstrap.registry_id,
-                    bootstrap.policy_id,
-                    bootstrap.issuer_policy_record_digest(),
-                    bootstrap.policy_digest,
-                    current_root,
-                    current_epoch,
-                ),
-                policy_id: bootstrap.policy_id,
-                policy_digest: bootstrap.policy_digest,
-                action: PrivacyZkAmsActionV1::BatchAdmission(PrivacyZkAmsBatchAdmissionV1 {
-                    account_registry_root: current_root,
-                    account_registry_root_epoch: current_epoch,
-                    next_account_registry_root: batch_next_root,
-                    next_account_registry_root_epoch: batch_next_epoch,
-                    anchors: batch_anchors.clone(),
-                }),
-            };
-            let batch_typed_statement =
-                PrivacyRuntimeStatementV1::IrohaZkAmsV1(batch_statement.clone());
-            let batch_statement_digest = batch_typed_statement
-                .digest()
-                .expect("ZK-AMS batch statement digest");
-            let batch_binding = TranscriptBindingV1 {
-                network_id: network_id.as_bytes(),
-                genesis_hash,
-                action_index: 0,
-                statement_digest: *batch_statement_digest.as_bytes(),
-                parameter_id: *compiled.parameter_id.as_bytes(),
-                parameter_digest: *compiled.parameter_digest.as_bytes(),
-                verifier_digest: *compiled.verifier_digest.as_bytes(),
-                statement_schema_digest: *compiled.statement_schema_digest.as_bytes(),
-                engine_manifest_digest: *compiled.engine_manifest_digest.as_bytes(),
-                generator_digest: zk_ams_generator_digest_v1(),
-            };
-            let signatures = credentials[batch_start..]
-                .iter()
-                .map(|credential| {
-                    let signature: P256Signature = issuer_signing_key
-                        .sign_prehash(credential.digest().as_bytes())
-                        .expect("ZK-AMS issuer signature");
-                    let signature = signature.normalize_s();
-                    <[u8; 64]>::from(signature.to_bytes())
-                })
-                .collect::<Vec<_>>();
-            let batch_witnesses = credentials[batch_start..]
-                .iter()
-                .zip(&signatures)
-                .zip(&ring[batch_start..])
-                .map(|((credential, signature), (_, secret))| {
-                    ZkAmsBatchCredentialWitnessV1::new(credential, signature, secret)
-                })
-                .collect::<Vec<_>>();
-            let batch_proof = prove_zk_ams_batch_admission_v1(
-                &batch_statement,
-                &batch_binding,
-                &batch_witnesses,
-                ZkAmsMaskedProverConfigV1::new(1).expect("ZK-AMS prover config"),
-                &mut KatRng::new([0xB6; 32]),
-            )
-            .expect("native ZK-AMS batch proof");
-            let batch_envelope = PrivacyRuntimeProofEnvelopeV1 {
-                wire_magic: iroha_data_model::privacy::PrivacyProofWireMagicV1::default(),
-                catalog_commitment:
-                    iroha_data_model::privacy::PrivacyExact12CatalogCommitmentV1::default(),
-                protocol_id: compiled.protocol_id,
-                proof_system_id: compiled.proof_system_id,
-                engine_id: compiled.engine_id,
-                parameter_id: compiled.parameter_id,
-                parameter_digest: compiled.parameter_digest,
-                verifier_digest: compiled.verifier_digest,
-                statement_schema_digest: compiled.statement_schema_digest,
-                engine_manifest_digest: compiled.engine_manifest_digest,
-                statement_digest: batch_statement_digest,
-                statement: batch_typed_statement,
-                proof: PrivacyRuntimeProofV1::IrohaZkAmsV1(
-                    IrohaZkAmsProofV1::MaskedRelaxedSpartanBatchAdmission(
-                        PrivacyProofBytesV1::new(batch_proof),
-                    ),
-                ),
-            };
-            let signer_index = 5;
-            let signer_secret = &ring[signer_index].1;
-            let key_image = zk_ams_key_image_v1(signer_secret).expect("ZK-AMS key image");
-            let account_key = KeyPair::try_from_seed(vec![0x40; 32], Algorithm::Ed25519)
-                .expect("ZK-AMS provisioned account");
-            let provision_statement = IrohaZkAmsStatementV1 {
-                context: statement_context(0x22),
-                issuer_id: bootstrap.issuer_id,
-                issuer_public_key: bootstrap.issuer_public_key,
-                issuer_policy_record_digest: bootstrap.issuer_policy_record_digest(),
-                registry_id: bootstrap.registry_id,
-                registry_record_digest: zk_ams_registry_record_digest_v1(
-                    bootstrap.issuer_id,
-                    bootstrap.registry_id,
-                    bootstrap.policy_id,
-                    bootstrap.issuer_policy_record_digest(),
-                    bootstrap.policy_digest,
-                    batch_next_root,
-                    batch_next_epoch,
-                ),
-                policy_id: bootstrap.policy_id,
-                policy_digest: bootstrap.policy_digest,
-                action: PrivacyZkAmsActionV1::ProvisionAccount(PrivacyZkAmsProvisionAccountV1 {
-                    account_registry_root: batch_next_root,
-                    account_registry_root_epoch: batch_next_epoch,
-                    admitted_seed_key_ring: ring
-                        .iter()
-                        .map(|(public, _)| PrivacyZkAmsSeedPublicKeyV1::new(*public))
-                        .collect(),
-                    account_id: AccountId::new(account_key.public_key().clone()),
-                    key_image: PrivacyZkAmsKeyImageV1::new(key_image),
-                }),
-            };
-            let provision_typed_statement =
-                PrivacyRuntimeStatementV1::IrohaZkAmsV1(provision_statement.clone());
-            let provision_statement_digest = provision_typed_statement
-                .digest()
-                .expect("ZK-AMS provision statement digest");
-            let provision_binding = TranscriptBindingV1 {
-                network_id: network_id.as_bytes(),
-                genesis_hash,
-                action_index: 0,
-                statement_digest: *provision_statement_digest.as_bytes(),
-                parameter_id: *compiled.parameter_id.as_bytes(),
-                parameter_digest: *compiled.parameter_digest.as_bytes(),
-                verifier_digest: *compiled.verifier_digest.as_bytes(),
-                statement_schema_digest: *compiled.statement_schema_digest.as_bytes(),
-                engine_manifest_digest: *compiled.engine_manifest_digest.as_bytes(),
-                generator_digest: zk_ams_generator_digest_v1(),
-            };
-            let provision_proof = sign_zk_ams_provision_statement_v1(
-                &provision_statement,
-                &provision_binding,
-                signer_index,
-                signer_secret,
-                &mut KatRng::new([0xC6; 32]),
-            )
-            .expect("native ZK-AMS provisioning proof");
-            let provision_envelope = PrivacyRuntimeProofEnvelopeV1 {
-                wire_magic: iroha_data_model::privacy::PrivacyProofWireMagicV1::default(),
-                catalog_commitment:
-                    iroha_data_model::privacy::PrivacyExact12CatalogCommitmentV1::default(),
-                protocol_id: compiled.protocol_id,
-                proof_system_id: compiled.proof_system_id,
-                engine_id: compiled.engine_id,
-                parameter_id: compiled.parameter_id,
-                parameter_digest: compiled.parameter_digest,
-                verifier_digest: compiled.verifier_digest,
-                statement_schema_digest: compiled.statement_schema_digest,
-                engine_manifest_digest: compiled.engine_manifest_digest,
-                statement_digest: provision_statement_digest,
-                statement: provision_typed_statement,
-                proof: PrivacyRuntimeProofV1::IrohaZkAmsV1(
-                    IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(PrivacyProofBytesV1::new(
-                        provision_proof,
-                    )),
-                ),
-            };
-            ZkAmsRuntimeFixtureForTest {
-                batch_envelope,
-                provision_envelope,
-                profile,
-                network_id,
-                genesis_hash,
-                current_height: 10,
-                block_timestamp_ms: 1_800_000_000_000,
-                bootstrap,
-                prestate_anchors,
-                prestate_statement_digest,
-                current_root,
-                current_epoch,
-            }
-        });
-        ZkAmsRuntimeFixtureForTest {
-            batch_envelope: fixture.batch_envelope.clone(),
-            provision_envelope: fixture.provision_envelope.clone(),
-            profile: fixture.profile,
-            network_id: fixture.network_id,
-            genesis_hash: fixture.genesis_hash,
-            current_height: fixture.current_height,
-            block_timestamp_ms: fixture.block_timestamp_ms,
-            bootstrap: fixture.bootstrap,
-            prestate_anchors: fixture.prestate_anchors.clone(),
-            prestate_statement_digest: fixture.prestate_statement_digest,
-            current_root: fixture.current_root,
-            current_epoch: fixture.current_epoch,
-        }
-    }
 }
-
-mod x509_attachment;
-pub use x509_attachment::verify_privacy_zk_x509_attached_v1;

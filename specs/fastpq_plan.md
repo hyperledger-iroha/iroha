@@ -127,7 +127,7 @@ below.
 | Release owners | Bind all results to the release candidate. | Exact source/lockfile/toolchain, native artifacts, SDK/CLI consumers, signed provenance and scoped validation. Preserve failed and unexecuted checks separately. |
 
 The [ZK completion goals](zk_first_release_goals.md) coordinate these outcomes
-with wallet, Vega and X509 remediation. Unsupported semantics remain rejected;
+with wallet remediation. Unsupported semantics remain rejected;
 resource ceilings and statement coverage are not reduced to obtain a pass.
 
 ## Current proof evidence

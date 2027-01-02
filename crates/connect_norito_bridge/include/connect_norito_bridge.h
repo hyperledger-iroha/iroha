@@ -710,58 +710,6 @@ int32_t iroha_privacy_validate_exact12_fixture_bundle_v1(
 
 void iroha_privacy_free_buffer(uint8_t* ptr);
 
-// ---------------- X.509 public ownership-signing preparation ----------------
-// Input is canonical Norito PrivacyStatementV1 with the X.509 variant, <=262144 bytes.
-// Success returns the exact public message and its 32-byte SHA-256 digest. Message
-// signers hash the message once; prehash signers use the digest. Normalize the
-// resulting P-256 signature to low-s fixed 64-byte r || s for witness construction.
-// No subject key enters this API. This does not authenticate State, prove, pair
-// a host, submit a transaction, or establish network readiness.
-// Free BOTH output buffers with iroha_privacy_free_buffer. Every failure sets
-// both outputs to null/zero. Output destinations must be writable and disjoint.
-// Status: 0 success; -1 null pointer; -2 empty; -3 oversized; -4 noncanonical,
-// malformed or wrong-schema frame; -5 wrong protocol; -6 preparation failure;
-// -10 allocation failure; -100 internal failure.
-#define IROHA_ZK_X509_SIGNING_STATEMENT_MAX_BYTES_V1 262144UL
-int32_t connect_norito_zk_x509_prepare_ownership_signing_v1(
-    const uint8_t* statement_ptr,
-    unsigned long statement_len,
-    uint8_t** out_message,
-    unsigned long* out_message_len,
-    uint8_t** out_digest,
-    unsigned long* out_digest_len);
-
-
-// ---------------- Opaque direct X509 transaction owner ----------------
-// Revision 1 in ABI 31. Manifest, empty ordinary TransactionPayload and dedicated
-// SubmitPrivacyZkX509CertificateV1 are canonical Norito frames; network is 32 bytes.
-// Caller must authenticate manifest origin separately (for example sealed HTTPS
-// admission). Native code enforces current selected local profile, exact network,
-// governed context, original authority and one Proof/ActionProof occurrence.
-// The handle never repeats. Close prevents new calls; accepted calls retain ownership.
-// Projections: 0 ordered-intent digest, 1 action digest, 2 canonical ActionStatementV1,
-// 3 canonical tagged PrivacyStatementV1. They cannot replace retained source.
-// Sign takes only handle, 32-byte Ed25519 seed and raw credential-proof container.
-// Output is canonical versioned SignedTransaction. Free every output with
-// iroha_privacy_free_buffer. Errors clear writable outputs; pointers must be valid
-// for their lengths and output destinations must be writable and disjoint.
-// Status: 0 success; -1 invalid input; -2 invalid/stale handle; -3 resource;
-// -4 canonical archive; -5 network; -6 authority; -7 original source; -8 policy;
-// -9 proof container; -11 local tuple; -20 engine unavailable; -21 initialization;
-// -22 conflicting schema id; -23 missing schema reference;
-// -24 JointSecurityReductionIncomplete; -100 internal error.
-int32_t connect_norito_zk_x509_transaction_prepare_v1(
-    const uint8_t* network, unsigned long network_len,
-    const uint8_t* manifest, unsigned long manifest_len,
-    const uint8_t* payload, unsigned long payload_len,
-    const uint8_t* request, unsigned long request_len, uint64_t* out_handle);
-int32_t connect_norito_zk_x509_transaction_projection_v1(uint64_t handle, uint32_t kind,
-    uint8_t** out, unsigned long* out_len);
-int32_t connect_norito_zk_x509_transaction_sign_v1(uint64_t handle,
-    const uint8_t* seed, unsigned long seed_len, const uint8_t* proof, unsigned long proof_len,
-    uint8_t** out, unsigned long* out_len);
-int32_t connect_norito_zk_x509_transaction_close_v1(uint64_t handle);
-
 // ---------------- Envelope helpers ----------------
 int32_t connect_norito_encode_envelope_sign_request_tx(
     uint64_t seq,

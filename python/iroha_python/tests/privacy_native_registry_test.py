@@ -93,8 +93,10 @@ def test_python_native_action_registry_covers_all_exact_twelve_protocols() -> No
     for protocol_id in PRIVACY_PROTOCOL_IDS_V1:
         assert f'"{protocol_id}"' in source
     assert 'operation_schema: "zk_x509_identity_presentation_v1"' in source
-    assert "PrivacyNativeActionRequestV1::ZkX509" not in source
-    owner = (ROOT / "python/iroha_python/iroha_python_rs/src/privacy_x509_transaction.rs").read_text()
-    assert "struct PyPrivacyX509PreparedTransactionV1" in owner
-    assert "SubmitPrivacyZkX509CertificateV1" in owner
-    assert "SignedAttachmentPlanV1" in owner
+    for unavailable in ("ZkAms", "Vega", "ZkX509"):
+        assert f"PrivacyNativeActionRequestV1::{unavailable}" not in source
+    inspection = (
+        ROOT / "python/iroha_python/iroha_python_rs/src/privacy_x509_inspection.rs"
+    ).read_text(encoding="utf-8")
+    assert "SubmitPrivacyZkX509CertificateV1" in inspection
+    assert "validate_signed_attachments_v1" in inspection

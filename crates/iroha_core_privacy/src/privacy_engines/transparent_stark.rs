@@ -3,7 +3,7 @@
 //! This module contains only proof-system substrate: canonical Goldilocks base and
 //! quartic-extension arithmetic, FFT/coset evaluation, zero-knowledge trace masking, framed
 //! Fiat–Shamir, SHA3-384 byte Merkle commitments, binary FRI folding, grinding, and exact byte
-//! readers/writers. Protocol relations and AIR constraints do not belong here. ZK-ACE, zk-X509,
+//! readers/writers. Protocol relations and AIR constraints do not belong here. ZK-ACE,
 //! private IVM, and PQ actions can therefore share one audited implementation without sharing or
 //! weakening relations.
 //!
@@ -11,11 +11,10 @@
 //! does not establish knowledge of the witness-bearing row. Callers of this substrate must commit
 //! and query every masked witness column, bind composition quotients to those same openings, and
 //! perform the complete FRI terminal-degree check.
+pub use super::privacy_outer_hash::PrivacyOuterDigestV1;
 use super::privacy_outer_hash::PrivacyOuterLastFieldStreamErrorV1;
 #[cfg(test)]
 use super::privacy_outer_hash::PrivacyOuterLastFieldStreamV1;
-use super::privacy_outer_hash::PrivacyOuterProofScopeV1;
-pub use super::privacy_outer_hash::{PrivacyOuterDigestV1, PrivacyOuterProofFamilyV1};
 use super::privacy_outer_hash::{
     PrivacyOuterDomainPrefixV1, PrivacyOuterDomainV1, PrivacyOuterFrameV1,
 };
@@ -69,24 +68,11 @@ const GOLDILOCKS_FP4_NONRESIDUE_V1: GoldilocksFieldV1 = GoldilocksFieldV1(GOLDIL
 pub struct TransparentStarkDigestContextV1 {
     protocol: PrivacyRuntimeProtocolIdV1,
     profile: &'static [u8],
-    proof_scope: Option<PrivacyOuterProofScopeV1>,
 }
 impl TransparentStarkDigestContextV1 {
     /// Construct a typed context for one final protocol/profile pair.
     pub(crate) const fn new(protocol: PrivacyRuntimeProtocolIdV1, profile: &'static [u8]) -> Self {
-        Self {
-            protocol,
-            profile,
-            proof_scope: None,
-        }
-    }
-    /// Required typed context for a dynamic X509 proof operation.
-    pub(crate) const fn x509_scoped_v1(nonce: [u8; 32], family: PrivacyOuterProofFamilyV1) -> Self {
-        Self {
-            protocol: PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1,
-            profile: b"iroha-zk-x509-stark-p256-release-profile-v1",
-            proof_scope: Some(PrivacyOuterProofScopeV1 { nonce, family }),
-        }
+        Self { protocol, profile }
     }
     /// Proof byte ceiling is an admission bound, independent of cryptographic geometry.
     pub(crate) fn maximum_proof_bytes_v1() -> usize {
@@ -118,7 +104,6 @@ impl TransparentStarkDigestContextV1 {
             catalog,
             protocol: self.protocol_label_v1(),
             profile: self.profile,
-            proof_scope: self.proof_scope,
             role,
             phase,
             level,
@@ -182,16 +167,6 @@ pub struct TransparentStarkWorkSecurityV1 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GoldilocksFieldV1(pub(crate) u64);
 
-/// Borrow field storage as words without copying or changing its allocation.
-/// Canonicality remains the caller's arithmetic validation responsibility.
-#[allow(unsafe_code)]
-pub(crate) fn goldilocks_words_v1(values: &[GoldilocksFieldV1]) -> &[u64] {
-    // SAFETY: repr(transparent) gives exactly u64 size/alignment and every u64
-    // bit pattern is valid storage for this newtype. The returned slice retains
-    // the input's extent and shared lifetime; no Vec header is reinterpreted.
-    unsafe { core::slice::from_raw_parts(values.as_ptr().cast(), values.len()) }
-}
-
 /// Exclusively borrow existing field storage for already validated word writes.
 /// This does not validate residues; transactional writers must do so before publication.
 #[allow(unsafe_code)]
@@ -200,16 +175,6 @@ pub(crate) fn goldilocks_words_mut_v1(values: &mut [GoldilocksFieldV1]) -> &mut 
     // pattern. The exclusive borrow covers the complete returned slice for its
     // lifetime; the original allocation, Vec header and ownership never change.
     unsafe { core::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), values.len()) }
-}
-
-/// Borrow word storage as fields without changing lifetime, allocation or ownership.
-/// The caller must establish canonicality before arithmetic or publication.
-#[allow(unsafe_code)]
-pub(crate) fn goldilocks_fields_v1(values: &[u64]) -> &[GoldilocksFieldV1] {
-    // SAFETY: repr(transparent) has u64 layout and every storage bit pattern is
-    // valid for this newtype. Shared extent/lifetime are unchanged; no Vec or
-    // allocation-layout conversion occurs.
-    unsafe { core::slice::from_raw_parts(values.as_ptr().cast(), values.len()) }
 }
 
 impl zeroize::Zeroize for GoldilocksFieldV1 {
@@ -310,34 +275,6 @@ impl GoldilocksFieldV1 {
         }
         result
     }
-    /// Inverse of a canonical private residue, with zero mapped to zero.
-    ///
-    /// This fixed addition chain has 64 squarings and 10 multiplications for
-    /// every canonical input, including zero. It does not validate malformed
-    /// wrappers; callers needing validation must retain the checked `inv` API
-    /// or reject noncanonical inputs before entering this constructor helper.
-    /// The field operations and their compiled callers still need independent
-    /// side-channel review; this helper is not a whole-prover timing guarantee.
-    pub(crate) fn inverse_or_zero_canonical_v1(self) -> Self {
-        fn square<const N: usize>(mut value: GoldilocksFieldV1) -> GoldilocksFieldV1 {
-            for _ in 0..N {
-                value = value.mul(value);
-            }
-            value
-        }
-        debug_assert!(self.0 < GOLDILOCKS_MODULUS_V1);
-        let x2 = self.mul(self).mul(self); // x^(2^2 - 1)
-        let x4 = square::<2>(x2).mul(x2);
-        let x8 = square::<4>(x4).mul(x4);
-        let x16 = square::<8>(x8).mul(x8);
-        let x24 = square::<8>(x16).mul(x8);
-        let x28 = square::<4>(x24).mul(x4);
-        let x30 = square::<2>(x28).mul(x2);
-        let x31 = x30.mul(x30).mul(self);
-        let x32 = x31.mul(x31).mul(self);
-        // (2^31 - 1) * 2^33 + (2^32 - 1) = p - 2.
-        square::<33>(x31).mul(x32)
-    }
     /// Multiplicative inverse, absent for zero.
     pub(crate) fn inv(self) -> Option<Self> {
         (self != Self::ZERO && self.0 < GOLDILOCKS_MODULUS_V1)
@@ -354,115 +291,6 @@ impl GoldilocksFieldV1 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GoldilocksFp4V1 {
     coefficients: [GoldilocksFieldV1; GOLDILOCKS_FP4_DEGREE_V1],
-}
-/// Polynomial AIR operations shared by base-field and out-of-domain evaluation.
-///
-/// This interface deliberately exposes no ordering, equality, or conversion
-/// back to an integer. Constraint control flow must depend on public layout,
-/// not on a witness or selector value that changes meaning outside the trace.
-pub trait PolynomialAirFieldV1: Copy {
-    /// Additive identity.
-    const ZERO: Self;
-    /// Multiplicative identity.
-    const ONE: Self;
-    /// Embed a canonical base-field constant or public transcript challenge.
-    fn from_base(value: GoldilocksFieldV1) -> Self;
-    /// Whether every underlying base-field coefficient is canonical.
-    fn is_canonical(self) -> bool;
-    /// Field addition.
-    fn add(self, rhs: Self) -> Self;
-    /// Field subtraction.
-    fn sub(self, rhs: Self) -> Self;
-    /// Field multiplication.
-    fn mul(self, rhs: Self) -> Self;
-    /// Multiply by a base-field constant without changing the evaluation field.
-    fn mul_base(self, rhs: GoldilocksFieldV1) -> Self;
-    /// Evaluate the little-endian bit packing polynomial on at most 64 cells.
-    /// Cells can be arbitrary field evaluations. Booleanity is a separate constraint.
-    fn pack_bits_v1(cells: &[Self]) -> Self {
-        assert!(cells.len() <= u64::BITS as usize);
-        cells
-            .iter()
-            .enumerate()
-            .fold(Self::ZERO, |sum, (i, &cell)| {
-                sum.add(cell.mul_base(GoldilocksFieldV1(1_u64 << i)))
-            })
-    }
-    /// Sum canonical product differences in increasing public index order.
-    /// Each tuple contributes `a*b - c*d`; the default preserves scalar/Fp4
-    /// arithmetic, while base-field implementations may use exact wider sums.
-    fn sum_product_differences_v1(
-        length: usize,
-        mut terms: impl FnMut(usize) -> (Self, Self, Self, Self),
-    ) -> Self {
-        let mut result = Self::ZERO;
-        for index in 0..length {
-            let (a, b, c, d) = terms(index);
-            result = result.add(a.mul(b)).sub(c.mul(d));
-        }
-        result
-    }
-}
-impl PolynomialAirFieldV1 for GoldilocksFieldV1 {
-    const ZERO: Self = Self::ZERO;
-    const ONE: Self = Self::ONE;
-    fn from_base(value: GoldilocksFieldV1) -> Self {
-        value
-    }
-    fn is_canonical(self) -> bool {
-        Self::canonical(self.0).is_some()
-    }
-    fn add(self, rhs: Self) -> Self {
-        Self::add(self, rhs)
-    }
-    fn sub(self, rhs: Self) -> Self {
-        Self::sub(self, rhs)
-    }
-    fn mul(self, rhs: Self) -> Self {
-        Self::mul(self, rhs)
-    }
-    fn mul_base(self, rhs: GoldilocksFieldV1) -> Self {
-        Self::mul(self, rhs)
-    }
-    #[inline]
-    fn pack_bits_v1(cells: &[Self]) -> Self {
-        assert!(cells.len() <= u64::BITS as usize);
-        // Even with maximal u64 cells the sum is at most (2^64 - 1)^2.
-        // Accumulate every cell in public order, then reduce once.
-        let packed = cells
-            .iter()
-            .enumerate()
-            .fold(0_u128, |sum, (i, cell)| sum + (u128::from(cell.0) << i));
-        Self::reduce(packed)
-    }
-    fn sum_product_differences_v1(
-        length: usize,
-        terms: impl FnMut(usize) -> (Self, Self, Self, Self),
-    ) -> Self {
-        product_difference::sum_v1(length, terms)
-    }
-}
-impl PolynomialAirFieldV1 for GoldilocksFp4V1 {
-    const ZERO: Self = Self::ZERO;
-    const ONE: Self = Self::ONE;
-    fn from_base(value: GoldilocksFieldV1) -> Self {
-        Self::from_base(value)
-    }
-    fn is_canonical(self) -> bool {
-        Self::is_canonical(self)
-    }
-    fn add(self, rhs: Self) -> Self {
-        Self::add(self, rhs)
-    }
-    fn sub(self, rhs: Self) -> Self {
-        Self::sub(self, rhs)
-    }
-    fn mul(self, rhs: Self) -> Self {
-        Self::mul(self, rhs)
-    }
-    fn mul_base(self, rhs: GoldilocksFieldV1) -> Self {
-        Self::mul_base(self, rhs)
-    }
 }
 impl zeroize::Zeroize for GoldilocksFp4V1 {
     fn zeroize(&mut self) {
@@ -506,14 +334,6 @@ impl GoldilocksFp4V1 {
             GoldilocksFieldV1::canonical(values[2])?,
             GoldilocksFieldV1::canonical(values[3])?,
         ])
-    }
-    /// Decode the canonical fixed-width big-endian wire encoding.
-    pub(crate) fn canonical_be_bytes(bytes: [u8; 32]) -> Option<Self> {
-        let mut values = [0_u64; GOLDILOCKS_FP4_DEGREE_V1];
-        for (index, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
-            values[index] = u64::from_be_bytes(*chunk);
-        }
-        Self::canonical(values)
     }
     /// Construct from four already-decoded coefficients.
     pub(crate) fn from_coefficients(coefficients: [GoldilocksFieldV1; 4]) -> Option<Self> {
@@ -1037,6 +857,7 @@ pub fn goldilocks_fft_v1(
 }
 /// In-place FFT for a column whose bounded batch already owns parallelism.
 /// Validation and arithmetic use the same kernel as the single-column route.
+#[cfg(test)]
 pub fn goldilocks_fft_coarse_v1(
     values: &mut [GoldilocksFieldV1],
     root: GoldilocksFieldV1,
@@ -1098,17 +919,10 @@ impl GoldilocksFftPowersV1 {
         }
         Ok(Self { values, root, size })
     }
-    /// Actual retained capacity plus inline owner, including any allocator excess.
-    pub(crate) fn allocated_payload_bytes_v1(&self) -> Result<usize, TransparentStarkErrorV1> {
-        self.values
-            .capacity()
-            .checked_mul(core::mem::size_of::<GoldilocksFieldV1>())
-            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Self>()))
-            .ok_or(TransparentStarkErrorV1::AllocationFailure)
-    }
 }
 
 /// Coarse FFT using an admitted public power table and the original shared kernel.
+#[cfg(test)]
 pub fn goldilocks_fft_coarse_with_powers_v1(
     values: &mut [GoldilocksFieldV1],
     root: GoldilocksFieldV1,
@@ -1233,13 +1047,6 @@ pub fn goldilocks_ifft_v1(
     root: GoldilocksFieldV1,
 ) -> Result<(), TransparentStarkErrorV1> {
     goldilocks_ifft_with_inner_parallelism_v1::<true>(values, root)
-}
-/// In-place inverse FFT for a column in an already parallel bounded batch.
-pub fn goldilocks_ifft_coarse_v1(
-    values: &mut [GoldilocksFieldV1],
-    root: GoldilocksFieldV1,
-) -> Result<(), TransparentStarkErrorV1> {
-    goldilocks_ifft_with_inner_parallelism_v1::<false>(values, root)
 }
 
 fn goldilocks_ifft_with_inner_parallelism_v1<const PARALLEL_INNER: bool>(
@@ -1385,117 +1192,6 @@ fn goldilocks_fft_prefix_dif_v1<const PARALLEL_INNER: bool>(
 #[cfg(test)]
 #[path = "transparent_stark_prefix_fft_tests.rs"]
 mod prefix_fft_tests;
-
-// Native arithmetic is production-gated; x86 test controls can still import the
-// single primitive owner in feature-off builds without enabling its dispatch.
-#[cfg(all(target_arch = "x86_64", any(feature = "simd", test)))]
-#[path = "transparent_stark_goldilocks_avx2.rs"]
-pub(crate) mod goldilocks_avx2;
-
-/// Compile-time result policy for the shared DIF arithmetic and recursion.
-///
-/// Unobserved calls return unit in every build. Explicit test controls retain
-/// public counts; no production observation state or runtime choice is added.
-pub(crate) mod dif_output {
-    #[cfg(test)]
-    use super::dif_test_counts::Counts;
-
-    mod sealed {
-        /// Limit output policies to unit and the explicit test-only counters.
-        pub trait Sealed {}
-
-        impl Sealed for () {}
-
-        #[cfg(test)]
-        impl Sealed for super::Counts {}
-    }
-
-    /// Static result type; test-only methods never enter production arithmetic.
-    pub(crate) trait DifOutputV1: sealed::Sealed + Copy + Default + Send + Sync {
-        /// Whether an explicit test requested actual loop observation.
-        #[cfg(test)]
-        const OBSERVED: bool;
-        /// Preserve the actual native window result in an observed traversal.
-        #[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
-        fn from_counts(counts: Counts) -> Self;
-        /// Record one completed four-field native iteration.
-        #[cfg(all(test, target_arch = "x86_64"))]
-        fn record_vector(&mut self);
-        /// Record one completed scalar pair on the admitted native route.
-        #[cfg(test)]
-        fn record_scalar(&mut self);
-        /// Combine disjoint public counts at existing scheduling joins.
-        #[cfg(test)]
-        fn plus(self, other: Self) -> Self;
-    }
-
-    impl DifOutputV1 for () {
-        #[cfg(test)]
-        const OBSERVED: bool = false;
-        #[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
-        #[inline]
-        fn from_counts(_: Counts) -> Self {}
-        #[cfg(all(test, target_arch = "x86_64"))]
-        #[inline]
-        fn record_vector(&mut self) {}
-        #[cfg(test)]
-        #[inline]
-        fn record_scalar(&mut self) {}
-        #[cfg(test)]
-        #[inline]
-        fn plus(self, _: Self) -> Self {}
-    }
-
-    #[cfg(test)]
-    impl DifOutputV1 for Counts {
-        const OBSERVED: bool = true;
-        #[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
-        #[inline]
-        fn from_counts(counts: Counts) -> Self {
-            counts
-        }
-        #[cfg(all(test, target_arch = "x86_64"))]
-        #[inline]
-        fn record_vector(&mut self) {
-            self.vector_blocks += 1;
-        }
-        #[inline]
-        fn record_scalar(&mut self) {
-            self.scalar_pairs += 1;
-        }
-        #[inline]
-        fn plus(self, other: Self) -> Self {
-            Counts::plus(self, other)
-        }
-    }
-}
-
-/// Invocation-local public loop counts used only by explicit native controls.
-#[cfg(test)]
-pub(crate) mod dif_test_counts {
-    /// Actual native iterations in an explicitly observed test invocation.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) struct Counts {
-        /// Four-field AVX2 loop iterations.
-        pub(crate) vector_blocks: usize,
-        /// Scalar pairs in native tiny windows or incomplete suffixes.
-        pub(crate) scalar_pairs: usize,
-    }
-
-    impl Counts {
-        /// Combine disjoint public work, without reducing private field values.
-        pub(crate) fn plus(self, other: Self) -> Self {
-            Self {
-                vector_blocks: self.vector_blocks + other.vector_blocks,
-                scalar_pairs: self.scalar_pairs + other.scalar_pairs,
-            }
-        }
-    }
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-#[path = "transparent_stark_avx2_test_kernel.rs"]
-pub(crate) mod avx2_test_kernel;
 
 #[cfg(test)]
 #[path = "transparent_stark_fft_grain_tests.rs"]
@@ -1728,33 +1424,6 @@ pub fn masked_trace_coefficients_on_coset_v1(
     base_log_size: u8,
     evaluation_log_size: u8,
 ) -> Result<Vec<GoldilocksFieldV1>, TransparentStarkErrorV1> {
-    masked_trace_coefficients_on_coset_with_inner_parallelism_v1::<true>(
-        coefficients,
-        base_log_size,
-        evaluation_log_size,
-    )
-}
-
-/// Diagnostic-only alternative for a bounded batch that owns outer parallelism.
-/// Production dispatch remains on the original inner-parallel function above.
-#[cfg(test)]
-pub fn masked_trace_coefficients_on_coset_coarse_for_test_v1(
-    coefficients: &[GoldilocksFieldV1],
-    base_log_size: u8,
-    evaluation_log_size: u8,
-) -> Result<Vec<GoldilocksFieldV1>, TransparentStarkErrorV1> {
-    masked_trace_coefficients_on_coset_with_inner_parallelism_v1::<false>(
-        coefficients,
-        base_log_size,
-        evaluation_log_size,
-    )
-}
-
-fn masked_trace_coefficients_on_coset_with_inner_parallelism_v1<const PARALLEL_INNER: bool>(
-    coefficients: &[GoldilocksFieldV1],
-    base_log_size: u8,
-    evaluation_log_size: u8,
-) -> Result<Vec<GoldilocksFieldV1>, TransparentStarkErrorV1> {
     let base_size = 1_usize
         .checked_shl(u32::from(base_log_size))
         .ok_or(TransparentStarkErrorV1::InvalidDomain)?;
@@ -1774,12 +1443,7 @@ fn masked_trace_coefficients_on_coset_with_inner_parallelism_v1<const PARALLEL_I
     {
         return Err(TransparentStarkErrorV1::InvalidDomain);
     }
-    goldilocks_evaluate_coset_with_inner_parallelism_v1::<PARALLEL_INNER>(
-        coefficients,
-        evaluation_size,
-        evaluation_root,
-        shift,
-    )
+    goldilocks_evaluate_coset_v1(coefficients, evaluation_size, evaluation_root, shift)
 }
 /// Interpolate and mask one trace column before evaluating its LDE.
 ///
@@ -2181,7 +1845,6 @@ pub fn privacy_outer_digest_frame_v1(
             catalog: &catalog,
             protocol: context.protocol_label_v1(),
             profile: context.profile,
-            proof_scope: context.proof_scope,
             role,
             phase,
             level,
@@ -2220,7 +1883,6 @@ pub fn privacy_outer_last_field_stream_v1(
             catalog: &catalog,
             protocol: context.protocol_label_v1(),
             profile: context.profile,
-            proof_scope: context.proof_scope,
             role,
             phase,
             level,
@@ -2329,23 +1991,6 @@ impl PrivacyOuterMerkleTreeV1 {
             levels.push(next);
         }
         Ok(Self { levels })
-    }
-    /// Exact allocated tree storage, including all retained vector capacities.
-    /// Callers can charge this public commitment owner alongside private LDEs.
-    pub(crate) fn allocated_payload_bytes_v1(&self) -> Result<usize, TransparentStarkErrorV1> {
-        let lists = self
-            .levels
-            .capacity()
-            .checked_mul(core::mem::size_of::<Vec<PrivacyOuterDigestV1>>())
-            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Self>()))
-            .ok_or(TransparentStarkErrorV1::AllocationFailure)?;
-        self.levels.iter().try_fold(lists, |sum, level| {
-            level
-                .capacity()
-                .checked_mul(core::mem::size_of::<PrivacyOuterDigestV1>())
-                .and_then(|bytes| sum.checked_add(bytes))
-                .ok_or(TransparentStarkErrorV1::AllocationFailure)
-        })
     }
     /// Root digest.
     pub(crate) fn root(&self) -> PrivacyOuterDigestV1 {
@@ -3112,28 +2757,6 @@ mod tests {
             PrivacyRuntimeProtocolIdV1::PqMaspStarkV1,
             b"aggregate-test-profile-v1",
         );
-    #[test]
-    fn packed_air_cells_match_scalar_weights_in_both_fields() {
-        use GoldilocksFieldV1 as F;
-        fn check<A: PolynomialAirFieldV1 + Eq + core::fmt::Debug>(cells: &[A]) {
-            for width in 0..=64 {
-                // Horner evaluation is independent of both shift-based implementations.
-                let expected = cells[..width]
-                    .iter()
-                    .rev()
-                    .fold(A::ZERO, |acc, &cell| acc.add(acc).add(cell));
-                assert_eq!(A::pack_bits_v1(&cells[..width]), expected, "width {width}");
-            }
-        }
-        let max = F(GOLDILOCKS_MODULUS_V1 - 1);
-        check(&[max; 64]);
-        let mixed: [F; 64] =
-            core::array::from_fn(|i| [F::ZERO, F::ONE, max, F(37 + i as u64)][i % 4]);
-        check(&mixed);
-        check(&mixed.map(|cell| {
-            GoldilocksFp4V1::from_coefficients([cell, max, cell.add(F::ONE), F::ONE]).unwrap()
-        }));
-    }
 
     #[test]
     fn fp4_dot_matches_the_term_by_term_fold_including_maximal_limbs() {
@@ -3191,63 +2814,6 @@ mod tests {
         assert_eq!(
             dot.finish(),
             GoldilocksFp4V1::from_base(GoldilocksFieldV1(12))
-        );
-    }
-    #[test]
-    fn canonical_private_inverse_or_zero_matches_independent_integer_arithmetic() {
-        fn reference(value: u64) -> u64 {
-            let modulus = u128::from(GOLDILOCKS_MODULUS_V1);
-            let mut exponent = GOLDILOCKS_MODULUS_V1 - 2;
-            let mut base = u128::from(value);
-            let mut result = 1_u128;
-            while exponent != 0 {
-                if exponent & 1 != 0 {
-                    result = result * base % modulus;
-                }
-                base = base * base % modulus;
-                exponent >>= 1;
-            }
-            u64::try_from(result).expect("reduced reference residue")
-        }
-        let mut values = (0..=1024_u64).collect::<Vec<_>>();
-        values.extend((GOLDILOCKS_MODULUS_V1 - 256)..GOLDILOCKS_MODULUS_V1);
-        let mut random = 0x8341_affe_624e_0321_u64;
-        for _ in 0..4096 {
-            random = random
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            values.push(random % GOLDILOCKS_MODULUS_V1);
-        }
-        for value in values {
-            let actual = GoldilocksFieldV1(value).inverse_or_zero_canonical_v1();
-            assert_eq!(actual.0, reference(value), "{value}");
-            assert!(actual.0 < GOLDILOCKS_MODULUS_V1);
-            assert_eq!(
-                u128::from(value) * u128::from(actual.0) % u128::from(GOLDILOCKS_MODULUS_V1),
-                u128::from(value != 0)
-            );
-            assert_eq!(
-                actual,
-                GoldilocksFieldV1(value)
-                    .inv()
-                    .unwrap_or(GoldilocksFieldV1::ZERO)
-            );
-        }
-    }
-
-    #[test]
-    fn private_inverse_helper_preserves_checked_inverse_rejection_policy() {
-        for malformed in [
-            0,
-            GOLDILOCKS_MODULUS_V1,
-            GOLDILOCKS_MODULUS_V1 + 1,
-            u64::MAX,
-        ] {
-            assert_eq!(GoldilocksFieldV1(malformed).inv(), None);
-        }
-        assert_eq!(
-            GoldilocksFieldV1::ZERO.inverse_or_zero_canonical_v1(),
-            GoldilocksFieldV1::ZERO
         );
     }
 
@@ -3715,7 +3281,7 @@ mod tests {
         let value = fp4([1, 2, 3, GOLDILOCKS_MODULUS_V1 - 1]);
         let bytes = value.to_be_bytes();
         assert_eq!(bytes.len(), 32);
-        assert_eq!(GoldilocksFp4V1::canonical_be_bytes(bytes), Some(value));
+        assert_eq!(ExactProofReaderV1::new(&bytes).fp4(), Ok(value));
         assert_eq!(value.coefficients()[0], GoldilocksFieldV1::ONE);
         assert_eq!(
             GoldilocksFp4V1::from_coefficients(value.coefficients()),
@@ -3723,7 +3289,10 @@ mod tests {
         );
         let mut noncanonical = bytes;
         noncanonical[..8].copy_from_slice(&GOLDILOCKS_MODULUS_V1.to_be_bytes());
-        assert_eq!(GoldilocksFp4V1::canonical_be_bytes(noncanonical), None);
+        assert_eq!(
+            ExactProofReaderV1::new(&noncanonical).fp4(),
+            Err(TransparentStarkErrorV1::NonCanonicalField)
+        );
         assert_eq!(
             GoldilocksFp4V1::canonical([0, 0, 0, GOLDILOCKS_MODULUS_V1]),
             None
@@ -4744,63 +4313,57 @@ mod tests {
         );
     }
     #[test]
-    fn x509_scoped_context_is_identical_across_scalar_prefix_and_stream_frames() {
-        for family in [
-            PrivacyOuterProofFamilyV1::Joint,
-            PrivacyOuterProofFamilyV1::Main,
-            PrivacyOuterProofFamilyV1::Ca,
-        ] {
-            for nonce in [[0; 32], [0xa7; 32]] {
-                let context = TransparentStarkDigestContextV1::x509_scoped_v1(nonce, family);
-                let catalog = crate::privacy_engines::transparent_stark::TransparentStarkDigestContextV1::catalog_v1();
-                let domain = context
-                    .domain_v1(&catalog, b"scope-leaf", b"scope-phase", 2, 11, 7)
-                    .unwrap();
-                let payload = [0x39; 105];
-                let scalar = privacy_outer_digest_frame_v1(
-                    context,
-                    b"scope-leaf",
-                    b"scope-phase",
-                    2,
-                    11,
-                    7,
-                    &[b"prefix", &payload],
-                )
-                .unwrap();
-                assert_eq!(
-                    PrivacyOuterFrameV1::new(domain, &[b"prefix", &payload])
-                        .unwrap()
-                        .hash(),
-                    scalar
-                );
-                assert_eq!(
-                    PrivacyOuterDomainPrefixV1::new(domain)
-                        .unwrap()
-                        .hash_at_with_counter(11, 7, &[b"prefix", &payload]),
-                    Some(scalar)
-                );
-                let mut stream = privacy_outer_last_field_stream_v1(
-                    context,
-                    b"scope-leaf",
-                    b"scope-phase",
-                    (2, 11, 7),
-                    &[b"prefix"],
-                    payload.len(),
-                )
-                .unwrap();
-                for chunk in payload.chunks(7) {
-                    stream.update(chunk).unwrap();
-                }
-                assert_eq!(stream.finalize().unwrap(), scalar);
-                let mut wrong_catalog = catalog;
-                wrong_catalog[0] ^= 1;
-                assert!(
-                    context
-                        .domain_v1(&wrong_catalog, b"scope-leaf", b"scope-phase", 2, 11, 7)
-                        .is_err()
-                );
-            }
+    fn digest_context_is_identical_across_scalar_prefix_and_stream_frames() {
+        let context = TEST_DIGEST_CONTEXT_V1;
+        let catalog =
+            crate::privacy_engines::transparent_stark::TransparentStarkDigestContextV1::catalog_v1(
+            );
+        let domain = context
+            .domain_v1(&catalog, b"scope-leaf", b"scope-phase", 2, 11, 7)
+            .unwrap();
+        let payload = [0x39; 105];
+        let scalar = privacy_outer_digest_frame_v1(
+            context,
+            b"scope-leaf",
+            b"scope-phase",
+            2,
+            11,
+            7,
+            &[b"prefix", &payload],
+        )
+        .unwrap();
+        assert_eq!(
+            PrivacyOuterFrameV1::new(domain, &[b"prefix", &payload])
+                .unwrap()
+                .hash(),
+            scalar
+        );
+        assert_eq!(
+            PrivacyOuterDomainPrefixV1::new(domain)
+                .unwrap()
+                .hash_at_with_counter(11, 7, &[b"prefix", &payload]),
+            Some(scalar)
+        );
+        let mut stream = privacy_outer_last_field_stream_v1(
+            context,
+            b"scope-leaf",
+            b"scope-phase",
+            (2, 11, 7),
+            &[b"prefix"],
+            payload.len(),
+        )
+        .unwrap();
+        for chunk in payload.chunks(7) {
+            stream.update(chunk).unwrap();
         }
+        assert_eq!(stream.finalize().unwrap(), scalar);
+        let mut wrong_catalog = catalog;
+        wrong_catalog[0] ^= 1;
+        assert!(
+            context
+                .domain_v1(&wrong_catalog, b"scope-leaf", b"scope-phase", 2, 11, 7)
+                .is_err()
+        );
     }
 
     #[test]
@@ -5149,39 +4712,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod merkle_payload_tests {
-    use super::*;
-    #[test]
-    fn retained_tree_payload_counts_capacity_and_all_owners() {
-        // This directly constructs storage to distinguish actual capacity from
-        // logical leaf count; it need not represent a valid Merkle statement.
-        let mut leaves = Vec::with_capacity(11);
-        leaves.resize(4, PrivacyOuterDigestV1::default());
-        let mut levels = Vec::with_capacity(7);
-        levels.push(leaves);
-        levels.push(vec![PrivacyOuterDigestV1::default(); 2]);
-        levels.push(vec![PrivacyOuterDigestV1::default()]);
-        let tree = PrivacyOuterMerkleTreeV1 { levels };
-        let expected = core::mem::size_of::<PrivacyOuterMerkleTreeV1>()
-            + tree.levels.capacity() * core::mem::size_of::<Vec<PrivacyOuterDigestV1>>()
-            + tree
-                .levels
-                .iter()
-                .map(|level| level.capacity() * core::mem::size_of::<PrivacyOuterDigestV1>())
-                .sum::<usize>();
-        assert_eq!(tree.allocated_payload_bytes_v1().unwrap(), expected);
-        assert!(expected > (4 + 2 + 1) * core::mem::size_of::<PrivacyOuterDigestV1>());
-    }
-}
-
-#[cfg(test)]
 #[path = "outer_hash_experiment.rs"]
 mod outer_hash_experiment;
 
 #[cfg(test)]
 #[path = "transparent_stark_word_views_tests.rs"]
 mod word_views_tests;
-
-#[path = "transparent_stark_product_difference.rs"]
-mod product_difference;
-pub(crate) use product_difference::GOLDILOCKS_PRODUCT_DIFFERENCE_SCRATCH_BYTES_V1;

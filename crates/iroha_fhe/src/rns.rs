@@ -163,35 +163,6 @@ pub fn checked_modulus_product(moduli: &[u64]) -> Result<u128, RnsError> {
     })
 }
 
-/// Bit length of the exact product of `moduli`, computed in `max_words` 64-bit words.
-///
-/// The empty product is one, with bit length one. Returns `None` when the
-/// product needs more than `max_words` words.
-#[must_use]
-pub fn modulus_product_bit_len(moduli: &[u64], max_words: usize) -> Option<usize> {
-    let mut words = vec![0_u64; max_words];
-    *words.first_mut()? = 1;
-    for &modulus in moduli {
-        let mut carry = 0_u128;
-        for word in &mut words {
-            let product = u128::from(*word) * u128::from(modulus) + carry;
-            *word = crate::modular::low_u64_from_u128(product);
-            carry = product >> 64;
-        }
-        if carry != 0 {
-            return None;
-        }
-    }
-    Some(
-        words
-            .iter()
-            .rposition(|word| *word != 0)
-            .map_or(0, |index| {
-                index * 64 + (64 - words[index].leading_zeros() as usize)
-            }),
-    )
-}
-
 /// Validate an ordered chain of NTT-friendly primes and return its product.
 ///
 /// Per limb, in this order: it exceeds `exclusive_lower_bound`, is odd,
@@ -660,28 +631,6 @@ mod tests {
         assert_eq!(
             checked_modulus_product(&[u64::MAX, u64::MAX]),
             Ok(u128::from(u64::MAX) * u128::from(u64::MAX))
-        );
-    }
-
-    #[test]
-    fn wide_product_bit_length_is_exact_and_bounded() {
-        assert_eq!(modulus_product_bit_len(&[], 2), Some(1));
-        assert_eq!(modulus_product_bit_len(&[], 0), None);
-        assert_eq!(modulus_product_bit_len(&[0, 5], 2), Some(0));
-        assert_eq!(
-            modulus_product_bit_len(&[2_013_265_921, 1_811_939_329], 4),
-            Some(62)
-        );
-        assert_eq!(modulus_product_bit_len(&[u64::MAX], 1), Some(64));
-        assert_eq!(modulus_product_bit_len(&[u64::MAX, 2], 1), None);
-        assert_eq!(modulus_product_bit_len(&[u64::MAX, 2], 2), Some(65));
-        // (2^64 - 1)^3 = 2^192 - 3 * 2^128 + ..., which needs 192 bits.
-        assert_eq!(modulus_product_bit_len(&[u64::MAX; 3], 3), Some(192));
-        assert_eq!(modulus_product_bit_len(&[u64::MAX; 3], 2), None);
-        let product = checked_modulus_product(&REGISTERED).unwrap();
-        assert_eq!(
-            modulus_product_bit_len(&REGISTERED, 2),
-            Some(product.bit_width() as usize)
         );
     }
 

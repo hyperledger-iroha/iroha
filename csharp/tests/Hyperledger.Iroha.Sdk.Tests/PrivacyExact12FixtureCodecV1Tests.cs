@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using Hyperledger.Iroha.Norito;
 using Hyperledger.Iroha.Privacy;
+using Hyperledger.Iroha.Transactions;
 
 namespace Hyperledger.Iroha.Sdk.Tests;
 
@@ -564,6 +565,19 @@ public sealed class PrivacyExact12FixtureCodecV1Tests
         payload[^1] = 1; // slot_index: replace only the final scalar byte, then repair CRC.
         var request = NoritoCodec.Encode("iroha_data_model::isi::privacy::SubmitPrivacyZkX509CertificateV1", payload, NoritoCodec.CanonicalLayoutFlags);
         Assert.Throws<ArgumentException>(() => CopyRow(row, instruction: request));
+    }
+
+    [Fact]
+    public void NativeWireEnvelopeUsesTheCurrentDedicatedX509Fixture()
+    {
+        var row = PrivacyExact12FixtureCodecV1.DecodeCanonical(Fixture.Value.Archive).Rows[5];
+        var envelope = SignedTransactionEnvelope.FromNativeSignedBytes(row.SignedTransactionVersionedNorito);
+        Assert.Equal(row.SignedTransactionHash, envelope.TransactionHash);
+        Assert.Equal(row.UnsignedTransactionPayloadNorito, envelope.PayloadBytes);
+        var copied = envelope.VersionedNoritoBytes; copied[0] = 2;
+        Assert.Equal(1, envelope.VersionedNoritoBytes[0]);
+        Assert.Throws<ArgumentException>(() => SignedTransactionEnvelope.FromNativeSignedBytes(copied));
+        Assert.Throws<ArgumentException>(() => SignedTransactionEnvelope.FromNativeSignedBytes(row.SignedTransactionVersionedNorito.Concat(new byte[] { 0 }).ToArray()));
     }
 
     private static byte[] FlipLast(byte[] value)

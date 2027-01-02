@@ -23,12 +23,6 @@ mod privacy_exact12_orchard_pq_masp_network;
 #[cfg(feature = "privacy-release-evidence")]
 #[path = "privacy_exact12_retained_network.rs"]
 mod privacy_exact12_retained_network;
-#[cfg(feature = "privacy-release-evidence")]
-#[path = "privacy_exact12_zk_ams_vega_network.rs"]
-mod privacy_exact12_zk_ams_vega_network;
-#[cfg(feature = "privacy-release-evidence")]
-#[path = "privacy_exact12_zk_x509_network.rs"]
-mod privacy_exact12_zk_x509_network;
 #[path = "retained_kura.rs"]
 mod retained_kura;
 #[path = "staking_genesis.rs"]

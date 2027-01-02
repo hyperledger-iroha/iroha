@@ -320,6 +320,8 @@ _NETWORK_AUTHORITY_REQUIREMENTS = {
             'client.get_type().is(&owner.getattr("ToriiClient")?)',
             '.getattr("_fetch_authenticated_privacy_capabilities_archive_v1")?',
             ".call1((client, canonical_auth))?",
+            "self.require_authenticated_network(network_id)?;",
+            "self.require_authenticated_network(network_id.inner)",
         ),
         _PYTHON_CLIENT: (
             "if type(client) is not ToriiClient:",
@@ -329,9 +331,6 @@ _NETWORK_AUTHORITY_REQUIREMENTS = {
             'response.url != f"{client._base_url}/v1/privacy/capabilities" or response.history',
             '"Cache-Control": "no-store",',
             "_read_bounded_response_body(response, 256 * 1024, context)",
-        ),
-        _PYTHON_RUST_BRIDGE: (
-            "manifest.require_authenticated_network(self.network_id)?;",
         ),
     },
     "jvm-android": {
@@ -413,10 +412,6 @@ def _authenticated_network_authority(root: Path, sdk: str) -> bool:
         decoder = source[source.find("export function decodePrivacyExact12CapabilityManifestV1("):
                          source.find("export async function getPrivacyExact12CapabilityManifestV1(")]
         return bool(decoder) and "bindPrivacyExact12CapabilityAdmissionV1(" not in decoder
-    if sdk == "python-pyo3":
-        return _read(root, _PYTHON_RUST_BRIDGE).count(
-            "manifest.require_authenticated_network(self.network_id)?;"
-        ) >= 2
     if sdk == "jvm-android":
         bridge = _read(root, _RUST_BRIDGE_PLATFORM_JNI_PARTS[2])
         return not re.search(
@@ -736,14 +731,13 @@ def _python_cutover_gates(root: Path) -> dict[str, bool]:
     )
     transaction_admission = all(
         (
-            "manifest must be a native PrivacyExact12CapabilityManifestV1" in transaction,
-            "builder.bind_privacy_exact12_capability_manifest_v1(" in transaction,
-            "Option<privacy_capability_manifest::PyPrivacyExact12CapabilityManifestV1>"
+            # The native worker owns every privacy producer; no draft or builder
+            # method constructs a privacy action in the Python process.
+            re.search(r"\bdef (?:prepare|sign)_privacy_", transaction) is None,
+            re.search(r"\bfn (?:prepare|sign)_privacy_", bridge) is None,
+            "add_class::<privacy_capability_manifest::PyPrivacyExact12CapabilityManifestV1>()"
             in bridge,
-            "manifest.require_network_profile(protocol_id)?" in bridge,
-            "requires a validated Torii Exact12 capability manifest" in bridge,
-            "PyRef<'_, privacy_capability_manifest::PyPrivacyExact12CapabilityManifestV1>"
-            in bridge,
+            "fn require_transaction_network(" in manifest,
             '"Accept": "application/x-norito"' in client,
             'response.headers.get("Content-Type") != "application/x-norito"' in client,
             "_fetch_privacy_exact12_capability_manifest_v1(" in client,

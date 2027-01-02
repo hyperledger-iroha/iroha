@@ -484,7 +484,11 @@ struct Reader {
 
 impl Reader {
     /// Read the object, calling `dialed` with the number of each connected circuit.
-    async fn read(&mut self, object: &PinnedObject, dialed: impl Fn(usize)) -> io::Result<()> {
+    async fn read(
+        &mut self,
+        object: &PinnedObject,
+        dialed: impl Fn(usize) + Sync,
+    ) -> io::Result<()> {
         let plan = single_file_plan(&object.manifest, &object.plan).unwrap();
         let (connector, guards, dialed) = (&self.connector, &self.guards, &dialed);
         guards.lock().unwrap().clear();

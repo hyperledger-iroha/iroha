@@ -37,6 +37,13 @@ theorem poll_enrollment_succeeds :
     (Poll.exec alice alice Poll.enrollKey "ballot").succeeds (accountSetWorld true) = true := by
   decide +kernel
 
+/-- An ordinary enrollment still needs the separate foundation lookup to succeed. -/
+theorem poll_enrollment_requires_foundation :
+    let w := accountSetWorld true
+    (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
+      {w with fam := {w.fam with polls := {w.fam.polls with threshold := none}}} = false := by
+  decide +kernel
+
 def pollEpoch : Poll.Epoch := ⟨true, true, .pqV1, [true, true, true, true]⟩
 
 /-- The standard ML-DSA owner on a PQ schedule, with or without the executor's mark. -/
@@ -84,8 +91,8 @@ theorem threshold_poll_admission :
   decide +kernel
 
 /-- The threshold owner accepts both inclusive limits and rejects a one-millisecond excess
-on either interval. Other owners still have to resolve the foundation. -/
-theorem poll_window_boundaries :
+on either interval. Ordinary and standard ML-DSA owners accept longer windows. -/
+theorem threshold_poll_window_boundaries :
     let w := accountSetWorld true
     let threshold := { (strictPollWorld true).fam.polls with
       threshold := some true, epoch := some {pollEpoch with beacon := .bootstrap} }
@@ -102,7 +109,7 @@ theorem poll_window_boundaries :
     admits threshold opens opens = false ∧
     admits {threshold with now := UInt64.ofNat (2^64 - 1)} 0 1 = false ∧
     admits w.fam.polls (opens + 1) (closes + 2) = true ∧
-    admits {w.fam.polls with threshold := none} 10 20 = false := by
+    admits (strictPollWorld true).fam.polls opens (closes + 1) = true := by
   decide +kernel
 
 /-- Without the poll addition the same key is ordinary metadata, for any value. -/

@@ -62,7 +62,7 @@ public sealed class SignedTransactionEnvelope
         }
     }
 
-    // Only a verified native producer calls this. The constructor rechecks the public wire projections.
+    // Reads one native-encoded signed transaction. The constructor rechecks the public wire projections.
     internal static SignedTransactionEnvelope FromNativeSignedBytes(byte[] wire)
     {
         ArgumentNullException.ThrowIfNull(wire);

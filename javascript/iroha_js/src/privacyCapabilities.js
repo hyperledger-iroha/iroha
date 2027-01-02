@@ -5,7 +5,7 @@
  */
 
 import { getNativeBinding } from "./native.js";
-import { NetworkId, networkIdBytes } from "./networkId.js";
+import { NetworkId } from "./networkId.js";
 import {
   bindPrivacyExact12CapabilityAdmissionV1,
   requirePrivacyExact12CapabilityAdmissionV1,
@@ -874,20 +874,4 @@ function manifestValuesEqualV1(left, right) {
 
 function manifestFailV1(message, path) {
   throw new PrivacyExact12CapabilityManifestError(message, path);
-}
-
-/** @internal Copy authenticated original bytes for a native construction owner.
- * This establishes transport origin and exact network only; the native producer
- * must enforce the actual selected profile, request tuple and committed policy.
- */
-export function privacyExact12AuthenticatedConstructionArchiveV1(manifest, expectedNetworkId) {
-  const state = privacyExact12ManifestState.get(manifest);
-  if (!state?.origin || !state.expectedNetworkId) {
-    manifestFailV1("construction requires an authenticated Torii-origin manifest", "construction");
-  }
-  const expected = networkIdBytes(expectedNetworkId, "expectedNetworkId");
-  if (!state.expectedNetworkId.every((byte, index) => byte === expected[index])) {
-    manifestFailV1("construction belongs to a different network", "construction");
-  }
-  return Uint8Array.from(state.canonicalArchive);
 }
