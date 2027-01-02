@@ -780,6 +780,87 @@ mod tests {
         );
     }
 
+    /// A role row commits the height of each grant. The restored State and its undo State
+    /// carry the exact rows, so the complete root is the one the certified successor binds.
+    #[test]
+    fn keyed_snapshot_restores_the_grant_heights_of_current_and_undo_roles() {
+        use iroha_data_model::{
+            Registrable as _,
+            account::Account,
+            isi::{Grant, Register},
+            permission::Permission,
+            role::{Role, RoleId},
+        };
+        use iroha_executor_data_model::permission::{
+            governance::CanEnactGovernance, parameter::CanSetParameters, role::CanManageRoles,
+        };
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+        use std::collections::BTreeMap;
+
+        let founding: Permission = CanSetParameters.into();
+        let granted: Permission = CanEnactGovernance.into();
+        let role_id: RoleId = "parameter_keeper".parse().unwrap();
+        let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+        world.account_permissions.insert(
+            ALICE_ID.clone(),
+            [CanManageRoles.into(), founding.clone(), granted.clone()]
+                .into_iter()
+                .collect(),
+        );
+        runtime::keyed_state::install_for_test(&mut world);
+        let mut config = TestChainConfig::new(world, 1000);
+        config.genesis_key = ALICE_KEYPAIR.clone();
+        config.genesis_instructions.push(
+            Register::role(
+                Role::new(role_id.clone(), ALICE_ID.clone()).add_permission(founding.clone()),
+            )
+            .into(),
+        );
+        let mut chain = CertifiedTestChain::start(config).unwrap();
+        let grant = chain.sign(
+            &ALICE_KEYPAIR,
+            [Grant::role_permission(granted.clone(), role_id.clone()).into()],
+            1001,
+        );
+        assert_eq!(chain.commit(vec![grant]), vec![true]);
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        chain.commit(Vec::new());
+
+        let restored: Arc<State> = Arc::from(decode(&chain, snapshot.as_json()).unwrap());
+        {
+            use mv::storage::StorageReadOnly as _;
+            let roles = restored.world.roles.snapshot();
+            let current = roles
+                .current()
+                .iter()
+                .find(|(id, _)| **id == role_id)
+                .map(|(_, role)| role.permission_epochs().clone());
+            let undo = roles
+                .revert_map()
+                .iter()
+                .find(|(id, _)| **id == role_id)
+                .and_then(|(_, role)| role.as_ref())
+                .map(|role| role.permission_epochs().clone());
+            assert_eq!(
+                current,
+                Some(BTreeMap::from([(founding.clone(), 1), (granted, 2)]))
+            );
+            assert_eq!(undo, Some(BTreeMap::from([(founding, 1)])));
+        }
+        let _prepared = replay_successors(&chain, &restored);
+        assert_eq!(restored.committed_height(), 3);
+        assert_eq!(
+            restored.verify_replayed_state_commitment().unwrap(),
+            chain.state().verify_replayed_state_commitment().unwrap()
+        );
+        assert_eq!(
+            CapturedStateSnapshot::capture(&restored).unwrap().as_json(),
+            CapturedStateSnapshot::capture(chain.state())
+                .unwrap()
+                .as_json()
+        );
+    }
+
     fn header_after(chain: &CertifiedTestChain, height: u64) -> BlockHeader {
         let parent = chain.committed(height);
         BlockHeader::new(

@@ -440,7 +440,8 @@ impl PreparedWrite {
 
 mod snapshot_json_impl;
 pub(crate) use snapshot_json_impl::{
-    artifact_snapshot_block_json, artifact_snapshot_json, snapshot_block_json, snapshot_json,
+    artifact_snapshot_block_json, artifact_snapshot_json, role_snapshot_block_json,
+    role_snapshot_json, snapshot_block_json, snapshot_json,
 };
 
 #[cfg(test)]

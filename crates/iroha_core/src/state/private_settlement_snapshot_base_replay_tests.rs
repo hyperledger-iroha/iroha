@@ -17,6 +17,9 @@
 // the saved printer at a new series base only if the zero-drift layout control shows a
 // World layout change at that base.
 //
+// Nothing was captured anew and no row changed when the empty `roles` member was spelled by
+// hand as lists, the form of the binary stores in which a snapshot now writes roles.
+//
 // The snapshot is the full `to_json` form of the base World, so it holds every member the
 // base had, installed or not. The controller, replay session, priced swap, SCCP risk and public
 // padding tables are uninstalled under the base selection and absent from the snapshot. The test

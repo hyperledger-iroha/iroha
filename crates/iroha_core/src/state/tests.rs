@@ -3195,6 +3195,102 @@ state_test! { sync explicit_asset_ownership_survives_alias_changes_and_snapshot_
     assert_eq!(event.domain(), Some(&domain_id));
 }
 #[test]
+fn world_snapshot_keeps_exact_role_rows_and_refuses_altered_ones() {
+    use norito::{codec::Encode as _, json::Value};
+
+    let permission = |level: &str| Permission::new("can_audit".into(), Json::new(level));
+    let role = |name: &str, heights: &[(&str, Option<u64>)]| {
+        let mut role = Role::new(name.parse().expect("role id"), ALICE_ID.clone()).build(&ALICE_ID);
+        for (level, height) in heights {
+            role.permissions.insert(permission(level));
+            if let Some(height) = height {
+                role.permission_epochs.insert(permission(level), *height);
+            }
+        }
+        role
+    };
+    let rows = |world: &World| {
+        let roles = world.roles.snapshot();
+        let current: Vec<_> = roles
+            .current()
+            .iter()
+            .map(|(id, role)| (id.encode(), role.encode()))
+            .collect();
+        let undo: Vec<_> = roles
+            .revert_map()
+            .iter()
+            .map(|(id, role)| (id.encode(), role.as_ref().map(|role| role.encode())))
+            .collect();
+        (current, undo)
+    };
+    let written_roles = |world: Value| {
+        let Value::Object(mut fields) = world else {
+            panic!("a World snapshot is an object");
+        };
+        fields.remove("roles").expect("a World snapshot has roles")
+    };
+
+    let (mut state, _, _) = snapshot_state_with_numeric_asset();
+    let before = role("auditor", &[("first", Some(3))]);
+    state.world.roles.insert(before.id.clone(), before);
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    // The same permission name with other payloads, a missing height and an explicit zero.
+    for changed in [
+        role(
+            "auditor",
+            &[("first", Some(3)), ("second", None), ("third", Some(0))],
+        ),
+        role("keeper", &[("first", Some(7))]),
+    ] {
+        block.world.roles.insert(changed.id.clone(), changed);
+    }
+    let staged = written_roles(norito::json::to_value(&block.world).expect("staged World"));
+    block
+        .commit_world_overlay_for_testing()
+        .expect("commit both roles");
+    let snapshot = norito::json::to_value(&state).expect("serialize state");
+    assert_eq!(
+        staged,
+        written_roles(norito::json::to_value(&state.world).expect("committed World"))
+    );
+
+    let original = rows(&state.world);
+    assert_eq!((original.0.len(), original.1.len()), (2, 2));
+    let restored = deserialize_state_snapshot_value(snapshot.clone()).expect("restore state");
+    assert_eq!(rows(&restored.world), original);
+
+    let altered = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut snapshot = snapshot.clone();
+        let Value::Object(state) = &mut snapshot else {
+            panic!("a State snapshot is an object");
+        };
+        let Some(Value::Object(world)) = state.get_mut("world") else {
+            panic!("a State snapshot has a World");
+        };
+        let Some(Value::Object(roles)) = world.get_mut("roles") else {
+            panic!("a World snapshot has roles");
+        };
+        let Some(Value::Array(rows)) = roles.get_mut("blocks") else {
+            panic!("the roles are rows");
+        };
+        change(rows);
+        deserialize_state_snapshot_value(snapshot)
+    };
+    assert!(altered(&|_| {}).is_ok());
+    assert!(altered(&|rows| rows.push(rows[1].clone())).is_err());
+    assert!(altered(&|rows| rows.reverse()).is_err());
+    assert!(
+        altered(&|rows| {
+            let other = rows[1].clone();
+            let (Value::Object(row), Value::Object(other)) = (&mut rows[0], other) else {
+                panic!("a row is an object");
+            };
+            row.insert("value".to_owned(), other["value"].clone());
+        })
+        .is_err()
+    );
+}
+#[test]
 #[allow(clippy::too_many_lines)]
 fn unregister_domain_after_snapshot_restore_removes_owned_asset_state_atomically() {
     use crate::smartcontracts::Execute as _;
@@ -3238,7 +3334,7 @@ fn unregister_domain_after_snapshot_restore_removes_owned_asset_state_atomically
             role.permissions().any(|candidate| candidate == &permission),
             "snapshot must retain the exact role permission"
         );
-        assert_eq!(role.permission_epoch(&permission).unwrap_or_default(), 0);
+        assert_eq!(role.permission_epoch(&permission), Some(1));
     }
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = restored.block(header);
@@ -3321,7 +3417,7 @@ fn unregister_domain_after_snapshot_restore_removes_owned_asset_state_atomically
     );
     let_row! { role = block .world .roles .get(&role_id) .expect("role restored on rollback") };
     assert!(role.permissions().any(|candidate| candidate == &permission));
-    assert_eq!(role.permission_epoch(&permission).unwrap_or_default(), 0);
+    assert_eq!(role.permission_epoch(&permission), Some(1));
     {
         let mut transaction = block.transaction();
         Unregister::domain(domain_id.clone())

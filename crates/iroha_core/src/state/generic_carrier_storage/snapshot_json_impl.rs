@@ -1,6 +1,7 @@
-//! One exact binary current/undo envelope for retained physical carrier stores.
+//! One exact binary current/undo envelope for stores whose rows have no complete JSON form.
 
 use super::*;
+use iroha_data_model::role::{Role, RoleId};
 use norito::{
     codec::Encode,
     json::{self, JsonWriteSink},
@@ -111,7 +112,7 @@ fn bounded<'a, K: mv::Key + Encode, V: mv::Value + Encode>(
 }
 
 macro_rules! adapters {
-    ($store:ident, $block:ident, $storage:ty, $key:ty, $mode:ty) => {
+    ($store:ident, $block:ident, $storage:ty, $key:ty, $value:ty $(, $mode:ty)?) => {
         pub(crate) mod $store {
             use super::*;
             pub fn serialize(value: &$storage, out: &mut String) {
@@ -129,7 +130,7 @@ macro_rules! adapters {
         pub(crate) mod $block {
             use super::*;
             type Field<'a> =
-                crate::state::block_field::StorageField<'a, $key, RetainedCarrierBytes, $mode>;
+                crate::state::block_field::StorageField<'a, $key, $value $(, $mode)?>;
             pub fn serialize(value: &Field<'_>, out: &mut String) {
                 json::write_with_unbounded_sink(out, |out| serialize_bounded(value, out));
             }
@@ -148,6 +149,7 @@ adapters!(
     snapshot_block_json,
     CarrierStorage,
     RetainedCarrierKey,
+    RetainedCarrierBytes,
     CarrierStorageMode
 );
 adapters!(
@@ -155,5 +157,14 @@ adapters!(
     artifact_snapshot_block_json,
     ArtifactStorage,
     iroha_data_model::smart_contract::ContractArtifactId,
+    RetainedCarrierBytes,
     ArtifactStorageMode
+);
+// The public JSON form of a role has no grant epochs. A snapshot retains the committed row.
+adapters!(
+    role_snapshot_json,
+    role_snapshot_block_json,
+    mv::storage::Storage<RoleId, Role>,
+    RoleId,
+    Role
 );
