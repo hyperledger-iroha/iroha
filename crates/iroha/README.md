@@ -87,7 +87,11 @@ client exposes the same method. Use the height to bound a scan. Settlement
 still requires independently authenticated finality and execution evidence.
 
 `Client::get_explorer_transaction_proof(entrypoint_hash)` reads selective Explorer
-evidence with the configured native account signature. Every response status has a 16 MiB body ceiling. Typed native decoding checks the network,
+evidence with the configured native account signature. Every response status has a
+16 MiB body ceiling. The JSON entry count applies separately from embedded binary
+instructions. Certificate fields follow the native limits of 64 KiB for the header,
+128 KiB for the quorum certificate and 512 KiB for the result preimage.
+Typed native decoding checks the network,
 selected input/output and header bindings. The returned `ExplorerTransactionProof`
 is node-supplied evidence, not independently authenticated finality; verify its
 certificate and inclusion against an independently pinned checkpoint before using

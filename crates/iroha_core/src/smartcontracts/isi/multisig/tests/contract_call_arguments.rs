@@ -3,10 +3,12 @@
 /// canonical constructor that Torii and the JS codec use, and return the metadata
 /// value the entrypoint recorded. With `fixed_record`, the nested invocation is
 /// given a fixed argument record (the envelope Torii emitted before the fix).
+/// `listed` installs a list of trigger registrars with or without the multisig account.
 fn approve_canonical_multisig_contract_call(
     entrypoint: &str,
     payload: norito::json::Value,
     fixed_record: bool,
+    listed: Option<bool>,
 ) -> Result<Option<norito::json::Value>, ValidationFail> {
     use iroha_data_model::{
         HasMetadata,
@@ -146,6 +148,19 @@ seiyaku MultisigCallArguments { permission Admin;
         .with_metadata(trigger.action().metadata().clone());
         instructions[0] = Register::trigger(Trigger::new(trigger.id().clone(), action)).into();
     }
+    if let Some(listed) = listed {
+        let registrars = if listed {
+            vec![multisig_id.clone()]
+        } else {
+            Vec::new()
+        };
+        tx.world
+            .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+                iroha_data_model::parameter::trigger_registration::custom_parameter(&registrars)
+                    .expect("bounded registrar list"),
+            ))
+            .expect("install the registrar list");
+    }
     let instructions_hash = HashOf::new(&instructions);
     execute_propose(
         &mut tx,
@@ -190,14 +205,15 @@ fn canonical_multisig_contract_call_executes_parameterized_entrypoint_from_event
         approve_canonical_multisig_contract_call(
             "record",
             norito::json!({ "accepted": true }),
-            false
+            false,
+            None
         )
         .expect("the quorum-reaching approval executes the parameterized contract call"),
         Some(norito::json!(1)),
         "the entrypoint received its argument from the firing event"
     );
     assert_eq!(
-        approve_canonical_multisig_contract_call("touch", norito::json!({}), false)
+        approve_canonical_multisig_contract_call("touch", norito::json!({}), false, None)
             .expect("the quorum-reaching approval executes the zero-parameter contract call"),
         Some(norito::json!(2)),
     );
@@ -205,10 +221,34 @@ fn canonical_multisig_contract_call_executes_parameterized_entrypoint_from_event
         "record",
         norito::json!({ "accepted": true }),
         true,
+        None,
     )
     .expect_err("a fixed argument record is refused when the proposal executes");
     assert!(
         format!("{refusal:?}").contains("fixed argument records are not allowed"),
         "unexpected refusal: {refusal:?}"
+    );
+}
+/// A contract call registers a one-time trigger owned by the multisig account, so a network
+/// with a registrar list runs it only when that account is listed.
+#[test]
+fn multisig_contract_call_needs_the_multisig_account_on_the_registrar_list() {
+    let approve = |listed| {
+        approve_canonical_multisig_contract_call("touch", norito::json!({}), false, Some(listed))
+    };
+    let refusal = format!(
+        "{:?}",
+        approve(false).expect_err("an unlisted multisig account cannot register the trigger")
+    );
+    for part in [
+        "cannot register trigger `msig_cc_",
+        "network parameter `trigger_registration_policy_v1`",
+        "the multisig account itself must be listed",
+    ] {
+        assert!(refusal.contains(part), "`{part}` is missing in: {refusal}");
+    }
+    assert_eq!(
+        approve(true).expect("a listed multisig account calls the contract"),
+        Some(norito::json!(2)),
     );
 }

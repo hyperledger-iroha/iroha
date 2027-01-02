@@ -7,10 +7,7 @@
 use std::{fmt::Write as _, num::NonZeroU64};
 
 use super::{Client, dispatch, join_torii_url};
-use crate::{
-    Error, Result,
-    http::{Method, RequestBuilder as _},
-};
+use crate::{Error, Result, http::Method};
 use iroha_data_model::{
     account::address::ChainDiscriminantGuard, asset::AssetDefinitionId, bridge::SccpNetworkV1,
     sccp::registry::SccpRouteV1,
@@ -22,7 +19,6 @@ use iroha_sccp::api::{
     SccpMessageProofBundleV1, SccpMessageStatusV1, SccpOutboundPageV1, SccpRecentMessagesV1,
     SccpRotationV1, SccpTokenRegistrationV1,
 };
-use iroha_sccp::solana::request::{SolanaAttestationRequestV1, SolanaAttestedV1};
 use iroha_torii_shared::route_catalog::{RouteDescriptor, sccp};
 use norito::json::JsonDeserialize;
 
@@ -115,25 +111,16 @@ impl Sccp<'_> {
         route: RouteDescriptor,
         path_and_query: &str,
     ) -> Result<R> {
-        self.fetch(
-            route.stable_route_id(),
-            self.client.default_request(
-                Method::GET,
-                join_torii_url(&self.client.torii_url, path_and_query),
-            ),
-        )
-        .await
-    }
-
-    async fn fetch<R: JsonDeserialize>(
-        &self,
-        operation: &'static str,
-        request: super::DefaultRequestBuilder,
-    ) -> Result<R> {
+        let operation = route.stable_route_id();
         let response = dispatch::send(
             self.client,
             operation,
-            request.max_response_bytes(MAX_RESPONSE_BYTES),
+            self.client
+                .default_request(
+                    Method::GET,
+                    join_torii_url(&self.client.torii_url, path_and_query),
+                )
+                .max_response_bytes(MAX_RESPONSE_BYTES),
             "application/json",
         )
         .await?;
@@ -554,35 +541,6 @@ impl Sccp<'_> {
             response.certificate.height,
         )?;
         Ok(response)
-    }
-
-    /// Ask the peer to collect the committee's signatures over a finalized Solana record or clock.
-    /// It changes nothing, so it can be repeated. The caller verifies the answer against the
-    /// committee it authenticated.
-    ///
-    /// # Errors
-    /// Structured transport/HTTP/decoding error; 503 while too few validators answer.
-    pub async fn solana_attestation(
-        &self,
-        request: &SolanaAttestationRequestV1,
-    ) -> Result<SolanaAttestedV1> {
-        let route = sccp::SOLANA_ATTESTATIONS;
-        let operation = route.stable_route_id();
-        let body = norito::json::to_vec(request).map_err(|error| Error::InvalidRequest {
-            operation,
-            details: error.to_string(),
-        })?;
-        self.fetch(
-            operation,
-            self.client
-                .default_request(
-                    Method::POST,
-                    join_torii_url(&self.client.torii_url, route.path()),
-                )
-                .header("Content-Type", "application/json")
-                .body(body),
-        )
-        .await
     }
 
     /// Read the exact network, revision and nonce's proof at the selected certificate height.

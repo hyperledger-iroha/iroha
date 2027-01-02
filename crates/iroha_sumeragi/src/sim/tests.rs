@@ -1657,8 +1657,9 @@ fn host_seam_runs_a_wrapped_host() {
 }
 
 /// §13.5 O2 hook: a machine killed at its `n`-th write completion — just before the write is
-/// durable, or right after and before anything waiting for it — for every early completion;
-/// the oracles (O-PBS above all) hold, the machine restarts and the chain goes on.
+/// durable, or right after and before anything waiting for it — for every early completion, with
+/// and without the body-store changes that no durable record covers; the oracles (O-PBS above
+/// all) hold, the machine restarts and the chain goes on.
 #[test]
 fn io_kill_at_each_write_completion() {
     use super::scenario::IoKill;
@@ -1666,8 +1667,9 @@ fn io_kill_at_each_write_completion() {
     let writes = plain.io_completions[0];
     assert!(writes > 40, "{writes}");
     for nth in 1..=24 {
-        for before_durable in [true, false] {
+        for (before_durable, keep) in [(true, false), (false, false), (false, true)] {
             let mut sc = scenarios::smoke(0, 4);
+            sc.keep_unfenced_bodies = keep;
             // The kill and the restart precede the heal time (as every crash of F13/F14/F27).
             sc.heal_at = 12_000;
             sc.duration = 30_000;

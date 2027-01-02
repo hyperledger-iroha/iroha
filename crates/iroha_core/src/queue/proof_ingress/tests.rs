@@ -423,10 +423,7 @@ fn another_copy_of_a_pending_claim_costs_no_proof_check() {
             )
             .unwrap_err();
         assert!(
-            matches!(
-                &refused.err,
-                Error::NexusFeeAdmissionRejected { reason, .. } if reason.contains("pending")
-            ),
+            matches!(&refused.err, Error::MaximumTransactionsPerUser),
             "{:?}",
             refused.err
         );

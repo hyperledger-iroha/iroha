@@ -15907,10 +15907,6 @@
       "selector": "0x1682dae6",
       "signature": "consensusInstance()"
     },
-    "contractURI": {
-      "selector": "0xe8a3d485",
-      "signature": "contractURI()"
-    },
     "controlNonce": {
       "selector": "0x4faac8ca",
       "signature": "controlNonce()"

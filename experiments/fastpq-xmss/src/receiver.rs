@@ -36,7 +36,7 @@ pub const MAX_SEATS: usize = 31;
 pub const MAX_QCS: usize = 256;
 /// Reject oversized transfers before allocating a transcript.
 pub const MAX_PROOF_BYTES: usize = stark::MAX_PROOF_BYTES;
-/// TAG_SIG, Commit, instance, epoch, context, height, view, block hash and result.
+/// TAG_SIG, Commit, instance, epoch, context, height, header view, block hash and result.
 pub const COMMIT_BYTES: usize = 13 + 32 + 8 + 32 + 8 + 8 + 32 + 32;
 
 const HEIGHT_OFFSET: usize = 13 + 32 + 8 + 32;
@@ -82,7 +82,8 @@ impl Batch {
         })
     }
 
-    /// Append a locally reconstructed native vote_preimage(Commit, ...).
+    /// Append a locally reconstructed native vote_preimage(Commit, ...) in the view of
+    /// the block header, which is the same for every certificate of the block.
     /// Bit i identifies seat i. A batch cannot span a gap or epoch boundary.
     pub fn push(&mut self, vote: &[u8; COMMIT_BYTES], signers: u32) -> Option<()> {
         let n = self.keys.len();

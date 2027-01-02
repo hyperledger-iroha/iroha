@@ -3292,6 +3292,10 @@ fields {
     pub sccp_keeper_needs_recovery: int_gauge_vec(&["network"]);
     /// Result of the latest remote keeper attempt, independently per duty.
     pub sccp_keeper_poll_success: int_gauge_vec(&["network", "duty"]);
+    /// Final blocks of this node that wait for their outbound SCCP certificate.
+    pub sccp_outbound_waiting_blocks: int_gauge();
+    /// Whether this validator has an outbound SCCP seat but cannot sign for it.
+    pub sccp_outbound_signer_missing: int_gauge();
     /// Inputs executed by committed global blocks, by the lane that carried them (`0`: the
     /// blocks' own).
     pub sumeragi_global_work_inputs_total: int_counter_vec(&["lane"]);
@@ -3971,7 +3975,8 @@ construct {
         // BLS signature verification counters per latest block
     [pipeline_sig_bls_agg_same pipeline_sig_bls_agg_multi pipeline_sig_bls_deterministic
         pipeline_sig_bls_agg_same_total pipeline_sig_bls_agg_multi_total]
-    [sccp_keeper_unconfigured sccp_keeper_needs_recovery sccp_keeper_poll_success]
+    [sccp_keeper_unconfigured sccp_keeper_needs_recovery sccp_keeper_poll_success
+        sccp_outbound_waiting_blocks sccp_outbound_signer_missing]
     [sumeragi_global_work_inputs_total sumeragi_global_work_merged_frames_total
         sumeragi_global_work_block_inputs sumeragi_global_work_input_slots]
 }
@@ -4268,7 +4273,7 @@ initialize (metrics) {
     sorafs_orderbook_projection_exposition_lock = Mutex::new(());
     sorafs_gateway_compliance_exposition_lock = Mutex::new(());
     [sccp_keeper_unconfigured sccp_keeper_needs_recovery sccp_keeper_poll_success
-        sumeragi_global_work_inputs_total sumeragi_global_work_merged_frames_total
+        sccp_outbound_waiting_blocks sccp_outbound_signer_missing sumeragi_global_work_inputs_total sumeragi_global_work_merged_frames_total
         sumeragi_global_work_block_inputs sumeragi_global_work_input_slots musubi registry]
 }
 epilogue {
@@ -4278,12 +4283,12 @@ epilogue {
 }
 const METRIC_CATALOG_V2: &str = include_str!("metrics/catalog_v2.tsv");
 const METRIC_CATALOG_V2_HEADER: &str = "# iroha-telemetry-metric-catalog-v2";
-const METRIC_CATALOG_V2_ROWS: usize = 666;
-const METRIC_CATALOG_V2_REGISTERED: usize = 633;
-const METRIC_CATALOG_V2_BYTES: usize = 91_101;
+const METRIC_CATALOG_V2_ROWS: usize = 668;
+const METRIC_CATALOG_V2_REGISTERED: usize = 635;
+const METRIC_CATALOG_V2_BYTES: usize = 91_383;
 #[cfg(test)]
 const METRIC_CATALOG_V2_BLAKE3: &str =
-    "f91723068552640495dc9926945dd7b8e5b7efeec7a25559e1f722ad6ffcbeea";
+    "fdf0aec2921e6148e14fce0547fbcffa5a0d15ceed85a699fac1d1d36d77be73";
 
 #[derive(Clone, Copy)]
 struct MetricSpec {

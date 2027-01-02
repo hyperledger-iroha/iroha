@@ -10,15 +10,11 @@ processing. Outcomes use the §5.2.2 error names.
 `flavor = "evm"` follows the EVM inputs (`TairaCertificateV1` with the
 committee and `signerYs` in calldata, unlimited checkpoints). `flavor = "ton"`
 reads the keys from storage, keeps three checkpoint slots and needs
-`next_keys` for a key-changing rotation. `flavor = "solana"` keeps the keys like
-TON and every checkpoint like EVM, checks a payload after `X` like EVM and voids
-one nonce at a time; its instructions act on stored checkpoints only, and each
-checkpoint, mint and void leaves a record (`solana_record`). The flavor is
-bound to the profile: an EVM destination is deployed on `ethereum-mainnet` or
-`bsc-mainnet`, a TON destination on `ton-mainnet`, `ton-testnet` or
-`ton-testnet-kusd`, and a Solana destination on `solana-mainnet` (`Destination`
-refuses any other pair), because a real contract computes its lane, payload
-domain and recipient codec from its own chain.
+`next_keys` for a key-changing rotation. The flavor is bound to the profile: an
+EVM destination is deployed on `ethereum-mainnet` or `bsc-mainnet` and a TON
+destination on `ton-mainnet`, `ton-testnet` or `ton-testnet-kusd` (`Destination` refuses any other
+pair), because a real contract computes its lane, payload domain and recipient
+codec from its own chain.
 
 TON's asynchronous bucket and wallet messages are not modelled: a TON finalize
 or void is shown with the outcome its minter-side checks give; the TON contract
@@ -116,7 +112,6 @@ from .common import (
     TON_CHECKPOINT_SLOTS,
     U64_MAX,
     SccpError,
-    be64,
     saturating_u64_sum,
 )
 from .finality import (
@@ -138,7 +133,7 @@ from .finality import (
 )
 from .hash_to_curve import hash_to_g2
 from .merkle import check_block_ref, check_control_constraints, check_leaf, control_leaf, transfer_leaf
-from .payload import BSC, ETHEREUM, SOLANA, TAIRA, TON, TON_GLOBAL_IDS, Profile, decode_payload, message_id
+from .payload import EVM_CHAIN_IDS, TAIRA, TON, TON_GLOBAL_IDS, Profile, decode_payload, message_id
 
 # The compressed identity of G2 (TON and Taira wire form of `σ = O`); the EVM form is `0^192`.
 IDENTITY_SIGNATURE_COMPRESSED = bytes([0xC0]) + bytes(95)
@@ -186,11 +181,6 @@ def void_frozen_range_ok(first_nonce: int, count: int, limit: int) -> bool:
     if not 0 <= first_nonce <= U64_MAX:
         return False
     return 1 <= count <= limit and count - 1 <= U64_MAX - first_nonce
-
-
-def solana_record(magic: bytes, route: bytes, now_ms: int, *fields: bytes) -> bytes:
-    """An event record of the Solana program (§5.6), which Taira's validators attest byte for byte."""
-    return b"".join([magic, route, be64(now_ms), *fields])
 
 
 def successor_keys_match(keys: list[bytes] | None, root: bytes) -> bool:
@@ -419,15 +409,13 @@ class Destination:
         # The flavor is bound to the profile (the model's `BadConfig`): the EVM constructor takes networkTag
         # 0x41 or 0x42 only (§5.2.1), and a TON minter requires the GLOBALID its profile tag fixes, −239 or −3
         # (§5.3.1).
-        allowed = {"evm": (ETHEREUM, BSC), "ton": tuple(TON_GLOBAL_IDS), "solana": (SOLANA,)}.get(deployment.flavor)
+        allowed = {"evm": tuple(EVM_CHAIN_IDS), "ton": tuple(TON_GLOBAL_IDS)}.get(deployment.flavor)
         if allowed is None:
             raise ValueError(f"unknown destination flavor {deployment.flavor!r}")
         if deployment.network not in allowed:
             raise ValueError(f"a {deployment.flavor} destination is not deployed on {deployment.network.name}")
-        # TON and Solana keep the committee keys in storage; EVM reads them from calldata.
-        self.stores_keys = deployment.flavor != "evm"
-        if self.stores_keys and not successor_keys_match(deployment.pin_keys, deployment.pin_root):
-            raise ValueError(f"a {deployment.flavor} deployment stores the canonical keys of its pinned committee root")
+        if deployment.flavor == "ton" and not successor_keys_match(deployment.pin_keys, deployment.pin_root):
+            raise ValueError("a TON deployment stores the canonical keys of its pinned committee root")
         self.d = deployment
         self.state = State(
             root=deployment.pin_root,
@@ -435,10 +423,9 @@ class Destination:
             start=deployment.pin_start_height,
             high=deployment.pin_start_height - 1,
             until_ms=deployment.pin_until_ms,
-            keys=list(deployment.pin_keys) if self.stores_keys else None,
+            keys=list(deployment.pin_keys) if deployment.flavor == "ton" else None,
         )
         self.events: list[dict] = []
-        self.record: bytes | None = None
 
     # -- helpers -----------------------------------------------------------
 
@@ -461,7 +448,6 @@ class Destination:
         """Run an entry point atomically; return the outcome record."""
         saved_state = copy.deepcopy(self.state)
         saved_events = len(self.events)
-        self.record = None
         try:
             result, stopped = fn(*args)
         except SccpError as err:
@@ -484,14 +470,7 @@ class Destination:
             out["stopped"] = stopped
         if result is not None:
             out["return"] = result
-        if self.record is not None:
-            out["record"] = "0x" + self.record.hex()
         return out
-
-    def _write_record(self, magic: bytes, now_ms: int, *fields: bytes) -> None:
-        """Solana: the account that the instruction leaves for Taira (§5.6)."""
-        if self.d.flavor == "solana":
-            self.record = solana_record(magic, self.d.destination_word, now_ms, *fields)
 
     # -- VerifyCertificate (§5.1.3) --------------------------------------------
 
@@ -760,9 +739,8 @@ class Destination:
         if x.height > st.high:
             st.high = x.height
             changed = True
-        installed = bytes(48)
         if x.rotation:
-            if self.stores_keys and x.next_committee_root != st.root:
+            if self.d.flavor == "ton" and x.next_committee_root != st.root:
                 if not successor_keys_match(next_keys, x.next_committee_root):
                     raise SccpError("BadCommittee", "next_keys")
                 st.keys = list(next_keys)
@@ -784,11 +762,8 @@ class Destination:
                 startHeight=st.start,
             )
             changed = True
-            installed = be64(st.generation) + be64(st.until_ms) + st.root
-        if recorded:
-            self._write_record(b"SCCPCKP1", now_ms, be64(x.height), cid, installed)
-        if x.rotation and not self.live(now_ms):
-            raise _Stop("frozen")
+            if not self.live(now_ms):
+                raise _Stop("frozen")
         return changed
 
     # -- finalize (§5.1.5) ---------------------------------------------------
@@ -811,7 +786,7 @@ class Destination:
             # addr_std in workchain 0 with a nonzero account id that is not the minter.
             if recipient[:4] != bytes(4) or not any(recipient[4:]) or recipient[4:] == self.d.destination_word:
                 raise SccpError("BadRecipient")
-        elif not any(recipient) or recipient == self.d.destination_word[-len(recipient) :]:
+        elif not any(recipient) or recipient == self.d.destination_word[12:]:
             raise SccpError("BadRecipient")
         return payload
 
@@ -857,7 +832,6 @@ class Destination:
         self._emit(
             "SccpFinalized", messageId="0x" + mid.hex(), nonce=payload.nonce, recipient=recipient, tokenAmount=str(payload.amount)
         )
-        self._write_record(b"SCCPMNT1", now_ms, be64(payload.nonce), mid)
         return "0x" + mid.hex(), None
 
     # -- applyControl (§5.1.6) -----------------------------------------------
@@ -924,7 +898,6 @@ class Destination:
         st.consumed.add(payload.nonce)
         st.op_count = bumped_op_count(st.op_count)
         self._emit("SccpVoided", messageId="0x" + mid.hex(), nonce=payload.nonce)
-        self._write_record(b"SCCPVOD1", now_ms, be64(payload.nonce), mid)
         return None, None
 
     def void_frozen(self, first_nonce: int, count: int, now_ms: int) -> dict:
@@ -933,15 +906,10 @@ class Destination:
 
     def _void_frozen(self, first, count, now_ms):
         evm = self.d.flavor == "evm"
-        limit = {
-            "evm": MAX_VOID_FROZEN_RANGE_EVM,
-            "ton": MAX_VOID_FROZEN_RANGE_TON,
-            "solana": 1,
-        }[self.d.flavor]
+        limit = MAX_VOID_FROZEN_RANGE_EVM if evm else MAX_VOID_FROZEN_RANGE_TON
         bad_range = not void_frozen_range_ok(first, count, limit)
         if not evm and not bad_range:
-            # A TON bucket holds as many nonces as one range may have; a Solana record holds one.
-            bad_range = first // limit != (first + (count - 1)) // limit
+            bad_range = first >> 9 != (first + (count - 1)) >> 9
         if bad_range:
             raise SccpError("BadAmount" if evm else "BadRange")
         if self.live(now_ms):
@@ -954,12 +922,11 @@ class Destination:
                 raise SccpError("AlreadyConsumed", nonce=nonce)
         st.consumed.update(nonces)
         st.op_count = bumped_op_count(st.op_count)
-        if self.d.flavor == "ton":
-            self._emit("SccpVoided", messageId="0x" + ZERO32.hex(), firstNonce=first, count=count)
-        else:
+        if evm:
             for nonce in nonces:
                 self._emit("SccpVoided", messageId="0x" + ZERO32.hex(), nonce=nonce)
-                self._write_record(b"SCCPVOD1", now_ms, be64(nonce), ZERO32)
+        else:
+            self._emit("SccpVoided", messageId="0x" + ZERO32.hex(), firstNonce=first, count=count)
         return None, None
 
     # -- verification only ---------------------------------------------------

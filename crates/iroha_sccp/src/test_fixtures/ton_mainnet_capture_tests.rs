@@ -8,8 +8,8 @@
 use super::*;
 use crate::test_support::ton_capture::{
     CAPTURED_ACCOUNT, CAPTURED_BLOCK_SEQNO, CAPTURED_KEY_BLOCK_SEQNO,
-    CAPTURED_PREVIOUS_KEY_BLOCK_SEQNO, CAPTURED_TRANSACTION_LT, forward_link, full_block,
-    key_block_config, shard_block_proof, transaction,
+    CAPTURED_PREVIOUS_KEY_BLOCK_SEQNO, CAPTURED_TRANSACTION_LT, block_header_raw, forward_link,
+    full_block, key_block_config, shard_block_proof, transaction,
 };
 
 /// `K`'s header (from its full header proof) and validator epoch (from its state).
@@ -340,4 +340,56 @@ fn captured_full_block_with_cache_bits_opens_as_a_header_proof() {
     let mut unindexed = raw;
     unindexed[4] &= !0x80;
     assert!(parse_ton_boc(&unindexed).is_none());
+}
+
+/// The deploy path's block time reads a liteserver `getBlockHeader` answer exactly as served (an
+/// indexed `BoC` with a checksum). Before canonicalizing, it refused it as an invalid `BoC`
+/// ("opened requested masterchain header: invalid or unsupported TON BoC").
+#[test]
+fn captured_raw_mode_zero_block_header_yields_the_block_generation_time() {
+    let (block, mode, raw) = block_header_raw();
+    assert_eq!(block.seqno, CAPTURED_BLOCK_SEQNO);
+    assert_eq!(mode, 0);
+    let canonical = ton_canonical_boc_v1(&raw).expect("the served header re-encodes");
+    assert_ne!(
+        raw, canonical,
+        "liteservers serve a non-canonical BoC encoding"
+    );
+    let (full_id, full) = full_block();
+    assert_eq!(full_id, block);
+    let (header, _) = ton_open_masterchain_block(
+        iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+        block,
+        &full,
+        None,
+    )
+    .expect("B header from the full block");
+    for proof in [&raw, &canonical] {
+        assert_eq!(
+            ton_masterchain_generation_time_seconds(
+                iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+                block,
+                proof
+            ),
+            Ok(header.generation_time_seconds())
+        );
+    }
+    let mut foreign = block;
+    foreign.root_hash[0] ^= 1;
+    assert_eq!(
+        ton_masterchain_generation_time_seconds(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
+            foreign,
+            &raw
+        ),
+        Err(TonNativeSourceError::InvalidBoc)
+    );
+    assert!(
+        ton_masterchain_generation_time_seconds(
+            iroha_data_model::bridge::SccpNetworkV1::TonTestnet,
+            block,
+            &raw
+        )
+        .is_err()
+    );
 }

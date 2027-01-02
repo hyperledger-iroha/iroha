@@ -1,8 +1,8 @@
 # Compiled network profile `sora-nexus-v1-qual`: `sora-nexus-v1` for qualification runs.
 #
 # It overrides only the genesis cadence and epoch length (so a short run crosses a mandatory
-# beacon pulse and an epoch boundary), the snapshot interval, and the storage budget (so four
-# local nodes fit a CI runner). Everything else comes from the base profile.
+# beacon pulse and an epoch boundary), the snapshot interval, and the storage budget with its
+# split (so four local nodes fit a CI runner). Everything else comes from the base profile.
 
 [profile]
 id = "sora-nexus-v1-qual"
@@ -17,3 +17,10 @@ create_every_ms = 30000
 
 [policy.nexus.storage]
 local_budget_bytes = 536870912
+
+# 128 MiB Kura, 64 MiB snapshots and 320 MiB SoraFS. The base split suits its large budget only:
+# here it would leave 12.8 MiB for snapshots.
+[policy.nexus.storage.disk_budget_weights]
+kura_blocks_bps = 2500
+wsv_snapshots_bps = 1250
+sorafs_bps = 6250

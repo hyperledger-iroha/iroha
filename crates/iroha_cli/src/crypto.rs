@@ -810,7 +810,12 @@ fn collect_sm2_artifacts(private: &Sm2PrivateKey) -> Sm2Artifacts {
     let private_key_config = encode_sm2_private_key_payload(&distid, &secret)
         .ok()
         .and_then(|payload| PrivateKey::from_bytes(Algorithm::Sm2, &payload).ok())
-        .map_or_else(|| "<unavailable>".to_string(), |pk| pk.to_string());
+        .and_then(|pk| {
+            iroha_crypto::ExposedPrivateKey(pk)
+                .try_to_prefixed_string()
+                .ok()
+        })
+        .unwrap_or_else(|| "<unavailable>".to_owned());
     let private_key_pem = private
         .to_pkcs8_pem()
         .unwrap_or_else(|_| "<unavailable>".to_string());
@@ -858,7 +863,7 @@ sm2_distid_default = "{distid}"
 # enable_sm_openssl_preview = true  # optional: only when deploying the OpenSSL/Tongsuo path
 "#,
         public_key = artifacts.public_key_config,
-        private_key = artifacts.private_key_hex,
+        private_key = artifacts.private_key_config,
         public_key_pem = artifacts.public_key_pem.trim_end(),
         private_key_pem = artifacts.private_key_pem.trim_end(),
         distid = artifacts.distid
@@ -1176,6 +1181,13 @@ mod tests {
                 .expect("public hex")
                 .is_empty()
         );
+        let exported = obj["private_key_config"].as_str().expect("SM2 config key");
+        let private: iroha_crypto::ExposedPrivateKey = exported.parse().expect("load config key");
+        let pair = iroha_crypto::KeyPair::from_private_key(private.0).expect("derive public key");
+        assert_eq!(
+            Some(pair.public_key().to_string().as_str()),
+            obj["public_key_config"].as_str()
+        );
         let public_pem = obj
             .get("public_key_pem")
             .and_then(|v| v.as_str())
@@ -1390,6 +1402,7 @@ mod tests {
         .expect("export sm2");
         assert_eq!(ctx.lines.len(), 1);
         let snippet = &ctx.lines[0];
+        assert!(snippet.contains(r#"private_key = "sm2:"#));
         assert!(
             snippet.contains("BEGIN PUBLIC KEY"),
             "snippet missing public key PEM block"

@@ -1,22 +1,28 @@
-//! Recipient-owned claim bundles, verified over one original light-client observation.
+//! The proof of a burn or a void with the advances it needs, verified over one original
+//! light-client observation, and the recipient's own bundle for a burn.
 
-use super::*;
+use super::{
+    catch_up::{CatchUp, Purpose},
+    *,
+};
 use iroha_data_model::{
     account::{Account, AccountAddress, AccountId},
     isi::{
         Register,
         sccp::{AdvanceSccpLightClientV1, SubmitSccpInboundMessageV1},
     },
-    parameter::Parameters,
     sccp::light_client::SccpLcAdvanceBytesV1,
 };
-use iroha_sccp::{light_client::proof::SccpNormalizedEventV1, v1::payload::SccpTransferPayloadV1};
+use iroha_sccp::{
+    light_client::{SccpLcError, proof::SccpNormalizedEventV1},
+    v1::payload::SccpTransferPayloadV1,
+};
 use iroha_sccp_rpc::builders::{AdvanceBudgetV1, build_verified};
 
 /// Build and verify one advance of the light client that `replay` holds.
 ///
 /// A source that fails midway yields a shorter advance that is as valid, so all of them are
-/// asked for a whole one first: a claim is limited to a number of advances, not of steps. The
+/// asked for a whole one first: a run is limited to a number of advances, not of steps. The
 /// last of them may only be behind the others, so whatever it answers, a shorter one is next.
 pub(super) fn verified_advance(
     builder: &dyn SourceChainBuilder,
@@ -27,7 +33,7 @@ pub(super) fn verified_advance(
     let build = |budget| {
         build_verified(
             builder,
-            || builder.advance(&client.head, budget),
+            || builder.advance(replay, budget),
             |advance| replay.clone().advance(advance, now).map(|_| ()),
         )
     };
@@ -38,8 +44,42 @@ pub(super) fn verified_advance(
     })
 }
 
-/// One finite recipient transaction, including locally verified prerequisite advances.
+/// The source event that a run proves.
+#[derive(Clone, Copy)]
+enum Wanted<'a> {
+    /// A burn with this payload. A source that proves another one is passed over.
+    Burn(&'a SourceEventRefV1, &'a [u8]),
+    /// A void, which the caller compares with the record that it refunds.
+    Void(&'a SourceEventRefV1),
+}
+
+impl<'a> Wanted<'a> {
+    fn purpose(self) -> Purpose {
+        match self {
+            Self::Burn(..) => Purpose::Claim,
+            Self::Void(_) => Purpose::Refund,
+        }
+    }
+
+    fn reference(self) -> &'a SourceEventRefV1 {
+        match self {
+            Self::Burn(event, _) | Self::Void(event) => event,
+        }
+    }
+
+    fn check(self, event: &SccpNormalizedEventV1) -> Result<(), SccpLcError> {
+        match self {
+            Self::Burn(_, payload) => require_event_payload(event, payload)
+                .map_err(|_| SccpLcError::MalformedFrame("claim payload")),
+            Self::Void(_) => Ok(()),
+        }
+    }
+}
+
+/// The proof of one source event, with the locally verified advances that it needs first.
 pub(super) struct Evidence {
+    /// The event as the proof shows it.
+    pub event: SccpNormalizedEventV1,
     pub advances: Vec<AdvanceSccpLightClientV1>,
     pub source: SourceEvidenceV1,
     pub trust: Vec<SccpEvidenceItemV1>,
@@ -75,6 +115,7 @@ impl TairaLightClientView for View<'_> {
     }
 }
 
+/// The proof of a burn with `payload`.
 pub(super) fn prove_claim(
     profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
     client: &BlockingClient,
@@ -82,20 +123,43 @@ pub(super) fn prove_claim(
     network: SccpNetworkV1,
     builder: &dyn SourceChainBuilder,
     (event, payload): (&SourceEventRefV1, &[u8]),
-    max_advances: u16,
+    catch_up: CatchUp,
+) -> Result<Evidence> {
+    let wanted = Wanted::Burn(event, payload);
+    prove_event(
+        profiles, client, authority, network, builder, wanted, catch_up,
+    )
+}
+
+/// The proof of a void. Its caller compares [`Evidence::event`] with the record that it refunds
+/// before it sends anything.
+pub(super) fn prove_void(
+    profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
+    client: &BlockingClient,
+    authority: &origin::AuthenticatedOrigin,
+    network: SccpNetworkV1,
+    builder: &dyn SourceChainBuilder,
+    event: &SourceEventRefV1,
+) -> Result<Evidence> {
+    let (wanted, catch_up) = (Wanted::Void(event), CatchUp::alone(network));
+    prove_event(
+        profiles, client, authority, network, builder, wanted, catch_up,
+    )
+}
+
+fn prove_event(
+    profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
+    client: &BlockingClient,
+    authority: &origin::AuthenticatedOrigin,
+    network: SccpNetworkV1,
+    builder: &dyn SourceChainBuilder,
+    wanted: Wanted<'_>,
+    catch_up: CatchUp,
 ) -> Result<Evidence> {
     let original = ToriiLightClient::authenticated(client, authority, network, profiles)?;
     let now = authority.source_verification_time_ms(wall_clock_ms());
-    let mut evidence = build(
-        &original,
-        original.replay()?,
-        builder,
-        event,
-        payload,
-        max_advances,
-        now,
-    )?;
-    super::require_ton_reference(event, &evidence.source)?;
+    let mut evidence = build(&original, original.replay(), builder, wanted, catch_up, now)?;
+    super::require_ton_reference(wanted.reference(), &evidence.source)?;
     let trust = original.retained_trust(&evidence.advances, &evidence.source, now)?;
     evidence.trust.push(trust);
     Ok(evidence)
@@ -105,9 +169,8 @@ fn build(
     original: &dyn TairaLightClientView,
     mut replay: LightClientReplayV1,
     builder: &dyn SourceChainBuilder,
-    event: &SourceEventRefV1,
-    payload: &[u8],
-    max_advances: u16,
+    wanted: Wanted<'_>,
+    catch_up: CatchUp,
     now: u64,
 ) -> Result<Evidence> {
     let network = replay.network();
@@ -115,6 +178,7 @@ fn build(
         builder.network() == network,
         "source builder differs from the original light-client network"
     );
+    let stored = replay.clone();
     let mut advances = Vec::new();
     loop {
         let view = View {
@@ -122,26 +186,37 @@ fn build(
             replay: &replay,
             checkpoints: std::cell::RefCell::new(Vec::new()),
         };
+        let verify = |state: &LightClientReplayV1, evidence: &SourceEvidenceV1| {
+            let mut check = state.clone();
+            check.record_checkpoints(&view.checkpoints.borrow());
+            let verified = check.verify_evidence(evidence, now)?;
+            wanted.check(&verified.event)?;
+            Ok::<_, SccpLcError>(verified.event)
+        };
         let proof = build_verified(
             builder,
-            || builder.evidence(event, &view, now),
-            |evidence| {
-                let mut check = replay.clone();
-                check.record_checkpoints(&view.checkpoints.borrow());
-                let verified = check.verify_evidence(evidence, now)?;
-                require_event_payload(&verified.event, payload).map_err(|_| {
-                    iroha_sccp::light_client::SccpLcError::MalformedFrame("claim payload")
-                })
-            },
+            || builder.evidence(wanted.reference(), &view, now),
+            |evidence| verify(&replay, evidence).map(|_| ()),
         );
         let missing = match proof {
             Ok(source) => {
-                eyre::ensure!(
-                    max_advances == 0
-                        || advances.len() + source.backfills.len() <= usize::from(max_advances),
-                    "claim prerequisites exceed --max-advances; use separate keeper advances first"
-                );
+                let event = verify(&replay, &source)?;
+                match catch_up {
+                    CatchUp::Bundled(limit) => eyre::ensure!(
+                        advances.len() + source.backfills.len() <= usize::from(limit),
+                        "claim prerequisites exceed --max-advances; use separate keeper advances \
+                         first"
+                    ),
+                    // The sources failed at first for another reason than a missing epoch.
+                    CatchUp::Separate
+                        if !advances.is_empty() && verify(&stored, &source).is_ok() =>
+                    {
+                        advances.clear();
+                    }
+                    CatchUp::Separate | CatchUp::Never => {}
+                }
                 return Ok(Evidence {
+                    event,
                     advances,
                     source,
                     trust: Vec::new(),
@@ -149,25 +224,40 @@ fn build(
             }
             // The stored head may be behind the event. The last source can have failed for
             // another reason than the ones before it, so its error does not decide this.
-            Err(missing)
-                if missing.is_source_failure() && advances.len() < usize::from(max_advances) =>
-            {
+            Err(missing) if missing.is_source_failure() && advances.len() < catch_up.limit() => {
                 missing
+            }
+            Err(missing) if missing.is_source_failure() && catch_up == CatchUp::Separate => {
+                return Err(super::catch_up::not_enough(
+                    wanted.purpose(),
+                    network,
+                    &missing,
+                ));
             }
             Err(error) => return Err(error.into()),
         };
         let current = replay.light_client()?;
         let advance = verified_advance(builder, &replay, now).map_err(|error| {
-            eyre!("no proof of the burn yet ({missing}), and no advance that could help: {error}")
+            eyre!(
+                "no proof of the {} yet ({missing}), and no advance that could help: {error}",
+                wanted.purpose().event()
+            )
         })?;
-        replay.advance(&advance, now)?;
+        let delta = replay.advance(&advance, now)?;
+        if catch_up == CatchUp::Separate && delta.new_sets.is_empty() {
+            // The epoch of the event is not what is missing.
+            return Err(missing.into());
+        }
         eyre::ensure!(
             replay.light_client()?.state_hash != current.state_hash,
             "source advance makes no progress; wait for source finality or separate keeper catch-up"
         );
         advances.push(AdvanceSccpLightClientV1 {
             network,
-            expected_state_hash: Some(current.state_hash),
+            // A bundle fails as a whole if the light client moved. An advance on its own that
+            // comes second changes nothing instead.
+            expected_state_hash: matches!(catch_up, CatchUp::Bundled(_))
+                .then_some(current.state_hash),
             advance,
         });
     }
@@ -227,25 +317,6 @@ pub(super) fn instructions(
         .into(),
     );
     Ok(instructions)
-}
-
-/// Refuse a bundle that no block can hold, before anything is signed.
-pub(super) fn require_block_room(
-    instructions: &[InstructionBox],
-    parameters: &Parameters,
-) -> Result<()> {
-    let limit = iroha_core::state::gas_limit_from_parameters(parameters);
-    let schedule = iroha_core::zk_validity_policy::committed_gas(parameters)
-        .map_err(|error| eyre!("the committed gas schedule is unreadable: {error}"))?;
-    let gas = iroha_core::gas::meter_instructions(instructions, &schedule)
-        .map_err(|error| eyre!("cannot price the claim: {error}"))?;
-    eyre::ensure!(
-        gas <= limit,
-        "the claim and the light-client advances before it need {gas} gas and a block holds \
-         {limit}; run `iroha sccp light-client advance` until the light client is current, then \
-         claim again"
-    );
-    Ok(())
 }
 
 /// Bind independently discovered bytes to the event authenticated by the native verifier.

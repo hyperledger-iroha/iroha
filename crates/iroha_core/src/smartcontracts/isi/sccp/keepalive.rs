@@ -97,7 +97,8 @@ pub(crate) fn payload(input: &TransactionEntrypoint) -> Option<&TransactionPaylo
     }
 }
 
-/// K3/K5 signed shape: one Keepalive, an Ed25519 authority and canonical empty fee intent.
+/// K3/K5 signed shape: one Keepalive, an Ed25519 authority, canonical empty fee intent and
+/// neither metadata nor attachments.
 #[must_use]
 pub fn valid_shape(payload: &TransactionPayload) -> bool {
     if cfg!(all(test, sumeragi_core_mutation = "HC279")) {
@@ -108,6 +109,19 @@ pub fn valid_shape(payload: &TransactionPayload) -> bool {
         && payload.fee_payment.sponsor_program().is_none()
         && payload.fee_payment.charge_limits().is_empty()
         && payload.fee_payment.gas_limit().is_none()
+        && payload.metadata.is_empty()
+        && payload.attachments.is_none()
+}
+
+/// Borrow the payload of a Keepalive that a proposer may choose: a direct external input of
+/// the exact signed shape.
+pub(crate) fn proposable(input: &TransactionEntrypoint) -> Option<&TransactionPayload> {
+    match input {
+        TransactionEntrypoint::External(signed) => {
+            Some(signed.payload()).filter(|payload| valid_shape(payload))
+        }
+        _ => None,
+    }
 }
 
 /// Parent-state SCCP heartbeat predicate, independent of this height's finalizer outcome.

@@ -1,0 +1,44 @@
+{
+  "taira": "https://taira.sora.org:9445",
+  "directory": "/var/lib/sccp-relayer",
+  "iroha": {
+    "path": "/opt/sccp-relayer/iroha",
+    "config": "/etc/sccp-relayer/relayer.toml",
+    "genesis": {
+      "signed_genesis": "/opt/sccp-relayer/genesis.signed.nrt",
+      "genesis_manifest": "/opt/sccp-relayer/genesis.json",
+      "genesis_public_key": "<public key of the genesis signer>",
+      "genesis_hash": "<hash of the signed genesis block>",
+      "world_schema_hash": "<hash of the world schema>"
+    }
+  },
+  "ton_api": "https://testnet.toncenter.com/api/v2",
+  "limits": { "claims_per_day": 100, "xor_per_day": 5, "low_xor": 5, "smallest_claim": 0.1 },
+  "routes": [
+    {
+      "network": "ton-testnet",
+      "revision": 1,
+      "servers": ["<address:port:key of a liteserver>", "<another one>"],
+      "key": "/etc/sccp-relayer/ton.key",
+      "wallet": "0:<64 hexadecimal digits>",
+      "low": 1
+    },
+    {
+      "network": "ton-testnet-kusd",
+      "revision": 1,
+      "servers": ["<address:port:key of a liteserver>", "<another one>"],
+      "key": "/etc/sccp-relayer/ton.key",
+      "wallet": "0:<64 hexadecimal digits>",
+      "low": 1
+    },
+    {
+      "network": "ethereum-sepolia",
+      "revision": 1,
+      "servers": ["https://ethereum-sepolia-rpc.publicnode.com", "https://sepolia.gateway.tenderly.co", "https://sepolia.drpc.org"],
+      "key": "/etc/sccp-relayer/sepolia.key",
+      "wallet": "0x<40 hexadecimal digits>",
+      "low": 0.01,
+      "from": "<number of the block in which its contract was made>"
+    }
+  ]
+}

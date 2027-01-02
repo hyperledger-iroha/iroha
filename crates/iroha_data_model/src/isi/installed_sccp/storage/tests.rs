@@ -2,6 +2,10 @@
 
 use super::*;
 use crate::sccp::{
+    deployment::{
+        SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1, SccpSolanaDeploymentV1,
+        SccpTonCodeRefV1, SccpTonDeploymentV1,
+    },
     fast_pause::{SccpFastPauseEndorsementV1, SccpPassPositionV1},
     inbound::{SccpInboundStatusV1, SccpPendingReasonV1, SccpSourceLocatorV1},
     light_client::{
@@ -9,6 +13,7 @@ use crate::sccp::{
         SccpLightClientParamsV1,
     },
     outbound::SccpOutboundStatusV1,
+    registry::SccpRouteRevisionV1,
 };
 use iroha_crypto::{Hash, HashOf};
 use std::collections::BTreeSet;
@@ -261,12 +266,16 @@ fn bare_layout_is_fixed_and_both_decoders_must_accept_the_row() {
 
 #[test]
 fn source_rejects_expanded_route_even_inside_keys_and_values() {
-    for new in [Expanded::TonTestnetKusd, Expanded::SolanaMainnet] {
-        refuses_expanded_network(new);
+    for new in [
+        Expanded::TonTestnetKusd,
+        Expanded::SolanaTestnet,
+        Expanded::EthereumSepolia,
+    ] {
+        source_rejects(new);
     }
 }
 
-fn refuses_expanded_network(new: Expanded) {
+fn source_rejects(new: Expanded) {
     let id = root(2);
     let escrow = sccp_network_escrow_account_id_v1(&id, new).unwrap();
     macro_rules! refuse {
@@ -304,46 +313,60 @@ fn refuses_expanded_network(new: Expanded) {
     refuse!("light_clients", Expanded::TonTestnet, invalid);
 }
 
+/// A retained route keeps its deployments, and none of them can be a Solana bridge.
 #[test]
-fn source_rejects_an_expanded_deployment_under_an_installed_route() {
-    use crate::sccp::{
-        deployment::{
-            SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1, SccpSolanaDeploymentV1,
-        },
-        registry::SccpRouteRevisionV1,
-    };
-    let id = root(2);
-    let network = Expanded::EthereumMainnet;
+fn route_revisions_keep_the_two_installed_deployment_families() {
+    let id = root(6);
+    let network = Expanded::TonTestnet;
+    let key = encode(&network).unwrap();
     let escrow = sccp_network_escrow_account_id_v1(&id, network).unwrap();
-    let project = |deployment| {
-        let mut route = SccpRouteV1::empty(network, escrow.clone()).unwrap();
-        let pin = SccpCommitteePinV1 {
-            generation: 1,
-            committee_root: [2; 32],
-            start_height: 1,
-            until_ms: 9,
-        };
-        route
-            .revisions
-            .insert(1, SccpRouteRevisionV1::staged(1, deployment, pin, 1_000, 5));
-        let (key, value) = (encode(&network).unwrap(), encode(&route).unwrap());
-        table("world.sccp_routes")
-            .project(&id, &key, &value)
-            .map(|(_, copied)| assert_eq!(copied, value))
+    let code = SccpTonCodeRefV1 {
+        hash: [3; 32],
+        depth: 2,
     };
-    project(SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
-        address: [3; 20],
-        runtime_code_hash: [4; 32],
-    }))
-    .expect("an installed deployment keeps its bytes");
-    assert!(matches!(
-        project(SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
-            program: [3; 32],
-            route: [4; 32],
-            program_hash: [5; 32],
-        })),
-        Err(MigrationError::Source(_))
-    ));
+    for (deployment, retained) in [
+        (
+            SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
+                address: [1; 20],
+                runtime_code_hash: [2; 32],
+            }),
+            true,
+        ),
+        (
+            SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
+                master_account: [1; 32],
+                minter_code: code,
+                wallet_code: code,
+                bucket_code: code,
+            }),
+            true,
+        ),
+        (
+            SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+                program: [1; 32],
+                program_hash: [2; 32],
+                bridge: [3; 32],
+            }),
+            false,
+        ),
+    ] {
+        let mut route = SccpRouteV1::empty(network, escrow.clone()).unwrap();
+        let committee = SccpCommitteePinV1 {
+            generation: 1,
+            committee_root: [4; 32],
+            start_height: 5,
+            until_ms: 6,
+        };
+        let revision = SccpRouteRevisionV1::staged(1, deployment, committee, 7, 8);
+        route.revisions.insert(1, revision);
+        let value = encode(&route).unwrap();
+        let projected = table("world.sccp_routes").project(&id, &key, &value);
+        if retained {
+            projected.unwrap();
+        } else {
+            assert!(matches!(projected, Err(MigrationError::Source(_))));
+        }
+    }
 }
 
 #[test]

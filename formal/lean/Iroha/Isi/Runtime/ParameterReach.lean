@@ -120,6 +120,40 @@ theorem reach_policies_readable {e dflt} {w w' : World State} (h : Reach (Step e
   | custom h => exact setCustom_policies_readable before h
   | next _ => exact before
 
+/-- After genesis no custom parameter installs the trigger registration list or takes it away. -/
+theorem setCustom_registrars_kept {e a id p} {w w' : World State} (later : 2 ≤ w.fam.height)
+    (h : (setCustom e a id p).run w = .ok ((), w')) : w'.fam.height = w.fam.height ∧
+      (committedRegistrars e w'.fam = .absent ↔ committedRegistrars e w.fam = .absent) := by
+  constructor
+  · obtain ⟨_, _, _, rfl⟩ := (setCustom_ok ..).1 h; rfl
+  · by_cases same : id = registrarsId
+    · subst same
+      obtain ⟨slot, l, now, _⟩ := setCustom_registrars h
+      have was : committedRegistrars e w.fam ≠ .absent := slot.resolve_left (by omega)
+      simp [now, was]
+    · rw [setCustom_registrars_other same h]
+
+/-- After genesis a network without the trigger registration list never gets one, and a network with the
+list never loses it. Only an account with `CanSetParameters` replaces its value. -/
+theorem reach_registrars {e dflt} {w w' : World State} (h : Reach (Step e dflt) w w') (later : 2 ≤ w.fam.height) :
+    committedRegistrars e w'.fam = .absent ↔ committedRegistrars e w.fam = .absent := by
+  have keep : 2 ≤ w'.fam.height ∧
+      (committedRegistrars e w'.fam = .absent ↔ committedRegistrars e w.fam = .absent) := by
+    refine h.invariant (P := fun v => 2 ≤ v.fam.height ∧
+      (committedRegistrars e v.fam = .absent ↔ committedRegistrars e w.fam = .absent)) ?_ ⟨later, Iff.rfl⟩
+    intro v v' before step
+    cases step with
+    | sumeragi h => obtain ⟨_, _, rfl⟩ := (setSumeragi_ok ..).1 h; exact before
+    | block h => rename_i p; obtain ⟨_, _, rfl⟩ := (setBlock_ok ..).1 h; cases p <;> exact before
+    | transaction h => obtain ⟨_, _, rfl⟩ := (setTransaction_ok ..).1 h; exact before
+    | contract h => obtain ⟨_, _, _, rfl⟩ := (setContract_ok ..).1 h; exact before
+    | executor h => obtain ⟨_, _, _, rfl⟩ := (setExecutor_ok ..).1 h; exact before
+    | custom h =>
+      obtain ⟨height, list⟩ := setCustom_registrars_kept before.1 h
+      exact ⟨height ▸ before.1, list.trans before.2⟩
+    | next hh => exact ⟨Nat.le_trans before.1 hh, before.2⟩
+  exact keep.2
+
 isi "iroha.set_parameter" / "Sumeragi" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/sumeragi/schedule.rs::pub fn validate_parameter_change(",
@@ -177,6 +211,8 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/state/parliament_candidate_testing.rs::pub(crate) fn consume_parliament_candidate_testing_parameter(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn admit_test_network_operator(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(crate) fn admit_parameter(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/state/network_policy_routes.rs::pub(crate) fn for_transaction(",
     "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
     "crates/iroha_data_model/src/account/address.rs::pub(crate) fn parse_precharged_i105(",
@@ -193,17 +229,27 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::pub const XMSS_PARAMETER_ID_V1:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::const WIDTH:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::const MAX_SEATS:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::fn validate(",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::pub fn decode_xmss_parameter_v1(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
     "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
+    "crates/iroha_core/src/state/parameter_publication.rs::fn refuse_privacy_pool_reserves(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn backs_privacy_pool(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn require_active_beneficial_with_owner("]
   model := setCustom
   characterization := [setCustom_ok]
   effects := [setCustom_within]
   authority := [setCustom_authority]
   invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once,
-    setCustom_fees_preserve_identity, setCustom_pq_genesis, setCustom_voting_order, setCustom_service,
-    setCustom_policy, setCustom_policies_readable, setCustom_staking_custody]
+    setCustom_fees_preserve_identity, setCustom_xmss_genesis, setCustom_pq_genesis,
+    setCustom_voting_order, setCustom_service, setCustom_policy, setCustom_policies_readable,
+    setCustom_staking_custody, setCustom_pool_reserves, setCustom_registrars, setCustom_registrars_other,
+    setCustom_registrars_kept]
 
 end Iroha.Isi.Runtime.Parameters

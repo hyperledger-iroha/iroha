@@ -21,7 +21,7 @@ mod privacy_capability_manifest;
 pub mod privacy_native_actions;
 pub mod privacy_wallet_bundle;
 pub mod privacy_wallet_worker;
-mod privacy_x509_transaction;
+mod privacy_x509_inspection;
 mod public_finality_checkpoint;
 mod ram_lfe_statements;
 mod scheduled_contract_trigger;
@@ -39,12 +39,8 @@ use core::{
 };
 use futures::executor::block_on;
 use hex::encode as hex_encode;
-use iroha_core_privacy::{
-    privacy_engines::vega::{VegaMdlConsensusBindingV1, derive_device_authentication_digest_v1},
-    privacy_profiles::{
-        CompiledPrivacyProfileV1, compiled_privacy_profile_catalog_v1, compiled_privacy_profile_v1,
-        validate_local_privacy_compiled_profile_catalog_archive_v1,
-    },
+use iroha_core_privacy::privacy_profiles::{
+    compiled_privacy_profile_catalog_v1, validate_local_privacy_compiled_profile_catalog_archive_v1,
 };
 use iroha_crypto::{
     Algorithm, ExposedPrivateKey, Hash, HashOf, KeyPair, LaneCommitmentId, PrivateKey, PublicKey,
@@ -117,15 +113,10 @@ use iroha_data_model::{
     prelude::AccountId,
     privacy::{
         IrohaZkAmsProofV1, IrohaZkAmsStatementV1, PRIVACY_BRIDGE_ABI_VERSION_V1,
-        PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1, PrivacyChallengeV1,
-        PrivacyCompiledProfileCatalogV1, PrivacyConsensusLimitsV1, PrivacyCredentialDocumentTypeV1,
-        PrivacyIssuerIdV1, PrivacyP256PointV1, PrivacyRuntimeProofEnvelopeV1,
-        PrivacyRuntimeProofV1, PrivacyRuntimeProtocolIdV1, PrivacyRuntimeStatementV1,
-        PrivacySessionTranscriptDigestV1, PrivacyStatementContextV1,
-        PrivacyTransactionIntentDigestV1, PrivacyVegaDeviceAuthenticationDigestV1,
-        PrivacyVegaIssuerRecordDigestV1, PrivacyVegaMdlDateV1, PrivacyVegaMdlDigestAlgorithmV1,
-        PrivacyVegaMdlNamespaceV1, PrivacyVegaMdlSignatureAlgorithmV1,
-        PrivacyX509ExtendedKeyUsageV1, PrivacyZkAmsActionV1, VegaExistingCredentialStatementV1,
+        PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1, PrivacyCompiledProfileCatalogV1,
+        PrivacyConsensusLimitsV1, PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProofV1,
+        PrivacyRuntimeProtocolIdV1, PrivacyRuntimeStatementV1, PrivacyTransactionIntentDigestV1,
+        PrivacyX509ExtendedKeyUsageV1, PrivacyZkAmsActionV1,
     },
     proof::{
         ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyId,
@@ -5692,32 +5683,6 @@ mod tests {
                 .unwrap();
             assert!(parse_provider_ingest_completion_authority(&authority).is_err());
         });
-    }
-    #[test]
-    fn privacy_capability_native_builder_rejects_offline_inspection() {
-        ensure_python();
-        let private_key = parse_private_key(&[0x11; 32]).expect("seeded private key");
-        let authority = AccountId::new(PublicKey::from(private_key))
-            .canonical_i105()
-            .expect("canonical authority");
-        let mut builder = TransactionBuilder::new(
-            &python_test_network_id(),
-            &authority,
-            authority_fee_payment_json(),
-            753,
-        )
-        .expect("ordinary transaction builder");
-        let inspected = privacy_capability_manifest::PyPrivacyExact12CapabilityManifestV1::test_binding_for_protocol(
-            PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1,
-        );
-        Python::attach(|py| {
-            let manifest = Py::new(py, inspected).expect("native inspection object");
-            let error = builder
-                .bind_privacy_exact12_capability_manifest_v1(manifest.bind(py).borrow())
-                .expect_err("public native builder must reject an offline archive");
-            assert!(error.to_string().contains("inspection-only"));
-        });
-        assert!(builder.privacy_capability_manifest.is_none());
     }
     #[test]
     fn faucet_claim_hash_matches_canonical_payload_and_binds_all_three_fields() {
@@ -11741,89 +11706,9 @@ impl Instruction {
         self.clone()
     }
 }
-fn python_compiled_privacy_profile_v1(
-    protocol_id: PrivacyRuntimeProtocolIdV1,
-    protocol_label: &str,
-) -> PyResult<CompiledPrivacyProfileV1> {
-    compiled_privacy_profile_v1(protocol_id).map_err(|error| {
-        PyRuntimeError::new_err(format!(
-            "compiled {protocol_label} privacy profile is unavailable: {error}"
-        ))
-    })
-}
-fn python_nonzero_privacy_digest_v1(value: &[u8], field: &str) -> PyResult<[u8; 32]> {
-    let digest = fixed_array::<32>(value, field)?;
-    if digest == [0; 32] {
-        return Err(PyValueError::new_err(format!(
-            "{field} must not be the all-zero sentinel"
-        )));
-    }
-    Ok(digest)
-}
-fn python_bind_vega_device_authentication_digest_v1(
-    mut statement: VegaExistingCredentialStatementV1,
-    canonical_genesis_hash: [u8; 32],
-) -> PyResult<VegaExistingCredentialStatementV1> {
-    let digest = {
-        let binding =
-            VegaMdlConsensusBindingV1::from_context(&statement.context, canonical_genesis_hash);
-        derive_device_authentication_digest_v1(&statement, &binding).map_err(|error| {
-            PyValueError::new_err(format!(
-                "invalid Vega public device-authentication statement: {error}"
-            ))
-        })?
-    };
-    statement.device_authentication_digest = digest;
-    Ok(statement)
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit consensus statement fields"
-)]
-fn python_vega_statement_v1(
-    context: PrivacyStatementContextV1,
-    canonical_genesis_hash: [u8; 32],
-    issuer_id: [u8; 32],
-    issuer_record_epoch: u64,
-    issuer_record_digest: [u8; 32],
-    issuer_public_key: [u8; 33],
-    presentation_year: u16,
-    presentation_month: u8,
-    presentation_day: u8,
-    minimum_age_years: u8,
-    reader_challenge: [u8; 32],
-    session_transcript_digest: [u8; 32],
-) -> PyResult<VegaExistingCredentialStatementV1> {
-    python_bind_vega_device_authentication_digest_v1(
-        VegaExistingCredentialStatementV1 {
-            context,
-            issuer_id: PrivacyIssuerIdV1::new(issuer_id),
-            issuer_record_epoch,
-            issuer_record_digest: PrivacyVegaIssuerRecordDigestV1::new(issuer_record_digest),
-            document_type: PrivacyCredentialDocumentTypeV1::Iso18013_5Mdl,
-            namespace: PrivacyVegaMdlNamespaceV1::OrgIso18013_5_1,
-            digest_algorithm: PrivacyVegaMdlDigestAlgorithmV1::Sha256,
-            issuer_authentication_algorithm: PrivacyVegaMdlSignatureAlgorithmV1::CoseSign1Es256,
-            device_authentication_algorithm: PrivacyVegaMdlSignatureAlgorithmV1::CoseSign1Es256,
-            issuer_public_key: PrivacyP256PointV1::new(issuer_public_key),
-            device_authentication_digest: PrivacyVegaDeviceAuthenticationDigestV1::new([0; 32]),
-            presentation_date: PrivacyVegaMdlDateV1 {
-                year: presentation_year,
-                month: presentation_month,
-                day: presentation_day,
-            },
-            minimum_age_years,
-            reader_challenge: PrivacyChallengeV1::new(reader_challenge),
-            session_transcript_digest: PrivacySessionTranscriptDigestV1::new(
-                session_transcript_digest,
-            ),
-        },
-        canonical_genesis_hash,
-    )
-}
 /// Native transaction builder with JSON instruction support.
 ///
-/// Generic privacy proving is intentionally absent: the Rust-owned wallet
+/// Privacy proving is intentionally absent: the Rust-owned wallet
 /// worker accepts an owner-only credential path and returns signed public wire.
 #[pyclass(from_py_object, module = "iroha_native._crypto")]
 #[derive(Clone)]
@@ -11840,8 +11725,6 @@ struct TransactionBuilder {
     metadata: Metadata,
     executable_override: Option<Executable>,
     attachments: Option<ProofAttachmentList>,
-    privacy_capability_manifest:
-        Option<privacy_capability_manifest::PyPrivacyExact12CapabilityManifestV1>,
 }
 impl TransactionBuilder {
     fn try_add_proof_attachment(&mut self, attachment: ProofAttachment) -> PyResult<()> {
@@ -11858,29 +11741,6 @@ impl TransactionBuilder {
             }),
         }
         .map_err(|error| PyValueError::new_err(format!("invalid proof attachment list: {error}")))
-    }
-    fn require_empty_privacy_action_builder_v1(
-        &self,
-        protocol_id: PrivacyRuntimeProtocolIdV1,
-        protocol_label: &str,
-    ) -> PyResult<()> {
-        if self.explicit_batch
-            || !self.executable_items.is_empty()
-            || self.executable_override.is_some()
-            || self.attachments.is_some()
-        {
-            return Err(PyValueError::new_err(format!(
-                "native {protocol_label} action requires an otherwise empty transaction builder"
-            )));
-        }
-        let manifest = self.privacy_capability_manifest.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err(format!(
-                "native {protocol_label} construction requires a validated Torii Exact12 capability manifest"
-            ))
-        })?;
-        manifest.require_authenticated_network(self.network_id)?;
-        manifest.require_network_profile(protocol_id)?;
-        Ok(())
     }
     fn validate_executable(&self) -> PyResult<()> {
         if self.executable_override.is_some()
@@ -11959,7 +11819,6 @@ impl TransactionBuilder {
         self.explicit_batch = false;
         self.executable_override = None;
         self.attachments = None;
-        self.privacy_capability_manifest = None;
     }
 }
 #[pymethods]
@@ -11996,26 +11855,7 @@ impl TransactionBuilder {
             metadata: Metadata::default(),
             executable_override: None,
             attachments: None,
-            privacy_capability_manifest: None,
         })
-    }
-    /// Bind the exact canonical manifest fetched from authenticated Torii state.
-    ///
-    /// Every native privacy constructor consumes this binding and rejects a
-    /// locally available profile unless its complete tuple is active and
-    /// byte-for-byte equal to the committed manifest row.
-    fn bind_privacy_exact12_capability_manifest_v1(
-        &mut self,
-        manifest: PyRef<'_, privacy_capability_manifest::PyPrivacyExact12CapabilityManifestV1>,
-    ) -> PyResult<()> {
-        manifest.require_authenticated_network(self.network_id)?;
-        if self.privacy_capability_manifest.is_some() {
-            return Err(PyValueError::new_err(
-                "transaction builder already has an Exact12 capability manifest binding",
-            ));
-        }
-        self.privacy_capability_manifest = Some(manifest.clone());
-        Ok(())
     }
     /// Replace the exact signature-bound fee payment intent.
     fn set_fee_payment_json(&mut self, fee_payment_json: &str) -> PyResult<()> {
@@ -12331,17 +12171,6 @@ impl TransactionBuilder {
         // Reset executable entries for the next transaction while keeping metadata.
         self.clear_transaction_state();
         Ok(envelope)
-    }
-    /// Freeze one current proof-free X509 request and its original signed occurrence.
-    /// Returns a private immutable owner; callers cannot replace context while signing.
-    fn prepare_privacy_zk_x509_identity_presentation_action_v1(
-        &self,
-        canonical_request_archive: &[u8],
-    ) -> PyResult<privacy_x509_transaction::PyPrivacyX509PreparedTransactionV1> {
-        privacy_x509_transaction::PyPrivacyX509PreparedTransactionV1::prepare(
-            self,
-            canonical_request_archive,
-        )
     }
     /// Replace only fee maxima using a quote, then sign the exact quoted draft.
     fn sign_quoted_payload(
@@ -14822,75 +14651,6 @@ fn inspect_privacy_exact12_action_driver_transaction_context_v1_py(
     result.set_item("metadata", "empty-v1")?;
     Ok(result.unbind())
 }
-#[pyfunction]
-#[pyo3(name = "privacy_vega_device_authentication_digest_v1")]
-/// Request `H_dev` for an already prepared, explicit nonzero transaction intent.
-///
-/// This public entry point fails closed with `RuntimeError` while the exact Vega compiled profile
-/// is not governance-available; it never derives against candidate or placeholder profile material.
-#[allow(clippy::too_many_arguments)]
-fn privacy_vega_device_authentication_digest_v1_py(
-    py: Python<'_>,
-    network_id: &PyNetworkId,
-    transaction_intent_digest: &[u8],
-    issuer_id: &[u8],
-    issuer_record_epoch: u64,
-    issuer_record_digest: &[u8],
-    issuer_public_key: &[u8],
-    presentation_year: u16,
-    presentation_month: u8,
-    presentation_day: u8,
-    minimum_age_years: u8,
-    reader_challenge: &[u8],
-    session_transcript_digest: &[u8],
-) -> PyResult<Py<PyBytes>> {
-    let transaction_intent_digest = PrivacyTransactionIntentDigestV1::new(
-        python_nonzero_privacy_digest_v1(transaction_intent_digest, "transaction_intent_digest")?,
-    );
-    let issuer_id = python_nonzero_privacy_digest_v1(issuer_id, "issuer_id")?;
-    if issuer_record_epoch == 0 {
-        return Err(PyValueError::new_err(
-            "issuer_record_epoch must be non-zero",
-        ));
-    }
-    let issuer_record_digest =
-        python_nonzero_privacy_digest_v1(issuer_record_digest, "issuer_record_digest")?;
-    let issuer_public_key = fixed_array::<33>(issuer_public_key, "issuer_public_key")?;
-    let reader_challenge = python_nonzero_privacy_digest_v1(reader_challenge, "reader_challenge")?;
-    let session_transcript_digest =
-        python_nonzero_privacy_digest_v1(session_transcript_digest, "session_transcript_digest")?;
-    let profile = python_compiled_privacy_profile_v1(
-        PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1,
-        "Vega",
-    )?;
-    let statement = python_vega_statement_v1(
-        PrivacyStatementContextV1 {
-            network_id: network_id.inner,
-            action_index: 0,
-            transaction_intent_digest,
-            parameter_id: profile.parameter_id,
-            parameter_digest: profile.parameter_digest,
-            verifier_digest: profile.verifier_digest,
-            statement_schema_digest: profile.statement_schema_digest,
-            engine_manifest_digest: profile.engine_manifest_digest,
-        },
-        *network_id.inner.as_bytes(),
-        issuer_id,
-        issuer_record_epoch,
-        issuer_record_digest,
-        issuer_public_key,
-        presentation_year,
-        presentation_month,
-        presentation_day,
-        minimum_age_years,
-        reader_challenge,
-        session_transcript_digest,
-    )?;
-    Ok(Py::from(PyBytes::new(
-        py,
-        statement.device_authentication_digest.as_bytes(),
-    )))
-}
 fn python_authenticated_privacy_action_envelope_v1(
     signed: &SignedTransaction,
     expected_protocol_id: PrivacyRuntimeProtocolIdV1,
@@ -15296,7 +15056,7 @@ fn inspect_signed_privacy_zk_x509_identity_presentation_action_v1_py(
 ) -> PyResult<Py<PyDict>> {
     let signed = decode_canonical_signed_transaction_v1(signed_transaction_versioned)?;
     let (statement, intent, action_digest, proof_bytes) =
-        privacy_x509_transaction::inspect(&signed, network_id)?;
+        privacy_x509_inspection::inspect(&signed, network_id)?;
     let result = PyDict::new(py);
     result.set_item(
         "protocol_id",
@@ -15313,7 +15073,7 @@ fn inspect_signed_privacy_zk_x509_identity_presentation_action_v1_py(
         "materialized_statement_norito",
         PyBytes::new(
             py,
-            &privacy_x509_transaction::materialized_statement_wire(&statement)?,
+            &privacy_x509_inspection::materialized_statement_wire(&statement)?,
         ),
     )?;
     result.set_item("proof_bytes", proof_bytes)?;
@@ -16570,7 +16330,6 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Instruction>()?;
     module.add_class::<TransactionBuilder>()?;
     module.add_class::<privacy_capability_manifest::PyPrivacyExact12CapabilityManifestV1>()?;
-    module.add_class::<privacy_x509_transaction::PyPrivacyX509PreparedTransactionV1>()?;
     module.add_class::<SignedTransactionEnvelope>()?;
     module.add_function(wrap_pyfunction!(supported_crypto_algorithms_py, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -16654,10 +16413,6 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(
         inspect_privacy_exact12_action_driver_transaction_context_v1_py,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        privacy_vega_device_authentication_digest_v1_py,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(

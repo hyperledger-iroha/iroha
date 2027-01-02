@@ -28,6 +28,19 @@ of a selection follows from success of the proposal or office branch. The host p
 the authenticated non-protocol signer, canonical motion digest including its round,
 office pairs and account order faithfully. Production qualification is an observation
 of this release, never a caller-selected mode. Positive witnesses assume qualification.
+
+For paid-cost intake the model computes every award and counts applications by
+original mandate. Facility operations have their own revision. One projected
+order keeps its revision, terms, original officers, external review clauses,
+subscription, principal balances and protection between executions, including
+across facility writes. The host supplies the other orders, approvals, complete
+prior evidence, last contractual deadline and selected expiry rows. It projects
+one review clause per external claim and authenticates the selected claim's
+identity. A reviewer can sign only after the computed review height for
+commissioning or cancellation. Compensation retains its own pending-receipt rule. Aggregate limits and losses across orders are host checks.
+Storage decoding, selection of those rows and inter-facility availability at
+each journal position remain host assumptions. The model does not prove the
+restore cursor's ordering.
 -/
 
 namespace Iroha.Isi.Governance.Economics
@@ -37,7 +50,7 @@ inductive Action where
   | quote | refuse | choose | decline | approve | subscribe | reserve | deposit
   | start | inspect | dispute | resolve | reconcile | release | expire | repay
   | payFee | workout | writeOff | recover | observe | civic | settlement | sealClearing | waiveFee
-  | claimReserved | acceptOffice
+  | claimReserved | acceptOffice | commission
   deriving DecidableEq, Repr
 
 @[simp] def governanceAction : Action → Bool
@@ -66,7 +79,7 @@ structure OfficeAcceptance where
 abbrev Acceptances := Nat → AccountId → Option OfficeAcceptance
 
 inductive Stage where
-  | facility | absent | quoting | selected | reserved | working | current | workout
+  | facility | absent | quoting | selected | reserved | working | commissioning | current | workout
   | impaired | closed
   deriving DecidableEq, Repr
 
@@ -80,6 +93,9 @@ structure Request where
   waived : Nat := 0
   /-- An amount only. A reserved payment has no selectable destination. -/
   claimed : Nat := 0
+  /-- Evidence digest in the signed observation, quote, refusal, approval,
+  claim, settlement, certificate or loss action. Zero on operations with no such payload. -/
+  proof : Nat := 0
   operation : Nat
   attempt : Nat
   height : Nat
@@ -93,7 +109,8 @@ structure Terms where
   network : Nat
   asset : AssetDefId
   scale : Nat
-  /-- Only subscribed (false) and productive (true) books can be opened. -/
+  /-- A validated mandate carries a guidance path exactly when productive.
+  A subscribed mandate has no such path. -/
   productive : Bool
   custody : AccountId
   manager : AccountId
@@ -107,6 +124,8 @@ structure Terms where
   starts : Nat
   review : Nat
   expires : Nat
+  /-- Maximum block interval from quote cutoff to maturity. -/
+  termBlocks : Nat
   /-- A certified policy digest. None is the fixed confirmed-order digest only. -/
   priority : Option Nat
 
@@ -124,6 +143,7 @@ inductive Cash where
   | retire (q : Nat)
   | refund (to : AccountId) (q : Nat)
   | reserved (to : AccountId) (q : Nat)
+  deriving DecidableEq
 
 /-- A finite account map presented as additive entries. The observation of an
 account sums all its entries, independent of compaction and key order. Each
@@ -270,6 +290,12 @@ def Clearing.fill (b : Clearing) (row : PaidRow) : Nat :=
     (residual r == residual row && r.order < row.order))
   if eligible row == 0 then 0 else initial row + if prior.length < dust then 1 else 0
 
+/-- Earliest possible quote cutoff is the next height. A plant needs a
+selection and draw height, a cancellation height and a certification height.
+The maximal unsigned height itself is not a legal maturity. -/
+def awardCalendar (m : Terms) (height : Nat) (running : Bool) : Bool :=
+  running || (3 ≤ m.termBlocks && height + 4 < 2^64 - 1)
+
 def Clearing.valid (b : Clearing) (m : Terms) (height : Nat) : Bool :=
   b.mandate == m.id && m.priority == some b.policy && b.sector != 0 &&
   m.starts ≤ b.deadline && b.deadline < height && height < b.expires && b.expires ≤ m.expires + 1 &&
@@ -279,7 +305,8 @@ def Clearing.valid (b : Clearing) (m : Terms) (height : Nat) : Bool :=
     r.order != 0 && r.title != 0 && r.sector == b.sector && r.requested > 0 &&
     r.paid > 0 && r.sponsored + r.own + r.financed ≤ r.paid &&
     (b.rows.take i).all (fun prev => prev.order < r.order) && b.fill r ≤ r.requested &&
-    (b.fill r == 0 || (height + 2 ≤ m.review && height + 2 < b.expires))) &&
+    (b.fill r == 0 || (height + 2 ≤ m.review && height + 2 < b.expires &&
+      awardCalendar m height r.running))) &&
   (b.rows.map b.fill).sum ≤ b.backed
 
 /-- An entry of the live citizenship map. The key is distinct from the owner
@@ -288,6 +315,78 @@ structure CitizenBond where
   account : AccountId
   owner : AccountId
   amount : Nat
+
+/-- Immutable intake totals and the cumulative number of filed orders.
+An unsealed mandate has no expiry observation. -/
+structure Intake where
+  sealedAt : Option Nat := none
+  expires : Nat := 0
+  zeroFill : Nat := 0
+  positive : Nat := 0
+  filed : Nat := 0
+
+def Clearing.intake (b : Clearing) (height : Nat) : Intake :=
+  let positive := (b.rows.filter fun r => b.fill r != 0).length
+  { sealedAt := some height, expires := b.expires, positive,
+    zeroFill := b.rows.length - positive }
+
+def Intake.unfiledAtExpiry (i : Intake) (height : Nat) : Option Nat :=
+  if i.sealedAt.isSome && i.expires ≤ height && i.filed ≤ i.positive then
+    some (i.positive - i.filed)
+  else none
+
+/-- Signed review fields and counterparties of one external claim.
+Account IDs represent authenticated identities before canonical hashing. -/
+structure ReviewClause where
+  deadline : Nat
+  reviewer : AccountId
+  reviewAt : Nat
+  foreign : Option AccountId
+  deriving DecidableEq
+
+/-- Stable order identity and calendar, independent of the next active batch. -/
+structure OrderTerms where
+  mandate : Nat
+  business : Nat
+  title : Nat
+  producer : AccountId
+  inspector : AccountId
+  appeal : AccountId
+  custodian : AccountId
+  reviews : List ReviewClause
+  due : Nat
+  quoteUntil : Nat
+  titleUntil : Nat
+  firstEarliest : Nat
+  firstDeadline : Nat
+  lastDeadline : Nat
+  productive : Bool
+  principal : Nat
+  junior : Nat
+  deriving DecidableEq
+
+/-- Committed amounts of this particular order. A quotation becomes a
+provider liability only on subscription. Reservation then opens the draws. -/
+structure Liability where
+  terms : OrderTerms
+  provider : Option AccountId
+  validUntil : Nat
+  quotedFee : Nat
+  protection : Nat
+  outstanding : Nat
+  undrawn : Nat
+  juniorOpen : Nat
+  juniorUndrawn : Nat
+  unpaidLoss : Nat
+  juniorLoss : Nat
+  deriving DecidableEq
+
+/-- The principal component of a productive subscription is the full junior
+commitment. Neither the funding mode nor that commitment is repriced on expiry. -/
+def Liability.deposit (l : Liability) : Nat :=
+  if l.provider.isSome then
+    l.protection + if l.terms.productive then l.terms.junior else l.terms.principal
+  else 0
 
 structure State where
   storage : Bool
@@ -301,8 +400,19 @@ structure State where
   /-- Actual issue by period. Multiple rows in a period are additive. -/
   drawn : List (Nat × Nat)
   carry : Nat
-  revision : Nat
+  facilityRevision : Nat
+  orderRevision : Nat
+  /-- Stage and liability always refer to the projected order. A facility
+  receipt has stage Facility regardless of the order's stage. -/
   stage : Stage
+  liability : Option Liability
+  plant : Option OrderTerms := none
+  commissioning : Option Nat := none
+  workout : Option Nat := none
+  valuation : Option Nat := none
+  feeLapsedAt : Option Nat := none
+  /-- This order's share of the pending fee reserve, in minor units. -/
+  pendingFee : Nat := 0
   custody : Nat
   /-- A separately payable part of custody. No amount belongs to an order. -/
   payouts : Payouts := {}
@@ -316,6 +426,7 @@ structure State where
   /-- The latest schedule and every policy already sealed for this facility. -/
   clearing : Option Clearing
   seals : List Nat
+  origins : Nat → Intake := fun _ => {}
   /-- For this order, the union of owner_paid and the actual Deposit signers.
   Membership remains until discharge. Invitations cannot reserve a contribution. -/
   contributors : List AccountId
@@ -389,6 +500,8 @@ structure Order where
   firstEarliest : Nat
   /-- Least release deadline over the full schedule. -/
   firstDeadline : Nat
+  /-- Greatest deadline in this nonempty schedule, including unused claims. -/
+  lastDeadline : Nat
   due : Nat
   provider : AccountId
   approvals : List AccountId
@@ -404,9 +517,27 @@ structure Order where
   undrawn : Nat
   unpaidLoss : Nat
   amount : Nat
-  refundableStake : Nat
-  providerRefund : Nat
-  feeDue : Bool
+  quotedFee : Nat
+  reviews : List ReviewClause := []
+  /-- Quotation, FX, refusal, approval, inspection, objection, appeal and
+  settlement proofs, including superseded receipts and external events. -/
+  priorEvidence : List Nat := []
+
+/-- The order fixes this date at filing. Use the greatest deadline, even
+when a claim is cancelled or the original mandate has a successor. -/
+def Order.reviewAt (o : Order) : Nat :=
+  o.lastDeadline + max 1 ((o.due - o.lastDeadline + 1) / 2)
+
+/-- The finding must remain valid strictly past the first reviewer height.
+The reviewer signs independently of the four settlement roles and foreign party. -/
+def Order.validReviews (o : Order) (m : Terms) : Bool :=
+  o.reviews.all fun r =>
+    r.reviewer == m.appeal && r.reviewer.id != 0 &&
+    ![m.custodian, o.inspector, o.buyer, m.auditor].contains r.reviewer &&
+    r.foreign != some r.reviewer && (0 < r.deadline && r.deadline ≤ o.lastDeadline) &&
+    r.reviewAt == o.reviewAt && r.deadline < r.reviewAt && r.reviewAt < 2^64 - 2
+
+def Order.feeDue (o : Order) : Bool := o.quotedFee != 0
 
 def Order.schedule (o : Order) : List Contribution :=
   if o.own == 0 then o.deposits else ⟨o.producer, o.own, false⟩ :: o.deposits
@@ -439,6 +570,7 @@ structure Claim where
   resolved : Bool
   inspected : Bool
   accepted : Bool
+  earliest : Nat
   deadline : Nat
   settlement : Option (Finality × Nat)
   declared : Finality
@@ -482,7 +614,8 @@ structure Outside where
   finalized : Bool
   cancelled : Bool
   allUpfrontBacked : Bool
-  /-- No claim has an external pledge still awaiting cancellation. -/
+  /-- All claims are clear, including expired consent-only histories.
+  A binding external pledge still requires cancellation. -/
   allClear : Bool
   refundable : Bool
 
@@ -501,6 +634,25 @@ def Outside.backed (o : Outside) : Bool :=
 
 def Outside.registration (o : Outside) : Bool :=
   o.change == .pledge || o.change == .registerParts
+
+/-- Selected unused milestones. Live assignments, pledges and other binding
+external events require cancellation. Consent alone lapses after the deadline. -/
+inductive Hold where
+  | clear | consentOnly | binding
+  deriving DecidableEq
+
+structure RefundClaim where
+  amount : Nat
+  junior : Nat
+  deadline : Nat
+  pending : Bool
+  disputed : Bool
+  hold : Hold
+
+def RefundClaim.expirable (r : RefundClaim) (height : Nat) (revoked missedStart : Bool) : Bool :=
+  let late : Bool := r.deadline < height
+  r.junior ≤ r.amount && !r.pending && (late || revoked || missedStart) && (late || !r.disputed) &&
+    (r.hold == .clear || (late && r.hold == .consentOnly))
 
 structure Review where
   canonical : Bool
@@ -540,6 +692,7 @@ structure Review where
   occupiedTitles : List Nat
   /-- Includes the stored quotations, role approvals and claim proofs. -/
   currentEvidence : Bool
+  refundClaims : List RefundClaim := []
   /-- Includes principal reconciliation after accounting for senior and junior losses. -/
   validBooks : Bool
   matchingLoss : Bool
@@ -615,6 +768,11 @@ def recordAcceptance (s : State) (x : Request) (f : Review) : Acceptances :=
 def approvers (m : Terms) (o : Order) : List AccountId :=
   [o.buyer, o.supplier, o.inspector, m.auditor, m.custodian]
 
+/-- Check the title and the whole order, including superseded pending
+findings and previous cancellations, for each independent reviewer finding. -/
+def freshCertificate (o : Order) (proof : Nat) : Bool :=
+  proof != 0 && proof != o.title && !o.priorEvidence.contains proof
+
 def authorized (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   let o := f.order
   match a with
@@ -629,6 +787,7 @@ def authorized (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   | .deposit => o.dueFrom x.actor > 0
   | .repay | .payFee => x.actor == o.producer || x.actor == o.buyer
   | .inspect => x.actor == o.inspector
+  | .commission => x.actor == o.inspector || (x.actor == m.appeal && o.reviewAt < x.height)
   | .resolve => x.actor == m.appeal
   | .dispute => [o.producer, o.supplier, o.buyer, o.provider].contains x.actor ||
       (f.outside.foreignConsent && !f.outside.cancelled && f.outside.foreign == some x.actor)
@@ -638,6 +797,9 @@ def authorized (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   | .settlement =>
     match f.outside.change with
     | .consent => x.actor == o.buyer || x.actor == m.auditor || f.outside.foreign == some x.actor
+    | .cancel => x.actor == m.custodian ||
+        (x.actor == m.appeal && o.reviewAt < x.height && o.reviewAt < f.outside.available &&
+          freshCertificate o x.proof)
     | .acceptParts => x.actor == o.buyer
     | .inspectParts | .reproduce => x.actor == o.inspector
     | _ => x.actor == m.custodian
@@ -647,7 +809,8 @@ def authorized (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
 
 def completion (a : Action) (f : Review) : Bool :=
   match a with
-  | .refuse | .release | .expire | .repay | .payFee | .waiveFee | .workout | .writeOff | .recover | .inspect
+  | .refuse | .release | .expire | .repay | .payFee | .waiveFee | .workout | .writeOff | .recover
+  | .inspect | .commission
   | .dispute | .resolve | .reconcile | .decline | .closeAdministration | .claimReserved => true
   | .civic => match f.civicPayment with
     | .investigation amount pending cost free =>
@@ -660,6 +823,9 @@ def facilityAction : Action → Bool
   | .fundAdministration | .closeAdministration | .observe | .civic | .sealClearing
   | .claimReserved => true
   | _ => false
+
+def State.revisionFor (s : State) (a : Action) : Nat :=
+  if facilityAction a then s.facilityRevision else s.orderRevision
 
 def continuesOrder : Action → Bool
   | .quote | .choose | .approve | .subscribe | .reserve | .deposit | .start | .settlement => true
@@ -698,12 +864,12 @@ def reconciliation (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
   let c := f.claim
   let pending := c.settlement.any (fun r => r.1 == .pending)
   s.stage == .working && !c.paid && !c.cancelled && (c.settlement.isNone || pending) &&
-  c.evidence != 0 && c.settlement.all (fun r => r.2 != c.evidence) &&
+  c.evidence == x.proof && c.evidence != 0 && c.settlement.all (fun r => r.2 != c.evidence) &&
   match c.declared with
   | .pending => !pending && x.height ≤ c.deadline && canRelease s m x f
   | .covered => f.outside.backed && (pending || x.height ≤ c.deadline)
   | .expired => x.height > c.deadline
-  | .compensated => pending
+  | .compensated => pending && freshCertificate f.order x.proof
 
 /-- The head is a canonical digest over the entire mandate, including sequence.
 Temporary capacity or guidance refusals do not end a reservation. -/
@@ -714,7 +880,9 @@ def settlementAllowed (s : State) (m : Terms) (x : Request) (f : Review) : Bool 
   let c := f.claim
   let o := f.outside
   (s.stage == .reserved || s.stage == .working) && !c.paid && !c.cancelled &&
-    o.enabled && o.validRoles m f.order && !o.cancelled && o.available ≤ x.height &&
+    o.enabled && o.validRoles m f.order && f.order.validReviews m &&
+    f.order.reviews.contains ⟨c.deadline, m.appeal, f.order.reviewAt, o.foreign⟩ &&
+    !o.cancelled && x.proof != 0 && o.available ≤ x.height &&
     max c.deadline x.height < o.expires &&
   if o.change == .cancel then o.events < 128 && c.deadline < o.available
   else
@@ -759,7 +927,8 @@ def slotAvailable (s : State) (m : Terms) (f : Review) : Bool :=
 
 def releasable (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
   let c := f.claim
-  s.stage == .working && canRelease s m x f && slotAvailable s m f && x.height ≤ c.deadline &&
+  s.stage == .working && canRelease s m x f && slotAvailable s m f &&
+    c.earliest ≤ x.height && x.height ≤ c.deadline &&
     c.inWindow && !c.paid && !c.cancelled && (!c.objected || c.resolved) &&
     f.outside.backed && c.inspected && c.accepted && c.settlement.any (fun r => r.1 == .covered) &&
     f.order.amount > 0 && f.order.amount ≤ f.order.undrawn &&
@@ -795,17 +964,61 @@ def referencesAfter (s : State) (f : Review) (who : AccountId) : Nat :=
 def administrationReady (s : State) (m : Terms) : Bool :=
   s.administrator == some m.manager && !s.renewalRequired
 
+def PaidRow.matchesOrder (r : PaidRow) (x : Request) (o : Order) : Bool :=
+  r.order == x.business && r.title == o.title && r.producer == o.producer
+
+def orderTerms (m : Terms) (x : Request) (o : Order) : OrderTerms :=
+  ⟨m.id, x.business, o.title, o.producer, o.inspector, m.appeal, m.custodian, o.reviews,
+    o.due, o.quoteUntil, o.titleUntil, o.firstEarliest, o.firstDeadline, o.lastDeadline, m.productive,
+    o.principal, o.junior⟩
+
+def liabilityBefore (m : Terms) (x : Request) (o : Order) : Liability :=
+  { terms := orderTerms m x o
+    provider := if o.subscribed then some o.provider else none
+    validUntil := if o.subscribed then o.validUntil else 0
+    quotedFee := if o.subscribed then o.quotedFee else 0
+    protection := if o.subscribed then o.protection else 0
+    outstanding := o.outstanding
+    undrawn := o.undrawn
+    juniorOpen := o.juniorOpen
+    juniorUndrawn := o.juniorUndrawn
+    unpaidLoss := o.unpaidLoss
+    juniorLoss := o.juniorLoss }
+
+def fundedStage (stage : Stage) : Bool :=
+  [Stage.reserved, .working, .commissioning, .current, .workout, .impaired].contains stage
+
+def orderConsistent (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
+  let o := f.order
+  (s.stage != .absent && s.stage != .quoting || !o.subscribed) &&
+  (fundedStage s.stage || (o.undrawn == 0 && o.outstanding == 0)) &&
+  (s.stage == .reserved || s.stage == .working || o.undrawn == 0) &&
+  (s.pendingFee == 0 || (o.subscribed && s.pendingFee == o.quotedFee)) &&
+  o.principal > 0 && o.undrawn + o.outstanding ≤ o.principal &&
+  o.firstDeadline ≤ o.lastDeadline && o.lastDeadline ≤ o.due &&
+  o.quoteUntil < o.due && o.due < 2^64 - 1 && o.due - o.quoteUntil ≤ m.termBlocks &&
+  (!fundedStage s.stage || o.subscribed) &&
+  (if a == .apply then s.liability.isNone && !f.orderPresent
+   else f.orderPresent && s.liability == some (liabilityBefore m x o))
+
+def reservedPlant (s : State) (m : Terms) (x : Request) (o : Order) : Option OrderTerms :=
+  if m.priority.isSome && s.clearing.any (fun b =>
+      b.mandate == m.id && b.rows.any (fun r => r.matchesOrder x o && !r.running)) then
+    some (orderTerms m x o)
+  else none
+
 def awardAllows (s : State) (m : Terms) (x : Request) (o : Order) (lock : Bool) : Bool :=
   m.priority.isNone || s.clearing.any (fun b =>
     b.mandate == m.id && x.height < b.expires && o.quoteUntil + 1 < b.expires &&
     o.contributions == 0 && o.junior == 0 &&
-    b.rows.any (fun row => row.order == x.business && row.title == o.title &&
-      row.producer == o.producer && o.principal ≤ b.fill row &&
+    b.rows.any (fun row => row.matchesOrder x o && 0 < o.principal && o.principal ≤ b.fill row &&
+      (row.running || o.lastDeadline + 2 ≤ o.due) &&
       (!lock || o.principal * b.lossBp ≤ o.protection * 10000)))
 
 def sealAllowed (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
   let b := f.batch
-  !s.seals.contains b.policy && s.clearing.all (fun old => old.mandate != b.mandate) &&
+  !s.seals.contains b.policy && (s.clearing.all (fun old => old.mandate != b.mandate) &&
+    (s.origins m.id).sealedAt.isNone && (s.origins m.id).filed == 0) &&
   b.rows.all (fun r => b.fill r == 0 || (r.order != m.facility &&
     !f.occupiedOrders.contains r.order && !f.occupiedTitles.contains r.title)) &&
   b.valid m x.height
@@ -819,6 +1032,67 @@ def reservationExpired (s : State) (m : Terms) (x : Request) (f : Review) : Bool
     (s.stage == .selected && x.height > o.validUntil) ||
     (m.priority.isSome && s.clearing.any (fun b => b.mandate == m.id && b.expires ≤ x.height))
 
+/-- The host projects global order-key occupancy. Positive fills and the
+exclusive cutoff are checked again by awardAllows on the same application. -/
+def filingRoom (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
+  let i := s.origins m.id
+  !f.orderPresent && !f.occupiedOrders.contains x.business && i.filed + 1 < 2^64 &&
+    if m.priority.isSome then i.sealedAt.isSome && x.height < i.expires && i.filed < i.positive
+    else i.sealedAt.isNone
+
+def State.waiting (s : State) : Bool := s.plant.isSome && s.commissioning.isNone
+
+def lapseFee (s : State) (x : Request) (o : Order) : Bool :=
+  s.waiting && o.due < x.height && s.pendingFee != 0
+
+def collectible (s : State) (o : Order) : Bool :=
+  !s.waiting && s.feeLapsedAt.isNone && 0 < s.pendingFee &&
+    s.pendingFee == o.quotedFee && s.pendingFee == o.amount
+
+def freshLossEvidence (s : State) (proof : Nat) : Bool :=
+  proof != 0 && s.commissioning != some proof && s.workout != some proof
+
+/-- Original order checks are independent of the currently active batch.
+Recheck separation of retained certificates, arrears and valuations. -/
+def serviceConsistent (s : State) (m : Terms) (x : Request) (o : Order) : Bool :=
+  s.plant.all (fun p => m.priority.isSome && p == orderTerms m x o &&
+    o.lastDeadline + 2 ≤ p.due) &&
+  (!s.waiting || (s.stage != .current &&
+    (s.pendingFee == 0 || o.outstanding + o.undrawn == o.principal))) &&
+  (s.stage != .commissioning || (s.waiting && o.undrawn == 0 && o.outstanding > 0)) &&
+  s.commissioning.all (fun v => s.plant.isSome && freshCertificate o v &&
+    [Stage.current, .workout, .impaired, .closed].contains s.stage) &&
+  s.workout.all (fun v => v != 0 && s.commissioning != some v) &&
+  s.valuation.all (freshLossEvidence s) &&
+  s.feeLapsedAt.all (fun h => s.waiting && o.due < h && s.pendingFee == 0 && o.feeDue)
+
+def commissionAllowed (s : State) (m : Terms) (x : Request) (o : Order) : Bool :=
+  s.stage == .commissioning && s.plant == some (orderTerms m x o) &&
+    s.commissioning.isNone && s.workout.isNone && s.valuation.isNone &&
+    s.feeLapsedAt.isNone && o.undrawn == 0 &&
+    o.outstanding > 0 && x.height ≤ o.due && freshCertificate o x.proof
+
+/-- Cancelling unused claims and releasing a lapsed fee are distinct effects.
+An operation with no cancelled amount can only perform the latter. -/
+def cancelledJunior (f : Review) : Nat :=
+  (f.refundClaims.map RefundClaim.junior).sum
+
+def expiryAllowed (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
+  let o := f.order
+  let missed := s.stage == .reserved && startLapsed s m x o && f.outside.allClear
+  let revoked := f.terminated || m.sequence ≤ s.extinguishedThrough
+  (if o.amount == 0 then
+     (s.stage == .commissioning || s.stage == .working ||
+       (s.stage == .reserved && o.undrawn > 0)) &&
+       lapseFee s x o && f.refundClaims.isEmpty && !missed
+   else
+     (s.stage == .reserved || s.stage == .working) && o.amount ≤ o.undrawn &&
+       f.outside.refundable && (f.refundClaims.map RefundClaim.amount).sum == o.amount &&
+       cancelledJunior f ≤ o.juniorUndrawn &&
+       o.amount - cancelledJunior f ≤ o.undrawn - o.juniorUndrawn &&
+       f.refundClaims.all (fun r => r.expirable x.height revoked missed)) &&
+    (!missed || o.amount == o.undrawn)
+
 def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   let o := f.order
   let answered := o.quotes ++ o.refusals
@@ -830,21 +1104,22 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
   | .closeAdministration => f.noLiveOrders && !s.service && s.civicEscrow == 0 &&
       (x.height > m.expires || f.terminated ||
        (s.renewalRequired && s.administrator == some x.actor)) && s.administrator.isSome
-  | .observe => nextCarry s a f < 2^64
+  | .observe => m.productive && x.proof != 0 && nextCarry s a f < 2^64
   | .sealClearing => sealAllowed s m x f &&
       (!m.productive || !(f.batch.rows.any (fun r => f.batch.fill r != 0)) || f.guidanceReady)
   | .civic => s.administrator.isSome && civicBalanced s m f
   | .apply => s.stage == .absent && x.prior == 0 && administrationReady s m &&
       x.height < o.quoteUntil && o.quoteUntil < m.review && o.quoteUntil < o.titleUntil &&
       o.quoteUntil < o.firstEarliest && o.invited.length ≥ 2 && o.invited.length ≤ 8 &&
-      o.invited.contains o.serviceProvider && awardAllows s m x o false
-  | .quote | .refuse => s.stage == .quoting && !answered.contains x.actor &&
+      o.invited.contains o.serviceProvider && o.validReviews m &&
+      filingRoom s m x f && awardAllows s m x o false
+  | .quote | .refuse => s.stage == .quoting && x.proof != 0 && !answered.contains x.actor &&
       x.height ≤ o.quoteUntil && (a == .refuse || o.validUntil > o.quoteUntil)
   | .choose => s.stage == .quoting && x.height > o.quoteUntil && answered.length ≥ 2 &&
       answered.contains o.serviceProvider && selected && x.height ≤ o.firstEarliest &&
       awardAllows s m x o false
   | .decline => s.stage == .quoting || (s.stage == .selected && !o.subscribed)
-  | .approve => s.stage == .selected && !(o.approvals.contains x.actor) && selected &&
+  | .approve => s.stage == .selected && x.proof != 0 && !(o.approvals.contains x.actor) && selected &&
       x.height ≤ o.firstEarliest && awardAllows s m x o false
   | .subscribe => s.stage == .selected && !o.subscribed && f.titleFree && selected &&
       x.height ≤ o.firstEarliest && (approvers m o).all o.approvals.contains &&
@@ -858,27 +1133,32 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
       o.schedule.all (fun d => s.contributors.contains d.payer) &&
       (o.contributions == 0 || f.outside.allUpfrontBacked)
   | .settlement => settlementAllowed s m x f
-  | .inspect | .dispute => s.stage == .working
+  | .inspect | .resolve =>
+      s.stage == .working && x.proof != 0 && f.claim.earliest ≤ x.height &&
+        !f.claim.paid && !f.claim.cancelled && !f.claim.resolved &&
+        if a == .inspect then !f.claim.inspected
+        else f.claim.objected && (!f.claim.accepted || f.claim.inspected)
+  | .dispute => s.stage == .working && x.proof != 0 &&
+      !f.claim.paid && !f.claim.cancelled && !f.claim.objected
   | .reconcile => reconciliation s m x f
-  | .resolve => s.stage == .working && f.claim.objected && !f.claim.resolved &&
-      (!f.claim.accepted || f.claim.inspected)
   | .release => releasable s m x f
   | .expire =>
       if s.stage == .quoting || s.stage == .selected then reservationExpired s m x f
-      else (s.stage == .reserved || s.stage == .working) && 0 < o.amount && o.amount ≤ o.undrawn &&
-        f.outside.refundable &&
-        (!(s.stage == .reserved && startLapsed s m x o && f.outside.allClear) ||
-          o.amount == o.undrawn)
-  | .repay => [.working, .current, .workout].contains s.stage &&
+      else expiryAllowed s m x f
+  | .commission => commissionAllowed s m x o
+  | .repay => [.working, .commissioning, .current, .workout].contains s.stage &&
+      (!s.waiting || o.due < x.height) &&
       o.amount > 0 && o.amount ≤ o.outstanding &&
       (o.amount ≤ o.outstanding - o.juniorOpen || o.undrawn == o.juniorUndrawn)
-  | .payFee => s.stage == .current && o.outstanding == 0 && o.amount > 0
-  | .waiveFee => s.stage == .current && o.outstanding == 0 && o.feeDue &&
+  | .payFee => s.stage == .current && collectible s o && o.outstanding == 0 && o.amount > 0
+  | .waiveFee => s.stage == .current && collectible s o && o.outstanding == 0 && o.feeDue &&
       x.waived > 0 && x.waived == o.amount &&
       (x.height > m.expires || m.sequence ≤ s.extinguishedThrough)
-  | .workout => s.stage == .current && o.outstanding > 0 && x.height > o.due &&
+  | .workout => (s.stage == .current || s.stage == .commissioning) &&
+      freshLossEvidence s x.proof && o.outstanding > 0 && x.height > o.due &&
       (x.actor == m.manager || x.height > m.expires || m.sequence ≤ s.extinguishedThrough)
-  | .writeOff => s.stage == .workout && o.amount == min o.protection (o.outstanding - o.juniorOpen)
+  | .writeOff => s.stage == .workout && s.workout.isSome && freshLossEvidence s x.proof &&
+      o.amount == min o.protection (o.outstanding - o.juniorOpen)
   | .recover => s.stage == .impaired && f.matchingLoss && o.amount > 0 && o.amount ≤ o.unpaidLoss
 
 /-- A finite shared mint allowance can disappear before the draw.
@@ -911,7 +1191,7 @@ def admitted (w : World State) (a : Action) (m : Terms) (x : Request) (f : Revie
         (requiredAcceptances s m f).contains x.actor && (s.acceptances x.operation x.actor).isNone
   else
     x.operation != 0 && x.business != 0 && f.retained && m.network == x.network &&
-    s.journal.length < 2^64 - 1 && (completion a f || s.completionPath) && x.prior == s.revision &&
+    s.journal.length < 2^64 - 1 && (completion a f || s.completionPath) && x.prior == s.revisionFor a &&
     f.currentEvidence && f.validBooks && f.globalBalance && m.scale ≤ maxScale &&
     s.administration + s.civicEscrow + s.payouts.total ≤ s.custody &&
     w.ledger.spec m.asset == some ⟨some m.scale⟩ &&
@@ -920,7 +1200,8 @@ def admitted (w : World State) (a : Action) (m : Terms) (x : Request) (f : Revie
     (!m.productive || !needsMintability a || f.infiniteMintability) &&
     (f.bindings.map Binding.account).Nodup && f.bindings.all (bindingAllowed w) &&
     ((x.business == x.facility) == facilityAction a) &&
-    (facilityAction a || (ranksValid m f.order && f.order.validContributors m)) &&
+    (facilityAction a || (ranksValid m f.order && f.order.validContributors m &&
+      orderConsistent s a m x f && serviceConsistent s m x f.order)) &&
     (!facilityAction a || (s.head == m.id && (completion a f ||
       (f.admits && (a == .fundAdministration || administrationReady s m))))) &&
     (!needsCurrent a || (s.head == m.id && f.admits)) &&
@@ -951,9 +1232,21 @@ def contributionRefunds (s : State) (o : Order) : List Cash :=
       (fun d => .refund d.payer d.amount)
   else []
 
+/-- A final cancellation or payment releases the entire remaining stake.
+Write-off first consumes its independently checked protected loss. Early
+subscription expiry instead returns the combined deposit in a single leg. -/
+def releasedStake (s : State) (a : Action) (o : Order) : Nat :=
+  match a with
+  | .expire =>
+    if (s.stage == .working || s.stage == .reserved) && o.amount > 0 &&
+       o.amount == o.undrawn && o.outstanding == 0 then o.protection else 0
+  | .repay => if o.amount == o.outstanding && o.undrawn == 0 then o.protection else 0
+  | .writeOff => o.protection - o.amount
+  | _ => 0
+
 def legs (s : State) (a : Action) (m : Terms) (f : Review) : List Cash :=
   let o := f.order
-  let stake := refund o.provider o.refundableStake
+  let stake := refund o.provider (releasedStake s a o)
   match a with
   | .fundAdministration =>
     match s.administrator with
@@ -969,12 +1262,14 @@ def legs (s : State) (a : Action) (m : Terms) (f : Review) : List Cash :=
   | .release => draw m o
   | .expire =>
     let early := s.stage == .quoting || s.stage == .selected
-    let unused := if m.productive then o.junior else o.principal
-    let returned := if early then (if o.subscribed then o.protection + unused else 0)
-      else o.providerRefund
-    refund o.provider returned ++ contributionRefunds s o ++ (if early then [] else stake)
+    let returned := if early then (s.liability.map Liability.deposit).getD 0
+      else if m.productive then cancelledJunior f else o.amount
+    let payee := if early then (s.liability.bind Liability.provider).getD o.provider else o.provider
+    let feeOnly := !early && o.amount == 0
+    (if feeOnly then [] else refund payee returned) ++
+      contributionRefunds s o ++ (if early || feeOnly then [] else stake)
   | .repay => .lock o.amount :: (collect m o (o.outstanding - o.juniorOpen) ++ stake)
-  | .recover => .lock o.amount :: (collect m o (o.unpaidLoss - o.juniorLoss) ++ stake)
+  | .recover => .lock o.amount :: collect m o (o.unpaidLoss - o.juniorLoss)
   | .payFee => [.lock o.amount, .pay o.provider o.amount]
   | .writeOff => collect m o o.amount ++ stake
   | .civic => match f.civicPayment with
@@ -1158,24 +1453,85 @@ def events (w : World State) (a : Action) (m : Terms) (x : Request) (f : Review)
     cs.zipIdx.flatMap (fun (leg, i) =>
       (movementCharges f leg i).map (fun c => .move c.src c.dst c.amount) ++ movements m x leg)
 
-def nextStage (t : Stage) (a : Action) (o : Order) : Stage :=
-  let discharge := if o.feeDue then Stage.current else Stage.closed
+def afterDraws (s : State) : Stage :=
+  if s.waiting then .commissioning else .current
+
+def nextStage (s : State) (a : Action) (o : Order) : Stage :=
+  let t := s.stage
+  let discharge := if s.waiting || s.pendingFee == 0 then Stage.closed else Stage.current
   match a with
   | .apply => .quoting
   | .choose => .selected
   | .decline | .payFee | .waiveFee => .closed
   | .reserve => .reserved
   | .start => .working
-  | .release => if o.amount == o.undrawn then .current else .working
+  | .release => if o.amount == o.undrawn then afterDraws s else .working
   | .expire =>
       if t == .quoting || t == .selected then .closed
-      else if o.amount != o.undrawn then t
-      else if o.outstanding == 0 then .closed else .current
+      else if o.amount == 0 || o.amount != o.undrawn then t
+      else if o.outstanding == 0 then .closed else afterDraws s
+  | .commission => .current
   | .repay => if o.amount == o.outstanding && o.undrawn == 0 then discharge else t
   | .workout => .workout
   | .writeOff => if o.amount == o.outstanding then .closed else .impaired
   | .recover => if o.amount == o.unpaidLoss then .closed else .impaired
   | _ => t
+
+/-- A partial principal cure can lapse a fee without collecting or waiving it.
+A facility action does not act on the projected order. -/
+def feeAfter (s : State) (a : Action) (x : Request) (o : Order) : Nat :=
+  match a with
+  | .subscribe => o.quotedFee
+  | .expire | .writeOff | .payFee | .waiveFee => 0
+  | _ => if !facilityAction a && lapseFee s x o then 0 else s.pendingFee
+
+/-- The next instruction must observe this order and its post-operation
+liabilities. The facility has no permission to replace the projected loan. -/
+def liabilityAfter (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) :
+    Option Liability :=
+  if facilityAction a then s.liability else
+    let o := f.order
+    let before := liabilityBefore m x o
+    some (match a with
+    | .subscribe => { before with
+        provider := some o.provider
+        validUntil := o.validUntil
+        quotedFee := o.quotedFee
+        protection := o.protection }
+    | .reserve => { before with undrawn := o.principal, juniorUndrawn := o.junior }
+    | .release => { before with
+        undrawn := o.undrawn - o.amount
+        outstanding := o.outstanding + o.amount
+        juniorUndrawn := o.juniorUndrawn - o.juniorDraw
+        juniorOpen := o.juniorOpen + o.juniorDraw }
+    | .expire => { before with
+        undrawn := o.undrawn - o.amount
+        juniorUndrawn := o.juniorUndrawn - cancelledJunior f
+        protection := if s.stage == .quoting || s.stage == .selected then 0
+          else o.protection - releasedStake s a o }
+    | .repay => { before with
+        outstanding := o.outstanding - o.amount
+        juniorOpen := o.juniorOpen - (o.amount - (o.outstanding - o.juniorOpen))
+        protection := o.protection - releasedStake s a o }
+    | .writeOff => { before with
+        outstanding := 0
+        juniorOpen := 0
+        protection := 0
+        unpaidLoss := o.outstanding - o.amount
+        juniorLoss := o.juniorOpen }
+    | .recover => { before with
+        unpaidLoss := o.unpaidLoss - o.amount
+        juniorLoss := o.juniorLoss - (o.amount - (o.unpaidLoss - o.juniorLoss)) }
+    | _ => before)
+
+def originsAfter (s : State) (a : Action) (m : Terms) (x : Request) (f : Review)
+    (id : Nat) : Intake :=
+  let i := s.origins id
+  if id != m.id then i else
+    match a with
+    | .sealClearing => f.batch.intake x.height
+    | .apply => { i with filed := i.filed + 1 }
+    | _ => i
 
 def journalEntry (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) : Entry :=
   ⟨s.head, a, x, cash s a m x f, if a == .civic then some f.observation else none⟩
@@ -1229,8 +1585,18 @@ def publish (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) (b :
       contributors := if a == .deposit then x.actor :: s.contributors else s.contributors
       drawn := nextDraws s a m f
       carry := nextCarry s a f
-      revision := x.prior + 1
-      stage := nextStage s.stage a f.order
+      facilityRevision := if facilityAction a then x.prior + 1 else s.facilityRevision
+      orderRevision := if facilityAction a then s.orderRevision else x.prior + 1
+      stage := nextStage s a f.order
+      liability := liabilityAfter s a m x f
+      origins := originsAfter s a m x f
+      plant := if a == .reserve then reservedPlant s m x f.order else s.plant
+      commissioning := if a == .commission then some x.proof else s.commissioning
+      workout := if a == .workout then some x.proof else s.workout
+      valuation := if a == .writeOff then some x.proof else s.valuation
+      pendingFee := feeAfter s a x f.order
+      feeLapsedAt := if !facilityAction a && lapseFee s x f.order then some x.height
+        else s.feeLapsedAt
       custody := b
       payouts := payoutsAfter s a m x f
       originCustody := (originAfter s a b (payoutsAfter s a m x f).total).getD s.originCustody
@@ -1584,11 +1950,12 @@ theorem waiver_checked {m x host w w'}
 theorem receipt_once {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
     (regular : governanceAction a = false) :
     x.operation ∉ w.fam.receipts ∧ w'.fam.receipts = x.operation :: w.fam.receipts ∧
-      w'.fam.revision = x.prior + 1 := by
+      w'.fam.revisionFor a = x.prior + 1 := by
   obtain ⟨hg, b, l, _, _, rfl⟩ := (ok_iff ..).1 h
   have fresh := (Bool.and_eq_true_iff.mp hg).2
   simp [-governanceAction, regular] at fresh
-  simp [publish, -governanceAction, regular, fresh]
+  cases branch : facilityAction a <;>
+    simp [State.revisionFor, publish, -governanceAction, regular, fresh, branch]
 
 /-- Restoring from the previous ordinal must reproduce this exact ordered, signer-bound
 transfer list. A changed actor, active mandate, or leg yields a different journal. -/
@@ -1810,6 +2177,170 @@ theorem no_revival {m x host w w'} (h : (exec .release m x host).run w = .ok (()
   simp only [releasable, canRelease, Bool.and_eq_true, decide_eq_true_eq] at hr
   exact ⟨by grind, by grind⟩
 
+private theorem regular_step {a m x host w w'}
+    (h : (exec a m x host).run w = .ok ((), w')) (regular : governanceAction a = false) :
+    stepAllowed w.fam a m x (host w a m x) = true := by
+  have hg := ((ok_iff ..).1 h).1
+  have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
+  simp only [admitted, regular, Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
+  exact ha.2.2
+
+/-- The host cannot discard the subscription, report smaller protection or
+substitute another order while servicing a committed loan. -/
+theorem funded_order_checked {a m x host w w'}
+    (h : (exec a m x host).run w = .ok ((), w'))
+    (regular : governanceAction a = false) (order : facilityAction a = false)
+    (prior : a ≠ .apply) (funded : fundedStage w.fam.stage = true) :
+    let o := (host w a m x).order
+    o.subscribed = true ∧ w.fam.liability = some (liabilityBefore m x o) := by
+  have hg := ((ok_iff ..).1 h).1
+  have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
+  simp only [admitted, regular, Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
+  have row := ha.2.1.1.1.2
+  simp only [order, Bool.false_or, Bool.and_eq_true] at row
+  have checked := row.1.2
+  simp only [orderConsistent, Bool.and_eq_true] at checked
+  have matched := checked.2
+  simp [prior] at matched
+  exact ⟨by simpa [funded] using checked.1.2, matched.2⟩
+
+/-- Before reservation, the return is exactly the provider's locked deposit
+in either funding mode. The next review cannot choose a smaller junior pool,
+a different payee, or a different amount of protection. -/
+theorem subscription_refund_bound {m x host w w'}
+    (h : (exec .subscribe m x host).run w = .ok ((), w')) (next : Review) :
+    let f := host w .subscribe m x
+    let o := f.order
+    let amount := o.protection + if m.productive then o.junior else o.principal
+    legs w.fam .subscribe m f = (if amount == 0 then [] else [.lock amount]) ∧
+      w'.fam.liability.map Liability.deposit = some amount ∧
+      legs w'.fam .expire m next = refund o.provider amount := by
+  have step := regular_step h rfl
+  simp only [stepAllowed, Bool.and_eq_true, beq_iff_eq] at step
+  have selected : w.fam.stage = .selected := step.1.1.1.1.1.1.1
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  refine ⟨rfl, rfl, ?_⟩
+  simp [publish, nextStage, selected, legs, contributionRefunds, liabilityAfter,
+    facilityAction, Liability.deposit, liabilityBefore, orderTerms]
+
+/-- The final unused funded draw returns principal first, followed by all
+remaining protection. Both liabilities disappear even if payout is reserved. -/
+theorem final_refund_checked {m x host w w'}
+    (h : (exec .expire m x host).run w = .ok ((), w'))
+    (funded : m.productive = false) (working : w.fam.stage = .working)
+    (last : (host w .expire m x).order.amount = (host w .expire m x).order.undrawn)
+    (positive : (host w .expire m x).order.amount > 0)
+    (clear : (host w .expire m x).order.outstanding = 0) :
+    let f := host w .expire m x
+    legs w.fam .expire m f =
+        refund f.order.provider f.order.amount ++ refund f.order.provider f.order.protection ∧
+      w'.fam.liability.map Liability.protection = some 0 ∧
+      w'.fam.liability.map Liability.undrawn = some 0 ∧ w'.fam.stage = .closed := by
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  simp [publish, nextStage, liabilityAfter, facilityAction, legs, releasedStake,
+    contributionRefunds, funded, working, ← last, clear, positive, Nat.ne_of_gt positive]
+
+/-- The same paid, capped row that permits reservation binds the construction
+purpose. Later actions do not consult the replacement batch for this decision. -/
+theorem reservation_checked {m x host w w'}
+    (h : (exec .reserve m x host).run w = .ok ((), w')) :
+    let o := (host w .reserve m x).order
+    awardAllows w.fam m x o true = true ∧
+      w'.fam.plant = reservedPlant w.fam m x o ∧ w'.fam.stage = .reserved := by
+  have step := regular_step h rfl
+  simp only [stepAllowed, Bool.and_eq_true] at step
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  exact ⟨step.1.2, rfl, rfl⟩
+
+/-- Either disposition of the last draw leaves a financed plant awaiting
+inspection. A complete cancellation without outstanding debt closes it. -/
+theorem plant_draws_resolved {a m x host w w'}
+    (h : (exec a m x host).run w = .ok ((), w'))
+    (working : w.fam.stage = .working) (pending : w.fam.waiting = true)
+    (last : (host w a m x).order.amount = (host w a m x).order.undrawn)
+    (kind : a = .release ∨ (a = .expire ∧ (host w a m x).order.amount ≠ 0)) :
+    w'.fam.stage = if a == .expire && (host w a m x).order.outstanding == 0
+      then .closed else .commissioning := by
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  rcases kind with rfl | ⟨rfl, positive⟩
+  · simp [publish, nextStage, last, afterDraws, pending]
+  · rw [last] at positive
+    simp [publish, nextStage, working, last, positive, afterDraws, pending]
+
+/-- A successful certificate retains the exact signed digest and changes no
+balance. The prior inspection and every earlier receipt are excluded. -/
+theorem commission_checked {m x host w w'}
+    (h : (exec .commission m x host).run w = .ok ((), w')) :
+    let o := (host w .commission m x).order
+    (x.actor = o.inspector ∨ (x.actor = m.appeal ∧ o.reviewAt < x.height)) ∧
+      commissionAllowed w.fam m x o = true ∧
+      w'.fam.commissioning = some x.proof ∧ w'.fam.plant = w.fam.plant ∧
+      w'.fam.stage = .current ∧ w'.ledger = w.ledger := by
+  have step := regular_step h rfl
+  have signer := (authority h).2.2.2
+  simp only [authorized, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at signer
+  obtain ⟨_, _, _, _, ⟨hr, _⟩, rfl⟩ := (ok_iff ..).1 h
+  simp [events, cash, routeAll, legs, replay] at hr
+  exact ⟨signer, step, rfl, rfl, rfl, by simp [hr]⟩
+
+/-- A payment without a certificate is an overdue cure. Neither an on-time
+service payment nor an earned fee can result from such a principal discharge. -/
+theorem uncommissioned_cure {m x host w w'}
+    (h : (exec .repay m x host).run w = .ok ((), w'))
+    (pending : w.fam.waiting = true) :
+    let o := (host w .repay m x).order
+    o.due < x.height ∧ w'.fam.pendingFee = 0 ∧
+      (o.amount = o.outstanding → o.undrawn = 0 → w'.fam.stage = .closed) := by
+  have step := regular_step h rfl
+  simp only [stepAllowed, Bool.and_eq_true] at step
+  have late : (host w .repay m x).order.due < x.height := by
+    simpa [pending] using step.1.1.1.2
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  refine ⟨late, ?_, ?_⟩
+  · by_cases zero : w.fam.pendingFee = 0
+    · simp [publish, feeAfter, zero]
+    · simp [publish, feeAfter, facilityAction, lapseFee, late, pending, zero]
+  · intro full resolved
+    simp [publish, nextStage, pending, full, resolved]
+
+/-- A permissionless expiry after the last draw removes exactly the unearnable
+fee. Principal, protection and pending external payments have no cash legs here. -/
+theorem commissioning_expiry {m x host w w'}
+    (h : (exec .expire m x host).run w = .ok ((), w'))
+    (stage : w.fam.stage = .commissioning) :
+    lapseFee w.fam x (host w .expire m x).order = true ∧
+      w'.fam.stage = .commissioning ∧ w'.fam.pendingFee = 0 ∧
+      w'.fam.feeLapsedAt = some x.height ∧ w'.ledger = w.ledger ∧
+      ∀ y o, lapseFee w'.fam y o = false := by
+  have step := regular_step h rfl
+  have zero : (host w .expire m x).order.amount = 0 := by
+    by_cases pos : (host w .expire m x).order.amount = 0
+    · exact pos
+    · simp [stepAllowed, expiryAllowed, stage, pos] at step
+  simp [stepAllowed, expiryAllowed, stage, zero] at step
+  have lapse : lapseFee w.fam x (host w .expire m x).order = true := step.1
+  obtain ⟨_, _, _, _, ⟨hr, _⟩, rfl⟩ := (ok_iff ..).1 h
+  simp [events, cash, routeAll, legs, contributionRefunds, replay, stage, zero] at hr
+  refine ⟨lapse, ?_, rfl, ?_, by simp [hr], ?_⟩
+  · simp [publish, nextStage, stage, zero]
+  · simp [publish, facilityAction, lapse]
+  · intro y o
+    simp [publish, feeAfter, lapseFee]
+
+/-- Neither the workout nor the later valuation may reuse a certificate.
+The valuation also excludes the intervening workout digest. -/
+theorem loss_evidence_checked {a m x host w w'}
+    (h : (exec a m x host).run w = .ok ((), w'))
+    (kind : a = .workout ∨ a = .writeOff) :
+    freshLossEvidence w.fam x.proof = true ∧
+      (if a == .workout then w'.fam.workout else w'.fam.valuation) = some x.proof := by
+  have step := regular_step h (by rcases kind with rfl | rfl <;> rfl)
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  rcases kind with rfl | rfl <;> simp only [stepAllowed, Bool.and_eq_true] at step
+  · exact ⟨step.1.1.1.2, rfl⟩
+  · exact ⟨step.1.2, rfl⟩
+
 /-- Arrears recognition has no cash legs. The original custodian has standing
 only after a sunset. A changed manager cannot inherit an earlier order. -/
 theorem workout_after_due {m x host w w'}
@@ -1837,6 +2368,18 @@ theorem reconciliation_checked {m x host w w'}
   have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
   simp only [admitted, governanceAction, Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
   exact ⟨beq_iff_eq.mp (authority h).2.2.2, ha.2.2⟩
+
+/-- Compensation keeps its pending-receipt prerequisite. It cannot reuse
+a reviewer's cancellation finding on this or any other claim. -/
+theorem compensation_checked {m x host w w'}
+    (h : (exec .reconcile m x host).run w = .ok ((), w'))
+    (status : (host w .reconcile m x).claim.declared = .compensated) :
+    let f := host w .reconcile m x
+    x.actor = m.appeal ∧ f.claim.settlement.any (fun r => r.1 == .pending) = true ∧
+      freshCertificate f.order x.proof = true := by
+  obtain ⟨signer, step⟩ := reconciliation_checked h
+  simp only [reconciliation, status, Bool.and_eq_true] at step
+  exact ⟨by simpa [status] using signer, step.2⟩
 
 /-- Only a signed successful funding step can recommit the reserve for this head. -/
 theorem administration_reauthorized {m x host w w'}
@@ -1890,6 +2433,78 @@ theorem seal_checked {m x host w w'}
   · intro productive positive
     simpa [productive, positive] using step.2
 
+/-- Only a positive plant row requires the three-block minimum. The seal
+must leave room for a representable due height after the first possible quote. -/
+theorem plant_calendar_checked {m x host w w'}
+    (h : (exec .sealClearing m x host).run w = .ok ((), w')) {r i}
+    (row : (r, i) ∈ (host w .sealClearing m x).batch.rows.zipIdx)
+    (plant : r.running = false) (positive : (host w .sealClearing m x).batch.fill r ≠ 0) :
+    3 ≤ m.termBlocks ∧ x.height + 4 < 2^64 - 1 := by
+  have step := regular_step h rfl
+  simp only [stepAllowed, sealAllowed, Bool.and_eq_true] at step
+  have valid := step.1.2
+  simp only [Clearing.valid, Bool.and_eq_true] at valid
+  have checked := List.all_eq_true.mp valid.1.2 (r, i) row
+  simp [positive, plant, awardCalendar] at checked
+  exact checked.2.2
+
+/-- The index is constructed from the actual deterministic fills, including
+zero awards. The seal itself files no orders. -/
+theorem sealed_intake {m x host w w'}
+    (h : (exec .sealClearing m x host).run w = .ok ((), w')) :
+    let b := (host w .sealClearing m x).batch
+    let i := w'.fam.origins m.id
+    i = b.intake x.height ∧ i.zeroFill + i.positive = b.rows.length := by
+  have partition (b : Clearing) :
+      (b.intake x.height).zeroFill + (b.intake x.height).positive = b.rows.length :=
+    Nat.sub_add_cancel (List.length_filter_le (fun r => b.fill r != 0) b.rows)
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  simp [publish, originsAfter, partition]
+
+/-- The signed filing consumes exactly one positive award on this mandate.
+Only a successful posting increments the counter, before exclusive expiry. -/
+theorem paid_filing_checked {m x host w w'}
+    (h : (exec .apply m x host).run w = .ok ((), w')) (paid : m.priority.isSome = true) :
+    let i := w.fam.origins m.id
+    let j := w'.fam.origins m.id
+    awardAllows w.fam m x (host w .apply m x).order false = true ∧
+      x.height < i.expires ∧ j = { i with filed := i.filed + 1 } ∧ j.filed ≤ j.positive := by
+  have step := regular_step h rfl
+  simp only [stepAllowed, Bool.and_eq_true] at step
+  have room := step.1.2
+  simp only [filingRoom, paid, if_true, Bool.and_eq_true, decide_eq_true_eq] at room
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 h
+  refine ⟨step.2, room.2.1.2, ?_, ?_⟩
+  · simp [publish, originsAfter]
+  · simpa [publish, originsAfter] using (show (w.fam.origins m.id).filed + 1 ≤
+        (w.fam.origins m.id).positive from room.2.2)
+
+/-- A facility seal preserves the order projection. The immediately following
+filing uses that projection directly and retains both keys and the exact batch. -/
+theorem seal_filing_projection {m x y host w u v}
+    (sealedOK : (exec .sealClearing m x host).run w = .ok ((), u))
+    (file : (exec .apply m y host).run u = .ok ((), v)) :
+    u.fam.orderRevision = w.fam.orderRevision ∧ u.fam.stage = w.fam.stage ∧
+      u.fam.liability = w.fam.liability ∧ v.fam.facilityRevision = x.prior + 1 ∧
+      v.fam.orderRevision = y.prior + 1 ∧ v.fam.stage = .quoting ∧
+      v.fam.liability = some (liabilityBefore m y (host u .apply m y).order) ∧
+      v.fam.receipts = y.operation :: x.operation :: w.fam.receipts ∧
+      v.fam.clearing = some (host w .sealClearing m x).batch ∧
+      v.fam.seals = (host w .sealClearing m x).batch.policy :: w.fam.seals := by
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 file
+  obtain ⟨_, _, _, _, _, rfl⟩ := (ok_iff ..).1 sealedOK
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Only the publisher of a productive mandate can enter an observation.
+The host authenticates its vintage, units and time window. -/
+theorem observation_checked {m x host w w'}
+    (h : (exec .observe m x host).run w = .ok ((), w')) :
+    x.actor = m.publisher ∧ m.productive = true ∧
+      nextCarry w.fam .observe (host w .observe m x) < 2^64 := by
+  have step := regular_step h rfl
+  simp only [stepAllowed, Bool.and_eq_true, decide_eq_true_eq] at step
+  exact ⟨beq_iff_eq.mp (authority h).2.2.2, step.1.1, step.2⟩
+
 /-- Neither a subscription nor a subsequent reservation can borrow the quota
 from an outdated close. The second check occurs even when funds are held. -/
 theorem fresh_risk_checked {a m x host w w'}
@@ -1900,6 +2515,22 @@ theorem fresh_risk_checked {a m x host w w'}
   have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
   rcases kind with rfl | rfl <;>
     simp [admitted, stepAllowed, productive] at ha <;> exact ha.2.2.2
+
+/-- Every external claim at filing names the original appeal reviewer and
+the date computed from the whole order. A finding issued at the first eligible
+height can still have a strictly later representable expiry. -/
+theorem review_terms_checked {m x host w w' r}
+    (h : (exec .apply m x host).run w = .ok ((), w'))
+    (row : r ∈ (host w .apply m x).order.reviews) :
+    r.reviewer = m.appeal ∧ r.reviewAt = (host w .apply m x).order.reviewAt ∧
+      r.deadline < r.reviewAt ∧ r.reviewAt + 1 < 2^64 - 1 := by
+  have step := regular_step h rfl
+  simp only [stepAllowed, Bool.and_eq_true] at step
+  have valid := step.1.1.2
+  unfold Order.validReviews at valid
+  have checked := List.all_eq_true.mp valid r row
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at checked
+  exact ⟨checked.1.1.1.1.1.1.1, checked.1.1.2, checked.1.2, Nat.succ_lt_succ checked.2⟩
 
 /-- Attestation alone has no effect on the monetary ledger. Its receipt persists. -/
 theorem settlement_checked {m x host w w'}
@@ -1914,19 +2545,39 @@ theorem settlement_checked {m x host w w'}
   simp [events, cash, routeAll, legs, replay] at hr
   refine ⟨ha.2.2, ?_, ?_⟩ <;> simp [publish, hr]
 
+/-- Cancellation never spends the pledge or releases the title index. A
+reviewer's finding and the action itself must both postdate the review height. -/
+theorem cancellation_checked {m x host w w'}
+    (h : (exec .settlement m x host).run w = .ok ((), w'))
+    (cancel : (host w .settlement m x).outside.change = .cancel) :
+    let f := host w .settlement m x
+    (x.actor = m.custodian ∨
+      (x.actor = m.appeal ∧ f.order.reviewAt < x.height ∧
+        f.order.reviewAt < f.outside.available ∧ freshCertificate f.order x.proof = true)) ∧
+      w'.fam.titles = w.fam.titles ∧ w'.ledger = w.ledger := by
+  obtain ⟨_, ledger, titles⟩ := settlement_checked h
+  refine ⟨?_, ?_, ledger⟩
+  · simpa [authorized, cancel, and_assoc] using (authority h).2.2.2
+  · simpa [Outside.registration, cancel] using titles
+
 /-- Once a reserved order can no longer start, no new external pledge, consent
-or assignment can keep it open. A custodian can still cancel an existing title. -/
+or assignment can keep it open. The two original signers keep their own windows. -/
 theorem lapsed_settlement {m x host w w'}
     (h : (exec .settlement m x host).run w = .ok ((), w'))
     (reserved : w.fam.stage = .reserved)
     (lapsed : startLapsed w.fam m x (host w .settlement m x).order = true) :
-    (host w .settlement m x).outside.change = .cancel ∧ x.actor = m.custodian := by
+    let f := host w .settlement m x
+    f.outside.change = .cancel ∧ (x.actor = m.custodian ∨
+      (x.actor = m.appeal ∧ f.order.reviewAt < x.height)) := by
   have cancel : (host w .settlement m x).outside.change = .cancel := by
     by_cases other : (host w .settlement m x).outside.change = .cancel
     · exact other
     have allowed := (settlement_checked h).1
     simp [settlementAllowed, other, reserved, lapsed] at allowed
-  exact ⟨cancel, by simpa [authorized, cancel] using (authority h).2.2.2⟩
+  refine ⟨cancel, ?_⟩
+  rcases (cancellation_checked h cancel).1 with custodian | reviewer
+  · exact .inl custodian
+  · exact .inr ⟨reviewer.1, reviewer.2.1⟩
 
 /-- Once the last external hold clears, successful expiry of a lapsed reservation
 must return every undrawn claim together, even before the first deadline. -/
@@ -1940,7 +2591,7 @@ theorem lapsed_refund {m x host w w'}
   have ha := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hg).1).2
   simp only [admitted, governanceAction, Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
   have step := ha.2.2
-  simp [stepAllowed, reserved, lapsed, clear] at step
+  simp [stepAllowed, expiryAllowed, reserved, lapsed, clear] at step
   exact step.2
 
 theorem service_provider_heard {m x host w w'}
@@ -1984,10 +2635,15 @@ namespace Example
 def terms : Terms :=
   { facility := 1, id := 2, sequence := 1, network := 3, asset := ⟨1⟩, scale := 0,
     productive := false, custody := ⟨1⟩, manager := ⟨2⟩, publisher := ⟨3⟩, auditor := ⟨4⟩,
-    appeal := ⟨5⟩, custodian := ⟨6⟩, starts := 1, review := 55, expires := 60, priority := none }
+    appeal := ⟨5⟩, custodian := ⟨6⟩, starts := 1, review := 55, expires := 60,
+    termBlocks := 40, priority := none }
 
-def exampleTerms (a : Action) : Terms :=
-  if a == .sealClearing then { terms with priority := some 9 } else terms
+def productive := { terms with productive := true }
+
+def exampleTerms : Action → Terms
+  | .observe => productive
+  | .sealClearing | .commission => { terms with priority := some 9 }
+  | _ => terms
 
 def paid (id size : Nat) (running : Bool) : PaidRow :=
   ⟨id, 40 + id, ⟨7⟩, 100, running, size, size, 0, 0, 0, size, true⟩
@@ -1996,25 +2652,123 @@ def clearing (capacity : Nat) : Clearing :=
   ⟨2, 9, 100, 20, 51, capacity, 0, 1000, 10000,
     [paid 6 60 true, paid 7 100 false, paid 8 40 true]⟩
 
+def stage : Action → Stage
+  | .apply => .absent
+  | .quote | .refuse | .decline | .choose => .quoting
+  | .approve | .subscribe | .reserve => .selected
+  | .start | .deposit => .reserved
+  | .inspect | .resolve | .dispute | .reconcile | .release | .expire | .settlement => .working
+  | .commission => .commissioning
+  | .repay | .payFee | .waiveFee | .workout => .current
+  | .writeOff => .workout
+  | .recover => .impaired
+  | _ => .facility
+
+/-- Synthetic digests for the actual signed evidence in this history. The
+five approvals use five distinct signer-specific digests. -/
+def evidence (a : Action) (who : AccountId) : Nat :=
+  match a with
+  | .quote => 70
+  | .refuse => 71
+  | .approve => 72 + who.id
+  | .inspect => 90
+  | .reconcile => if who == terms.appeal then 97 else 91
+  | .settlement => 100 + who.id
+  | .observe => 99
+  | .commission => 92
+  | .workout => 93
+  | .writeOff => 94
+  | .dispute => 95
+  | .resolve => 96
+  | _ => 0
+
 def order (a : Action) : Order :=
+  let pre := stage a
+  let answered := pre != .facility && ![Action.apply, .quote, .refuse].contains a
+  let approvals : List AccountId :=
+    if !answered || pre == .quoting then []
+    else if a == .approve then [⟨10⟩, ⟨9⟩, ⟨4⟩, ⟨6⟩] else [⟨8⟩, ⟨10⟩, ⟨9⟩, ⟨4⟩, ⟨6⟩]
+  let prior := (if answered then [70, 71] else []) ++ approvals.map (evidence .approve)
+  let completed := [Stage.commissioning, .current, .workout, .impaired].contains pre
   { producer := ⟨7⟩, buyer := ⟨8⟩, inspector := ⟨9⟩, supplier := ⟨10⟩,
     invited := [⟨11⟩, ⟨12⟩, ⟨13⟩], provider := ⟨11⟩, serviceProvider := ⟨12⟩,
-    quoteUntil := if [Action.apply, .quote, .refuse].contains a then 30 else 20,
-    validUntil := 35, titleUntil := 60, title := 46,
+    quoteUntil := if [Action.apply, .quote, .refuse, .commission].contains a then 30 else 20,
+    validUntil := if a == .commission then 45 else 35,
+    titleUntil := 60, title := if a == .commission then 47 else 46,
     own := if a == .deposit || a == .start then 5 else 0, deposits := [],
-    firstEarliest := if [Action.apply, .quote, .refuse].contains a then 31 else 30,
-    firstDeadline := 50, due := 55,
-    quotes := if [Action.apply, .quote, .refuse].contains a then [] else [⟨11⟩],
-    refusals := if a == .apply then [] else [⟨12⟩],
-    approvals := if a == .approve then [] else [⟨8⟩, ⟨10⟩, ⟨9⟩, ⟨4⟩, ⟨6⟩],
-    subscribed := a == .reserve, principal := 20, protection := 5,
+    firstEarliest := if a == .commission then 40
+      else if [Action.apply, .quote, .refuse].contains a then 31 else 30,
+    firstDeadline := if a == .commission then 53 else 50,
+    lastDeadline := if a == .commission || a == .release then 53 else 50, due := 55,
+    quotes := if answered then [⟨11⟩] else [],
+    refusals := if answered then [⟨12⟩] else [],
+    approvals := approvals,
+    subscribed := a == .reserve || fundedStage pre,
+    principal := if a == .expire then 5 else 20,
+    protection := if a == .payFee || a == .waiveFee || a == .recover then 0 else 5,
     junior := 0, juniorDraw := 0, juniorOpen := 0, juniorUndrawn := 0, juniorLoss := 0,
-    outstanding := if a == .payFee || a == .waiveFee || a == .expire then 0 else 11,
-    undrawn := if a == .release || a == .expire then 5 else 0,
-    unpaidLoss := 6, amount := 5, refundableStake := 0,
-    providerRefund := 5, feeDue := true }
+    outstanding := if a == .commission then 20 else if a == .release then 15
+      else if a == .repay || a == .workout || a == .writeOff then 11 else 0,
+    undrawn := if a == .release || a == .expire then 5
+      else if pre == .working || pre == .reserved then 20 else 0,
+    unpaidLoss := if a == .recover then 6 else 0, amount := 5,
+    quotedFee := 5,
+    reviews := if a == .settlement then [⟨50, terms.appeal, 53, none⟩] else [],
+    priorEvidence := prior ++
+      if a == .release then [88, 89, 90, 91] else if completed then [90, 91]
+      else if a == .settlement then [108, 104]
+      else if a == .resolve then [90, 95] else if a == .reconcile || a == .dispute then [90]
+      else [] }
+
+def actor : Action → AccountId
+  | .acceptOffice | .fundAdministration | .reserve | .start | .release | .workout => terms.manager
+  | .quote | .refuse | .subscribe | .waiveFee => ⟨11⟩
+  | .approve => ⟨8⟩
+  | .inspect | .commission => ⟨9⟩
+  | .resolve => terms.appeal
+  | .reconcile | .settlement => terms.custodian
+  | .writeOff | .sealClearing => terms.auditor
+  | .observe => terms.publisher
+  | _ => ⟨7⟩
+
+/-- The joined paths and single-step success fixtures have one facility,
+one quoting provider, no foreign signer and no third-party depositors. Each row holds each distinct account once.
+Book and order are independent rows even when their officers coincide. -/
+private def referenceCount (m : Terms) (active : Bool) (t : Stage) (o : Order)
+    (who : AccountId) : Nat :=
+  let officer := [m.manager, m.custodian, m.auditor, m.appeal, m.publisher].contains who
+  let book := active && (who == m.custody || officer)
+  let provider := if t == .quoting then o.quotes.contains who else who == o.provider
+  let loan := ![Stage.absent, .facility, .closed].contains t &&
+    (who == o.producer || provider || o.approvals.contains who || (o.subscribed && officer))
+  (if book then 1 else 0) + (if loan then 1 else 0)
+
+/-- Changed bindings for the sample accounts in canonical order. A blocked
+refund replaces the provider's order reference with its payout reference. -/
+private def referenceChanges (m : Terms) (active : Bool) (before after : Stage) (o : Order)
+    (a : Action) (signer : AccountId) (reserved : Bool) : List Binding :=
+  let next := { o with
+    quotes := if a == .quote then signer :: o.quotes else o.quotes
+    approvals := if a == .approve then signer :: o.approvals else o.approvals
+    subscribed := o.subscribed || a == .subscribe }
+  (List.range 12).filterMap fun i =>
+    let who : AccountId := ⟨i + 1⟩
+    let old := referenceCount m active before o who
+    let newCount := referenceCount m (active || a == .fundAdministration) after next who +
+      if reserved && who == o.provider then 1 else 0
+    if old == newCount then none else some ⟨who, old, newCount, who == m.custody⟩
+
+private def exampleBindings (a : Action) (reserved : Bool) : List Binding :=
+  let after := match a with
+    | .apply => Stage.quoting
+    | .choose => Stage.selected
+    | .expire | .decline | .waiveFee | .payFee => Stage.closed
+    | _ => stage a
+  referenceChanges terms (a != .fundAdministration) (stage a) after (order a) a (actor a) reserved
 
 def review (a : Action) : Review :=
+  let paid := [Stage.commissioning, .current, .workout, .impaired].contains (stage a)
+  let inspected := paid || [Action.resolve, .reconcile, .dispute, .release].contains a
   { canonical := true, anonymousAttemptId := 4, proposer := ⟨7⟩,
     recusals := [⟨2⟩, ⟨3⟩, ⟨4⟩, ⟨5⟩, ⟨6⟩, ⟨7⟩], motion := 77, checkedMotion := true,
     timestamp := 100, ballotsBind := true,
@@ -2024,13 +2778,16 @@ def review (a : Action) : Review :=
     retained := true, admits := true, guidanceReady := true, stopped := false, terminated := false,
     noLiveOrders := true, titleFree := true, occupiedOrders := [], occupiedTitles := [],
     currentEvidence := true, validBooks := true,
+    refundClaims := if a == .expire then [⟨5, 0, 50, false, false, .clear⟩] else [],
     matchingLoss := true, globalBalance := true, networkXor := true, infiniteMintability := true, assetPolicy := true,
     civicAuthority := true, civicCompletion := false, civicPayment := .lock 8, civicAfter := 8,
-    serviceBefore := false, serviceAfter := true, bindings := [⟨⟨7⟩, 0, 1, false⟩],
+    serviceBefore := false, serviceAfter := true, bindings := exampleBindings a false,
     observation := ⟨none, none⟩,
     period := 3, assignedPeriod := 3, scheduled := 5, firstClose := none, lastBudget := 100,
-    batch := clearing 50, order := order a, claim := ⟨true, false, false, a == .resolve, false, true, true, 50,
-      if a == .release then some (.covered, 91) else none, .covered, 91⟩,
+    batch := clearing 50, order := order a,
+    claim := ⟨true, false, paid, a == .resolve, false, inspected, true,
+      (order a).firstEarliest, (order a).lastDeadline,
+      if a == .release || paid then some (.covered, 91) else none, .covered, 91⟩,
     outside := ⟨a == .settlement, .pledge, 20, 51, 98, 2, 0, true, true,
       false, none, false, false, true,
       false, false, false, true, true, 0, 0, false, false, true, true, true⟩,
@@ -2038,36 +2795,37 @@ def review (a : Action) : Review :=
 
 def host : Host := fun _ a _ _ => review a
 
-def actor : Action → AccountId
-  | .acceptOffice | .fundAdministration | .reserve | .start | .release | .workout => terms.manager
-  | .quote | .refuse | .subscribe | .waiveFee => ⟨11⟩
-  | .approve => ⟨8⟩
-  | .inspect => ⟨9⟩
-  | .resolve => terms.appeal
-  | .reconcile | .settlement => terms.custodian
-  | .writeOff | .sealClearing => terms.auditor
-  | .observe => terms.publisher
-  | _ => ⟨7⟩
-
-def stage : Action → Stage
-  | .apply => .absent
-  | .quote | .refuse | .decline | .choose => .quoting
-  | .approve | .subscribe | .reserve => .selected
-  | .start | .deposit => .reserved
-  | .inspect | .resolve | .dispute | .reconcile | .release | .expire | .settlement => .working
-  | .repay | .payFee | .waiveFee | .workout => .current
-  | .writeOff => .workout
-  | .recover => .impaired
-  | _ => .facility
+def precedingRevision : Action → Nat
+  | .apply | .createEconomicAttempt | .acceptOffice | .fundAdministration => 0
+  | .quote | .refuse => 1
+  | .approve => 8
+  | .subscribe => 9
+  | .reserve => 10
+  | .start | .deposit => 11
+  | .inspect | .expire => 12
+  | .dispute | .reconcile => 13
+  | .resolve | .settlement => 14
+  | .release => 17
+  | .commission => 15
+  | .repay | .workout => 16
+  | .writeOff | .payFee | .waiveFee => 17
+  | .recover => 18
+  | _ => 3
 
 def input (a : Action) : Request :=
   { actor := actor a, facility := 1, mandate := 2,
     operation := if a == .acceptOffice then 77 else 4, attempt := 0,
-    business := if stage a == .facility then 1 else 6,
-    prior := if a == .apply || governanceAction a || a == .fundAdministration then 0 else 3,
+    business := if stage a == .facility then 1 else if a == .commission then 7 else 6,
+    prior := precedingRevision a,
     waived := if a == .waiveFee then 5 else 0,
     claimed := if a == .claimReserved then 5 else 0,
-    height := if a == .closeAdministration || a == .waiveFee then 61 else if a == .workout then 56 else 25,
+    proof := evidence a (actor a),
+    height := if a == .closeAdministration || a == .waiveFee then 61
+      else if a == .recover then 58 else if a == .writeOff then 57 else if a == .workout then 56
+      else if a == .commission then 55 else if a == .expire then 51
+      else if a == .repay || a == .payFee then 54 else if a == .release then 49
+      else if a == .resolve then 32 else if a == .dispute || a == .reconcile then 31
+      else if a == .inspect then 30 else 25,
     network := 3 }
 
 def ledger : Ledger :=
@@ -2077,19 +2835,41 @@ def ledger : Ledger :=
     supply := fun d => if d == terms.asset then 1300 * 10^28 else 0
     account := fun who => who.id ≤ 12 }
 
-def world (a : Action) : World State :=
+def worldFor (m : Terms) (a : Action) : World State :=
   { ledger, authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
     fam :=
       { storage := true, handler := true, globalRoot := true, restrictions := [], completionPath := true,
-        head := 2, extinguishedThrough := 0, revision := (input a).prior, stage := stage a, custody := 100,
-        originCustody := if a == .claimReserved then 85 else 95,
+        head := 2, extinguishedThrough := 0,
+        custody := if a == .fundAdministration then 0 else if a == .expire then 15
+          else if a == .commission then 10 else 100,
+        facilityRevision := if facilityAction a then (input a).prior else if a == .commission then 2 else 3,
+        orderRevision := if (review a).orderPresent then (input a).prior else 0,
+        stage := if (review a).orderPresent then stage a else .absent,
+        liability := if (review a).orderPresent then
+          some (liabilityBefore m (input a) (order a)) else none,
+        plant := if a == .commission then some (orderTerms m (input a) (order a)) else none,
+        workout := if a == .writeOff || a == .recover then some 93 else none,
+        valuation := if a == .recover then some 94 else none,
+        pendingFee := if (order a).subscribed && stage a != .impaired then 5 else 0,
+        originCustody := if a == .fundAdministration then 0 else if a == .expire then 10
+          else if a == .commission then 5 else if a == .claimReserved then 85 else 95,
         payouts := if a == .claimReserved then
           { financial := [(⟨7⟩, 3), (⟨9⟩, 1)], civic := [(⟨7⟩, 6)] } else {},
-        service := false, references := fun _ => 0,
+        service := false,
+        references := fun who =>
+          referenceCount m (a != .fundAdministration) (stage a) (order a) who +
+            if a == .claimReserved && who.id == 7 then 2
+            else if a == .claimReserved && who.id == 9 then 1 else 0,
         drawn := [], carry := 0,
         administration := if a == .fundAdministration then 0 else 5,
         administrator := if a == .fundAdministration then none else some terms.manager,
-        renewalRequired := false, clearing := none, seals := [],
+        renewalRequired := false,
+        clearing := if a == .commission then some (clearing 150) else none,
+        seals := if a == .commission then [9] else [],
+        origins := fun id =>
+          if id != terms.id || !(review a).orderPresent then {}
+          else if a == .commission then { (clearing 150).intake 25 with filed := 1 }
+          else { filed := 1 },
         contributors := if a == .start then [⟨7⟩] else [],
         acceptances := fun id who =>
           if a == .createEconomicAttempt && id == 77 && 2 ≤ who.id && who.id ≤ 6 then
@@ -2097,9 +2877,54 @@ def world (a : Action) : World State :=
         citizens := [⟨⟨7⟩, ⟨7⟩, 10⟩], due := [], economicProposer := fun _ => none,
         civicEscrow := 0, receipts := [], titles := [], journal := [], attempts := [], records := 6 } }
 
+def world (a : Action) : World State := worldFor (exampleTerms a) a
+
+set_option maxHeartbeats 1500000 in
 theorem funded_examples (a : Action) :
     (exec a (exampleTerms a) (input a) host).succeeds (world a) = true := by
   cases a <;> decide +kernel
+
+-- Only funding mode changes in the first pair. No prior quota is required
+-- to publish the first observation. A manager cannot substitute for the publisher.
+example :
+    let x := input .observe
+    let run := fun m y =>
+      (exec .observe m y (fun _ _ _ _ => { review .observe with guidanceReady := false })).succeeds
+        (worldFor m .observe)
+    run terms x = false ∧ run productive x = true ∧
+      run productive { x with actor := terms.manager } = false ∧
+      run productive { x with proof := 0 } = false := by decide +kernel
+
+-- A final funded expiry with five units undrawn returns both that cash and
+-- the separate five-unit protection. Blocking the payee preserves both debts.
+example :
+    let w := world .expire
+    let x := input .expire
+    let f := review .expire
+    let p := f.order.provider
+    let held := { f with incomingBlocked := fun _ => true, bindings := exampleBindings .expire true }
+    let claims := payoutsAfter w.fam .expire terms x held
+    let run := fun g => (exec .expire terms x (fun _ _ _ _ => g)).succeeds w
+    run f = true ∧ run held = true ∧
+      cash w.fam .expire terms x f = [.refund p 5, .refund p 5] ∧
+      cash w.fam .expire terms x held = [.reserved p 5, .reserved p 5] ∧
+      claims.financial = [(p, 5), (p, 5)] ∧ claims.due p = 10 ∧
+      run { f with order := { f.order with subscribed := false } } = false ∧
+      run { f with order := { f.order with protection := 0 } } = false := by decide +kernel
+
+-- Protection is not released on a partial cure. Final repayment releases it
+-- after principal, while write-off consumes only the protected loss.
+example :
+    let f := review .repay
+    let p := f.order.provider
+    let s := (world .repay).fam
+    let due := { f with order := { f.order with amount := 11 } }
+    let loss := { review .writeOff with
+      order := { order .writeOff with amount := 3, outstanding := 3 } }
+    legs s .repay terms f = [.lock 5, .pay p 5] ∧
+      legs s .repay terms due = [.lock 11, .pay p 11, .refund p 5] ∧
+      legs (world .writeOff).fam .writeOff terms loss =
+        [.pay p 3, .refund p 2] := by decide +kernel
 
 -- A mixed claim consumes three public and two civic credits. The independent
 -- financial credit survives both the partial claim and a later full withdrawal.
@@ -2124,7 +2949,8 @@ example :
 -- A blocked income leg can discharge a fee. A blocked supplier's start or
 -- draw cannot advance as if the supplier had been paid.
 example :
-    let blocked : Host := fun _ a _ _ => { review a with incomingBlocked := fun _ => true }
+    let blocked : Host := fun _ a _ _ =>
+      { review a with incomingBlocked := fun _ => true, bindings := exampleBindings a true }
     let run := fun a => (exec a terms (input a) blocked).succeeds (world a)
     run .payFee = true ∧ run .expire = true ∧ run .start = false ∧ run .release = false := by
   decide +kernel
@@ -2144,6 +2970,7 @@ example :
     run .subscribe [closed] = true ∧ run .subscribe [closed, finish] = false ∧
     run .settlement [closed] = true ∧ run .settlement [finish] = false ∧
     run .waiveFee [finish] = true ∧ run .refuse [finish] = true ∧ run .release [finish] = true ∧
+    run .commission [finish] = true ∧
     run .repay [closed, finish] = true ∧ run .repay [finish, ⟨.disabled, 25⟩] = false := by
   decide +kernel
 
@@ -2160,7 +2987,10 @@ example :
     let f := review .resolve
     let resolve := fun yes => stepAllowed (world .resolve).fam .resolve terms (input .resolve)
       { f with claim := { f.claim with inspected := false, accepted := yes } }
-    resolve true = false ∧ resolve false = true := by decide +kernel
+    resolve true = false ∧ resolve false = true ∧
+      stepAllowed (world .resolve).fam .resolve terms { input .resolve with height := 29 } f = false ∧
+      stepAllowed (world .resolve).fam .resolve terms { input .resolve with height := 30 } f = true := by
+  decide +kernel
 
 -- Missing the first deadline releases every untouched claim together. A pending
 -- external pledge can retain its own claim while another refund proceeds.
@@ -2169,6 +2999,7 @@ example :
     let expire := fun clear => stepAllowed (world .start).fam .expire terms
       { input .start with height := 51 }
       { f with order := { f.order with undrawn := 20, amount := 5 }
+               refundClaims := [⟨5, 0, 50, false, false, .clear⟩]
                outside := { f.outside with allClear := clear } }
     expire true = false ∧ expire false = true := by decide +kernel
 
@@ -2185,7 +3016,8 @@ example :
     let cancel := { f with
       outside := { f.outside with change := .cancel, available := 51, expires := 52 } }
     let refund := fun book x n => stepAllowed book .expire m x
-      { f with order := { f.order with undrawn := 20, amount := n } }
+      { f with order := { f.order with undrawn := 20, amount := n }
+               refundClaims := [⟨n, 0, 50, false, false, .clear⟩] }
     stepAllowed s .start m before (review .start) = true ∧
     stepAllowed s .start m after (review .start) = false ∧
     stepAllowed changed .start m before (review .start) = false ∧
@@ -2196,11 +3028,9 @@ example :
     refund s after 5 = false ∧ refund changed before 5 = false ∧
     refund s after 20 = true ∧ refund changed before 20 = true := by decide +kernel
 
-def productive := { terms with productive := true }
-
 example :
     let fixed : Host := fun _ a _ _ => { review a with infiniteMintability := false }
-    let run := fun m a => (exec a m (input a) fixed).succeeds (world a)
+    let run := fun m a => (exec a m (input a) fixed).succeeds (worldFor m a)
     run productive .apply = false ∧ run productive .subscribe = false ∧
     run productive .reserve = false ∧ run productive .repay = true ∧
     run terms .apply = true ∧ run terms .reserve = true := by decide +kernel
@@ -2209,7 +3039,7 @@ example :
 -- draw, the borrower can still repay, and funded business needs no quota.
 example :
     let stale : Host := fun _ a _ _ => { review a with guidanceReady := false }
-    let run := fun m a => (exec a m (input a) stale).succeeds (world a)
+    let run := fun m a => (exec a m (input a) stale).succeeds (worldFor m a)
     run productive .subscribe = false ∧ run productive .reserve = false ∧
     run productive .release = true ∧ run productive .repay = true ∧
     run terms .subscribe = true ∧ run terms .reserve = true := by decide +kernel
@@ -2227,7 +3057,7 @@ example :
       stepAllowed s .expire terms missed f = true ∧
       stepAllowed s .expire terms atLast { f with admits := false } = true ∧
       legs s .expire terms f = [.refund f.order.provider 25] ∧
-      legs s .expire productive f = [.refund f.order.provider 5] := by
+      legs (worldFor productive .reserve).fam .expire productive f = [.refund f.order.provider 5] := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- A fee is payable by the buyer even after intake closes. A supplier has
@@ -2252,8 +3082,10 @@ example :
       stepAllowed ready .start terms (input .start) f = true ∧
       legs ready .start terms f = [.pay o.supplier 400] ∧
       contributionRefunds s o = [.refund ⟨7⟩ 200, .refund ⟨8⟩ 50, .refund ⟨14⟩ 50, .refund ⟨16⟩ 50] ∧
+      legs s .expire terms f = [.refund o.provider 800, .refund ⟨7⟩ 200, .refund ⟨8⟩ 50,
+        .refund ⟨14⟩ 50, .refund ⟨16⟩ 50, .refund o.provider 5] ∧
       contributionRefunds { s with stage := .working } o = [] := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- G03 working inputs, plant and running cost. The same deterministic order
 -- governs indivisible residuals and excludes exhausted applications.
@@ -2272,6 +3104,493 @@ example :
     draw m o = [.pay o.producer 5] ∧ draw terms o = [.pay o.supplier 5] := by
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+-- Positive plant, mixed and running-only awards at the exact calendar floor.
+example :
+    let m := exampleTerms .sealClearing
+    let check := fun term capacity =>
+      (clearing capacity).valid { m with termBlocks := term } 25
+    check 1 150 = false ∧ check 2 150 = false ∧ check 3 150 = true ∧
+      check 1 50 = true ∧ check 2 100 = true ∧ check 1 0 = true ∧
+      awardCalendar m (2^64 - 6) false = true ∧
+      awardCalendar m (2^64 - 5) false = false := by decide +kernel
+
+-- A positive application files once. The zero-fill plant has no award.
+example :
+    let m := exampleTerms .sealClearing
+    let s := publish (world .sealClearing).fam .sealClearing m
+      (input .sealClearing) (review .sealClearing) 100
+    let x := { input .apply with height := 26, operation := 5 }
+    let f := review .apply
+    let filed := publish s .apply m x f 100
+    let i := filed.origins m.id
+    stepAllowed s .apply m x f = true ∧
+      stepAllowed s .apply m { x with business := 7 }
+        { f with order := { f.order with title := 47 } } = false ∧
+      stepAllowed filed .apply m x f = false ∧
+      i.sealedAt = some 25 ∧ i.zeroFill = 1 ∧ i.positive = 2 ∧ i.filed = 1 ∧
+      i.unfiledAtExpiry 50 = none ∧ i.unfiledAtExpiry 51 = some 1 ∧
+      ((clearing 0).intake 25).unfiledAtExpiry 51 = some 0 := by decide +kernel
+
+private def plantReview (a : Action) : Review :=
+  let f := review a
+  let o := { f.order with
+    title := 47
+    own := 0
+    principal := 20
+    quoteUntil := 30
+    validUntil := 45
+    firstEarliest := 40
+    firstDeadline := 53
+    lastDeadline := 53
+    outstanding := if a == .repay || a == .workout || a == .writeOff then 20
+      else if a == .expire then 15 else f.order.outstanding }
+  { f with order := o }
+
+/-- One funded plant. Each row specifies the action, signer and height.
+Distinct heights also serve as distinct operation IDs in this witness. -/
+private def plantPath : List (Action × Nat × Nat) :=
+  [(.fundAdministration, 2, 24), (.sealClearing, 4, 25), (.apply, 7, 26),
+   (.quote, 11, 27), (.refuse, 12, 28), (.choose, 7, 31),
+   (.approve, 8, 32), (.approve, 10, 33), (.approve, 9, 34),
+   (.approve, 4, 35), (.approve, 6, 36), (.subscribe, 11, 37),
+   (.reserve, 2, 38), (.start, 2, 39), (.inspect, 9, 40), (.reconcile, 6, 41),
+   (.release, 2, 42), (.commission, 9, 55), (.repay, 7, 56), (.payFee, 7, 57)]
+
+/-- The sample path has no FX. Every quote, refusal, approval, inspection,
+objection, resolution, settlement and receipt digest comes from its
+successfully posted signed request. -/
+private def pathReview (blocked : Bool) : Host := fun w a m x =>
+  let s := w.fam
+  let f := review a
+  let history := s.journal.filter fun e => e.request.business == 7
+  let signers := fun act => (history.filter fun e => e.action == act).map fun e => e.request.actor
+  let seen := fun act => !(signers act).isEmpty
+  let priorEvidence := (history.filterMap fun e =>
+    if [Action.quote, .refuse, .approve, .inspect, .dispute, .resolve, .reconcile,
+        .settlement].contains e.action then some e.request.proof else none).reverse
+  let receipt := (history.find? fun e => e.action == .reconcile).map
+    fun e => (Finality.covered, e.request.proof)
+  let subscribed := s.liability.any (fun p => p.provider.isSome)
+  let o := { order .commission with
+    quoteUntil := 30
+    firstEarliest := 40
+    firstDeadline := 50
+    lastDeadline := 50
+    validUntil := 45
+    quotes := signers .quote
+    refusals := signers .refuse
+    approvals := signers .approve
+    subscribed := subscribed
+    outstanding := (s.liability.map Liability.outstanding).getD 0
+    undrawn := (s.liability.map Liability.undrawn).getD 0
+    junior := if m.productive then 5 else 0
+    juniorOpen := (s.liability.map Liability.juniorOpen).getD 0
+    juniorUndrawn := (s.liability.map Liability.juniorUndrawn).getD 0
+    protection := if subscribed then (s.liability.map Liability.protection).getD 0 else 5
+    amount := if a == .release || a == .repay then 20 else if a == .expire then 0 else 5
+    priorEvidence := priorEvidence }
+  { f with
+    batch := clearing 150
+    order := o
+    orderPresent := s.liability.isSome
+    occupiedOrders := if s.liability.isSome then [7] else []
+    occupiedTitles := if subscribed then [47] else []
+    titleFree := !subscribed
+    noLiveOrders := s.liability.isNone || s.stage == .closed
+    live := s.custody != 0 || s.liability.isSome
+    refundClaims := []
+    incomingBlocked := fun _ => blocked
+    bindings := referenceChanges m s.administrator.isSome s.stage (nextStage s a o)
+      o a x.actor blocked
+    claim := { f.claim with
+      earliest := 40
+      deadline := 50
+      inWindow := 40 ≤ x.height && x.height ≤ 50
+      paid := seen .release
+      inspected := seen .inspect
+      objected := seen .dispute
+      resolved := seen .resolve
+      accepted := a == .resolve || seen .inspect
+      settlement := receipt } }
+
+private def pathRequest (s : State) (a : Action) (signer height : Nat) : Request :=
+  { input a with
+    actor := ⟨signer⟩
+    business := if facilityAction a then 1 else 7
+    prior := s.revisionFor a
+    proof := evidence a ⟨signer⟩
+    operation := height
+    height := height }
+
+/-- Feed the full output of each execution to the next one. No stage, balance,
+approval, journal or revision is patched between operations. -/
+private def runWith (project : Host) (m : Terms) :
+    List (Action × Nat × Nat) → World State → Option (World State)
+  | [], w => some w
+  | (a, signer, height) :: rest, w =>
+    let x := pathRequest w.fam a signer height
+    match (exec a m x project).run w with
+    | .error _ => none
+    | .ok (_, next) => runWith project m rest next
+
+private def runPath := runWith (pathReview false)
+
+private def runPlant (rows : List (Action × Nat × Nat)) : Option (World State) :=
+  runPath (exampleTerms .commission) rows (world .fundAdministration)
+
+private def heldAccounts (s : State) : List Nat :=
+  (List.range 12).map fun i => s.references ⟨i + 1⟩
+
+-- Closing the order keeps the certificate and the intake. The provider's
+-- subscription and protection return in full, leaving exactly the paid fee.
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 2000000 in
+theorem joined_plant :
+    (runPlant plantPath).any (fun w =>
+      let s := w.fam
+      let i := s.origins terms.id
+      s.facilityRevision == 2 && s.orderRevision == 18 && s.stage == .closed &&
+      heldAccounts s == [1,1,1,1,1,1,0,0,0,0,0,0] &&
+      s.commissioning == some 92 && s.pendingFee == 0 && s.seals == [9] &&
+      s.liability.any (fun l => l.terms.business == 7 && l.protection == 0 &&
+        l.outstanding == 0 && l.undrawn == 0) &&
+      s.receipts == (plantPath.map (fun row => row.2.2)).reverse &&
+      s.journal.length == 20 && i.positive == 3 && i.filed == 1 &&
+      i.unfiledAtExpiry 57 == some 2 && s.custody == 5 && s.originCustody == 0 &&
+      w.ledger.amount ⟨⟨11⟩, terms.asset, .global⟩ == 105 * 10^28 &&
+      w.ledger.amount ⟨⟨7⟩, terms.asset, .global⟩ == 95 * 10^28) = true := by
+  decide +kernel
+
+-- After the quote only the producer and quoting bank supplement the
+-- facility's six holds. The loan later holds its selected bank, five approvers and original
+-- officers. A refusal leaves no hold. Book and order counts are additive.
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 3000000 in
+theorem joined_evidence :
+    let m := exampleTerms .commission
+    let checked := fun (w : World State) =>
+      let x := pathRequest w.fam .commission 9 55
+      let o := (pathReview false w .commission m x).order
+      let issue := fun (proof : Nat) =>
+        (exec .commission m { x with proof := proof } (pathReview false)).succeeds w
+      o.priorEvidence == [70,71,80,82,81,76,78,90,91] &&
+        issue 92 && !issue 70 && !issue 71 && !issue 80 && !issue 90 && !issue 91
+    (runPlant (plantPath.take 4)).any (fun quoted =>
+      heldAccounts quoted.fam == [1,1,1,1,1,1,1,0,0,0,1,0] &&
+      (runPath m ((plantPath.drop 4).take 10) quoted).any (fun ready =>
+        let x := pathRequest ready.fam .inspect 9 40
+        let o := (pathReview false ready .inspect m x).order
+        heldAccounts ready.fam == [1,2,2,2,2,2,1,1,1,1,1,0] &&
+        o.priorEvidence == [70,71,80,82,81,76,78] &&
+        (runPath m ((plantPath.drop 14).take 3) ready).any checked)) = true := by
+  decide +kernel
+
+-- The original mandate's reviewer can sign on the first eligible height
+-- and through maturity. Earlier certification remains with the inspector.
+-- Returning principal and paying the quoted fee use the same order revision chain.
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 3000000 in
+theorem joined_reviewer_plant :
+    let m := exampleTerms .commission
+    (runPlant (plantPath.take 17)).any (fun w =>
+      let issue := fun signer height proof =>
+        let x := pathRequest w.fam .commission signer height
+        (exec .commission m { x with proof } (pathReview false)).succeeds w
+      let substituted := { m with appeal := ⟨12⟩ }
+      w.fam.orderRevision == 15 && issue 9 53 92 && !issue 5 53 92 &&
+      issue 5 54 92 && issue 5 55 92 && !issue 5 56 92 &&
+      !issue 5 54 70 && !issue 5 54 91 && !issue 12 54 92 &&
+      (runPath substituted [(.commission, 12, 54)] w).isNone &&
+      (runPath m [(.commission, 5, 54), (.repay, 7, 56), (.payFee, 7, 57)] w).any (fun v =>
+        v.fam.stage == .closed && v.fam.commissioning == some 92 &&
+        v.fam.pendingFee == 0 && v.fam.orderRevision == 18 &&
+        v.ledger.amount ⟨⟨11⟩, terms.asset, .global⟩ == 105 * 10^28)) = true := by
+  decide +kernel
+
+-- An affirmative resolution follows Start, inspection and the producer's
+-- objection. Omitting only the inspection still allows a negative decision.
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 3000000 in
+theorem joined_appeal :
+    let m := exampleTerms .commission
+    let decideClaim := fun (w : World State) (yes : Bool) =>
+      let x := pathRequest w.fam .resolve 5 42
+      let f := pathReview false w .resolve m x
+      (exec .resolve m x (fun _ _ _ _ =>
+        { f with claim := { f.claim with accepted := yes } })).succeeds w
+    (runPlant (plantPath.take 14)).any (fun started =>
+      started.fam.orderRevision == 12 &&
+      (runPath m [(.inspect, 9, 40), (.dispute, 7, 41)] started).any (fun inspected =>
+        inspected.fam.orderRevision == 14 && decideClaim inspected true) &&
+      (runPath m [(.dispute, 7, 41)] started).any (fun disputed =>
+        disputed.fam.orderRevision == 13 && !decideClaim disputed true && decideClaim disputed false))
+      = true := by
+  decide +kernel
+
+/-- Verify both the immediate cash and blocked payout cases against the same
+productive subscription. A pending payout keeps the bank's reference. -/
+private def expiryPaid (w : World State) (blocked : Bool) : Bool :=
+  let x := pathRequest w.fam .expire 12 41
+  let expected := if blocked then Cash.reserved ⟨11⟩ 10 else Cash.refund ⟨11⟩ 10
+  match (exec .expire productive x (pathReview blocked)).run w with
+  | .error _ => false
+  | .ok (_, out) =>
+    let s := out.fam
+    s.stage == .closed && s.originCustody == 0 && s.pendingFee == 0 &&
+      s.journal.head?.any (fun e => e.cash == [expected]) &&
+      s.custody == (if blocked then 15 else 5) &&
+      s.payouts.due ⟨11⟩ == (if blocked then 10 else 0) &&
+      s.references ⟨11⟩ == (if blocked then 1 else 0) &&
+      out.ledger.amount ⟨⟨11⟩, terms.asset, .global⟩ == (if blocked then 90 else 100) * 10^28
+
+-- Confirmed-order productive terms use the dated guidance observation in
+-- place of a paid-cost seal. The provider locks five junior and five protection.
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 3000000 in
+theorem joined_subscription_expiry :
+    let rows := (plantPath.take 12).map fun row =>
+      if row.1 == .sealClearing then (Action.observe, 3, 25) else row
+    (runPath productive rows (worldFor productive .fundAdministration)).any (fun w =>
+      let s := w.fam
+      let x := pathRequest s .expire 12 41
+      let f := pathReview false w .expire productive x
+      let changed := { f with order := { f.order with junior := 0 } }
+      s.stage == .selected && s.orderRevision == 10 &&
+      s.journal.head?.any (fun e => e.action == .subscribe && e.cash == [.lock 10]) &&
+      s.liability.any (fun l => l.terms.junior == 5 && l.deposit == 10) &&
+      expiryPaid w false && expiryPaid w true &&
+      stepAllowed s .expire productive x changed && ranksValid productive changed.order &&
+      !orderConsistent s .expire productive x changed &&
+      legs s .expire productive changed == [.refund ⟨11⟩ 10] &&
+      !(exec .expire productive x (fun _ _ _ _ => changed)).succeeds w) = true := by
+  decide +kernel
+
+-- Every clause in a mixed schedule uses the greatest deadline. The second
+-- row alone is changed in each refusal. The upper limit leaves one more
+-- representable height after the first possible independent finding.
+example :
+    let x := input .apply
+    let f := review .apply
+    let file := fun who date =>
+      let o := { f.order with
+        firstDeadline := 48
+        reviews := [⟨50, terms.appeal, 53, none⟩, ⟨48, who, date, none⟩] }
+      (exec .apply terms x (fun _ _ _ _ => { f with order := o })).succeeds (world .apply)
+    let near := fun (last : Nat) =>
+      let o := { f.order with
+        due := last
+        lastDeadline := last
+        reviews := [⟨last, terms.appeal, last + 1, none⟩] }
+      o.validReviews terms
+    file terms.appeal 53 = true ∧ file ⟨12⟩ 53 = false ∧ file terms.appeal 52 = false ∧
+      near (2^64 - 4) = true ∧ near (2^64 - 3) = false := by decide +kernel
+
+/-- A confirmed order with one external claim. The buyer and auditor consent,
+the custodian pledges a title and the reviewer may later cancel. The only
+finality reports in this path are Pending by the custodian and Compensated
+by the reviewer. Rebuild both histories from successful signed entries. -/
+private def externalReview : Host := fun w a m x =>
+  let s := w.fam
+  let f := pathReview false w a m x
+  let history := s.journal.filter fun e => e.request.business == 7
+  let signers := (history.filter fun e => e.action == .settlement).map (·.request.actor)
+  let cancelled := signers.contains m.appeal
+  let pledged := signers.contains m.custodian
+  let report := fun who => if who == m.appeal then Finality.compensated else .pending
+  let receipt := (history.find? fun e => e.action == .reconcile).map
+    fun e => (report e.request.actor, e.request.proof)
+  let pending := receipt.any fun r => r.1 == .pending
+  let o := { f.order with
+    reviews := [⟨50, terms.appeal, 53, none⟩]
+    amount := if a == .expire then 20 else f.order.amount }
+  let change := if x.actor == m.appeal then Attestation.cancel
+    else if x.actor == m.custodian then .pledge else .consent
+  let hold := if cancelled || !pledged then Hold.clear else .binding
+  { f with
+    order := o
+    titleFree := if a == .settlement then !s.titles.contains 98 else f.titleFree
+    bindings := referenceChanges m s.administrator.isSome s.stage (nextStage s a o) o a x.actor false
+    claim := { f.claim with
+      settlement := receipt, declared := report x.actor, evidence := x.proof }
+    outside := { f.outside with
+      enabled := true, change, available := x.height, expires := max 50 x.height + 1
+      events := signers.length, titleCount := s.titles.length, cancelled
+      buyerConsent := signers.contains o.buyer, commonConsent := signers.contains m.auditor
+      allClear := hold == .clear, allUpfrontBacked := false }
+    refundClaims := if a == .expire then [⟨20, 0, 50, pending, f.claim.objected, hold⟩] else [] }
+
+private def externalPath := runWith externalReview terms
+
+private def pledgedOrder : Option (World State) :=
+  -- A subscribed confirmed order uses neither paid-cost clearing nor guidance.
+  let rows := (plantPath.take 13).filter fun row => row.1 != .sealClearing
+  externalPath (rows ++ [(.settlement, 8, 39), (.settlement, 4, 40), (.settlement, 6, 41)])
+    (world .fundAdministration)
+
+private def externalRefund (w : World State) : Bool :=
+  (externalPath [(.expire, 12, 56)] w).any fun v =>
+    v.fam.stage == .closed && v.fam.pendingFee == 0 && v.fam.originCustody == 0 &&
+    v.fam.custody == 5 && v.fam.titles == [98] &&
+    v.fam.journal.head?.any (fun e => e.cash == [.refund ⟨11⟩ 20, .refund ⟨11⟩ 5]) &&
+    v.ledger.amount ⟨⟨11⟩, terms.asset, .global⟩ == 100 * 10^28
+
+-- Cancellation alone returns no cash and does not remove the pledged title.
+-- The claim is still signed against the old mandate after a successor takes office.
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 3000000 in
+theorem joined_reserved_cancel :
+    pledgedOrder.any (fun w =>
+      let lapsed := { w with fam := { w.fam with head := 3, restrictions := [⟨.completionOnly, 52⟩] } }
+      let check := fun who height available =>
+        let x := { pathRequest w.fam .settlement who height with proof := 107 }
+        let f := externalReview lapsed .settlement terms x
+        (exec .settlement terms x (fun _ _ _ _ =>
+          { f with outside := { f.outside with change := .cancel, available } })).succeeds lapsed
+      w.fam.facilityRevision == 1 && w.fam.orderRevision == 14 &&
+      w.fam.stage == .reserved && w.fam.titles == [98] &&
+      (externalPath [(.expire, 12, 56)] w).isNone &&
+      check 6 53 53 && !check 5 53 53 && !check 5 54 53 && check 5 54 54 && !check 12 54 54 &&
+      (externalPath [(.settlement, 5, 54)] lapsed).any (fun v =>
+        let repeatCancel := { pathRequest v.fam .settlement 5 55 with proof := 107 }
+        v.fam.titles == [98] && v.fam.originCustody == 25 && v.fam.custody == 30 &&
+        !(exec .settlement terms repeatCancel externalReview).succeeds v &&
+        externalRefund v)) = true := by
+  decide +kernel
+
+-- An overdue disputed claim with an explicit Pending report needs two
+-- independent findings, in either order. Reusing just the first digest fails.
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 4000000 in
+theorem joined_compensation_cancel :
+    let separate := fun (w : World State) first second proof =>
+      (externalPath [(first, 5, 54)] w).any (fun v =>
+        let x := pathRequest v.fam second 5 55
+        (externalPath [(.expire, 12, 56)] v).isNone &&
+        !(exec second terms { x with proof } externalReview).succeeds v &&
+        (externalPath [(second, 5, 55)] v).any externalRefund)
+    pledgedOrder.any (fun w =>
+      (externalPath [(.start, 2, 42), (.reconcile, 6, 43), (.dispute, 7, 44)] w).any (fun pending =>
+        separate pending .settlement .reconcile 105 &&
+        separate pending .reconcile .settlement 97)) = true := by
+  decide +kernel
+
+-- The reviewer has no authority to originate a pledge, finalize it or assign it.
+-- Each of the other guards passes for the submitted operation.
+example :
+    let f := review .settlement
+    let x := { input .settlement with actor := terms.appeal }
+    let check := fun change =>
+      let g := { f with outside := { f.outside with change } }
+      settlementAllowed (world .settlement).fam terms x g && !authorized .settlement terms x g
+    check .pledge = true ∧ check .finalize = true ∧ check .assign = true := by decide +kernel
+
+-- The last admissible cancellation leaves one more block for inspection.
+-- Servicing this reservation does not depend on a later batch.
+example :
+    let m := exampleTerms .commission
+    let s := { (world .reserve).fam with clearing := some (clearing 150), pendingFee := 5 }
+    let x := { input .reserve with business := 7, height := 38 }
+    let f := plantReview .reserve
+    let reserved := publish s .reserve m x f 100
+    let start := { input .start with business := 7, height := 39, prior := reserved.orderRevision }
+    let started := publish reserved .start m start (plantReview .start) 100
+    let working := { started with clearing := some (clearing 0) }
+    let o := (plantReview .release).order
+    stepAllowed s .reserve m x f = true ∧
+      stepAllowed s .reserve m x { f with order := { f.order with lastDeadline := 54 } } = false ∧
+      reserved.waiting = true ∧ stepAllowed reserved .start m start (plantReview .start) = true ∧
+      started.stage = .working ∧
+      nextStage working .release { o with undrawn := 10 } = .working ∧
+      nextStage working .release o = .commissioning ∧
+      nextStage working .expire o = .commissioning ∧
+      nextStage working .expire { o with outstanding := 0 } = .closed ∧
+      nextStage { working with plant := none } .release o = .current := by decide +kernel
+
+-- A consent with no underlying pledge ceases to block after the deadline.
+-- A pending receipt and a live external asset each retain their own claim.
+example :
+    let s := { (world .commission).fam with stage := .working }
+    let m := exampleTerms .commission
+    let x := { input .expire with business := 7 }
+    let f := plantReview .expire
+    let check := fun h hold pending =>
+      stepAllowed s .expire m { x with height := h }
+        { f with
+          order := { f.order with outstanding := 11 }
+          refundClaims := [⟨5, 0, 53, pending, false, hold⟩] }
+    check 53 .consentOnly false = false ∧ check 54 .consentOnly false = true ∧
+      check 54 .consentOnly true = false ∧ check 54 .binding false = false := by decide +kernel
+
+-- With exactly two heights after the last deadline, only the inspector
+-- can act at the first. Both original signers can act at maturity.
+set_option maxHeartbeats 1000000 in
+example :
+    let m := exampleTerms .commission
+    let x := input .commission
+    let w := world .commission
+    let run := fun y => (exec .commission m y host).succeeds w
+    run x = true ∧ run { x with height := 54 } = true ∧
+      run { x with actor := m.appeal, height := 54 } = false ∧
+      run { x with actor := m.appeal } = true ∧
+      run { x with actor := m.auditor } = false ∧ run { x with actor := m.publisher } = false ∧
+      run { x with height := 56 } = false ∧ run { x with prior := 2 } = false ∧
+      run { x with actor := m.manager } = false ∧ run { x with business := 6 } = false ∧
+      run { x with proof := 0 } = false ∧ run { x with proof := 47 } = false ∧
+      run { x with proof := 91 } = false ∧
+      commissionAllowed w.fam m x { order .commission with undrawn := 1 } = false ∧
+      commissionAllowed w.fam m x { order .commission with outstanding := 0 } = false ∧
+      serviceConsistent w.fam m x { order .commission with outstanding := 11 } = false := by
+  decide +kernel
+
+-- Permissionless fee expiry has neither a payment nor an implicit write-off.
+-- The original principal can still be cured after a missed inspection.
+example :
+    let m := exampleTerms .commission
+    let w := world .commission
+    let x := { input .expire with business := 7, actor := ⟨12⟩, height := 56, prior := w.fam.orderRevision }
+    let f := { plantReview .expire with
+      refundClaims := []
+      bindings := []
+      order := { order .commission with amount := 0 } }
+    let lapsed := publish w.fam .expire m x f w.fam.custody
+    let repay := plantReview .repay
+    let cure := fun s h => stepAllowed s .repay m { input .repay with business := 7, height := h } repay
+    (exec .expire m x (fun _ _ _ _ => f)).succeeds w = true ∧
+      stepAllowed w.fam .expire m { x with height := 55 } f = false ∧
+      stepAllowed { w.fam with stage := .working } .expire m x
+        { f with order := { f.order with undrawn := 5 } } = true ∧
+      stepAllowed lapsed .expire m x f = false ∧ lapsed.pendingFee = 0 ∧
+      lapsed.feeLapsedAt = some 56 ∧ lapsed.stage = .commissioning ∧
+      cure { w.fam with stage := .working } 55 = false ∧ cure w.fam 55 = false ∧
+      cure w.fam 56 = true ∧ feeAfter w.fam .repay x repay.order = 0 ∧
+      nextStage w.fam .repay repay.order = .commissioning ∧
+      nextStage lapsed .repay { repay.order with amount := 20 } = .closed := by decide +kernel
+
+-- Workouts remain possible on an uncommissioned plant. Neither a certificate
+-- nor the later workout digest may be repurposed for a valuation.
+example :
+    let m := exampleTerms .commission
+    let s := (world .commission).fam
+    let current := publish s .commission m (input .commission) (review .commission) s.custody
+    let x := { input .workout with business := 7, prior := current.orderRevision, operation := 5 }
+    let f := plantReview .workout
+    let arrears := publish current .workout m x f current.custody
+    let write := fun v => stepAllowed arrears .writeOff m
+      { input .writeOff with business := 7, height := 57, proof := v } (plantReview .writeOff)
+    let loss := { (plantReview .writeOff).order with unpaidLoss := 15 }
+    serviceConsistent { s with stage := .current } m x f.order = false ∧
+      serviceConsistent current m x f.order = true ∧
+      serviceConsistent { arrears with workout := some 92 } m x f.order = false ∧
+      serviceConsistent { arrears with valuation := some 93 } m x f.order = false ∧
+      stepAllowed s .workout m { x with height := 55 } f = false ∧
+      stepAllowed s .workout m x f = true ∧ feeAfter s .workout x f.order = 0 ∧
+      stepAllowed current .workout m { x with proof := 92 } f = false ∧
+      stepAllowed current .workout m x f = true ∧
+      write 92 = false ∧ write 93 = false ∧ write 94 = true ∧
+      nextStage arrears .writeOff loss = .impaired ∧
+      nextStage { arrears with stage := .impaired } .recover
+        { loss with amount := loss.unpaidLoss } = .closed := by decide +kernel
+
 -- No duplicate external title, unilateral pledge, assigned offset or future invoice.
 example :
     let s := (world .settlement).fam
@@ -2288,13 +3607,14 @@ example :
 
 example : (exec .release productive (input .release)
     (fun _ a _ _ => { review a with outside := (review .settlement).outside })).succeeds
-    (world .release) = false := by decide +kernel
+    (worldFor productive .release) = false := by decide +kernel
 
 example :
     let f := review .settlement
     let bill := { f.outside with imported := true, foreign := some ⟨26⟩, foreignRisk := true }
-    let check := fun o => settlementAllowed (world .settlement).fam terms
-      { input .settlement with actor := ⟨26⟩ } { f with outside := o }
+    let check := fun (o : Outside) => settlementAllowed (world .settlement).fam terms
+      { input .settlement with actor := ⟨26⟩ }
+      { f with outside := o, order := { f.order with reviews := [⟨50, terms.appeal, 53, o.foreign⟩] } }
     check bill = false ∧
     check { bill with foreign := none } = false ∧
     check { bill with change := .consent } = true ∧
@@ -2317,8 +3637,7 @@ example :
     let f := { review .start with order := { order .start with amount := 0, protection := 0, own := 0 } }
     legs (world .start).fam .start productive f = [] ∧
     legs (world .subscribe).fam .subscribe productive f = [] ∧
-    legs (world .expire).fam .expire productive
-      { f with order := { f.order with providerRefund := 0 } } = [] := by
+    legs (world .expire).fam .expire productive f = [] := by
   exact ⟨rfl, rfl, rfl⟩
 
 -- A skipped quarter has no budget. A reservation alone contributes nothing to carry.
@@ -2339,7 +3658,7 @@ example :
   by decide +kernel
 
 example : (exec .release productive (input .release) host).succeeds
-    { world .release with fam := { (world .release).fam with drawn := [(3, 1)] } } = false :=
+    { worldFor productive .release with fam := { (worldFor productive .release).fam with drawn := [(3, 1)] } } = false :=
   by decide +kernel
 
 /-- I10. Existing money and issue pay the same supplier. A collection of 3000
@@ -2352,22 +3671,39 @@ example :
     collect productive { o with amount := 600 } 240 = [.retire 240, .pay ⟨11⟩ 360] := by
   exact ⟨rfl, rfl, rfl, rfl⟩
 
--- A junior return may not precede an undrawn senior installment.
-example : (exec .repay productive (input .repay)
-    (fun _ a _ _ => { review a with order :=
-      { order a with outstanding := 5, undrawn := 1, junior := 1, juniorOpen := 1 } })).succeeds
-    { world .repay with fam := { (world .repay).fam with stage := .working } } = false :=
-  by decide +kernel
+-- Four senior units can return. The fifth would repay the junior unit
+-- ahead of the remaining undrawn senior installment. Only the amount changes.
+example :
+    let base := worldFor productive .release
+    let x := { input .repay with height := 49, prior := 15 }
+    let o := { order .release with
+      principal := 6
+      outstanding := 5
+      undrawn := 1
+      junior := 1
+      juniorOpen := 1
+      priorEvidence := (order .repay).priorEvidence }
+    let w := { base with fam := { base.fam with
+      orderRevision := x.prior
+      drawn := [(3, 4)]
+      custody := 10
+      originCustody := 5
+      liability := some (liabilityBefore productive x o) } }
+    let check := fun amount => { review .repay with order := { o with amount := amount } }
+    let pay := fun amount =>
+      (exec .repay productive x (fun _ _ _ _ => check amount)).succeeds w
+    orderConsistent w.fam .repay productive x (check 5) = true ∧
+      ranksValid productive o = true ∧ pay 4 = true ∧ pay 5 = false := by decide +kernel
 
-example : (exec .release productive (input .release) host).succeeds (world .release) = true ∧
-    (exec .repay productive (input .repay) host).succeeds (world .repay) = true ∧
-    (exec .writeOff productive (input .writeOff) host).succeeds (world .writeOff) = true ∧
-    (exec .recover productive (input .recover) host).succeeds (world .recover) = true :=
+example : (exec .release productive (input .release) host).succeeds (worldFor productive .release) = true ∧
+    (exec .repay productive (input .repay) host).succeeds (worldFor productive .repay) = true ∧
+    (exec .writeOff productive (input .writeOff) host).succeeds (worldFor productive .writeOff) = true ∧
+    (exec .recover productive (input .recover) host).succeeds (worldFor productive .recover) = true :=
   by decide +kernel
 
 example : (exec .release productive (input .release)
     (fun _ a _ _ => { review a with claim := { (review a).claim with settlement := some (.pending, 91) } })).succeeds
-    (world .release) = false := by decide +kernel
+    (worldFor productive .release) = false := by decide +kernel
 
 example : (exec .repay terms (input .repay) host).succeeds
     { world .repay with fam := { (world .repay).fam with receipts := [4] } } = false :=
@@ -2414,7 +3750,7 @@ example :
   exact ⟨rfl, rfl, rfl, rfl⟩
 
 example : (exec .release productive (input .release) host).succeeds
-    { world .release with fam := { (world .release).fam with extinguishedThrough := 1 } } = false :=
+    { worldFor productive .release with fam := { (worldFor productive .release).fam with extinguishedThrough := 1 } } = false :=
   by decide +kernel
 
 example : (exec .apply terms (input .apply)
@@ -2422,7 +3758,7 @@ example : (exec .apply terms (input .apply)
     (world .apply) = false := by decide +kernel
 
 example : (exec .repay terms (input .repay)
-    (fun _ a _ _ => { review a with bindings := [⟨⟨7⟩, 1, 0, false⟩] })).succeeds
+    (fun _ a _ _ => { review a with bindings := [⟨⟨7⟩, 2, 0, false⟩] })).succeeds
     (world .repay) = false := by decide +kernel
 
 example : (exec .fundAdministration terms (input .fundAdministration) host).succeeds
@@ -2501,7 +3837,7 @@ example : (exec .choose terms (input .choose)
 
 def declare (who : AccountId) (status : Finality) (h : Nat) (pending stopped : Bool)
     (proof : Nat) : Bool :=
-  let x := { input .reconcile with actor := who, height := h }
+  let x := { input .reconcile with actor := who, height := h, proof := proof }
   let c := { (review .reconcile).claim with
     declared := status, evidence := proof,
     settlement := if pending then some (.pending, 90) else none }
@@ -2583,9 +3919,11 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub fn summary(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::fn bound(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::pub fn mandate_summary(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::pub(super) fn seal(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::fn movement(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs::pub(super) fn post(",
     "crates/iroha_data_model/src/governance/economics/reads/mandate.rs::impl MandateSummaryV1",
+    "crates/iroha_data_model/src/governance/economics/reads/mandate.rs::impl MandateReadV1",
     "crates/iroha_data_model/src/governance/economics/reads.rs::impl TotalsV1",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_with_payouts(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(crate) struct OfficeAcceptanceV1",
@@ -2599,7 +3937,10 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct CivicInputs",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::impl References",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn verify(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn touches_availability(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn stage_availability(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn replay(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::pub(super) fn check_availability(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::impl Reconciliation",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn receipt_at(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn reconcile_cut(",
@@ -2660,14 +4001,19 @@ isi "iroha.governance.economics.execute.v1" where
   characterization := [ok_iff]
   effects := [within]
   authority := [authority, restriction_checked, release_covered, no_revival, issuance_path, retirement_path,
-    reconciliation_checked, settlement_checked, foreign_release_consent, administration_reauthorized, seal_checked, deposit_checked,
+    reconciliation_checked, compensation_checked, review_terms_checked, settlement_checked,
+    cancellation_checked, foreign_release_consent, administration_reauthorized, seal_checked, deposit_checked,
     service_provider_heard, lapsed_settlement, lapsed_refund, collection_checked,
+    reservation_checked, commission_checked, workout_after_due, loss_evidence_checked,
+    plant_calendar_checked, funded_order_checked, observation_checked,
     office_checked, proposal_approved, proposer_checked]
   conservation := [funded_conserves, custody_surplus_preserved, collection_supply]
   invariant := [proposal_only, no_second_proposal, office_only, acceptance_immutable, no_duplicate_acceptance,
     receipt_once, journal_step, no_second_entry, paid_fee_preserves_custody,
     civic_preserves_financial_balance, waiver_checked, order_cash_isolated, full_collection,
-    issuer_holds_fee, payout_keeps_custody, debt_retained]
+    issuer_holds_fee, payout_keeps_custody, debt_retained,
+    sealed_intake, paid_filing_checked, seal_filing_projection, subscription_refund_bound, final_refund_checked,
+    plant_draws_resolved, uncommissioned_cure, commissioning_expiry]
 witness "iroha.governance.economics.execute.v1" := Example.funded_examples
 
 /-- Each enum case registers its own specialized handler and closed, executable witness.
@@ -2749,5 +4095,6 @@ economic_variant "SealClearing" Action.sealClearing
 economic_variant "WaiveFee" Action.waiveFee
 economic_variant "ClaimReserved" Action.claimReserved
 economic_variant "AcceptOffice" Action.acceptOffice
+economic_variant "Commission" Action.commission
 
 end Iroha.Isi.Governance.Economics

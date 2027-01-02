@@ -6,8 +6,10 @@ import Iroha.Core.Catalog
 The signed authority, selected runtime, block height, root fee policy and protocol IDs
 come from the host. The instruction supplies only the asset definition. The shared
 transfer kernel's nonnumeric admission checks and protocol account admission are
-abstract predicates. The model follows the principal in the numeric ledger. Ordinary
-transaction fees and any maintenance costs are outside this instruction's accounting.
+abstract predicates. The model follows the principal in global XOR balances after
+auxiliary charges. It assumes the fee sink already exists. Ordinary transaction fees,
+maintenance costs and implicit account creation are outside the scope of the balance
+and supply theorems.
 The route projection retains only the TON testnet KUSD entry, the only one this
 instruction may create. A refused overlay is discarded.
 -/

@@ -179,7 +179,8 @@ impl DerivedResetContext {
     }
     pub(super) fn build_inventory(
         &self,
-        beacon_bootstrap: host::beacon::BeaconBootstrapPlanV1,
+        beacon_bootstrap: Option<host::beacon::BeaconBootstrapPlanV1>,
+        pq_bootstrap: Option<pq::Plan>,
     ) -> Result<InventoryV1> {
         self.revalidate()?;
         let mut value = InventoryV1 {
@@ -203,6 +204,7 @@ impl DerivedResetContext {
             faucet_policy: self.intent.faucet_policy.clone(),
             fee_intent: self.intent.fee_intent.clone(),
             beacon_bootstrap,
+            pq_bootstrap,
             cleanup: self.intent.cleanup.clone(),
             timeouts: self.intent.timeouts.clone(),
             artifact_closure_sha256: String::new(),

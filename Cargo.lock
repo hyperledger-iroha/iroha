@@ -2775,6 +2775,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastpq_xmss_gkr"
+version = "0.1.0"
+dependencies = [
+ "fastpq_xmss_kernel",
+ "fiat_shamir_prover",
+ "parallel",
+ "primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
 name = "fastpq_xmss_kernel"
 version = "0.1.0"
 
@@ -2782,6 +2794,7 @@ version = "0.1.0"
 name = "fastpq_xmss_receiver"
 version = "0.1.0"
 dependencies = [
+ "fastpq_xmss_gkr",
  "fastpq_xmss_kernel",
  "fiat_shamir_prover",
  "keccak256",
@@ -4644,7 +4657,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
- "x509-parser",
  "zeroize",
 ]
 
@@ -4686,7 +4698,6 @@ dependencies = [
  "iroha_primitives",
  "iroha_sumeragi",
  "iroha_version",
- "iroha_zkp_halo2",
  "iroha_zkp_vole",
  "ivm_abi",
  "kaigi_zk",
@@ -5645,7 +5656,6 @@ dependencies = [
  "iroha_service_model",
  "iroha_torii_shared",
  "iroha_version",
- "iroha_zkp_halo2",
  "ivm",
  "ivm_abi",
  "kotodama_lang",
@@ -5684,6 +5694,7 @@ name = "iroha_sccp"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "blstrs",
+ "curve25519-dalek",
  "group 0.13.0",
  "halo2curves",
  "iroha_allocation",
@@ -5726,7 +5737,6 @@ name = "iroha_sccp_wallet"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "ed25519-dalek",
- "halo2curves",
  "hex",
  "iroha",
  "iroha_config",
@@ -5739,7 +5749,6 @@ dependencies = [
  "iroha_sccp_rpc",
  "norito",
  "rustix 1.1.6",
- "sha2 0.11.1",
  "tempfile",
  "zeroize",
 ]
@@ -6095,12 +6104,9 @@ name = "iroha_zkp_halo2"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "criterion",
- "fastpq_isi",
  "halo2curves",
  "hex",
  "hex-literal",
- "iroha_crypto",
- "iroha_fhe",
  "iroha_schema",
  "iroha_zkp_poseidon",
  "norito",
@@ -6108,7 +6114,6 @@ dependencies = [
  "rayon",
  "thiserror 2.0.21",
  "tiny-keccak",
- "zeroize",
 ]
 
 [[package]]

@@ -249,6 +249,7 @@ fn rehearse(mode: ConsensusMode) -> Result<()> {
             source: Prefix {
                 policy: policy_path.clone(),
                 export: export.path().to_owned(),
+                decision_export: None,
                 height,
             },
             session,

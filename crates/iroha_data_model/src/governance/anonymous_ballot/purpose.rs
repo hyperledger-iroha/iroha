@@ -38,6 +38,14 @@ pub const TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [
     0x65, 0x67, 0x4c, 0xfb, 0xf9, 0xe5, 0xc3, 0xe3, 0xce, 0xc2, 0x0e, 0x30, 0x63, 0x6b, 0x88, 0x40,
 ];
 
+/// SHA-256 of the rule for a later network on the Taira chain, retained in
+/// `specs/runtime/parliament-bootstrap-genesis-operator-v1.json`. It is no owner decision: the
+/// decision is the transaction that the operator fixed by the signed genesis sends.
+pub const GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [
+    0x44, 0x3c, 0x45, 0x80, 0x59, 0xdb, 0x21, 0x22, 0x4d, 0x73, 0x17, 0x23, 0xa9, 0x9c, 0x6f, 0x90,
+    0xc4, 0x53, 0xf8, 0x04, 0x04, 0xa4, 0xd3, 0x6c, 0xa4, 0xf4, 0xbe, 0xe0, 0x0a, 0x1e, 0xdf, 0xd8,
+];
+
 /// Why a purpose is not one this release may record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParliamentBallotPurposeErrorV1 {
@@ -92,7 +100,7 @@ pub enum ParliamentBallotPurposeErrorV1 {
     name = "iroha_data_model::governance::anonymous_ballot::ParliamentNetworkBootstrapV1"
 )]
 pub struct ParliamentNetworkBootstrapV1 {
-    /// SHA-256 of the owner decision in the signed bootstrap plan.
+    /// SHA-256 of the owner decision or the operator rule in the signed bootstrap plan.
     #[norito(json = "crate::json_helpers::fixed_bytes_hex")]
     pub authorization_digest: [u8; 32],
     /// Identity of the activated certificate plan
@@ -111,12 +119,13 @@ impl ParliamentNetworkBootstrapV1 {
         }
     }
 
-    /// Whether this is an authority this release may record: the owner authorization it
-    /// names and a nonzero plan.
+    /// Whether this is an authority this release may record: an owner authorization or the
+    /// operator rule it names, and a nonzero plan.
     #[must_use]
     pub fn is_recognized(&self) -> bool {
         (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
-            || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1)
+            || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+            || self.authorization_digest == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1)
             && self.plan != [0; 32]
     }
 }

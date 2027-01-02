@@ -119,6 +119,7 @@ const actionSubjects = [
   ["quarantine_revision", "forgery_hold"],
   ["open_reconciliation", "forgery_hold"],
   ["set_fast_pause_suspended", "fast_pause_control"],
+  ["set_outbound_transfer_limit", "route"],
 ];
 
 function actionPayload(action, network = "bsc_mainnet") {
@@ -156,6 +157,8 @@ function actionPayload(action, network = "bsc_mainnet") {
       return { ...key, revision: 1, window_ms: 1 };
     case "set_fast_pause_suspended":
       return { ...key, duration_ms: 0 };
+    case "set_outbound_transfer_limit":
+      return { ...key, max_amount: "1000000000000" };
     case "set_parameters":
       return { next: parameters() };
     case "freeze_light_client":
@@ -165,9 +168,21 @@ function actionPayload(action, network = "bsc_mainnet") {
   }
 }
 
+const sourceChains = [
+  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_testnet", "ethereum_sepolia",
+];
 const tonNetworks = new Set(["ton_mainnet", "ton_testnet", "ton_testnet_kusd"]);
+const evmNetworks = new Set(["ethereum_mainnet", "bsc_mainnet", "ethereum_sepolia"]);
+const amountBits = (network) => (evmNetworks.has(network) ? 128n : tonNetworks.has(network) ? 96n : 64n);
+const wordField = (network) =>
+  (evmNetworks.has(network) ? "address" : tonNetworks.has(network) ? "master_account" : "bridge");
 
 function deployment(network) {
+  if (network === "solana_testnet") {
+    return { family: "solana", deployment: {
+      program: Array(32).fill(3), program_hash: Array(32).fill(0), bridge: Array(32).fill(1),
+    } };
+  }
   if (!tonNetworks.has(network)) {
     return { family: "evm", deployment: { address: Array(20).fill(1), runtime_code_hash: Array(32).fill(0) } };
   }
@@ -183,10 +198,10 @@ function lightClientParameters(network) {
   return {
     network: external(network),
     ws_bound_ms: tonNetworks.has(network) ? 0 : network === "bsc_mainnet" ? 432_000_000 : 1_209_600_000,
-    set_retention_ms: 2_419_200_000, checkpoint_stride: tonNetworks.has(network) ? 0 : 8192,
+    set_retention_ms: 2_419_200_000, checkpoint_stride: evmNetworks.has(network) ? 8192 : 0,
     checkpoint_prune_after_ms: 2_592_000_000, max_updates_per_advance: 16,
-    max_segment_headers: tonNetworks.has(network) ? 32 : 256,
-    max_ancestry_headers: tonNetworks.has(network) ? 32 : 256,
+    max_segment_headers: evmNetworks.has(network) ? 256 : 32,
+    max_ancestry_headers: evmNetworks.has(network) ? 256 : 32,
     max_backfill_headers: 256, max_advance_bytes: 1_048_576, max_proof_bytes: 1_048_576,
   };
 }
@@ -330,6 +345,19 @@ for (const [action, field, minimum, maximum] of [
   });
 }
 
+test("SCCP set_outbound_transfer_limit takes a positive amount or null, which removes the limit", () => {
+  const largest = (1n << 128n) - 1n;
+  for (const limit of ["1", largest.toString(), null, "0", (largest + 1n).toString(), "01", "1.5", 1, true]) {
+    const value = actionFixture("set_outbound_transfer_limit");
+    value.payload.proposal.actions[0].payload.max_amount = limit;
+    if (limit === null || limit === "1" || limit === largest.toString()) {
+      assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
+    } else {
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
+    }
+  }
+});
+
 test("SCCP profile activation cannot reactivate the genesis version", () => {
   const value = actionFixture("activate_light_client_profile");
   value.payload.proposal.actions[0].payload.version = 1;
@@ -403,11 +431,11 @@ test("SCCP KUSD route actions are its own and its light client is ton_testnet's"
 });
 
 test("SCCP trusted checkpoints support EVM networks and exact u64 bounds", () => {
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_mainnet"]) {
+  for (const network of sourceChains) {
     const value = actionFixture("install_trusted_checkpoint", actionPayload("install_trusted_checkpoint", network));
     value.payload.proposal.base_revisions[0].subject = subject("light_client", network);
-    if (tonNetworks.has(network) || network === "solana_mainnet") {
-      assert.throws(() => normalizeGovernanceProposalWireV1(value), /EVM network/u);
+    if (!evmNetworks.has(network)) {
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), /EVM/u);
     } else {
       for (const number of [0, Number.MAX_SAFE_INTEGER]) {
         const checkpoint = value.payload.proposal.actions[0].payload.checkpoint;
@@ -573,10 +601,10 @@ test("SCCP valid parameter endpoints remain independent of live enactment bounds
 });
 
 test("SCCP route registration binds each network to its deployment and exact supply cap", () => {
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
+  for (const network of sourceChains) {
     const value = actionFixture("register_route", actionPayload("register_route", network));
     value.payload.proposal.base_revisions[0].subject = subject("route", network);
-    const maximum = (1n << (tonNetworks.has(network) ? 96n : 128n)) - 1n;
+    const maximum = (1n << amountBits(network)) - 1n;
     const payload = value.payload.proposal.actions[0].payload;
     for (const amount of ["1", maximum.toString()]) {
       payload.max_wrapped_supply = amount;
@@ -587,8 +615,11 @@ test("SCCP route registration binds each network to its deployment and exact sup
       assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
     }
     payload.max_wrapped_supply = "1";
-    payload.deployment = deployment(tonNetworks.has(network) ? "bsc_mainnet" : "ton_mainnet");
-    assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
+    for (const other of sourceChains) {
+      payload.deployment = deployment(other);
+      if (payload.deployment.family === deployment(network).family) continue;
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError, `${network} with ${other}`);
+    }
   }
 });
 
@@ -625,7 +656,7 @@ test("SCCP committee pins require exact fields and a nonzero dense root", () => 
 });
 
 test("SCCP deployment records reject unknown, missing and malformed fields", () => {
-  for (const network of ["bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
+  for (const network of ["bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_testnet", "ethereum_sepolia"]) {
     const value = actionFixture("register_route", actionPayload("register_route", network));
     value.payload.proposal.base_revisions[0].subject = subject("route", network);
     const paths = [[], ["deployment"]];
@@ -642,11 +673,14 @@ test("SCCP deployment records reject unknown, missing and malformed fields", () 
       assert.throws(() => normalizeGovernanceProposalWireV1(extra), TypeError);
     }
     const record = value.payload.proposal.actions[0].payload.deployment;
-    const address = tonNetworks.has(network) ? "master_account" : "address";
-    const width = tonNetworks.has(network) ? 32 : 20;
-    for (const bad of [Array(width).fill(0), Array(width - 1).fill(1), Array(width), Array(width).fill(256)]) {
-      record.deployment[address] = bad;
-      assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
+    const width = evmNetworks.has(network) ? 20 : 32;
+    for (const address of network === "solana_testnet" ? ["program", "bridge"] : [wordField(network)]) {
+      const saved = record.deployment[address];
+      for (const bad of [Array(width).fill(0), Array(width - 1).fill(1), Array(width), Array(width).fill(256)]) {
+        record.deployment[address] = bad;
+        assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
+      }
+      record.deployment[address] = saved;
     }
     record.family = "tron";
     assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
@@ -654,13 +688,14 @@ test("SCCP deployment records reject unknown, missing and malformed fields", () 
 });
 
 test("SCCP deployment code hashes may be zero while TON code depths must fit u16", () => {
-  for (const network of ["bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
+  for (const network of ["bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_testnet", "ethereum_sepolia"]) {
     const value = actionFixture("register_route", actionPayload("register_route", network));
     value.payload.proposal.base_revisions[0].subject = subject("route", network);
     const record = value.payload.proposal.actions[0].payload.deployment.deployment;
     const codes = tonNetworks.has(network) ? [record.minter_code, record.wallet_code, record.bucket_code] : [record];
     for (const code of codes) {
-      const hashField = tonNetworks.has(network) ? "hash" : "runtime_code_hash";
+      const hashField = tonNetworks.has(network) ? "hash"
+        : network === "solana_testnet" ? "program_hash" : "runtime_code_hash";
       for (const hash of [Array(32).fill(0), Array(32).fill(255)]) {
         code[hashField] = hash;
         assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
@@ -685,20 +720,20 @@ test("SCCP deployment code hashes may be zero while TON code depths must fit u16
 test("SCCP registrations require distinct destination words even across networks and families", () => {
   const value = actionFixture("register_route", actionPayload("register_route", "ethereum_mainnet"));
   const proposal = value.payload.proposal;
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
+  for (const network of sourceChains) {
     const second = actionPayload("register_route", network);
-    if (tonNetworks.has(network)) second.deployment.deployment.master_account = [...Array(12).fill(0), ...Array(20).fill(1)];
+    if (!evmNetworks.has(network)) second.deployment.deployment[wordField(network)] = [...Array(12).fill(0), ...Array(20).fill(1)];
     proposal.actions = [proposal.actions[0], { action: "register_route", payload: second }];
     proposal.base_revisions = [{ subject: subject("route", "ethereum_mainnet"), revision: 0 }];
     if (network !== "ethereum_mainnet") proposal.base_revisions.push({ subject: subject("route", network), revision: 0 });
     assert.throws(() => normalizeGovernanceProposalWireV1(value), /destination/u);
-    second.deployment.deployment[tonNetworks.has(network) ? "master_account" : "address"][19] = 2;
+    second.deployment.deployment[wordField(network)][19] = 2;
     assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
   }
 });
 
 test("SCCP initialization preserves both expected states on each external network", () => {
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
+  for (const network of sourceChains) {
     const value = actionFixture("initialize_light_client", actionPayload("initialize_light_client", network));
     value.payload.proposal.base_revisions[0].subject = subject("light_client", network);
     for (const expected of ["absent", "unusable"]) {
@@ -779,54 +814,6 @@ test("SCCP TON light-client derived fields must be exactly zero", () => {
     value.payload.proposal.actions[0].payload.params[field] = 0;
     assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
   }
-});
-
-test("SCCP Solana proposals follow the rules of the attested network", () => {
-  const name = "solana_mainnet";
-  const solana = (action, payload) => {
-    const value = actionFixture(action, payload);
-    value.payload.proposal.base_revisions[0].subject = subject(
-      action === "register_route" ? "route" : "light_client", name);
-    return value;
-  };
-  const accepted = (value) => assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
-  const refused = (value, reason) => assert.throws(() => normalizeGovernanceProposalWireV1(value), reason);
-  const register = () => solana("register_route", {
-    ...actionPayload("register_route"),
-    network: external(name),
-    deployment: { family: "solana", deployment: {
-      program: Array(32).fill(1), route: Array(32).fill(2), program_hash: Array(32).fill(0),
-    } },
-    max_wrapped_supply: ((1n << 64n) - 1n).toString(),
-  });
-  accepted(register());
-  for (const [field, bytes] of [
-    ["program", Array(32).fill(0)], ["route", Array(32).fill(0)], ["route", Array(32).fill(1)],
-    ["program_hash", Array(31).fill(0)],
-  ]) {
-    const value = register();
-    value.payload.proposal.actions[0].payload.deployment.deployment[field] = bytes;
-    refused(value, TypeError);
-  }
-  const large = register();
-  large.payload.proposal.actions[0].payload.max_wrapped_supply = (1n << 64n).toString();
-  refused(large, /max_wrapped_supply/u);
-  for (const network of ["bsc_mainnet", "ton_mainnet"]) {
-    const value = register();
-    value.payload.proposal.actions[0].payload.deployment = actionPayload("register_route", network).deployment;
-    refused(value, /family must match/u);
-  }
-  // Its light client starts with a profile that Parliament activates and keeps no checkpoints.
-  const activate = actionPayload("activate_light_client_profile", name);
-  accepted(solana("activate_light_client_profile", { ...activate, version: 1 }));
-  refused(solana("activate_light_client_profile", { ...activate, version: 0 }), TypeError);
-  const initialize = (params) => {
-    const payload = actionPayload("initialize_light_client", name);
-    return solana("initialize_light_client", { ...payload, params: { ...payload.params, ...params } });
-  };
-  accepted(initialize({ ws_bound_ms: 86_400_000, checkpoint_stride: 0 }));
-  refused(initialize({ ws_bound_ms: 0, checkpoint_stride: 0 }), TypeError);
-  refused(initialize({ ws_bound_ms: 86_400_000, checkpoint_stride: 1 }), /must be zero/u);
 });
 
 test("SCCP bootstrap bytes require canonical base64 and the exact 1 MiB limit", () => {

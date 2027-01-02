@@ -46,7 +46,7 @@ pub struct AcceptArgs {
 #[derive(clap::Args, Debug)]
 pub struct EndorseArgs {
     /// External network: ethereum-mainnet, bsc-mainnet, ton-mainnet, ton-testnet,
-    /// ton-testnet-kusd or solana-mainnet.
+    /// ton-testnet-kusd, solana-testnet or ethereum-sepolia.
     #[arg(long)]
     pub network: String,
     /// Primary or backup panel identity, as 32-byte hexadecimal.

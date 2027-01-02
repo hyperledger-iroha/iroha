@@ -2767,6 +2767,76 @@ pub fn global_threshold_beacon_governance_seed_v1(
     .as_ref()
 }
 
+/// Commitment to a verified PQ opening for one logical governance slot. Neither
+/// the freeze nor a leader or election seed can be substituted for this input.
+pub(crate) fn pq_governance_pulse_id_v1(
+    network: &NetworkId,
+    slot: u64,
+    pulse: &iroha_data_model::sumeragi_finality::pq_beacon::Word,
+) -> [u8; 32] {
+    *Hash::new_from_chunks(&[
+        b"iroha:pq-governance:pulse:v1\0",
+        network.as_bytes(),
+        &slot.to_le_bytes(),
+        pulse,
+    ])
+    .as_ref()
+}
+
+/// Recover the same opening id from an already authenticated native or
+/// portable certificate. Structural control validation alone is insufficient:
+/// callers must admit the entire genesis-rooted certified prefix first.
+pub(crate) fn certified_pq_governance_id_v1(
+    commitment: &iroha_data_model::sumeragi_finality::ExecutionResultCommitment,
+    header: Option<&iroha_sumeragi::message::BlockHeader>,
+) -> Result<Option<[u8; 32]>, &'static str> {
+    use iroha_data_model::{sumeragi::epoch::BeaconEpochBindingV1, sumeragi_finality::pq_beacon};
+    let epoch = &commitment.schedule.current;
+    let slot = commitment.height;
+    if epoch.authorization.beacon != BeaconEpochBindingV1::PqV1
+        || slot.checked_add(1) != Some(epoch.authorization.last_height)
+    {
+        return Ok(None);
+    }
+    let header = header.ok_or("missing certified PQ opening")?;
+    pq_beacon::validate_control(commitment, header)
+        .map_err(|_| "malformed certified PQ opening")?;
+    let pulse = header
+        .control_witness
+        .as_slice()
+        .first_chunk::<48>()
+        .ok_or("short certified PQ opening")?;
+    Ok(Some(pq_governance_pulse_id_v1(
+        &epoch.network_id,
+        slot,
+        pulse,
+    )))
+}
+
+/// Look up a certified opening for sortition only. No threshold signature,
+/// time-lock release, election or random contract input is implied by this row.
+/// The index is rebuilt from the native certificate walk, never a snapshot claim.
+pub(crate) fn verified_pq_governance_pulse_v1(
+    world: &impl crate::state::WorldReadOnly,
+    network: &NetworkId,
+    slot: u64,
+) -> Option<([u8; 32], [u8; 32])> {
+    use iroha_data_model::governance::types::BeaconSessionId;
+    if slot == 0 || slot == u64::MAX {
+        return None;
+    }
+    let session = BeaconSessionId::for_network_v1(network);
+    let id = *world.pq_governance_draws().get(&(session, slot))?;
+    let seed = *Hash::new_from_chunks(&[
+        b"iroha:pq-governance:sortition:v1\0",
+        network.as_bytes(),
+        &slot.to_le_bytes(),
+        &id,
+    ])
+    .as_ref();
+    Some((id, seed))
+}
+
 /// Re-verify a persisted pulse before deriving Parliament sortition/release entropy.
 ///
 /// This is the restored-state trust boundary for governance: an authenticated

@@ -24,9 +24,9 @@ mod storage;
 mod tests;
 
 #[cfg(any(target_os = "linux", test))]
-const CONTROL: &str = "/var/lib/taira/.public-reset-control-v1";
+const CONTROL: &str = "/data/taira-kusd/var/lib/taira/.public-reset-control-v1";
 #[cfg(any(target_os = "linux", test))]
-const RUNTIME: &str = "/private/runtime/taira-public-reset";
+const RUNTIME: &str = "/data/taira-kusd/private/runtime/taira-public-reset";
 #[cfg(any(target_os = "linux", test))]
 const SCHEMA: &str = "iroha.taira.dispatcher-transition.v1";
 #[cfg(any(target_os = "linux", test))]

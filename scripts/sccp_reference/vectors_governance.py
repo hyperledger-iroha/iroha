@@ -16,11 +16,11 @@ NETWORK = rep(0x11)
 SUBJECTS = {"route": 0, "route_control": 1, "light_client": 2, "parameters": 3,
             "forgery_hold": 5, "fast_hold": 6, "fast_pause_control": 7}
 NETWORKS = {"ethereum-mainnet": 65, "bsc-mainnet": 66, "ton-mainnet": 68, "ton-testnet": 69, "ton-testnet-kusd": 70,
-            "solana-mainnet": 71}
+            "solana-testnet": 71, "ethereum-sepolia": 72}
 ACTION_TAGS = {"set_taira_paused": 7, "set_destination_paused": 8,
                "freeze_light_client": 11, "quarantine_revision": 16,
-               "set_fast_pause_suspended": 18}
-ACTION_SUBJECTS = dict(zip(ACTION_TAGS, ("route", "route_control", "light_client", "forgery_hold", "fast_pause_control")))
+               "set_fast_pause_suspended": 18, "set_outbound_transfer_limit": 19}
+ACTION_SUBJECTS = dict(zip(ACTION_TAGS, ("route", "route_control", "light_client", "forgery_hold", "fast_pause_control", "route")))
 
 
 def le(value: int, width: int = 8) -> bytes:
@@ -83,6 +83,9 @@ def action_bytes(action: dict) -> bytes:
         values.append(bytes([action["paused"]]))
     if kind == "set_fast_pause_suspended":
         values.append(le(action["duration_ms"]))
+    if kind == "set_outbound_transfer_limit":
+        limit = action["max_amount"]
+        values.append(b"\0" if limit is None else b"\1" + fields(le(int(limit), 16)))
     return le(ACTION_TAGS[kind], 4) + fields(fields(*values))
 
 
@@ -136,12 +139,15 @@ def build() -> dict:
     hold = {"kind": "quarantine_revision", "network": "bsc-mainnet", "revision": 2}
     suspend = {"kind": "set_fast_pause_suspended", "network": "ton-mainnet", "duration_ms": 60000}
     freeze = {"kind": "freeze_light_client", "network": "bsc-mainnet"}
+    limit = {"kind": "set_outbound_transfer_limit", "network": "ton-testnet", "max_amount": "1000000000000"}
     rows = [proposal_row("absent_route_head", [pause], []),
             proposal_row("fixed_route_head", [pause], revisions),
             proposal_row("different_effect_same_subject", [{**pause, "paused": False}], revisions),
             proposal_row("control_head", [control], revisions),
             proposal_row("forgery_hold_head", [hold], revisions),
             proposal_row("fast_pause_control_head", [suspend], revisions),
+            proposal_row("transfer_limit_set", [limit], revisions),
+            proposal_row("transfer_limit_removed", [{**limit, "max_amount": None}], revisions),
             proposal_row("sorted_deduplicated_subjects", [suspend, control, hold, pause, freeze, pause], revisions),
             proposal_row("stale_base_revision", [pause], revisions, stale=True),
             proposal_row("fast_hold_is_not_a_parliament_action", [pause], revisions, extra_fast_hold=True),

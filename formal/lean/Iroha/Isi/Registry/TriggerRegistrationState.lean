@@ -1,6 +1,7 @@
 import Iroha.Isi.Registry.TriggerRegistrationBody
 import Iroha.Isi.Registry.MetadataTrigger
 import Iroha.Isi.Registry.TriggerCall
+import Iroha.Isi.Registry.TriggerPolicy
 import Std.Data.TreeMap
 
 /-! Finite baseline stores and the separate C10 registry/candidate directory.
@@ -105,6 +106,8 @@ structure State where
   cadence : UInt64
   cycleBound : UInt64
   output : OutputPolicy
+  /-- The committed list of accounts that may register triggers. -/
+  registrars : TriggerPolicy.Registrars
   ironwoodGroups : List (List (Nat × Bool))
   codec : Codec
   proposals : List Metadata.Trigger.Proposal
@@ -152,6 +155,10 @@ def summary (w : World State) (a : AccountId) : Permissions.Summary :=
 
 def authority (w : World State) (a owner : AccountId) : Bool :=
   w.fam.consentContext.height == 1 || a == owner || (summary w a).registerAuthorities.contains owner
+
+/-- The admission check at the head of `registration_metadata`. -/
+def admitted (s : State) (enacted : Bool) (a : AccountId) : Bool :=
+  TriggerPolicy.admitted s.registrars (s.consentContext.height == 1) enacted a
 
 def baselineCount (s : State) (kind : Kind) := (s.rows kind).size
 def candidates (s : State) (kind : Kind) := s.candidates.toList.filter (fun item => item.2 == kind)

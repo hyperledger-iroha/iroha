@@ -118,6 +118,24 @@ impl NativeExecutionEvidenceVerifier {
         })
     }
 
+    /// Admit the longer interval of `fresh`, an unused verifier of the same chain. The verified
+    /// prefix and its cumulative counters stay, so the next carrier must be its successor.
+    /// Returns `false` and changes nothing when this prefix cannot be continued that way.
+    pub(crate) fn admit_longer_interval(&mut self, fresh: &Self) -> bool {
+        let admitted = !self.poisoned
+            && fresh.finality.is_none()
+            && self.chain_id == fresh.chain_id
+            && self.network == fresh.network
+            && self.limits.max_carriers <= fresh.limits.max_carriers
+            && self.limits.max_retained_bytes <= fresh.limits.max_retained_bytes
+            && self.limits.max_carrier_bytes == fresh.limits.max_carrier_bytes
+            && self.limits.max_context_bytes == fresh.limits.max_context_bytes;
+        if admitted {
+            self.limits = fresh.limits;
+        }
+        admitted
+    }
+
     /// Verify the next exact original carrier and complete context values.
     /// The signed genesis returns None; H2 authenticates its R before any lane state is trusted.
     /// # Errors

@@ -26,6 +26,7 @@ use iroha_data_model::{
     sccp::{native::SccpAnchorWitnessV1, params::SccpParametersV1},
     sumeragi_finality::certified_result::SccpFinalityHeaderFieldsV1,
 };
+use iroha_model_base::peer::PeerId;
 use std::{num::NonZeroU64, sync::atomic::AtomicBool, time::Duration};
 
 fn control(stop: &AtomicBool) -> SccpNativeReadControl<'_> {
@@ -110,14 +111,39 @@ fn configured_chain_with_output(
         max_transactions,
         penalty_delay,
         None,
+        None,
     )
+}
+
+/// ML-DSA-65 voters whose own order is the reverse of the order of [`keys`]: voter `i` has the
+/// seat of key `i`.
+pub fn ml_dsa_voters() -> Vec<KeyPair> {
+    let mut voters = (0xA1..=0xA4)
+        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap())
+        .collect::<Vec<_>>();
+    voters.sort_by_key(|key| core::cmp::Reverse(PeerId::new(key.public_key().clone())));
+    voters
+}
+
+/// Genuine signed genesis of [`ml_dsa_voters`], whose seats are the BLS [`keys`]. Returns the
+/// chain and its ordinary transaction signer.
+pub fn ml_dsa_member_chain(penalty_delay: u64) -> (CertifiedTestChain, KeyPair) {
+    let (chain, _, ordinary) = initialized_chain(
+        4,
+        None,
+        None,
+        Some(penalty_delay),
+        None,
+        Some(ml_dsa_voters()),
+    );
+    (chain, ordinary)
 }
 
 /// Start with the recovery addition already installed and signed into the fixture genesis.
 pub(in crate::smartcontracts::isi::sccp) fn recovery_chain(
     genesis_time: u64,
 ) -> CertifiedTestChain {
-    initialized_chain(4, None, None, None, Some(genesis_time)).0
+    initialized_chain(4, None, None, None, Some(genesis_time), None).0
 }
 
 fn initialized_chain(
@@ -129,11 +155,16 @@ fn initialized_chain(
     max_transactions: Option<NonZeroU64>,
     penalty_delay: Option<u64>,
     recovery_start: Option<u64>,
+    ml_dsa_voters: Option<Vec<KeyPair>>,
 ) -> (CertifiedTestChain, Vec<KeyPair>, KeyPair) {
     let keys = keys();
     let start = recovery_start.unwrap_or(1_000);
     let mut config = TestChainConfig::new(World::new(), start);
-    config.validator_keys = Some(keys.clone());
+    if let Some(voters) = &ml_dsa_voters {
+        config.genesis_parameters.push(seats(voters, &keys));
+    }
+    let voters = ml_dsa_voters.unwrap_or_else(|| keys.clone());
+    config.validator_keys = Some(voters.clone());
     config.consensus_mode = iroha_data_model::parameter::system::SumeragiConsensusMode::Npos;
     config.genesis_block_cadence_ms = NonZeroU64::new(1_000).unwrap();
     let mut npos = SumeragiNposParameters {
@@ -158,7 +189,7 @@ fn initialized_chain(
     staking.max_slash_bps = 1;
     replace_original_staking_parameter(&mut config, &staking);
     if register_members != 0 {
-        register_genesis_members(&mut config, &keys[..register_members], &staking);
+        register_genesis_members(&mut config, &voters[..register_members], &staking);
     }
     // register_genesis_members builds a new World containing the original stake.
     // Install the selection on that exact World before signing the fixture.
@@ -263,16 +294,31 @@ fn initialized_chain(
             register_members,
             "actual genesis G6 capture"
         );
-        for (member, key) in generation.members.iter().take(register_members).zip(&keys) {
+        for (member, voter) in generation
+            .members
+            .iter()
+            .take(register_members)
+            .zip(&voters)
+        {
             let member = member.as_ref().unwrap();
             assert_eq!(
                 member.validator,
-                iroha_data_model::account::AccountId::new(key.public_key().clone())
+                iroha_data_model::account::AccountId::new(voter.public_key().clone())
             );
             assert_eq!(member.activation_height, 1);
         }
     }
     (chain, keys, ordinary_signer)
+}
+
+/// The genesis seats that bind each of `voters` to the BLS key at its place in `keys`.
+pub fn seats(voters: &[KeyPair], keys: &[KeyPair]) -> Parameter {
+    use iroha_data_model::parameter::sccp_outbound_seats::{SccpOutboundSeatV1, custom_parameter};
+    assert_eq!(voters.len(), keys.len());
+    let rows = voters.iter().zip(keys).map(|(voter, key)| {
+        SccpOutboundSeatV1::new(PeerId::new(voter.public_key().clone()), key).unwrap()
+    });
+    Parameter::Custom(custom_parameter(rows.collect()).unwrap())
 }
 
 /// Replace exactly the existing explicit authored slot, never insert or deduplicate.
@@ -309,7 +355,7 @@ pub fn register_genesis_members(
         isi::RegisterPublicLaneValidator,
         nexus::PublicLaneMonetaryPlanV1,
     };
-    use iroha_model_base::{domain::DomainId, peer::PeerId, topology::LaneId};
+    use iroha_model_base::{domain::DomainId, topology::LaneId};
     use iroha_primitives::numeric::{NumericSpec, Quantity};
     let owner = AccountId::new(config.genesis_key.public_key().clone());
     let definition: AssetDefinitionId = staking.stake_asset_id.clone();
@@ -372,6 +418,34 @@ pub fn original(chain: &CertifiedTestChain) -> SubmitSccpForgeryEvidenceV1 {
         aggregate_signature: answer.data().aggregate_signature,
         anchor: None,
     }
+}
+
+/// A claim for the height after the tip of `chain`, signed by the first three BLS `keys` of its
+/// current generation.
+pub fn future_of_seats(
+    chain: &CertifiedTestChain,
+    keys: &[KeyPair],
+) -> SubmitSccpForgeryEvidenceV1 {
+    let height = chain.height();
+    let tip = chain.committed(height);
+    let context = &tip.certified_result().commitment().schedule.current;
+    let qc = QcFixedV1 {
+        epoch: context.authorization.epoch,
+        epoch_context: context.context_id().unwrap(),
+        view: 0,
+        block_hash: [0x11; 32],
+        result_body: [0x12; 32],
+        signers: 0b0111,
+    };
+    let mut evidence = SubmitSccpForgeryEvidenceV1 {
+        qc: qc.encode(),
+        header: *tip.certified_result().header().as_bytes(),
+        aggregate_signature: [0; 96],
+        anchor: None,
+    };
+    change_header(&mut evidence, |fields| fields.height = height + 1);
+    resign(&mut evidence, keys, chain.instance());
+    evidence
 }
 
 /// Mutate fixed X DATA before explicitly resigning it with fixture keys.

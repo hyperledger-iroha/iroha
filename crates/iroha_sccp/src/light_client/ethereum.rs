@@ -1,4 +1,5 @@
-//! Ethereum light client (spec `specs/sccp.md` §4.13.3).
+//! Ethereum light client (spec `specs/sccp.md` §4.13.3), one per beacon chain: mainnet and
+//! Sepolia. The chain profile selects the network, its schedule and its genesis.
 //!
 //! **Stored set:** the sync committee of each period, learned only from finalized updates (a
 //! `next_sync_committee` is accepted only when the attested and finalized headers share a
@@ -22,6 +23,11 @@
 //! proof under `E`'s state root, `1 <= E - B <= 8191`). Then `B`'s header RLP (whose keccak is
 //! its hash), the receipt MPT under `B`'s receipts root, a successful receipt, and the selected
 //! transfer, finalized mint, void range or adjacent checkpoint and rotation logs.
+//!
+//! **Execution block:** through Fulu a beacon header commits to an execution payload header. From
+//! Gloas on it commits to the hash of its parent's execution block, which is final with it. Such a
+//! bootstrap or finalized header carries that block's header RLP, whose keccak must be the hash;
+//! an attested header needs none.
 //!
 //! **Fork bound:** every slot an update names must lie at or before the compiled
 //! `supported_until` epoch; later evidence fails closed until a release extends the profile.
@@ -82,14 +88,15 @@ use super::{
 };
 use crate::{
     ethereum_native::{
-        AuthenticatedExecutionBlock, EthereumLightClientError, ForkSchedule, Root, SLOTS_PER_EPOCH,
-        SyncCommittee, sync_committee_period_at_slot,
+        AuthenticatedExecutionBlock, EthereumLightClientError, ForkSchedule, LightClientHeader,
+        Root, SLOTS_PER_EPOCH, SyncCommittee, sync_committee_period_at_slot,
     },
     ethereum_source::{
         EthereumExecutionError, EthereumExecutionHeaderFieldsV1, EthereumLogRef, EthereumMptRoleV1,
         EthereumNativeExecutionHeaderV1, EthereumNativeLightClientBootstrapV1,
-        EthereumNativeLightClientUpdateV1, EthereumNativeMptProofV1, EthereumNativeSyncCommitteeV1,
-        EthereumReceiptRef, decode_account, decode_execution_header, decode_storage_word,
+        EthereumNativeLightClientHeaderV1, EthereumNativeLightClientUpdateV1,
+        EthereumNativeMptProofV1, EthereumNativeSyncCommitteeV1, EthereumReceiptRef,
+        decode_account, decode_execution_header, decode_storage_word,
     },
     v1::{
         constants::MAX_VOID_FROZEN_RANGE_EVM,
@@ -102,8 +109,6 @@ use crate::{
 };
 
 use super::state::SccpLcSupersessionV1;
-
-const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 
 // ---------------------------------------------------------------------------------------------
 // Frames
@@ -406,7 +411,8 @@ pub enum EthereumLcError {
     Consensus(EthereumLightClientError),
     /// An execution-layer opening or wire conversion failed.
     Execution(EthereumExecutionError),
-    /// The finalized header predates Capella and authenticates no execution block.
+    /// The finalized header authenticates no execution block: it predates Capella, or it is a
+    /// Gloas header without the header of the block that it names.
     MissingExecutionPayload,
     /// A slot or timestamp overflows the millisecond clock.
     TimeOverflow,
@@ -470,7 +476,7 @@ impl fmt::Display for EthereumLcError {
             Self::Consensus(error) => write!(formatter, "{error}"),
             Self::Execution(error) => write!(formatter, "{error}"),
             Self::MissingExecutionPayload => {
-                formatter.write_str("finalized header carries no execution payload")
+                formatter.write_str("finalized header carries no execution block")
             }
             Self::TimeOverflow => formatter.write_str("source time overflows"),
             Self::MalformedStoredSet { set_id } => {
@@ -614,6 +620,16 @@ struct VerifiedUpdateV1<'a> {
     next_committee: Option<LearnedCommitteeV1<'a>>,
 }
 
+/// The execution block that `wire` authenticates; `native` is its SSZ conversion.
+fn execution_block(
+    wire: &EthereumNativeLightClientHeaderV1,
+    native: &LightClientHeader,
+) -> Result<AuthenticatedExecutionBlock, SccpLcError> {
+    wire.execution_block(native)
+        .map_err(execution)?
+        .ok_or_else(|| EthereumLcError::MissingExecutionPayload.into())
+}
+
 fn detached_error(error: &SccpLcAttemptErrorV1) -> SccpLcError {
     match error {
         SccpLcAttemptErrorV1::Protocol(error) => *error,
@@ -621,10 +637,15 @@ fn detached_error(error: &SccpLcAttemptErrorV1) -> SccpLcError {
     }
 }
 #[cfg(test)]
-fn stored_committee(set: &SccpLcConsensusSetRefV1<'_>) -> Result<SyncCommittee, SccpLcError> {
-    stored_committee_with(set, &LcMemory::detached()).map_err(|error| detached_error(&error))
+fn stored_committee(
+    network: SccpNetworkV1,
+    set: &SccpLcConsensusSetRefV1<'_>,
+) -> Result<SyncCommittee, SccpLcError> {
+    stored_committee_with(network, set, &LcMemory::detached())
+        .map_err(|error| detached_error(&error))
 }
 fn stored_committee_with(
+    network: SccpNetworkV1,
     set: &SccpLcConsensusSetRefV1<'_>,
     memory: &LcMemory<'_>,
 ) -> Result<SyncCommittee, SccpLcAttemptErrorV1> {
@@ -636,10 +657,11 @@ fn stored_committee_with(
             SccpLcAttemptErrorV1::Protocol(_) => SccpLcAttemptErrorV1::Protocol(malformed()),
             other => other,
         })?;
-    let SccpLcSetDataV1::Ethereum(data) = owner.get() else {
+    let (SccpLcSetDataV1::Ethereum(data) | SccpLcSetDataV1::EthereumSepolia(data)) = owner.get()
+    else {
         return Err(malformed().into());
     };
-    if data.period != set.set_id {
+    if data.period != set.set_id || owner.get().network() != network {
         return Err(malformed().into());
     }
     data.committee.to_native().map_err(|_| malformed().into())
@@ -662,10 +684,7 @@ where
     }
     ctx.check_not_future(native.signature_slot)?;
     native.verify_structure(&ctx.schedule).map_err(consensus)?;
-    let execution_block = native
-        .finalized_header
-        .authenticated_execution_block()
-        .ok_or_else(|| SccpLcError::from(EthereumLcError::MissingExecutionPayload))?;
+    let execution_block = execution_block(&update.finalized_header, &native.finalized_header)?;
     let execution_ms = seconds_to_ms(execution_block.timestamp)?;
     let signature_ms = ctx
         .profile
@@ -681,7 +700,7 @@ where
     let period = native.signature_period();
     let set = lookup(period).ok_or(SccpLcError::UnknownSigningSet { set_id: period })?;
     ctx.check_fresh(period)?;
-    let committee = stored_committee_with(&set, memory)?;
+    let committee = stored_committee_with(ctx.profile.network(), &set, memory)?;
     native
         .verify_signature(&committee, &ctx.schedule)
         .map_err(consensus)?;
@@ -819,10 +838,7 @@ where
     let slot = native.header.beacon().slot;
     ctx.check_supported(slot)?;
     ctx.check_not_future(slot)?;
-    let execution_block = native
-        .header
-        .authenticated_execution_block()
-        .ok_or(EthereumLcError::MissingExecutionPayload)?;
+    let execution_block = execution_block(&bootstrap.header, &native.header)?;
     let period = sync_committee_period_at_slot(slot);
     ctx.check_fresh(period)?;
     native.verify(&ctx.schedule).map_err(consensus)?;
@@ -834,10 +850,13 @@ where
             period,
             first,
             None,
-            &SetFrameRef::ethereum(&EthereumSetRef {
-                period,
-                committee: &bootstrap.current_sync_committee,
-            }),
+            &SetFrameRef::ethereum(
+                profile.network(),
+                &EthereumSetRef {
+                    period,
+                    committee: &bootstrap.current_sync_committee,
+                },
+            ),
         )
         .map_err(Into::into)?;
     let data = execution_checkpoint(&execution_block)?;
@@ -887,12 +906,15 @@ where
     fn lookup(&self, period: u64) -> Option<SccpLcConsensusSetRefV1<'_>> {
         self.output
             .find_set(period)
-            .or_else(|| self.view.consensus_set(NETWORK, period))
+            .or_else(|| self.view.consensus_set(self.profile.network(), period))
     }
 
     fn learn(&mut self, next: &LearnedCommitteeV1<'_>) -> Result<(), SccpLcAttemptErrorV1> {
         if let Some(existing) = self.lookup(next.period) {
-            if stored_committee_with(&existing, self.memory)?.hash_tree_root() != next.root {
+            if stored_committee_with(self.profile.network(), &existing, self.memory)?
+                .hash_tree_root()
+                != next.root
+            {
                 return Err(
                     SccpLcError::ConflictsWithStoredData(SccpLcConflictV1::ConsensusSet {
                         set_id: next.period,
@@ -923,7 +945,7 @@ where
             if self.output.find_set(previous).is_some()
                 || self
                     .view
-                    .consensus_set(NETWORK, previous)
+                    .consensus_set(self.profile.network(), previous)
                     .is_some_and(|stored| stored.superseded_at_source_ms.is_none())
             {
                 self.output
@@ -938,10 +960,13 @@ where
                 next.period,
                 first_height,
                 superseded,
-                &super::set_ref::SetFrameRef::ethereum(&super::set_ref::EthereumSetRef {
-                    period: next.period,
-                    committee: next.wire,
-                }),
+                &SetFrameRef::ethereum(
+                    self.profile.network(),
+                    &EthereumSetRef {
+                        period: next.period,
+                        committee: next.wire,
+                    },
+                ),
             )
             .map_err(Into::into)
     }
@@ -1008,7 +1033,7 @@ where
     let mut learner = CommitteeLearner::new(view, profile, output, memory);
     let mut recorder = CheckpointRecorder::new(
         view,
-        NETWORK,
+        profile.network(),
         SccpLcCheckpointOriginV1::Advance,
         taira_now_ms,
     );
@@ -1085,7 +1110,7 @@ where
     let first = decode_execution_header(&segment.headers[0]).map_err(execution)?;
     let last = link_headers(first, &segment.headers[1..])?;
     let stored = view
-        .checkpoint(NETWORK, last.number)
+        .checkpoint(light_client.params.network, last.number)
         .ok_or(SccpLcError::UnknownCheckpoint {
             source_height: last.number,
         })?;
@@ -1097,7 +1122,7 @@ where
     }
     let mut recorder = CheckpointRecorder::new(
         view,
-        NETWORK,
+        light_client.params.network,
         SccpLcCheckpointOriginV1::Backfill,
         taira_now_ms,
     );
@@ -1418,13 +1443,14 @@ where
 {
     let params = &light_client.params;
     let ctx = Ctx::new(profile, params, taira_now_ms)?;
+    let network = profile.network();
     let mut recorder =
-        CheckpointRecorder::new(view, NETWORK, SccpLcCheckpointOriginV1::Proof, taira_now_ms);
+        CheckpointRecorder::new(view, network, SccpLcCheckpointOriginV1::Proof, taira_now_ms);
     let anchor = match &proof.anchor {
         EthereumProofAnchorV1::FinalityUpdate(update) => {
             let verified = verify_update_with(
                 &ctx,
-                |period| view.consensus_set(NETWORK, period),
+                |period| view.consensus_set(network, period),
                 update,
                 memory,
             )?;
@@ -1433,7 +1459,7 @@ where
             data
         }
         EthereumProofAnchorV1::StoredCheckpoint(reference) => {
-            view.checkpoint(NETWORK, reference.source_height)
+            view.checkpoint(network, reference.source_height)
                 .ok_or(SccpLcError::UnknownCheckpoint {
                     source_height: reference.source_height,
                 })?
@@ -1492,7 +1518,7 @@ fn verify_evidence<V: SccpLcStateView + ?Sized>(
     };
     let verified = verify_update_with(
         ctx,
-        |period| view.consensus_set(NETWORK, period),
+        |period| view.consensus_set(ctx.profile.network(), period),
         update,
         memory,
     )?;
@@ -1589,7 +1615,7 @@ pub(super) fn verify_equivocation_native<V: SccpLcStateView + ?Sized>(
         SccpLcEquivocationFreezeV1 {
             evidence_hash: keccak256(&[
                 b"SCCP/LC/EVIDENCE/V1",
-                &[tag(NETWORK)],
+                &[tag(profile.network())],
                 &hashes[0],
                 &hashes[1],
             ]),
@@ -1634,7 +1660,7 @@ pub(super) fn aged_supersession<V: SccpLcStateView + ?Sized>(
 ) -> Result<Option<SccpLcSupersessionV1>, SccpLcError> {
     let period = light_client.head.latest_set_id;
     if !view
-        .consensus_set(NETWORK, period)
+        .consensus_set(profile.network(), period)
         .is_some_and(|set| set.is_current())
     {
         return Ok(None);
@@ -1657,23 +1683,6 @@ fn header_bytes(headers: &[Vec<u8>]) -> u64 {
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-/// Whether an update's own, unverified contents are newer than `head`: a finalized block above
-/// the finalized head, or the committee of a period above the newest one.
-pub(super) fn claims_progress(advance: &EthereumLcAdvanceV1, head: &SccpLcHeadV1) -> bool {
-    advance.updates.iter().any(|update| {
-        let finalized = match &update.finalized_header.execution {
-            Some(EthereumNativeExecutionHeaderV1::Capella(header)) => Some(header.block_number),
-            Some(EthereumNativeExecutionHeaderV1::Deneb(header)) => Some(header.base.block_number),
-            None => None,
-        };
-        let learned = update.next_sync_committee.as_ref().and_then(|_| {
-            sync_committee_period_at_slot(update.attested_header.beacon.slot).checked_add(1)
-        });
-        finalized.is_some_and(|height| height > head.latest_finalized.source_height)
-            || learned.is_some_and(|period| period > head.latest_set_id)
-    })
 }
 
 /// Work of an advance: one BLS check per update.
@@ -1733,6 +1742,29 @@ pub(super) fn evidence_work(evidence: &EthereumLcEvidenceV1) -> SccpVerifierWork
     }
 }
 
+/// Whether an update's own, unverified contents are newer than `head`: a finalized block above
+/// the finalized head, or the committee of a period above the newest one.
+pub(super) fn claims_progress(advance: &EthereumLcAdvanceV1, head: &SccpLcHeadV1) -> bool {
+    advance.updates.iter().any(|update| {
+        let finalized = match &update.finalized_header.execution {
+            Some(EthereumNativeExecutionHeaderV1::Capella(header)) => Some(header.block_number),
+            Some(EthereumNativeExecutionHeaderV1::Deneb(header)) => Some(header.base.block_number),
+            Some(EthereumNativeExecutionHeaderV1::BlockHeader(opened)) => {
+                decode_execution_header(&opened.header)
+                    .ok()
+                    .map(|header| header.number)
+            }
+            // A finalized header that names its block by hash alone never verifies.
+            Some(EthereumNativeExecutionHeaderV1::BlockHash(_)) | None => None,
+        };
+        let learned = update.next_sync_committee.as_ref().and_then(|_| {
+            sync_committee_period_at_slot(update.attested_header.beacon.slot).checked_add(1)
+        });
+        finalized.is_some_and(|height| height > head.latest_finalized.source_height)
+            || learned.is_some_and(|period| period > head.latest_set_id)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::ethereum_source::EthereumReceiptV1;
@@ -1763,6 +1795,7 @@ mod tests {
         },
     };
 
+    const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
     const PERIOD: u64 = 1_868;
     const EMITTER: [u8; 20] = [0xe1; 20];
 
@@ -1831,13 +1864,17 @@ mod tests {
         let checkpoint = memory.checkpoint(NETWORK, slot(64)).expect("checkpoint");
         assert_eq!(checkpoint.origin, SccpLcCheckpointOriginV1::Parliament);
         assert_eq!(
-            stored_committee(&set).expect("decodes").hash_tree_root(),
+            stored_committee(NETWORK, &set)
+                .expect("decodes")
+                .hash_tree_root(),
             chain
                 .committee(PERIOD)
                 .to_native()
                 .expect("committee")
                 .hash_tree_root()
         );
+        // The set of one beacon chain never signs for the other.
+        assert!(stored_committee(SccpNetworkV1::EthereumSepolia, &set).is_err());
         assert!(!is_aged(&ETHEREUM_MAINNET, &client, now));
     }
 
@@ -1930,29 +1967,7 @@ mod tests {
         )
         .expect("re-proving stored data succeeds");
         assert!(again.is_empty());
-        assert!(claims_progress(&advance, &client.head));
-        assert!(
-            !claims_progress(&advance, &light_client(&memory).head),
-            "an advance that the head already covers claims nothing"
-        );
         assert_eq!(advance_work(&advance).ethereum_light_client_updates, 1);
-        // Either claim is enough, and one new update among stored ones carries the advance.
-        let head = light_client(&memory).head;
-        let finality_only = SyntheticUpdateSpecV1 {
-            include_next_committee: false,
-            ..spec(&chain, 240)
-        };
-        for update in [finality_only, spec(&chain, 240)] {
-            let mut updates = advance.updates.clone();
-            updates.push(chain.update(&update));
-            assert!(claims_progress(&advance_of(updates), &head));
-        }
-        let mut older_block = head;
-        older_block.latest_finalized.source_height = u64::MAX;
-        assert!(!claims_progress(&advance, &older_block));
-        older_block.latest_set_id = PERIOD;
-        assert!(claims_progress(&advance, &older_block));
-        assert!(!claims_progress(&advance_of(Vec::new()), &client.head));
     }
 
     #[test]

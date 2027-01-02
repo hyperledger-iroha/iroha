@@ -74,6 +74,14 @@ pub const EVM_BLOCK_RESPONSE_BYTES: usize = EVM_BLOCK_TRANSACTIONS * 69 + 64 * K
 /// is narrowed, down to the receipts of a single block, so this decides how
 /// much one query returns and not what discovery can reach.
 pub const EVM_LOGS_RESPONSE_BYTES: usize = 16 * MIB;
+/// Solana `getTransaction`: a transaction, its logs, and the instructions that programs called.
+pub const SOLANA_TRANSACTION_RESPONSE_BYTES: usize = 4 * MIB;
+/// Solana `getSignaturesForAddress`: a page of 1,000 entries, each with an optional memo.
+pub const SOLANA_SIGNATURES_RESPONSE_BYTES: usize = 4 * MIB;
+/// Solana `getMultipleAccounts`: the first bytes of 100 accounts.
+pub const SOLANA_ACCOUNTS_RESPONSE_BYTES: usize = MIB;
+/// Solana `getVoteAccounts` and `getClusterNodes`: a few thousand validators.
+pub const SOLANA_VALIDATORS_RESPONSE_BYTES: usize = 16 * MIB;
 /// Beacon `light_client/bootstrap` (about 55 KiB).
 pub const BEACON_BOOTSTRAP_RESPONSE_BYTES: usize = MIB;
 /// One beacon light-client update (about 60 KiB with its sync committee); the
@@ -210,6 +218,12 @@ pub fn json_rpc_response_cap(method: &str) -> Option<usize> {
         "eth_getProof" => EVM_PROOF_RESPONSE_BYTES,
         "eth_getBlockByNumber" | "eth_getBlockByHash" => EVM_BLOCK_RESPONSE_BYTES,
         "eth_getLogs" => EVM_LOGS_RESPONSE_BYTES,
+        // `getBlock` is asked for without its transactions and rewards.
+        "getSlot" | "getGenesisHash" | "getBlocks" | "getBlock" => SMALL_RESPONSE_BYTES,
+        "getTransaction" => SOLANA_TRANSACTION_RESPONSE_BYTES,
+        "getSignaturesForAddress" => SOLANA_SIGNATURES_RESPONSE_BYTES,
+        "getMultipleAccounts" => SOLANA_ACCOUNTS_RESPONSE_BYTES,
+        "getVoteAccounts" | "getClusterNodes" => SOLANA_VALIDATORS_RESPONSE_BYTES,
         _ => return None,
     })
 }

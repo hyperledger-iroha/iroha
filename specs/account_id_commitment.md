@@ -5,9 +5,8 @@ implementation and its generated artifacts require joint qualification before
 use on a network. Taira retains its ledger. Confirmed incompatibility
 stops its deployment, and only a separately authorized genesis that preserves
 the complete current State may start a new network. The owner approved one
-exception, which
-[replaces a single named network](../docs/source/taira_release.md#replace-the-one-approved-network)
-without its State (section 9.2). Minamoto's
+exception without its State for a single named network (section 9.2). The
+deployment command of this release refuses it. Minamoto's
 one-time adoption import (section 9.3) was deleted. Section 11 records the
 remaining decisions and the rulings used for this candidate.
 
@@ -2630,7 +2629,6 @@ symbols).
   | --- | --- | --- | --- | --- |
   | Implicit receive (`account_admission.rs` `ensure_receiving_account`) | no admission check, as today | clear-curve check | refused before any fee: `AccountAdmissionError::MultisigRegistrationRequired` (new) | refused before any fee: `AccountAdmissionError::ProtocolAccountNotCreated` (new) |
   | `Register<Account>` (`domain/asset_alias_scope.rs` `precheck_register_account` and the handler) | existing duplicate refusal (`Repetition`), before any controller check (order below) | without a controller: clear-curve check; with one: binding (`AccountControllerMismatch`, new), then key validation and algorithm admission | without a controller: `AccountControllerRequired` (new); with one: the multisig registration checks below | refused outside the initial genesis (`ProtocolAccountRegistration`, new); a controller never binds (`AccountControllerMismatch`) |
-  | ZK-AMS provisioning target (`isi/privacy.rs`) | refused, as today (target must not exist) | clear-curve check | refused before any state change: "ZK-AMS provisioning target must not be multisig" | refused before any state change: "ZK-AMS provisioning target must not be a protocol account" |
   | SCCP recipient (`isi/sccp/recipients.rs` `classify_account`) | single key: clear-curve check (`InadmissibleController`); multisig and protocol: creditable, no controller check | clear-curve check, then the registration precheck | `UnregistrableRecipient` (the registration precheck refuses it) | `UnregistrableRecipient` (the registration precheck refuses it) |
 | SCCP refund sender (`isi/sccp/settle.rs` `refund`, open item 43) | credited as today; a movement refusal keeps the refund pending | the clear-curve check, then the registration precheck; registered without a controller | re-registered from its kept record: the binding, validation, algorithm and implementation checks of a multisig registration, with no implicit-creation fee or count, as a single-key sender's registration has none, and no record write, because the identical record exists; a retired rekey predecessor is refused by the existing prechecks and strands, as for every class; `specs/sccp.md` section 4.16 gains the matching sentence in the same commit | `UnregistrableRecipient`: the amount strands |
 
@@ -2880,9 +2878,9 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
 | `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of `MultisigRegister`'s foreign-anchor rekey, and the `Register<Account>` refusal order (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
 | `abi` | `contract_redeployment`, under Taira's governed transition and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
-| `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change; the verifier and engine manifest digests of the IVM private note (IPS1), Orchard and Ironwood profiles change, while their parameters and statement schemas stay; the statement schema, verifier and engine manifest digests of the ZK-ACE, ZK-AMS and zk-X.509 profiles change, while their parameters stay; the transaction intent digest that every privacy proof binds covers the authority's `AccountId` |
+| `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change; the verifier and engine manifest digests of the IVM private note (IPS1), Orchard and Ironwood profiles change, while their parameters and statement schemas stay; the statement schema, verifier and engine manifest digests of the ZK-ACE profile change, while its parameters stay; the transaction intent digest that every privacy proof binds covers the authority's `AccountId` |
 
-The digests of six compiled privacy profiles bind a schema that contains
+The digests of four compiled privacy profiles bind a schema that contains
 `AccountId` (`crates/iroha_core_privacy/src/privacy_profiles.rs`), so they
 change with it:
 
@@ -2890,13 +2888,11 @@ change with it:
 | --- | --- | --- | --- |
 | IVM private note (IPS1), Orchard, Ironwood | Pool bootstrap, `reserve_account` | Verifier, engine manifest | Available |
 | ZK-ACE | Statement, `source` and `destination` | Statement schema, verifier, engine manifest | Unavailable (`ZK_ACE_FULL_ENGINE_AVAILABLE_V1` is `false`) |
-| ZK-AMS | Statement, `account_id` of the provisioning action | Statement schema, verifier, engine manifest | Unavailable (`zk_ams_mkhe_readiness_v1` is not ready) |
-| zk-X.509 | Statement, `wallet_account` | Statement schema, verifier, engine manifest | Unavailable (`JointSecurityReductionIncomplete`) |
 
 `account_bootstrap_schemas_bind_the_reserve_commitment` pins the three
 bootstrap schema digests. No digest of the anonymous PGC, `VeRange`, Jindo,
-Bootle Lantern, FCMP++ or PQ-MASP profile binds such a schema, and Vega has no
-compiled profile.
+Bootle Lantern, FCMP++ or PQ-MASP profile binds such a schema, and ZK-AMS, Vega
+and zk-X.509 have no compiled profile.
 
 Verification compares every digest in an envelope with the compiled profile
 (`validate_privacy_profile_identity_v1`), so a proof prepared with the
@@ -2977,7 +2973,7 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | `fixtures/norito_rpc/transaction_fixtures.manifest.json` | `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_signed_rpc_frames`; `iroha_data_model/src/transaction/dense_fixture_tests.rs` `every_fixture_transaction_round_trips_in_the_dense_layout` and `signed_norito_rpc_fixture_tests.rs` `norito_rpc_fixture_manifest_roundtrips`; `connect_norito_bridge/src/transaction_layout/tests.rs`, with the dense file (next row); `iroha_js_host` `transaction_codec::tests::all_current_and_dense_fixtures_roundtrip_through_typed_native_json_and_signing` and `explicit_formats_reject_wrong_layout_unknown_minor_truncation_and_suffix` ("length mismatch" on the signed transactions; measured on main `5e19589ef1`, where the JavaScript host passes 251 and fails these 2). Not run at step 1: `iroha_python_rs` `transaction_codec/tests.rs`; the JS, Python, Kotlin, Java, Swift and C# SDK tests | series step 1 (the witness field and the `MultisigSignature` layout) | `norito_codegen_exporter` (`tools/norito_codegen_exporter/src/norito_rpc.rs`), run through `xtask/src/norito_rpc.rs` (section 11, item 10) |
 | `fixtures/norito_rpc/transaction_fixtures.dense.json` (`signed_base64`) | `connect_norito_bridge` `transaction_layout/tests.rs` `every_dense_fixture_decodes_typed_reencodes_hashes_and_signs` and `archives_refuse_truncation_suffixes_unknown_selectors_and_keep_the_caller_layout`. Not run at step 1: `iroha_js_host` and `iroha_python_rs` `transaction_codec/tests.rs`; the JS, Python, Kotlin, Swift and C# SDK tests | series step 1 | `norito_codegen_exporter`, which writes it with the manifest (section 11, item 10) |
 | `fixtures/norito_rpc/iroha_compact_hash_vector.properties` (a signed `transfer_asset` transaction and its compact hash) | `iroha_data_model/src/transaction/signed_norito_rpc_fixture_tests.rs` `compact_external_entrypoint_golden_matches_native_hash_and_rejects_alias_encodings`; the six Torii tests in `mcp/transaction_artifacts.rs` that decode its transaction (`prepare_returns_exact_padded_external_signing_artifact`, `payload_inspection_roundtrips_without_an_authorization_proof`, `signed_inspection_verifies_fixture_and_returns_canonical_identities`, `signed_inspection_reports_invalid_signature_without_echoing_diagnostics`, `prepare_and_inspect_reject_wrong_network_and_noncanonical_tails`, `structural_summary_caps_wire_ids_and_omits_instruction_content`) | series step 1 | `norito_codegen_exporter`, as the manifest row |
-| `fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64` | `iroha_data_model` `privacy/tests/protocol_and_proofs.rs` `exact12_checked_in_fixture_bundle_is_canonical_and_current`; the ten `connect_norito_bridge` `zk_x509_transaction_ffi::tests` that load it through `fixture()`. Not run at step 1: `iroha_python_rs` `privacy_x509_transaction.rs`; the JS, Python, Kotlin (with its Java-source consumer), Swift and C# SDK tests | series step 1 | `privacy_exact12_fixtures` (`iroha_data_model/src/bin/privacy_exact12_fixtures.rs`), which writes it with the other four Exact12 files (section 11, item 10) |
+| `fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64` | `iroha_data_model` `privacy/tests/protocol_and_proofs.rs` `exact12_checked_in_fixture_bundle_is_canonical_and_current`. Not run at step 1: the JS, Python, Kotlin (with its Java-source consumer), Swift and C# SDK tests | series step 1 | `privacy_exact12_fixtures` (`iroha_data_model/src/bin/privacy_exact12_fixtures.rs`), which writes it with the other four Exact12 files (section 11, item 10) |
 | `fixtures/prepared_transactions/prepared_transaction_signature_v1.json` (`signed_transaction_wire_hex`) | the seven `iroha` `client::tests` that verify a prepared onboarding or faucet operation; `iroha_torii` `routing.rs` `prepared_transaction_signature_fixture_is_current`; the ten `iroha_cli` `taira::tests::prepared_*` tests and `taira_public_reset_host.rs`; `iroha_js_host` `settlement_lifecycle.rs`; `iroha_wallet` `onboarding_tests.rs`; the Python, JS, Kotlin, Java, Swift and C# SDK tests | series step 1, until the owner's `5e19589ef1` regenerated the file on main with the step 1 wire: both prepared vectors carry the four-field `SignedTransaction`, and their transaction hashes, which cover the payload alone, did not move. On main the seven `iroha` tests pass (the `iroha` library passes 1,510 of 1,510) and so does `settlement_lifecycle.rs`, both measured; the Torii, CLI, reset host and `iroha_wallet` tests and the native-backed JavaScript and Python readers are predicted green. Their next red is the flip (account bytes). Reversed, predicted and not run: the SDK tests that decode the wire with a managed three-field codec, green at step 1 against the stale file, are red on main from `5e19589ef1` until that SDK's codec reads the witness at series step 6 (section 6.7): Kotlin `PreparedTransactionSignatureFixtureTest` (`SignedTransactionEncoder.decodeVersioned`), Java `PreparedTransactionSignatureFixtureTests` (`AccountFaucetPreparedVerifier`) and Swift `PreparedTransactionSignatureV1Tests` (`inspectSignedTransaction` requires nothing to remain after three fields). C# `ToriiPreparedTransactionV1Tests` hashes the wire as opaque bytes and is unaffected. Series step 3 adds the onboarding receipts' `authority_public_key` (section 6.2) to the file by hand, which moves no digest or signature and which the strict receipt parsers of the Kotlin, Java, Swift, C# and Python SDK fixture tests refuse until those SDKs read the key (drafted, not yet measured) | Torii's `print_prepared_transaction_signature_fixture`, in the same module (section 11, item 10) |
 | `fixtures/zk/signed_attachments_v1/vectors.json` | `iroha_data_model` `transaction/signed/ordered_intent_tests.rs` `tracked_signed_attachment_vectors_are_the_current_generator_output`. Not run at step 1: the JS and Kotlin SDK tests. `iroha_js_host` `transaction_attachment_context/tests.rs` reads only payload rows, so it is green (measured on main `5e19589ef1`; its first red is predicted at the flip) | series step 1 | the ignored `capture_signed_attachment_vectors` in the same file, which writes to `IROHA_CAPTURE_SIGNED_ATTACHMENT_VECTORS_DIR` |
 | `fixtures/sumeragi/native-finality/genesis-checkpoint.nrt` and `height-2-checkpoint.nrt`, with the identity and artifact entries of `capture.json` | `iroha_data_model` `sumeragi_finality/test_fixtures.rs` `tracked_native_checkpoint_fixtures_are_the_current_exporter_output`. Not run at step 1: `sorafs_orchestrator` `tests/sorafs_cli.rs`; `integration_tests` `sccp_lanes` (compiled only) | series step 1 | the ignored `capture_native_checkpoint_fixtures` in the same file, which prints both frames as hex |
@@ -4982,7 +4978,8 @@ list hold the evidence.
     rule, and (b) would make query verification read State.
   - The implementation and both specifications describe (a). A change to (b) requires an owner decision.
   - Meanwhile: everything.
-- **Item 33, attribution of a Torii batch refusal (low).**
+- **Item 33, attribution of a Torii batch refusal (low).** Decided by the
+  owner on 2027-01-02: (b). The change lands after the registration merge.
   - Question: whether a batch refused before dispatch names the refused input.
   - Facts: `/v1/pipeline/transactions/batch` checks every input before it
     dispatches any. The first refusal there fails the whole batch with that
@@ -4994,10 +4991,11 @@ list hold the evidence.
   - Options: (a) leave it for the first release; (b) add the index to a
     refusal before dispatch, with its status and code unchanged; (c) return
     207 for these refusals too, which changes the route's contract.
-  - Recommended: (b). It is a public API addition and requires an owner
-    decision.
+  - To add: a response header with the zero-based position of the input that
+    stopped the batch, and a Rust client accessor for it. A refusal of the
+    whole request (size, envelope, token, rate or capacity) names no input.
   - Blocks: nothing in the series.
-  - Meanwhile: the batch route keeps today's semantics.
+  - Until it lands: the batch route keeps today's semantics.
 - **Item 34, the retired-schema genesis test.** Resolved with (c). Preserve
   the original signed block as evidence and remove its test and benchmark
   readers. The current certified genesis tests schema binding.
@@ -5442,9 +5440,9 @@ Decisions and open items in detail
     returns 207 with ordered hashes, statuses and codes, which the Rust client
     exposes through `TransactionBatchAdmissionError::outcomes()`. Section
     5.3's batch rule holds for the refused input, whose own verdict keeps its
-    precedence. Open: whether a refusal before dispatch also names its input,
-    which adds to the public API. Owner question, low. The question list
-    above gives the options.
+    precedence. Decided 2027-01-02: a refusal before dispatch will also name
+    its input's position, with its status and code unchanged. This lands after
+    the registration merge. The question list above gives the details.
 34. **Resolved with (c).** The original Taira genesis remains signed historical
     evidence. Its retired transaction layout prevents the current decoder
     from reaching the predecessor check. The first-release rule retires that

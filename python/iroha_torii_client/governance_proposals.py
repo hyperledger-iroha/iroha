@@ -38,9 +38,15 @@ _SCCP_SUBJECTS = (
 _SCCP_TON_NETWORKS = ("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
 # The light client of `ton_testnet` verifies this route, which has none of its own.
 _SCCP_NETWORKS_WITHOUT_LIGHT_CLIENT = ("ton_testnet_kusd",)
-_SCCP_EVM_NETWORKS = ("ethereum_mainnet", "bsc_mainnet")
-_SCCP_SOLANA = "solana_mainnet"
-_SCCP_NETWORKS = (*_SCCP_EVM_NETWORKS, *_SCCP_TON_NETWORKS, _SCCP_SOLANA)
+_SCCP_EVM_NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ethereum_sepolia")
+# Rust declaration order.
+_SCCP_NETWORKS = (
+    "ethereum_mainnet",
+    "bsc_mainnet",
+    *_SCCP_TON_NETWORKS,
+    "solana_testnet",
+    "ethereum_sepolia",
+)
 _SCCP_ACTIONS = {
     "register_route": (
         "route",
@@ -63,6 +69,7 @@ _SCCP_ACTIONS = {
     "quarantine_revision": ("forgery_hold", ("revision",)),
     "open_reconciliation": ("forgery_hold", ("revision", "window_ms")),
     "set_fast_pause_suspended": ("fast_pause_control", ("duration_ms",)),
+    "set_outbound_transfer_limit": ("route", ("max_amount",)),
 }
 _SCCP_PARAMETER_BOUNDS = {
     "committee_validity_ms": (0, 2_592_000_000),
@@ -593,20 +600,17 @@ def _sccp_parameters(value: Any, context: str) -> None:
     # Committed staking delay and Parliament attempt latency are checked at enactment.
 
 
+def _sccp_amount_bits(name: str) -> int:
+    """Bits of the amounts that the token of a network holds."""
+    if name in _SCCP_EVM_NETWORKS:
+        return 128
+    return 96 if name in _SCCP_TON_NETWORKS else 64
+
+
 def _sccp_deployment(value: Any, name: str, context: str) -> tuple[int, ...]:
     """Validate a deployment and return its canonical 32-byte destination word."""
     record = _exact(value, frozenset({"family", "deployment"}), context)
     label = f"{context}.deployment"
-    if record["family"] == "solana" and name == _SCCP_SOLANA:
-        deployed = _exact(
-            record["deployment"], frozenset({"program", "route", "program_hash"}), label
-        )
-        program = _bytes32(deployed["program"], f"{label}.program", nonzero=True)
-        route = _bytes32(deployed["route"], f"{label}.route", nonzero=True)
-        if program == route:
-            raise TypeError(f"{label}.route must differ from the program")
-        _bytes32(deployed["program_hash"], f"{label}.program_hash")
-        return route
     if record["family"] == "evm" and name in _SCCP_EVM_NETWORKS:
         deployed = _exact(record["deployment"], frozenset({"address", "runtime_code_hash"}), label)
         address = deployed["address"]
@@ -634,6 +638,13 @@ def _sccp_deployment(value: Any, name: str, context: str) -> tuple[int, ...]:
             _bytes32(code["hash"], f"{label}.{field}.hash")
             _uint(code["depth"], f"{label}.{field}.depth", 0xFFFF)
         return word
+    if record["family"] == "solana" and name == "solana_testnet":
+        deployed = _exact(
+            record["deployment"], frozenset({"program", "program_hash", "bridge"}), label
+        )
+        _bytes32(deployed["program"], f"{label}.program", nonzero=True)
+        _bytes32(deployed["program_hash"], f"{label}.program_hash")
+        return _bytes32(deployed["bridge"], f"{label}.bridge", nonzero=True)
     raise TypeError(f"{context}.family must match the external network")
 
 
@@ -665,13 +676,14 @@ def _sccp_light_client(value: Any, name: str, context: str) -> None:
     if _sccp_network(params["network"], f"{context}.network") != name:
         raise TypeError(f"{context}.network must match the action network")
     for field in json_fields:
-        derived = (field == "ws_bound_ms" and name in _SCCP_TON_NETWORKS) or (
+        # TON derives its bound from key blocks. Only EVM light clients store checkpoints.
+        unused = (field == "ws_bound_ms" and name in _SCCP_TON_NETWORKS) or (
             field == "checkpoint_stride" and name not in _SCCP_EVM_NETWORKS
         )
         integer = _proposal_exact_json_uint(
-            params[field], f"{context}.{field}", positive=not derived
+            params[field], f"{context}.{field}", positive=not unused
         )
-        if derived and integer != 0:
+        if unused and integer != 0:
             raise TypeError(f"{context}.{field} must be zero for this network")
     if params["set_retention_ms"] < params["ws_bound_ms"]:
         raise TypeError(f"{context}.set_retention_ms must be at least ws_bound_ms")
@@ -764,7 +776,7 @@ def _sccp_action(
             record["max_wrapped_supply"],
             f"{context}.max_wrapped_supply",
             1,
-            (1 << (96 if name in _SCCP_TON_NETWORKS else 64 if name == _SCCP_SOLANA else 128)) - 1,
+            (1 << _sccp_amount_bits(cast(str, name))) - 1,
         )
         if word in destinations:
             raise TypeError(f"{context}.deployment repeats a registered destination word")
@@ -810,7 +822,7 @@ def _sccp_action(
     elif action == "install_trusted_checkpoint":
         if name not in _SCCP_EVM_NETWORKS:
             raise TypeError(
-                f"{context}.network must be an EVM network; other light clients read no checkpoints"
+                f"{context}.network must be an EVM chain; other light clients read no checkpoints"
             )
         _sccp_checkpoint(record["checkpoint"], f"{context}.checkpoint")
     elif action == "attest_deployment_progress":
@@ -819,6 +831,8 @@ def _sccp_action(
         _proposal_exact_json_uint(record["window_ms"], f"{context}.window_ms", positive=True)
     elif action == "set_fast_pause_suspended":
         _uint(record["duration_ms"], f"{context}.duration_ms", 7_776_000_000)
+    elif action == "set_outbound_transfer_limit" and record["max_amount"] is not None:
+        _sccp_amount(record["max_amount"], f"{context}.max_amount", 1, (1 << 128) - 1)
     return (_SCCP_SUBJECTS.index(tag), 0 if name is None else _SCCP_NETWORKS.index(name) + 1)
 
 

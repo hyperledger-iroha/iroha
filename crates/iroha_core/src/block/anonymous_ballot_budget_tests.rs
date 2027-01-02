@@ -124,3 +124,193 @@ fn ballot_budget_defers_a_local_parent_policy_refusal_and_retries_the_same_block
     ValidBlock::validate_anonymous_ballot_budget(&block, &state_block)
         .expect("the same block fits the same committed policy");
 }
+
+#[test]
+fn application_ballot_budget_follows_parent_closing_time_and_committed_nullifier() {
+    use crate::{
+        governance::{
+            application_poll::{scope_key, test_ballot},
+            parliament_anonymous::ballot_input::{
+                BallotInputOutcomeV1 as Outcome, execute_ballot_input,
+            },
+        },
+        queue::Queue,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::{
+        block::{BlockHeader, consensus::SumeragiRootScope},
+        governance::anonymous_ballot::AnonymousBallotRejectionV1 as Reject,
+        parameter::CustomParameter,
+    };
+    use iroha_primitives::{json::Json, time::TimeSource};
+    use std::{borrow::Cow, num::NonZeroUsize, sync::Arc, time::Duration};
+
+    let (seats, frame) = test_ballot();
+    let decoded = frame.envelope().unwrap();
+    let scope = &decoded.ballot.scope;
+    let nf = *decoded.ballot.nullifier.as_bytes();
+    let roster: Vec<_> = seats
+        .into_iter()
+        .enumerate()
+        .map(|(index, seat)| ([(index + 1) as u8; 32], seat, 1_u64))
+        .collect();
+    let record = |voted: bool| {
+        let entries = if voted {
+            vec![(nf, 1_u8, [7_u8; 32], 1_u64, 0_u32)]
+        } else {
+            vec![]
+        };
+        norito::encode_canonical(&(
+            (1_700_000_u64, 1_900_000_u64, 22_u8),
+            roster.clone(),
+            entries,
+            [0_u8, u8::from(voted), 0],
+        ))
+        .unwrap()
+    };
+    let leader = KeyPair::try_from_seed(vec![0x5a; 32], Algorithm::Ed25519).unwrap();
+    for parent_ms in [1_699_999_u64, 1_899_999, 1_900_000] {
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        let marker =
+            crate::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+                .unwrap();
+        config.genesis_parameters.push(Parameter::Custom(marker));
+        config
+            .genesis_parameters
+            .push(Parameter::Custom(CustomParameter::new(
+                "application_poll_stamp_v1".parse().unwrap(),
+                Json::new(22_u8),
+            )));
+        // Bootstrap transactions advance the signed genesis timestamp.
+        // Use a real post-genesis block to set the exact parent time.
+        let mut chain = CertifiedTestChain::start(config).unwrap();
+        chain.commit_at(parent_ms, vec![]);
+        let state = chain.state();
+        let mut builder = iroha_data_model::block::builder::BlockBuilder::new(BlockHeader::new(
+            (chain.height() + 1).try_into().unwrap(),
+            None,
+            None,
+            parent_ms + 2,
+            0,
+        ));
+        builder.push_anonymous_ballot(frame.clone());
+        let proposal = builder.build_with_signature(0, leader.private_key());
+        let check = |bytes| {
+            // Install only the parent row. This test exercises block budget
+            // validation, independently of proof execution and admission.
+            let mut parent = state.world.block();
+            parent.smart_contract_state.insert(scope_key(scope), bytes);
+            parent.commit();
+            let mut overlay = state.block(proposal.header());
+            assert_eq!(
+                overlay.native_execution_tip().unwrap().creation_time_ms(),
+                parent_ms
+            );
+            // An overlay write must not affect what the proposer was allowed
+            // to select, including a vote arriving exactly at the deadline.
+            overlay
+                .world
+                .smart_contract_state
+                .insert(scope_key(scope), record(true));
+            ValidBlock::validate_anonymous_ballot_budget(&proposal, &overlay)
+        };
+        let decided = |result: Result<(), BlockValidationError>| {
+            assert!(
+                matches!(result, Err(BlockValidationError::ExecutionContextInvalid(message))
+                if message == "the parent already decided this application ballot")
+            );
+        };
+        decided(check(record(true)));
+        if parent_ms == 1_900_000 {
+            decided(check(record(false)));
+            continue;
+        }
+        check(vec![0xff]).expect("execution owns a local failure to read the record");
+        check(record(false)).expect("a proposal may cross either deadline");
+
+        // The published ballot fixture has a fixed NetworkId. Execute the very
+        // same proposal against its proof-bound component State, using the same
+        // committed row as above. A component has no native time anchor.
+        let mut world = World::new();
+        let marker =
+            crate::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+                .unwrap();
+        let foundation = crate::runtime::release_catalog()
+            .unwrap()
+            .global_foundation(marker.id())
+            .unwrap();
+        crate::runtime::ironwood::install_selection_for_test(
+            &mut world,
+            &foundation.selection,
+            foundation.definitions.clone(),
+        );
+        let mut parent = world.block();
+        parent
+            .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
+                SumeragiRootScope::Global,
+            ))
+            .unwrap();
+        parent
+            .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+                "application_poll_stamp_v1".parse().unwrap(),
+                Json::new(22_u8),
+            )))
+            .unwrap();
+        parent
+            .smart_contract_state
+            .insert(scope_key(scope), record(false));
+        parent.commit();
+        let component = State::new_with_chain_and_network_id_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            ChainId::from("application-budget"),
+            decoded.network_id,
+        );
+        let (_clock, time) = TimeSource::new_mock(Duration::from_millis(parent_ms.max(1_700_000)));
+        let queue = Arc::new(Queue::test(Default::default(), &time));
+        queue
+            .push(
+                AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
+                    TransactionEntrypoint::AnonymousBallot(frame.clone()),
+                )),
+                component.view(),
+            )
+            .unwrap();
+        let offered = || {
+            queue
+                .bounded_pending_inputs(&component.view(), NonZeroUsize::new(8).unwrap())
+                .unwrap()
+                .len()
+        };
+        assert_eq!(offered(), 1);
+
+        let mut overlay = component.block(proposal.header());
+        assert!(overlay.native_execution_tip().is_none());
+        ValidBlock::validate_anonymous_ballot_budget(&proposal, &overlay).unwrap();
+        let mut tx = overlay.try_transaction().unwrap();
+        let outcome = execute_ballot_input(&mut tx, &frame, 0, false).unwrap();
+        if parent_ms < 1_700_000 {
+            assert_eq!(outcome, Outcome::Accepted);
+            tx.apply();
+            overlay.commit_world_overlay_for_testing().unwrap();
+            assert_eq!(
+                offered(),
+                0,
+                "the committed nullifier suppresses a stale queue entry"
+            );
+            let next = component.block(BlockHeader::new(
+                (chain.height() + 2).try_into().unwrap(),
+                None,
+                None,
+                1_700_003,
+                0,
+            ));
+            decided(ValidBlock::validate_anonymous_ballot_budget(
+                &proposal, &next,
+            ));
+        } else {
+            assert_eq!(outcome, Outcome::Rejected(Reject::OutsideCastingWindow));
+        }
+    }
+}

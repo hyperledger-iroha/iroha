@@ -193,6 +193,8 @@ def Base.creation (b : Base) : World AccountCreation.State :=
 def Base.removal (b : Base) : World AccountRemoval.State :=
   let state := { Iroha.Isi.Witness.Registry.emptyRemoval with
     context := b.nft.fam.ctx, voted := ⟨some [], 0, ⟨250⟩⟩, kagemushaKey := fun a => some a.id
+    -- The Rust fixture has readable, empty economic duty and nominee indexes.
+    economic := Iroha.Isi.Account.EconomicRetention.vacant
     dir := {Iroha.Isi.Witness.Registry.emptyRemoval.dir with accounts := b.nft.ledger.account}
     references := {Iroha.Isi.Witness.Registry.emptyRemoval.references with
       monetary := ⟨"header", none, feeCut, feeCut⟩}

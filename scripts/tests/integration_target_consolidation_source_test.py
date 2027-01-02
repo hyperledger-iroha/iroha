@@ -232,18 +232,6 @@ WAVE_TWO_TARGETS = (
     ),
     WaveTwoTarget(
         package="crates/iroha_zkp_halo2",
-        target="vega_engine_reachability",
-        root="vega_engine_reachability.rs",
-        modules=(
-            (
-                "vega_microsoft_cross_conformance",
-                "vega_microsoft_cross_conformance.rs",
-            ),
-        ),
-        required_features=("full",),
-    ),
-    WaveTwoTarget(
-        package="crates/iroha_zkp_halo2",
         target="ipa_minimum_dimension",
         root="ipa_minimum_dimension.rs",
         modules=(),
@@ -305,8 +293,6 @@ WAVE_TWO_SOURCE_PATHS = (
     'crates/iroha_primitives/tests/json_retained_allocation.rs',
     'crates/iroha_primitives/tests/numeric_retained_allocation.rs',
     'crates/iroha_primitives/tests/ui.rs',
-    'crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs',
-    'crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs',
     'crates/soranet_pq/tests/kat_vectors.rs',
     'crates/soranet_pq/tests/pq_kat.rs',
     'crates/sorafs_node/tests/cli.rs',

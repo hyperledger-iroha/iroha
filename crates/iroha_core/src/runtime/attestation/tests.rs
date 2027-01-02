@@ -12,6 +12,32 @@ use iroha_data_model::{
 use super::*;
 use crate::runtime::change_set::{check_attestation, successor, test_support};
 
+#[test]
+fn migration_refusals_identify_the_committed_status_and_only_its_own_height() {
+    use MigrationStatusV1::*;
+    let migration = DefinitionId([0xab; 32]);
+    let hex = "ab".repeat(32);
+    assert_eq!(
+        NodeAttestationError::MigrationPredecessorMismatch(migration).to_string(),
+        format!("migration_predecessor_mismatch migration={hex}")
+    );
+    for (status, expected) in [
+        (None, "Absent height=-"),
+        (Some(Running), "Running height=-"),
+        (Some(Complete(98)), "Complete height=98"),
+        (Some(CutOver(122)), "CutOver height=122"),
+        (Some(Drained(123)), "Drained height=123"),
+        (Some(Faulted(99)), "Faulted height=99"),
+        (Some(StaleWrite(125)), "StaleWrite height=125"),
+        (Some(Replaced(126)), "Replaced height=126"),
+    ] {
+        assert_eq!(
+            migration_not_ready(migration, status).to_string(),
+            format!("migration_not_ready migration={hex} status={expected}")
+        );
+    }
+}
+
 fn network() -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x11; 32])))
 }
@@ -437,6 +463,31 @@ fn observation_and_signing_require_capacity_for_the_projected_result_profile() {
             Err(ReleaseSupportError::OutputSupport(reason))
                 if reason == "execution output envelope has invalid terminal ceilings"
         ));
+    }
+}
+
+#[test]
+fn a_node_refuses_to_attest_a_submitted_change_that_misuses_the_vault_deposit_query() {
+    use crate::runtime::vault_deposit_query as query;
+
+    let pairs = validators();
+    let committee = keys(&pairs);
+    for (root, change, allowed) in query::submitted_changes_for_testing(network(), 150) {
+        let id = change.id().expect("change-set identity");
+        let state = state_with(&change, &committee, ChangeSetStatusV1::Scheduled);
+        query::install_root_for_testing(&state.world, &root);
+        let world = state.world_view();
+        let signed = sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]);
+        if allowed {
+            signed.expect("this release implements the query");
+            continue;
+        }
+        let error = signed.expect_err("a node must not support this change");
+        let ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)) = error
+        else {
+            panic!("{error:?}");
+        };
+        assert!(reason.contains("signed vault deposit"), "{reason}");
     }
 }
 

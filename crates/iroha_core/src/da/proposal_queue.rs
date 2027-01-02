@@ -26,7 +26,6 @@ const JOURNAL: &str = "da-proposal-candidates.norito";
 const MAX_PENDING: usize = 128;
 const MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_RELAY_BYTES: usize = MAX_BYTES;
-pub(crate) const MAX_RELAY_FRAME: usize = MAX_RELAY_BYTES + 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::da::proposal_queue::Candidate")]

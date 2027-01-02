@@ -1,4 +1,5 @@
 import Iroha.Isi.Registry.MetadataCommon
+import Iroha.Isi.Registry.TriggerPolicy
 
 /-! Metadata of baseline and C10 triggers. On the baseline path the ID directory chooses the
 typed store. C10 lookup has precedence. The transaction execution marker, active indexes and
@@ -36,6 +37,8 @@ structure Proposal where
 
 structure State where
   ctx : Context
+  /-- The committed list of accounts that may register triggers. -/
+  registrars : TriggerPolicy.Registrars
   /-- Governance proposals in storage iteration order. -/
   proposals : List Proposal
   ids : Nat → Option Kind
@@ -97,10 +100,18 @@ def changed (row : Action) (k : String) (v : Option String) : Action :=
 def reenabled (s : State) (id : Nat) (k : String) (v : Option String) : Bool :=
   (target s id).any fun (e,r) => e == .data && !active s r && active s (changed r k v)
 
+/-- Writing a value asks the committed list about the submitting account. So does removing the enabled
+flag, because a missing flag means enabled. Removing any other key stays open. -/
+def listGuards (s : State) (a : AccountId) (k : String) (v : Option String) : Guards :=
+  if v.isSome || k == "__enabled" then
+    [(TriggerPolicy.admitted s.registrars (s.ctx.height == 1) false a, .unauthorized)]
+  else []
+
 def guards (w : World State) (a : AccountId) (id : Nat) (k : String) (v : Option String) : Guards :=
   let r := target w.fam id
   admission w a id ++
-    [(!pinned w.fam id, .policy), (!reserved k, .policy), (k != "native_progress_attempts", .policy)] ++
+    [(!pinned w.fam id, .policy)] ++ listGuards w.fam a k v ++
+    [(!reserved k, .policy), (k != "native_progress_attempts", .policy)] ++
     (match v with | some x => [(w.fam.ctx.fits x, .policy)] | none => []) ++
     [(r.isSome, .notFound)] ++
     (if v.isNone then [((r.bind (fun x => x.2.metadata k)).isSome, .notFound)] else []) ++
@@ -149,6 +160,82 @@ theorem authority (a id k v) {w w' : World State} (h : (exec a id k v).run w = .
   exact Or.inr (Or.inr ⟨g (w.ledger.account a, .notFound) (by simp [admission, hg, ho]),
     g (w.authz.holds a (token id), .unauthorized) (by simp [admission, hg, ho])⟩)
 
+/-- After block 1 a written value, and the removal of the enabled flag, come from an account that the
+committed list lets through. -/
+theorem written_admitted (a id k v) {w w' : World State} (writes : v.isSome ∨ k = "__enabled")
+    (h : (exec a id k v).run w = .ok ((),w')) :
+    w.fam.ctx.height = 1 ∨ w.fam.registrars = .absent ∨ ∃ l, w.fam.registrars = .listed l ∧ a ∈ l := by
+  have hp := ((ok_iff _ _ _ _ _ _).1 h).1
+    (TriggerPolicy.admitted w.fam.registrars (w.fam.ctx.height == 1) false a, .unauthorized)
+    (by simp [guards, listGuards, writes])
+  simpa [TriggerPolicy.admitted_iff] using hp
+
+/-- A change rewrites the metadata of its own target. Every other trigger stays as it was. -/
+theorem target_after (s : State) (id k v q) : target (after s id k v) q =
+    if q = id then (target s id).map (fun x => (x.1, changed x.2 k v)) else target s q := by
+  have other (e : Kind) (x : Option Action) (e' : Kind) (ne : q ≠ id) :
+      put s.rows e (put (s.rows e) id x) e' q = s.rows e' q := by
+    unfold put; split
+    · rename_i same; subst same; simp [ne]
+    · rfl
+  cases hc : s.c10 id with
+  | some c =>
+    by_cases eq : q = id
+    · subst eq; simp only [after, hc]; split <;> simp only [target, hc, put, if_true] <;> rfl
+    · simp only [after, hc]; split <;> simp only [target, put, eq, if_false]
+  | none =>
+    cases hi : s.ids id with
+    | none =>
+      by_cases eq : q = id
+      · subst eq; simp only [after, hc, hi]; split <;> simp only [target, hc, hi, if_true] <;> rfl
+      · simp only [after, hc, hi]; split <;> simp only [target]
+    | some e =>
+      cases hr : s.rows e id with
+      | none =>
+        by_cases eq : q = id
+        · subst eq; simp only [after, hc, hi, hr]; split <;> simp only [target, hc, hi, if_true] <;>
+            simp only [Option.bind, hr] <;> rfl
+        · simp only [after, hc, hi, hr]; split <;> simp only [target]
+      | some r =>
+        by_cases eq : q = id
+        · subst eq; simp only [after, hc, hi, hr]; split <;> simp only [target, hc, hi, if_true] <;>
+            simp only [Option.bind, put, if_true, hr] <;> rfl
+        · simp only [after, hc, hi, hr]; split <;> simp only [target, other _ _ _ eq]
+
+/-- What a metadata change leaves alone: which triggers exist, their owners and their repeats. -/
+def outline (s : State) (id : Nat) : Option (Kind × AccountId × Option UInt32) :=
+  (target s id).map fun x => (x.1, x.2.owner, x.2.repeats)
+
+theorem outline_kept (a id k v) {w w' : World State} (h : (exec a id k v).run w = .ok ((),w')) (q : Nat) :
+    outline w'.fam q = outline w.fam q := by
+  obtain ⟨_, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
+  simp only [outline, target_after]
+  split
+  · rename_i same; subst same; cases target w.fam q <;> rfl
+  · rfl
+
+/-- Whether a stored trigger can run. -/
+def running (s : State) (id : Nat) : Bool := (target s id).any fun x => active s x.2
+
+/-- Removing any key but the enabled flag neither wakes nor stops a trigger. -/
+theorem running_kept (a id k) (other : k ≠ "__enabled") {w w' : World State}
+    (h : (exec a id k none).run w = .ok ((),w')) (q : Nat) : running w'.fam q = running w.fam q := by
+  obtain ⟨_, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
+  have codec (r : Action) : active (after w.fam id k none) r = active w.fam r := by
+    have b : (after w.fam id k none).decodeBool = w.fam.decodeBool := by
+      unfold after; dsimp only; repeat' split
+      all_goals rfl
+    have n : (after w.fam id k none).decodeU64 = w.fam.decodeU64 := by
+      unfold after; dsimp only; repeat' split
+      all_goals rfl
+    simp only [active, enabled, b, n]
+  have flag (r : Action) : active w.fam (changed r k none) = active w.fam r := by
+    simp [active, enabled, changed, put, other.symm]
+  simp only [running, codec, target_after]
+  split
+  · rename_i same; subst same; cases target w.fam q <;> simp [flag]
+  · rfl
+
 theorem generation_after (s : State) (id k v) :
     (after s id k v).generation = if reenabled s id k v then s.generation + 1 else s.generation := by
   unfold after
@@ -183,6 +270,9 @@ theorem characterization (a id k val) (w w' : World State) :
 theorem effect (a id k val) : (run a id k val).Within Effects.tables := within _ _ _ _
 theorem authorized (a id k val) {w w' : World State} (h : (run a id k val).run w = .ok ((),w')) :
     Authorized w a id := authority _ _ _ _ h
+theorem admitted (a id k val) {w w' : World State} (h : (run a id k val).run w = .ok ((),w')) :
+    w.fam.ctx.height = 1 ∨ w.fam.registrars = .absent ∨ ∃ l, w.fam.registrars = .listed l ∧ a ∈ l :=
+  written_admitted _ _ _ _ (Or.inl rfl) h
 theorem generation (a id k val) {w w' : World State} (h : (run a id k val).run w = .ok ((),w')) :
     w.fam.generation.toNat ≤ w'.fam.generation.toNat := generation_monotone _ _ _ _ h
 isi "iroha.set_key_value" / "Trigger" where
@@ -201,11 +291,13 @@ isi "iroha.set_key_value" / "Trigger" where
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn advance_registration_generation(",
     "crates/iroha_core/src/state/c10_trigger_runtime.rs::pub(crate) fn update_c10_trigger<R>(",
     "crates/iroha_core/src/state/c10_execution.rs::pub(crate) fn mark_c10_execution(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(super) fn ensure_admitted(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/smartcontracts/limits.rs::pub fn enforce_json_size("]
   model := run
   characterization := [characterization]
   effects := [effect]
-  authority := [authorized]
+  authority := [authorized, admitted]
   invariant := [generation]
 end Set
 
@@ -218,6 +310,17 @@ theorem characterization (a id k) (w w' : World State) :
 theorem effect (a id k) : (run a id k).Within Effects.tables := within _ _ _ _
 theorem authorized (a id k) {w w' : World State} (h : (run a id k).run w = .ok ((),w')) :
     Authorized w a id := authority _ _ _ _ h
+/-- Removing the enabled flag can wake a disabled trigger, so the list is asked. -/
+theorem admitted (a id) {w w' : World State} (h : (run a id "__enabled").run w = .ok ((),w')) :
+    w.fam.ctx.height = 1 ∨ w.fam.registrars = .absent ∨ ∃ l, w.fam.registrars = .listed l ∧ a ∈ l :=
+  written_admitted _ _ _ _ (Or.inr rfl) h
+/-- The open removals, of every other key, neither wake nor stop a trigger. -/
+theorem open_removal (a id k) (other : k ≠ "__enabled") {w w' : World State}
+    (h : (run a id k).run w = .ok ((),w')) (q : Nat) : running w'.fam q = running w.fam q :=
+  running_kept _ _ _ other h q
+/-- A removal neither adds a trigger nor gives one more repeats. -/
+theorem outline (a id k) {w w' : World State} (h : (run a id k).run w = .ok ((),w')) (q : Nat) :
+    Trigger.outline w'.fam q = Trigger.outline w.fam q := outline_kept _ _ _ _ h q
 theorem generation (a id k) {w w' : World State} (h : (run a id k).run w = .ok ((),w')) :
     w.fam.generation.toNat ≤ w'.fam.generation.toNat := generation_monotone _ _ _ _ h
 isi "iroha.remove_key_value" / "Trigger" where
@@ -235,12 +338,14 @@ isi "iroha.remove_key_value" / "Trigger" where
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn set_active_id_by_event_type(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn advance_registration_generation(",
     "crates/iroha_core/src/state/c10_trigger_runtime.rs::pub(crate) fn update_c10_trigger<R>(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(super) fn ensure_admitted(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/state/c10_execution.rs::pub(crate) fn mark_c10_execution("]
   model := run
   characterization := [characterization]
   effects := [effect]
-  authority := [authorized]
-  invariant := [generation]
+  authority := [authorized, admitted]
+  invariant := [generation, outline, open_removal]
 end Remove
 
 end Iroha.Isi.Registry.Metadata.Trigger

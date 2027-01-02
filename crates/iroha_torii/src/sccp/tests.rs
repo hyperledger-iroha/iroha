@@ -739,7 +739,7 @@ async fn capabilities_list_paths_profiles_and_limits() {
         &state.view(),
         &budget,
         read::native::SccpNativeReadControl {
-            deadline: std::time::Instant::now() + crate::test_utils::HANG_LIMIT,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
             stop: &stop,
         },
         iroha_torii_shared::route_catalog::sccp::ROUTES
@@ -750,16 +750,14 @@ async fn capabilities_list_paths_profiles_and_limits() {
     let capabilities: SccpCapabilitiesV1 =
         decode(respond(Some(&norito_accept()), offered.data())).await;
     assert_eq!(capabilities.limits, SccpReadLimitsV1::v1());
-    assert_eq!(
-        capabilities.profiles.len(),
-        iroha_sccp::light_client::profile::SCCP_LC_PROFILE_NETWORKS_V1.len()
-    );
-    assert!(
-        capabilities
-            .profiles
-            .iter()
-            .any(|p| p.network == SccpNetworkV1::TonTestnet)
-    );
+    assert_eq!(capabilities.profiles.len(), 6);
+    for network in [
+        SccpNetworkV1::TonTestnet,
+        SccpNetworkV1::SolanaTestnet,
+        SccpNetworkV1::EthereumSepolia,
+    ] {
+        assert!(capabilities.profiles.iter().any(|p| p.network == network));
+    }
     for route in iroha_torii_shared::route_catalog::sccp::ROUTES {
         assert!(
             capabilities
@@ -839,9 +837,15 @@ async fn numeric_query_values_reach_the_handlers_as_text() {
     );
 }
 
-#[tokio::test]
-async fn committee_routes_report_current_records_and_reject_zero_or_absent_generation() {
-    use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+/// A signed NPoS genesis that registers `validators` and initializes SCCP with them, and its
+/// staking policy.
+pub(super) fn native_genesis(
+    validators: &[iroha_model_base::peer::PeerId],
+) -> (
+    iroha_core::sumeragi::test_chain::TestChainConfig,
+    iroha_data_model::block::consensus::PublicLaneStakingPolicy,
+) {
+    use iroha_core::sumeragi::test_chain::TestChainConfig;
     use iroha_data_model::{
         Registrable,
         account::Account,
@@ -855,18 +859,6 @@ async fn committee_routes_report_current_records_and_reject_zero_or_absent_gener
         },
         sccp::params::SccpParametersV1,
     };
-    use iroha_sccp::api::SccpGenerationV1;
-    let state = blank_state();
-    assert_eq!(
-        committee_response(&state.view(), None, None).status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        committee_response(&state.view(), Some(0), None).status(),
-        StatusCode::BAD_REQUEST
-    );
-    // Core owns generation admission: obtain the retained record by executing the
-    // public initializer against its original signed NPoS genesis context.
     let parameters = SccpParametersV1::taira_default();
     let mut config = TestChainConfig::new(World::new(), 1_000);
     config.consensus_mode = SumeragiConsensusMode::Npos;
@@ -907,10 +899,9 @@ async fn committee_routes_report_current_records_and_reject_zero_or_absent_gener
     let definition: AssetDefinitionId = staking.stake_asset_id.clone();
     let escrow = staking.stake_escrow_account_id.clone();
     let amount = iroha_crypto::numeric::Quantity::from(1_000_u32);
-    let validators = iroha_core::sumeragi::test_chain::fixture_validators();
     let accounts = validators
         .iter()
-        .map(|(peer, _)| AccountId::new(peer.public_key().clone()))
+        .map(|peer| AccountId::new(peer.public_key().clone()))
         .collect::<Vec<_>>();
     config.world = World::with_assets(
         [
@@ -937,7 +928,7 @@ async fn committee_routes_report_current_records_and_reject_zero_or_absent_gener
         }),
         [],
     );
-    for ((peer, _), validator) in validators.iter().zip(accounts) {
+    for (peer, validator) in validators.iter().zip(accounts) {
         let source = AssetId::new(definition.clone(), validator.clone());
         config.genesis_instructions.push(
             RegisterPublicLaneValidator {
@@ -963,6 +954,31 @@ async fn committee_routes_report_current_records_and_reject_zero_or_absent_gener
         }
         .into(),
     );
+    (config, staking)
+}
+
+#[tokio::test]
+async fn committee_routes_report_current_records_and_reject_zero_or_absent_generation() {
+    use iroha_core::sumeragi::test_chain::{CertifiedTestChain, fixture_validators};
+    use iroha_data_model::sccp::params::SccpParametersV1;
+    use iroha_sccp::api::SccpGenerationV1;
+    let state = blank_state();
+    assert_eq!(
+        committee_response(&state.view(), None, None).status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        committee_response(&state.view(), Some(0), None).status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Core owns generation admission: obtain the retained record by executing the
+    // public initializer against its original signed NPoS genesis context.
+    let peers = fixture_validators()
+        .into_iter()
+        .map(|(peer, _)| peer)
+        .collect::<Vec<_>>();
+    let parameters = SccpParametersV1::taira_default();
+    let (config, staking) = native_genesis(&peers);
     let chain = CertifiedTestChain::start(config).expect("initialize genuine SCCP genesis");
     let state = chain.state();
     assert_eq!(
@@ -1015,7 +1031,7 @@ async fn committee_routes_report_current_records_and_reject_zero_or_absent_gener
         &stx,
         &iroha_allocation::AllocationBudget::new(32_768),
         iroha_core::smartcontracts::isi::sccp::read::native::SccpNativeReadControl {
-            deadline: std::time::Instant::now() + crate::test_utils::HANG_LIMIT,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
             stop: &std::sync::atomic::AtomicBool::new(false),
         },
         std::iter::empty(),

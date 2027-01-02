@@ -87,6 +87,19 @@ impl Book {
         Ok(())
     }
 
+    /// Project the already validated fills at the seal transition. No producer,
+    /// receipt, individual award or explanation enters the origination index.
+    pub(super) fn clearing_outcomes(&self, height: u64) -> Result<reads::ClearingOutcomesV1> {
+        let seal = self.clearing.as_ref().ok_or(R::Evidence)?;
+        let positive = seal.fills.values().filter(|&&fill| fill > 0).count();
+        Ok(reads::ClearingOutcomesV1 {
+            sealed_at: height,
+            expires_at: seal.batch.policy.expires_at,
+            zero_fill: u64::try_from(seal.fills.len() - positive).map_err(|_| R::Overflow)?,
+            positive: u64::try_from(positive).map_err(|_| R::Overflow)?,
+        })
+    }
+
     /// A positive award must still be fileable. Check only the bounded,
     /// already allocated batch. Excluded rows make no claim on a receipt.
     pub(super) fn check_seal_availability(
@@ -107,6 +120,26 @@ impl Book {
             }
         }
         Ok(())
+    }
+
+    // Capture the certified purpose at reservation. A later seal can replace
+    // this book's batch while older orders are still being serviced.
+    pub(super) fn requires_commissioning(&self, c: &CommitmentV1) -> Result<bool> {
+        if self.terms.rules.priority == confirmed_order_priority() {
+            return Ok(false);
+        }
+        let batch = &self.clearing.as_ref().ok_or(R::Pending)?.batch;
+        if batch.mandate != c.mandate || c.mandate != self.terms.id()? {
+            return Err(R::Stale);
+        }
+        let producer = digest(&c.producer)?;
+        let row = batch
+            .applications
+            .iter()
+            .filter(|row| row.order == c.order)
+            .find(|row| row.receipt == c.title && row.producer == producer)
+            .ok_or(R::Evidence)?;
+        Ok(row.priority == guidance::PriorityV1::Plant)
     }
 
     /// Only a verified reimbursement can pay a producer for an invoice already
@@ -151,6 +184,9 @@ impl Book {
             || c.junior()? != 0
         {
             return Err(R::Evidence);
+        }
+        if application.priority == guidance::PriorityV1::Plant && !c.has_commissioning_window() {
+            return Err(R::InvalidTerms);
         }
         let fill = seal.fills.get(&c.order).copied().ok_or(R::Evidence)?;
         let required =

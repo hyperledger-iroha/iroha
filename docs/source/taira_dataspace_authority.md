@@ -21,7 +21,7 @@ remains held through replay and export.
 No account private key, validator configuration, binary, or credentials are exported.
 
 After a preserved-state runtime update, status additionally uses
-`--verification-runtime-update /private/runtime/taira-public-reset/update-<id>`.
+`--verification-runtime-update /data/taira-kusd/private/runtime/taira-public-reset/update-<id>`.
 By default the verifier must be the actual compiled candidate CLI. A separately
 admitted newer verifier may instead select the target using the paired
 `--verification-source-commit <commit>` and `--verification-source-version <version>`

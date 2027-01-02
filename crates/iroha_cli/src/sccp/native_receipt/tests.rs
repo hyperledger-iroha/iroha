@@ -193,8 +193,28 @@ fn raw_expiry_missing_height_and_foreign_status_never_retire_work() {
                 .is_none()
         );
     }
+    // Only an execution above the cut asks for a newer cut.
+    let cut = original.height();
+    for (height, kind, above) in [
+        (Some(cut + 1), "Applied", true),
+        (Some(cut + 1), "Rejected", true),
+        (Some(cut + 1), "Committed", false),
+        (Some(cut + 1), "Expired", false),
+        (Some(cut), "Applied", false),
+        (Some(0), "Applied", false),
+        (None, "Applied", false),
+    ] {
+        let mut reported = status(&tx, proof.height(), kind);
+        reported.status.block_height = height;
+        assert_eq!(
+            above_cut(cut, &tx, &reported).unwrap(),
+            height.filter(|_| above).and_then(NonZeroU64::new),
+            "{height:?} {kind}"
+        );
+    }
     let mut candidate = status(&tx, proof.height(), "Applied");
     candidate.scope = "local".into();
+    assert!(above_cut(1, &tx, &candidate).is_err());
     assert!(candidate_height(original.height(), &tx, &candidate).is_err());
     candidate.scope = "global".into();
     candidate.hash = Hash::new(b"another original transaction").to_string();
@@ -272,7 +292,7 @@ fn observe_leaves_a_transport_reported_expiry_pending() {
     let outcome = observe(&client, &original, &tx, false);
     server.join().unwrap();
     assert!(
-        outcome.unwrap().is_none(),
+        outcome.unwrap() == Observation::Unknown,
         "an HTTP expiry response is not native execution authority"
     );
 }

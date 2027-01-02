@@ -263,7 +263,7 @@ pub(crate) fn anonymous_ballot_outside_its_owner() -> ExecutionDeferred {
 }
 
 /// Whether the root of `world` admits signerless ballot inputs: its selection installs the
-/// definition family that owns the entrypoint
+/// Parliament or application family that owns the entrypoint
 /// (`specs/parliament_private_ballot_design.md` §12.3 "Inactive means absent"). A selection
 /// this release cannot resolve installs nothing.
 ///
@@ -272,7 +272,7 @@ pub(crate) fn anonymous_ballot_outside_its_owner() -> ExecutionDeferred {
 pub(crate) fn anonymous_ballot_entrypoint_installed(
     world: &(impl crate::state::WorldReadOnly + ?Sized),
 ) -> bool {
-    crate::runtime::parliament_anonymous_installed(world.runtime_selection()).unwrap_or(false)
+    crate::runtime::anonymous_ballots_installed(world.runtime_selection()).unwrap_or(false)
 }
 
 /// The local deferral an encode refusal stands for: a refused allocation, or the caller's

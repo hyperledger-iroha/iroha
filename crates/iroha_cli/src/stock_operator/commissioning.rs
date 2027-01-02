@@ -1,6 +1,8 @@
 //! One-time private custody and independently authenticated deployment pins.
 use super::*;
-use iroha_core::runtime::keyed_state::{StockFounding, genesis_recipe_with};
+use iroha_core::runtime::keyed_state::{
+    StockFounding, genesis_recipe_with, taira_stock_genesis_recipe,
+};
 use iroha_data_model::{
     account::AccountId,
     parameter::CustomParameters,
@@ -29,6 +31,44 @@ pub(super) struct Custody {
     pub key: KeyPair,
     pub output: PrivateDirectory,
     pub records: PrivateDirectory,
+}
+
+/// Verify the original fees without silently normalizing any of the four rates.
+pub(crate) fn check_taira_fees(path: &Path) -> Result<()> {
+    use iroha_data_model::{
+        account::address::ChainDiscriminantGuard,
+        block::consensus::RootFeePolicy,
+        nexus::{check_stock_race_tariff, max_race_fee, max_replay_fee, stock_race_tariff},
+    };
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(1_048_577)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1_048_576, "oversized custom parameters");
+    // Both offline entry points run before client configuration. Decode the
+    // original sink, vault and exemption addresses in the Taira namespace.
+    let _chain = ChainDiscriminantGuard::enter(iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT);
+    let custom: CustomParameters = norito::json::from_slice(&bytes)?;
+    let original = custom
+        .get(&RootFeePolicy::parameter_id())
+        .ok_or_else(|| eyre!("missing root_fees_v1"))?;
+    let policy = RootFeePolicy::from_custom_parameter(original)?;
+    ensure!(
+        policy.base_fee.is_zero() && policy.per_byte_fee.is_zero(),
+        "Taira Cars needs zero base and byte fees"
+    );
+    ensure!(
+        stock_race_tariff(policy.clone())? == policy,
+        "unexpected instruction or gas rate"
+    );
+    check_stock_race_tariff(&policy)?;
+    println!(
+        "max_replay_fee={} max_ordinary_race_fee={}",
+        max_replay_fee(&policy)?,
+        max_race_fee(&policy)?
+    );
+    Ok(())
 }
 
 fn require_ml(key: &PublicKey) -> Result<()> {
@@ -93,11 +133,18 @@ pub(super) fn export(home: &Path) -> Result<()> {
     immutable(&custody.output, "enrollment.norito", &enrollment)
 }
 
-#[derive(Args)]
-pub(super) struct GenesisPlan {
+#[derive(Args, Clone, Debug)]
+pub(crate) struct GenesisPlan {
     /// Add the PQ beacon entry to genesis-custom.json for a new Global ML-DSA NPoS root.
     #[arg(long)]
     pq_beacon: bool,
+    /// Plan from the Taira Cars foundation. The Taira generator must include the signed
+    /// foundation and runtime notice before this recipe. Requires the full Stock plan.
+    #[arg(long, requires_all = [
+        "pq_beacon", "stock_heights", "stock_qualifications",
+        "stock_retire_height", "stock_retire_qualification"
+    ])]
+    taira_foundation: bool,
     /// Height proposed for the adoption kernel. Allow time for notice and support.
     #[arg(long)]
     kernel_height: u64,
@@ -114,15 +161,30 @@ pub(super) struct GenesisPlan {
     /// session migration and its cutover, in that order and after the keyed cutover.
     #[arg(long, num_args = 3, value_names = ["LIFECYCLE", "START", "CUTOVER"], requires = "stock_qualifications")]
     stock_heights: Option<Vec<u64>>,
-    /// Three further distinct qualification digests, one per Stock step, 64 lowercase hex digits.
+    /// Three distinct qualification digests for lifecycle, start and cutover, 64 lowercase hex digits.
     #[arg(long, num_args = 3, value_parser = parse_digest, value_names = ["LIFECYCLE", "START", "CUTOVER"], requires = "stock_heights")]
     stock_qualifications: Option<Vec<[u8; 32]>>,
+    /// Taira only. Retire the drained session table at least two blocks after Stock cutover.
+    #[arg(long, requires = "taira_foundation")]
+    stock_retire_height: Option<u64>,
+    /// Taira only. Distinct session retirement qualification digest, 64 lowercase hex digits.
+    #[arg(long, requires = "taira_foundation", value_parser = parse_digest)]
+    stock_retire_qualification: Option<[u8; 32]>,
     /// Owner-only destination for genesis-custom.json, parameter.norito and schema.hex.
     #[arg(long)]
     output: PathBuf,
 }
 
 impl GenesisPlan {
+    /// Taira's installer must never accidentally emit a baseline-only draft.
+    pub(crate) fn create_taira(&self) -> Result<()> {
+        ensure!(
+            self.taira_foundation && self.pq_beacon,
+            "taira race-plan requires --taira-foundation --pq-beacon and all six steps"
+        );
+        self.clone().create()
+    }
+
     pub(super) fn create(self) -> Result<()> {
         let stock = match (self.stock_heights, self.stock_qualifications) {
             (Some(heights), Some(qualifications)) => Some(StockFounding {
@@ -140,11 +202,31 @@ impl GenesisPlan {
                 ));
             }
         };
-        let (parameter, schema) = genesis_recipe_with(
-            [self.kernel_height, self.cutover_height],
-            [self.kernel_qualification, self.cutover_qualification],
-            stock,
-        )
+        let heights = [self.kernel_height, self.cutover_height];
+        let qualifications = [self.kernel_qualification, self.cutover_qualification];
+        let (parameter, schema) = if self.taira_foundation {
+            ensure!(self.pq_beacon, "Taira requires the PQ beacon");
+            let stock = stock.ok_or_else(|| eyre!("Taira requires all six Stock steps"))?;
+            let (retire_height, retire_qualification) = self
+                .stock_retire_height
+                .zip(self.stock_retire_qualification)
+                .ok_or_else(|| {
+                    eyre!("Taira requires a Stock retirement height and qualification")
+                })?;
+            taira_stock_genesis_recipe(
+                heights,
+                qualifications,
+                stock,
+                retire_height,
+                retire_qualification,
+            )
+        } else {
+            ensure!(
+                self.stock_retire_height.is_none() && self.stock_retire_qualification.is_none(),
+                "Stock retirement in genesis requires --taira-foundation"
+            );
+            genesis_recipe_with(heights, qualifications, stock)
+        }
         .map_err(|reason| eyre!("invalid keyed State genesis plan: {reason}"))?;
         let bytes = norito::encode_canonical(&parameter)?;
         let mut custom = CustomParameters::new();

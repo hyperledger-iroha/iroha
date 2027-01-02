@@ -26,12 +26,15 @@ use iroha_sccp::{
 };
 
 const MAX_HANDOFF_JSON: usize = 64 * 1024;
+/// Kind byte of a rotation that a Solana bridge recorded.
+const SOLANA_ROTATION_EVENT: u8 = 4;
 
 #[derive(Debug, clap::Args)]
 struct Route {
     #[command(flatten)]
-    origin: origin::OriginArgs,
-    /// Destination network (ethereum-mainnet, bsc-mainnet, ton-mainnet or ton-testnet).
+    origin: origin::CurrentOriginArgs,
+    /// Destination network (ethereum-mainnet, bsc-mainnet, ton-mainnet, ton-testnet,
+    /// ton-testnet-kusd, solana-testnet or ethereum-sepolia).
     #[arg(long, value_parser = parse_network)]
     network: SccpNetworkV1,
     /// Exact registered destination revision.
@@ -45,7 +48,8 @@ pub struct ProveRotationArgs {
     #[command(flatten)]
     route: Route,
     /// Canonical binary Norito SccpSourceProofV1 frame. Select Rotation on EVM or
-    /// the rotated external message on TON immediately after the installing checkpoint.
+    /// the rotated external message on TON immediately after the installing checkpoint. On
+    /// Solana, prove the witness of the rotation event.
     #[arg(long)]
     proof: PathBuf,
     /// Norito JSON SccpRotationV1 with the native certificate and successor keys.
@@ -141,8 +145,16 @@ fn funding_quote(
 impl Run for FundArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         taira_units(&self.amount)?;
+        self.route
+            .origin
+            .with_cut(context, |context, cut| self.prepare(context, cut))
+    }
+}
+
+impl FundArgs {
+    fn prepare<C: RunContext>(&self, context: &mut C, cut: &origin::OriginArgs) -> Result<()> {
         let client = blocking(context)?;
-        let original = origin::authenticate_origin(context, &client, &self.route.origin)?;
+        let original = origin::authenticate_origin(context, &client, cut)?;
         let (revision, row) = self.route.read(&client, &original)?;
         let risk = original.verify_risk(self.route.network, self.route.revision, row.risk)?;
         let window = row
@@ -160,7 +172,7 @@ impl Run for FundArgs {
             &window,
             refunds,
             risk.pending_inbound_amount,
-            self.amount,
+            self.amount.clone(),
         )?;
         original.require_current_cut(&client)?;
         print_unsigned(context, instruction)
@@ -177,7 +189,7 @@ fn read_rotation_proof(
     let proof = SccpSourceProofV1::from_frame(&bytes)?;
     proof.expect_network(network.source_chain())?;
     let (event, checkpoint) = match &proof {
-        SccpSourceProofV1::Ethereum(p) => (
+        SccpSourceProofV1::Ethereum(p) | SccpSourceProofV1::EthereumSepolia(p) => (
             Some(&p.event),
             match &p.anchor {
                 EthereumProofAnchorV1::StoredCheckpoint(row) => Some(row.source_height),
@@ -198,8 +210,14 @@ fn read_rotation_proof(
             );
             (None, None)
         }
-        // The signed record is the checkpoint itself: no log or stored row precedes it.
-        SccpSourceProofV1::Solana(_) => (None, None),
+        // The event names its checkpoint, and the block proof brings its own certificate.
+        SccpSourceProofV1::SolanaTestnet(p) => {
+            ensure!(
+                p.event.first() == Some(&SOLANA_ROTATION_EVENT),
+                "Solana rotation needs the witness of a rotation event"
+            );
+            (None, None)
+        }
     };
     if let Some(selector) = event {
         ensure!(
@@ -266,7 +284,8 @@ pub(in crate::sccp) fn rotation_page(
                 height <= original.height(),
                 "rotation is newer than the selected cut"
             );
-            let proof = client.client().get_sumeragi_finality_proof(
+            let proof = node_reads::certificate(
+                client.client(),
                 std::num::NonZeroU64::new(height).ok_or_else(|| eyre!("zero rotation height"))?,
                 iroha::data_model::block::consensus::SumeragiRootScope::Global,
             )?;
@@ -325,6 +344,14 @@ fn check_progress(
 
 impl Run for ProveRotationArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        self.route
+            .origin
+            .with_cut(context, |context, cut| self.prepare(context, cut))
+    }
+}
+
+impl ProveRotationArgs {
+    fn prepare<C: RunContext>(&self, context: &mut C, cut: &origin::OriginArgs) -> Result<()> {
         let network = self.route.network;
         let (proof, checkpoint) = read_rotation_proof(&self.proof, network)?;
         let rotation: SccpRotationV1 =
@@ -334,7 +361,7 @@ impl Run for ProveRotationArgs {
         let (original, anchor) = origin::authenticate_origin_with_anchor(
             context,
             &client,
-            &self.route.origin,
+            cut,
             Some(rotation.certificate.height),
         )?;
         let anchor = anchor.ok_or_else(|| eyre!("handoff height outside the original cut"))?;
@@ -379,7 +406,7 @@ impl Run for ProveRotationArgs {
             proof,
             backfills: Vec::new(),
         };
-        let verified = view.replay()?.verify_evidence(
+        let verified = view.replay().verify_evidence(
             &evidence,
             original.source_verification_time_ms(wall_clock_ms()),
         )?;

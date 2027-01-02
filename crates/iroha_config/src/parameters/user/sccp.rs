@@ -141,7 +141,7 @@ pub struct SccpLightClientKeeper {
     /// one advance build (default `120000`, nonzero).
     #[config(default = "ms(defaults::sccp::light_client_keeper::POLL_BUDGET_MS)")]
     pub poll_budget_ms: DurationMs,
-    /// Largest encoded advance the keeper submits (default `262144`, nonzero). Advances are
+    /// Largest encoded advance the keeper submits (default `524288`, nonzero). Advances are
     /// stepped to fit it (a light client far behind catches up over several polls); one that
     /// still does not fit is dropped with a warning. The on-chain per-instruction bounds still
     /// apply.
@@ -216,16 +216,22 @@ pub struct SccpLightClientKeeperEndpoints {
     /// BNB Smart Chain JSON-RPC URLs.
     #[config(default)]
     pub bsc: Vec<String>,
-    /// Solana JSON-RPC URLs. A validator attests an event of Solana only if endpoints of two
-    /// different origins answer alike, so name at least two operators.
-    #[config(default)]
-    pub solana: Vec<String>,
     /// TON liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`.
     #[config(default)]
     pub ton_liteservers: Vec<String>,
     /// TON testnet endpoints as `<ipv4>:<port>:<base64 Ed25519 public key>`.
     #[config(default)]
     pub ton_testnet_liteservers: Vec<String>,
+    /// Solana testnet JSON-RPC URLs. The keeper reads blocks from the repair ports of the
+    /// validators that they name, over UDP.
+    #[config(default)]
+    pub solana_testnet: Vec<String>,
+    /// Ethereum Sepolia execution-layer JSON-RPC URLs.
+    #[config(default)]
+    pub ethereum_sepolia_execution: Vec<String>,
+    /// Ethereum Sepolia beacon API URLs serving the light-client routes.
+    #[config(default)]
+    pub ethereum_sepolia_beacon: Vec<String>,
 }
 
 impl SccpLightClientKeeperEndpoints {
@@ -249,12 +255,6 @@ impl SccpLightClientKeeperEndpoints {
                 defaults::sccp::endpoints::BSC,
                 emitter,
             ),
-            solana: parse_http_endpoint_list(
-                &self.solana,
-                "solana",
-                defaults::sccp::endpoints::SOLANA,
-                emitter,
-            ),
             ton_liteservers: parse_endpoint_list(
                 &self.ton_liteservers,
                 "ton_liteservers",
@@ -273,6 +273,24 @@ impl SccpLightClientKeeperEndpoints {
                 },
                 str::parse::<actual::SccpTonLiteserver>,
                 |server: &actual::SccpTonLiteserver| server.address,
+                emitter,
+            ),
+            solana_testnet: parse_http_endpoint_list(
+                &self.solana_testnet,
+                "solana_testnet",
+                defaults::sccp::endpoints::SOLANA_TESTNET,
+                emitter,
+            ),
+            ethereum_sepolia_execution: parse_http_endpoint_list(
+                &self.ethereum_sepolia_execution,
+                "ethereum_sepolia_execution",
+                defaults::sccp::endpoints::ETHEREUM_SEPOLIA_EXECUTION,
+                emitter,
+            ),
+            ethereum_sepolia_beacon: parse_http_endpoint_list(
+                &self.ethereum_sepolia_beacon,
+                "ethereum_sepolia_beacon",
+                defaults::sccp::endpoints::ETHEREUM_SEPOLIA_BEACON,
                 emitter,
             ),
         }

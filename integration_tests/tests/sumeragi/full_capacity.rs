@@ -281,11 +281,19 @@ fn four_full_validators_heal_and_restart() -> Result<()> {
             heal.elapsed(),
             qc.signers.count_ones()
         );
+        let mut signers = 0;
         for at in [3, 4] {
             accounts.push(register_account_everywhere(network, &[])?);
-            verify_commit(network, &mut prefixes, at, &accounts)?;
+            signers = verify_commit(network, &mut prefixes, at, &accounts)?
+                .commit_qc()
+                .ok_or_else(|| eyre!("missing CommitQC at height {at}"))?
+                .signers
+                .count_ones();
         }
         rt.block_on(network.shutdown());
+        // A validator writes its record only to sign. The quorum certifies H4 without waiting
+        // for the remaining seat, whose last record may still describe an earlier height.
+        let mut advanced = 0;
         for (peer, dirs) in peers.iter().zip(&stores) {
             ensure!(
                 source
@@ -297,11 +305,16 @@ fn four_full_validators_heal_and_restart() -> Result<()> {
             );
             let record = source.read_record(&dirs.records, &dirs.log, validator_key(peer)?)?;
             ensure!(
-                record.height >= 4,
-                "signing history did not advance on {}",
+                record.height >= 2,
+                "signing history was lost on {}",
                 peer.id()
             );
+            advanced += usize::from(record.height >= 4);
         }
+        ensure!(
+            advanced >= signers,
+            "{signers} validators signed H4, but only {advanced} signing records reached it"
+        );
         restart(network, rt, &routes)?;
         wait_for_committed(network, 4, network.sync_timeout(), &[])?;
         accounts.push(register_account_everywhere(network, &[])?);

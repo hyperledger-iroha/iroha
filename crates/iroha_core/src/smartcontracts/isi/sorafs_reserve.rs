@@ -738,6 +738,13 @@ pub(super) fn is_reserve_custody_account(
 ) -> Result<bool, InstructionExecutionError> {
     Ok(read_policy(world)?.is_some_and(|record| record.policy.custody_account == *account_id))
 }
+/// Return whether `account_id` is the treasury that the active `SoraFS` reserve policy debits.
+pub(super) fn is_reserve_treasury_account(
+    world: &impl WorldReadOnly,
+    account_id: &AccountId,
+) -> Result<bool, InstructionExecutionError> {
+    Ok(read_policy(world)?.is_some_and(|record| record.policy.treasury_account == *account_id))
+}
 /// Return whether `definition_id` backs the active `SoraFS` reserve ledger.
 pub(super) fn is_reserve_asset_definition(
     world: &impl WorldReadOnly,
@@ -1471,6 +1478,16 @@ impl Execute for SetSorafsReservePolicy {
         state_transaction
             .world
             .account(&self.policy.custody_account)?;
+        for account in [&self.policy.custody_account, &self.policy.treasury_account] {
+            if crate::smartcontracts::isi::asset::isi::backs_privacy_pool(
+                state_transaction,
+                account,
+            )? {
+                return Err(invalid_parameter(
+                    "reserve custody or treasury account is the reserve of a private pool",
+                ));
+            }
+        }
         state_transaction
             .world
             .account(&self.policy.treasury_account)?;

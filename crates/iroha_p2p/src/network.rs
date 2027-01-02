@@ -945,6 +945,25 @@ pub fn signed_link_record_for_test<T: Pload>(
     Ok(plaintext)
 }
 
+/// Receive one record of `topic` with the decoder, the cap and the limits of the TCP credit stream.
+///
+/// # Errors
+/// Returns the refusal of the receive-credit decoder.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn decode_link_record_for_test<T: Pload + message::ClassifyTopic>(
+    record: &[u8],
+    topic: message::Topic,
+    cap: usize,
+) -> Result<T, Error> {
+    crate::peer::receive_credit_decode::<RelayMessage<T>>(
+        record,
+        message::TransportAdmissionClass::ordinary_for_topic(topic),
+        TopicFrameCaps::uniform(cap),
+        Some(topic),
+    )
+    .map(|relay| relay.payload)
+}
+
 /// Decode a genuinely signed relay under its production inbound payload limits.
 ///
 /// This exercises the owned relay and payload graph without starting a peer.
@@ -5507,7 +5526,7 @@ impl TopicFrameCaps {
         }
         Ok(maximum)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) const fn uniform(bytes: usize) -> Self {
         Self {
             consensus: bytes,

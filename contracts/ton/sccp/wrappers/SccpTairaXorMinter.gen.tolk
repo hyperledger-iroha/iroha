@@ -425,8 +425,8 @@ fun SccpTairaXorMinter.checkpointRequiredValue(self): int {
     return net.runGetMethod(self.address, "checkpoint_required_value");
 }
 
-fun SccpTairaXorMinter.retryRequiredValue(self, operationId: int): int {
-    return net.runGetMethod(self.address, "retry_required_value", [operationId]);
+fun SccpTairaXorMinter.retryRequiredValue(self): int {
+    return net.runGetMethod(self.address, "retry_required_value");
 }
 
 fun SccpTairaXorMinter.minterFloor(self): int {

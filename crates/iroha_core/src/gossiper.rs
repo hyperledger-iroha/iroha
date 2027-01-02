@@ -2492,7 +2492,11 @@ impl TransactionGossiper {
                             return Err(original);
                         }
                         Err(crate::queue::Failure { tx, err }) => {
-                            if matches!(err, crate::queue::Error::Full) {
+                            if matches!(
+                                err,
+                                crate::queue::Error::Full
+                                    | crate::queue::Error::MaximumTransactionsPerUser
+                            ) {
                                 iroha_logger::debug!(
                                     tx = %tx.hash_as_entrypoint(),
                                     "queue rejected gossiped transaction due to backpressure"

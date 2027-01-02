@@ -10,8 +10,6 @@
 //! - [`evm`]: EVM calldata, EIP-1559 transactions, fee caps and signing, unsigned export and
 //!   owner-only key files; [`ton`] holds the TON destination encodings and [`ton_address`] the
 //!   checksummed TON recipient literals;
-//! - [`solana`]: the Solana program's instructions, transactions and signature hints, and the
-//!   check of a Solana attestation;
 //! - [`preflight`]: the block-count freshness bound of the World cut behind a new transfer.
 
 pub mod bundle;
@@ -19,7 +17,6 @@ pub mod control;
 pub mod evm;
 pub mod preflight;
 pub mod rotation;
-pub mod solana;
 pub mod ton;
 pub mod ton_address;
 

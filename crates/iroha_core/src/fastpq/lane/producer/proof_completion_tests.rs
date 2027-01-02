@@ -658,3 +658,85 @@ async fn missing_nonempty_h1_h2_complete_real_proofs_and_recover_after_restart_w
         original_settlements
     );
 }
+
+// Genesis construction, the real proof and its persistence each leave their own frame.
+#[cfg(unix)]
+#[inline(never)]
+fn original_job() -> (Box<CertifiedTestChain>, FastpqWitnessJob) {
+    let (chain, source) = crate::fastpq::finalized_source::test_fixture::original_source(
+        iroha_primitives::numeric::Quantity::from(100_u32),
+        &[3],
+    );
+    chain
+        .state()
+        .ivm_execution_budget()
+        .set_limit_bytes(2 * 1024 * 1024 * 1024);
+    let job = match FastpqWitnessJob::from_finalized(source) {
+        Ok(job) => job,
+        Err((_, error)) => panic!("genuine source refused: {error}"),
+    };
+    (Box::new(chain), job)
+}
+
+#[cfg(unix)]
+#[inline(never)]
+fn prove_original(
+    engine: &Arc<dyn FastpqProofEngine>,
+    job: FastpqWitnessJob,
+) -> FastpqCompletedEntry {
+    let output = prove_entry(engine, &job).expect("actual canonical full-effect producer");
+    FastpqCompletedEntry {
+        job,
+        output,
+        generation: 0,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn full_store_ends_the_producer_after_one_refusal_until_the_next_start() {
+    if crate::unit_test_support::run_in_isolated_harness(
+        "fastpq::lane::producer::proof_completion_tests::full_store_ends_the_producer_after_one_refusal_until_the_next_start",
+    ) {
+        return;
+    }
+    let engine: Arc<dyn FastpqProofEngine> = Arc::new(RealProofEngine::with_defaults());
+    let (chain, job) = original_job();
+    let mut completed = Some(prove_original(&engine, job));
+    let kura = chain.kura();
+    kura.fill_fastpq_artifact_records_for_testing();
+    let original_files = files(&kura.store_root());
+    let total = kura.disk_usage_bytes().unwrap();
+    #[cfg(feature = "telemetry")]
+    let metrics = iroha_telemetry::metrics::global_or_default();
+    let shutdown = ShutdownSignal::new();
+    for start in 1..=2_u64 {
+        let mut producer = fresh_producer(&chain, FastpqProducer::default(), None);
+        producer.completed = completed.take();
+        for _ in 0..3 {
+            producer.attempt(&engine, 0, &shutdown, None);
+            assert!(producer.stopped);
+            assert!(matches!(
+                producer.cause,
+                Some(ProducerError::Durable(durable::DurableError::Storage(
+                    crate::kura::Error::FastpqArtifactQuota { .. }
+                )))
+            ));
+        }
+        #[cfg(feature = "telemetry")]
+        assert_eq!(
+            metrics
+                .fastpq_proof_sidecar_events_total
+                .with_label_values(&["producer_store_full"])
+                .get(),
+            start,
+            "one refusal per start"
+        );
+        #[cfg(not(feature = "telemetry"))]
+        let _ = start;
+        completed = producer.completed.take();
+        assert!(completed.is_some(), "the refused proof keeps its owner");
+    }
+    assert_eq!(kura.disk_usage_bytes().unwrap(), total);
+    assert_eq!(files(&kura.store_root()), original_files);
+}

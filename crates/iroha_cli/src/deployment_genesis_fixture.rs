@@ -43,6 +43,12 @@ pub fn fixture_staking_policy() -> iroha_data_model::block::consensus::PublicLan
     )
 }
 
+/// The founding selection with SCCP and citizen referenda, whose offices the fixture seats.
+fn seated_recipe() -> iroha_data_model::parameter::CustomParameter {
+    iroha_core::runtime::catalog::sccp_testnets_citizen_referenda_genesis_parameter_v1()
+        .expect("compiled recipe")
+}
+
 impl Fixture {
     pub(crate) fn new() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
@@ -53,21 +59,20 @@ impl Fixture {
         Self::build_with_epoch(20)
     }
 
-    /// The signed public Taira selection, ballot custody, citizens and SCCP committee.
+    /// A signed Taira selection with referenda, ballot custody, citizens and SCCP committee.
     pub(crate) fn seated() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
         FIXTURE.get_or_init(|| Self::build_seated(false)).clone()
     }
 
-    /// The same public selection with a court member and an FHE governor.
+    /// The same selection with a court member and an FHE governor.
     pub(crate) fn seated_with_offices() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
         FIXTURE.get_or_init(|| Self::build_seated(true)).clone()
     }
 
     fn build_seated(appoint: bool) -> Self {
-        let recipe =
-            iroha_core::runtime::catalog::taira_genesis_parameter_v1().expect("compiled recipe");
+        let recipe = seated_recipe();
         let custody = fixture_ballot_custody();
         let court =
             appoint.then(|| AccountId::new(key(103, Algorithm::Ed25519).public_key().clone()));
@@ -120,11 +125,8 @@ impl Fixture {
                 )
             })
             .collect();
-        let public_taira = !parameters.is_empty()
-            && parameters.contains(&Parameter::Custom(
-                iroha_core::runtime::catalog::taira_genesis_parameter_v1()
-                    .expect("compiled recipe"),
-            ));
+        let public_taira =
+            !parameters.is_empty() && parameters.contains(&Parameter::Custom(seated_recipe()));
         let mut staking = fixture_staking_policy();
         let crypto = if public_taira {
             staking.unbonding_delay_ms = iroha_deploy::genesis::sccp::UNBONDING_DELAY_MS;

@@ -20,24 +20,21 @@ pub struct RequestWork {
     transport: PeerMessageRetentionGuard,
 }
 
-/// One hosted request or Solana share, including its place in a lane.
+/// One hosted request, including its place in the hosting lane.
 ///
 /// The place bounds the memory of the request. The transport's own buffers are free again before
-/// it runs, because a tenant or the endpoints of Solana decide how long it takes.
+/// the tenant runs, because a tenant decides how long its request takes.
 pub struct HostedWork {
     peer: Peer,
     request: Arc<ToriiProxyRequestV1>,
-    permit: LanePlace,
+    permit: tenant_lane::PeerLanePermit,
 }
-
-/// The permit of a lane, whichever it is. The place is free again when this is dropped.
-type LanePlace = Box<dyn Send>;
 
 /// Where the message pump sends the two kinds of incoming work.
 pub struct WorkQueues {
     /// Transactions, queries and reads, executed one at a time.
     pub requests: mpsc::Sender<RequestWork>,
-    /// Requests that run side by side. The place in each entry bounds the queue.
+    /// Hosted requests. The lane permit in each entry bounds the queue.
     pub hosted: mpsc::Sender<HostedWork>,
 }
 
@@ -84,11 +81,10 @@ where
     }
 }
 
-/// Execute hosted requests and Solana shares side by side.
+/// Execute hosted requests side by side.
 ///
-/// A tenant or an endpoint of Solana decides how long its request takes. The other worker is
-/// sequential, so one slow request would stop every transaction and query that peers send to this
-/// node.
+/// A tenant decides how long its request takes. The other worker is sequential, so one slow
+/// tenant would stop every transaction and query that peers send to this node.
 async fn run_hosted<T, F, Fut>(
     mut input: mpsc::Receiver<T>,
     shutdown: ShutdownSignal,
@@ -158,11 +154,7 @@ pub fn start(
             }
         },
     ));
-    let (hosted_tx, hosted_rx) = mpsc::channel(
-        app.soracloud_hosting_lane
-            .capacity()
-            .saturating_add(sccp::solana::PEER_REQUESTS),
-    );
+    let (hosted_tx, hosted_rx) = mpsc::channel(app.soracloud_hosting_lane.capacity());
     let hosted_app = app.clone();
     let hosted_network = network.clone();
     let hosted_task = runtime.spawn(run_hosted(
@@ -271,15 +263,6 @@ fn admit_hosted(
         .ok_or(IncomingProxyRefusal::Capacity)
 }
 
-/// Admit the request of `peer` for this node's Solana share to the lane of that node.
-fn admit_share(app: &AppState, peer: &Peer) -> Result<LanePlace, IncomingProxyRefusal> {
-    #[cfg(feature = "app_api")]
-    if !torii_proxy_authenticated_peer_is_trusted(app, peer.id()) {
-        return Err(IncomingProxyRefusal::UntrustedIngress);
-    }
-    Ok(Box::new(sccp::solana::admit_peer(app, peer.id())?))
-}
-
 /// Transfer each retained message to its final bounded owner, or drop it on explicit backpressure.
 pub async fn dispatch(
     app: &SharedAppState,
@@ -290,18 +273,10 @@ pub async fn dispatch(
     let (peer, _authenticated_via, payload, _bytes, transport) = message.into_parts();
     match payload {
         iroha_core::NetworkMessage::ToriiProxyRequest(request) => {
-            let place = match &request.request {
-                ToriiProxyRequestKindV1::HostedHttp(hosted) => {
-                    let place = admit_hosted(app, &peer, hosted);
-                    Some(place.map(|permit| -> LanePlace { Box::new(permit) }))
-                }
-                ToriiProxyRequestKindV1::SolanaShare(_) => Some(admit_share(app, &peer)),
-                _ => None,
-            };
-            if let Some(place) = place {
+            if let ToriiProxyRequestKindV1::HostedHttp(hosted) = &request.request {
                 let request_id = request.request_id;
                 let deadline_unix_ms = request.deadline_unix_ms;
-                let admitted = place.and_then(|permit| {
+                let admitted = admit_hosted(app, &peer, hosted).and_then(|permit| {
                     let work = HostedWork {
                         peer: peer.clone(),
                         // The lane bounds this copy. The original stays with the transport's

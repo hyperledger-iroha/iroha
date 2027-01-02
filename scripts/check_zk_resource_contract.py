@@ -74,9 +74,9 @@ drift guard for that file. It fails when:
   a consensus bound names a test or the task that owns the test gap, a local
   resource must defer, a local scheduling limit names where it is applied and
   an engineering target is never validity;
-* a separately fixed zk-X509 bound differs from the value the delivery plan
-  keeps (`FIXED_BOUNDS` below is the independent copy), a fixed validity bound
-  is not classed consensus or a prover time or memory bound is;
+* a separately fixed proof, transaction or zk-X509 validity bound differs from
+  the value the delivery plan keeps (`FIXED_BOUNDS` below is the independent
+  copy) or is not classed consensus;
 * a RAM-LFE budget is given a number while one of its inputs is still open,
   or stays open after every input is known, or an open input or a shape bound
   is used by no budget;
@@ -267,17 +267,13 @@ WORKLOAD_COMPONENTS = (
     "leakage",
     "prover",
 )
-GIB = 1024 * 1024 * 1024
-# Independent copy of the bounds the delivery plan keeps fixed ("X509 transport
-# holder custody and time"). The contract cannot relax one by editing itself.
+# Independent copy of the bounds the delivery plan keeps fixed ("Maximum-proof
+# transport and X509 time"). The contract cannot relax one by editing itself.
 FIXED_BOUNDS = {
-    "x509.max_proof_bytes": 9_437_184,
+    "proof.privacy_max_proof_bytes_per_action": 9_437_184,
     "transaction.max_tx_bytes": 10_485_760,
     "x509.max_crl_age_seconds": 300,
     "x509.max_presentation_window_seconds": 300,
-    "x509.prover_target_seconds": 300,
-    "x509.prover_peak_rss_bytes": 12 * GIB,
-    "x509.prover_address_space_bytes": 32 * GIB,
 }
 # Bounds measured on an encoded structure state what framing the length includes.
 FRAMED_BOUNDS = (
@@ -287,23 +283,9 @@ FRAMED_BOUNDS = (
     "proof.privacy_max_proof_bytes_per_action",
     "proof.privacy_max_action_bytes",
     "proof.proof_box_max_encoded_bytes",
-    "x509.max_proof_bytes",
     "queued_effects.max_output_bytes",
     "attachment.list_max_canonical_frame_bytes",
     "attachment.signed_frame_max_bytes",
-)
-# Fixed bounds every validator decides on: they are consensus validity, with sites and tests.
-FIXED_VALIDITY = (
-    "x509.max_proof_bytes",
-    "transaction.max_tx_bytes",
-    "x509.max_crl_age_seconds",
-    "x509.max_presentation_window_seconds",
-)
-# The fixed zk-X509 time and memory bounds are targets and prover-process limits.
-FIXED_NON_VALIDITY = (
-    "x509.prover_target_seconds",
-    "x509.prover_peak_rss_bytes",
-    "x509.prover_address_space_bytes",
 )
 # Names that mark a constant as a limit for the completeness scan.
 LIMIT_NAME = re.compile(
@@ -2061,21 +2043,10 @@ def check_classification(contract: dict, tasks: dict, problems: list) -> None:
                     problems.append(
                         f"{where}: a locally refusing bound names its relation in `guarded_by`"
                     )
-            elif bound.get("on_exhaustion") == "prover_failure":
-                # A limit on a proving process: nothing has been submitted yet.
-                if not bound.get("note"):
-                    problems.append(
-                        f"{where}: a prover-side limit states in `note` why no validator "
-                        "decides on it"
-                    )
-                if not bound.get("enforcement"):
-                    problems.append(
-                        f"{where}: a prover-side limit names where the prover applies it"
-                    )
             else:
                 problems.append(
                     f"{where}: a local resource records `on_exhaustion` as "
-                    "`defer`, `local_refusal` or `prover_failure`"
+                    "`defer` or `local_refusal`"
                 )
             if bound.get("validity") is not False:
                 problems.append(f"{where}: a local resource records `validity: false`")
@@ -2120,12 +2091,13 @@ def check_classification(contract: dict, tasks: dict, problems: list) -> None:
     for stage in STAGES:
         if stage not in stages:
             problems.append(f"stage `{stage}` has no enforcement site")
-    classes = {bound.get("class") for bound in contract["bounds"]}
+    lfe = contract.get("ram_lfe") or {}
+    classes = {item.get("class") for item in [*contract["bounds"], *lfe.get("budgets", [])]}
     for name in CLASSES:
         if name not in contract.get("classes", {}):
             problems.append(f"class `{name}` is not described in `classes`")
         if name not in classes:
-            problems.append(f"class `{name}` has no bound")
+            problems.append(f"class `{name}` has no bound or RAM-LFE budget")
 
 
 def _check_open_owner(record: dict, tasks: dict, where: str, problems: list) -> None:
@@ -2160,7 +2132,7 @@ def check_fixed(contract: dict, values: dict, problems: list) -> None:
                 f"{identifier}: states in `framing` which encoding overhead the length includes"
             )
     pins = pin_tests(contract)
-    for identifier in FIXED_VALIDITY:
+    for identifier in FIXED_BOUNDS:
         bound = by_id.get(identifier, {})
         if (
             bound.get("class") != "consensus"
@@ -2175,12 +2147,6 @@ def check_fixed(contract: dict, values: dict, problems: list) -> None:
             problems.append(
                 f"{identifier}: a fixed validity bound names a test of its boundary, "
                 "not only a pin of its value"
-            )
-    for identifier in FIXED_NON_VALIDITY:
-        bound = by_id.get(identifier, {})
-        if bound.get("class") == "consensus":
-            problems.append(
-                f"{identifier}: a prover time or memory bound is never consensus validity"
             )
 
 

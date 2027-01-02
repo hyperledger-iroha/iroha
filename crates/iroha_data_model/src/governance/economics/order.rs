@@ -97,7 +97,8 @@ pub struct CommitmentV1 {
     /// Credit term measured by the agreed calendar.
     pub days: u32,
     /// Last on-time repayment height, at most `term_blocks` after `quote_until`.
-    /// Workout starts strictly after this height.
+    /// For a paid plant award this is also the inclusive construction long-stop.
+    /// Commissioning cannot extend it. Workout starts strictly after this height.
     pub due: u64,
     /// Producer's required existing contribution before any releases.
     pub own: u64,
@@ -117,6 +118,36 @@ pub struct CommitmentV1 {
 }
 
 impl CommitmentV1 {
+    /// Last height reserved to the original inspector and custodian. The
+    /// original appeal reviewer can step in strictly later. Every claim uses
+    /// the same date, fixed by the signed order even if a draw resolves early.
+    ///
+    /// # Errors
+    /// Rejects an empty schedule, maturity before a deadline or overflow.
+    pub fn review_at(&self) -> Result<u64, RefusalV1> {
+        let last = self
+            .schedule
+            .iter()
+            .map(|claim| claim.deadline)
+            .max()
+            .ok_or(RefusalV1::InvalidTerms)?;
+        let remaining = self.due.checked_sub(last).ok_or(RefusalV1::InvalidTerms)?;
+        last.checked_add(remaining.div_ceil(2).max(1))
+            .ok_or(RefusalV1::Overflow)
+    }
+
+    /// Every plant draw must leave a block for expiry after its deadline
+    /// and a further block to certify the observed commissioning position.
+    #[must_use]
+    pub fn has_commissioning_window(&self) -> bool {
+        !self.schedule.is_empty()
+            && self.schedule.iter().all(|c| {
+                c.deadline
+                    .checked_add(2)
+                    .is_some_and(|first| first <= self.due)
+            })
+    }
+
     /// Sum of separate third-party advances, excluding the producer's contribution.
     ///
     /// # Errors
@@ -205,6 +236,7 @@ impl CommitmentV1 {
             }
         }
         let last_release = m.expires.min(self.title_until).min(self.due);
+        let review_at = self.review_at()?;
         let mut sum = 0u64;
         for (i, c) in self.schedule.iter().enumerate() {
             if c.id == [0; 32]
@@ -241,6 +273,8 @@ impl CommitmentV1 {
                     || terms.order != self.order
                     || (terms.claim, terms.deadline) != (c.id, c.deadline)
                     || terms.custodian != digest(&m.custodian)?
+                    || terms.reviewer != digest(&m.appeal)?
+                    || terms.review_at != review_at
                     || terms.inspector != digest(&self.inspector)?
                     || terms.local != digest(&self.buyer)?
                     || terms.common != digest(&m.auditor)?
@@ -320,7 +354,8 @@ pub enum FinalityV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::RecoveryV1")]
 pub struct RecoveryV1 {
-    /// Independently valued recovery evidence.
+    /// Independently valued recovery evidence, distinct from the original
+    /// commissioning certificate and workout finding.
     pub valuation: Id,
     /// Expected principal immediately before realizing the loss.
     pub outstanding: u64,
@@ -397,9 +432,11 @@ pub enum ActionV1 {
     },
     /// Release exactly one confirmed milestone.
     Release(Id),
-    /// Refund unused funds after expiry or revocation.
+    /// Refund unused funds after expiry or revocation. Anyone can also retire
+    /// the unearned fee reservation after a missed plant commissioning deadline.
     Expire,
-    /// Repay this much principal from the signer.
+    /// Repay this much principal from the signer. Without a plant certificate
+    /// only voluntary arrears payments after the construction long-stop are allowed.
     Repay(u64),
     /// Pay earned fees after full repayment.
     PayFee,
@@ -444,6 +481,11 @@ pub enum ActionV1 {
         /// Canonical `EconomicMotionV1`.
         motion: Vec<u8>,
     },
+    /// Certify that the plant entered service. The original inspector can
+    /// certify through maturity. After the waiting period the original
+    /// appeal reviewer can also certify with a fresh finding.
+    #[codec(index = 31)]
+    Commission(Id),
 }
 
 /// One signed operation. Retransmission keeps the operation identifier.
@@ -480,7 +522,7 @@ pub enum StageV1 {
     Reserved,
     /// At least the private contribution was paid.
     Working,
-    /// No remaining scheduled draws.
+    /// No remaining scheduled draws and ordinary service is permitted.
     Current,
     /// Under independent recovery review.
     Workout,
@@ -488,6 +530,8 @@ pub enum StageV1 {
     Impaired,
     /// Principal and contractual fees discharged or application declined.
     Closed,
+    /// All draws are resolved. Plant service still needs an inspector's certificate.
+    Commissioning,
 }
 
 /// Amounts after an operation. No aggregate crosses an asset or facility boundary.

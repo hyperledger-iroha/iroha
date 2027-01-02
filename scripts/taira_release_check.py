@@ -189,10 +189,10 @@ STAGES = (
         "taira::tests::doctor_readiness_requires_exact_plain_text_ready_in_both_scopes",
     )),
     ("complete account permission cursor reads", (
-        "tests::account_permission_list_uses_shared_cursor_pages",
-        "tests::account_permission_list_rejects_failed_or_non_effective_pages_without_output",
-        "tests::account_permission_list_rejects_zero_limit_before_http",
-        "tests::account_permission_list_propagates_server_page_cap_rejection",
+        "tests::canonical_reads::account_permission_list_uses_shared_cursor_pages",
+        "tests::canonical_reads::account_permission_list_rejects_failed_or_non_effective_pages_without_output",
+        "tests::canonical_reads::account_permission_list_rejects_zero_limit_before_http",
+        "tests::canonical_reads::account_permission_list_propagates_server_page_cap_rejection",
     )),
     ("public account address conversion and key output refusal", (
         "address::tests::convert_public_key_input_emits_canonical_i105",
@@ -450,7 +450,7 @@ TORII_STAGES = (("routed onboarding and faucet contracts", (
 )),)
 
 STAGES += (("exact authenticated transaction lookup", (
-    "tests::transaction_get_uses_exact_authenticated_details_and_preserves_rejection",
+    "tests::canonical_reads::transaction_get_uses_exact_authenticated_details_and_preserves_rejection",
 )),)
 
 CRYPTO_STAGES = (("puzzle cancellation and exact solution predicate", (
@@ -583,7 +583,7 @@ CLIENT_STAGES += (("canonical executed block execution commitments", (
 )),)
 
 STAGES += (("exact signed asset lookup and native missing-asset diagnostics", (
-    "tests::ledger_asset_get_uses_exact_singular_query_and_preserves_missing_asset_diagnostic",
+    "tests::canonical_reads::ledger_asset_get_uses_exact_singular_query_and_preserves_missing_asset_diagnostic",
 )),)
 
 DAEMON_STAGES = (("offline final genesis deployment authority", (
@@ -1578,7 +1578,7 @@ DATA_MODEL_STAGES += (("portable current certificate cryptography and attestatio
 )),)
 TORII_UNIT_STAGES += (("actual current-node public finality boundary", (
     'tests_runtime_handlers::application_default_budgets_admit_ten_thousand_operations_before_refill',
-    'app_routed_read_http_admission_tests::bodyless_read_waits_before_polling_and_releases_capacity_on_cancellation',
+    'app_routed_read_http_admission_tests::bodyless_read_waits_for_execution_and_releases_capacity_on_cancellation',
     'app_routed_read_http_admission_tests::solo_bodyless_burst_queues_under_one_unchanged_memory_working_set',
     'app_routed_read_http_admission_tests::bodyless_read_queue_keeps_finite_count_and_deadline',
     'tests_runtime_handlers::global_asset_definition_and_own_balance_ignore_unrelated_restricted_routes',
@@ -1932,10 +1932,10 @@ CORE_ADMISSION_STARTUP_STAGES += CORE_STATE_CAPTURE_STAGES
 
 
 CORE_STATE_ACQUISITION_STAGES = (("original State acquisition and executing-block retirement", (
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::pristine_stage_refusal_releases_membership_before_world_notification',
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::complete_state_block_drop_releases_membership_before_world_notification',
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::pristine_stage_panic_releases_healthy_membership_before_world_notification',
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::acquired_runtime_result_drop_releases_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::pristine_stage_refusal_releases_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::complete_state_block_drop_releases_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::pristine_stage_panic_releases_healthy_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::acquired_runtime_result_drop_releases_membership_before_world_notification',
 )), )
 CORE_STAGES += CORE_STATE_ACQUISITION_STAGES
 CORE_STARTUP_STAGES += CORE_STATE_ACQUISITION_STAGES

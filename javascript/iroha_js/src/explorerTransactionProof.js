@@ -9,6 +9,12 @@ export const EXPLORER_TRANSACTION_PROOF_FLOAT_PATHS = Object.freeze([
   Object.freeze(["transaction", "output"]),
 ]);
 
+// Match SumeragiCommitCertificateV1::validate_shape in iroha_data_model.
+const CERTIFICATE_MAX_BYTES = Object.freeze({
+  consensus_header: 64 * 1024,
+  commit_qc: 128 * 1024,
+  result_preimage: 512 * 1024,
+});
 const CONTEXT = "explorer transaction proof response";
 const MAX_U64 = (1n << 64n) - 1n;
 const HEADER_HASH_FIELDS = Object.freeze([
@@ -134,7 +140,7 @@ export function normalizeExplorerTransactionProof(value, expectedHash, expectedN
       output_proof: merkleProof(transaction.output_proof, `${CONTEXT}.transaction.output_proof`),
     }),
     certificate: Object.freeze(Object.fromEntries(Object.entries(certificate).map(([field, bytes]) => [
-      field, certificateBytes(bytes, `${CONTEXT}.certificate.${field}`, field === "commit_qc" ? 4096 : 65536),
+      field, certificateBytes(bytes, `${CONTEXT}.certificate.${field}`, CERTIFICATE_MAX_BYTES[field]),
     ]))),
   });
 }

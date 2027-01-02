@@ -81,7 +81,6 @@ fastpq_isi = { path = "../fastpq_isi" }
 tracing = { workspace = true }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 ff = "0.14.0"
-iroha_zkp_halo2 = { workspace = true }
 kaigi_zk = { path = "../kaigi_zk" }
 base64 = { workspace = true }
 blake3 = "1.8.2"

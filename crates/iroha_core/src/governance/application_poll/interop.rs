@@ -1,15 +1,13 @@
-//! Offline interface to Uranai's browser interop test. Only the market
-//! descriptor, public commitments, anonymous frames and public results cross
-//! the pipes. No wallet keys, proving credentials or signer profiles do.
+//! The application poll on a network founded as the public test network is: the compiled founding
+//! recipe with strict poll history, four validators that vote with ML-DSA-65 and a signed XMSS roster.
 use std::io::{Read as _, Write as _};
 
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
-    Registrable,
     account::{Account, AccountId},
     crypto_admission_policy::CryptoAdmissionPolicyV1,
-    governance::anonymous_ballot::CanonicalAnonymousBallotEnvelopeV1 as Frame,
-    isi::{Log, SetKeyValue},
+    governance::anonymous_ballot::CanonicalAnonymousBallotEnvelopeV1,
+    isi::{Log, Register, SetKeyValue},
     parameter::{
         Parameter,
         system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameter},
@@ -19,215 +17,266 @@ use iroha_data_model::{
 };
 use iroha_model_base::peer::PeerId;
 use iroha_primitives::json::Json;
+use mv::storage::StorageReadOnly as _;
 
+use super::{ENROLL, Id, RETENTION, ReadError, counter, key, page, path, project, registration};
 use crate::{
     runtime::{
-        catalog::{GlobalFoundation, release_catalog, single_rebind},
+        catalog::{
+            release_catalog,
+            sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1, single_rebind,
+        },
         vault_deposit_query,
     },
-    state::{StateReadOnly, World, WorldReadOnly},
+    state::{World, WorldReadOnly},
     sumeragi::{
         finality::xmss::ValidatorV1,
         test_chain::{CertifiedTestChain, TestChainConfig},
     },
 };
 
-/// Select the actual release recipe. Never construct a substitute by
-/// force-enabling individual modules in the test world.
-fn foundation() -> &'static GlobalFoundation {
-    let catalog = release_catalog().unwrap();
-    let mut found = catalog.global_foundations().iter().filter(|item| {
-        single_rebind::threshold_poll_owner(&item.selection).unwrap()
-            && vault_deposit_query::access(&item.selection, 1)
-                == vault_deposit_query::Access::Enabled
-    });
-    let item = found
-        .next()
-        .expect("no compiled global foundation for signed deposits and threshold polls");
-    assert!(found.next().is_none(), "ambiguous global poll foundation");
-    item.selection.check_closure(&item.definitions).unwrap();
-    assert!(crate::runtime::application_polls_enabled(&item.selection).unwrap());
-    assert!(crate::runtime::parliament_anonymous_installed(&item.selection).unwrap());
-    item
+const OPENS: u64 = 1_700_000;
+const CLOSES: u64 = 1_900_000;
+
+fn mldsa(seed: u8) -> KeyPair {
+    KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa)
 }
 
-#[test]
-#[ignore = "replacement network release qualification"]
-fn application_poll_genesis_identities() {
-    let item = foundation();
-    let root = &item.selection;
-    use iroha_data_model::runtime::definition::{DefinitionDescriptorV1, ImplementationCodeV1};
-    let mut owners = item.definitions.iter().filter_map(|(id, definition)| {
-        let DefinitionDescriptorV1::Implementation(owner) = definition else {
-            return None;
-        };
-        let ImplementationCodeV1::Native { module, .. } = &owner.code else {
-            return None;
-        };
-        (module == vault_deposit_query::MODULE
-            && root.active.contains(id)
-            && owner.services_profile == root.services_profile)
-            .then_some(*id)
-    });
-    let query = owners.next().expect("missing active signed deposit owner");
-    assert!(owners.next().is_none());
-    assert!(root.active.contains(&query));
-    assert_eq!(root.id().unwrap(), item.identity);
-    println!("selection_id_hex={}", hex::encode(item.identity.0));
-    println!("services_profile={}", hex::encode(root.services_profile.0));
-    println!("signed_vault_deposit={}", hex::encode(query.0));
-    for (label, wire) in [
-        ("signing", "iroha.account.signing_key.set.v1"),
-        ("transfer", "iroha.transfer"),
-        ("poll", "iroha.set_key_value"),
-    ] {
-        let row = root
-            .bindings
-            .iter()
-            .find(|row| row.wire_id == wire)
-            .unwrap();
-        assert!(root.active.contains(&row.interface) && root.active.contains(&row.implementation));
-        println!("{label}_interface={}", hex::encode(row.interface.0));
-        println!(
-            "{label}_implementation={}",
-            hex::encode(row.implementation.0)
-        );
-    }
-}
-
-// commit_at hard-codes non-PQ admission. Exercise the authenticated network
-// policy for every input, including the log transactions used as clock ticks.
-fn commit(chain: &mut CertifiedTestChain, entries: Vec<TransactionEntrypoint>) {
-    let count = entries.len();
-    let committed = chain.commit_entrypoints(entries);
-    for index in 0..count {
-        let output = committed
-            .block()
-            .network_execution_output_at(u32::try_from(index).unwrap())
-            .expect("missing execution result");
-        assert!(output.1.result().is_ok(), "rejected poll input {index}");
-    }
-}
-
-fn publish(label: &str, value: norito::json::Value) {
-    println!("POLL {label} {}", norito::json::to_string(&value).unwrap());
-    std::io::stdout().flush().unwrap();
-}
-
-#[test]
-#[ignore = "requires the Uranai client on stdin and stdout"]
-fn application_poll_client_interop() {
-    const OPEN: u64 = 1_700_000;
-    const CLOSE: u64 = 1_900_000;
-    let recipe = foundation();
-    let key = |seed: u8| KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa);
-    let voters = [key(41), key(42), key(43)];
-    let accounts = voters.each_ref().map(|voter| {
-        let id = AccountId::new(voter.public_key().clone());
-        Account::new(id.clone()).build(&id)
-    });
-    let mut config = TestChainConfig::new(World::with([], accounts, []), OPEN - 2_000);
-    config.genesis_key = key(50);
-    let mut validators = (51..=54).map(key).collect::<Vec<_>>();
-    validators.sort_by_key(|v| PeerId::new(v.public_key().clone()));
-    let dir = tempfile::tempdir().unwrap();
-    let credentials = validators
+/// The chain with `voters` registered in genesis. Its directory keeps the XMSS keys of the seats.
+fn founded(voters: &[KeyPair], pq: bool) -> (CertifiedTestChain, tempfile::TempDir) {
+    let marker = sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1().unwrap();
+    let recipe = release_catalog()
+        .unwrap()
+        .global_foundation(marker.id())
+        .unwrap();
+    assert!(single_rebind::threshold_poll_owner(&recipe.selection).unwrap());
+    assert_eq!(
+        vault_deposit_query::access(&recipe.selection, 1),
+        vault_deposit_query::Access::Enabled
+    );
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config.genesis_key = mldsa(50);
+    let mut validators: Vec<_> = (51..=54).map(mldsa).collect();
+    validators.sort_by_key(|seat| PeerId::new(seat.public_key().clone()));
+    let directory = tempfile::tempdir().unwrap();
+    let roster: Vec<_> = validators
         .iter()
         .enumerate()
         .map(|(index, seat)| {
-            ValidatorV1::enroll(
-                &dir.path().join(format!("seat-{index}")),
-                seat.public_key(),
-                4,
-            )
-            .unwrap()
+            let folder = directory.path().join(format!("seat-{index}"));
+            ValidatorV1::enroll(&folder, seat.public_key(), 4).unwrap()
         })
-        .collect::<Vec<_>>();
+        .collect();
     config.validator_keys = Some(validators);
     config.consensus_mode = SumeragiConsensusMode::Npos;
     config.genesis_block_cadence_ms = 1000.try_into().unwrap();
-    let policy = SumeragiNposParameters::default();
+    let npos = SumeragiNposParameters::default();
     config.genesis_parameters.extend([
         Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
-            policy.epoch_length_blocks,
+            npos.epoch_length_blocks,
         )),
-        Parameter::Custom(policy.into_custom_parameter()),
-        Parameter::Custom(xmss_parameter_v1(&credentials).unwrap()),
-        Parameter::Custom(recipe.parameter.clone()),
+        Parameter::Custom(npos.into_custom_parameter()),
+        Parameter::Custom(xmss_parameter_v1(&roster).unwrap()),
+        Parameter::Custom(marker.clone()),
+        super::test_stamp(22),
     ]);
+    if pq {
+        config.genesis_parameters.push(Parameter::Custom(
+            iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1(),
+        ));
+    }
+    config
+        .genesis_instructions
+        .extend(voters.iter().map(|voter| {
+            Register::account(Account::new(AccountId::new(voter.public_key().clone()))).into()
+        }));
     let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::MlDsa]).unwrap();
     let prepared = CertifiedTestChain::prepare_with_crypto_policy(config, policy).unwrap();
-    let mut chain = CertifiedTestChain::from_prepared(prepared).unwrap();
-    let network = chain.network_id();
+    let chain = CertifiedTestChain::from_prepared(prepared).unwrap();
     {
         let view = chain.state().view();
         assert_eq!(view.world().runtime_selection(), &recipe.selection);
         assert!(super::available(view.world()));
     }
-    println!("\nPOLL network {network}");
-    std::io::stdout().flush().unwrap();
-    let mut input = std::io::stdin().lock();
-    let mut payload = [0_u8; 208];
-    input.read_exact(&mut payload[..80]).unwrap();
-    let (session, opens, closes, _) = super::registration(&network, &payload);
-    assert_eq!((opens, closes), (OPEN, CLOSE));
-    let mut registrations = Vec::new();
-    for voter in &voters {
-        input.read_exact(&mut payload[80..]).unwrap();
-        let signer = AccountId::new(voter.public_key().clone());
-        let enroll = SetKeyValue::account(
-            signer,
-            super::ENROLL.parse().unwrap(),
-            Json::new(hex::encode(payload)),
-        );
-        registrations.push(TransactionEntrypoint::External(chain.sign(
-            voter,
-            [enroll.into()],
-            OPEN - 1_001,
-        )));
+    (chain, directory)
+}
+
+/// Commit one block under the signed key policy and return the results of its inputs.
+fn commit(chain: &mut CertifiedTestChain, entries: Vec<TransactionEntrypoint>) -> Vec<bool> {
+    let count = u32::try_from(entries.len()).unwrap();
+    let committed = chain.commit_entrypoints(entries);
+    (0..count)
+        .map(|index| {
+            let output = committed.block().network_execution_output_at(index);
+            output.expect("execution result").1.result().is_ok()
+        })
+        .collect()
+}
+
+/// Move the ledger clock to `time` with one block.
+fn tick(chain: &mut CertifiedTestChain, signer: &KeyPair, time: u64) {
+    let log = Log::new(iroha_logger::Level::DEBUG, "poll clock".to_owned());
+    let entry = chain.sign(signer, [log.into()], time - 1);
+    assert_eq!(
+        commit(chain, vec![TransactionEntrypoint::External(entry)]),
+        [true]
+    );
+}
+
+fn enrollment(
+    chain: &CertifiedTestChain,
+    voter: &KeyPair,
+    payload: &[u8; 208],
+    time: u64,
+) -> TransactionEntrypoint {
+    let entry = SetKeyValue::account(
+        AccountId::new(voter.public_key().clone()),
+        ENROLL.parse().unwrap(),
+        Json::new(hex::encode(payload)),
+    );
+    TransactionEntrypoint::External(chain.sign(voter, [entry.into()], time))
+}
+
+fn descriptor() -> [u8; 80] {
+    let mut descriptor = [7; 80];
+    descriptor[64..72].copy_from_slice(&OPENS.to_be_bytes());
+    descriptor[72..80].copy_from_slice(&CLOSES.to_be_bytes());
+    descriptor
+}
+
+#[test]
+fn a_network_of_the_founding_recipe_enrolls_each_voter_once_and_serves_the_roster() {
+    check_roster(false);
+}
+
+#[test]
+fn strict_pq_polls_preserve_registration_work_and_public_roster() {
+    check_roster(true);
+}
+
+fn check_roster(pq: bool) {
+    let voters = [mldsa(41), mldsa(42), mldsa(43)];
+    let (mut chain, _directory) = founded(&voters, pq);
+    let payload = |commitment: u8| {
+        let mut payload = [commitment; 208];
+        payload[..80].copy_from_slice(&descriptor());
+        payload
+    };
+    let (session, opens, closes, _) = registration(&chain.network_id(), &payload(1));
+    assert_eq!((opens, closes), (OPENS, CLOSES));
+    let entries = (1_u8..)
+        .zip(&voters)
+        .map(|(index, voter)| enrollment(&chain, voter, &payload(index), 2_000))
+        .collect();
+    assert_eq!(commit(&mut chain, entries), [true; 3]);
+    let repeated = enrollment(&chain, &voters[0], &payload(9), 2_000);
+    assert_eq!(commit(&mut chain, vec![repeated]), [false]);
+    tick(&mut chain, &voters[0], OPENS);
+    let late = enrollment(&chain, &voters[1], &payload(8), OPENS);
+    assert_eq!(commit(&mut chain, vec![late]), [false]);
+    chain.state().verify_replayed_state_commitment().unwrap();
+    // An active poll shows its roster itself. The roster pages serve retired polls only.
+    let height = chain.height();
+    let now = chain.committed(height).block().header().creation_time();
+    let world = chain.state().world_view();
+    let board = project(&world, session, now.as_millis().try_into().unwrap(), height).unwrap();
+    let expected: Vec<_> = (1_u8..=3).map(|seat| hex::encode([seat; 128])).collect();
+    let listed: Vec<_> = board["poll"]["commitments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|seat| seat.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, expected);
+    drop(world);
+    assert_eq!(
+        page(&chain.state().view(), session, 50),
+        Err(ReadError::Missing)
+    );
+}
+
+/// Duplex interoperability check with an application client. Stdin carries only three
+/// public registrations and three canonical ballots, never a pass or a proof witness.
+/// Stdout reports the signed network identity and the two Torii projections.
+#[test]
+#[ignore = "requires the application ballot interop client on stdin with --nocapture"]
+fn application_poll_client_interop() {
+    fn send(label: &str, data: impl std::fmt::Display) {
+        println!("\nPOLL {label} {data}");
+        std::io::stdout().flush().unwrap();
     }
-    commit(&mut chain, registrations);
-    let tick = |chain: &mut CertifiedTestChain, time: u64| {
-        let entry = chain.sign(
-            &voters[0],
-            [Log::new(iroha_logger::Level::DEBUG, "poll clock".to_owned()).into()],
-            time - 1,
-        );
-        commit(chain, vec![TransactionEntrypoint::External(entry)]);
-    };
-    let report = |chain: &CertifiedTestChain, closed: bool| {
+    fn board(chain: &CertifiedTestChain, session: Id) {
+        let height = chain.height();
+        let time = chain.committed(height).block().header().creation_time();
+        let view = chain.state().world_view();
+        let value = project(&view, session, time.as_millis().try_into().unwrap(), height).unwrap();
+        send("board", norito::json::to_string(&value).unwrap());
+    }
+    fn check_pages(chain: &CertifiedTestChain, session: Id, frames: &[String], label: &str) {
         let view = chain.state().view();
-        let height = view.height() as u64;
-        let now = view.authenticated_query_ledger_time_ms().unwrap();
-        publish(
-            "board",
-            super::project(view.world(), session, now, height).unwrap(),
-        );
-        if closed {
-            let history = view.canonical_history();
-            for page in [0, 1] {
-                publish(
-                    "page",
-                    super::project_page(view.world(), &history, session, height, page).unwrap(),
-                );
-            }
-            assert!(super::project_page(view.world(), &history, session, height, 2).is_err());
+        for index in 0..2 {
+            let value = page(&view, session, index).unwrap();
+            assert_eq!(
+                value["frames"].as_array().unwrap().len(),
+                if index == 0 { 2 } else { 1 }
+            );
+            assert_eq!(
+                value["frames"][0].as_str(),
+                Some(frames[2 * index].as_str())
+            );
+            send(label, norito::json::to_string(&value).unwrap());
         }
-    };
-    tick(&mut chain, OPEN);
-    report(&chain, false);
+        assert_eq!(page(&view, session, 2), Err(ReadError::Missing));
+    }
+
+    let voters = [mldsa(41), mldsa(42), mldsa(43)];
+    let (mut chain, _directory) = founded(&voters, true);
+    let network = chain.network_id();
+    send("network", network);
+    let mut reader = std::io::stdin().lock();
+    let mut payload = [0; 208];
+    reader.read_exact(&mut payload[..80]).unwrap();
+    let (session, opens, closes, _) = registration(&network, &payload);
+    assert_eq!((opens, closes), (OPENS, CLOSES));
+    let mut enrollments = Vec::new();
+    for voter in &voters {
+        reader.read_exact(&mut payload[80..]).unwrap();
+        enrollments.push(enrollment(&chain, voter, &payload, 2_000));
+    }
+    assert_eq!(commit(&mut chain, enrollments), [true; 3]);
+    tick(&mut chain, &voters[0], opens);
+    board(&chain, session);
+    let mut frames = Vec::new();
     for _ in 0..3 {
         let mut bytes = vec![0; 233_455];
-        input.read_exact(&mut bytes).unwrap();
-        let frame = Frame::from_canonical_bytes(bytes).unwrap();
+        reader.read_exact(&mut bytes).unwrap();
+        frames.push(hex::encode(&bytes));
+        let ballot = CanonicalAnonymousBallotEnvelopeV1::from_canonical_bytes(bytes).unwrap();
         commit(
             &mut chain,
-            vec![TransactionEntrypoint::AnonymousBallot(frame)],
+            vec![TransactionEntrypoint::AnonymousBallot(ballot)],
         );
     }
-    assert_eq!(input.read(&mut [0; 1]).unwrap(), 0);
-    tick(&mut chain, CLOSE);
-    report(&chain, true);
-    tick(&mut chain, CLOSE + 7 * 86_400_000 + 1);
-    report(&chain, true);
+    tick(&mut chain, &voters[0], closes);
+    chain.state().verify_replayed_state_commitment().unwrap();
+    board(&chain, session);
+    check_pages(&chain, session, &frames, "page");
+    tick(&mut chain, &voters[0], closes + RETENTION);
+    tick(&mut chain, &voters[0], closes + RETENTION + 1000);
+    chain.state().verify_replayed_state_commitment().unwrap();
+    board(&chain, session);
+    {
+        let view = chain.state().view();
+        assert!(
+            view.world()
+                .smart_contract_state()
+                .get(&key(&session))
+                .is_none()
+        );
+        assert_eq!(counter(view.world(), &path("total")), Ok(0));
+        let roster = page(&view, session, 50).unwrap();
+        assert_eq!(roster["commitments"].as_array().unwrap().len(), 3);
+        send("roster", norito::json::to_string(&roster).unwrap());
+    }
+    check_pages(&chain, session, &frames, "retired");
 }

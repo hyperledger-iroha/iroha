@@ -23,10 +23,10 @@ SPEC.loader.exec_module(MODULE)
 def test_checked_in_compile_time_assets_and_preimages_are_exact() -> None:
     counts = MODULE.audit_repository(ROOT)
     assert counts == MODULE.AuditCounts(
-        manifests=10,
-        assets=80,
-        bytes=329_587,
-        source_preimages=87,
+        manifests=9,
+        assets=79,
+        bytes=327_351,
+        source_preimages=86,
     )
 
 

@@ -134,7 +134,6 @@ def pauseEnv : ProposeSccpRouteGovernance.Env where
   timestampMs := 5000
   tableAction := fun _ action tables _ =>
     if action == .updateTables 7 && tables == 0 then some 1 else none
-  opensRoute := fun _ _ _ => none
   release := fun _ _ _ _ => none
   capture := fun _ _ => some 0
   balanced := fun _ _ _ => true
@@ -179,16 +178,6 @@ example :
 
 example : (ProposeSccpRouteGovernance.exec progressEnv bob (progressBatch 3)).succeeds
     operatorWorld = true := by decide +kernel
-
-/-- The first profile of network 8 registers its escrow, which no other client change does. -/
-example :
-    let e := { progressEnv with opensRoute := fun n _ t => if n = 8 ∧ t = 0 then some ⟨208⟩ else none }
-    let before := { operatorWorld with
-      ledger := { operatorWorld.ledger with account := fun a => decide (a ≠ ⟨208⟩) } }
-    let opened (n : Nat) := (ProposeSccpRouteGovernance.exec e bob (progressBatch n)).run before
-      |>.toOption.map fun r => r.2.ledger.account ⟨208⟩
-    opened 8 = some true ∧ opened 3 = some false := by
-  decide +kernel
 
 /-- A progress attestation of route 5 cannot join a change to the client it shares with route 2,
 but can join one to an unrelated client. -/

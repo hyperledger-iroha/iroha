@@ -9,6 +9,7 @@ use iroha_model_base::name::Name;
 use iroha_telemetry::metrics;
 use std::sync::OnceLock;
 pub mod progress;
+pub(crate) mod registration_policy;
 pub mod set;
 pub mod specialized;
 /// Trigger metadata key toggled by `set_trigger_enabled` syscalls/ISIs.
@@ -224,6 +225,7 @@ pub(crate) fn global_data_trigger_scope_metadata_for_testing(grantee: &AccountId
 /// - adjusting trigger metadata to reflect registration height and block time
 #[allow(clippy::used_underscore_binding)]
 pub mod isi {
+    use super::registration_policy::{Growth, ManifestOrigin, ensure_admitted};
     use super::specialized::LoadedActionTrait as _;
     use super::{super::prelude::*, *};
     use crate::smartcontracts::isi::triggers::set::SetReadOnly as _;
@@ -619,13 +621,13 @@ pub mod isi {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
         trigger: Trigger,
-        preauthorized_manifest_contract_subject: Option<&AccountId>,
+        manifest: Option<ManifestOrigin<'_>>,
     ) -> Result<(), Error> {
         register_trigger_internal_with_consent(
             authority,
             state_transaction,
             trigger,
-            preauthorized_manifest_contract_subject,
+            manifest,
             false,
         )
     }
@@ -739,12 +741,18 @@ pub mod isi {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
         action: &RegistrationAction<'_>,
-        preauthorized_manifest_contract_subject: Option<&AccountId>,
+        manifest: Option<ManifestOrigin<'_>>,
         current_bindings: bool,
     ) -> Result<Metadata, Error> {
         if current_bindings {
             crate::runtime::deferred_consent::require_enabled(state_transaction)?;
         }
+        ensure_admitted(
+            state_transaction,
+            authority,
+            action.id,
+            Growth::Register(manifest),
+        )?;
         crate::runtime::ironwood::admission::executable(
             action.executable,
             state_transaction.world.runtime_selection.get(),
@@ -809,7 +817,7 @@ pub mod isi {
             // authorize acting as the canonical, domainless account.
             let owner = action.authority.clone();
             let is_preauthorized_manifest_contract_subject =
-                preauthorized_manifest_contract_subject.is_some_and(|subject| subject == &owner);
+                manifest.is_some_and(|manifest| manifest.subject == &owner);
             if is_preauthorized_manifest_contract_subject {
                 state_transaction.world.account(&owner).map_err(|_| {
                     Error::InvalidParameter(InvalidParameterError::SmartContract(
@@ -981,14 +989,14 @@ pub mod isi {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
         trigger: Trigger,
-        preauthorized_manifest_contract_subject: Option<&AccountId>,
+        manifest: Option<ManifestOrigin<'_>>,
         current_bindings: bool,
     ) -> Result<(), Error> {
         let metadata = registration_metadata(
             authority,
             state_transaction,
             &RegistrationAction::baseline(&trigger),
-            preauthorized_manifest_contract_subject,
+            manifest,
             current_bindings,
         )?;
         if state_transaction
@@ -1065,7 +1073,7 @@ pub mod isi {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
         mut trigger: TriggerC10V1,
-        preauthorized_manifest_contract_subject: Option<&AccountId>,
+        manifest: Option<ManifestOrigin<'_>>,
     ) -> Result<(), Error> {
         crate::smartcontracts::isi::world::isi::ensure_new_c10_registration(
             state_transaction,
@@ -1074,13 +1082,8 @@ pub mod isi {
         state_transaction.mark_c10_execution();
         let action = RegistrationAction::c10(&trigger);
         let scan_kind = trigger.event_scan_kind();
-        let metadata = registration_metadata(
-            authority,
-            state_transaction,
-            &action,
-            preauthorized_manifest_contract_subject,
-            false,
-        )?;
+        let metadata =
+            registration_metadata(authority, state_transaction, &action, manifest, false)?;
         let id = trigger.id.clone();
         if state_transaction.world.triggers.ids().get(&id).is_some()
             || state_transaction.world.c10_triggers.get(&id).is_some()
@@ -1305,7 +1308,7 @@ pub mod isi {
         #[metrics(+"mint_trigger_repetitions")]
         fn execute(
             self,
-            _authority: &AccountId,
+            authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
             let id = self.destination().clone();
@@ -1317,6 +1320,7 @@ pub mod isi {
                     "an enacted validation-fee payout lifecycle pins this trigger".into(),
                 ));
             }
+            ensure_admitted(state_transaction, authority, &id, Growth::AddRepeats)?;
             if let Some(row) = state_transaction.world.c10_triggers.get(&id) {
                 let action = &row.trigger().action;
                 let total = match action.repeats() {
@@ -1421,7 +1425,7 @@ pub mod isi {
         #[metrics(+"set_trigger_key_value")]
         fn execute(
             self,
-            _authority: &AccountId,
+            authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
             let SetKeyValue {
@@ -1437,6 +1441,12 @@ pub mod isi {
                     "an enacted validation-fee payout lifecycle pins this trigger".into(),
                 ));
             }
+            ensure_admitted(
+                state_transaction,
+                authority,
+                &trigger_id,
+                Growth::WriteMetadata,
+            )?;
             ensure_metadata_key_is_not_reserved(&key)?;
             if key.as_ref() == progress::DECLARATION_KEY {
                 return Err(InvalidParameterError::SmartContract(
@@ -1483,7 +1493,7 @@ pub mod isi {
         #[metrics(+"remove_trigger_key_value")]
         fn execute(
             self,
-            _authority: &AccountId,
+            authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
             let trigger_id = self.object().clone();
@@ -1494,6 +1504,15 @@ pub mod isi {
                 return Err(Error::InvariantViolation(
                     "an enacted validation-fee payout lifecycle pins this trigger".into(),
                 ));
+            }
+            // A missing flag means enabled, so this removal can wake a disabled trigger.
+            if self.key() == trigger_enabled_metadata_key() {
+                ensure_admitted(
+                    state_transaction,
+                    authority,
+                    &trigger_id,
+                    Growth::WriteMetadata,
+                )?;
             }
             ensure_metadata_key_is_not_reserved(self.key())?;
             if self.key().as_ref() == progress::DECLARATION_KEY {
@@ -2105,6 +2124,7 @@ mod tests {
     use mv::storage::StorageReadOnly;
     use std::{str::FromStr, time::Duration};
     include!("ironwood_registration_tests.rs");
+    include!("registration_policy_tests.rs");
     /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
     /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {

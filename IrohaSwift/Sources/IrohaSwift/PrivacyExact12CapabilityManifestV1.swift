@@ -310,12 +310,11 @@ public final class PrivacyExact12CapabilityTupleAdmissionV1: @unchecked Sendable
         )
     }
 
-    @discardableResult
     fileprivate func requireAuthentic(
         for expectedProtocol: PrivacyProtocolIdV1,
         expectedNetworkId: NetworkId,
         instructionArchive: Data
-    ) throws -> PrivacyConsensusLimitsV1 {
+    ) throws {
         guard seal === Self.authenticSeal, protocolId == expectedProtocol,
               networkId == expectedNetworkId else {
             throw PrivacyExact12CapabilityManifestErrorV1.invalidAdmission
@@ -349,13 +348,6 @@ public final class PrivacyExact12CapabilityTupleAdmissionV1: @unchecked Sendable
             instructionArchive: instructionArchive,
             expectedNetworkId: expectedNetworkId
         )
-        return current.consensusPolicy.currentLimits
-    }
-
-    /// Revalidates the same opaque admission before preparation and final signing.
-    func requireX509ConstructionV1(_ archive: Data, expectedNetworkId: NetworkId) throws -> PrivacyConsensusLimitsV1 {
-        try requireAuthentic(for: .irohaZkX509StarkP256V1,
-                             expectedNetworkId: expectedNetworkId, instructionArchive: archive)
     }
 }
 
@@ -395,7 +387,7 @@ public enum PrivacyExact12CapabilityAdmissionV1 {
         expectedNetworkId: NetworkId,
         submitProofInstructionNorito: Data
     ) throws {
-        _ = try admission.requireAuthentic(
+        try admission.requireAuthentic(
             for: protocolId,
             expectedNetworkId: expectedNetworkId,
             instructionArchive: submitProofInstructionNorito

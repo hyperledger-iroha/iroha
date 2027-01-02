@@ -17,7 +17,7 @@
   "roles": "Current native PIPA-R, relation-specific Poseidon, PGC root binding and retained transcript roles re-read from their named source sites on 2026-10-12. Other roles retain their prior source review; anchored text is not a security proof.",
   "uses": "A consumer use states what the matching lines of sampled files of that consumer do; it is not a statement about every file. Where a role or the producer ledger covers a use, that record is the authority.",
   "producers": "Derived by the checker: every function of the ledger scopes whose own body calls a digest, with the primitives it calls, the domain literals it names and its return type. The role of each producer was assigned by reading the function.",
-  "scan": "2026-10-12 reconciliation audited file existence and primitive-name witnesses for each changed file, plus tree-unit primitive-set deltas; digest roles and consumer classifications were reviewed separately. On 2026-12-22 the matching lines of every file added or changed in the scan since then were read, and the consumer notes they fall under were corrected. On 2026-12-24 the same was done for every file added since then, chiefly the typed Kaigi calls, their payments and media route, and the CLI reward history."
+  "scan": "2026-10-12 reconciliation audited file existence and primitive-name witnesses for each changed file, plus tree-unit primitive-set deltas; digest roles and consumer classifications were reviewed separately. On 2026-12-22 the matching lines of every file added or changed in the scan since then were read, and the consumer notes they fall under were corrected. On 2026-12-24 the same was done for every file added since then, chiefly the typed Kaigi calls, their payments and media route, and the CLI reward history. On 2026-12-31 the matching lines of the rows added since then were read: the AXT pair catalog and system call, the canary frames of the Kaigi transport test, the adoption importer, the node launcher, the monitor, the derive tests and the Solana contract client. They add no digest role."
  },
  "digest_primitives": [
   {
@@ -255,10 +255,6 @@
     {
      "path": "crates/iroha_crypto/src/hash.rs",
      "symbol": "pub fn keccak256"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/sponge.rs",
-     "symbol": "pub(super) struct Keccak256"
     }
    ],
    "in_use": true
@@ -400,14 +396,6 @@
        "symbol": "pub fn hash_bytes_384_v1("
       },
       "note": "Entry point and domain type of the six-lane digest."
-     },
-     {
-      "symbol": "RnsNativeProof(?:Digest|Hash)[A-Za-z0-9]*V1|RnsNativeDigestIdentityV1",
-      "owner": {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_hash.rs",
-       "symbol": "pub struct RnsNativeProofDigestV1"
-      },
-      "note": "Typed six-lane proof digest of the RNS-native qPCS."
      },
      {
       "symbol": "TransparentTranscriptV1|TransparentStarkDigestContextV1|goldilocks_digest384_frame_v1",
@@ -852,10 +840,10 @@
     "decision": "already-blake3",
     "security_model": "binds the catalog for all twelve protocols, including the five labelled pq-qrom",
     "required_property": "second-preimage resistance against one pinned value; no caller can choose the preimage",
-    "note": "The current producer uses the frozen native BLAKE3 frame over the fixed catalog preimage. Its raw32 bytes are public catalog context in the SHA3-384 privacy substrate, generic STARK and MKHE proof hash. Every SDK and fixture must carry this exact value; proof-internal hash outputs remain separate. This inventory does not qualify any proof family.",
+    "note": "The current producer uses the frozen native BLAKE3 frame over the fixed catalog preimage. Its raw32 bytes are public catalog context in the SHA3-384 privacy substrate and generic STARK. Every SDK and fixture must carry this exact value; proof-internal hash outputs remain separate. This inventory does not qualify any proof family.",
     "transcript_seed_check": {
      "binds_proof_internals": true,
-     "finding": "The exact native32 bytes are returned by the privacy digest context, generic STARK catalog owner and MKHE proof hash; all are bound into their existing proof-domain frames.",
+     "finding": "The exact native32 bytes are returned by the privacy digest context and the generic STARK catalog owner; both are bound into their existing proof-domain frames.",
      "sites": [
       {
        "path": "crates/iroha_core_privacy/src/privacy_engines/transparent_stark.rs",
@@ -866,13 +854,9 @@
        "path": "crates/iroha_core_zk/src/stark.rs",
        "symbol": "const fn stark_catalog_commitment_bytes_v1() -> &'static [u8; 32] {",
        "literals": ["PRIVACY_EXACT12_CATALOG_COMMITMENT_BYTES_V1"]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_hash.rs",
-       "symbol": "let catalog = PRIVACY_EXACT12_CATALOG_COMMITMENT_BYTES_V1;"
       }
      ],
-     "coordination": "The profiles H.2 freezes for the privacy STARK substrate, the generic native STARK verifier and the MKHE qPCS."
+     "coordination": "The profiles H.2 freezes for the privacy STARK substrate and the generic native STARK verifier."
     }
    },
    "surface": {
@@ -880,7 +864,7 @@
     "extensions": [".rs", ".kt", ".kts", ".java", ".swift", ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".json", ".b64", ".norito", ".toml", ".yaml", ".yml", ".txt", ".tsv"],
     "exclude_prefixes": ["specs/", "scripts/", "docs/", "dist/"],
     "scope_note": "Identifier forms of the Exact12 catalog commitment field and type in code, fixtures and configuration. Documentation, plan ledgers and tooling are not carriers. The phrase with a space names Nexus lane catalogs and is not matched.",
-    "type_files": ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift", "IrohaSwift/Tests/IrohaSwiftTests/PrivacyExact12CapabilityManifestV1Tests.swift", "artifacts/openapi/torii.json", "artifacts/openapi/versions/current/torii.json", "configs/soranexus/taira/privacy_rollout_plan_v1.json", "crates/connect_norito_bridge/src/privacy_capability_ffi_tests.rs", "crates/iroha_core/src/executor_tests.rs", "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "crates/iroha_core_privacy/src/privacy_engines/transparent_stark.rs", "crates/iroha_core_privacy/src/privacy_engines/zk_x509/fixed_algebraic_p256.rs", "crates/iroha_core_privacy/src/privacy_verifier.rs", "crates/iroha_core_zk/src/stark.rs", "crates/iroha_crypto/src/privacy.rs", "crates/iroha_data_model/src/isi/generated_record_identity_tests/native_capture.rs", "crates/iroha_data_model/src/isi/privacy.rs", "crates/iroha_data_model/src/privacy.rs", "crates/iroha_data_model/src/privacy/action_role.rs", "crates/iroha_data_model/src/privacy/exact12_wire.rs", "crates/iroha_data_model/src/privacy/ironwood_wire.rs", "crates/iroha_data_model/src/privacy/proofs.rs", "crates/iroha_data_model/src/privacy/protocol.rs", "crates/iroha_data_model/src/privacy/release_manifest.rs", "crates/iroha_data_model/src/privacy/tests/protocol_and_proofs.rs", "crates/iroha_data_model/src/privacy/tests/release_manifest.rs", "crates/iroha_data_model/src/transaction/signed_model_tests.rs", "crates/iroha_data_model/tests/fixtures/manual_protocol_identity_frames.json", "crates/iroha_data_model/tests/manual_frame_identity/protocol.rs", "crates/iroha_kagami/src/privacy_bootstrap/release.rs", "crates/iroha_torii/assets/openapi/torii.json", "crates/iroha_torii/src/openapi/tests.rs", "crates/iroha_torii/src/openapi/tests/privacy_release_qualification.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_hash.rs", "integration_tests/tests/privacy_exact12_zk_ams_vega_network.rs", "javascript/iroha_js/src/norito.js", "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyCapabilitiesV1.kt", "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyCapabilitiesV1Test.kt", "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyExact12CapabilityManifestV1Test.kt", "python/iroha_python/src/iroha_python/privacy_exact12.py", "python/iroha_python/tests/privacy_exact12_fixture_test.py"],
+    "type_files": ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift", "IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift", "IrohaSwift/Tests/IrohaSwiftTests/PrivacyExact12CapabilityManifestV1Tests.swift", "artifacts/openapi/torii.json", "artifacts/openapi/versions/current/torii.json", "configs/soranexus/taira/privacy_rollout_plan_v1.json", "crates/connect_norito_bridge/src/privacy_capability_ffi_tests.rs", "crates/iroha_core/src/executor_tests.rs", "crates/iroha_core/src/smartcontracts/isi/privacy.rs", "crates/iroha_core_privacy/src/privacy_engines/transparent_stark.rs", "crates/iroha_core_privacy/src/privacy_verifier.rs", "crates/iroha_core_zk/src/stark.rs", "crates/iroha_crypto/src/privacy.rs", "crates/iroha_data_model/src/isi/generated_record_identity_tests/native_capture.rs", "crates/iroha_data_model/src/isi/privacy.rs", "crates/iroha_data_model/src/privacy.rs", "crates/iroha_data_model/src/privacy/action_role.rs", "crates/iroha_data_model/src/privacy/exact12_wire.rs", "crates/iroha_data_model/src/privacy/ironwood_wire.rs", "crates/iroha_data_model/src/privacy/proofs.rs", "crates/iroha_data_model/src/privacy/protocol.rs", "crates/iroha_data_model/src/privacy/release_manifest.rs", "crates/iroha_data_model/src/privacy/tests/protocol_and_proofs.rs", "crates/iroha_data_model/src/privacy/tests/release_manifest.rs", "crates/iroha_data_model/src/transaction/signed_model_tests.rs", "crates/iroha_data_model/tests/fixtures/manual_protocol_identity_frames.json", "crates/iroha_data_model/tests/manual_frame_identity/protocol.rs", "crates/iroha_kagami/src/privacy_bootstrap/release.rs", "crates/iroha_torii/assets/openapi/torii.json", "crates/iroha_torii/src/openapi/tests.rs", "crates/iroha_torii/src/openapi/tests/privacy_release_qualification.rs", "javascript/iroha_js/src/norito.js", "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyCapabilitiesV1.kt", "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyCapabilitiesV1Test.kt", "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyExact12CapabilityManifestV1Test.kt", "python/iroha_python/src/iroha_python/privacy_exact12.py", "python/iroha_python/tests/privacy_exact12_fixture_test.py"],
     "sdk_owners": [
      {
       "path": "crates/iroha_data_model/src/privacy.rs",
@@ -1235,536 +1219,6 @@
    "algorithm": "iroha_crypto::Hash: BLAKE2b-256 with the low bit of the last byte forced to one, and its typed HashOf wrapper"
   },
   {
-   "key": "mkhe.proof-digest",
-   "consumer": "mkhe",
-   "role": "Commitment, transcript-state and challenge-seed digest of the RNS-native qPCS proof of ZK-AMS MKHE. Only the typed 48-byte digest is compiled for production today; the hashing owner is compiled for tests.",
-   "family": "proof-internal",
-   "primitive": "digest384",
-   "output_bytes": 48,
-   "domain_separation": "GoldilocksDigestDomainV1 frame: catalog, protocol, profile, role, phase, level, index, counter, then tagged exact-length payload fields in seven-byte chunks; protocol=iroha.zk-ams.v1.mkhe.rns-native-qpcs, catalog and parameter context reconstructed by the native profile owner.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_hash.rs",
-     "symbol": "pub struct RnsNativeProofDigestV1",
-     "compiled": "production"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_hash.rs",
-     "symbol": "const PROTOCOL_V1: &[u8] = b\"iroha.zk-ams.v1.mkhe.rns-native-qpcs\";",
-     "compiled": "test-only"
-    }
-   ],
-   "canonical_native": {
-    "decision": "proof-internal",
-    "security_model": "per the qPCS profile H.2 freezes",
-    "note": "F.5 names MKHE proof hashes among the native digest consumers. This specification reads that as the outer statement, parameter and receipt identities only: commitment, transcript and challenge-seed hashes are proof-internal even when evaluated natively and follow the profile H.2 freezes for the qPCS. An outer identity that also seeds Fiat-Shamir changes together with the proof profile."
-   }
-  },
-  {
-   "key": "mkhe.payload-blake3",
-   "consumer": "mkhe",
-   "role": "Content digests of MKHE ceremony payloads and published polynomial objects that statements and records refer to. These payload producer sites remain test-only; canonical native outer identities are separately inventoried.",
-   "family": "native",
-   "primitive": "blake3",
-   "output_bytes": 32,
-   "domain_separation": "Plain BLAKE3-256 of the payload bytes; the binding context is carried by the enclosing statement.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective.rs",
-     "symbol": "pub(super) fn cpk_party_b_payload_blake3_v1(",
-     "compiled": "test-only"
-    }
-   ],
-   "canonical_native": {
-    "decision": "already-blake3",
-    "note": "Outer identity of MKHE objects, already BLAKE3-256, in test-only code. C.5 completes the production ceremony; F.5 moves the digest onto the canonical frame when H.2 freezes it.",
-    "transcript_seed_check": {
-     "binds_proof_internals": true,
-     "finding": "The payload digest is a field of the contribution statement digest, which the ceremony transcript and its receipts chain.",
-     "sites": [
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs",
-       "symbol": "hash.update(&contribution.payload_digest);",
-       "literals": ["fn active_contribution_statement_digest("]
-      }
-     ],
-     "coordination": "The MKHE ceremony statements that C.5 completes; the digest and those statements change together."
-    }
-   }
-  },
-  {
-   "key": "mkhe.parameter-identity-keccak",
-   "consumer": "mkhe",
-   "role": "Parameter identities of MKHE: the RNS-BGV profile, its security parameters and resource policy, the RNS-native topology and profile identifier, the packing layout, Galois key schedule, rotations, packing certificate and release root identity, and the collective-ingress construction.",
-   "family": "native",
-   "primitive": "blake3",
-   "output_bytes": 32,
-   "domain_separation": "Canonical NativeCommitmentBuilderV1 BLAKE3-256 framing with catalog=iroha.zk-ams.v1.mkhe, protocol=iroha.zk-ams.v1, role=parameter-identity/release-identity/source-receipt-identity selected by the typed producer, a fixed producer phase, zero coordinates and exact field count. Existing ordered payload fields retain their specified byte order. Proof challenges, entropy expansion and SHAKE packing-root derivation are separate owners.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs",
-     "symbol": "b\"iroha.zk-ams.v1.mkhe.rns-bgv-profile\",",
-     "literals": ["b\"iroha.zk-ams.v1.mkhe.rns-bgv-security-parameters\"", "b\"iroha.zk-ams.v1.mkhe.resource-policy\""],
-     "compiled": "production"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_profile.rs",
-     "symbol": "fn profile_id_v1(",
-     "compiled": "production"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs",
-     "symbol": "fn packing_layout_digest(",
-     "compiled": "production"
-    }
-   ],
-   "surface": {
-    "type_tokens": ["zk_ams_mkhe_manifest_digest_v1", "zk_ams_mkhe_readiness_digest_v1", "zk_ams_compiled_profile_digest_v1", "zk_ams_mkhe_resource_certificate_digest_v1", "zk_ams_mkhe_security_candidate_input_digest_v1", "zk_ams_phase23_equation_certificate_digest_v1"],
-    "extensions": [".rs", ".kt", ".kts", ".java", ".swift", ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".json", ".b64", ".norito", ".toml", ".yaml", ".yml", ".txt", ".tsv"],
-    "exclude_prefixes": ["specs/", "scripts/", "docs/", "dist/"],
-    "scope_note": "The public entry points through which code outside the MKHE module reads these identities.",
-    "type_files": ["crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "crates/iroha_core_privacy/src/privacy_profiles.rs", "crates/iroha_zkp_halo2/src/vega.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_profile.rs"],
-    "sdk_owners": [
-     {
-      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-      "symbol": "pub fn zk_ams_mkhe_manifest_digest_v1() -> Result<[u8; 32], ZkAmsMkheErrorV1> {",
-      "sdk": "rust"
-     }
-    ],
-    "sdks_without_owner": {
-     "swift": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "kotlin": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "javascript": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "python": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "csharp": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity."
-    },
-    "fixtures": [],
-    "fixtures_note": "The identities are recomputed from compiled constants; proof fixtures of the admission relation commit to them through the context frame."
-   },
-   "canonical_native": {
-    "decision": "already-blake3",
-    "security_model": "classical-rom for the T256 arguments; the lattice assumptions of MKHE are separate",
-    "required_property": "collision resistance: an identity names one parameter set, statement or receipt",
-    "note": "Outer parameter identities in the reading of F.5. They are hashed into the certificates that the release manifest digest chains, or are context identities of the qPCS transcript, so they move to the canonical frame only with the proof profile. Current outer producers use that frozen native frame; the stable role key retains its original inventory identifier. Source hashes are provenance, never semantic parameter choices, and this consistency record does not certify construction, resource feasibility or security.",
-    "transcript_seed_check": {
-     "binds_proof_internals": true,
-     "finding": "The release manifest digest hashes the construction digest and the security, resource and packing certificate digests; those certificates hash the security-parameter, resource-policy and profile digests and the packing digests. The manifest digest is framed into the compiled profile digest, field 12 of the context frame that the masked relaxed Spartan argument absorbs before any commitment. The RNS-native profile and topology digests are context identities of the staged qPCS transcript.",
-     "sites": [
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-       "symbol": "hash.push_field(&manifest.security_certificate_digest)",
-       "literals": ["hash.push_field(&manifest.construction_digest)", "hash.push_field(&manifest.packing_certificate_digest)", "hash.push_field(&profile.resource_policy_digest()?)"]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/security.rs",
-       "symbol": "security_parameters_digest: profile.security_parameters_digest()?,"
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs",
-       "symbol": "hash.update(&profile.digest()?);"
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_transcript.rs",
-       "symbol": "struct TranscriptContextIdentitiesV1 {",
-       "literals": ["profile_digest: [u8; 32],", "topology_digest: [u8; 32],"]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "&zk_ams_mkhe_manifest_digest_v1()",
-       "literals": ["fn profile_digest(", "&zk_ams_mkhe_readiness_digest_v1()"]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "push_frame(&mut frame, 12, &compiled_profile_digest_unchecked_v1())?;",
-       "literals": ["fn context_frame("]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "prove_masked_relaxed_precomputation_v1(",
-       "literals": ["&context_frame,"]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs",
-       "symbol": "hash.push_field(&certificate.profile_digest)",
-       "literals": ["fn release_packing_evidence_profile_digest_v1(", "let profile_digest = profile.digest()?;"]
-      }
-     ],
-     "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
-    }
-   }
-  },
-  {
-   "key": "mkhe.release-identity-keccak",
-   "consumer": "mkhe",
-   "role": "Release identities of MKHE: the release manifest and readiness digests, the compiled profile digest of the admission relation, resource and security certificates, wire, resource and known-answer evidence, the Phase II/III equation certificate and implementation descriptors, audit digests and the decryption resource evidence.",
-   "family": "native",
-   "primitive": "blake3",
-   "output_bytes": 32,
-   "domain_separation": "Canonical NativeCommitmentBuilderV1 BLAKE3-256 framing with catalog=iroha.zk-ams.v1.mkhe, protocol=iroha.zk-ams.v1, role=parameter-identity/release-identity/source-receipt-identity selected by the typed producer, a fixed producer phase, zero coordinates and exact field count. Existing ordered payload fields retain their specified byte order. Proof challenges, entropy expansion and SHAKE packing-root derivation are separate owners.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-     "symbol": "pub fn zk_ams_mkhe_readiness_digest_v1() -> Result<[u8; 32], ZkAmsMkheErrorV1> {",
-     "literals": ["b\"iroha.zk-ams.v1.mkhe.release-readiness\","],
-     "compiled": "production"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-     "symbol": "fn compiled_profile_digest_unchecked_v1() -> [u8; 32] {",
-     "compiled": "production"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/security.rs",
-     "symbol": "fn security_certificate_digest_v1(",
-     "compiled": "production"
-    }
-   ],
-   "surface": {
-    "type_tokens": ["zk_ams_mkhe_manifest_digest_v1", "zk_ams_mkhe_readiness_digest_v1", "zk_ams_compiled_profile_digest_v1", "zk_ams_mkhe_resource_certificate_digest_v1", "zk_ams_mkhe_security_candidate_input_digest_v1", "zk_ams_phase23_equation_certificate_digest_v1"],
-    "extensions": [".rs", ".kt", ".kts", ".java", ".swift", ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".json", ".b64", ".norito", ".toml", ".yaml", ".yml", ".txt", ".tsv"],
-    "exclude_prefixes": ["specs/", "scripts/", "docs/", "dist/"],
-    "scope_note": "The public entry points through which code outside the MKHE module reads these identities.",
-    "type_files": ["crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "crates/iroha_core_privacy/src/privacy_profiles.rs", "crates/iroha_zkp_halo2/src/vega.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_profile.rs"],
-    "sdk_owners": [
-     {
-      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-      "symbol": "pub fn zk_ams_mkhe_manifest_digest_v1() -> Result<[u8; 32], ZkAmsMkheErrorV1> {",
-      "sdk": "rust"
-     }
-    ],
-    "sdks_without_owner": {
-     "swift": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "kotlin": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "javascript": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "python": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "csharp": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity."
-    },
-    "fixtures": [],
-    "fixtures_note": "The identities are recomputed from compiled constants; proof fixtures of the admission relation commit to them through the context frame."
-   },
-   "canonical_native": {
-    "decision": "already-blake3",
-    "security_model": "classical-rom for the T256 arguments; the lattice assumptions of MKHE are separate",
-    "required_property": "collision resistance: an identity names one parameter set, statement or receipt",
-    "note": "The manifest and readiness digests are consensus identities of the compiled profile and seed the admission proof. The readiness digest also hashes release-gate bits; P.5 and F.4 remove gates, which changes this identity independently of the digest choice. Current outer producers use that frozen native frame; the stable role key retains its original inventory identifier. Source hashes are provenance, never semantic parameter choices, and this consistency record does not certify construction, resource feasibility or security.",
-    "transcript_seed_check": {
-     "binds_proof_internals": true,
-     "finding": "The release manifest and readiness identities enter the canonical 19-field profile_digest; its raw32 output enters context_frame field12, which the admission proof absorbs before commitments. Readiness remains separately evaluated and incomplete certification is not inferred from an identity.",
-     "sites": [
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-       "symbol": "fn release_manifest_digest_v1(manifest: ZkAmsMkheReleaseManifestV1) -> [u8; 32] {",
-       "literals": ["b\"iroha.zk-ams.v1.mkhe.release-manifest\","]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "&zk_ams_mkhe_manifest_digest_v1()",
-       "literals": ["fn profile_digest(", "&zk_ams_mkhe_readiness_digest_v1()"]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "push_frame(&mut frame, 12, &compiled_profile_digest_unchecked_v1())?;",
-       "literals": ["fn context_frame("]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "prove_masked_relaxed_precomputation_v1(",
-       "literals": ["&context_frame,"]
-      }
-     ],
-     "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
-    }
-   }
-  },
-  {
-   "key": "mkhe.source-receipt-identity-keccak",
-   "consumer": "mkhe",
-   "role": "Source and receipt identities of the RNS-native source layout: source binding, arena context and structural receipt digests.",
-   "family": "native",
-   "primitive": "blake3",
-   "output_bytes": 32,
-   "domain_separation": "Canonical NativeCommitmentBuilderV1 BLAKE3-256 framing with catalog=iroha.zk-ams.v1.mkhe, protocol=iroha.zk-ams.v1, role=parameter-identity/release-identity/source-receipt-identity selected by the typed producer, a fixed producer phase, zero coordinates and exact field count. Existing ordered payload fields retain their specified byte order. Proof challenges, entropy expansion and SHAKE packing-root derivation are separate owners.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source.rs",
-     "symbol": "fn receipt_digest_v1(",
-     "literals": ["fn source_binding_digest_v1(", "fn arena_context_digest_v1("],
-     "compiled": "production"
-    }
-   ],
-   "surface": {
-    "type_tokens": ["zk_ams_mkhe_manifest_digest_v1", "zk_ams_mkhe_readiness_digest_v1", "zk_ams_compiled_profile_digest_v1", "zk_ams_mkhe_resource_certificate_digest_v1", "zk_ams_mkhe_security_candidate_input_digest_v1", "zk_ams_phase23_equation_certificate_digest_v1"],
-    "extensions": [".rs", ".kt", ".kts", ".java", ".swift", ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".json", ".b64", ".norito", ".toml", ".yaml", ".yml", ".txt", ".tsv"],
-    "exclude_prefixes": ["specs/", "scripts/", "docs/", "dist/"],
-    "scope_note": "The public entry points through which code outside the MKHE module reads these identities.",
-    "type_files": ["crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "crates/iroha_core_privacy/src/privacy_profiles.rs", "crates/iroha_zkp_halo2/src/vega.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_profile.rs"],
-    "sdk_owners": [
-     {
-      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-      "symbol": "pub fn zk_ams_mkhe_manifest_digest_v1() -> Result<[u8; 32], ZkAmsMkheErrorV1> {",
-      "sdk": "rust"
-     }
-    ],
-    "sdks_without_owner": {
-     "swift": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "kotlin": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "javascript": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "python": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity.",
-     "csharp": "SDKs receive ZK-AMS parameter, verifier and manifest digests as opaque 32-byte values of the privacy profile; no SDK source computes or names an MKHE identity."
-    },
-    "fixtures": [],
-    "fixtures_note": "The identities are recomputed from compiled constants; proof fixtures of the admission relation commit to them through the context frame."
-   },
-   "canonical_native": {
-    "decision": "already-blake3",
-    "security_model": "classical-rom for the T256 arguments; the lattice assumptions of MKHE are separate",
-    "required_property": "collision resistance: an identity names one parameter set, statement or receipt",
-    "note": "Receipt identities in the reading of F.5. The source layout holds them next to the profile, topology and statement digests that the qPCS transcript binds. Current outer producers use that frozen native frame; the stable role key retains its original inventory identifier. Source hashes are provenance, never semantic parameter choices, and this consistency record does not certify construction, resource feasibility or security.",
-    "transcript_seed_check": {
-     "binds_proof_internals": true,
-     "finding": "The source binding and source receipt digests are two of the twelve context identities of the staged qPCS transcript.",
-     "sites": [
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_transcript.rs",
-       "symbol": "struct TranscriptContextIdentitiesV1 {",
-       "literals": ["source_binding_digest: [u8; 32],", "source_receipt_digest: [u8; 32],"]
-      }
-     ],
-     "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
-    }
-   }
-  },
-  {
-   "key": "mkhe.ceremony-identity-keccak",
-   "consumer": "mkhe",
-   "role": "Ceremony identities of active MKHE rounds: governed roster and key material, proofs of possession, contribution statement digests, round receipts and identifiable-abort records. Every site is compiled for tests only.",
-   "family": "native",
-   "primitive": "keccak",
-   "output_bytes": 32,
-   "domain_separation": "Original Keccak-256 over a domain string of the form iroha.zk-ams.v1.mkhe.<name> followed by big-endian fields and nested 32-byte digests; the producer ledger lists every production function with its domain strings.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs",
-     "symbol": "fn active_contribution_statement_digest(",
-     "literals": ["b\"iroha.zk-ams.v1.mkhe.active-contribution-authentication\""],
-     "compiled": "test-only"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs",
-     "symbol": "fn active_round_receipt_digest(",
-     "literals": ["b\"iroha.zk-ams.v1.mkhe.active-round-receipt\""],
-     "compiled": "test-only"
-    }
-   ],
-   "surface": {
-    "type_tokens": ["ZkAmsMkheActiveContributionV1", "ZkAmsMkheActiveRoundReceiptV1", "ZkAmsMkheGovernedActiveRosterV1"],
-    "extensions": [".rs", ".kt", ".kts", ".java", ".swift", ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".json", ".b64", ".norito", ".toml", ".yaml", ".yml", ".txt", ".tsv"],
-    "exclude_prefixes": ["specs/", "scripts/", "docs/", "dist/"],
-    "scope_note": "The ceremony types whose fields are these identities.",
-    "type_files": ["crates/iroha_zkp_halo2/src/vega.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active/source_stream.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_common_a_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_common_a_v1/creator_replay_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_galois_target_a_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_galois_target_a_v1_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/galois_b_replay_v1_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/rkg_one_h0_h1_replay_v1_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_rkg_one_creator_adapter_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cks_release_proof_size_kats.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/direct_rkg_one_candidate_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/direct_rkg_one_candidate_v1/direct_rkg_one_candidate_v1_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/direct_rkg_one_creator_v2.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/direct_rkg_one_publication_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/direct_rkg_one_publication_v1/direct_rkg_one_lifecycle_v2.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/party_local_rkg_ephemeral_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/party_local_rkg_ephemeral_v1_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/prepared_public_a.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/cks_stream.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/runtime.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/source_stream.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys_evidence_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_ceremony.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation/state_owned_creator_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation/state_owned_secret_adapter_v1.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation_common_a.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_collective_eval_ceremony.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_rkg_ephemeral_membership.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_rkg_ephemeral_membership_tests.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/persistent_decryption_equality.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/persistent_membership_evidence.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_ingress.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/receipt_capability_audit.rs"],
-    "sdk_owners": [
-     {
-      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs",
-      "symbol": "fn active_contribution_statement_digest(",
-      "sdk": "rust"
-     }
-    ],
-    "sdks_without_owner": {
-     "swift": "The ceremony is test-only Rust code; no SDK names its types.",
-     "kotlin": "The ceremony is test-only Rust code; no SDK names its types.",
-     "javascript": "The ceremony is test-only Rust code; no SDK names its types.",
-     "python": "The ceremony is test-only Rust code; no SDK names its types.",
-     "csharp": "The ceremony is test-only Rust code; no SDK names its types."
-    },
-    "fixtures": [],
-    "fixtures_note": "No tracked fixture carries a ceremony identity."
-   },
-   "canonical_native": {
-    "decision": "changes-with-profile",
-    "security_model": "classical-rom for the T256 arguments; the lattice assumptions of MKHE are separate",
-    "required_property": "collision resistance: an identity names one parameter set, statement or receipt",
-    "note": "Statement and receipt identities of the ceremony. They exist only in test-only code today; C.5 completes the production ceremony and applies the frame H.2 freezes.",
-    "transcript_seed_check": {
-     "binds_proof_internals": true,
-     "finding": "A contribution statement digest hashes the round transcript digest and the payload digest, and a round receipt chains the contribution digests, so each identity is bound to the ceremony transcript.",
-     "sites": [
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs",
-       "symbol": "hash.update(&contribution.transcript_digest);",
-       "literals": ["fn active_contribution_statement_digest("]
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs",
-       "symbol": "frame.extend_from_slice(&transcript_digest);",
-       "literals": ["fn active_round_receipt_digest("]
-      }
-     ],
-     "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
-    }
-   }
-  },
-  {
-   "key": "zk-ams.admission-sha256",
-   "consumer": "mkhe",
-   "role": "SHA-256 of the personhood credential and of the registry transition that the ZK-AMS admission relation recomputes, and their native counterparts in the engine adapter.",
-   "family": "in-circuit",
-   "primitive": "sha2-256",
-   "output_bytes": 32,
-   "domain_separation": "SHA-256 over the tags iroha:privacy:zk-ams:phc:v1 and iroha:privacy:zk-ams:registry-transition:v1 and fixed-length fields, constrained by the SHA-256 gadget of the relation.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-     "symbol": "const PHC_HASH_DOMAIN_V1: &[u8] = b\"iroha:privacy:zk-ams:phc:v1\";",
-     "literals": ["const REGISTRY_TRANSITION_DOMAIN_V1: &[u8] = b\"iroha:privacy:zk-ams:registry-transition:v1\";"],
-     "compiled": "production"
-    },
-    {
-     "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-     "symbol": "pub fn zk_ams_registry_transition_root_v1(",
-     "compiled": "production"
-    }
-   ],
-   "canonical_native": {
-    "decision": "proof-internal",
-    "note": "Recomputed inside the admission relation; it follows the in-circuit profile H.2 freezes, not the native candidate."
-   },
-   "algorithm": "SHA-256 (FIPS 180-4)"
-  },
-  {
-   "key": "zk-ams.phase-v-sha3-512",
-   "consumer": "mkhe",
-   "role": "Hash-to-point, Schnorr possession challenge and LSAG transcript of the ZK-AMS phase V ring signature over ristretto255.",
-   "family": "proof-internal",
-   "primitive": "sha3",
-   "output_bytes": 64,
-   "domain_separation": "SHA3-512 with the suite strings iroha-zk-ams-v1:phase-v:lsag-ristretto255-sha3-512 and iroha-zk-ams-v1:batch-admission:seed-possession-schnorr-ristretto255-sha3-512 and labelled fields.",
-   "sites": [
-    {
-     "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-     "symbol": "pub const ZK_AMS_LSAG_SUITE_V1: &[u8] = b\"iroha-zk-ams-v1:phase-v:lsag-ristretto255-sha3-512\";",
-     "literals": ["fn admission_possession_challenge(", "fn hash_public_key_to_point("],
-     "compiled": "production"
-    }
-   ],
-   "canonical_native": {
-    "decision": "proof-internal",
-    "note": "Fiat-Shamir and hash-to-group of a discrete-log argument; it keeps the hash its construction specifies."
-   },
-   "algorithm": "SHA3-256, SHA3-384 and SHA3-512 (FIPS 202)"
-  },
-  {
-   "key": "zk-ams.generator-digest-sha3-256",
-   "consumer": "mkhe",
-   "role": "Identity of the T256 commitment generators and of the ristretto255 suite of the ZK-AMS engine, carried as the generator digest of the proof context.",
-   "family": "native",
-   "primitive": "sha3",
-   "output_bytes": 32,
-   "domain_separation": "SHA3-256 over labelled fields that include the T256 generator digest of the Vega owner.",
-   "sites": [
-    {
-     "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-     "symbol": "pub fn zk_ams_generator_digest_v1() -> [u8; 32] {",
-     "literals": ["hash.update(iroha_zkp_halo2::vega::zk_ams_t256_generator_digest_v1());"],
-     "compiled": "production"
-    }
-   ],
-   "surface": {
-    "type_tokens": ["zk_ams_generator_digest_v1", "zk_ams_t256_generator_digest_v1"],
-    "extensions": [".rs", ".kt", ".kts", ".java", ".swift", ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".json", ".b64", ".norito", ".toml", ".yaml", ".yml", ".txt", ".tsv"],
-    "exclude_prefixes": ["specs/", "scripts/", "docs/", "dist/"],
-    "scope_note": "The two functions that produce the generator identity.",
-    "type_files": ["crates/iroha_core/src/privacy_release_evidence.rs", "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "crates/iroha_core_privacy/src/privacy_profiles.rs", "crates/iroha_core_privacy/src/privacy_verifier.rs", "crates/iroha_zkp_halo2/src/vega.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_encrypted.rs", "integration_tests/tests/privacy_exact12_zk_ams_vega_network.rs", "python/iroha_python/iroha_python_rs/src/privacy_native_actions.rs"],
-    "sdk_owners": [
-     {
-      "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-      "symbol": "pub fn zk_ams_generator_digest_v1() -> [u8; 32] {",
-      "sdk": "rust"
-     },
-     {
-      "path": "python/iroha_python/iroha_python_rs/src/privacy_native_actions.rs",
-      "symbol": "generator_digest: zk_ams_generator_digest_v1(),",
-      "sdk": "python"
-     }
-    ],
-    "sdks_without_owner": {
-     "swift": "The digest is computed by the engine; no source of this SDK names it.",
-     "kotlin": "The digest is computed by the engine; no source of this SDK names it.",
-     "javascript": "The digest is computed by the engine; no source of this SDK names it.",
-     "csharp": "The digest is computed by the engine; no source of this SDK names it."
-    },
-    "fixtures": [],
-    "fixtures_note": "Proof fixtures commit to it through the context frame."
-   },
-   "canonical_native": {
-    "decision": "changes-with-profile",
-    "security_model": "classical-rom",
-    "required_property": "second-preimage resistance against one compiled value",
-    "note": "A parameter identity in the reading of F.5; it is field 11 of the context frame of the admission proof.",
-    "transcript_seed_check": {
-     "binds_proof_internals": true,
-     "finding": "The adapter passes the generator digest into the proof context, where it is framed before any commitment.",
-     "sites": [
-      {
-       "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-       "symbol": "generator_digest: zk_ams_generator_digest_v1(),"
-      },
-      {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "push_frame(&mut frame, 11, &context.generator_digest)?;"
-      }
-     ],
-     "coordination": "The ZK-AMS admission relation profile."
-    }
-   }
-  },
-  {
-   "key": "vega.transcript-keccak",
-   "consumer": "vega",
-   "role": "Fiat-Shamir transcript and challenge derivation of the Vega T256 Spartan, sum-check, Hyrax and Bulletproof arguments, shared by the direct MKHE relations.",
-   "family": "proof-internal",
-   "primitive": "keccak",
-   "output_bytes": 32,
-   "domain_separation": "Original Keccak-256 delimiter with per-argument labels; owners are zeroizing and forkable.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/sponge.rs",
-     "symbol": "pub(super) struct Keccak256",
-     "compiled": "production"
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/bulletproof_t256_transcript_v1.rs",
-     "symbol": "const T256_BP_TRANSCRIPT_DOMAIN_V1: &[u8] = b\"iroha.generalized-bulletproof.t256.transcript.v1\";",
-     "literals": ["b\"iroha.generalized-bulletproof.t256.challenge.v1\""]
-    }
-   ],
-   "canonical_native": {
-    "decision": "retained-family",
-    "note": "Transcript of the Spartan/Nova and Bulletproof families over T256; it keeps the hash its construction specifies."
-   },
-   "algorithm": "Keccak-f[1600] with the original Keccak-256 padding, and files that name the Keccak permutation behind SHA-3"
-  },
-  {
-   "key": "vega.xof-shake256",
-   "consumer": "vega",
-   "role": "Expansion of labels into generators, scalars and sampling streams for the Vega and MKHE arguments.",
-   "family": "proof-internal",
-   "primitive": "shake",
-   "output_bytes": 32,
-   "domain_separation": "SHAKE256 of a label and context; output length chosen by the caller.",
-   "sites": [
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/sponge.rs",
-     "symbol": "pub(super) struct Shake256Reader",
-     "compiled": "production"
-    }
-   ],
-   "canonical_native": {
-    "decision": "retained-family",
-    "note": "Parameter and challenge expansion of a distinct proof family."
-   },
-   "algorithm": "SHAKE128 and SHAKE256 extendable-output functions (FIPS 202)"
-  },
-  {
    "key": "fastpq.digest384",
    "consumer": "fastpq",
    "role": "Six-lane digest used as Merkle leaf and node hash, statement digest and public identity by the FASTPQ-style STARK engines and their callers.",
@@ -2036,7 +1490,7 @@
   {
    "key": "privacy-substrate.outer-sha3-384",
    "consumer": "privacy-substrate",
-   "role": "Byte commitments, Merkle nodes and transcript frames of the privacy transparent STARK substrate used by the note family, the ZK-ACE transforms and the X509 aggregate.",
+   "role": "Byte commitments, Merkle nodes and transcript frames of the privacy transparent STARK substrate used by the note family and the ZK-ACE transforms.",
    "family": "proof-internal",
    "primitive": "sha3",
    "output_bytes": 48,
@@ -2071,28 +1525,6 @@
    "canonical_native": {
     "decision": "retained-family",
     "note": "In-circuit hash of the note relations; H.2 decides the in-circuit profile from measured cost."
-   },
-   "algorithm": "SHA-256 (FIPS 180-4)"
-  },
-  {
-   "key": "x509.certificate-sha2",
-   "consumer": "x509",
-   "role": "SHA-256 of certificate, CRL and projection bytes that the X509 relation recomputes with its word-oriented SHA-256 AIR.",
-   "family": "in-circuit",
-   "primitive": "sha2-256",
-   "output_bytes": 32,
-   "domain_separation": "FIPS 180-4 SHA-256 as the certificate signature algorithms fix it (RFC 5280); no domain separation is available. Each 32-bit word is stored once with a Boolean decomposition and bound by address-sorted grand products.",
-   "sites": [
-    {
-     "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha256_word_air.rs",
-     "symbol": "pub const ZK_X509_SHA256_WORD_AIR_DESCRIPTOR_V1: &[u8]",
-     "literals": ["const SHA256_ROUND_CONSTANTS_V1: [u32; 64] = ["],
-     "compiled": "production"
-    }
-   ],
-   "canonical_native": {
-    "decision": "standard-internal",
-    "note": "Dictated by X.509; not replaceable. The Boolean-circuit SHA-256 in zk_x509/sha256_air.rs is a test-only differential oracle, not the release relation."
    },
    "algorithm": "SHA-256 (FIPS 180-4)"
   },
@@ -2789,18 +2221,17 @@
    ],
    "canonical_native": {
     "decision": "already-blake3",
-    "note": "The outer statement identity that F.5 calls MKHE proof hashes when read as outer identities; it is shared by all twelve protocols and already BLAKE3-256. F.5 moves it onto the canonical frame.",
+    "note": "The outer statement identity; it is shared by all twelve protocols and already BLAKE3-256. F.5 moves it onto the canonical frame.",
     "transcript_seed_check": {
      "binds_proof_internals": true,
-     "finding": "Engines absorb the statement digest into their proof context: the ZK-AMS admission relation frames it as context field 5 before any commitment.",
+     "finding": "Engines absorb the statement digest into their proof context: the Bootle Lantern presentation transcript frames it into its challenge binding.",
      "sites": [
       {
-       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams.rs",
-       "symbol": "push_frame(&mut frame, 5, &context.statement_digest)?;",
-       "literals": ["fn context_frame("]
+       "path": "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/transcript.rs",
+       "symbol": "absorb_frame_checked(state, &binding.statement_digest)?;"
       },
       {
-       "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
+       "path": "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/mod.rs",
        "symbol": "statement_digest: *statement_digest.as_bytes(),"
       }
      ],
@@ -2871,7 +2302,7 @@
    ],
    "canonical_native": {
     "decision": "retained-family",
-    "note": "Transaction truth, not evidence metadata, and not named by REQ-063. At least the personhood credential hash and the registry transition are recomputed inside the ZK-AMS admission relation (zk-ams.admission-sha256), so they keep the hash that relation constrains; F.5 reviews the others one by one before moving any of them."
+    "note": "Transaction truth, not evidence metadata, and not named by REQ-063. F.5 reviews them one by one before moving any of them."
    },
    "algorithm": "SHA-256 (FIPS 180-4)"
   },
@@ -3038,7 +2469,7 @@
     "digest384": {
      "class": "proof-internal",
      "note": "Remaining typed 48-byte proof digest fields and legacy-representation refusal tests are distinct from the exact native32 catalog.",
-     "roles": ["fastpq.digest384", "zk-ace.identity-digest384", "mkhe.proof-digest"]
+     "roles": ["fastpq.digest384", "zk-ace.identity-digest384"]
     },
     "hmac": {
      "class": "kdf-or-mac",
@@ -3172,55 +2603,6 @@
     "sha3": {
      "class": "kdf-or-mac",
      "note": "SHA3-512 inside the key derivation and SHA3-256 in the memo key schedule."
-    }
-   }
-  },
-  "mkhe": {
-   "description": "ZK-AMS native40 and MKHE: ceremony objects, direct relations, RNS-native qPCS and its privacy-engine adapter.",
-   "uses": {
-    "blake3": {
-     "class": "role",
-     "note": "Canonical native parameter/release/source-receipt outer identities plus separately scoped test-only ceremony payload content digests. Proof-internal hashes retain their owners.",
-     "roles": ["mkhe.payload-blake3", "mkhe.parameter-identity-keccak", "mkhe.release-identity-keccak", "mkhe.source-receipt-identity-keccak"]
-    },
-    "digest384": {
-     "class": "role",
-     "note": "RNS-native qPCS proof digest.",
-     "roles": ["mkhe.proof-digest"]
-    },
-    "iroha-hash": {
-     "class": "ledger-identity",
-     "roles": ["ledger.identity-hash"],
-     "note": "Typed ledger identity hashes of records, transactions and statements."
-    },
-    "keccak": {
-     "class": "role",
-     "note": "Retained Vega proof challenges, test-only active ceremony identities and test polynomial bindings; migrated native outer parameter/release/source-receipt identities are BLAKE3.",
-     "roles": ["mkhe.ceremony-identity-keccak", "vega.transcript-keccak"]
-    },
-    "pedersen": {
-     "class": "commitment-scheme",
-     "note": "T256 vector-Pedersen commitments of the direct relations."
-    },
-    "poseidon": {
-     "class": "label-only",
-     "note": "Profile strings and counters of the six-lane digest.",
-     "roles": ["mkhe.proof-digest"]
-    },
-    "sha2-256": {
-     "class": "role",
-     "note": "SHA-256 constrained by the admission relation and its native counterparts, and estimator and tool digests of the security evidence.",
-     "roles": ["zk-ams.admission-sha256"]
-    },
-    "sha3": {
-     "class": "role",
-     "note": "SHA3-512 of the phase V ring signature and possession proof, the SHA3-256 generator digest, and a parameter-digest label.",
-     "roles": ["zk-ams.phase-v-sha3-512", "zk-ams.generator-digest-sha3-256"]
-    },
-    "shake": {
-     "class": "role",
-     "note": "Sampling and expansion.",
-     "roles": ["vega.xof-shake256"]
     }
    }
   },
@@ -3363,43 +2745,6 @@
     "sha3": {
      "class": "test-or-tooling",
      "note": "Only tests, fixtures, benches or tooling of this consumer name it."
-    }
-   }
-  },
-  "vega": {
-   "description": "Vega T256 Spartan/Nova, Hyrax and Bulletproof arguments and the Vega credential engine adapter.",
-   "uses": {
-    "digest384": {
-     "class": "proof-internal",
-     "note": "Re-export of the typed six-lane MKHE proof digest.",
-     "roles": ["mkhe.proof-digest"]
-    },
-    "iroha-hash": {
-     "class": "ledger-identity",
-     "roles": ["ledger.identity-hash"],
-     "note": "Typed ledger identity hashes of records, transactions and statements."
-    },
-    "keccak": {
-     "class": "role",
-     "note": "Transcripts.",
-     "roles": ["vega.transcript-keccak"]
-    },
-    "pedersen": {
-     "class": "commitment-scheme",
-     "note": "Pedersen and Hyrax commitments."
-    },
-    "poseidon": {
-     "class": "test-or-tooling",
-     "note": "Only tests, fixtures, benches or tooling of this consumer name it."
-    },
-    "sha2-256": {
-     "class": "in-circuit",
-     "note": "SHA-256 constrained by the mDL credential relation, as the credential format requires."
-    },
-    "shake": {
-     "class": "role",
-     "note": "Expansion.",
-     "roles": ["vega.xof-shake256"]
     }
    }
   },
@@ -3624,36 +2969,17 @@
    }
   },
   "x509": {
-   "description": "ZK-X509 relation, aggregate adapter and release evidence.",
+   "description": "X509 statement, certificate and record types, their refused submission handler and the SDK wire readers.",
    "uses": {
     "blake3": {
      "class": "role",
-     "note": "The Swift and JavaScript X509 transaction builders and the C# X509 fixture checks recompute the ledger's BLAKE3 digests of the direct X509 transaction: the privacy statement digest, the request public-input, ordered-intent and action-statement digests and the proof attachment content hash, all owned by iroha_data_model; a data-model test recomputes the public-input digest. The engine's pinned transcript frames bind the native BLAKE3 Exact12 catalog commitment.",
-     "roles": ["privacy.statement-digest-blake3", "catalog.exact12-commitment"]
-    },
-    "digest384": {
-     "class": "role",
-     "note": "Statement and test digests.",
-     "roles": ["fastpq.digest384"]
+     "note": "The Swift and JavaScript X509 wire readers and the C# X509 fixture checks recompute the ledger's BLAKE3 digests of the direct X509 transaction: the privacy statement digest, the request public-input, ordered-intent and action-statement digests and the proof attachment content hash, all owned by iroha_data_model; a data-model test recomputes the public-input digest.",
+     "roles": ["privacy.statement-digest-blake3"]
     },
     "iroha-hash": {
      "class": "ledger-identity",
      "roles": ["ledger.identity-hash"],
      "note": "Typed ledger identity hashes of records, transactions and statements."
-    },
-    "sha2-256": {
-     "class": "role",
-     "note": "Certificate hashing in the word-oriented SHA-256 AIR, its word-memory challenges and descriptor digests.",
-     "roles": ["x509.certificate-sha2"]
-    },
-    "sha2-512": {
-     "class": "standard-internal",
-     "note": "SHA-384 object identifier of certificate signature algorithms."
-    },
-    "sha3": {
-     "class": "proof-internal",
-     "note": "SHA3-384 outer hash of the privacy STARK substrate: commitments, Merkle nodes and transcript frames of the X509 segments.",
-     "roles": ["privacy-substrate.outer-sha3-384"]
     }
    }
   },
@@ -4473,7 +3799,7 @@
    }
   },
   "vole-in-the-head": {
-   "description": "State-free FAEST v3.0-derived VOLE-in-the-head backend, owned only by crates/iroha_zkp_vole. Experimental and unqualified; distinct from Halo2, Bulletproofs, lattice PCS and Spartan/Nova, with experimental derivation in iroha_core_zk and no binding protocol effect.",
+   "description": "State-free FAEST v3.0-derived VOLE-in-the-head backend, owned only by crates/iroha_zkp_vole. Experimental and unqualified; distinct from Halo2, Bulletproofs and lattice PCS, with experimental derivation in iroha_core_zk and no binding protocol effect.",
    "uses": {
     "keccak": {
      "class": "proof-internal",
@@ -4523,7 +3849,7 @@
   "scope": {
    "file_granularity_prefixes": ["crates/fastpq_isi/", "crates/fastpq_prover/", "crates/iroha_zkp_halo2/", "crates/iroha_zkp_poseidon/", "crates/iroha_zkp_vole/", "crates/iroha_parliament_ballot_proof/", "crates/kaigi_zk/", "crates/zk_ace_prover/", "crates/iroha_fhe/", "crates/soranet_pq/", "crates/iroha_core_privacy/", "crates/iroha_core_zk/", "crates/iroha_crypto/", "crates/iroha_plonk/", "crates/iroha_plonk_gadgets/", "crates/iroha_plonk_oracle/", "crates/iroha_pasta/", "crates/iroha_core/src/smartcontracts/ivm/", "crates/ivm/", "crates/ivm_abi/"],
    "file_granularity_path_roots": ["crates/", "IrohaSwift/", "kotlin/", "java/", "javascript/", "python/", "csharp/", "integration_tests/"],
-   "file_granularity_path_pattern": "privacy|confidential|kaigi|zk|fastpq|ram_?lfe|fhe|mkhe|x509|axt|nullifier|spent|shield|halo2|poseidon|stark|vega|orchard|masp|pgc|verange|jindo|lantern|fcmp|soracloud|bfv|bgv|keyed_commitment|authority_registry|execution_proofs|contract_state_proof|^crates/iroha_core/src/smartcontracts/isi/game_partition/unit_step(?:\\.rs$|/)",
+   "file_granularity_path_pattern": "privacy|confidential|kaigi|zk|fastpq|ram_?lfe|fhe|x509|axt|nullifier|spent|shield|halo2|poseidon|stark|vega|orchard|masp|pgc|verange|jindo|lantern|fcmp|soracloud|bfv|bgv|keyed_commitment|authority_registry|execution_proofs|contract_state_proof|^crates/iroha_core/src/smartcontracts/isi/game_partition/unit_step(?:\\.rs$|/)",
    "tree_unit_overrides": [
     {
      "pattern": "^vendor/",
@@ -4572,10 +3898,6 @@
    {
     "pattern": "kaigi",
     "consumer": "kaigi"
-   },
-   {
-    "pattern": "zk_ams|mkhe",
-    "consumer": "mkhe"
    },
    {
     "pattern": "x509",
@@ -4654,10 +3976,6 @@
     "consumer": "fastpq"
    },
    {
-    "pattern": "vega",
-    "consumer": "vega"
-   },
-   {
     "pattern": "bulletproof",
     "consumer": "bulletproofs"
    },
@@ -4725,10 +4043,9 @@
    "IrohaSwift/Sources/IrohaSwift/PrivacyExact12CapabilityManifestV1.swift": ["sha2-256"],
    "IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift": ["blake2b", "blake3"],
    "IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift": ["sha3"],
-   "IrohaSwift/Sources/IrohaSwift/PrivacyX509TransactionV1.swift": ["blake3"],
+   "IrohaSwift/Sources/IrohaSwift/PrivacyX509WireV1.swift": ["blake3"],
    "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift": ["blake3", "hkdf", "iroha-hash", "pedersen", "poseidon", "sha2-256", "sha3", "sm3"],
    "IrohaSwift/Sources/IrohaSwift/VerifyingKeyBackendTag.swift": ["poseidon"],
-   "IrohaSwift/Sources/IrohaSwift/ZkX509SigningPreparationV1.swift": ["sha2-256"],
    "IrohaSwift/Tests/IrohaSwiftTests/BootleLanternIssuanceClientV1Tests.swift": ["sha2-256"],
    "IrohaSwift/Tests/IrohaSwiftTests/DiagnosticIdentifierBfvEnvelopeBuilder.swift": ["blake2b", "sha2-512"],
    "IrohaSwift/Tests/IrohaSwiftTests/Halo2PastaTests.swift": ["blake2b"],
@@ -4736,10 +4053,9 @@
    "IrohaSwift/Tests/IrohaSwiftTests/PrivacyExact12CapabilityManifestV1Tests.swift": ["sha2-256", "sha3"],
    "IrohaSwift/Tests/IrohaSwiftTests/PrivacyExact12FixtureBundleTests.swift": ["blake3", "iroha-hash"],
    "IrohaSwift/Tests/IrohaSwiftTests/PrivacyNativeBridgeTests.swift": ["sha2-256", "sha3"],
-   "IrohaSwift/Tests/IrohaSwiftTests/PrivacyX509TransactionV1Tests.swift": ["blake3"],
+   "IrohaSwift/Tests/IrohaSwiftTests/PrivacyX509WireV1Tests.swift": ["blake3"],
    "IrohaSwift/Tests/IrohaSwiftTests/ToriiClientTests.swift": ["blake2b", "blake3", "hkdf", "pedersen", "poseidon", "sha2-256", "sha3"],
    "IrohaSwift/Tests/IrohaSwiftTests/VerifyingKeyBackendTagTests.swift": ["poseidon", "poseidon2", "sha2-256", "sha2-512"],
-   "IrohaSwift/Tests/IrohaSwiftTests/ZkX509SigningPreparationV1Tests.swift": ["sha2-256"],
    "crates/connect_norito_bridge/include/connect_norito_bridge.h": ["blake3", "poseidon", "sha2-256"],
    "crates/connect_norito_bridge/src/bin/soracloud_request_signer.rs": ["iroha-hash"],
    "crates/connect_norito_bridge/src/confidential_note_ffi.rs": ["iroha-hash", "poseidon"],
@@ -4747,8 +4063,6 @@
    "crates/connect_norito_bridge/src/platform_jni/gpu.rs": ["poseidon"],
    "crates/connect_norito_bridge/src/platform_jni/gpu/poseidon.rs": ["poseidon", "poseidon2"],
    "crates/connect_norito_bridge/src/privacy_capability_ffi_tests.rs": ["iroha-hash"],
-   "crates/connect_norito_bridge/src/zk_x509_holder_ffi.rs": ["sha2-256"],
-   "crates/connect_norito_bridge/src/zk_x509_holder_ffi/tests.rs": ["iroha-hash"],
    "crates/fastpq_isi/src/compact_challenge.rs": ["keccak", "poseidon", "shake"],
    "crates/fastpq_isi/src/compact_challenge/tests.rs": ["keccak", "sha3", "shake"],
    "crates/fastpq_isi/src/keccak256.rs": ["keccak", "poseidon", "sha3", "shake"],
@@ -4830,6 +4144,7 @@
    "crates/fastpq_prover/src/backend/tests.rs": ["digest384", "poseidon"],
    "crates/fastpq_prover/src/backend/transcript_profile.rs": ["sha3", "shake"],
    "crates/fastpq_prover/src/backend/transcript_profile/tests.rs": ["sha2-256", "sha3"],
+   "crates/fastpq_prover/src/backend/xmss_stark.rs": ["keccak"],
    "crates/fastpq_prover/src/bin/fastpq_cuda_bench.rs": ["digest384", "poseidon"],
    "crates/fastpq_prover/src/bin/fastpq_fixture_rebind.rs": ["poseidon"],
    "crates/fastpq_prover/src/bin/fastpq_json.rs": ["iroha-hash", "poseidon", "sha2-256"],
@@ -5026,10 +4341,8 @@
    "crates/iroha_core/src/privacy_release_evidence/kaigi.rs": ["iroha-hash"],
    "crates/iroha_core/src/privacy_release_evidence/kaigi/tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/privacy_release_evidence/network_actions.rs": ["sha2-256"],
-   "crates/iroha_core/src/privacy_release_evidence/tests.rs": ["digest384", "keccak", "poseidon", "sha2-256"],
-   "crates/iroha_core/src/privacy_release_evidence/vega.rs": ["sha2-256"],
+   "crates/iroha_core/src/privacy_release_evidence/tests.rs": ["digest384", "poseidon", "sha2-256"],
    "crates/iroha_core/src/privacy_release_evidence/verange_and_rng.rs": ["digest384", "poseidon", "sha2-256"],
-   "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs": ["sha2-256"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source.rs": ["iroha-hash"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/axt.rs": ["iroha-hash"],
    "crates/iroha_core/src/query/native_context_archive/fastpq_source/read/decode.rs": ["iroha-hash"],
@@ -5251,20 +4564,6 @@
    "crates/iroha_core_privacy/src/ironwood_replay.rs": ["lthash"],
    "crates/iroha_core_privacy/src/ironwood_state_rows.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark.rs": ["keccak", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/initial_preflighted_cost_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/joined_initial_coalescing.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/joined_observation_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/joined_trace.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/joined_trace_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/reduced_trace_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/retained_commitment.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/retained_commitment_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/retained_polynomial_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/retained_scalar_commitment.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/retained_scalar_commitment_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/row_streams.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/streaming_commitment.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark/streaming_commitment_tests.rs": ["sha3"],
    "crates/iroha_core_privacy/src/privacy_engines/anonymous_pgc.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/anonymous_pgc/bootstrap.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/anonymous_pgc/payment.rs": ["pedersen", "sha2-256"],
@@ -5332,8 +4631,6 @@
    "crates/iroha_core_privacy/src/privacy_engines/pq_masp/stark.rs": ["iroha-hash", "sha2-256", "sha3"],
    "crates/iroha_core_privacy/src/privacy_engines/pq_masp/wire.rs": ["hkdf", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs": ["blake3", "poseidon", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash_avx2_tests.rs": ["keccak", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash_persistent_avx2_tests.rs": ["sha3"],
    "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_pair.rs": ["keccak", "sha3"],
    "crates/iroha_core_privacy/src/privacy_engines/private_swap/air.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/private_swap/ledger.rs": ["sha2-256"],
@@ -5348,128 +4645,17 @@
    "crates/iroha_core_privacy/src/privacy_engines/shared_note_profile_constraints.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/shared_note_sha256_helpers.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/transparent_stark.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/vega.rs": ["iroha-hash", "sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/vega/artifacts.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/vega/mdl.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/verange.rs": ["pedersen", "sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/zk_ace.rs": ["blake3", "digest384", "iroha-hash", "poseidon", "sha2-256", "sha3", "shake"],
    "crates/iroha_core_privacy/src/privacy_engines/zk_ace_stark.rs": ["blake3", "digest384", "iroha-hash", "poseidon", "sha3", "shake"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs": ["iroha-hash", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_joint_prover.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_joint_prover_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_joint_verifier.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_private_links.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_private_links_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stages.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stages_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stark.rs": ["digest384", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/air.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/certificate.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_joint.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_pre_aux.rs": ["blake3", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs": ["iroha-hash"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der.rs": ["sha2-256", "sha2-512"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air_rfc5280_io_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_stark.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_stark_descriptor_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_stark_unit_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine.rs": ["blake3", "digest384", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/errors.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/fixed_algebraic.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/fixed_algebraic_p256.rs": ["blake3", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/fixed_algebraic_sha.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder.rs": ["iroha-hash", "sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/io_air.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/io_air_cleanup_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/main_assembly.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/main_io.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/merkle.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/mod.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_aggregate_adapter.rs": ["digest384", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_cross_trace_bus.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_ecdsa_air.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_external_binding_air.rs": ["digest384", "sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_reduction_air.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_scalar_bit_bus.rs": ["digest384", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_trace.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/p256_value_bus.rs": ["digest384", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs": ["digest384", "sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile/readiness_certificates.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/projection_air.rs": ["iroha-hash", "sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/projection_air_cleanup_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/proof_instance.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/prover_observation.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/prover_observation_transform.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs": ["iroha-hash", "sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/presentation_interval_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/release_fixture.rs": ["iroha-hash"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha256_air.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha256_word_air.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_call_bus_rfc_binding_tests.rs": ["digest384", "sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_call_bus_stark.rs": ["digest384", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_circuit_reuse_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_fixed_schedule_reuse_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_frame_prefix_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_native_base_cache_source_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_projection_bus_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_word_stark.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark.rs": ["digest384", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/der_and_native_proof_tests.rs": ["blake3", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_aggregate.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_links.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_links_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_resources.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_ca_resources_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_composition_ownership_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_digest_joins.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_binding.rs": ["iroha-hash", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_binding_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fixed_replay_batch_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fp4_air_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_fri_retention_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_full_coset_avx2_tests.rs": ["blake3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_full_dispatch_tests.rs": ["blake3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_initial_readonly_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_joint.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_key_joins.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_log16_fixed_cost_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_mask_sampling_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_native_boundary_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_oods_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_p256_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_crl_times.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_sha_digests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_sha_digests_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_cache_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_quotient_denominator_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resource_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_fp4_air_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_union.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_union_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_family_batch_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_linear_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_links.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_trace_replay.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform_observation.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/native_registration_tests.rs": ["sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/proof_size_redesign_tests.rs": ["sha2-256"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/registration_phase_tests.rs": ["blake3", "iroha-hash", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/support_and_io_tests.rs": ["iroha-hash", "sha2-256", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_engines/zk_x509/verifier_profile.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_profiles.rs": ["blake3", "digest384", "poseidon", "sha2-256", "sha3", "shake"],
    "crates/iroha_core_privacy/src/privacy_profiles_tests.rs": ["iroha-hash", "poseidon", "sha3"],
-   "crates/iroha_core_privacy/src/privacy_state.rs": ["blake3", "iroha-hash", "sha2-256"],
+   "crates/iroha_core_privacy/src/privacy_state.rs": ["blake3", "sha2-256"],
    "crates/iroha_core_privacy/src/privacy_state/pgc_account_root.rs": ["blake3"],
    "crates/iroha_core_privacy/src/privacy_state/public_reserve_digest_tests.rs": ["blake3"],
-   "crates/iroha_core_privacy/src/privacy_state/test_fixtures.rs": ["iroha-hash", "sha2-256"],
+   "crates/iroha_core_privacy/src/privacy_state/test_fixtures.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_verifier.rs": ["iroha-hash", "sha2-256", "sha3"],
    "crates/iroha_core_privacy/src/privacy_verifier/governed_binding_tests.rs": ["sha3"],
-   "crates/iroha_core_privacy/src/privacy_verifier/x509_attachment/tests.rs": ["iroha-hash"],
-   "crates/iroha_core_privacy/tests/common/zk_x509_der.rs": ["sha2-256"],
    "crates/iroha_core_privacy/tests/fastpq_phase_tree_measurement.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core_privacy/tests/orchard_compatibility.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_core_privacy/tests/state_commitment_candidates_measurement.rs": ["blake2b", "blake3", "digest384", "poseidon", "poseidon2", "rescue", "sha2-256"],
@@ -5956,7 +5142,6 @@
    "crates/iroha_js_codec/src/verifying_key_instruction_tests.rs": ["poseidon"],
    "crates/iroha_js_host/src/kaigi_authorization_v1.rs": ["iroha-hash"],
    "crates/iroha_js_host/src/lib.rs": ["blake2b", "blake3", "iroha-hash", "poseidon", "sha3"],
-   "crates/iroha_js_host/src/privacy_x509_transaction/tests.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_kagami/src/privacy_bootstrap/release.rs": ["blake3", "iroha-hash", "sha2-256"],
    "crates/iroha_kaigi_route/src/client/circuit.rs": ["sha2-256"],
    "crates/iroha_kaigi_route/src/client/relay.rs": ["argon2", "sha2-256"],
@@ -6146,6 +5331,7 @@
    "crates/iroha_torii/src/soracloud.rs": ["iroha-hash", "sha3"],
    "crates/iroha_torii/src/soracloud/control_plane_lease_tests.rs": ["iroha-hash"],
    "crates/iroha_torii/src/soracloud/tests/agent_runtime_status.rs": ["iroha-hash"],
+   "crates/iroha_torii/src/soracloud/tests/app_infra_status.rs": ["iroha-hash"],
    "crates/iroha_torii/src/test_utils.rs": ["iroha-hash", "pedersen", "poseidon"],
    "crates/iroha_torii/src/tests/lib_routed_reads/routed_read_source_bounds.rs": ["iroha-hash", "pedersen", "poseidon"],
    "crates/iroha_torii/src/tests/lib_strict_request_targets.rs": ["poseidon"],
@@ -6163,6 +5349,7 @@
    "crates/iroha_torii/tests/zk_roots_handler_integration.rs": ["pedersen", "poseidon"],
    "crates/iroha_torii/tests/zk_vk_post_integration.rs": ["iroha-hash"],
    "crates/iroha_torii_shared/src/ram_lfe.rs": ["hkdf", "iroha-hash", "sha3"],
+   "crates/iroha_torii_shared/src/soracloud_status.rs": ["iroha-hash"],
    "crates/iroha_world_tables/src/tables.rs": ["iroha-hash", "pedersen", "poseidon"],
    "crates/iroha_zkp_halo2/src/backend/bn254.rs": ["sha3"],
    "crates/iroha_zkp_halo2/src/backend/pallas.rs": ["sha3"],
@@ -6174,191 +5361,6 @@
    "crates/iroha_zkp_halo2/src/lib.rs": ["poseidon", "sha3"],
    "crates/iroha_zkp_halo2/src/params.rs": ["sha3"],
    "crates/iroha_zkp_halo2/src/transcript.rs": ["sha3"],
-   "crates/iroha_zkp_halo2/src/vega.rs": ["digest384", "sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/bulletproof_t256.rs": ["keccak", "pedersen", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/bulletproof_t256_prover_workspace_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/bulletproof_t256_streaming_constraint_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/bulletproof_t256_transcript_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/canonical_mc_exact.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/circuit.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/commitment.rs": ["pedersen"],
-   "crates/iroha_zkp_halo2/src/vega/curve.rs": ["shake"],
-   "crates/iroha_zkp_halo2/src/vega/date.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/engine.rs": ["keccak", "sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/figure9.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/figure9_layout.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/final_opening.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/random_nova.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/relaxed_spartan.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/rng.rs": ["keccak", "sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/semantic_engine.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/sha256.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/split_adapter.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/microsoft_mc/verifier_key.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/p256.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/sha256.rs": ["sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/sponge.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/transcript.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams.rs": ["digest384", "keccak", "sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs": ["blake3", "digest384", "keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active/source_stream.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding.rs": ["blake3", "keccak", "pedersen"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_common_a_v1.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_common_a_v1_tests.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_galois_target_a_v1.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_galois_target_a_v1_tests.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/kats.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/galois_semantic_verifier_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/galois_semantic_verifier_v1_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/rkg_one_semantic_verifier_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/rkg_one_semantic_verifier_v1_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/rkg_one_creator_membership_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/rkg_one_creator_prover_v1/transcript_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/galois_b_replay_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/galois_b_replay_v1_tests.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/rkg_one_h0_h1_replay_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/rkg_one_h0_h1_replay_v1_tests.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_rkg_one_creator_adapter_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_tests.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cks.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cks_release_proof_size_kats.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/direct_rkg_one_publication_v1/direct_rkg_one_lifecycle_record_v2.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_radix_range_v2.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/original_source_ingress_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/radix_source_cursor_v2.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1.rs": ["keccak", "pedersen"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1/existing_radix_candidate_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1/existing_radix_candidate_v1_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1/retained_source_u15_kernel_v1_tests.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1_tests.rs": ["pedersen"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2_tests.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2_tests.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/tests.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys.rs": ["blake3", "keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/cks_stream.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/evidence_set.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/runtime.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/source_stream.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/streaming_automorphism.rs": ["blake3"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys_evidence_tests.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys_tests.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_keys.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_ceremony.rs": ["blake3"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation.rs": ["blake3", "keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation/state_owned_creator_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation/state_owned_secret_adapter_v1.rs": ["blake3"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation/state_owned_secret_adapter_v1_tests.rs": ["blake3"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation_common_a.rs": ["shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption.rs": ["blake3", "keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption_streaming.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption_streaming_tests.rs": ["blake3", "keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption_tests.rs": ["blake3", "keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_collective_eval_ceremony.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_object_transport.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_rkg_ephemeral_membership.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_rkg_ephemeral_membership_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/exact_eight_chunk_membership.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/ordered_snapshot_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/ordered_snapshot_v1/q_mask_s_file_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/ordered_snapshot_v1_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/replay_caps_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/persistent_decryption_equality.rs": ["blake3", "keccak", "pedersen"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/persistent_membership_evidence.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23.rs": ["shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_encrypted.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_encrypted_tests.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_ingress.rs": ["keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link.rs": ["keccak", "pedersen", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_context_authority_v1.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_cross_field_v2.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_cross_field_v2_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_source.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_source_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_spool.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_bulletproof_common.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_centering_subtraction_relation.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_centering_subtraction_relation_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_product.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_range_carry_product.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_composite_verifier.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_composite_verifier_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_rlwe_direct.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_rlwe_direct_tests.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_existing_radix_commitment_view.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_inverse_product_sumcheck.rs": ["keccak", "pedersen"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_inverse_product_sumcheck_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_lookup_z_commitment_view.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_lookup_z_commitment_view_tests.rs": ["digest384", "keccak", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_membership_direct.rs": ["digest384", "keccak", "pedersen", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_membership_direct_tests.rs": ["digest384", "keccak", "poseidon", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_profile.rs": ["blake3", "digest384", "keccak", "poseidon", "sha3"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_hash.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_sampling.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_publisher.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_publisher_tests.rs": ["blake3", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader.rs": ["blake3", "digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader_tests.rs": ["blake3", "digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_source.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_source_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_q_mask_linear_relations.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_field_wire.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_fri_complete.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_fri_complete_tests.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_initial.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_initial_tests.rs": ["keccak", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_leaf.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_opening_work.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_prefix.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_prefix_tests.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_tree.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_radix_complement_linear_relation.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_radix_complement_linear_relation_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_resource_budget_tests.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_rlwe_source_statement.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_rlwe_source_statement_tests.rs": ["digest384", "keccak", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_section_codec.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_section_codec_tests.rs": ["keccak", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_small_sign_disjointness_product.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_packing_same_opening.rs": ["digest384", "keccak", "shake"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_packing_same_opening_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_terminal_cross_field.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_terminal_cross_field_tests.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_terminal_cross_basis.rs": ["digest384", "keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_terminal_cross_basis_tests.rs": ["keccak", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_transcript.rs": ["digest384"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_transcript_tests.rs": ["digest384", "keccak", "poseidon"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_wire.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/security.rs": ["keccak", "sha2-256"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal_cross_basis_ipa.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal_cross_basis_ipa_tests.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal_release_kat.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/wire.rs": ["keccak"],
-   "crates/iroha_zkp_halo2/tests/vega_engine_reachability.rs": ["digest384", "poseidon"],
-   "crates/iroha_zkp_halo2/tests/vega_microsoft_cross_conformance.rs": ["poseidon"],
    "crates/iroha_zkp_poseidon/src/lib.rs": ["poseidon"],
    "crates/iroha_zkp_poseidon/src/pasta.rs": ["poseidon"],
    "crates/iroha_zkp_poseidon/src/pasta/tests.rs": ["sha2-256"],
@@ -6725,8 +5727,6 @@
    "integration_tests/tests/privacy_exact12_jindo_network.rs": ["iroha-hash"],
    "integration_tests/tests/privacy_exact12_orchard_pq_masp_network.rs": ["iroha-hash"],
    "integration_tests/tests/privacy_exact12_retained_network.rs": ["iroha-hash"],
-   "integration_tests/tests/privacy_exact12_zk_ams_vega_network.rs": ["iroha-hash", "sha2-256"],
-   "integration_tests/tests/privacy_exact12_zk_x509_network.rs": ["iroha-hash"],
    "integration_tests/tests/proofs/fastpq_finalized_transcripts.rs": ["iroha-hash", "poseidon"],
    "integration_tests/tests/proofs/full_tree_wallet.rs": ["poseidon"],
    "integration_tests/tests/queries/proof.rs": ["iroha-hash", "poseidon"],
@@ -6769,7 +5769,6 @@
    "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyCapabilitiesV1.kt": ["blake3"],
    "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyExact12FixtureCodecV1.kt": ["sha2-256"],
    "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyIdsV1.kt": ["sha3"],
-   "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ZkX509SigningPreparationV1.kt": ["sha2-256"],
    "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt": ["pedersen", "poseidon"],
    "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteJavaConsumerTest.java": ["hkdf", "sha3"],
    "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/core/model/VerifyingKeyRegistryJavaConsumerTest.java": ["poseidon"],
@@ -6778,7 +5777,6 @@
    "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/gpu/PoseidonAutomaticNativeTest.java": ["poseidon", "poseidon2"],
    "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/PrivacyExact12FixtureJavaConsumerTest.java": ["sha3"],
    "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridgeJavaConsumerTest.java": ["sha2-256", "sha3"],
-   "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/privacy/ZkX509SigningPreparationJavaConsumerTest.java": ["sha2-256"],
    "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/client/BootleLanternIssuanceClientV1Test.kt": ["sha2-256"],
    "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/client/DiagnosticIdentifierBfvEnvelopeBuilder.kt": ["sha2-512"],
    "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/client/RamLfeWireTagsTest.kt": ["hkdf", "sha3"],
@@ -6788,8 +5786,6 @@
    "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/ConfidentialProverTests.kt": ["poseidon"],
    "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridgeTest.kt": ["sha2-256", "sha3"],
    "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/PrivacyOuterSuiteIdsTest.kt": ["poseidon", "sha3"],
-   "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/ZkX509SigningPreparationNativeTests.kt": ["sha2-256"],
-   "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/privacy/ZkX509SigningPreparationV1Test.kt": ["sha2-256"],
    "python/iroha_python/examples/confidential_redemption.py": ["blake2b"],
    "python/iroha_python/iroha_python_rs/src/acceleration_poseidon.rs": ["poseidon", "poseidon2"],
    "python/iroha_python/iroha_python_rs/src/confidential_wallet/tests.rs": ["iroha-hash"],
@@ -6828,7 +5824,7 @@
    "IrohaSwift#other": ["blake2b", "blake2s", "blake3", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha3", "sm3"],
    "benchmarks#other": ["sha2-256"],
    "ci#other": ["sha2-256"],
-   "contracts#other": ["blake2b", "hkdf", "hmac", "keccak", "sha2-256"],
+   "contracts#other": ["blake2b", "hkdf", "hmac", "keccak", "sha2-256", "sha3"],
    "crates/connect_norito_bridge#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "sha2-256", "sha3"],
    "crates/iroha_aigis#other": ["sm3"],
@@ -6840,7 +5836,7 @@
    "crates/iroha_core_timed_ovn#other": ["iroha-hash", "sha2-256"],
    "crates/iroha_data_model#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "keccak", "lthash", "sha2-256", "sha3", "sm3"],
    "crates/iroha_data_model_derive#other": ["iroha-hash"],
-   "crates/iroha_deploy#other": ["blake3", "iroha-hash", "scrypt", "sha2-256"],
+   "crates/iroha_deploy#other": ["blake3", "iroha-hash", "scrypt", "sha2-256", "sm3"],
    "crates/iroha_executor_data_model#other": ["iroha-hash"],
    "crates/iroha_fold#other": ["sha2-256"],
    "crates/iroha_genesis#other": ["iroha-hash"],
@@ -6891,6 +5887,7 @@
    "data_model#other": ["iroha-hash"],
    "docs#other": ["sha2-256"],
    "examples#other": ["blake2b", "hkdf", "sha2-256"],
+   "experiments#other": ["keccak", "shake"],
    "fixtures#other": ["blake2b", "blake3", "iroha-hash", "poseidon", "sha2-256", "sha3"],
    "formal#other": ["iroha-hash", "sha2-512"],
    "fuzz#other": ["blake3", "iroha-hash"],
@@ -6912,7 +5909,7 @@
   "oversized_files": []
  },
  "producer_ledger": {
-  "purpose": "Caller-level ledger of native digests for the four consumers the H.1 acceptance names (catalog, Kaigi, spentness, MKHE) and the privacy model they share: every production function whose own body calls a digest, with the primitives it calls, the domain literals it names, its return type and its role.",
+  "purpose": "Caller-level ledger of native digests for the three consumers the H.1 acceptance names (catalog, Kaigi, spentness) and the privacy model they share: every production function whose own body calls a digest, with the primitives it calls, the domain literals it names, its return type and its role.",
   "method": "Lexical (scripts/zk_rust_lexical_index.py). A function is listed when its body, without nested functions, matches a detector. A file is production when a chain of `mod` declarations without a test attribute reaches it from the crate root; a function is test-only when a test attribute guards it or an enclosing block. Domain literals are the printable string literals of the body and of the constants of the same file that the body names. Explicit included_domain_bindings validate one direct unconditional file-scope include, a unique unconditional byte-string constant in its named owner, and the producer's unqualified direct update argument.",
   "limits": "A function that only forwards to a listed producer is not listed. Cross-file domain constants are recorded only for explicit validated included_domain_bindings; other cross-file references, arbitrary imports, macros and cfg evaluation remain unresolved. This lexical attribution does not prove cryptographic dataflow or an in-circuit constraint. Test-only producers are counted per file, not listed.",
   "detectors": {
@@ -6948,16 +5945,6 @@
     "prefixes": ["crates/kaigi_zk/src/"]
    },
    {
-    "consumer": "mkhe",
-    "crate": "crates/iroha_zkp_halo2/",
-    "prefixes": ["crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams/"]
-   },
-   {
-    "consumer": "mkhe",
-    "crate": "crates/iroha_core_privacy/",
-    "prefixes": ["crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "crates/iroha_core_privacy/src/privacy_engines/zk_ams/"]
-   },
-   {
     "consumer": "privacy-catalog",
     "crate": "crates/iroha_core_privacy/",
     "prefixes": ["crates/iroha_core_privacy/src/privacy_state.rs", "crates/iroha_core_privacy/src/privacy_state/"]
@@ -6969,59 +5956,6 @@
    }
   ],
   "production": {
-   "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs": {
-    "validate_zk_ams_payload_integrity_v1": {
-     "primitives": ["iroha-hash"],
-     "domains": [],
-     "returns": "Result<(), ()>",
-     "role": "ledger.identity-hash",
-     "role_note": "Ledger identity hash of the canonical proof envelope."
-    },
-    "finalize_zk_ams_prepared_action_v1": {
-     "primitives": ["iroha-hash"],
-     "domains": [],
-     "returns": "Result<ZkAmsPreparedPrivacyActionV1, ZkAmsPrivacyActionBuildErrorV1>",
-     "role": "ledger.identity-hash",
-     "role_note": "Ledger identity hash of the canonical proof envelope."
-    },
-    "zk_ams_generator_digest_v1": {
-     "primitives": ["sha3"],
-     "domains": ["iroha-zk-ams-v1:phase-v:lsag-ristretto255-sha3-512", "iroha.zk-ams.v1.generator-digest", "iroha.zk-ams.v1.lsag.hash-to-ristretto"],
-     "returns": "[u8; 32]",
-     "role": "zk-ams.generator-digest-sha3-256"
-    },
-    "zk_ams_registry_transition_root_v1": {
-     "primitives": ["sha2-256"],
-     "domains": ["iroha:privacy:zk-ams:registry-transition:v1"],
-     "returns": "PrivacyRootV1",
-     "role": "zk-ams.admission-sha256"
-    },
-    "hash_public_key_to_point": {
-     "primitives": ["sha3"],
-     "domains": ["iroha-zk-ams-v1:phase-v:lsag-ristretto255-sha3-512", "iroha.zk-ams.v1.lsag.hash-to-ristretto"],
-     "returns": "Result<RistrettoPoint, ZkAmsErrorV1>",
-     "role": "zk-ams.phase-v-sha3-512"
-    },
-    "admission_possession_challenge": {
-     "primitives": ["sha3"],
-     "domains": ["action_index", "anchor_index", "commitment", "domain", "engine_manifest_digest", "generator_digest", "genesis_hash", "iroha-zk-ams-v1:batch-admission:seed-possession-schnorr-ristretto255-sha3-512", "network_id", "parameter_digest", "parameter_id", "phc_hash", "relation_proof_digest", "seed_public_key", "statement_digest", "statement_schema_digest", "transcript_version", "verifier_digest"],
-     "returns": "Result<Scalar, ZkAmsErrorV1>",
-     "role": "zk-ams.phase-v-sha3-512"
-    },
-    "relation_proof_digest": {
-     "primitives": ["sha2-256"],
-     "domains": ["iroha:privacy:zk-ams:relation-proof:v1"],
-     "returns": "[u8; 32]",
-     "role": "privacy.evidence-digest-sha256",
-     "role_note": "SHA-256 of the admission relation proof bytes, bound into the phase V signature message; a proof identity, listed with the evidence digests of the privacy model."
-    },
-    "LsagTranscriptV1::new": {
-     "primitives": ["sha3"],
-     "domains": ["action_index", "domain", "engine_manifest_digest", "generator_digest", "genesis_hash", "iroha-zk-ams-v1:phase-v:lsag-ristretto255-sha3-512", "key_image", "network_id", "parameter_digest", "parameter_id", "ring_count", "ring_public_key", "statement_digest", "statement_schema_digest", "transcript_version", "verifier_digest"],
-     "returns": "Result<Self, ZkAmsErrorV1>",
-     "role": "zk-ams.phase-v-sha3-512"
-    }
-   },
    "crates/iroha_core_privacy/src/privacy_state.rs": {
     "PrivacyPgcPoolInvariantV1::digest": {
      "primitives": ["blake3"],
@@ -7302,254 +6236,6 @@
      "returns": "Result<PrivacyActionDigestV1, norito::Error>",
      "role": "privacy.record-digest-sha256"
     }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams.rs": {
-    "synthesize_admission_inner": {
-     "primitives": ["sha2-256"],
-     "domains": ["iroha:privacy:zk-ams:phc:v1", "iroha:privacy:zk-ams:registry-transition:v1"],
-     "returns": "Result<(), CircuitError>",
-     "role": "zk-ams.admission-sha256"
-    },
-    "profile_digest": {
-     "primitives": ["blake3"],
-     "domains": ["arxiv:2602.16130v2:algorithms-1-4:appendices-a-c", "iroha-zk-ams-v1:batch-admission:masked-relaxed-spartan-t256", "iroha.zk-ams.v1.batch-admission.canonical-phc-es256-root-transition.homogeneous-lineage.unique-anchors", "iroha.zk-ams.v1.batch-admission.hyrax-t256", "iroha.zk-ams.v1.compiled-profile", "iroha:privacy:zk-ams:phc:v1", "iroha:privacy:zk-ams:registry-transition:v1"],
-     "returns": "Result<[u8; 32], ZkAmsAdmissionRelationErrorV1>",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs": {
-    "native_outer_identity_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1", "iroha.zk-ams.v1.mkhe", "parameter-identity", "release-identity", "source-receipt-identity"],
-     "returns": "iroha_crypto::native_commitment::NativeCommitmentBuilderV1",
-     "role": "mkhe.parameter-identity-keccak",
-     "role_note": "Typed shared native-frame builder factory for parameter, release and source-receipt roles. It binds the domain and declared field count; callers supply exact fields and finish. This row records wrapper reachability, not an independent proof or readiness authority."
-    },
-    "native_outer_schema_v1": {
-     "primitives": ["blake3"],
-     "domains": [],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "BgvProfile::digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.rns-bgv-profile"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "BgvProfile::security_parameters_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.rns-bgv-security-parameters"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "BgvProfile::resource_policy_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.resource-policy"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding.rs": {
-    "audit_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.active-exact-small-binding.fail-closed-audit"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption.rs": {
-    "decryption_resource_evidence_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.authenticated-decryption-share", "iroha.zk-ams.v1.mkhe.authenticated-decryption-split-manifest", "iroha.zk-ams.v1.mkhe.decryption-proof", "iroha.zk-ams.v1.mkhe.decryption-proof-fiat-shamir", "iroha.zk-ams.v1.mkhe.decryption-proof-sparse-challenge", "iroha.zk-ams.v1.mkhe.decryption-resource-evidence", "iroha.zk-ams.v1.mkhe.decryption-share-set", "iroha.zk-ams.v1.mkhe.decryption-split-manifest"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs": {
-    "collective_ingress_construction_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": [],
-     "returns": "[u8; 32]",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "zk_ams_mkhe_resource_certificate_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.resource-certificate"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "release_manifest_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.release-manifest"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "zk_ams_mkhe_readiness_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.release-readiness"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs": {
-    "packed_subfield_relation_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.t256-packed-subfield", "sigma_p(M)=M mod p:sigma_p(X)=X^(p mod 2N)=X^(2N-1)"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "packing_layout_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.t256-packing-layout"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "galois_key_schedule_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.t256-galois-key-schedule"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "rotation_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.t256-rotation"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "release_packing_certificate_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.t256-release-packing-certificate"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "release_root_identity_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.t256-fp2-root-identity"],
-     "returns": "Result<[u8; 32], ZkAmsMkheErrorV1>",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "release_root": {
-     "primitives": ["shake"],
-     "domains": ["iroha.zk-ams.v1.mkhe.t256-fp2-root"],
-     "returns": "Result<T256Fp2, ZkAmsMkheErrorV1>",
-     "role": "vega.xof-shake256",
-     "role_note": "Derives the T256 release root from its identity digest with the Vega SHAKE256 owner."
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23.rs": {
-    "zk_ams_phase23_equation_certificate_v1": {
-     "primitives": ["blake3"],
-     "domains": ["Ebar:=Ebar_acc+v*Tbar+v^2*Ebar_i|Wbar:=Wbar_acc+v*Wbar_i:t256", "T=(AZ_acc)*(BZ_i)+(AZ_i)*(BZ_acc)-u_acc*(CZ_i)-u_i*(CZ_acc):componentwise:t256", "Tbar=G_T*r_T+H_T*T:additive-module-commitment:t256", "iroha.zk-ams.v1.phase23.equation-11-schema", "iroha.zk-ams.v1.phase23.equation-6-schema", "iroha.zk-ams.v1.phase23.equation-7-schema", "iroha.zk-ams.v1.phase23.equations-9-10-schema", "iroha.zk-ams.v1.phase23.phase3-checker-schema", "padding-fold:fixed-governed-instance|C1:commitment-openings+(AZ)*(BZ)=u*(CZ)+E|C2:transcript+padding+terminal-proof", "x,u,W,rW:=acc+v*incoming|E:=acc+v*T+v^2*incoming|rE:=acc+v*rT+v^2*incoming:t256"],
-     "returns": "ZkAmsPhase23EquationCertificateV1",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "zk_ams_phase23_equation_certificate_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.phase23.equation-certificate"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_encrypted.rs": {
-    "zk_ams_phase23_encrypted_implementation_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.phase23.encrypted-algebra-schema", "iroha.zk-ams.v1.phase23.encrypted-implementation"],
-     "returns": "ZkAmsPhase23EncryptedImplementationV1",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_mask_proof.rs": {
-    "audit_digest": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.phase23.mask-proof.fail-closed-audit"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/receipt_capability_audit.rs": {
-    "receipt_capability_audit_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.verified-receipt-capability-audit"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/release_evidence.rs": {
-    "wire_evidence_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.wire-validation-evidence"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "resource_evidence_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.measured-resource-evidence"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "release_kat_evidence_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.release-kat-evidence"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_profile.rs": {
-    "topology_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.rns-native-topology"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.parameter-identity-keccak"
-    },
-    "profile_id_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.rns-native-profile"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.parameter-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source.rs": {
-    "source_binding_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.rns-native-source-binding"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.source-receipt-identity-keccak"
-    },
-    "arena_context_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.rns-native-source-context"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.source-receipt-identity-keccak"
-    },
-    "receipt_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.rns-native-source-receipt"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.source-receipt-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/security.rs": {
-    "security_candidate_input_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.security-candidate-input"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    },
-    "security_certificate_digest_v1": {
-     "primitives": ["blake3"],
-     "domains": ["iroha.zk-ams.v1.mkhe.security-certificate"],
-     "returns": "[u8; 32]",
-     "role": "mkhe.release-identity-keccak"
-    }
-   },
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal.rs": {
-    "zk_ams_phase3_terminal_implementation_v1": {
-     "primitives": ["blake3"],
-     "domains": ["C1:Com(E,rE)+Com(W,rW)+(A*Z)*(B*Z)=u*(C*Z)+E:Z=(W,x,u)", "iroha.zk-ams.v1.phase3.c1-schema", "iroha.zk-ams.v1.phase3.c2-schema", "iroha.zk-ams.v1.phase3.terminal-implementation"],
-     "returns": "ZkAmsPhase3TerminalImplementationV1",
-     "role": "mkhe.release-identity-keccak"
-    }
    }
   },
   "test_only_counts": {
@@ -7558,141 +6244,7 @@
    "crates/iroha_data_model/src/kaigi/authorization.rs": 2,
    "crates/iroha_data_model/src/kaigi/session/tests.rs": 3,
    "crates/iroha_data_model/src/privacy/private_settlement_policy.rs": 1,
-   "crates/iroha_data_model/src/privacy/tests/protocol_and_proofs.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs": 17,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active.rs": 14,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active/source_stream.rs": 6,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding.rs": 23,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_common_a_v1.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_common_a_v1_tests.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_galois_target_a_v1.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_galois_target_a_v1_tests.rs": 7,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/kats.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/galois_semantic_verifier_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/galois_semantic_verifier_v1_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/rkg_one_semantic_verifier_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/predecode_v1/rkg_one_semantic_verifier_v1_tests.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/rkg_one_creator_membership_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/rkg_one_creator_prover_v1/transcript_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/galois_b_replay_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/galois_b_replay_v1_tests.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/rkg_one_h0_h1_replay_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_relation_wire_v1/statement_v1/rkg_one_h0_h1_replay_v1_tests.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_exact_binding/direct_rkg_one_creator_adapter_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/active_tests.rs": 21,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cks.rs": 19,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cks_release_proof_size_kats.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective.rs": 14,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/direct_rkg_one_publication_v1/direct_rkg_one_lifecycle_record_v2.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source.rs": 8,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_radix_range_v2.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/original_source_ingress_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/radix_source_cursor_v2.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1.rs": 6,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1/existing_radix_candidate_v1.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1/existing_radix_candidate_v1_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/tests.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys.rs": 9,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/cks_stream.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/evidence_set.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/runtime.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys/source_stream.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys_evidence_tests.rs": 6,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_eval_keys_tests.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective_keys.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation.rs": 14,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation/state_owned_creator_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/cpk_relation_common_a.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption.rs": 11,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption_streaming.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption_streaming_tests.rs": 6,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/decryption_tests.rs": 9,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_collective_eval_ceremony.rs": 27,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_object_transport.rs": 7,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_rkg_ephemeral_membership.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/direct_rkg_ephemeral_membership_tests.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/exact_eight_chunk_membership.rs": 10,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/ordered_snapshot_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/ordered_snapshot_v1/q_mask_s_file_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/ordered_snapshot_v1_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1/replay_caps_v1.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/persistent_decryption_equality.rs": 9,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/persistent_membership_evidence.rs": 6,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_encrypted.rs": 19,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_encrypted_tests.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_ingress.rs": 12,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link.rs": 8,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_context_authority_v1.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_cross_field_v2.rs": 6,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_cross_field_v2_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_source.rs": 7,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_source_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_spool.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_bulletproof_common.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_centering_subtraction_relation.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_centering_subtraction_relation_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_product.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_range_carry_product.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_composite_verifier.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_composite_verifier_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory.rs": 7,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory_tests.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_rlwe_direct.rs": 14,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_rlwe_direct_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_existing_radix_commitment_view.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_inverse_product_sumcheck.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_inverse_product_sumcheck_tests.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_lookup_z_commitment_view.rs": 9,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_membership_direct.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_membership_direct_tests.rs": 6,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_profile.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_proof_hash.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_publisher.rs": 9,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_publisher_tests.rs": 10,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_source.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_source_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_q_mask_linear_relations.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_fri_complete_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_initial.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_initial_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_radix_complement_linear_relation.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_radix_complement_linear_relation_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_rlwe_source_statement.rs": 8,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_rlwe_source_statement_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_section_codec.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_section_codec_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_small_sign_disjointness_product.rs": 5,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_packing_same_opening.rs": 14,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_packing_same_opening_tests.rs": 2,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_terminal_cross_field.rs": 10,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source_terminal_cross_field_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_terminal_cross_basis.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_terminal_cross_basis_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_transcript_tests.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_wire.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/security.rs": 1,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal.rs": 17,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal_cross_basis_ipa.rs": 3,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/terminal_release_kat.rs": 4,
-   "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/wire.rs": 3
+   "crates/iroha_data_model/src/privacy/tests/protocol_and_proofs.rs": 3
   },
   "unreached_files": [],
   "included_domain_bindings": [
@@ -7714,8 +6266,8 @@
  },
  "canonical_native_commitment": {
   "candidate": "Raw BLAKE3-256: the 32-byte default output of unkeyed BLAKE3 over one canonical byte frame.",
-  "status": "Selected and frozen by H.2 as native.commitment.blake3-256.frame-v1. The Exact12 catalog and the recorded MKHE parameter, release, source and receipt roles use this canonical native frame in the current source. Kaigi authorization identities, the confidential spentness tree and the MKHE proof-internal digest retain their separate recorded profiles; their remaining migrations and F.5 qualification are open.",
-  "applies_to": "Commitments that are hashed natively and never recomputed inside a proof relation: the catalog commitment, the Kaigi authorization identities, the statement, parameter, release and receipt identities of MKHE and of the privacy model, and, provisionally, the confidential spentness tree, with their schemas, SDKs and fixtures.",
+  "status": "Selected and frozen by H.2 as native.commitment.blake3-256.frame-v1. The Exact12 catalog uses this canonical native frame in the current source. Kaigi authorization identities and the confidential spentness tree retain their separate recorded profiles; their remaining migrations and F.5 qualification are open.",
+  "applies_to": "Commitments that are hashed natively and never recomputed inside a proof relation: the catalog commitment, the Kaigi authorization identities, the statement and record identities of the privacy model, and, provisionally, the confidential spentness tree, with their schemas, SDKs and fixtures.",
   "decision_rule": ["If every changing role accepts a generic quantum collision estimate near 85 bits, the canonical native commitment is raw BLAKE3-256.", "If any changing role requires at least 128 bits against quantum collision search, that role, or all of them for uniformity, uses an analysed 384-bit sponge: SHAKE256 with 48 bytes of output over the same frame. The tree already holds a byte-framed SHA3-384 owner for the privacy STARK substrate.", "GoldilocksDigest384V1 is not the native default: it is slower natively by orders of magnitude and specs/fastpq_compact_digest_security.md records it as unqualified. It stays only where a Goldilocks relation recomputes it.", "The existing 48-byte wire width is not a reason to keep a digest.", "A digest that is recomputed inside a relation keeps a native-field algebraic hash; every bridge between a native commitment and an in-circuit digest is specified explicitly, and an unconstrained native digest is never treated as equal to the bytes it commits to.", "A native commitment whose value is a domain field, a seed or a public input of a proof moves only in the same cutover as that proof profile (decision `changes-with-profile`); the transcript-seed check of each role records which case holds."],
   "security_rationale": {
    "estimates": "Ideal-hash estimates, not qualification claims: 128 bits against classical collision search, about 85 bits against quantum collision search (Brassard-Hoyer-Tapp), 256 bits against classical and 128 bits against quantum preimage search.",
@@ -8022,18 +6574,6 @@
     "change": "The execution catalog identity is computed with the canonical frame instead of SHA-384 of a label; every frame of the fork changes with it.",
     "wire": "Execution proof statements and proofs change; proof fixtures are regenerated.",
     "coordination": "The execution-fork proof profile that H.2 freezes and B.3 replaces."
-   },
-   {
-    "role": "mkhe.ceremony-identity-keccak",
-    "change": "Roster, key-material, contribution, receipt and abort digests of the ceremony are computed with the canonical frame when C.5 builds the production ceremony.",
-    "wire": "Test-only today; no wire format carries them yet.",
-    "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
-   },
-   {
-    "role": "zk-ams.generator-digest-sha3-256",
-    "change": "The generator digest is computed with the canonical frame.",
-    "wire": "The proof context of the admission relation changes.",
-    "coordination": "The ZK-AMS admission relation profile."
    }
   ],
   "provisional": [
@@ -8065,7 +6605,7 @@
    {
     "id": "fastpq-stark",
     "family": "Hash-based STARK commitments and transcripts over Goldilocks",
-    "roles": ["fastpq.digest384", "fastpq.sha3-256-commitment", "fastpq.transcript-shake256", "privacy-substrate.outer-sha3-384", "mkhe.proof-digest", "zk-ace.identity-digest384", "ram-lfe.phone-number-commitment-digest384", "notes.sha256-in-circuit", "zk-ams.admission-sha256"],
+    "roles": ["fastpq.digest384", "fastpq.sha3-256-commitment", "fastpq.transcript-shake256", "privacy-substrate.outer-sha3-384", "zk-ace.identity-digest384", "ram-lfe.phone-number-commitment-digest384", "notes.sha256-in-circuit"],
     "reason": "Proof-internal; H.2 freezes the shared commitment hash, transcript and in-circuit profiles."
    },
    {
@@ -8083,19 +6623,13 @@
    {
     "id": "bulletproofs",
     "family": "Bulletproofs, generalized inner-product arguments and other discrete-log arguments and commitments",
-    "roles": ["bulletproofs.fcmp-transcript-blake2b", "zk-ams.phase-v-sha3-512", "ivm.syscall-private-numeric-valcom"],
+    "roles": ["bulletproofs.fcmp-transcript-blake2b", "ivm.syscall-private-numeric-valcom"],
     "reason": "Discrete-log arguments with the transcript their construction fixes."
-   },
-   {
-    "id": "spartan-nova",
-    "family": "Spartan/Nova folding over T256 (Vega) and the direct MKHE relations",
-    "roles": ["vega.transcript-keccak", "vega.xof-shake256"],
-    "reason": "Transcript and commitments required by that construction."
    },
    {
     "id": "standard-internal",
     "family": "Hashes fixed by external standards",
-    "roles": ["x509.certificate-sha2", "pq.mlkem-public-key-hash", "pq.mldsa-shake", "ivm.syscall-sha256-hash", "ivm.syscall-sha3-256-hash", "ivm.syscall-blake2b256-hash", "ivm.syscall-keccak256-hash", "ivm.syscall-sm3-hash", "ivm.syscall-memory-merkle"],
+    "roles": ["pq.mlkem-public-key-hash", "pq.mldsa-shake", "ivm.syscall-sha256-hash", "ivm.syscall-sha3-256-hash", "ivm.syscall-blake2b256-hash", "ivm.syscall-keccak256-hash", "ivm.syscall-sm3-hash", "ivm.syscall-memory-merkle"],
     "reason": "X.509, FIPS 203, FIPS 204 and ABI V1 define these; digest unification does not reach inside a standardized primitive."
    },
    {
@@ -8156,20 +6690,10 @@
    "confidential": {
     "roles": ["confidential.spentness-tree"],
     "reading": "The spentness tree is provisional on G.2/G.3 and on whether a private-note relation must open it; the note Poseidon, the key derivation and the shielded commitment leaf are retained families."
-   },
-   "mkhe": {
-    "roles": ["mkhe.payload-blake3", "mkhe.parameter-identity-keccak", "mkhe.release-identity-keccak", "mkhe.source-receipt-identity-keccak", "mkhe.ceremony-identity-keccak", "zk-ams.generator-digest-sha3-256"],
-    "reading": "F.5 names MKHE proof hashes among the native digest consumers. This specification reads that as the outer identities only: mkhe.proof-digest (commitment, transcript-state and challenge-seed hash of the qPCS) is proof-internal and follows H.2. The outer identities are domain-tagged Keccak-256 digests (parameter, release, source and receipt, ceremony), one SHA3-256 generator digest and BLAKE3 payload digests. Every one of them is bound into a transcript, so each is `changes-with-profile` or carries a coordination note: none can be re-hashed on its own without invalidating proofs. The statement identity MKHE shares with the other protocols is privacy.statement-digest-blake3."
    }
   },
   "consumers_that_change_note": "Every role listed here binds a proof (decision `changes-with-profile`), so its entry names the profile it changes with. No role has the plain decision `changes` today: the transcript-seed checks found no changing native commitment that is free of every proof.",
   "already_blake3": [
-   {
-    "role": "mkhe.payload-blake3",
-    "change": "Moves from plain BLAKE3-256 of the payload onto the canonical frame.",
-    "wire": "Test-only today.",
-    "coordination": "The MKHE ceremony statements that C.5 completes; the digest and those statements change together."
-   },
    {
     "role": "privacy.state-digest-blake3",
     "change": "Moves from its own domain tags onto the canonical frame.",
@@ -8192,25 +6716,7 @@
     "role": "catalog.exact12-commitment",
     "change": "Current source uses the frozen canonical BLAKE3-256 frame for this role. Complete coherent fixture, SDK and proof-context qualification remains required; source inventory consistency is not security or release certification.",
     "wire": "Norito layout and schema identity of the commitment type change; fresh-genesis cutover.",
-    "coordination": "The profiles H.2 freezes for the privacy STARK substrate, the generic native STARK verifier and the MKHE qPCS."
-   },
-   {
-    "role": "mkhe.parameter-identity-keccak",
-    "change": "Current source uses the frozen canonical BLAKE3-256 frame for this role. Complete coherent fixture, SDK and proof-context qualification remains required; source inventory consistency is not security or release certification.",
-    "wire": "The release manifest digest, the compiled profile digest and so every admission proof change.",
-    "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
-   },
-   {
-    "role": "mkhe.release-identity-keccak",
-    "change": "Current source uses the frozen canonical BLAKE3-256 frame for this role. Complete coherent fixture, SDK and proof-context qualification remains required; source inventory consistency is not security or release certification.",
-    "wire": "The parameter digests that SDKs read from the privacy profile change; admission proofs are regenerated.",
-    "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
-   },
-   {
-    "role": "mkhe.source-receipt-identity-keccak",
-    "change": "Current source uses the frozen canonical BLAKE3-256 frame for this role. Complete coherent fixture, SDK and proof-context qualification remains required; source inventory consistency is not security or release certification.",
-    "wire": "The qPCS transcript context changes with them.",
-    "coordination": "The ZK-AMS admission relation and the MKHE proof profile that C.5 completes and H.2 freezes; no MKHE identity changes on its own."
+    "coordination": "The profiles H.2 freezes for the privacy STARK substrate and the generic native STARK verifier."
    },
    {
     "role": "kaigi.authorization-identity",
@@ -8685,7 +7191,7 @@
     "flow": "native",
     "question": "What one canonical native commitment costs for the candidate, its comparators and the digest it replaces.",
     "primitives": ["blake3", "shake", "blake2b", "digest384", "iroha-hash", "sha3", "keccak"],
-    "roles": ["catalog.exact12-commitment", "kaigi.authorization-identity", "confidential.spentness-tree", "privacy.statement-digest-blake3", "mkhe.parameter-identity-keccak"],
+    "roles": ["catalog.exact12-commitment", "kaigi.authorization-identity", "confidential.spentness-tree", "privacy.statement-digest-blake3"],
     "shapes": {
      "message_bytes": [64, 256, 1024, 4096, 65536, 1048576],
      "payload_fields": [1, 2, 8],
@@ -8704,7 +7210,7 @@
     "flow": "native",
     "question": "What each changing role costs end to end at its real sizes, and what its witness and wire sizes become.",
     "primitives": ["blake3", "shake", "digest384", "keccak"],
-    "roles": ["catalog.exact12-commitment", "kaigi.authorization-identity", "confidential.spentness-tree", "execution.catalog-identity-sha384", "mkhe.release-identity-keccak"],
+    "roles": ["catalog.exact12-commitment", "kaigi.authorization-identity", "confidential.spentness-tree", "execution.catalog-identity-sha384"],
     "shapes": {
      "catalog": "the fixed Exact12 catalog preimage",
      "kaigi": "canonical identities up to the V1 byte bound",
@@ -8715,8 +7221,7 @@
        "digest384": 12288,
        "candidate": 8192
       }
-     },
-     "mkhe": "the release manifest digest and the digests it nests, at their fixed sizes"
+     }
     },
     "measured": ["time per operation", "witness and instruction bytes", "storage bytes per entry"],
     "phases": ["native_role_flow", "canonical_encode", "frame_encode", "digest", "path_verify", "path_update"],
@@ -8732,7 +7237,7 @@
     "question": "What one in-circuit hash invocation costs on the typed AIR interface for the product roles that must open a digest.",
     "backend_consumers": ["ivm-step-chips", "ram-lfe"],
     "primitives": ["digest384", "blake2b", "sha2-256", "sha3", "keccak", "sm3", "iroha-hash"],
-    "roles": ["fastpq.digest384", "fastpq.smt-blake2b-gadget", "notes.sha256-in-circuit", "zk-ace.identity-digest384", "ivm.syscall-sha256-hash", "ivm.syscall-sha3-256-hash", "ivm.syscall-blake2b256-hash", "ivm.syscall-keccak256-hash", "ivm.syscall-sm3-hash", "ivm.syscall-iroha-hash", "ivm.syscall-memory-merkle", "x509.certificate-sha2"],
+    "roles": ["fastpq.digest384", "fastpq.smt-blake2b-gadget", "notes.sha256-in-circuit", "zk-ace.identity-digest384", "ivm.syscall-sha256-hash", "ivm.syscall-sha3-256-hash", "ivm.syscall-blake2b256-hash", "ivm.syscall-keccak256-hash", "ivm.syscall-sm3-hash", "ivm.syscall-iroha-hash", "ivm.syscall-memory-merkle"],
     "shapes": {
      "invocations": [1, 16, 256, 4096],
      "message_bytes": [32, 64, 96, 256],
@@ -8742,9 +7247,9 @@
     "measured": ["rows, columns and maximum constraint degree per invocation", "witness generation time", "contribution to proof bytes and proving time at the shared-backend shapes"],
     "phases": ["air_cost_flow", "witness_build", "trace_build", "constraint_eval"],
     "note": "Candidate Goldilocks sponge profiles (Poseidon2, RPO, Monolith, Tip5, Anemoi) are prototyped by G.2; this workload measures them for product roles only after G.2 publishes them.",
-    "profiles": ["retained.fastpq.smt-blake2b-gadget", "retained.notes.sha256-in-circuit", "retained.ivm.syscall-sha256-hash", "retained.ivm.syscall-sha3-256-hash", "retained.ivm.syscall-blake2b256-hash", "retained.ivm.syscall-keccak256-hash", "retained.ivm.syscall-sm3-hash", "retained.ivm.syscall-iroha-hash", "retained.ivm.syscall-memory-merkle", "retained.x509.certificate-sha2"],
+    "profiles": ["retained.fastpq.smt-blake2b-gadget", "retained.notes.sha256-in-circuit", "retained.ivm.syscall-sha256-hash", "retained.ivm.syscall-sha3-256-hash", "retained.ivm.syscall-blake2b256-hash", "retained.ivm.syscall-keccak256-hash", "retained.ivm.syscall-sm3-hash", "retained.ivm.syscall-iroha-hash", "retained.ivm.syscall-memory-merkle"],
     "profiles_not_frozen": ["proof-internal.six-lane-and-sha3-384-transcripts", "goldilocks.in-circuit-digest"],
-    "profile_set_identity": "88910f0be1ce6440c6e2c5a0e4b19c581b8cdf37881f0d184ec072e4981384d7"
+    "profile_set_identity": "097c2f0ad07ba8b8ef65ed999d765c2f5c14426dca160cde7619ccd4f42260df"
    },
    {
     "id": "h1.shared-backend.ordinary-effects",
@@ -8866,23 +7371,6 @@
     "profile_set_identity": "bfb562bb5f9b2c66103aeb4dfbf98b274ea9da5abbabe65e8cc6e79cf52ce225"
    },
    {
-    "id": "h1.shared-backend.x509-main-ca",
-    "kind": "shared-backend",
-    "label": "exploratory",
-    "flow": "proof and verification",
-    "question": "What the shared engine costs for the x509-main-ca relation at a small and at its maximum shape, by phase.",
-    "backend_consumers": ["x509-main-ca"],
-    "shapes": {
-     "small": "one certificate without revocation",
-     "maximum": "the bounded joint MAIN and CA relation below 9,437,184 bytes"
-    },
-    "measured": ["inclusive and exclusive wall and CPU time per phase", "trace rows, columns and constraint degree as work counters", "proof, public-input and transaction bytes", "peak RSS and scoped allocation counters", "worker count and its provenance", "unattributed share of the root phase"],
-    "phases": ["prove_flow", "trace_build", "trace_commit", "composition", "deep", "fri_commit", "grinding", "query_open", "proof_frame_encode", "verify_flow", "proof_frame_decode", "verify"],
-    "note": "The byte bound is fixed separately by the resource contract.",
-    "profiles": ["fastpq.transcript.q77.v1"],
-    "profile_set_identity": "bfb562bb5f9b2c66103aeb4dfbf98b274ea9da5abbabe65e8cc6e79cf52ce225"
-   },
-   {
     "id": "h1.shared-backend.ivm-private-notes",
     "kind": "shared-backend",
     "label": "exploratory",
@@ -8951,23 +7439,6 @@
     "profile_set_identity": "bfb562bb5f9b2c66103aeb4dfbf98b274ea9da5abbabe65e8cc6e79cf52ce225"
    },
    {
-    "id": "h1.shared-backend.zk-ams-qpcs",
-    "kind": "shared-backend",
-    "label": "exploratory",
-    "flow": "proof and verification",
-    "question": "What the shared engine costs for the zk-ams-qpcs relation at a small and at its maximum shape, by phase.",
-    "backend_consumers": ["zk-ams-qpcs"],
-    "shapes": {
-     "small": "one opening",
-     "maximum": "native40 full-size opening"
-    },
-    "measured": ["inclusive and exclusive wall and CPU time per phase", "trace rows, columns and constraint degree as work counters", "proof, public-input and transaction bytes", "peak RSS and scoped allocation counters", "worker count and its provenance", "unattributed share of the root phase"],
-    "phases": ["prove_flow", "trace_build", "trace_commit", "composition", "deep", "fri_commit", "grinding", "query_open", "proof_frame_encode", "verify_flow", "proof_frame_decode", "verify"],
-    "note": "Applies only if C.5 selects the FASTPQ backend as its PCS.",
-    "profiles": ["fastpq.transcript.q77.v1"],
-    "profile_set_identity": "bfb562bb5f9b2c66103aeb4dfbf98b274ea9da5abbabe65e8cc6e79cf52ce225"
-   },
-   {
     "id": "h1.family.halo2-ipa",
     "kind": "product-role",
     "label": "exploratory",
@@ -8994,15 +7465,15 @@
     "question": "What the generalized Bulletproof arguments cost at their product shapes.",
     "backend_consumers": ["bulletproofs"],
     "primitives": ["blake2b", "keccak", "pedersen"],
-    "roles": ["bulletproofs.fcmp-transcript-blake2b", "vega.transcript-keccak"],
+    "roles": ["bulletproofs.fcmp-transcript-blake2b"],
     "shapes": {
-     "products": ["FCMP++ membership and range", "VeRange", "Vega T256"],
+     "products": ["FCMP++ membership and range", "VeRange"],
      "vector_lengths": "each product's maximum"
     },
     "measured": ["proving and verification time", "proof bytes", "multi-scalar multiplication sizes"],
     "phases": ["prove_flow", "commit", "transcript", "inner_product", "verify_flow", "verify"],
-    "profiles": ["retained.bulletproofs.fcmp-transcript-blake2b", "retained.vega.transcript-keccak"],
-    "profile_set_identity": "a1c34758cd892f2b1fded9a10653559565b7835ed0b4f446f8405c8a6299958d"
+    "profiles": ["retained.bulletproofs.fcmp-transcript-blake2b"],
+    "profile_set_identity": "68b36220ecbb11b8121eac1a61199f0923c847316f4841b71915124c17c6d49a"
    },
    {
     "id": "h1.family.lattice-pcs",
@@ -9018,24 +7489,6 @@
     "measured": ["commit, open and verify time", "commitment and opening bytes"],
     "phases": ["commit_flow", "crs_expand", "commit", "open", "verify"],
     "profiles": []
-   },
-   {
-    "id": "h1.family.spartan-nova",
-    "kind": "product-role",
-    "label": "exploratory",
-    "flow": "proof and verification",
-    "question": "What the Vega folding and the direct MKHE relations cost by phase.",
-    "backend_consumers": ["spartan-nova"],
-    "primitives": ["keccak", "shake", "sha2-256"],
-    "roles": ["vega.transcript-keccak", "vega.xof-shake256"],
-    "shapes": {
-     "relations": ["Vega Figure 9 credential", "MKHE direct relations"],
-     "sizes": "each relation's maximum"
-    },
-    "measured": ["proving and verification time by phase", "proof bytes", "peak RSS"],
-    "phases": ["prove_flow", "witness_build", "sumcheck", "fold", "hyrax_open", "verify_flow", "verify"],
-    "profiles": ["retained.vega.transcript-keccak", "retained.vega.xof-shake256"],
-    "profile_set_identity": "9bb88b78869c072150a2494f02234713bef905b5e7b3cd14c8d65f524df6a90f"
    },
    {
     "id": "h1.transcript.candidates",
@@ -9251,13 +7704,6 @@
     "hash": "SHA3-384 frames through the privacy substrate transcript type"
    },
    {
-    "engine": "zk-x509-driver",
-    "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark.rs",
-    "symbol": "transcript: &mut TransparentTranscriptV1,",
-    "own_transcript": false,
-    "hash": "none of its own: it drives the privacy substrate transcript"
-   },
-   {
     "engine": "core-zk-native-stark",
     "path": "crates/iroha_core_zk/src/stark.rs",
     "symbol": "fn stark_params_transcript_bytes_v1(",
@@ -9270,19 +7716,12 @@
     "symbol": "\"IROHA-BFV-FULL-BOOTSTRAP-AIR-V1\";",
     "own_transcript": true,
     "hash": "transcript label and AIR domain tag consumed by the generic native STARK verifier"
-   },
-   {
-    "engine": "zk-ams-rns-qpcs",
-    "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_transcript.rs",
-    "symbol": "pub struct ZkAmsMkheRnsNativeTranscriptV1 {",
-    "own_transcript": true,
-    "hash": "move-only staged transcript over the six-lane proof digest"
    }
   ],
   "engine_inventory": "specs/fastpq/shared_backend_inventory.json",
   "current_implementations_note": "One entry per engine of the B.1 inventory; the check fails when the two lists differ or when own_transcript disagrees with the transcript component the inventory records."
  },
- "not_established": ["Cryptographic qualification of any digest, parameter set, transcript or composition.", "Final performance: every measurement here is exploratory and H.3 repeats measurements on the frozen profile.", "The State tree and hash: measured by G.2 and frozen by G.3.", "ACVP conformance of ML-KEM and ML-DSA beyond the first known-answer response.", "The original Poseidon round-number script's output for these parameters.", "Path, symbol, domain separation and output length for digest uses outside the roles and outside the producer ledger scopes: those uses are listed per file with their primitives and classified per consumer only.", "A per-digest decision for the SHA-256 record identities of the privacy model (privacy.record-digest-sha256).", "The function-level pairing of the test-only MKHE domain strings with their hashes: the ledger counts test-only producers per file and lists production producers only."],
+ "not_established": ["Cryptographic qualification of any digest, parameter set, transcript or composition.", "Final performance: every measurement here is exploratory and H.3 repeats measurements on the frozen profile.", "The State tree and hash: measured by G.2 and frozen by G.3.", "ACVP conformance of ML-KEM and ML-DSA beyond the first known-answer response.", "The original Poseidon round-number script's output for these parameters.", "Path, symbol, domain separation and output length for digest uses outside the roles and outside the producer ledger scopes: those uses are listed per file with their primitives and classified per consumer only.", "A per-digest decision for the SHA-256 record identities of the privacy model (privacy.record-digest-sha256)."],
  "semantic_profiles": {
   "task": "H.2",
   "scope": "Selections and frozen semantic identities of task H.2. A frozen identity fixes what a measurement describes; it is not cryptographic qualification, a soundness level or permission to run anything.",
@@ -10480,162 +8919,6 @@
     ]
    },
    {
-    "name": "retained.zk-ams.admission-sha256",
-    "kind": "in-circuit-digest",
-    "status": "retained",
-    "identity": "54a14339f520410cdb67fb248a64d241b809a8682565b285f7ec02c4d4fa661d",
-    "role": "zk-ams.admission-sha256",
-    "parameters": [
-     {
-      "key": "profile_version",
-      "type": "u64",
-      "value": 1
-     },
-     {
-      "key": "role",
-      "type": "text",
-      "value": "zk-ams.admission-sha256"
-     },
-     {
-      "key": "primitive",
-      "type": "text",
-      "value": "sha2-256"
-     },
-     {
-      "key": "algorithm",
-      "type": "text",
-      "value": "SHA-256 (FIPS 180-4)"
-     },
-     {
-      "key": "output_bytes",
-      "type": "u64",
-      "value": 32
-     },
-     {
-      "key": "domain_separation",
-      "type": "text",
-      "value": "SHA-256 over the tags iroha:privacy:zk-ams:phc:v1 and iroha:privacy:zk-ams:registry-transition:v1 and fixed-length fields, constrained by the SHA-256 gadget of the relation."
-     }
-    ]
-   },
-   {
-    "name": "retained.zk-ams.phase-v-sha3-512",
-    "kind": "transcript",
-    "status": "retained",
-    "identity": "880df01880226fceb44950c2708cdc48007ef30dc9e462f95172a2d6b64d4461",
-    "role": "zk-ams.phase-v-sha3-512",
-    "parameters": [
-     {
-      "key": "profile_version",
-      "type": "u64",
-      "value": 1
-     },
-     {
-      "key": "role",
-      "type": "text",
-      "value": "zk-ams.phase-v-sha3-512"
-     },
-     {
-      "key": "primitive",
-      "type": "text",
-      "value": "sha3"
-     },
-     {
-      "key": "algorithm",
-      "type": "text",
-      "value": "SHA3-256, SHA3-384 and SHA3-512 (FIPS 202)"
-     },
-     {
-      "key": "output_bytes",
-      "type": "u64",
-      "value": 64
-     },
-     {
-      "key": "domain_separation",
-      "type": "text",
-      "value": "SHA3-512 with the suite strings iroha-zk-ams-v1:phase-v:lsag-ristretto255-sha3-512 and iroha-zk-ams-v1:batch-admission:seed-possession-schnorr-ristretto255-sha3-512 and labelled fields."
-     }
-    ]
-   },
-   {
-    "name": "retained.vega.transcript-keccak",
-    "kind": "transcript",
-    "status": "retained",
-    "identity": "bdff2f96990f8b9878103c70b54d5233b7c0dbba74aa570463b1a26718deea35",
-    "role": "vega.transcript-keccak",
-    "parameters": [
-     {
-      "key": "profile_version",
-      "type": "u64",
-      "value": 1
-     },
-     {
-      "key": "role",
-      "type": "text",
-      "value": "vega.transcript-keccak"
-     },
-     {
-      "key": "primitive",
-      "type": "text",
-      "value": "keccak"
-     },
-     {
-      "key": "algorithm",
-      "type": "text",
-      "value": "Keccak-f[1600] with the original Keccak-256 padding, and files that name the Keccak permutation behind SHA-3"
-     },
-     {
-      "key": "output_bytes",
-      "type": "u64",
-      "value": 32
-     },
-     {
-      "key": "domain_separation",
-      "type": "text",
-      "value": "Original Keccak-256 delimiter with per-argument labels; owners are zeroizing and forkable."
-     }
-    ]
-   },
-   {
-    "name": "retained.vega.xof-shake256",
-    "kind": "transcript",
-    "status": "retained",
-    "identity": "358037e40b34159ef49eebc7823f7e09afdc20ea963c0f80de64fa5965d26d2f",
-    "role": "vega.xof-shake256",
-    "parameters": [
-     {
-      "key": "profile_version",
-      "type": "u64",
-      "value": 1
-     },
-     {
-      "key": "role",
-      "type": "text",
-      "value": "vega.xof-shake256"
-     },
-     {
-      "key": "primitive",
-      "type": "text",
-      "value": "shake"
-     },
-     {
-      "key": "algorithm",
-      "type": "text",
-      "value": "SHAKE128 and SHAKE256 extendable-output functions (FIPS 202)"
-     },
-     {
-      "key": "output_bytes",
-      "type": "u64",
-      "value": 32
-     },
-     {
-      "key": "domain_separation",
-      "type": "text",
-      "value": "SHAKE256 of a label and context; output length chosen by the caller."
-     }
-    ]
-   },
-   {
     "name": "retained.fastpq.smt-blake2b-gadget",
     "kind": "in-circuit-digest",
     "status": "retained",
@@ -10944,45 +9227,6 @@
       "key": "domain_separation",
       "type": "text",
       "value": "FIPS 180-4 compression with fixed initial state and padding helpers; invocation roles are typed."
-     }
-    ]
-   },
-   {
-    "name": "retained.x509.certificate-sha2",
-    "kind": "in-circuit-digest",
-    "status": "retained",
-    "identity": "36e119436c2bca3da9109f82ab7fa70c320f541efe540d2c77b1dcd6e330df94",
-    "role": "x509.certificate-sha2",
-    "parameters": [
-     {
-      "key": "profile_version",
-      "type": "u64",
-      "value": 1
-     },
-     {
-      "key": "role",
-      "type": "text",
-      "value": "x509.certificate-sha2"
-     },
-     {
-      "key": "primitive",
-      "type": "text",
-      "value": "sha2-256"
-     },
-     {
-      "key": "algorithm",
-      "type": "text",
-      "value": "SHA-256 (FIPS 180-4)"
-     },
-     {
-      "key": "output_bytes",
-      "type": "u64",
-      "value": 32
-     },
-     {
-      "key": "domain_separation",
-      "type": "text",
-      "value": "FIPS 180-4 SHA-256 as the certificate signature algorithms fix it (RFC 5280); no domain separation is available. Each 32-bit word is stored once with a Boolean decomposition and bound by address-sorted grand products."
      }
     ]
    },
@@ -11829,8 +10073,8 @@
    {
     "id": "proof-internal.six-lane-and-sha3-384-transcripts",
     "status": "retired-at-migration",
-    "roles": ["fastpq.digest384", "mkhe.proof-digest", "privacy-substrate.outer-sha3-384"],
-    "decided_by": ["B.3", "A.4", "X.3", "C.5", "P.15"],
+    "roles": ["fastpq.digest384", "privacy-substrate.outer-sha3-384"],
+    "decided_by": ["B.3", "A.4", "P.15"],
     "reason": "These digests are the commitment, transcript and challenge hashes of proof engines that the shared backend replaces. Each engine adopts the frozen transcript construction with its own complete typed descriptor and its own security accounting when its callers migrate; the superseded six-lane and SHA3-384 frame transcripts get no frozen shared-backend profile.",
     "excluded": ["a frozen profile for GoldilocksDigest384V1 in any role", "a compatibility branch that keeps a superseded transcript"],
     "missing": ["the consumer-specific descriptor and accounting of each migrating engine (see shared_transcript.engines)"]
@@ -11870,62 +10114,6 @@
    "confidential.shielded-commitment-leaf": {
     "disposition": "retained",
     "profiles": ["retained.confidential.shielded-commitment-leaf"]
-   },
-   "mkhe.proof-digest": {
-    "disposition": "retired-at-migration",
-    "not_frozen": "proof-internal.six-lane-and-sha3-384-transcripts"
-   },
-   "mkhe.payload-blake3": {
-    "disposition": "frozen-profile",
-    "profiles": ["native.commitment.blake3-256.frame-v1"],
-    "required_property": "collision resistance between payloads a participant chooses",
-    "accepted_level": "about 128 bits classical; about 85 bits in the quantum query model. Test-only today"
-   },
-   "mkhe.parameter-identity-keccak": {
-    "disposition": "frozen-profile",
-    "profiles": ["native.commitment.blake3-256.frame-v1"],
-    "required_property": "collision resistance between parameter sets a deployer can choose",
-    "accepted_level": "about 128 bits classical; about 85 bits in the quantum query model. The admission relation these identities seed is a classical T256 and Pasta composition"
-   },
-   "mkhe.release-identity-keccak": {
-    "disposition": "frozen-profile",
-    "profiles": ["native.commitment.blake3-256.frame-v1"],
-    "required_property": "collision resistance between release manifests a deployer can choose",
-    "accepted_level": "about 128 bits classical; about 85 bits in the quantum query model, inside the same classical admission composition"
-   },
-   "mkhe.source-receipt-identity-keccak": {
-    "disposition": "frozen-profile",
-    "profiles": ["native.commitment.blake3-256.frame-v1"],
-    "required_property": "collision resistance between source bindings and receipts a participant can choose",
-    "accepted_level": "about 128 bits classical; about 85 bits in the quantum query model, inside the same classical admission composition"
-   },
-   "mkhe.ceremony-identity-keccak": {
-    "disposition": "frozen-profile",
-    "profiles": ["native.commitment.blake3-256.frame-v1"],
-    "required_property": "collision resistance between ceremony rosters, contributions and receipts participants choose",
-    "accepted_level": "about 128 bits classical; about 85 bits in the quantum query model. Test-only today; C.5 restates the requirement when it builds the production ceremony"
-   },
-   "zk-ams.admission-sha256": {
-    "disposition": "retained",
-    "profiles": ["retained.zk-ams.admission-sha256"]
-   },
-   "zk-ams.phase-v-sha3-512": {
-    "disposition": "retained",
-    "profiles": ["retained.zk-ams.phase-v-sha3-512"]
-   },
-   "zk-ams.generator-digest-sha3-256": {
-    "disposition": "frozen-profile",
-    "profiles": ["native.commitment.blake3-256.frame-v1"],
-    "required_property": "second-preimage resistance against the fixed generator description",
-    "accepted_level": "about 128 bits against quantum and 256 bits against classical second-preimage search"
-   },
-   "vega.transcript-keccak": {
-    "disposition": "retained",
-    "profiles": ["retained.vega.transcript-keccak"]
-   },
-   "vega.xof-shake256": {
-    "disposition": "retained",
-    "profiles": ["retained.vega.xof-shake256"]
    },
    "fastpq.digest384": {
     "disposition": "retired-at-migration",
@@ -11982,10 +10170,6 @@
    "notes.sha256-in-circuit": {
     "disposition": "retained",
     "profiles": ["retained.notes.sha256-in-circuit"]
-   },
-   "x509.certificate-sha2": {
-    "disposition": "retained",
-    "profiles": ["retained.x509.certificate-sha2"]
    },
    "zk-ace.identity-digest384": {
     "disposition": "blocked",
@@ -12177,11 +10361,10 @@
     "roles": {
      "catalog.exact12-commitment": "native.commitment.blake3-256.frame-v1",
      "kaigi.authorization-identity": "native.commitment.blake3-256.frame-v1",
-     "confidential.spentness-tree": "deferred: confidential.spentness-tree",
-     "mkhe.proof-digest": "retired-at-migration: proof-internal.six-lane-and-sha3-384-transcripts"
+     "confidential.spentness-tree": "deferred: confidential.spentness-tree"
     },
-    "correction": "The four roles H.1 found on the unqualified GoldilocksDigest384V1 leave it: two move to the canonical native commitment, the spentness tree is selected with the State commitment, and the MKHE proof digest follows the frozen transcript construction when its engine migrates. No role keeps the six-lane digest as a frozen profile.",
-    "implemented_by": ["F.5", "G.3", "C.5"],
+    "correction": "The three roles H.1 found on the unqualified GoldilocksDigest384V1 leave it: two move to the canonical native commitment and the spentness tree is selected with the State commitment. No role keeps the six-lane digest as a frozen profile.",
+    "implemented_by": ["F.5", "G.3"],
     "vectors_required": "Cross-SDK vectors of each moved role on the canonical frame."
    }
   ],
@@ -12345,7 +10528,7 @@
     {
      "engine": "privacy-substrate",
      "disposition": "adopts-at-migration",
-     "owner_tasks": ["B.3", "X.3", "P.18", "P.19", "P.20"],
+     "owner_tasks": ["B.3", "P.18", "P.19", "P.20"],
      "note": "Adopts the frozen construction with a descriptor per relation; its SHA3-384 frame transcript has no frozen shared-backend profile."
     },
     {
@@ -12353,12 +10536,6 @@
      "disposition": "adopts-at-migration",
      "owner_tasks": ["B.3", "P.15"],
      "note": "Adopts the frozen construction; its in-circuit digest is blocked separately (goldilocks.in-circuit-digest)."
-    },
-    {
-     "engine": "zk-x509-driver",
-     "disposition": "adopts-at-migration",
-     "owner_tasks": ["X.3", "B.3"],
-     "note": "Drives the privacy substrate transcript today; adopts the frozen construction with the X509 descriptor. Its query count and query-dependent parameters change only with an explicit joint reduction (REQ-083)."
     },
     {
      "engine": "core-zk-native-stark",
@@ -12377,12 +10554,6 @@
      "disposition": "conditional",
      "owner_tasks": ["B.3"],
      "note": "Added on 2026-11-03 as a generic prover for SORA Nexus games; RaceV1 proves on it. It adopts the frozen construction only if B.3 consolidates it onto the shared backend; otherwise its BLAKE2b-384 transcript stays separately analysed (specs/execution_stark_v1.md). It has no frozen profile."
-    },
-    {
-     "engine": "zk-ams-rns-qpcs",
-     "disposition": "conditional",
-     "owner_tasks": ["C.5"],
-     "note": "If C.5 selects the FASTPQ backend as the PCS, the qPCS adopts the frozen construction with its own descriptor over its fields; otherwise it stays a distinct family with its own analysed transcript. Its six-lane proof digest is not frozen either way."
     }
    ],
    "engines_note": "One entry per engine of specs/fastpq/shared_backend_inventory.json. H.2 deletes no engine: each implementation is removed when its actual callers migrate, with its behavioural coverage and without a compatibility branch."

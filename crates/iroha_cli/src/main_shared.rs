@@ -161,6 +161,16 @@ const CLI_JSON_DECODE_LIMITS_V1: norito::DecodeLimits = norito::DecodeLimits::ne
     MAX_CLI_JSON_DECODE_ALLOCATION_BYTES_V1,
     MAX_CLI_JSON_NESTING_DEPTH_V1,
 );
+// The typed decoder also opens the binary frames inside the admitted JSON, and there every byte
+// of a payload counts as one element. The lexical preflight has already bounded the JSON lists, so
+// one payload may here be as long as one field. The allocation budget stays the same.
+const CLI_JSON_TYPED_DECODE_LIMITS_V1: norito::DecodeLimits = norito::DecodeLimits::new(
+    MAX_CLI_JSON_FIELD_BYTES_V1,
+    MAX_CLI_JSON_FIELD_BYTES_V1,
+    MAX_CLI_STDIN_BYTES_V1,
+    MAX_CLI_JSON_DECODE_ALLOCATION_BYTES_V1,
+    MAX_CLI_JSON_NESTING_DEPTH_V1,
+);
 fn validate_executable_fee_payment(
     executable: &Executable,
     fee_payment: &FeePaymentIntent,
@@ -1740,6 +1750,15 @@ fn run(raw_args: &[std::ffi::OsString]) -> ReportResult<std::process::ExitCode, 
         return map_command_result(reset.run_without_client_config(io::stdout()))
             .map(|()| std::process::ExitCode::SUCCESS);
     }
+    if let Command::Taira(taira::Command::RacePlan(plan)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira race-plan")?;
+        return map_command_result(plan.create_taira()).map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::CheckRaceFees { custom }) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira check-race-fees")?;
+        return map_command_result(stock_operator::check_taira_fees(custom))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
     if let Command::Taira(taira::Command::TimeIronwood(command)) = &args.command {
         reject_irrelevant_local_tool_globals(&args, "taira time-ironwood")?;
         return map_command_result(command.run_without_client_config(&mut io::stdout()))
@@ -2195,6 +2214,24 @@ fn color_mode() -> ColorMode {
 }
 /// Client configuration read when neither `--config` nor `--config-fd` is given.
 const DEFAULT_CLIENT_CONFIG_PATH: &str = "client.toml";
+/// A syntax error of a client configuration with its place, but without the line that the parser
+/// shows, which can hold the private key.
+fn without_source_line(report: Report<FromFileError>) -> Report<FromFileError> {
+    if !matches!(report.current_context(), FromFileError::Parse) {
+        return report;
+    }
+    let shown = report
+        .downcast_ref::<toml::de::Error>()
+        .map(ToString::to_string);
+    let place = shown
+        .as_deref()
+        .and_then(|shown| shown.lines().next())
+        .filter(|first| first.starts_with("TOML parse error at line "))
+        .unwrap_or("TOML parse error");
+    Report::new(FromFileError::Parse).attach(format!(
+        "{place} (the line is not shown, because it can hold the private key)"
+    ))
+}
 fn load_cli_client_config(
     load_path: LoadPath<PathBuf>,
 ) -> ReportResult<(Config, client_config::FilesystemConfig), MainError> {
@@ -2202,7 +2239,7 @@ fn load_cli_client_config(
         LoadPath::Explicit(path) => (path, true),
         LoadPath::Default(path) => (path, false),
     };
-    let mut source = match TomlSource::from_file(&path) {
+    let mut source = match TomlSource::from_file(&path).map_err(without_source_line) {
         Ok(source) => source,
         Err(error) if !required && matches!(error.current_context(), FromFileError::Read) => {
             let config = Config::load(LoadPath::Default(&path))
@@ -9252,8 +9289,10 @@ where
         ),
     )
     .map_err(|error| eyre!("failed to admit JSON input: {error}"))?;
-    norito::with_decode_limits_scope(CLI_JSON_DECODE_LIMITS_V1, || norito::json::from_json(s))
-        .map_err(|err| eyre!("failed to parse JSON: {err}"))
+    norito::with_decode_limits_scope(CLI_JSON_TYPED_DECODE_LIMITS_V1, || {
+        norito::json::from_json(s)
+    })
+    .map_err(|err| eyre!("failed to parse JSON: {err}"))
 }
 fn resolve_account_id_with(literal: &str) -> Result<AccountId> {
     let trimmed = literal.trim();

@@ -661,6 +661,8 @@ pipeline_sig_bls_agg_multi_total	pipeline_sig_bls_agg_multi_total	Cumulative BLS
 sccp_keeper_unconfigured	sccp_keeper_unconfigured	Whether the enabled SCCP keeper could not load its local signing key	registered
 sccp_keeper_needs_recovery	sccp_keeper_needs_recovery	Whether the inbound light client requires Parliament recovery (frozen or aged)	registered
 sccp_keeper_poll_success	sccp_keeper_poll_success	Result of the latest remote keeper attempt (1 success, 0 refused), independently per duty	registered
+sccp_outbound_waiting_blocks	sccp_outbound_waiting_blocks	Final blocks of this node that wait for their outbound SCCP certificate	registered
+sccp_outbound_signer_missing	sccp_outbound_signer_missing	Whether this validator has an outbound SCCP seat but cannot sign for it	registered
 sumeragi_global_work_inputs_total	sumeragi_global_work_inputs_total	Inputs executed by committed global blocks, labeled by the lane that carried them (0 = the blocks' own)	registered
 sumeragi_global_work_merged_frames_total	sumeragi_global_work_merged_frames_total	Lane blocks merged by committed global blocks, labeled by lane (stale and no-effect frames included)	registered
 sumeragi_global_work_block_inputs	sumeragi_global_work_block_inputs	Inputs executed by the latest committed global block	registered

@@ -2269,6 +2269,7 @@
       },
       "committed_as": "PrivacyConsensusPolicyV1.current_limits.max_proof_bytes_per_action in State; this constant is the hard ceiling and governance may only tighten below it",
       "inclusive": true,
+      "fixed": true,
       "framing": "Counts the raw proof bytes only; the action envelope and its Norito framing are bounded separately by proof.privacy_max_action_bytes.",
       "enforcement": [
         {
@@ -3848,7 +3849,7 @@
     {
       "id": "attachment.occurrence_max_bytes",
       "group": "attachment",
-      "what": "Largest byte length of one signed inline attachment occurrence of a transaction. It equals the zk-X509 proof ceiling, so a ceiling-sized native proof travels as one occurrence of raw proof bytes; a wrapped proof carrier counts with its wrapper.",
+      "what": "Largest byte length of one signed inline attachment occurrence of a transaction. It equals the privacy proof ceiling, so a ceiling-sized native proof travels as one occurrence of raw proof bytes; a wrapped proof carrier counts with its wrapper.",
       "unit": "bytes",
       "value": 9437184,
       "source": "constant",
@@ -4402,92 +4403,9 @@
       ]
     },
     {
-      "id": "x509.max_proof_bytes",
-      "group": "x509",
-      "what": "zk-X509 proof ceiling: the largest canonical X5S1 proof.",
-      "unit": "bytes",
-      "value": 9437184,
-      "source": "constant",
-      "class": "consensus",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_MAX_PROOF_BYTES_V1",
-        "kind": "const",
-        "expr": "9 * 1024 * 1024"
-      },
-      "inclusive": true,
-      "fixed": true,
-      "framing": "Counts the complete X5S1 container, its MAIN and compact-CA sub-proofs and their framing.",
-      "enforcement": [
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "|| ZK_X509_MAX_PROOF_BYTES_V1 > 9 * 1024 * 1024"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "contains": "if encoded_length > ZK_X509_MAX_PROOF_BYTES_V1 as usize {"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "contains": "if encoded.len() > ZK_X509_MAX_PROOF_BYTES_V1 as usize {"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "name": "exact_maximum_envelope_includes_the_single_authoritative_outer_frame"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "name": "encoder_rejects_wrong_inner_identity_and_global_resource_overflow"
-        },
-        {
-          "path": "crates/iroha_data_model/tests/resource_contract_v1.rs",
-          "name": "privacy_proof_ceiling_accepts_the_limit_and_rejects_one_over"
-        }
-      ],
-      "test_note": "The first two tests exercise the encoder and decoder comparisons of the engine constant; the third exercises the equal privacy action proof ceiling (relation x509_ceiling_is_the_privacy_action_proof_ceiling)."
-    },
-    {
-      "id": "x509.max_encoded_x5s1_bytes",
-      "group": "x509",
-      "what": "Exact largest encoding of the current X5S1 proof geometry.",
-      "unit": "bytes",
-      "value": 9436144,
-      "source": "constant",
-      "class": "consensus",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1",
-        "kind": "const",
-        "expr": "9_436_144"
-      },
-      "inclusive": true,
-      "enforcement": [
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "&& kat_proof_bytes <= ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "name": "exact_maximum_envelope_includes_the_single_authoritative_outer_frame"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "name": "complete_stark_geometry_fits_cap_while_joint_security_construction_is_missing"
-        }
-      ]
-    },
-    {
       "id": "x509.max_crl_age_seconds",
       "group": "x509",
-      "what": "Largest lag from a signed CRL's thisUpdate to the end of the presentation window, and to the timestamp of the block that registers or executes it. A validity bound every validator checks; it has the same value as the prover time target and is a different thing.",
+      "what": "Largest lag from a signed CRL's thisUpdate to the end of the presentation window, and to the timestamp of the block that registers or executes it. A validity bound every validator checks.",
       "unit": "seconds",
       "value": 300,
       "source": "constant",
@@ -4507,16 +4425,6 @@
           "contains": "if PrivacyZkX509PresentationBoundsV1::from_crl(record.update_interval()) .is_ok_and(|bounds| bounds.contains_unix_seconds(block_unix_seconds)) { return Ok(()); }"
         },
         {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs",
-          "contains": ".is_none_or(|age| age > ZK_X509_MAX_CRL_AGE_SECONDS_V1)"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_numeric.rs",
-          "contains": "assert!(ZK_X509_MAX_CRL_AGE_SECONDS_V1 <= u16::MAX as u64); let bytes = ZK_X509_MAX_CRL_AGE_SECONDS_V1.to_le_bytes(); u16::from_le_bytes([bytes[0], bytes[1]])"
-        },
-        {
           "stage": "sdk",
           "path": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
           "contains": ".saturating_add(ZK_X509_MAX_CRL_AGE_SECONDS_V1);"
@@ -4528,18 +4436,6 @@
           "name": "crl_bounds_exclude_next_update_cap_age_and_reject_reversed_intervals"
         },
         {
-          "path": "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
-          "name": "deferred_sites_equal_the_canonical_definition_on_a_boundary_grid"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/presentation_interval_tests.rs",
-          "name": "crl_next_update_is_excluded_and_freshness_predicates_are_preserved"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_numeric_tests.rs",
-          "name": "relation_slot_schedule_is_the_canonical_presentation_interval_predicate"
-        },
-        {
           "path": "crates/iroha_data_model/tests/resource_contract_v1.rs",
           "name": "x509_validity_windows_are_fixed_and_inclusive"
         }
@@ -4548,7 +4444,7 @@
     {
       "id": "x509.max_presentation_window_seconds",
       "group": "x509",
-      "what": "Widest public presentation window one zk-X509 proof covers; consensus then checks that the inclusion timestamp lies inside it. Equal to the CRL-age bound by definition.",
+      "what": "Widest public presentation window a zk-X509 statement may name. Equal to the CRL-age bound by definition.",
       "unit": "seconds",
       "value": 300,
       "source": "constant",
@@ -4569,21 +4465,12 @@
           "stage": "sdk",
           "path": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
           "contains": "if end <= start || end - start > ZK_X509_MAX_PRESENTATION_WINDOW_SECONDS_V1 {"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs",
-          "contains": ".is_none_or(|width| width > ZK_X509_MAX_PRESENTATION_WINDOW_SECONDS_V1)"
         }
       ],
       "tests": [
         {
           "path": "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
           "name": "window_shape_and_block_timestamp_admission_use_inclusive_seconds"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/presentation_interval_tests.rs",
-          "name": "native_relation_rejects_empty_reversed_and_over_wide_windows"
         },
         {
           "path": "crates/iroha_data_model/tests/resource_contract_v1.rs",
@@ -4611,185 +4498,12 @@
           "stage": "sdk",
           "path": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
           "contains": "|| certificates.len() > usize::from(ZK_X509_MAX_CHAIN_DEPTH_V1)"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs",
-          "contains": "if !(2..=3).contains(&chain_depth)"
         }
       ],
       "tests": [
         {
           "path": "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
           "name": "certificate_path_bounds_reject_malformed_paths_and_cap_at_the_calendar"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/release_fixture.rs",
-          "name": "maximum_release_fixture_hits_every_closed_structural_ceiling"
-        }
-      ]
-    },
-    {
-      "id": "x509.max_crl_entries",
-      "group": "x509",
-      "what": "Maximum revoked-certificate count in the private DER CRL. The grammar multiplicity for entry nodes must equal the entry census. Zero requires omission of the optional list. Each active serial is parsed and compared in DER order.",
-      "unit": "count",
-      "value": 64,
-      "source": "constant",
-      "class": "consensus",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_MAX_CRL_ENTRIES_V1",
-        "kind": "const",
-        "expr": "64"
-      },
-      "inclusive": true,
-      "enforcement": [
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "contains": "if revoked_serials.len() > ZK_X509_MAX_CRL_ENTRIES_V1 {"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "contains": "let entries_rule = fixed[FIX_GRAMMAR_RULE_TABLE].mul( rule_key .mul(current[BASE_B]) .sub(current[BASE_A]) .add(current[BASE_ENTRY_COUNT]), );"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "contains": "grammar_ordinal_table .mul(current[BASE_ORDINAL_EQUAL_CONTINUE]) .mul(next[BASE_START].sub(current[BASE_CONTENT_END])) .add(entries_rule)"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/certificate.rs",
-          "contains": "if serials.len() >= ZK_X509_MAX_CRL_ENTRIES_V1 {"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs",
-          "name": "complete_crl_entry_count_and_revocation_times_are_bounded"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "name": "empty_crl_requires_absent_entries_even_with_arbitrary_rule_helper"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "name": "ordinal_product_binds_both_endpoints_and_rejects_coordinated_sibling_swap"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "name": "ordinal_group_end_checks_count_at_key_change_prefix_end_and_physical_boundary"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/release_fixture.rs",
-          "name": "maximum_release_fixture_hits_every_closed_structural_ceiling"
-        }
-      ]
-    },
-    {
-      "id": "x509.prover_target_seconds",
-      "group": "x509",
-      "what": "Wall-clock target for the complete maximum q136 MAIN and CA prover including producer self-verification on the named reference machine. Record the whole child separately, including independent replay, negative controls and observation checks. Previous profile measurements cannot qualify a new candidate.",
-      "unit": "seconds",
-      "value": 300,
-      "source": "constant",
-      "class": "engineering_target",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_PROVER_TARGET_SECONDS_V1",
-        "kind": "const",
-        "expr": "300"
-      },
-      "fixed": true,
-      "validity": false,
-      "observations": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs",
-          "contains": "assert!( prove_elapsed <= std::time::Duration::from_secs(ZK_X509_PROVER_TARGET_SECONDS_V1), \"complete proof exceeds unchanged proving target; verified public proof and receipt retained at {}\",",
-          "what": "The diagnostic prover compares its measured wall time with the target; the result is evidence and no validator reads it."
-        }
-      ]
-    },
-    {
-      "id": "x509.prover_peak_rss_bytes",
-      "group": "x509",
-      "what": "Memory ceiling of the server zk-X509 prover. The prover refuses an allocation plan above it before proving; the measured peak resident set of a maximum proof is also compared with this value as an engineering observation.",
-      "unit": "bytes",
-      "value": 12884901888,
-      "source": "constant",
-      "class": "local_defer",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1",
-        "kind": "const",
-        "expr": "12 * 1024 * 1024 * 1024"
-      },
-      "fixed": true,
-      "validity": false,
-      "on_exhaustion": "prover_failure",
-      "note": "The limit is applied by the proving process to its own buffer plan. Exceeding it fails that local proving attempt before any transaction exists; no validator rejects or votes.",
-      "enforcement": [
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs",
-          "contains": "usize::try_from(super::super::super::profile::ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1) .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?; plan.remaining_source_and_runtime_envelope = ceiling .checked_sub(plan.maximum_live_buffers) .ok_or(ZkX509StarkErrorV1::ProofTooLarge)?;"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs",
-          "contains": "usize::try_from(super::super::super::profile::ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1) .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?; let available = ceiling .checked_sub(admitted) .ok_or(ZkX509StarkErrorV1::ProofTooLarge)?;"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "|| streaming_lde_batch_bytes > ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs",
-          "name": "device_allowance_preserves_cpu_admission_and_all_reserves"
-        }
-      ],
-      "observations": [
-        {
-          "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-          "contains": "peak_rss_ceiling_bytes: ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1,",
-          "what": "Engineering target: the peak resident set observed while proving a maximum proof on the named reference server is compared with the same 12 GiB. That comparison is evidence and never validity."
-        }
-      ]
-    },
-    {
-      "id": "x509.prover_address_space_bytes",
-      "group": "x509",
-      "what": "Literal address-space ceiling for the zk-X509 prover process. Linux evidence requires kernel observation of both hard and soft RLIMIT_AS at this value. An RSS measurement alone cannot establish address-space containment.",
-      "unit": "bytes",
-      "value": 34359738368,
-      "source": "constant",
-      "class": "local_defer",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_PROVER_ADDRESS_SPACE_CEILING_BYTES_V1",
-        "kind": "const",
-        "expr": "32 * 1024 * 1024 * 1024"
-      },
-      "fixed": true,
-      "validity": false,
-      "on_exhaustion": "prover_failure",
-      "note": "The limit is applied to the proving process. Exhausting it fails that local proving attempt before any transaction exists; no validator rejects or votes.",
-      "enforcement": [
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "|| ZK_X509_PROVER_ADDRESS_SPACE_CEILING_BYTES_V1 < ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-          "contains": "address_space_ceiling_bytes: ZK_X509_PROVER_ADDRESS_SPACE_CEILING_BYTES_V1,"
         }
       ]
     },
@@ -14258,7 +13972,7 @@
     },
     {
       "id": "proof_ceiling_leaves_one_mib_of_context",
-      "expr": "transaction.max_tx_bytes - x509.max_proof_bytes == 1048576",
+      "expr": "transaction.max_tx_bytes - proof.privacy_max_proof_bytes_per_action == 1048576",
       "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB. That space covers the statement and encrypted outputs, the envelope allowance, the authority and signatures, the fee intent with its Nexus and PipelineGas limits, lifetime, nonce, required sequence and height metadata, and signed transaction framing. The privacy_action_context_fits_transaction rule gives the complete reservation including signed X.509 attachment framing. Larger multisig member sets and additional metadata consume the remaining transaction budget.",
       "expect": {
         "today": "holds",
@@ -14426,22 +14140,6 @@
           "contains": "let max_attachment_bytes = privacy.max_proof_bytes_per_action.max( privacy .max_action_bytes .min(TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1), ); if u64::from(max_attachment_bytes) > max_decompressed_bytes.get() { return Err(ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {"
         }
       ]
-    },
-    {
-      "id": "x509_ceiling_is_the_privacy_action_proof_ceiling",
-      "expr": "x509.max_proof_bytes == proof.privacy_max_proof_bytes_per_action",
-      "why": "The engine constant and the committed privacy hard ceiling are written separately and must stay equal.",
-      "expect": {
-        "today": "holds"
-      }
-    },
-    {
-      "id": "x509_geometry_within_ceiling",
-      "expr": "x509.max_encoded_x5s1_bytes <= x509.max_proof_bytes",
-      "why": "The exact encoding of the current proof geometry fits the fixed ceiling.",
-      "expect": {
-        "today": "holds"
-      }
     },
     {
       "id": "action_envelope_holds_a_ceiling_proof",
@@ -14703,8 +14401,8 @@
         "x2_target": "holds"
       },
       "open": {
-        "owner": "X.4",
-        "summary": "Propagate, commit and restart a native maximum zk-X509 proof on four validators (P.19 owns the PQ-MASP maximum). The complete signed direct and broadcast frames of the 10,485,760-byte maximum transaction are measured within the shipped cap."
+        "owner": "P.19",
+        "summary": "Propagate, commit and restart a native maximum PQ-MASP proof on four validators. The complete signed direct and broadcast frames of the 10,485,760-byte maximum transaction are measured within the shipped cap."
       },
       "tests": [
         {
@@ -14782,7 +14480,7 @@
     },
     {
       "id": "ceiling_proof_exceeds_guest_memory",
-      "expr": "x509.max_proof_bytes > guest_memory.heap_max_bytes + guest_memory.input_bytes + guest_memory.output_bytes + guest_memory.stack_max_bytes",
+      "expr": "proof.privacy_max_proof_bytes_per_action > guest_memory.heap_max_bytes + guest_memory.input_bytes + guest_memory.output_bytes + guest_memory.stack_max_bytes",
       "why": "No guest region, nor all of them together, holds a ceiling-sized proof. Large proofs reach a contract only through host-held attachment handles.",
       "expect": {
         "today": "holds"
@@ -14796,7 +14494,7 @@
     },
     {
       "id": "ceiling_proof_exceeds_argument_record",
-      "expr": "x509.max_proof_bytes > transaction.max_contract_argument_record_bytes",
+      "expr": "proof.privacy_max_proof_bytes_per_action > transaction.max_contract_argument_record_bytes",
       "why": "A ceiling-sized proof cannot travel as a contract argument record.",
       "expect": {
         "today": "holds"
@@ -14810,7 +14508,7 @@
     },
     {
       "id": "host_zk_verify_reads_a_ceiling_proof",
-      "expr": "x509.max_proof_bytes <= proof.host_zk_verify_max_payload_bytes",
+      "expr": "proof.privacy_max_proof_bytes_per_action <= proof.host_zk_verify_max_payload_bytes",
       "why": "A contract can verify a ceiling-sized proof through the host.",
       "expect": {
         "today": "violated",
@@ -14856,17 +14554,9 @@
       }
     },
     {
-      "id": "x509_address_space_above_rss_target",
-      "expr": "x509.prover_address_space_bytes >= x509.prover_peak_rss_bytes",
-      "why": "The enforced address-space limit leaves room above the resident-set target.",
-      "expect": {
-        "today": "holds"
-      }
-    },
-    {
       "id": "attachment_list_frame_holds_a_ceiling_proof",
-      "expr": "x509.max_proof_bytes <= attachment.occurrence_max_bytes",
-      "why": "A maximum zk-X509 proof must be carriable as an inline signed-transaction attachment (delivery plan, 'One-call API and IVM composition'). One occurrence holds exactly the proof ceiling as raw proof bytes, the attachment frame adds a 64 KiB allowance for the descriptor and all framing, and the complete signed transaction with such a proof is measured within the 10 MiB transaction cap. The former 8 MiB proof attachment list is no longer a transaction field.",
+      "expr": "proof.privacy_max_proof_bytes_per_action <= attachment.occurrence_max_bytes",
+      "why": "A ceiling-sized privacy proof must be carriable as an inline signed-transaction attachment (delivery plan, 'One-call API and IVM composition'). One occurrence holds exactly the proof ceiling as raw proof bytes, the attachment frame adds a 64 KiB allowance for the descriptor and all framing, and the complete signed transaction with such a proof is measured within the 10 MiB transaction cap. The former 8 MiB proof attachment list is no longer a transaction field.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -14916,7 +14606,7 @@
     },
     {
       "id": "attachment_occurrence_ceiling_is_the_proof_ceiling",
-      "expr": "attachment.occurrence_max_bytes == x509.max_proof_bytes",
+      "expr": "attachment.occurrence_max_bytes == proof.privacy_max_proof_bytes_per_action",
       "why": "A ceiling-sized native proof travels as exactly one occurrence of raw proof bytes; the occurrence bound is neither below the separately fixed proof ceiling nor a second, larger ceiling.",
       "expect": {
         "today": "holds",
@@ -14998,7 +14688,7 @@
     {
       "id": "x509_presentation_window_within_crl_age",
       "expr": "x509.max_presentation_window_seconds <= x509.max_crl_age_seconds",
-      "why": "The proof establishes CRL validity for the complete window, so a window wider than the CRL-age bound would admit a stale CRL at its end. The two are validity bounds; x509.prover_target_seconds is an engineering target with the same value and is in no relation with them.",
+      "why": "A window names the block seconds in which its CRL may be used, so a window wider than the CRL-age bound would admit a stale CRL at its end.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -16805,10 +16495,6 @@
         "why": "The Torii module holds the limits of every HTTP service. Only its request-body and query fetch-size limits are scanned: they bound what a client can submit or a contract can read. Connection, rate, cache and service-registry capacities are local serving policy off the transaction path."
       },
       {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "kind": "const"
-      },
-      {
         "path": "crates/iroha_data_model/src/privacy/credentials.rs",
         "kind": "const"
       },
@@ -17251,6 +16937,102 @@
         }
       },
       {
+        "path": "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs",
+        "reason": "The founding XMSS roster stores one 40-byte key for each of at most 31 validator seats. This fixed genesis layout follows committee geometry and grants no additional proof budget to transactions or blocks.",
+        "symbols": [
+          "WIDTH",
+          "MAX_SEATS"
+        ],
+        "exprs": {
+          "WIDTH": "40",
+          "MAX_SEATS": "31"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/fastpq/lane.rs",
+        "reason": "The local producer must replay all 16 citizen mints and 16 bond transfers in Taira's signed genesis entry. This floor sizes the existing entry independently of the admission ceiling for new deltas.",
+        "symbols": [
+          "GENESIS_EFFECTS"
+        ],
+        "exprs": {
+          "GENESIS_EFFECTS": "16 * 2"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+        "reason": "The public history reader returns two receipts per page, so the 100 possible seats of a poll fill at most 50 pages. This selects parts of an already committed poll.",
+        "symbols": [
+          "PAGE",
+          "ROSTER_PAGE"
+        ],
+        "exprs": {
+          "PAGE": "2",
+          "ROSTER_PAGE": "LIMIT / PAGE"
+        },
+        "term_of": {
+          "PAGE": [
+            "crates/iroha_core/src/governance/application_poll/history.rs: ROSTER_PAGE"
+          ]
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator/collection.rs",
+        "reason": "The local collector reads and writes a bounded progress file for auxiliary proofs after finality. Native replay still verifies the committed history from signed genesis.",
+        "symbols": [
+          "MAX_PROGRESS"
+        ],
+        "exprs": {
+          "MAX_PROGRESS": "1024 * 1024"
+        }
+      },
+      {
+        "reason": "XMSS share collection runs on committed history. The 8192-byte packet ceiling is shared by the collector, its local packet files and network admission. Admission bounds the relay frame around the packet by the largest keys and signature of two peers. These bounds affect auxiliary proof delivery only.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/xmss.rs",
+            "symbols": [
+              "MAX_PACKET_BYTES"
+            ],
+            "exprs": {
+              "MAX_PACKET_BYTES": "8192"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator/collection.rs",
+            "symbols": [
+              "PACKET_LIMIT"
+            ],
+            "exprs": {
+              "PACKET_LIMIT": "super::super::MAX_PACKET_BYTES"
+            }
+          }
+        ]
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator.rs",
+        "reason": "Opening an XMSS key bounds the private custody record and the optional key cache separately. These local files have no role in ledger admission.",
+        "symbols": [
+          "RECORD_LIMIT",
+          "MAX_CACHE"
+        ],
+        "exprs": {
+          "RECORD_LIMIT": "16 * 1024",
+          "MAX_CACHE": "8 + (1 << 22) * 20"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/finality/xmss.rs",
+        "reason": "An auxiliary FASTPQ-XMSS archive read spans at most 256 committed heights and returns at most 1 MiB of previously published bytes. The producer checks both limits against the receiver. These limits govern local proof delivery after finality and cannot change a committed result.",
+        "symbols": [
+          "MAX_PROOF_BYTES",
+          "MAX_BATCH"
+        ],
+        "exprs": {
+          "MAX_PROOF_BYTES": "1 << 20",
+          "MAX_BATCH": "256"
+        }
+      },
+      {
         "reason": "The validator's PQ signer stores one private signing record. The publisher bounds its provisioned transition plan and the incoming batch for one step. The collector limits canonical ML-DSA vote frames on encode and decode. These limits can refuse local signing or publication after native execution without changing transaction or block validity.",
         "files": [
           {
@@ -17570,38 +17352,6 @@
           "PROOF_MAX_BODY_BYTES": "Bytes(8 * 1024 * 1024)",
           "ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1": "8 * 1024 * 1024",
           "ISO_BRIDGE_MAX_BODY_BYTES": "Bytes(1024 * 1024)"
-        }
-      },
-      {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "reason": "zk-X509 relation geometry and private-witness shape (trace size, constraint degree, FRI parameters, DER field maxima, sub-proof frame sizes). They are prover-side construction parameters whose transported result is bounded by x509.max_proof_bytes and x509.max_encoded_x5s1_bytes; X.3 owns them and the q=136 reduction.",
-        "symbols": [
-          "ZK_X509_MAX_CHAIN_DEPTH_V1",
-          "ZK_X509_MAX_CRL_BYTES_V1",
-          "ZK_X509_MAX_SERIAL_BYTES_V1",
-          "ZK_X509_MAX_ATTRIBUTE_VALUE_BYTES_V1",
-          "ZK_X509_MAX_NATIVE_TRACE_LOG2_V1",
-          "ZK_X509_MAX_NATIVE_TRACE_ROWS_V1",
-          "ZK_X509_MAX_CONSTRAINT_DEGREE_V1",
-          "ZK_X509_FRI_EXCLUSIVE_DEGREE_CAP_V1",
-          "ZK_X509_MAIN_PRE_DEEP_MAXIMUM_BYTES_V1",
-          "ZK_X509_CA_PRE_DEEP_MAXIMUM_BYTES_V1",
-          "ZK_X509_SHARED_STARK_WIDE_MAIN_MAXIMUM_PROOF_BYTES_V1",
-          "ZK_X509_SHARED_STARK_PADDED_CA_MAXIMUM_PROOF_BYTES_V1"
-        ],
-        "exprs": {
-          "ZK_X509_MAX_CHAIN_DEPTH_V1": "3",
-          "ZK_X509_MAX_CRL_BYTES_V1": "4_096",
-          "ZK_X509_MAX_SERIAL_BYTES_V1": "20",
-          "ZK_X509_MAX_ATTRIBUTE_VALUE_BYTES_V1": "256",
-          "ZK_X509_MAX_NATIVE_TRACE_LOG2_V1": "19",
-          "ZK_X509_MAX_NATIVE_TRACE_ROWS_V1": "1 << ZK_X509_MAX_NATIVE_TRACE_LOG2_V1",
-          "ZK_X509_MAX_CONSTRAINT_DEGREE_V1": "7",
-          "ZK_X509_FRI_EXCLUSIVE_DEGREE_CAP_V1": "589_824",
-          "ZK_X509_MAIN_PRE_DEEP_MAXIMUM_BYTES_V1": "7_558_432",
-          "ZK_X509_CA_PRE_DEEP_MAXIMUM_BYTES_V1": "1_446_016",
-          "ZK_X509_SHARED_STARK_WIDE_MAIN_MAXIMUM_PROOF_BYTES_V1": "7_931_808",
-          "ZK_X509_SHARED_STARK_PADDED_CA_MAXIMUM_PROOF_BYTES_V1": "1_498_816"
         }
       },
       {
@@ -18364,6 +18114,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/sumeragi/payload.rs",
+        "reason": "How many encoded bytes of private payments one proposal build leaves in the queue because the block has no room for them: packing policy of the proposer. A payment beyond it is packed, fails and pays its fee; no block is invalid for what it omits.",
+        "symbols": [
+          "MAX_WAITING_PRIVATE_BYTES"
+        ],
+        "exprs": {
+          "MAX_WAITING_PRIVATE_BYTES": "1024 * 1024"
+        }
+      },
+      {
         "reason": "Shape bounds of records a block carries beside its transactions: the participant legs of one native AMX claim (255), the canonical frame of one Nexus fee receipt (16 KiB), the leaf count a receipt-proof index can address (2^32, far above block.execution_output_max_outputs) and the signature capacity of a block (the 31 validators of an epoch, below transport.max_committee_size). Each bounds one record inside the block payload limit or the output policy; none is a limit a client's transaction or proof is checked against.",
         "files": [
           {
@@ -18748,6 +18508,16 @@
             }
           }
         ]
+      },
+      {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "reason": "The offline safety record inspector in crates/iroha_core/src/sumeragi/records.rs checks file lengths against iroha_sumeragi::safety::MAX_RECORD_BYTES. The import scan also finds the identically named configuration constant for the largest canonical ILS1 issuer record. The configuration parser uses it to size the issuer’s local store. It sets no limit on safety records, transactions or blocks.",
+        "symbols": [
+          "MAX_RECORD_BYTES"
+        ],
+        "exprs": {
+          "MAX_RECORD_BYTES": "3_310"
+        }
       },
       {
         "path": "crates/iroha_sumeragi/src/pq.rs",
@@ -21325,12 +21095,10 @@
           {
             "path": "crates/iroha_core/src/smartcontracts/isi/musubi/pin_outbox.rs",
             "symbols": [
-              "MAX_FLOOR_SOURCE_WORK",
-              "MAX_FLOOR_SOURCE_BYTES"
+              "MAX_FLOOR_DISTANCE"
             ],
             "exprs": {
-              "MAX_FLOOR_SOURCE_WORK": "4_096",
-              "MAX_FLOOR_SOURCE_BYTES": "64 * 1024 * 1024"
+              "MAX_FLOOR_DISTANCE": "256"
             }
           },
           {
@@ -21959,6 +21727,7 @@
               "SCCP_LC_TON_MAX_SEGMENT_HEADERS_V1",
               "SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1",
               "SCCP_LC_TON_MAX_ANCESTRY_HEADERS_V1",
+              "SCCP_LC_SOLANA_MAX_ANCESTRY_BLOCKS_V1",
               "SCCP_LC_DEFAULT_MAX_BACKFILL_HEADERS_V1",
               "SCCP_LC_DEFAULT_MAX_ADVANCE_BYTES_V1",
               "SCCP_LC_DEFAULT_MAX_PROOF_BYTES_V1",
@@ -21972,6 +21741,7 @@
               "SCCP_LC_TON_MAX_SEGMENT_HEADERS_V1": "32",
               "SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1": "256",
               "SCCP_LC_TON_MAX_ANCESTRY_HEADERS_V1": "32",
+              "SCCP_LC_SOLANA_MAX_ANCESTRY_BLOCKS_V1": "32",
               "SCCP_LC_DEFAULT_MAX_BACKFILL_HEADERS_V1": "256",
               "SCCP_LC_DEFAULT_MAX_ADVANCE_BYTES_V1": "1_048_576",
               "SCCP_LC_DEFAULT_MAX_PROOF_BYTES_V1": "1_048_576",
@@ -23570,14 +23340,12 @@
             "symbols": [
               "MAX_PENDING",
               "MAX_BYTES",
-              "MAX_RELAY_BYTES",
-              "MAX_RELAY_FRAME"
+              "MAX_RELAY_BYTES"
             ],
             "exprs": {
               "MAX_PENDING": "128",
               "MAX_BYTES": "1024 * 1024",
-              "MAX_RELAY_BYTES": "MAX_BYTES",
-              "MAX_RELAY_FRAME": "MAX_RELAY_BYTES + 1024"
+              "MAX_RELAY_BYTES": "MAX_BYTES"
             }
           }
         ]
@@ -23768,7 +23536,7 @@
         ]
       },
       {
-        "reason": "Privacy release evidence (a non-shipping evidence path): proof-artifact counts and byte ceilings derived from the listed proof.privacy_max_proof_bytes_per_action, the account count of the evidence matrix, an aggregation width and the Vega circuit-variable ceiling. They bound release evidence, not a transaction.",
+        "reason": "Privacy release evidence (a non-shipping evidence path): proof-artifact counts and byte ceilings derived from the listed proof.privacy_max_proof_bytes_per_action, the account count of the evidence matrix and an aggregation width. They bound release evidence, not a transaction.",
         "files": [
           {
             "path": "crates/iroha_core/src/privacy_release_evidence/network_actions/retained.rs",
@@ -23777,15 +23545,6 @@
             ],
             "exprs": {
               "MAX_AGGREGATION": "8"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/privacy_release_evidence/vega.rs",
-            "symbols": [
-              "VEGA_RELEASE_MC_MAX_CIRCUIT_VARIABLES_V1"
-            ],
-            "exprs": {
-              "VEGA_RELEASE_MC_MAX_CIRCUIT_VARIABLES_V1": "1_048_576"
             }
           },
           {
@@ -27601,21 +27360,8 @@
         }
       },
       {
-        "reason": "Statement-shape bounds and value ranges of privacy products, defined in the privacy and Poseidon crates: the ring size range and the admission batch size of ZK-AMS, which the node compares when it checks release evidence, and the presentation-year and age-threshold ranges of a Vega mDL statement, which the data model compares. Like the product bounds the data model defines itself (excluded above), they are inside the action bytes proof.privacy_max_action_bytes bounds; P.4 and the product tasks own their relations.",
+        "reason": "Value ranges of a privacy product, defined in the Poseidon crate: the presentation-year and age-threshold ranges of a Vega mDL statement, which the data model compares. Like the product bounds the data model defines itself (excluded above), they are inside the action bytes proof.privacy_max_action_bytes bounds; P.4 and the product tasks own their relations.",
         "files": [
-          {
-            "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-            "symbols": [
-              "ZK_AMS_MIN_RING_SIZE_V1",
-              "ZK_AMS_MAX_RING_SIZE_V1",
-              "ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1"
-            ],
-            "exprs": {
-              "ZK_AMS_MIN_RING_SIZE_V1": "16",
-              "ZK_AMS_MAX_RING_SIZE_V1": "64",
-              "ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1": "8"
-            }
-          },
           {
             "path": "crates/iroha_zkp_poseidon/src/vega_constants.rs",
             "symbols": [
@@ -29144,7 +28890,7 @@
               "SCCP_MIN_EPOCH_MS_V1": "3_600_000",
               "SCCP_MIN_HEARTBEAT_MS_V1": "3_600_000",
               "SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1": "86_400_000",
-              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "{ let chains = super::registry::SCCP_SOURCE_CHAINS_V1; let (mut quotas, mut index) = (2, 0); while index < chains.len() { if !chains[index].is_attested() { quotas += 1; } index += 1; } quotas }",
+              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "6",
               "SCCP_MIN_FAST_PAUSE_SEAT_ACCEPT_WINDOW_MS_V1": "600_000",
               "SCCP_MIN_FAST_PAUSE_ENDORSE_WINDOW_MS_V1": "300_000",
               "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1": "86_400_000",
@@ -29276,6 +29022,17 @@
               "MAX_COMMIT_HEADER_BYTES": "64 * 1024",
               "MAX_COMMIT_QC_BYTES": "128 * 1024",
               "MAX_COMMIT_CERTIFICATE_BYTES_V1": "1024 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/routing/explorer_transaction_proof.rs",
+            "symbols": [
+              "MAX_COMMIT_HEADER_BYTES",
+              "MAX_COMMIT_QC_BYTES"
+            ],
+            "exprs": {
+              "MAX_COMMIT_HEADER_BYTES": "64 * 1024",
+              "MAX_COMMIT_QC_BYTES": "128 * 1024"
             }
           }
         ]
@@ -31247,17 +31004,8 @@
         ]
       },
       {
-        "reason": "Only the authenticated PQ beacon topic uses these packet and outer network frame ceilings. The packet carries a contiguous chunk of one ceremony object. FREEZE marks the first packet kind still requested after the freeze height. CHUNK fixes the fragment width. Block propagation and transaction gossip have separate message types.",
+        "reason": "Only the authenticated PQ beacon topic uses these packet ceilings. Admission bounds the relay frame around the packet by the largest keys and signature of two peers. The packet carries a contiguous chunk of one ceremony object. FREEZE marks the first packet kind still requested after the freeze height. CHUNK fixes the fragment width. Block propagation and transaction gossip have separate message types.",
         "files": [
-          {
-            "path": "crates/iroha_core/src/lib.rs",
-            "symbols": [
-              "PQ_BEACON_MAX_FRAME"
-            ],
-            "exprs": {
-              "PQ_BEACON_MAX_FRAME": "sumeragi::pq_beacon::live::MAX_PACKET_BYTES + 1024"
-            }
-          },
           {
             "path": "crates/iroha_core/src/sumeragi/pq_beacon/live.rs",
             "symbols": [
@@ -31875,28 +31623,6 @@
         }
       },
       {
-        "path": "crates/iroha_torii/src/sccp/solana.rs",
-        "reason": "A node remembers its last 256 complete Solana attestations of the current generation, so that repeated requests ask no other validator. Dropping an older one costs a new collection; it decides neither transaction admission nor block validity.",
-        "symbols": [
-          "ANSWERS"
-        ],
-        "exprs": {
-          "ANSWERS": "256"
-        }
-      },
-      {
-        "path": "crates/iroha_torii/src/sccp/solana/service.rs",
-        "reason": "The body of a request for a Solana attestation names one address or one time, and a peer answers with one signature or a reason. A longer message is refused before it is read. Neither is a transaction, a proof or a block, so these two sizes decide neither admission nor validity.",
-        "symbols": [
-          "MAX_REQUEST_BYTES",
-          "MAX_SHARE_BYTES"
-        ],
-        "exprs": {
-          "MAX_REQUEST_BYTES": "1024",
-          "MAX_SHARE_BYTES": "4 * 1024"
-        }
-      },
-      {
         "path": "crates/iroha_torii/src/torii_app_routed_read_http.rs",
         "reason": "First step of the node-local retention credit of one application request body. It decides how much of the existing body pool a request owns before its first byte arrives; the endpoint's body limit and the pool's size are unchanged and have their own owners.",
         "symbols": [
@@ -31905,6 +31631,177 @@
         "exprs": {
           "APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES": "8 * 1024"
         }
+      },
+      {
+        "path": "crates/iroha_data_model/src/parameter/sccp_transfer_limits.rs",
+        "reason": "Largest amount of one outbound SCCP transfer on a route that the Parliament has not decided on, in the smallest units of the asset. It limits value and no bytes, count or work.",
+        "symbols": [
+          "DEFAULT_MAX_AMOUNT"
+        ],
+        "exprs": {
+          "DEFAULT_MAX_AMOUNT": "1_000 * 1_000_000_000"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/parameter/trigger_registration.rs",
+        "reason": "Accounts that the signed genesis may name as registrars of triggers. Only the founding block sets this list. A longer one is refused there, and no later transaction can supply it.",
+        "symbols": [
+          "MAX_REGISTRARS"
+        ],
+        "exprs": {
+          "MAX_REGISTRARS": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/sccp/light_client.rs",
+        "reason": "Number of the first light-client profile version. It names a compiled profile and bounds nothing.",
+        "symbols": [
+          "SCCP_LC_GENESIS_PROFILE_VERSION_V1"
+        ],
+        "exprs": {
+          "SCCP_LC_GENESIS_PROFILE_VERSION_V1": "1"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/governance/application_poll.rs",
+        "reason": "Enrollment of application polls: seats that wait for a future poll over all accounts and per account, seats given out in the last 24 hours over all accounts and per account, the notice and the length of a poll in milliseconds, and the closed polls that one block removes. Each enrollment is one fee-paying transaction under the general limits. A ballot keeps its own charge against proof.anonymous_ballot_verifier_budget.",
+        "symbols": [
+          "TOTAL_SEATS",
+          "ACCOUNT_SEATS",
+          "DAY",
+          "NOTICE",
+          "DURATION",
+          "DAILY_SEATS",
+          "DAILY_OWNER",
+          "RETIRE_PER_BLOCK"
+        ],
+        "exprs": {
+          "TOTAL_SEATS": "65_536",
+          "ACCOUNT_SEATS": "16",
+          "DAY": "86_400_000",
+          "NOTICE": "30 * DAY",
+          "DURATION": "90 * DAY",
+          "DAILY_SEATS": "200",
+          "DAILY_OWNER": "4",
+          "RETIRE_PER_BLOCK": "4"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/governance/manifest.rs",
+        "reason": "Longest peer identity in a local governance manifest, which the operator of a node supplies as a file. The literal of an ML-DSA-65 key has about 3,900 bytes.",
+        "symbols": [
+          "MANIFEST_SOURCE_MAX_PEER_BYTES_V1"
+        ],
+        "exprs": {
+          "MANIFEST_SOURCE_MAX_PEER_BYTES_V1": "4 * 1024"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs",
+        "reason": "Number of pruning turns among the baseline light clients, two for each chain. It shares one block's listed pruning budget and adds none.",
+        "symbols": [
+          "STREAMS"
+        ],
+        "exprs": {
+          "STREAMS": "2 * SCCP_LC_BASELINE_NETWORKS_V1.len()"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs",
+        "reason": "Smallest backing against which the daily release of an SCCP asset is measured, in the smallest units of the asset. It is an amount of value and no byte, count or work limit.",
+        "symbols": [
+          "MIN_RELEASE_BACKING"
+        ],
+        "exprs": {
+          "MIN_RELEASE_BACKING": "10_000 * 1_000_000_000"
+        }
+      },
+      {
+        "reason": "Shares and certificates of final blocks for other chains. They are collected from committed blocks on their own network topic and decide no transaction, proof or block. The packet ceiling is shared by network admission, the codec and the service. Queues, batches and open statements bound the memory and the local files of one node. Beyond them a share or certificate is asked for again or made later from history.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/lib.rs",
+            "symbols": [
+              "SCCP_SHARE_MAX_PACKET"
+            ],
+            "exprs": {
+              "SCCP_SHARE_MAX_PACKET": "8 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/outbound.rs",
+            "symbols": [
+              "MAX_BATCH"
+            ],
+            "exprs": {
+              "MAX_BATCH": "64"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/outbound/inbox.rs",
+            "symbols": [
+              "PEER_QUEUE",
+              "STRANGER_QUEUE",
+              "STRANGERS"
+            ],
+            "exprs": {
+              "PEER_QUEUE": "16",
+              "STRANGER_QUEUE": "2",
+              "STRANGERS": "32"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/outbound/round.rs",
+            "symbols": [
+              "MAX_REFUSED"
+            ],
+            "exprs": {
+              "MAX_REFUSED": "MAX_BATCH"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/outbound/service.rs",
+            "symbols": [
+              "MAX_PACKET_BYTES"
+            ],
+            "exprs": {
+              "MAX_PACKET_BYTES": "crate::SCCP_SHARE_MAX_PACKET"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/outbound/signer.rs",
+            "symbols": [
+              "MAX_KEY_BYTES",
+              "MAX_RECORD_BYTES",
+              "MAX_OPEN"
+            ],
+            "exprs": {
+              "MAX_KEY_BYTES": "256",
+              "MAX_RECORD_BYTES": "256 * 1024",
+              "MAX_OPEN": "1_024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/outbound/store.rs",
+            "symbols": [
+              "SLOT_U64",
+              "MARK_INTERVAL"
+            ],
+            "exprs": {
+              "SLOT_U64": "128",
+              "MARK_INTERVAL": "1_024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/finality/outbound/wire.rs",
+            "symbols": [
+              "MAX_ITEMS"
+            ],
+            "exprs": {
+              "MAX_ITEMS": "32"
+            }
+          }
+        ]
       }
     ],
     "literals": {
@@ -33399,13 +33296,6 @@
                 "second_arc <= 39": 1,
                 "offset + 2 > data.len()": 1,
                 "offset + 2 + length_len > data.len()": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/privacy_release_evidence/network_actions.rs",
-              "sites": {
-                "month <= 2": 1,
-                "month_prime < 10": 1
               }
             },
             {
@@ -35810,12 +35700,13 @@
           ]
         },
         {
-          "reason": "Only local lookahead is divided between pending ballots and ordinary candidates. Selection still checks every admitted ballot against the original proof and slot limits.",
+          "reason": "Only local lookahead is divided, between pending ballots and ordinary candidates and between the ballots of Parliament and of application polls. Selection still checks every admitted ballot against the original proof and slot limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/queue/pending_order.rs",
               "sites": {
-                "max.div_ceil(2).min(super::SELECTION_FENCE_CHUNK)": 1
+                "max.div_ceil(2).min(super::SELECTION_FENCE_CHUNK)": 1,
+                "(ballot_limit / 2).min(self.applications.len())": 1
               }
             }
           ]
@@ -36808,6 +36699,53 @@
           ]
         },
         {
+          "reason": "The signed genesis roster has at least four seats. Two hexadecimal digits encode each byte of the fixed-width key for each seat.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs",
+              "sites": {
+                "(4..=MAX_SEATS).contains(&keys.len())": 1,
+                "raw.len() > 2 * WIDTH * MAX_SEATS": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Creation and restoration of the local XMSS issuer enforce the same supported tree depth.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator.rs",
+              "sites": {
+                "(2..=32).contains(&record.depth)": 1,
+                "(2..=32).contains(&depth)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local collector requests at most 64 missing validator shares per retry round. Later rounds can fetch the remaining shares. This bounds network work after a block has committed.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/xmss/live.rs",
+              "sites": {
+                "self.collector.missing().skip(self.retry_offset).take(64)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Archived XMSS witnesses start after genesis and end at the last supported height. MAX_BATCH separately limits the number of heights read.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/xmss.rs",
+              "sites": {
+                "first >= 2": 1,
+                "last <= 1u64 << 31": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The PQ verifier seeds its prefix at genesis. A retained quorum witness, signing intent, key transition or archive delivery requires a successor at height two or later. These comparisons select history and bound no work. The Taira archive starts after genesis and ends at the pinned last archived height. Migration checkpoints, publisher assignments and beacon replay likewise select post-genesis history.",
           "files": [
             {
@@ -37480,6 +37418,50 @@
           ]
         },
         {
+          "reason": "A positive plant award needs at least three heights from quote close to maturity. The earliest draw deadline is one height after quote close, and expiry and commissioning need two more heights. This tests the financing calendar independently of transaction and proof limits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs",
+              "sites": {
+                "mandate.limits.term_blocks < 3": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A positive award allows filing at the seal height, quote close one height later and reservation at the second height after sealing. The batch expires exclusively, so it must remain open beyond that second height. This checks the reported award calendar and sets no processing budget.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads/mandate.rs",
+              "sites": {
+                "c.expires_at - c.sealed_at <= 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The original mandate permits reservation through its inclusive review height. A positive award needs that height to reach at least the second height after sealing so a producer can file, close quotations and reserve. This binds the award to the mandate calendar independently of block or proof capacity.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs",
+              "sites": {
+                "m.review.saturating_sub(c.sealed_at) < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The appeal reviewer may certify plant service or attest external cancellation after a wait measured from the last claim deadline. The wait is half the interval to maturity, rounded up to at least one height. This calendar rule sets no transaction or proof limit.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
+              "sites": {
+                "remaining.div_ceil(2).max(1)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
           "files": [
             {
@@ -37558,6 +37540,100 @@
               "path": "crates/iroha_core/src/kura.rs",
               "sites": {
                 "after >= 70": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Fixed shapes of an application poll: the work stamp of a ballot has 20 to 22 bits, a poll counts from three seats on, and a number is written in groups of seven bits. They choose what a stored poll means and bound no work. The stored bytes and the seats have their own limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+              "sites": {
+                "n >= 128": 1,
+                "(20..=22).contains(&bits)": 1,
+                "(3..=LIMIT).contains(&seats)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/governance/application_poll.rs",
+              "sites": {
+                "(20..=22).contains(n)": 1,
+                "(20..=22).contains(&bits)": 1,
+                "poll.seats.len() < 3": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The Stock migration retires at the earliest two blocks after its cutover, because the block in between records that the old storage is drained. This orders founding steps.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/keyed_state/genesis.rs",
+              "sites": {
+                "height.saturating_sub(plan.cutover_height) < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A snapshot is refused if an SCCP asset released more than a tenth of its supply ceiling in a day, as in the handler itself. This compares amounts of value.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/sccp_snapshot_state.rs",
+              "sites": {
+                "used > cap / 10": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Certificates of final blocks for other chains begin at height 2, the first block after genesis. A file remembers at most 64 damaged places and asks for their certificates again. The pause between two attempts doubles up to its ceiling.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/outbound.rs",
+              "sites": {
+                "first < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/outbound/round.rs",
+              "sites": {
+                "(self.pause * 2).min(LONGEST_PAUSE)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/outbound/seat.rs",
+              "sites": {
+                "(self.pause * 2).min(LONGEST_PAUSE)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/outbound/store.rs",
+              "sites": {
+                "height < 2": 1,
+                "(2..=inner.complete).contains(&height)": 1,
+                "inner.damaged.len() < 64": 1,
+                "2..=inner.latest.min(tip)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/outbound/wire.rs",
+              "sites": {
+                "*from >= 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A node that waits for the input of its PQ beacon round warns only after three heights or 15 seconds, and then at most once a minute. This paces a log line.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/pq_beacon/live.rs",
+              "sites": {
+                "height.saturating_sub(first_height) < 3": 1,
+                "elapsed < Duration::from_secs(15)": 1,
+                "now.saturating_duration_since(previous) < Duration::from_secs(60)": 1
               }
             }
           ]

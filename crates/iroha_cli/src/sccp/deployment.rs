@@ -38,7 +38,7 @@ struct Intent {
     artifacts: Vec<String>,
 }
 
-pub(super) fn open_flow(
+fn open_flow(
     context: &mut impl RunContext,
     args: &DeployArgs,
     network: SccpNetworkV1,
@@ -60,8 +60,14 @@ pub(super) fn open_flow(
     )
 }
 
-/// The pin of a deployment that an earlier run retained.
-pub(super) fn retained_pin(
+/// The key file of a deployment that this command signs itself.
+fn require_key_file(args: &DeployArgs) -> Result<&std::path::Path> {
+    args.key_file
+        .as_deref()
+        .ok_or_else(|| eyre!("a signed deployment requires --key-file"))
+}
+
+fn retained_pin(
     flow: &flows::Flow,
 ) -> Result<Option<iroha::data_model::sccp::deployment::SccpCommitteePinV1>> {
     let Some(step) = flow.latest(Action::Deploy)? else {
@@ -102,7 +108,7 @@ fn require_step_pin(
 }
 
 /// Cached outcomes skip observation, so bind printed deployment details independently too.
-pub(super) fn require_retained_pin(
+fn require_retained_pin(
     flow: &flows::Flow,
     expected: &iroha::data_model::sccp::deployment::SccpCommitteePinV1,
 ) -> Result<()> {
@@ -182,6 +188,8 @@ fn deploy_ton<C: RunContext>(
         SEND_MODE_PAY_FEES_SEPARATELY_IGNORE_ERRORS, init_body, internal_message,
         minter_deploy_value,
     };
+    ensure!(!args.emit, "only EVM deployments have an unsigned export");
+    let key_file = require_key_file(args)?;
     let build_dir = args
         .ton_build_dir
         .as_deref()
@@ -251,7 +259,7 @@ fn deploy_ton<C: RunContext>(
         args.ton_wallet
             .as_deref()
             .ok_or_else(|| eyre!("TON deployments need `--ton-wallet 0:<hex>`"))?,
-        &args.key_file,
+        key_file,
     )?;
     // §5.3.5: the deployment funds MINTER_FLOOR at the storage prices in force (ConfigParam 18)
     // plus a margin, so the minter starts above its floor instead of charging the deficit to its
@@ -335,7 +343,8 @@ fn deploy_ton<C: RunContext>(
     context.print_data(&vec![action])
 }
 
-/// `iroha sccp deploy`: deploy a pinned destination and print its `RegisterRoute` action.
+/// `iroha sccp deploy`: deploy a pinned EVM or TON destination and print its `RegisterRoute`
+/// action.
 pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
     use iroha::data_model::sccp::{
         deployment::{SccpDeploymentV1, SccpEvmDeploymentV1},
@@ -343,11 +352,16 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<(
     };
     let network = parse_network(&args.network)?;
     match network {
-        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => {}
+        SccpNetworkV1::EthereumMainnet
+        | SccpNetworkV1::EthereumSepolia
+        | SccpNetworkV1::BscMainnet => {}
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             return deploy_ton(context, args, network);
         }
-        SccpNetworkV1::SolanaMainnet => return solana::deploy::run(context, args),
+        SccpNetworkV1::SolanaTestnet => {
+            return Err(solana::no_transactions(network)
+                .wrap_err("`iroha sccp solana bridge` prints the arguments and the registration"));
+        }
         SccpNetworkV1::SoraTaira => {
             return Err(eyre!("{} is not a destination", network.profile_key()));
         }
@@ -366,14 +380,18 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<(
     if max_wrapped_supply == 0 {
         return Err(eyre!("max supply must be positive"));
     }
-    let flow = open_flow(
-        context,
-        args,
-        network,
-        max_wrapped_supply,
-        &[iroha_sccp::v1::hashes::keccak256(&[&bytecode])],
-    )?;
-    let retained = retained_pin(&flow)?;
+    let flow = if args.emit {
+        None
+    } else {
+        Some(open_flow(
+            context,
+            args,
+            network,
+            max_wrapped_supply,
+            &[iroha_sccp::v1::hashes::keccak256(&[&bytecode])],
+        )?)
+    };
+    let retained = flow.as_ref().map(retained_pin).transpose()?.flatten();
     let client = blocking(context)?;
     let authenticated_origin = origin::authenticate_origin(context, &client, &args.origin)?;
     let original = origin::authenticate(
@@ -398,40 +416,56 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<(
     let deployment = evm::deployment(&context.sccp_config()?, &args.rpc_url, network, data)?;
     let address = deployment.address;
     let transport = deployment.transport();
-    if flows::recover_evm_call(
-        context,
-        &authenticated_origin,
-        &flow,
-        Action::Deploy,
-        &transport,
-    )? {
-        let step = flow
-            .latest(Action::Deploy)?
-            .ok_or_else(|| eyre!("missing retained deployment"))?;
-        if step.outcome()?.is_none_or(|outcome| {
-            outcome.outcome != iroha_sccp_wallet::journal::SccpStepOutcomeKindV1::Confirmed
-        }) {
-            return Ok(());
-        }
-    } else {
-        let outcome = flows::evm_call(
+    if let Some(flow) = &flow {
+        if flows::recover_evm_call(
             context,
-            flows::FlowStep {
-                original: &authenticated_origin,
-                flow: &flow,
-                action: Action::Deploy,
-            },
-            network,
+            &authenticated_origin,
+            flow,
+            Action::Deploy,
             &transport,
-            &args.key_file,
-            deployment.calldata.clone(),
-            vec![flows::evidence("deployment.committee_pin", &original.pin)?],
-        )?;
-        if !flows::confirmed(outcome.as_ref()) {
-            return Ok(());
+        )? {
+            let step = flow
+                .latest(Action::Deploy)?
+                .ok_or_else(|| eyre!("missing retained deployment"))?;
+            if step.outcome()?.is_none_or(|outcome| {
+                outcome.outcome != iroha_sccp_wallet::journal::SccpStepOutcomeKindV1::Confirmed
+            }) {
+                return Ok(());
+            }
+        } else {
+            let outcome = flows::evm_call(
+                context,
+                flows::FlowStep {
+                    original: &authenticated_origin,
+                    flow,
+                    action: Action::Deploy,
+                },
+                network,
+                &transport,
+                require_key_file(args)?,
+                deployment.calldata.clone(),
+                vec![flows::evidence("deployment.committee_pin", &original.pin)?],
+            )?;
+            if !flows::confirmed(outcome.as_ref()) {
+                return Ok(());
+            }
         }
+        require_retained_pin(flow, &original.pin)?;
+    } else if !deployment.exists()? {
+        let payer = finalization::evm_payer(network, args.payer.as_deref())?;
+        let transaction = transport.unsigned(payer, deployment.calldata.clone())?;
+        context.println(format!(
+            "contract 0x{} (not deployed yet)",
+            hex::encode(address)
+        ))?;
+        context.println(evm::cost_line(&transaction))?;
+        return context.print_data(&finalization::UnsignedRequest::evm(
+            "deploy",
+            network,
+            payer,
+            &transaction,
+        ));
     }
-    require_retained_pin(&flow, &original.pin)?;
     context.println(format!("contract 0x{}", hex::encode(address)))?;
     let runtime_code_hash = wait_for_code(context, || deployment.runtime_code_hash())?;
     let action = SccpGovernanceActionV1::RegisterRoute(SccpRegisterRouteActionV1 {

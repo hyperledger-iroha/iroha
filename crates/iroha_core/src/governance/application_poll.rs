@@ -4,7 +4,10 @@
 use super::parliament_anonymous::ballot_input::{
     BallotInputErrorV1 as Failure, BallotInputOutcomeV1 as Outcome,
 };
-use crate::state::{StateTransaction, WorldReadOnly};
+use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
+use iroha_data_model::governance::anonymous_ballot::{
+    CanonicalAnonymousBallotEnvelopeV1, Digest512,
+};
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
@@ -22,23 +25,7 @@ use iroha_parliament_ballot::{
 use mv::storage::StorageReadOnly;
 use sha2::{Digest, Sha256};
 
-mod history;
 pub(crate) mod mldsa;
-pub use history::project_page;
-
-fn threshold(world: &impl WorldReadOnly) -> Result<bool, ()> {
-    crate::runtime::catalog::single_rebind::threshold_poll_owner(world.runtime_selection())
-        .map_err(|_| ())
-}
-
-/// Admission and execution use the same work policy for the signed owner.
-pub(crate) fn required_stamp(world: &impl WorldReadOnly) -> Result<u32, ()> {
-    Ok(if threshold(world)? {
-        u32::from(history::STAMP_BITS)
-    } else {
-        application::STAMP_BITS
-    })
-}
 
 /// Self-only SetKeyValue selector for the public enrollment transaction.
 pub(crate) const ENROLL: &str = "app_poll_register_v1";
@@ -48,9 +35,22 @@ const PREFIX: &str = "sc/application_poll_v1/";
 const LIMIT: usize = 100;
 pub(crate) const CONTEXT_BYTES: u64 = 128 * LIMIT as u64 + 64;
 type Id = [u8; 32];
-type Seat = (Id, [u8; 128]);
-type Entry = ([u8; 128], u8, Id);
-type Stored = ((u64, u64), Vec<Seat>, Vec<Entry>, [u8; 3]);
+// One successful, fee-paying enrollment reserves a complete future entry.
+const TOTAL_SEATS: u32 = 65_536;
+const ACCOUNT_SEATS: u32 = 16;
+const DAY: u64 = 86_400_000;
+const NOTICE: u64 = 30 * DAY;
+const DURATION: u64 = 90 * DAY;
+const DAILY_SEATS: u32 = 200;
+const DAILY_OWNER: usize = 4;
+// No waiting vote for an open parent can lose its board on block start:
+// retirement uses the previous block's clock, seven days after close.
+const RETENTION: u64 = 7 * DAY;
+const RETIRE_PER_BLOCK: usize = 4;
+const STAMP_PARAMETER: &str = "application_poll_stamp_v1";
+type Seat = (Id, [u8; 128], u64);
+type Entry = ([u8; 128], u8, Id, u64, u32);
+type Stored = ((u64, u64, u8), Vec<Seat>, Vec<Entry>, [u8; 3]);
 
 pub(crate) fn selected(world: &impl WorldReadOnly) -> bool {
     crate::runtime::application_polls_enabled(world.runtime_selection()).unwrap_or(false)
@@ -70,10 +70,84 @@ pub(crate) fn scope_key(scope: &Scope) -> StatePath {
         .try_into()
         .expect("fixed application session"))
 }
-fn proof_key(session: &Id, digest: &Id) -> StatePath {
-    format!("{PREFIX}{}/{}", hex::encode(session), hex::encode(digest))
+fn path(suffix: &str) -> StatePath {
+    format!("{PREFIX}{suffix}")
         .parse()
         .expect("bounded native key")
+}
+fn account(id: &Id) -> StatePath {
+    path(&format!("owner/{}", hex::encode(id)))
+}
+fn result(session: &Id) -> StatePath {
+    path(&format!("result/{}", hex::encode(session)))
+}
+fn expiry(at: u64, session: &Id) -> StatePath {
+    path(&format!("expiry/{at:016x}/{}", hex::encode(session)))
+}
+fn counter(world: &impl WorldReadOnly, name: &StatePath) -> Result<u32, ()> {
+    world
+        .smart_contract_state()
+        .get(name)
+        .map(|v| {
+            v.as_slice()
+                .try_into()
+                .map(u32::from_be_bytes)
+                .map_err(|_| ())
+        })
+        .unwrap_or(Ok(0))
+}
+fn set_counter(tx: &mut StateTransaction<'_, '_>, name: StatePath, value: u32) {
+    if value == 0 {
+        tx.world.smart_contract_state.remove(name);
+    } else {
+        tx.world
+            .smart_contract_state
+            .insert(name, value.to_be_bytes().to_vec());
+    }
+}
+// The next slot is the oldest of the last 200 successful enrollments.
+// Unlike a calendar-day counter, this cannot admit two bursts across midnight.
+// Never recycle a timestamp on retirement or consult this limit when voting.
+fn next_seat(
+    world: &impl WorldReadOnly,
+    owner: &Id,
+    now: u64,
+) -> Result<(StatePath, u32), &'static str> {
+    let invalid = "invalid application poll enrollment window";
+    let slot = counter(world, &path("next")).map_err(|_| invalid)?;
+    if slot >= DAILY_SEATS {
+        return Err(invalid);
+    }
+    let name = path(&format!("admission/{slot:03}"));
+    let mut held = 0;
+    for (key, value) in world
+        .smart_contract_state()
+        .range(path("admission/000")..=path("admission/199"))
+    {
+        let record: &[u8; 40] = value.as_slice().try_into().map_err(|_| invalid)?;
+        let previous = u64::from_be_bytes(record[..8].try_into().map_err(|_| invalid)?);
+        if now.saturating_sub(previous) >= DAY {
+            continue;
+        }
+        if key == &name {
+            return Err("application poll enrollment limit in the last 24 hours");
+        }
+        if record[8..] == owner[..] {
+            held += 1;
+            if held >= DAILY_OWNER {
+                return Err("account poll enrollment limit in the last 24 hours");
+            }
+        }
+    }
+    Ok((name, (slot + 1) % DAILY_SEATS))
+}
+
+fn stamp(world: &impl WorldReadOnly) -> Option<u8> {
+    let id: iroha_data_model::parameter::CustomParameterId = STAMP_PARAMETER.parse().ok()?;
+    let val = world.parameters().custom().get(&id)?;
+    norito::json::from_str::<u8>(val.payload().get())
+        .ok()
+        .filter(|n| (20..=22).contains(n))
 }
 fn digest(parts: &[&[u8]]) -> Id {
     let mut h = Sha256::new();
@@ -87,6 +161,7 @@ pub(crate) struct Poll {
     session: Id,
     opens: u64,
     closes: u64,
+    bits: u8,
     seats: Vec<Seat>,
     entries: Vec<Entry>,
     counts: [u8; 3],
@@ -97,9 +172,12 @@ impl Poll {
         if bytes.len() > 128 * 1024 {
             return Err(());
         }
-        let ((opens, closes), seats, entries, counts): Stored =
+        let ((opens, closes, bits), seats, entries, counts): Stored =
             norito::decode_canonical(bytes).map_err(|_| ())?;
-        if opens >= closes
+        if !(20..=22).contains(&bits)
+            || opens >= closes
+            || closes - opens > DURATION
+            || closes.checked_add(RETENTION).is_none()
             || seats.is_empty()
             || seats.len() > LIMIT
             || entries.len() > seats.len()
@@ -111,12 +189,20 @@ impl Poll {
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
                 != seats.len()
-            || !entries.windows(2).all(|w| w[0].0 < w[1].0)
+            || !entries
+                .windows(2)
+                .all(|w| (w[0].3, w[0].4) < (w[1].3, w[1].4))
+            || entries
+                .iter()
+                .map(|e| e.0)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != entries.len()
         {
             return Err(());
         }
         let mut actual = [0u8; 3];
-        for (_, choice, _) in &entries {
+        for (_, choice, ..) in &entries {
             *actual.get_mut(usize::from(*choice)).ok_or(())? += 1;
         }
         if actual != counts {
@@ -126,6 +212,7 @@ impl Poll {
             session,
             opens,
             closes,
+            bits,
             seats,
             entries,
             counts,
@@ -133,14 +220,14 @@ impl Poll {
     }
     fn encode(&self) -> Result<Vec<u8>, ()> {
         norito::encode_canonical(&(
-            (self.opens, self.closes),
+            (self.opens, self.closes, self.bits),
             self.seats.clone(),
             self.entries.clone(),
             self.counts,
         ))
         .map_err(|_| ())
     }
-    fn list(&self) -> Vec<[u8; 128]> {
+    pub(crate) fn list(&self) -> Vec<[u8; 128]> {
         self.seats.iter().map(|seat| seat.1).collect()
     }
     fn id(&self) -> Id {
@@ -154,19 +241,22 @@ impl Poll {
         self.seats.len() >= 3 && (self.opens..self.closes).contains(&now)
     }
     pub(crate) fn decided(&self, nf: &NullifierV1, now: u64) -> bool {
-        now >= self.closes
-            || self
-                .entries
-                .binary_search_by_key(nf.as_bytes(), |entry| entry.0)
-                .is_ok()
+        now >= self.closes || self.entries.iter().any(|entry| &entry.0 == nf.as_bytes())
     }
     fn register(
         &mut self,
         now: u64,
+        height: u64,
         authority: Id,
         commitment: [u8; 128],
     ) -> Result<(), &'static str> {
-        if now >= self.opens || self.opens >= self.closes || !self.entries.is_empty() {
+        if now >= self.opens
+            || self.opens - now > NOTICE
+            || self.opens >= self.closes
+            || self.closes - self.opens > DURATION
+            || self.closes.checked_add(RETENTION).is_none()
+            || !self.entries.is_empty()
+        {
             return Err("application poll enrollment closed");
         }
         if self.seats.len() >= LIMIT
@@ -178,22 +268,24 @@ impl Poll {
         {
             return Err("invalid, repeated or excess application poll enrollment");
         }
-        self.seats.push((authority, commitment));
+        self.seats.push((authority, commitment, height));
         self.seats.sort_unstable_by_key(|seat| seat.1);
         Ok(())
+    }
+    pub(crate) fn precheck(
+        &self,
+        network: &NetworkId,
+        envelope: &Envelope,
+    ) -> Result<(Digest512, u32), ProofError> {
+        let checked = application::precheck(network, envelope)?;
+        if checked.1 < u32::from(self.bits) {
+            return Err(ProofError::Invalid(Invalid::InsufficientStamp));
+        }
+        Ok(checked)
     }
     pub(crate) fn verify(&self, envelope: &Envelope) -> Result<(), ProofError> {
         application::verify(&self.session, &self.id(), &self.list(), envelope)
     }
-}
-
-/// Whether a public submission names a sealed application board on the
-/// threshold foundation. Parliament retains precedence on any scope collision.
-/// The caller must still admit the complete ballot through the normal queue.
-pub fn is_threshold_ballot(world: &impl WorldReadOnly, scope: &Scope) -> bool {
-    threshold(world) == Ok(true)
-        && world.parliament_anonymous_boards().get(scope).is_none()
-        && matches!(lookup(world, scope), Ok(Some(_)))
 }
 
 /// A poll never supplants a Parliament scope. The caller always checks the
@@ -202,10 +294,19 @@ pub(crate) fn lookup(world: &impl WorldReadOnly, scope: &Scope) -> Result<Option
     if !available(world) {
         return Ok(None);
     }
-    let session: Id = scope.as_bytes()[..32].try_into().map_err(|_| ())?;
-    let Some(bytes) = world.smart_contract_state().get(&key(&session)) else {
+    stored_poll(world, scope)
+}
+fn stored_poll(world: &impl WorldReadOnly, scope: &Scope) -> Result<Option<Poll>, ()> {
+    let Some(bytes) = world.smart_contract_state().get(&scope_key(scope)) else {
         return Ok(None);
     };
+    poll_for_scope(scope, bytes)
+}
+
+/// Decode the exact row of the requested sealed board. Proposal, validation
+/// and execution use the same scope binding, each on its own view.
+pub(crate) fn poll_for_scope(scope: &Scope, bytes: &[u8]) -> Result<Option<Poll>, ()> {
+    let session: Id = scope.as_bytes()[..32].try_into().map_err(|_| ())?;
     let poll = Poll::decode(session, bytes)?;
     Ok((poll.seats.len() >= 3 && poll.id()[..] == scope.as_bytes()[32..]).then_some(poll))
 }
@@ -230,7 +331,10 @@ pub(crate) fn enroll(
 ) -> Result<(), InstructionExecutionError> {
     let reject =
         |reason: &'static str| InstructionExecutionError::InvariantViolation(reason.into());
-    if authority != target || !available(&tx.world) {
+    if !std::mem::take(&mut tx.direct_application_enrollment)
+        || authority != target
+        || !available(&tx.world)
+    {
         return Err(reject(
             "application poll requires its signer and the anonymous ballot service",
         ));
@@ -250,19 +354,14 @@ pub(crate) fn enroll(
         return Err(reject("invalid application poll enrollment"));
     }
     let (session, opens, closes, commitment) = registration(&tx.network_id, &payload);
-    if threshold(&tx.world).map_err(|()| reject("invalid poll foundation"))?
-        && !history::valid_window(tx.block_unix_timestamp_ms(), opens, closes)
-    {
-        return Err(reject(
-            "application poll outside registration or duration limits",
-        ));
-    }
-    let path = key(&session);
-    let mut poll = match tx.world.smart_contract_state.get(&path) {
+    let poll_path = key(&session);
+    let mut poll = match tx.world.smart_contract_state.get(&poll_path) {
         Some(bytes) => {
             Poll::decode(session, bytes).map_err(|()| reject("invalid application poll state"))?
         }
         None => Poll {
+            bits: stamp(&tx.world)
+                .ok_or_else(|| reject("missing or invalid application poll stamp policy"))?,
             session,
             opens,
             closes,
@@ -271,17 +370,90 @@ pub(crate) fn enroll(
             counts: [0; 3],
         },
     };
-    poll.register(
-        tx.block_unix_timestamp_ms(),
-        digest(&[authority.id_bytes().as_bytes()]),
-        commitment,
-    )
-    .map_err(reject)?;
+    let owner = digest(&[authority.id_bytes().as_bytes()]);
+    let all = path("total");
+    let own = account(&owner);
+    let total = counter(&tx.world, &all).map_err(|_| reject("invalid seat counter"))?;
+    let held = counter(&tx.world, &own).map_err(|_| reject("invalid account seat counter"))?;
+    if total >= TOTAL_SEATS || held >= ACCOUNT_SEATS {
+        return Err(reject("application poll seats at capacity"));
+    }
+    let now = tx.block_unix_timestamp_ms();
+    let (slot, next) = next_seat(&tx.world, &owner, now).map_err(reject)?;
+    poll.register(now, tx._curr_block.height().get(), owner, commitment)
+        .map_err(reject)?;
     tx.world.smart_contract_state.insert(
-        path,
+        poll_path,
         poll.encode()
             .map_err(|()| reject("application poll encoding failed"))?,
     );
+    // A board that never reached quorum cannot carry a ballot at opening.
+    // Move its sole deadline exactly when the third registration succeeds.
+    if poll.seats.len() == 1 {
+        tx.world
+            .smart_contract_state
+            .insert(expiry(opens, &session), session.to_vec());
+    } else if poll.seats.len() == 3 {
+        tx.world
+            .smart_contract_state
+            .remove(expiry(opens, &session));
+        tx.world
+            .smart_contract_state
+            .insert(expiry(closes + RETENTION, &session), session.to_vec());
+    }
+    tx.world
+        .smart_contract_state
+        .insert(slot, [now.to_be_bytes().as_slice(), &owner].concat());
+    set_counter(tx, path("next"), next);
+    set_counter(tx, all, total + 1);
+    set_counter(tx, own, held + 1);
+    Ok(())
+}
+
+// The caller has opened a private block journal. Nothing here needs historical
+// blocks, or time, permissions or other input from the node running the pass.
+pub(crate) fn due(world: &impl WorldReadOnly, now: u64) -> Vec<(StatePath, Vec<u8>)> {
+    world
+        .smart_contract_state()
+        .range(expiry(0, &[0; 32])..=expiry(now, &[255; 32]))
+        .take(RETIRE_PER_BLOCK)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+pub(crate) fn retire(
+    tx: &mut StateTransaction<'_, '_>,
+    items: Vec<(StatePath, Vec<u8>)>,
+) -> Result<(), ()> {
+    let all = path("total");
+    let mut total = counter(&tx.world, &all)?;
+    for (index, bytes) in items {
+        let session: Id = bytes.try_into().map_err(|_| ())?;
+        let row = key(&session);
+        let poll = Poll::decode(session, tx.world.smart_contract_state.get(&row).ok_or(())?)?;
+        let deadline = if poll.seats.len() < 3 {
+            poll.opens
+        } else {
+            poll.closes + RETENTION
+        };
+        if index != expiry(deadline, &session) || deadline > tx.block_unix_timestamp_ms() {
+            return Err(());
+        }
+        if !poll.entries.is_empty() {
+            tx.world
+                .smart_contract_state
+                .insert(result(&session), poll.summary());
+        }
+        for seat in &poll.seats {
+            let name = account(&seat.0);
+            let held = counter(&tx.world, &name)?.checked_sub(1).ok_or(())?;
+            set_counter(tx, name, held);
+        }
+        total = total.checked_sub(poll.seats.len() as u32).ok_or(())?;
+        tx.world.smart_contract_state.remove(row);
+        tx.world.smart_contract_state.remove(index);
+    }
+    set_counter(tx, all, total);
     Ok(())
 }
 
@@ -299,22 +471,23 @@ fn classify(error: ProofError) -> Failure {
 pub(crate) fn execute(
     tx: &mut StateTransaction<'_, '_>,
     envelope: &Envelope,
+    frame: &CanonicalAnonymousBallotEnvelopeV1,
     input_index: u32,
 ) -> Result<Outcome, Failure> {
     let ballot = &envelope.ballot;
-    let mut poll = lookup(&tx.world, &ballot.scope)
+    // Input admission and the carrier are bound to the parent. A change
+    // taking effect at this height can withdraw permission to count, but
+    // cannot make an already selected valid ballot invalidate the block.
+    let mut poll = stored_poll(&tx.world, &ballot.scope)
         .map_err(|()| refusal())?
         .ok_or(Failure::BlockInvalid(Invalid::UnknownScope))?;
-    if mldsa::required(&tx.world).map_err(|()| refusal())? && !mldsa::eligible_schedule(tx) {
-        return Err(Failure::BlockInvalid(Invalid::UnknownScope));
-    }
-    let (_, work) = application::precheck(&tx.network_id, envelope).map_err(classify)?;
-    if work < required_stamp(&tx.world).map_err(|()| refusal())? {
-        return Err(Failure::BlockInvalid(Invalid::InsufficientStamp));
-    }
+    poll.precheck(&tx.network_id, envelope).map_err(classify)?;
     poll.verify(envelope).map_err(classify)?;
     let now = tx.block_unix_timestamp_ms();
-    if !poll.open(now) {
+    if !available(&tx.world)
+        || !poll.open(now)
+        || (mldsa::required(&tx.world).map_err(|()| refusal())? && !mldsa::eligible_schedule(tx))
+    {
         return Ok(Outcome::Rejected(Reject::OutsideCastingWindow));
     }
     if poll.decided(&ballot.nullifier, now) {
@@ -324,116 +497,74 @@ pub(crate) fn execute(
         return Err(Failure::BlockInvalid(Invalid::ProofRejected));
     }
     let choice = ballot.vote.proof_code();
-    let frame = envelope.encode_canonical_bounded().map_err(|_| refusal())?;
-    let (hash, evidence) = if threshold(&tx.world).map_err(|()| refusal())? {
-        let location =
-            norito::encode_canonical(&(tx.block_height(), input_index)).map_err(|_| refusal())?;
-        (digest(&[&frame]), location)
-    } else {
-        // Preserve the historical v1 record digest and storage layout.
-        (
-            digest(&[
-                &[choice],
-                ballot.nullifier.as_bytes(),
-                ballot.auth_v.as_bytes(),
-                ballot.proof.as_bytes(),
-            ]),
-            frame,
-        )
-    };
-    poll.entries
-        .push((*ballot.nullifier.as_bytes(), choice, hash));
-    poll.entries.sort_unstable_by_key(|row| row.0);
+    let hash = digest(&[frame.as_bytes()]);
+    poll.entries.push((
+        *ballot.nullifier.as_bytes(),
+        choice,
+        hash,
+        tx._curr_block.height().get(),
+        input_index,
+    ));
     poll.counts[usize::from(choice)] += 1;
     let stored = poll.encode().map_err(|()| refusal())?;
-    tx.world
-        .smart_contract_state
-        .insert(proof_key(&poll.session, &hash), evidence);
     tx.world
         .smart_contract_state
         .insert(key(&poll.session), stored);
     Ok(Outcome::Accepted)
 }
 
-/// Public poll at a committed state cut, with no account or receipt filter.
-/// The threshold owner exposes proof frames separately through [`project_page`].
-/// # Errors
-/// Refuses an unavailable service, corrupt record or missing proof.
-pub fn project(
-    world: &impl WorldReadOnly,
-    session: Id,
-    now: u64,
-    height: u64,
-) -> Result<norito::json::Value, &'static str> {
-    if !available(world) {
-        return Err("anonymous ballot service unavailable");
-    }
-    use norito::json::{Map, Value};
-    let mut result = Map::new();
-    result.insert("version".into(), Value::from(1_u64));
-    result.insert("session".into(), Value::String(hex::encode(session)));
-    result.insert("height".into(), Value::from(height));
-    result.insert("time_ms".into(), Value::from(now));
-    let Some(bytes) = world.smart_contract_state().get(&key(&session)) else {
-        result.insert("poll".into(), Value::Null);
-        return Ok(Value::Object(result));
-    };
-    let poll = Poll::decode(session, bytes).map_err(|()| "corrupt application poll")?;
-    if threshold(world).map_err(|()| "invalid poll foundation")? {
-        result.insert("poll".into(), history::summary(world, &poll, height)?);
-        return Ok(Value::Object(result));
-    }
-    let seats: Vec<_> = poll
-        .seats
-        .iter()
-        .map(|seat| Value::String(hex::encode(seat.1)))
-        .collect();
-    let mut records = Vec::with_capacity(poll.entries.len());
-    for (nullifier, choice, hash) in &poll.entries {
-        let frame = world
-            .smart_contract_state()
-            .get(&proof_key(&session, hash))
-            .ok_or("missing application proof")?;
-        let ballot = Envelope::decode_canonical_bounded(frame)
-            .map_err(|_| "invalid application proof frame")?
-            .ballot;
-        let record = [
-            &[*choice][..],
-            ballot.nullifier.as_bytes(),
-            ballot.auth_v.as_bytes(),
-            ballot.proof.as_bytes(),
-        ]
-        .concat();
-        if ballot.nullifier.as_bytes() != nullifier
-            || ballot.vote.proof_code() != *choice
-            || digest(&[&record]) != *hash
-        {
-            return Err("application proof disagrees with its record");
-        }
-        records.push(Value::String(hex::encode(record)));
-    }
-    let mut body = Map::new();
-    body.insert("opens_ms".into(), Value::from(poll.opens));
-    body.insert("closes_ms".into(), Value::from(poll.closes));
-    body.insert("commitments".into(), Value::Array(seats));
-    body.insert(
-        "counts".into(),
-        Value::Array(poll.counts.map(|n| Value::from(u64::from(n))).to_vec()),
-    );
-    body.insert("records".into(), Value::Array(records));
-    result.insert("poll".into(), Value::Object(body));
-    Ok(Value::Object(result))
+#[cfg(test)]
+mod capacity;
+#[cfg(test)]
+mod enrollment;
+mod history;
+#[cfg(all(test, feature = "xmss-finality", feature = "iroha-core-tests"))]
+mod interop;
+#[cfg(test)]
+mod transitions;
+pub use history::{ReadError, page, project};
+
+#[cfg(test)]
+pub(crate) fn test_ballot() -> ([[u8; 128]; 3], CanonicalAnonymousBallotEnvelopeV1) {
+    use iroha_data_model::governance::anonymous_ballot::AdmissionNonceV1;
+    let (seats, frame) = application::application_fixture_v1();
+    let mut envelope = frame.envelope().unwrap();
+    // First 22-bit stamp from Uranai tools/ballot/test.mjs, little endian.
+    let mut nonce = [0; 32];
+    nonce[..3].copy_from_slice(&[0x9e, 0x46, 0x4f]);
+    envelope.ballot.stamp.nonce = AdmissionNonceV1::new(nonce);
+    (
+        seats,
+        CanonicalAnonymousBallotEnvelopeV1::from_canonical_bytes(
+            envelope.encode_canonical_bounded().unwrap(),
+        )
+        .unwrap(),
+    )
 }
 
 #[cfg(test)]
-#[cfg(all(feature = "xmss-finality", feature = "iroha-core-tests"))]
-mod interop;
+fn test_stamp(bits: u8) -> iroha_data_model::parameter::Parameter {
+    use iroha_data_model::parameter::{CustomParameter, Parameter};
+    Parameter::Custom(CustomParameter::new(
+        STAMP_PARAMETER.parse().unwrap(),
+        iroha_primitives::json::Json::new(bits),
+    ))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn browser_ballot_is_accepted_once_and_publicly_replayable() {
+        exercise_ballot(false, None);
+    }
+
+    #[test]
+    fn application_poll_from_genesis_accepts_a_browser_vote_without_parliament() {
+        exercise_ballot(true, None);
+    }
+
+    pub(super) fn exercise_ballot(from_genesis: bool, change: Option<transitions::Change>) {
         use crate::{
             governance::parliament_anonymous::ballot_input::execute_ballot_input,
             queue::Queue,
@@ -454,18 +585,42 @@ mod tests {
         use iroha_primitives::{json::Json, time::TimeSource};
         use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID};
         use std::{borrow::Cow, num::NonZeroUsize, sync::Arc, time::Duration};
-        let (seats, frame) = application::application_fixture_v1();
+        let (seats, frame) = test_ballot();
         let envelope = frame.envelope().unwrap();
-        let world = World::new();
-        activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
-        assert!(!selected(&world.view()));
-        activate_additions_for_testing(&world, APPLICATION_POLLS.module).unwrap();
+        let mut world = World::new();
+        assert!(!crate::tx::anonymous_ballot_entrypoint_installed(
+            &world.view()
+        ));
+        if from_genesis {
+            let parameter =
+                crate::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1(
+                )
+                .unwrap();
+            let found = crate::runtime::release_catalog()
+                .unwrap()
+                .global_foundation(parameter.id())
+                .unwrap();
+            crate::runtime::ironwood::install_selection_for_test(
+                &mut world,
+                &found.selection,
+                found.definitions.clone(),
+            );
+            assert!(!crate::runtime::parliament_anonymous_installed(&found.selection).unwrap());
+        } else {
+            activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
+            assert!(!selected(&world.view()));
+            activate_additions_for_testing(&world, APPLICATION_POLLS.module).unwrap();
+        }
+        assert!(crate::tx::anonymous_ballot_entrypoint_installed(
+            &world.view()
+        ));
         let mut global = world.block();
         global
             .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
                 SumeragiRootScope::Global,
             ))
             .expect("select the global root");
+        global.set_parameter_for_testing(test_stamp(22)).unwrap();
         global.commit();
         let state = State::new_with_chain_and_network_id_for_testing(
             world,
@@ -492,13 +647,17 @@ mod tests {
                 ENROLL.parse().unwrap(),
                 Json::new(hex::encode(payload)),
             );
+            assert!(instruction.clone().execute(who, &mut tx).is_err());
+            tx.direct_application_enrollment = true;
             instruction.execute(who, &mut tx).unwrap();
             tx.apply();
         }
         enrollment.commit_world_overlay_for_testing().unwrap();
+        // The third seat moved the opening deadline past the voting window.
+        assert!(due(&state.world_view(), 1_700_001).is_empty());
         // Admission must find the application board even though Parliament
         // contains no election, and offer it under the shared block budget.
-        let (_, clock) = TimeSource::new_mock(Duration::from_millis(1_700_000));
+        let (time, clock) = TimeSource::new_mock(Duration::from_millis(1_700_000));
         let queue = Arc::new(Queue::test(Default::default(), &clock));
         let input = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
             TransactionEntrypoint::AnonymousBallot(frame.clone()),
@@ -511,17 +670,46 @@ mod tests {
             .expect("healthy queue");
         assert_eq!(offered.len(), 1);
         drop(offered);
+        if let Some(change) = change {
+            transitions::check_change(&state, &queue, &frame, change, from_genesis);
+            return;
+        }
+        transitions::check_queue(&state, &queue, &time, &envelope);
         drop(queue);
+        // A change set due at this height closes the module after the proposer chose this
+        // vote from the parent state. The vote is refused; the block stays valid.
+        {
+            use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
+            let mut closing = state.block(header(6, 1_700_000));
+            let mut tx = closing.try_transaction().unwrap();
+            let root = tx.world.runtime_selection.get_mut();
+            let definition = root
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == APPLICATION_POLLS.rebinds[0])
+                .unwrap()
+                .implementation;
+            root.restrictions.push(RestrictionEntryV1 {
+                definition,
+                restriction: RestrictionV1::AdmissionClosed(6),
+            });
+            root.restrictions.sort_by_key(|entry| entry.definition);
+            assert!(!selected(&tx.world));
+            assert_eq!(
+                execute_ballot_input(&mut tx, &frame, 0, !from_genesis),
+                Ok(Outcome::Rejected(Reject::OutsideCastingWindow))
+            );
+        }
         let mut voting = state.block(header(6, 1_700_000));
         let mut tx = voting.try_transaction().unwrap();
         assert_eq!(
-            execute_ballot_input(&mut tx, &frame, 0),
+            execute_ballot_input(&mut tx, &frame, 0, !from_genesis),
             Ok(Outcome::Accepted)
         );
         tx.apply();
         let mut duplicate = voting.try_transaction().unwrap();
         assert_eq!(
-            execute_ballot_input(&mut duplicate, &frame, 1),
+            execute_ballot_input(&mut duplicate, &frame, 1, !from_genesis),
             Ok(Outcome::Rejected(Reject::DuplicateNullifier))
         );
         drop(duplicate);
@@ -532,20 +720,55 @@ mod tests {
         assert_eq!(poll.counts, [0, 1, 0]);
         assert_eq!(poll.entries.len(), 1);
         assert_eq!(
-            execute_ballot_input(&mut tx, &frame, 0),
+            execute_ballot_input(&mut tx, &frame, 0, !from_genesis),
             Ok(Outcome::Rejected(Reject::OutsideCastingWindow))
         );
         let snapshot = project(&tx.world, poll.session, 1_900_000, 7).unwrap();
         let text = norito::json::to_string(&snapshot).unwrap();
         assert!(text.contains(r#""counts":[0,1,0]"#));
-        assert!(text.contains(&hex::encode(envelope.ballot.proof.as_bytes())));
+        assert!(!text.contains(&hex::encode(envelope.ballot.proof.as_bytes())));
+        assert!(text.contains(&hex::encode(digest(&[frame.as_bytes()]))));
+        assert_eq!(poll.entries[0].3, 6);
+        assert_eq!(poll.entries[0].4, 0);
+        drop(tx);
+        drop(closed);
+        // This store has no old blocks. Execution and counts above still
+        // succeeded, while an attempt to fetch history cannot omit the vote.
+        assert!(matches!(
+            page(&state.view(), poll.session, 0),
+            Err(ReadError::History(6))
+        ));
         assert!(!text.contains(&ALICE_ID.to_string()));
+    }
+
+    #[test]
+    fn application_poll_reserved_space_covers_all_accepted_votes() {
+        let mut poll = Poll {
+            session: [7; 32],
+            opens: 10,
+            closes: 20,
+            bits: 22,
+            seats: vec![],
+            entries: vec![],
+            counts: [0; 3],
+        };
+        for i in 1..=LIMIT as u8 {
+            poll.seats.push(([i; 32], [i; 128], u64::from(i)));
+            poll.entries
+                .push(([i; 128], 1, [i; 32], 1000 + u64::from(i), u32::MAX));
+            poll.counts[1] += 1;
+            let bytes = poll.encode().unwrap();
+            assert!(bytes.len() <= 128 * 1024);
+            let recovered = Poll::decode(poll.session, &bytes).unwrap();
+            assert_eq!(poll.summary(), recovered.summary());
+        }
     }
 
     #[test]
     fn enrollment_is_unique_sorted_and_frozen_and_counts_are_checked() {
         let mut board = Poll {
             session: [1; 32],
+            bits: 22,
             opens: 10,
             closes: 20,
             seats: Vec::new(),
@@ -553,11 +776,11 @@ mod tests {
             counts: [0; 3],
         };
         for i in [3, 1, 2] {
-            board.register(9, [i; 32], [i; 128]).unwrap();
+            board.register(9, 1, [i; 32], [i; 128]).unwrap();
         }
-        assert!(board.register(9, [3; 32], [4; 128]).is_err());
-        assert!(board.register(9, [4; 32], [3; 128]).is_err());
-        assert!(board.register(10, [4; 32], [4; 128]).is_err());
+        assert!(board.register(9, 1, [3; 32], [4; 128]).is_err());
+        assert!(board.register(9, 1, [4; 32], [3; 128]).is_err());
+        assert!(board.register(10, 1, [4; 32], [4; 128]).is_err());
         let b = Poll::decode(board.session, &board.encode().unwrap()).unwrap();
         assert_eq!(b.list(), vec![[1; 128], [2; 128], [3; 128]]);
         assert!(!b.open(9) && b.open(10) && b.open(19) && !b.open(20));

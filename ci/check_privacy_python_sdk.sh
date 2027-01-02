@@ -1287,7 +1287,7 @@ PYTEST_STATUS=0
   tests/privacy_native_registry_test.py \
   tests/privacy_native_integration_test.py \
   tests/privacy_wallet_worker_controller_test.py \
-  tests/privacy_zk_x509_transport_test.py \
+  tests/privacy_capability_transport_test.py \
   tests/proof_attachment_contract_test.py \
   tests/crypto_algorithms_test.py \
   tests/governance_tally_test.py \

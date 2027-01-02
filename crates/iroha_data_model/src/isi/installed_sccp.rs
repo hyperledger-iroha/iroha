@@ -1,10 +1,10 @@
 //! Source codecs for retained SCCP rows and instructions.
 //!
 //! The five-variant network is closed even inside event filters, proposal
-//! revisions and light-client bootstrap evidence. So are the two deployments
-//! that a route could bind. Reading a source frame cannot introduce a network
-//! or a deployment that only the successor knows. Unaffected fields share
-//! their original codecs.
+//! revisions and light-client bootstrap evidence, and so are the two deployment
+//! families of its routes. Reading a source frame cannot introduce a network or
+//! a deployment that only the successor knows. Unaffected fields share their
+//! original codecs.
 
 use crate::{
     NetworkId,
@@ -214,7 +214,7 @@ pub struct SccpOutboundMessageRecordV1 {
     pub status: SccpOutboundStatusV1,
 }
 
-/// Installed SccpDeploymentV1 with the original two destination families.
+/// Installed SccpDeploymentV1 with the original two deployment families.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::sccp::deployment::SccpDeploymentV1")]
 pub enum SccpDeploymentV1 {
@@ -228,7 +228,7 @@ pub enum SccpDeploymentV1 {
     Ton(SccpTonDeploymentV1),
 }
 
-/// Installed SccpRouteRevisionV1 with the original two destination families.
+/// Installed SccpRouteRevisionV1 with the original two deployment families.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::sccp::registry::SccpRouteRevisionV1")]
 pub struct SccpRouteRevisionV1 {

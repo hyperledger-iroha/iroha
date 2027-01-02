@@ -352,6 +352,8 @@ impl Fixture {
             excess_blob_gas: None,
             parent_beacon_block_root: None,
             requests_hash: None,
+            block_access_list_hash: None,
+            slot_number: None,
         };
         header.hash = keccak256(&[&header_rlp(&header)]);
         receipt.block_hash = header.hash;
@@ -409,6 +411,7 @@ impl Fixture {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: snapshot.entries.len(),
             verifier,
+            earlier: None,
         };
         origin.verify_retained_block(&certificate).unwrap();
         let proof = json!({"address": (format_data(&CONTRACT)), "balance":"0x0", "nonce":"0x1", "codeHash": (format_data(&CODE_HASH)), "storageHash": (format_data(&storage_root)), "accountProof": (hex_nodes(&mpt_proof(&accounts, &account_key).unwrap().nodes)), "storageProof": [{"key": (format_data(&slot)), "value": (U256::from_be_bytes(word).to_quantity()), "proof": (hex_nodes(&mpt_proof(&storage, &storage_key).unwrap().nodes))}]});
@@ -432,16 +435,16 @@ impl Fixture {
         let active = SccpLcProfileCatalogV1::compiled().genesis();
         let profiles = SCCP_LC_PROFILE_NETWORKS_V1
             .into_iter()
-            .filter_map(|network| {
-                let p = active.get(network)?;
-                Some(SccpLcProfileStatusV1 {
+            .map(|network| {
+                let p = active.get(network).unwrap();
+                SccpLcProfileStatusV1 {
                     network,
                     version: p.version,
                     profile_hash: p.profile_hash,
                     activation_height: None,
                     proposal_id: None,
                     supported_until_ms: None,
-                })
+                }
             })
             .collect();
         let caps = SccpCapabilitiesV1 {
@@ -461,6 +464,7 @@ impl Fixture {
             chain_id: "fixture".into(),
             profiles: vec![],
             profiles_policy_hash: active.policy_hash(),
+            outbound_transfer_limits: Vec::new(),
             limits: SccpReadLimitsV1::v1(),
             path_templates: vec![],
         };

@@ -113,13 +113,15 @@ fn profile(network: SccpNetworkV1) -> Value {
 fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
     let body = keccak256(&[b"SCCP/FIXTURE/EXTERNAL/V1", &[seed]]);
     match network {
-        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => body[12..].to_vec(),
+        SccpNetworkV1::EthereumMainnet
+        | SccpNetworkV1::BscMainnet
+        | SccpNetworkV1::EthereumSepolia => body[12..].to_vec(),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let mut bytes = vec![0; 4];
             bytes.extend_from_slice(&body);
             bytes
         }
-        SccpNetworkV1::SolanaMainnet => body.to_vec(),
+        SccpNetworkV1::SolanaTestnet => body.to_vec(),
         SccpNetworkV1::SoraTaira => taira_account(seed),
     }
 }
@@ -130,7 +132,6 @@ fn destination_word(network: SccpNetworkV1) -> [u8; 32] {
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             [0x44; 32]
         }
-        SccpNetworkV1::SolanaMainnet => [0x47; 32],
         _ => word_address(&[0x22; 20]),
     }
 }
@@ -195,18 +196,14 @@ fn direction_payload(
     target: SccpNetworkV1,
     index: u64,
 ) -> SccpTransferPayloadV1 {
-    let ton = source.is_ton() || target.is_ton();
-    let amount = if ton {
-        TON_AMOUNT_BOUND - 1
-    } else if [source, target].contains(&SccpNetworkV1::SolanaMainnet) {
-        // The largest amount that an SPL token account holds.
-        u128::from(u64::MAX)
-    } else {
-        1_500_000_000 + u128::from(index)
-    };
+    let bound = source.amount_bound().or_else(|| target.amount_bound());
+    let amount = bound.map_or(1_500_000_000 + u128::from(index), |bound| bound - 1);
     if source == SccpNetworkV1::SoraTaira {
         // Core records these exact testnet vectors from an account that can hold the asset.
-        let sender = if target.source_chain() == SccpNetworkV1::TonTestnet {
+        let sender = if target.source_chain() == SccpNetworkV1::TonTestnet
+            || target.is_solana()
+            || target == SccpNetworkV1::EthereumSepolia
+        {
             taira_account(1)
         } else {
             taira_account(u8::try_from(index).expect("small index"))
@@ -409,6 +406,24 @@ fn rejected_payloads() -> Vec<Value> {
         "ton_zero_account",
         ton_mutate(&|payload| payload.recipient.bytes[4..].fill(0)),
     ));
+    let solana = direction_payload(SccpNetworkV1::SoraTaira, SccpNetworkV1::SolanaTestnet, 0);
+    let solana_mutate = |f: &dyn Fn(&mut SccpTransferPayloadV1)| {
+        let mut payload = solana.clone();
+        f(&mut payload);
+        payload.encode_unvalidated().expect("encodable")
+    };
+    cases.push((
+        "solana_amount_2_pow_64",
+        solana_mutate(&|payload| payload.amount = 1 << 64),
+    ));
+    cases.push((
+        "solana_zero_account",
+        solana_mutate(&|payload| payload.recipient.bytes.fill(0)),
+    ));
+    cases.push((
+        "solana_account_31_bytes",
+        solana_mutate(&|payload| payload.recipient.bytes.truncate(31)),
+    ));
     // Each route carries exactly its own asset: the two routes of the TON testnet chain with
     // the other's asset id.
     let asset_swapped = |target, from: &[u8], to: &[u8]| {
@@ -528,6 +543,7 @@ fn payload_fixture() -> Value {
             ("amounts", Value::Array(amounts)),
             ("rejected_amounts", Value::Array(rejected_amounts)),
             ("ton_amount_bound", dec(TON_AMOUNT_BOUND)),
+            ("solana_amount_bound", dec(1 << 64)),
             ("rejected_payloads", Value::Array(rejected_payloads())),
         ],
     )

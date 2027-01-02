@@ -891,9 +891,13 @@ pub(super) fn no_references_at(proc_root: &Path, device: u64, inode: u64) -> Res
         need(count <= 65536, "process census exceeds bound")?;
         let process = entry.path();
         let matches = |path: &Path| -> Result<bool> {
-            match fs::metadata(path) {
+            let found =
+                unless_process_is_gone(fs::metadata(path), rustix::io::Errno::ACCESS, || {
+                    fs::metadata(path)
+                });
+            match found {
                 Ok(m) => Ok(m.dev() == device && m.ino() == inode),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) if process_is_gone(&e) => Ok(false),
                 Err(e) => Err(e.into()),
             }
         };
@@ -905,19 +909,28 @@ pub(super) fn no_references_at(proc_root: &Path, device: u64, inode: u64) -> Res
             Ok(fds) => {
                 for (index, fd) in fds.enumerate() {
                     need(index < 65536, "process FD census exceeds bound")?;
-                    need(!matches(&fd?.path())?, "dispatcher descriptor remains")?;
+                    let fd = match fd {
+                        Ok(fd) => fd,
+                        Err(e) if process_is_gone(&e) => break,
+                        Err(e) => return Err(e.into()),
+                    };
+                    need(!matches(&fd.path())?, "dispatcher descriptor remains")?;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if process_is_gone(&e) => continue,
             Err(e) => return Err(e.into()),
         }
         let input = match File::open(process.join("maps")) {
             Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if process_is_gone(&e) => continue,
             Err(e) => return Err(e.into()),
         };
         let mut maps = String::new();
-        input.take(16 * 1024 * 1024 + 1).read_to_string(&mut maps)?;
+        match input.take(16 * 1024 * 1024 + 1).read_to_string(&mut maps) {
+            Ok(_) => {}
+            Err(e) if process_is_gone(&e) => continue,
+            Err(e) => return Err(e.into()),
+        }
         need(
             maps.len() <= 16 * 1024 * 1024,
             "process map census exceeds bound",

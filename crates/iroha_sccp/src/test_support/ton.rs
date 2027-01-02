@@ -277,6 +277,39 @@ impl CellArenaV1 {
         })
     }
 
+    /// A `MERKLE_PROOF` cell of `child`.
+    pub fn merkle_proof(&mut self, child: usize) -> usize {
+        let (hash, depth) = self.hash_depth(child);
+        let mut data = vec![3];
+        data.extend_from_slice(&hash);
+        data.extend_from_slice(&depth.to_be_bytes());
+        self.insert(TonBocCell {
+            descriptor: 0x09,
+            data_descriptor: u8::try_from(data.len() * 2).expect("data"),
+            data: (data).into(),
+            refs: (vec![child]).into(),
+            exotic: true,
+        })
+    }
+
+    /// A `compact_merkle_update#04` from `old` to `new` (TON global version 19): an ordinary
+    /// cell with a compressed path through the old state and a Merkle proof of the new one.
+    pub fn compact_merkle_update(&mut self, old: usize, new: usize) -> usize {
+        let (old_hash, old_depth) = self.hash_depth(old);
+        let (new_hash, new_depth) = self.hash_depth(new);
+        let mut compressed = BitsV1::new();
+        compressed.uint(0b1101, 4);
+        let compressed = self.cell(&compressed, &[]);
+        let proof = self.merkle_proof(new);
+        let mut bits = BitsV1::new();
+        bits.uint(4, 8)
+            .bytes(&old_hash)
+            .bytes(&new_hash)
+            .uint(u128::from(old_depth), 16)
+            .uint(u128::from(new_depth), 16);
+        self.cell(&bits, &[compressed, proof])
+    }
+
     /// The arena of the cells reachable from `root` (children still before parents) and the
     /// root's index in it.
     fn subgraph(&self, root: usize) -> (Self, usize) {
@@ -615,8 +648,15 @@ impl SyntheticTonChainV1 {
         keccak256(&[&self.seed, b"file", root])
     }
 
+    /// Whether the chain's blocks have the form of TON global version 19 (`BlockInfo.flags` bit 1
+    /// and a compact state update). The testnet has them, so both forms run through every test.
+    fn compact_blocks(&self) -> bool {
+        self.network == SccpNetworkV1::TonTestnet
+    }
+
     #[expect(clippy::too_many_arguments, reason = "block info fields")]
     fn block_info(
+        &self,
         arena: &mut CellArenaV1,
         master: bool,
         key_block: bool,
@@ -644,7 +684,7 @@ impl SyntheticTonChainV1 {
             .bit(false)
             .bit(key_block)
             .bit(false)
-            .uint(0, 8)
+            .uint(if self.compact_blocks() { 3 } else { 0 }, 8)
             .uint(u128::from(seqno), 32)
             .uint(0, 32)
             .shard_ident(if master { -1 } else { 0 })
@@ -655,12 +695,20 @@ impl SyntheticTonChainV1 {
             .uint(u128::from(SYNTHETIC_CATCHAIN_SEQNO), 32)
             .uint(1, 32)
             .uint(u128::from(prev_key_block_seqno), 32);
+        if self.compact_blocks() {
+            // gen_software: global version 19 and its capabilities on the testnet.
+            bits.uint(0xc4, 8).uint(19, 32).uint(1_006, 64);
+        }
         arena.cell(&bits, &refs)
     }
 
     fn block(&self, arena: &mut CellArenaV1, info: usize, new_state: usize, extra: usize) -> usize {
         let empty = arena.cell(&BitsV1::new(), &[]);
-        let update = arena.merkle_update(empty, new_state);
+        let update = if self.compact_blocks() {
+            arena.compact_merkle_update(empty, new_state)
+        } else {
+            arena.merkle_update(empty, new_state)
+        };
         let mut bits = BitsV1::new();
         bits.uint(0x11ef_55aa, 32)
             .int(i64::from(self.network.ton_global_id().unwrap()), 32);
@@ -822,7 +870,7 @@ impl SyntheticTonChainV1 {
         let mut arena = CellArenaV1::new();
         let state = self.masterchain_state(&mut arena, new_epoch, gen_utime, until, &[]);
         let list_hash = self.epoch(signing_epoch).list_hash();
-        let info = Self::block_info(
+        let info = self.block_info(
             &mut arena,
             true,
             true,
@@ -927,7 +975,7 @@ impl SyntheticTonChainV1 {
         custom.zero_currency().zero_currency();
         let custom = arena.cell(&custom, &[shards, empty]);
         let list_hash = self.epoch(signing_epoch).list_hash();
-        let info = Self::block_info(
+        let info = self.block_info(
             &mut arena,
             true,
             false,
@@ -1292,7 +1340,7 @@ impl SyntheticTonChainV1 {
                 arena.cell(&wrapper, &[root])
             }
         };
-        let info = Self::block_info(
+        let info = self.block_info(
             &mut arena,
             false,
             false,
@@ -1439,7 +1487,7 @@ impl SyntheticTonChainV1 {
         );
         let state_proof = arena.boc(state);
         let key = self.key_block(100, 0, 0, 0, time, time + 65536, 4);
-        let info = Self::block_info(
+        let info = self.block_info(
             &mut arena,
             false,
             false,

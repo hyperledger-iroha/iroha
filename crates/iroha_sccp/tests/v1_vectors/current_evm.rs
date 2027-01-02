@@ -13,7 +13,7 @@ use iroha_sccp::v1::{
         BlockRefV1, CertificateAuthorityV1, CheckpointRefV1, ControlProofV1, DestinationFlavor,
         MessageProofV1, TairaCertificateV1,
     },
-    destination_abi::{EVENT_TOPICS, SELECTOR_CONTRACT_URI, SELECTORS, TOPIC_CERTIFICATE},
+    destination_abi::{EVENT_TOPICS, SELECTORS, TOPIC_CERTIFICATE},
     evm_abi::{
         self, AbiToken, CommitteeViewV1, ConstructorArgsV1, PauseViewV1, SCCP_EVM_CREATION_CODE,
         SCCP_EVM_DEPLOYER, SCCP_EVM_SALT, TransferToTairaLogV1, ViewCallV1, ViewReturnV1,
@@ -475,12 +475,6 @@ pub fn fixture() -> Value {
     ]
     .into_iter()
     .map(|(name, call)| call_json(name, name, &call.calldata()))
-    // Display metadata for wallets. No Rust client reads it, so `ViewCallV1` has no such call.
-    .chain([call_json(
-        "contractURI",
-        "contractURI",
-        &SELECTOR_CONTRACT_URI,
-    )])
     .collect();
     let committee_view = CommitteeViewV1 {
         root: rotated.root,

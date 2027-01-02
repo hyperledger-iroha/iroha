@@ -755,3 +755,23 @@ fn maximum_committee_transfers_real_deals_and_a_complete_freeze() {
         .unwrap();
     assert_eq!(original.as_slice(), wire.as_slice());
 }
+
+#[test]
+fn input_wait_warns_for_stalled_and_advancing_chains_with_one_cooldown() {
+    let mut wait = InputWait::default();
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    assert_eq!(wait.failed(start, 7), None);
+    assert_eq!(wait.failed(at(14), 9), None);
+    wait.recovered();
+    assert_eq!(wait.failed(at(15), 10), None);
+    assert_eq!(wait.failed(at(18), 13), Some(Duration::from_secs(3)));
+    assert_eq!(wait.failed(at(19), 20), None);
+    wait.recovered();
+    assert_eq!(wait.failed(at(20), 21), None);
+    assert_eq!(wait.failed(at(77), 21), None);
+    assert_eq!(wait.failed(at(78), 21), Some(Duration::from_secs(58)));
+    wait.recovered();
+    assert_eq!(wait.failed(at(140), 21), None);
+    assert_eq!(wait.failed(at(155), 21), Some(Duration::from_secs(15)));
+}

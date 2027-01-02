@@ -122,7 +122,7 @@ fn measure(keyed: bool, existing_rows: usize) -> Vec<Measurement> {
                 let rows: Vec<_> = rows.into_iter().map(|row| (row.table, row.key)).collect();
                 let funded = chain
                     .state()
-                    .keyed_state_rows(&tip, &rows, &budget)
+                    .keyed_state_rows(chain.state().view(), &tip, &rows, &budget)
                     .unwrap();
                 let wire = norito::encode_canonical(&*funded).unwrap();
                 drop(funded);

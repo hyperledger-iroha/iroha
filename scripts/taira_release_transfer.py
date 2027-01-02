@@ -77,7 +77,7 @@ CONTROLLERS = ("release_artifact_contract", "taira_cargo_cache", "taira_cargo_ar
                "taira_release", "taira_release_transfer")
 NATIVE_SCHEMA = "taira.native-invocation.v1"
 NATIVE_RESULT_SCHEMA = "taira.native-invocation.result.v1"
-NATIVE_RUNTIME = "/private/runtime/taira-public-reset"
+NATIVE_RUNTIME = "/data/taira-kusd/private/runtime/taira-public-reset"
 NATIVE_OUTPUT_LIMIT = 256 * 1024
 BASE_FIELDS = frozenset("commit signer_fingerprint native_check_scope native_incremental native_linker "
     "environment_sha256 native_environment_sha256 tree target profile jobs source_unchanged "
@@ -1208,7 +1208,7 @@ def invoke_native_admitted(plan, output, tree, modules, loaded, root):
     need(descriptor.get("schema") == "taira.runtime-deployment.v1"
          and descriptor.get("provider") == PROVIDER and not {"backing_ssh", "backing_path"} & descriptor.keys()
          and descriptor.get("runtime_root") == NATIVE_RUNTIME
-         and descriptor.get("public_origin") == "https://taira.sora.org", "approved descriptor identity differs")
+         and descriptor.get("public_origin") == "https://taira.sora.org:9445", "approved descriptor identity differs")
     retry = loaded["taira_retry"]
     validate_route_policy([descriptor["guest_ssh"], descriptor["edge_ssh"]])
     retry.validate_ovh_routes(descriptor["guest_ssh"], descriptor["edge_ssh"])

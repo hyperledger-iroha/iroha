@@ -44,7 +44,6 @@ iroha_core_privacy = { path = "../../../crates/iroha_core_privacy", default-feat
 iroha_core_zk = { path = "../../../crates/iroha_core_zk", default-features = false, features = [
   "zk-preverify",
 ] }
-iroha_zkp_halo2 = { path = "../../../crates/iroha_zkp_halo2" }
 zk_ace_prover = { path = "../../../crates/zk_ace_prover" }
 sorafs_car = { path = "../../../crates/sorafs_car" }
 sorafs_chunker = { path = "../../../crates/sorafs_chunker" }

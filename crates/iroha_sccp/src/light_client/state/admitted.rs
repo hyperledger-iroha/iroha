@@ -391,9 +391,6 @@ impl<V: SccpLcStateView + ?Sized, D: SccpLcDeltaReadV1> SccpLcStateView
         }
         Some(current)
     }
-    fn attesting(&self) -> Option<crate::light_client::solana::SccpLcAttestingV1<'_>> {
-        self.original.attesting()
-    }
     fn consensus_set(
         &self,
         network: SccpNetworkV1,
@@ -570,9 +567,6 @@ mod tests {
     impl SccpLcStateView for Source {
         fn light_client(&self, network: SccpNetworkV1) -> Option<SccpLightClientV1> {
             (network == NETWORK).then_some(self.client)
-        }
-        fn attesting(&self) -> Option<crate::light_client::solana::SccpLcAttestingV1<'_>> {
-            None
         }
         fn consensus_set(
             &self,

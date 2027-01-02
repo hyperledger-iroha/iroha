@@ -173,7 +173,7 @@ NATIVE_DECISIONS = {
 MOVING_DECISIONS = ("changes", "changes-with-profile", "provisional", "already-blake3")
 # The consumers the H.1 acceptance names; each needs a role that moves or a
 # recorded reading of why none does.
-REQUIRED_CONSUMERS = ("privacy-catalog", "kaigi", "confidential", "mkhe")
+REQUIRED_CONSUMERS = ("privacy-catalog", "kaigi", "confidential")
 REQUIRED_BN254_DEFECTS = ("BN254-POSEIDON-D1", "BN254-POSEIDON-D2", "BN254-POSEIDON-D3")
 REQUIRED_PQ_FINDINGS = ("PQ-D1", "PQ-D2", "PQ-D3")
 SDKS = ("rust", "swift", "kotlin", "javascript", "python", "csharp")

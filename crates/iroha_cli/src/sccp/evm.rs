@@ -377,11 +377,8 @@ pub(super) fn connect_chain_config(
     rpc_override: &str,
     network: SccpNetworkV1,
 ) -> Result<EvmClient> {
-    let kind = match network {
-        SccpNetworkV1::EthereumMainnet => iroha_sccp_rpc::HttpEndpointKind::EthereumExecution,
-        SccpNetworkV1::BscMainnet => iroha_sccp_rpc::HttpEndpointKind::Bsc,
-        _ => return Err(eyre!("network has no EVM transport")),
-    };
+    let kind = iroha_sccp_rpc::HttpEndpointKind::evm(network)
+        .ok_or_else(|| eyre!("network has no EVM transport"))?;
     let endpoints = if rpc_override.trim().is_empty() {
         config.endpoint_set(kind)?
     } else {
@@ -510,6 +507,29 @@ impl Deployment {
     pub(super) fn runtime_code_hash(&self) -> Result<[u8; 32]> {
         runtime_code_hash(&self.client, &self.address)
     }
+    /// Whether the contract is deployed. Its address commits to its whole init code, so any code
+    /// there is this deployment's.
+    pub(super) fn exists(&self) -> Result<bool> {
+        self.client
+            .code(&self.address, BlockId::Tag(BlockTag::Latest))
+            .map(|code| !code.is_empty())
+            .map_err(|error| eyre!("eth_getCode: {error}"))
+    }
+}
+
+/// The highest price of `transaction`, as a person reads it before signing.
+pub(super) fn cost_line(transaction: &Eip1559TransactionV1) -> String {
+    const WEI_PER_GWEI: u128 = 1_000_000_000;
+    let highest = u128::from(transaction.gas_limit).saturating_mul(transaction.max_fee_per_gas);
+    // Rounded up to one gwei.
+    let gwei = highest.div_ceil(WEI_PER_GWEI);
+    format!(
+        "gas limit {}, at most {} wei each: at most {}.{:09} ETH",
+        transaction.gas_limit,
+        transaction.max_fee_per_gas,
+        gwei / WEI_PER_GWEI,
+        gwei % WEI_PER_GWEI
+    )
 }
 
 /// Check the canonical proxy before preparing any paid deployment transaction.
@@ -853,6 +873,26 @@ mod tests {
         assert!(message.contains("refusing to sign"), "{message}");
         assert!(message.contains("[sccp.fee_caps]"), "{message}");
         assert!(message.contains("1000020000000000"), "{message}");
+    }
+
+    #[test]
+    fn a_cost_line_names_the_highest_price_in_ether() {
+        let mut transaction = Eip1559TransactionV1 {
+            chain_id: 11_155_111,
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 2_500_000_000,
+            gas_limit: 4_600_000,
+            to: Some(DEPLOYER),
+            value: 0,
+            data: Vec::new(),
+        };
+        assert_eq!(
+            cost_line(&transaction),
+            "gas limit 4600000, at most 2500000000 wei each: at most 0.011500000 ETH"
+        );
+        (transaction.gas_limit, transaction.max_fee_per_gas) = (21_000, 1);
+        assert!(cost_line(&transaction).ends_with("at most 0.000000001 ETH"));
     }
 
     #[test]

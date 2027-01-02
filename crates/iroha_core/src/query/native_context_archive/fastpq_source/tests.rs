@@ -577,6 +577,27 @@ fn optional_artifact_store_refusal_cannot_strand_actual_paid_native_publication(
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn full_artifact_store_commits_blocks_without_optional_tapes() {
+    let (mut chain, asset) = fixture();
+    let kura = Arc::clone(chain.kura());
+    kura.fill_fastpq_artifact_records_for_testing();
+    assert!(matches!(
+        kura.persist_fastpq_artifact(b"one more"),
+        Err(crate::kura::Error::FastpqArtifactQuota { .. })
+    ));
+    let directory = kura.store_root().join(Kura::fastpq_source_namespace());
+    let retained = std::fs::read_dir(&directory).unwrap().count();
+    for (height, time) in [(2, 2_000), (3, 3_000)] {
+        transfer(&mut chain, &asset, time);
+        assert_eq!(chain.height(), height);
+        assert!(source_file_if_present(&chain, height).is_err());
+        assert!(kura.disk_usage_bytes().unwrap() > 0);
+    }
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), retained);
+}
+
 fn source_file_if_present(chain: &CertifiedTestChain, height: u64) -> io::Result<ArchiveFile> {
     let root = chain
         .kura()

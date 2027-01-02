@@ -347,7 +347,7 @@ fn a_complete_flow_is_recorded_through_the_public_interface_only() {
         label: "max_proof_bytes",
         unit: Unit::Bytes,
         value: 9_437_184,
-        provenance: "zk_x509/profile.rs:ZK_X509_MAX_PROOF_BYTES_V1",
+        provenance: "iroha_data_model/src/privacy.rs:TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1",
     });
     let decode = session.enter("decode");
     session.record_bytes(ByteKind::Proof, "proof_frame", 4096);

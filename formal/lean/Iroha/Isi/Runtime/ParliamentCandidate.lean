@@ -239,17 +239,22 @@ theorem no_other_authority {c who a} {w w' : World Tables}
     (h : (schedule c who a).run w = .ok ((), w')) :
     w'.fam.original = w.fam.original ∧ w'.fam.qualified = false ∧
     w'.fam.host.selection = w.fam.host.selection ∧ w'.fam.host.receipts = w.fam.host.receipts ∧
-    w'.authz = w.authz ∧ (∀ d, activeBootstrap d w'.fam.host = none) ∧
+    w'.authz = w.authz ∧
+    (∀ d cert, activeBootstrap d w'.fam.host = some cert → activeBootstrap d w.fam.host = some cert) ∧
     ∀ d next b, arm d next b w'.fam = none := by
-  obtain ⟨_, localChain, gate, _⟩ := original_and_fresh h
+  obtain ⟨_, _, gate, _⟩ := original_and_fresh h
   obtain ⟨_, _, _, _, _, rfl⟩ := (schedule_ok ..).1 h
   refine ⟨rfl, gate, rfl, rfl, rfl, ?_, ?_⟩
-  · intro d
-    cases active : activeBootstrap d (recorded w.fam a).host with
-    | none => rfl
-    | some cert =>
-      have taira : w.fam.host.taira = true := (active_bootstrap_iff.mp active).2.1
-      simp [localChain] at taira
+  · intro d cert active
+    obtain ⟨held, named, global, ok, chain, network, due, r, stored, change, notice, width, status⟩ :=
+      active_bootstrap_iff.mp active
+    have other : cert.changeSet.id ≠ a.plan.changeSet.id := by
+      intro same
+      simp only [recorded, same, put_self, Option.some.injEq] at stored
+      rw [← stored] at status
+      simp [row] at status
+    refine active_bootstrap_iff.mpr ⟨held, named, global, ok, chain, network, due, r, ?_, change, notice, width, status⟩
+    simpa [recorded, put_ne other] using stored
   · intro d next b
     simp [arm, foundation, recorded]
 

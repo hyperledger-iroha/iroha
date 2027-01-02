@@ -1221,14 +1221,6 @@ fn block_work(block: &TonSignedBlockV1) -> SccpVerifierWorkV1 {
     }
 }
 
-/// Whether a hop names a key block above the newest epoch of `head`. The seqno is unverified.
-pub(super) fn claims_progress(advance: &TonLcAdvanceV1, head: &SccpLcHeadV1) -> bool {
-    advance
-        .hops
-        .iter()
-        .any(|hop| u64::from(hop.block.block_id.seqno) > head.latest_set_id)
-}
-
 /// Work of an advance: every hop's signatures.
 pub(super) fn advance_work(advance: &TonLcAdvanceV1) -> SccpVerifierWorkV1 {
     advance
@@ -1258,6 +1250,14 @@ pub(super) fn proof_work(proof: &TonSourceProofV1) -> SccpVerifierWorkV1 {
 /// Work of one evidence record: its signed block.
 pub(super) fn evidence_work(evidence: &TonLcEvidenceV1) -> SccpVerifierWorkV1 {
     block_work(&evidence.block)
+}
+
+/// Whether a hop names a key block above the newest epoch of `head`. The seqno is unverified.
+pub(super) fn claims_progress(advance: &TonLcAdvanceV1, head: &SccpLcHeadV1) -> bool {
+    advance
+        .hops
+        .iter()
+        .any(|hop| u64::from(hop.block.block_id.seqno) > head.latest_set_id)
 }
 
 #[cfg(test)]

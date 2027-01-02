@@ -1,22 +1,33 @@
-//! Attribute only order movements to their immutable terms. Facility-level
+//! Attribute sealed intakes and order movements to their immutable terms. Facility-level
 //! authority, administration and civic balances never become loan proceeds.
 use super::*;
 use reads::MandateSummaryV1;
 
 fn bound(row: &MandateSummaryV1, m: &MandateV1, id: Id) -> Result<()> {
+    let confirmed = m.rules.priority == confirmed_order_priority();
     if row.mandate != id
         || row.facility != m.facility
         || row.sequence != m.sequence
         || row.currency != m.currency
         || row.funding != m.funding
         || row.predecessor != m.predecessor
+        || match row.clearing {
+            None => !confirmed && row.outcomes.filed != 0,
+            Some(c) => {
+                confirmed
+                    || c.sealed_at <= m.starts
+                    || c.sealed_at > m.review
+                    || c.expires_at > m.expires.saturating_add(1)
+                    || (c.positive > 0 && m.review.saturating_sub(c.sealed_at) < 2)
+            }
+        }
     {
         return Err(R::Evidence);
     }
     row.validate()
 }
 
-/// Order balances and application outcomes for the requested mandate.
+/// Sealed intake, order balances and application outcomes for the requested mandate.
 /// Reads the exact index even if these orders now have a different servicer.
 ///
 /// # Errors
@@ -30,6 +41,22 @@ pub fn mandate_summary(world: &impl WorldReadOnly, id: Id) -> Result<Option<Mand
         }
         _ => Err(R::Evidence),
     }
+}
+
+// Called only after the auditor's seal and all positive award checks succeed.
+// No later loan action or change of terms can replace these counters.
+pub(super) fn seal(
+    mut row: MandateSummaryV1,
+    m: &MandateV1,
+    id: Id,
+    clearing: reads::ClearingOutcomesV1,
+) -> Result<MandateSummaryV1> {
+    if row.clearing.is_some() || row.outcomes.filed != 0 {
+        return Err(R::Evidence);
+    }
+    row.clearing = Some(clearing);
+    bound(&row, m, id)?;
+    Ok(row)
 }
 
 // Compare two states of a single facility immediately around one order.
@@ -107,13 +134,45 @@ pub(super) fn post(
         reserved_payouts: 0,
     };
     order.record_outcome(&op.action, &mut row.outcomes)?;
-    row.validate()?;
+    bound(&row, m, op.mandate)?;
     Ok(row)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn g03_intake_belongs_to_one_paid_cost_mandate_and_cannot_be_replaced() {
+        let mut m = sample_mandate();
+        let mut clearing = reads::ClearingOutcomesV1 {
+            sealed_at: m.starts + 1,
+            expires_at: m.expires + 1,
+            zero_fill: 1,
+            positive: 2,
+        };
+        let attempt = |m: &MandateV1, c| {
+            let row = MandateSummaryV1::new(m).unwrap();
+            seal(row, m, m.id().unwrap(), c)
+        };
+        assert_eq!(attempt(&m, clearing), Err(R::Evidence));
+        m.rules.priority = [43; 32];
+        let row = attempt(&m, clearing).unwrap();
+        let id = row.mandate;
+        assert_eq!(seal(row.clone(), &m, id, clearing), Err(R::Evidence));
+        let mut missing = row.clone();
+        missing.clearing = None;
+        missing.outcomes.filed = 1;
+        missing.outcomes.live = 1;
+        assert_eq!(bound(&missing, &m, id), Err(R::Evidence));
+        clearing.expires_at += 1;
+        assert_eq!(attempt(&m, clearing), Err(R::Evidence));
+        clearing.expires_at -= 1;
+        clearing.sealed_at = m.review - 1;
+        assert_eq!(attempt(&m, clearing), Err(R::Evidence));
+        clearing.sealed_at = m.starts;
+        assert_eq!(attempt(&m, clearing), Err(R::Evidence));
+    }
 
     #[test]
     fn attribution_checks_the_original_balance_before_borrowing_from_another_mandate() {

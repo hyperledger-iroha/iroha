@@ -53,7 +53,7 @@ const BUILD_PROFILE: &str = "release";
 const SOURCE_BRANCH: &str = "optimizations";
 /// Public name of a network founded by this coordinator. The original network owns
 /// `https://taira.sora.org`, and a reset never publishes a route for it.
-const PUBLIC_ROOT: &str = "https://reset.sorafs.taira.sora.org";
+const PUBLIC_ROOT: &str = "https://taira.sora.org:9445";
 /// Name signed into the custody of the network founded on 2026-12-22.
 #[cfg(any(target_os = "linux", test))]
 const FOUNDING_PUBLIC_ROOT: &str = "https://taira.sora.org";
@@ -98,7 +98,7 @@ const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_GIT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INROU_STAGE_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 const INROU_CANARY_SERVICE_VERSION_PREFIX_V1: &str = "artifact-";
-const JOURNAL_ROOT: &str = "/private/runtime/taira-public-reset/journal-v1";
+const JOURNAL_ROOT: &str = "/data/taira-kusd/private/runtime/taira-public-reset/journal-v1";
 const RECOVERY_INTENT_SCHEMA_V1: &str = "iroha.taira.public-reset.recovery-intent.v1";
 
 #[path = "taira_public_reset_config.rs"]
@@ -123,6 +123,8 @@ pub use host::maintenance::StoppedOwnerMaintenance;
 mod deployment_profile;
 #[path = "taira_public_reset_inputs.rs"]
 mod inputs;
+#[path = "taira_public_reset_pq.rs"]
+mod pq;
 #[path = "taira_public_reset_public_inputs.rs"]
 mod public_inputs;
 #[path = "taira_public_reset_runtime_clients.rs"]
@@ -884,7 +886,11 @@ struct InventoryRecordV1<Beacon> {
     faucet_policy: FaucetPolicyV1,
     fee_intent: FeeIntentV1,
     /// Exact fresh ceremony and final provider units authorized before execution.
-    beacon_bootstrap: Beacon,
+    #[norito(required)]
+    beacon_bootstrap: Option<Beacon>,
+    /// Public pins for a PQ draw. Omission preserves existing threshold inventory bytes.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pq_bootstrap: Option<pq::Plan>,
     cleanup: CleanupV1,
     timeouts: TimeoutsV1,
     artifact_closure_sha256: String,
@@ -893,6 +899,26 @@ struct InventoryRecordV1<Beacon> {
     validator_client_configs_sha256: String,
     #[norito(required)]
     inrou_stage_tree_sha256: Option<String>,
+}
+
+impl InventoryV1 {
+    fn threshold_plan(&self) -> Result<&host::beacon::BeaconBootstrapPlanV1> {
+        match (&self.beacon_bootstrap, &self.pq_bootstrap) {
+            (Some(plan), None) => Ok(plan),
+            _ => Err(eyre!(
+                "threshold operation requires a threshold-only inventory"
+            )),
+        }
+    }
+
+    fn canary_kinds(&self) -> &'static [&'static str] {
+        let kinds = self.qualification_scope.canary_kinds();
+        if self.pq_bootstrap.is_some() {
+            &kinds[..3]
+        } else {
+            kinds
+        }
+    }
 }
 
 impl<Beacon> InventoryRecordV1<Beacon> {
@@ -1897,7 +1923,11 @@ fn validate_inventory_with_revision(
 ) -> Result<()> {
     let _chain_guard = enter_inventory_chain_discriminant(inventory)?;
     validate_inventory_custody_with_revision(inventory, validate_revision)?;
-    host::beacon::validate_plan(inventory)?;
+    match (&inventory.beacon_bootstrap, &inventory.pq_bootstrap) {
+        (Some(_), None) => host::beacon::validate_plan(inventory)?,
+        (None, Some(plan)) => plan.validate(inventory)?,
+        _ => return Err(eyre!("inventory requires exactly one beacon family")),
+    }
     validate_timeout_policy(inventory)
 }
 
@@ -2413,12 +2443,17 @@ fn validate_validator_binding(
     ] {
         validate_canonical_iroha_hash(label, value)?;
     }
-    let service_root = format!("/srv/taira/{slug}");
-    let state_root = format!("/var/lib/taira/{slug}");
+    let service_root = format!("/data/taira-kusd/srv/taira/{slug}");
+    let state_root = format!("/data/taira-kusd/var/lib/taira/{slug}");
     if validator.service_root != service_root
         || validator.state_root != state_root
-        || validator.reset_guard != format!("/var/lib/taira/.public-reset-control-v1/{slug}")
-        || validator.systemd_unit != format!("iroha3d-{slug}.service")
+        || validator.reset_guard
+            != format!("/data/taira-kusd/var/lib/taira/.public-reset-control-v1/{slug}")
+        || validator.systemd_unit
+            != format!(
+                "{}.service",
+                slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+            )
     {
         return Err(eyre!(
             "validator `{slug}` does not use its exact guarded V1 roots/unit"
@@ -7808,7 +7843,7 @@ mod executor_model {
         fn journal_root_is_one_fixed_absolute_normal_namespace() {
             assert_eq!(
                 JOURNAL_ROOT,
-                "/private/runtime/taira-public-reset/journal-v1"
+                "/data/taira-kusd/private/runtime/taira-public-reset/journal-v1"
             );
             validate_absolute_normal_path(Path::new(JOURNAL_ROOT), "journal root")
                 .expect("fixed journal root");
@@ -9432,7 +9467,7 @@ mod executor_model {
                 r#"{"Vacant":null}"#,
                 r#"{"AdmittedRelease":{}}"#,
                 r#"{"rollback":{}}"#,
-                r#"{"rollback_release_root":"/srv/taira/releases/prior"}"#,
+                r#"{"rollback_release_root":"/data/taira-kusd/srv/taira/releases/prior"}"#,
             ] {
                 assert!(
                     json::from_slice::<ValidatorInitialStateV1>(invalid.as_bytes()).is_err(),
@@ -10026,7 +10061,7 @@ mod executor_model {
                 .iter()
                 .enumerate()
                 .map(|(index, slug)| {
-                    let service_root = format!("/srv/taira/{slug}");
+                    let service_root = format!("/data/taira-kusd/srv/taira/{slug}");
                     ValidatorV1 {
                         slug: (*slug).to_owned(),
                         node_fingerprint: iroha_crypto::Hash::new(
@@ -10042,9 +10077,14 @@ mod executor_model {
                             kvm_api_version: 12,
                         },
                         service_root: service_root.clone(),
-                        state_root: format!("/var/lib/taira/{slug}"),
-                        reset_guard: format!("/var/lib/taira/.public-reset-control-v1/{slug}"),
-                        systemd_unit: format!("iroha3d-{slug}.service"),
+                        state_root: format!("/data/taira-kusd/var/lib/taira/{slug}"),
+                        reset_guard: format!(
+                            "/data/taira-kusd/var/lib/taira/.public-reset-control-v1/{slug}"
+                        ),
+                        systemd_unit: format!(
+                            "{}.service",
+                            slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                        ),
                         systemd_unit_sha256: sha256_hex(
                             format!("{slug}-validator_unit").as_bytes(),
                         ),
@@ -10074,7 +10114,12 @@ mod executor_model {
                                             "genesis" => "genesis/genesis.json".to_owned(),
                                             "genesis_hash" => "genesis/genesis.sha256".to_owned(),
                                             "validator_unit" => format!(
-                                                "/etc/systemd/system/iroha3d-{slug}.service"
+                                                "/etc/systemd/system/{}.service",
+                                                slug.replacen(
+                                                    "taira-validator-",
+                                                    "taira-kusd-validator-",
+                                                    1
+                                                )
                                             ),
                                             _ => unreachable!(),
                                         };
@@ -10162,7 +10207,8 @@ mod executor_model {
                 authorization_nonce: "abcdefghijklmnopqrstuvwx12345678".to_owned(),
                 revision: revision.clone(),
                 hosts: hosts.clone(),
-                beacon_bootstrap: host::beacon::fixture_plan(
+                pq_bootstrap: None,
+                beacon_bootstrap: Some(host::beacon::fixture_plan(
                     &validators,
                     &validator_clients,
                     iroha_data_model::NetworkId::from_genesis_hash(iroha_crypto::HashOf::<
@@ -10170,7 +10216,7 @@ mod executor_model {
                     >::from_untyped_unchecked(
                         Hash::new(b"fixture next Taira genesis"),
                     )),
-                ),
+                )),
 
                 validators,
                 validator_clients,
@@ -10325,7 +10371,10 @@ mod executor_model {
                         "genesis_hash" => "genesis/genesis.sha256".to_owned(),
                         "validator_unit" => {
                             let slug = Path::new(root).file_name().unwrap().to_str().unwrap();
-                            format!("systemd/iroha3d-{slug}.service")
+                            format!(
+                                "systemd/{}.service",
+                                slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                            )
                         }
                         "edge_config" => "taira.conf".to_owned(),
                         binary => {
@@ -10430,8 +10479,9 @@ mod signed_genesis_startup_tests {
         let network = iroha::data_model::NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(hash),
         );
-        let path =
-            PathBuf::from("/srv/taira/taira-validator-1/releases/actual/genesis/genesis.json");
+        let path = PathBuf::from(
+            "/data/taira-kusd/srv/taira/taira-validator-1/releases/actual/genesis/genesis.json",
+        );
         (
             format!(
                 "[genesis]\nfile = {:?}\nexpected_hash = {:?}\n",

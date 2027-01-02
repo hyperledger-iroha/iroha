@@ -6,6 +6,8 @@ use guidance::{
     PaidBatchV1, PaidCostV1, PriorityV1,
 };
 
+mod commissioning;
+
 fn vintage(m: &MandateV1, quarter: u64) -> ObservationV1 {
     let available_at = m.starts + quarter * m.limits.period;
     ObservationV1 {
@@ -300,6 +302,7 @@ fn sealed_grants(g: &Value, backed: u64) -> Vec<u64> {
         Err(R::Pending)
     );
     assert_eq!(ledger.replay.book, before);
+    assert_eq!(ledger.replay.origins[&batch.mandate].clearing, None);
 
     // Neither sponsor-paid plant nor existing-asset transfers can consume
     // even the first unit of otherwise available backing.
@@ -326,6 +329,18 @@ fn sealed_grants(g: &Value, backed: u64) -> Vec<u64> {
             Err(R::Limit)
         );
     }
+    let rejected = &blocked.replay.origins[&batch.mandate];
+    assert_eq!(rejected.outcomes, reads::ApplicationOutcomesV1::default());
+    let count = u64::try_from(orders.len()).unwrap();
+    assert_eq!(
+        rejected.clearing,
+        Some(reads::ClearingOutcomesV1 {
+            sealed_at: 11,
+            expires_at: batch.policy.expires_at,
+            zero_fill: count,
+            positive: 0,
+        })
+    );
 
     ledger.step(m.facility, 3, 11, seal).unwrap();
     ledger.replay.book = restore_book(&ledger.replay.book);
@@ -352,6 +367,14 @@ fn sealed_grants(g: &Value, backed: u64) -> Vec<u64> {
         .map(|c| (c, guidance::mul_ceil(c.principal, loss_bp, BASIS).unwrap()))
         .collect();
     ledger.subscribe(&approved);
+    let filed = &ledger.replay.origins[&batch.mandate];
+    let positive = u64::try_from(approved.len()).unwrap();
+    assert_eq!(filed.outcomes.filed, positive);
+    let intake = filed.clearing.unwrap();
+    assert_eq!(
+        (intake.zero_fill, intake.positive),
+        (count - positive, positive)
+    );
     for &(c, _) in &approved {
         ledger.step(c.order, 1, 20, ActionV1::Reserve).unwrap();
     }
@@ -378,9 +401,84 @@ fn sealed_grants(g: &Value, backed: u64) -> Vec<u64> {
     grants
 }
 
+// The 50-unit G03 case gives two partial awards and one zero fill. File
+// only one award, then withdraw it. The second award expires unfiled.
+fn partial_awards_after_handoff(g: &Value) {
+    use state_execution::{dispatch, fixture};
+
+    let (_, mut batch, orders) = applications(g, 50);
+    let mut terms = sample_mandate();
+    terms.rules.priority = digest(&batch.policy).unwrap();
+    let (state, m) = fixture(terms, Mintable::Not);
+    let id = m.id().unwrap();
+    batch.mandate = id;
+    let mut c = orders[0].clone();
+    c.mandate = id;
+    c.currency = m.currency.clone();
+    c.principal = 30;
+    c.schedule[0].amount = c.principal;
+    let steps = [
+        (1, m.facility, 0, ActionV1::FundAdministration),
+        (3, m.facility, 1, ActionV1::SealClearing(batch)),
+        (6, c.order, 0, ActionV1::Apply(c.clone())),
+        (6, c.order, 1, ActionV1::Decline),
+    ];
+    for (i, (signer, business, prior, action)) in steps.into_iter().enumerate() {
+        let op = OperationV1 {
+            facility: m.facility,
+            mandate: id,
+            business,
+            operation: [u8::try_from(i + 1).unwrap(); 32],
+            prior,
+            action,
+        };
+        dispatch(&state, 10 + u64::try_from(i).unwrap(), &actor(signer), &op).unwrap();
+    }
+
+    let mut replay = journal::Replay::new(&m, 9).unwrap();
+    let view = state.view();
+    let world = view.world();
+    let stored = mandate_summary(world, id).unwrap().unwrap();
+    for position in 1..=4 {
+        let key = entry_key(m.facility, position);
+        let entry: Entry = decode(world.economic_records().get(&key).unwrap()).unwrap();
+        let result = receipt(world, entry.request.operation).unwrap().unwrap();
+        replay
+            .verify(world, state.network_id_ref(), &m, &entry, &result)
+            .unwrap();
+    }
+    assert_eq!(replay.origins[&id], stored);
+    assert_eq!(stored.outcomes.filed, 1);
+    assert_eq!(stored.outcomes.withdrawn, 1);
+    assert_eq!(
+        stored.clearing,
+        Some(reads::ClearingOutcomesV1 {
+            sealed_at: 11,
+            expires_at: 30,
+            zero_fill: 1,
+            positive: 2,
+        })
+    );
+    let (next, auth) = change(&m, EconomicActionV1::Amend, 14);
+    replay.advance(&next, &auth).unwrap();
+    assert_eq!(replay.origins[&id], stored);
+    assert_eq!(replay.origins[&auth.mandate].clearing, None);
+    for (height, expected) in [(29, None), (30, Some(1)), (31, Some(1))] {
+        let report = reads::MandateReadV1::project(
+            *state.network_id_ref(),
+            height,
+            id,
+            Some(replay.origins[&id].clone()),
+        )
+        .unwrap();
+        assert_eq!(report.unfiled_at_expiry(), expected);
+    }
+}
+
 #[test]
 fn g03_certified_reimbursements_by_priority_and_backing() {
     case("G03", |g| {
+        partial_awards_after_handoff(g);
         let grants: Vec<_> = amounts(g, "backed_capacity_xor")
             .into_iter()
             .map(|backed| sealed_grants(g, backed))

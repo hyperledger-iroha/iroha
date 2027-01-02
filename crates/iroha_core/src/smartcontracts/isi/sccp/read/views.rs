@@ -1554,7 +1554,8 @@ mod tests {
                 SccpNetworkV1::BscMainnet,
                 SccpNetworkV1::TonMainnet,
                 SccpNetworkV1::TonTestnet,
-                SccpNetworkV1::SolanaMainnet
+                SccpNetworkV1::SolanaTestnet,
+                SccpNetworkV1::EthereumSepolia
             ]
         );
         assert_eq!(compiled_supported_until_ms(SccpNetworkV1::SoraTaira), None);

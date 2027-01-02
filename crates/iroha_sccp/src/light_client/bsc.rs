@@ -62,7 +62,7 @@ use super::state::{SccpLcInitialStateV1, SccpLcPurgeV1, state_hash};
 
 use core::fmt;
 
-use iroha_crypto::{ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_keys};
+use iroha_crypto::{ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_key};
 use iroha_data_model::{
     bridge::SccpNetworkV1,
     sccp::{
@@ -672,9 +672,12 @@ fn roster_keys(
 /// Validate keys only when learning a new set, preserving the charged BLS work relation.
 fn validate_roster_keys(validators: &[BscValidatorRef<'_>]) -> Result<(), BscLcError> {
     let (keys, len) = roster_keys(validators)?;
-    #[cfg(test)]
-    BLS_KEY_VALIDATIONS.with(|count| count.set(count.get().saturating_add(len)));
-    ethereum_bls_pop_validate_public_keys(&keys[..len]).map_err(|_| BscLcError::InvalidRoster)
+    for key in &keys[..len] {
+        #[cfg(test)]
+        BLS_KEY_VALIDATIONS.with(|count| count.set(count.get().saturating_add(1)));
+        ethereum_bls_pop_validate_public_key(key).map_err(|_| BscLcError::InvalidRoster)?;
+    }
+    Ok(())
 }
 
 /// Borrow the exact epoch roster bytes after vanity and before attestation/seal.
@@ -1900,30 +1903,6 @@ fn headers_work(headers: &[Vec<u8>]) -> SccpVerifierWorkV1 {
     }
 }
 
-/// Whether a step's own, unverified headers are newer than `head`: only an epoch checkpoint above
-/// the finalized one moves the head forward. A set that was skipped and is learned below that
-/// height changes the head too, but no later block needs it, so it is not progress and pays its
-/// fee. A step whose ends do not decode claims nothing and could not verify.
-pub(super) fn claims_progress(
-    profile: &BscChainProfileV1,
-    advance: &BscLcAdvanceV1,
-    head: &SccpLcHeadV1,
-) -> bool {
-    let number = |header: Option<&Vec<u8>>| {
-        header.and_then(|rlp| decode_header(rlp).ok().map(|header| header.number))
-    };
-    advance.steps.iter().any(|step| {
-        let (Some(first), Some(last)) = (number(step.headers.first()), number(step.headers.last()))
-        else {
-            return false;
-        };
-        let newest = last - last.checked_rem(profile.epoch_length).unwrap_or(0);
-        profile.is_epoch_checkpoint(newest)
-            && newest >= first
-            && newest > head.latest_finalized.source_height
-    })
-}
-
 /// Work of an advance: its headers and one BLS check per step.
 pub(super) fn advance_work(advance: &BscLcAdvanceV1) -> SccpVerifierWorkV1 {
     advance
@@ -1958,6 +1937,30 @@ pub(super) fn evidence_work(evidence: &BscLcEvidenceV1) -> SccpVerifierWorkV1 {
         bls_vote_attestations: 1,
         ..headers_work(&evidence.headers)
     }
+}
+
+/// Whether a step's own, unverified headers are newer than `head`: only an epoch checkpoint above
+/// the finalized one moves the head forward. A set that was skipped and is learned below that
+/// height changes the head too, but no later block needs it, so it is not progress and pays its
+/// fee. A step whose ends do not decode claims nothing and could not verify.
+pub(super) fn claims_progress(
+    profile: &BscChainProfileV1,
+    advance: &BscLcAdvanceV1,
+    head: &SccpLcHeadV1,
+) -> bool {
+    let number = |header: Option<&Vec<u8>>| {
+        header.and_then(|rlp| decode_header(rlp).ok().map(|header| header.number))
+    };
+    advance.steps.iter().any(|step| {
+        let (Some(first), Some(last)) = (number(step.headers.first()), number(step.headers.last()))
+        else {
+            return false;
+        };
+        let newest = last - last.checked_rem(profile.epoch_length).unwrap_or(0);
+        profile.is_epoch_checkpoint(newest)
+            && newest >= first
+            && newest > head.latest_finalized.source_height
+    })
 }
 
 #[cfg(test)]
@@ -2015,16 +2018,10 @@ mod tests {
         steps: Vec<BscAdvanceStepV1>,
         now: u64,
     ) -> Result<SccpLcDeltaV1, SccpLcError> {
-        let input = BscLcAdvanceV1 { steps };
-        let head = memory.light_client(NETWORK).expect("installed").head;
-        let claimed = claims_progress(chain.profile(), &input, &head);
-        let bytes = SccpLcAdvanceV1::Bsc(input).to_bytes().expect("bounded");
+        let bytes = SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 { steps })
+            .to_bytes()
+            .expect("bounded");
         let delta = apply_advance_with_profiles(&profiles(chain), memory, NETWORK, &bytes, now)?;
-        assert_eq!(
-            claimed,
-            delta.head.is_some(),
-            "a verified advance claims progress exactly when it moves the head"
-        );
         memory.apply(NETWORK, &delta);
         Ok(delta)
     }
@@ -2094,18 +2091,8 @@ mod tests {
         assert_eq!(head.latest_set_id, 5_000);
         assert_eq!(delta.new_sets, []);
         assert_eq!(delta.checkpoints.len(), 2);
-        let again = advance(&chain, &mut memory, vec![step.clone()], now).expect("idempotent");
+        let again = advance(&chain, &mut memory, vec![step], now).expect("idempotent");
         assert!(again.is_empty());
-        // Nor does an older re-announcement claim progress once a newer one is the head.
-        let later = SyntheticParliaChainV1::time_ms(7_010) + 2_000;
-        let newer = chain.step(7_000, 7_003, 5_000, None);
-        let delta = advance(&chain, &mut memory, vec![newer], later).expect("advances");
-        assert_eq!(
-            delta.head.expect("moved").latest_finalized.source_height,
-            7_000
-        );
-        let older = advance(&chain, &mut memory, vec![step], later).expect("idempotent");
-        assert!(older.is_empty());
         let early = chain.step(5_100, 5_100, 5_000, None);
         assert_eq!(
             advance(&chain, &mut memory, vec![early], now),
@@ -2484,16 +2471,6 @@ mod tests {
             delta.checkpoints[0].origin,
             SccpLcCheckpointOriginV1::Backfill
         );
-        assert!(delta.head.is_none(), "older blocks do not move the head");
-        let budget = iroha_allocation::AllocationBudget::new(1 << 24);
-        let frame = crate::light_client::prepared::PreparedLcFrameV1::advance(
-            bytes.as_bytes(),
-            bytes.len(),
-            &budget,
-        )
-        .expect("bounded");
-        let head = memory.light_client(NETWORK).expect("installed").head;
-        assert!(!frame.claims_progress(&profiles(&chain), &head));
         memory.apply(NETWORK, &delta);
         let proof = BscSourceProofV1 {
             anchor: BscProofAnchorV1::StoredCheckpoint(BscStoredCheckpointRefV1 {

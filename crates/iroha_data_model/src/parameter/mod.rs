@@ -10,6 +10,9 @@ pub mod runtime_emergency_panel;
 pub mod runtime_provenance_policy;
 pub mod runtime_upgrade_policy;
 pub mod sccp_operator;
+pub mod sccp_outbound_seats;
+pub mod sccp_transfer_limits;
+pub mod trigger_registration;
 pub use execution_output::ExecutionOutputPolicyV1;
 pub use fastpq_source::{
     FastpqMandatorySourcePolicyV1, FastpqSourceLimitsV1, FastpqSourcePolicyV1,

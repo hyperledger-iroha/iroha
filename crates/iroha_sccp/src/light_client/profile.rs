@@ -7,15 +7,21 @@
 //!
 //! **Versions.** Each network's profiles are append-only and numbered from 1: version `v` is
 //! element `v − 1` of [`ETHEREUM_MAINNET_VERSIONS`], [`BSC_MAINNET_VERSIONS`],
-//! [`TON_MAINNET_VERSIONS`], [`TON_TESTNET_VERSIONS`] or [`SOLANA_MAINNET_VERSIONS`], and a
-//! release only ever appends a version, never edits one. Version 1
-//! ([`GENESIS_PROFILE_VERSION`]) is active from genesis, except for a network with attested
-//! events: it has no active profile until its version 1 is activated. A later version (a
+//! [`TON_MAINNET_VERSIONS`], [`TON_TESTNET_VERSIONS`], [`SOLANA_TESTNET_VERSIONS`] or
+//! [`ETHEREUM_SEPOLIA_VERSIONS`], and a release only ever appends a version, never edits one.
+//! Version 1 ([`GENESIS_PROFILE_VERSION`]) is active from genesis. A later version (a
 //! source-chain hard fork or a `supported_until` extension) becomes active only when the
 //! root has selected its native verifier through a governed, validator-attested runtime
 //! change set and Parliament enacts `ActivateLightClientProfile` with its
 //! [`profile hash`](EthereumChainProfileV1::profile_hash); world state then records the version,
-//! its hash and the Taira height it is active from.
+//! its hash and the Taira height it is active from. The genesis of a testnets foundation records
+//! one fixed version of each network itself, active from the next block.
+//!
+//! **Sleeping versions.** A genesis can select verifiers beyond the version that it starts
+//! under. They prove nothing until an `ActivateLightClientProfile` names them, and the active
+//! version keeps working until its own end. Such a version repeats the rules of its predecessor
+//! with a later `supported_until`, so activating it first takes a check that the source chain
+//! still follows those rules.
 //!
 //! [`SccpLcActiveProfilesV1`] is the active version and hash of every network.
 //! [`SccpLcActiveProfilesV1::policy_hash`] commits to it and is bound into every block's
@@ -29,16 +35,12 @@ use core::fmt;
 
 use iroha_data_model::bridge::SccpNetworkV1;
 
-use super::{
-    SccpLcError,
-    solana::{SOLANA_MAINNET_VERSIONS, SolanaChainProfileV1},
-};
 use crate::{
     ethereum_native::{
         EthereumLightClientError, FINALITY_PARTICIPANT_THRESHOLD, ForkActivation, ForkSchedule,
         SLOTS_PER_EPOCH, SLOTS_PER_SYNC_COMMITTEE_PERIOD,
     },
-    v1::hashes::keccak256,
+    v1::{constants::SOLANA_TESTNET_GENESIS_HASH, hashes::keccak256},
 };
 
 /// Ethereum mainnet beacon genesis time (seconds).
@@ -59,18 +61,43 @@ pub const ETHEREUM_MAINNET_FORKS: [ForkActivation; 6] = [
     ForkActivation::new(364_032, [0x05, 0, 0, 0]),
     ForkActivation::new(411_392, [0x06, 0, 0, 0]),
 ];
-/// Last Ethereum epoch profile version 1 supports (2027-06-30T00:00:00Z).
+/// Ethereum mainnet Gloas activation (2027-01-26T14:40:23Z). Version 1 does not know this fork
+/// and refuses everything that is signed or finalized from then on.
+pub const ETHEREUM_MAINNET_GLOAS: ForkActivation = ForkActivation::new(505_600, [0x07, 0, 0, 0]);
+/// Last Ethereum mainnet epoch the compiled profile versions support (2027-06-30T00:00:00Z).
 ///
-/// No fork after Fulu is compiled. A later release appends a profile version whose bound is the
+/// No fork after Gloas is compiled. A later release appends a profile version whose bound is the
 /// epoch before the next scheduled fork (or its own support horizon while none is scheduled), and
 /// the Parliament activates it; wallets stop burning seven days before the active bound (§7.2).
 pub const ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH: u64 = 540_337;
+/// Ethereum Sepolia beacon genesis time (seconds).
+pub const ETHEREUM_SEPOLIA_GENESIS_TIME_S: u64 = 1_655_733_600;
+/// Ethereum Sepolia genesis validators root.
+pub const ETHEREUM_SEPOLIA_GENESIS_VALIDATORS_ROOT: [u8; 32] = [
+    0xd8, 0xea, 0x17, 0x1f, 0x3c, 0x94, 0xae, 0xa2, 0x1e, 0xbc, 0x42, 0xa1, 0xed, 0x61, 0x05, 0x2a,
+    0xcf, 0x3f, 0x92, 0x09, 0xc0, 0x0e, 0x4e, 0xfb, 0xaa, 0xdd, 0xac, 0x09, 0xed, 0x9b, 0x80, 0x78,
+];
+/// Ethereum Sepolia Altair-through-Fulu activation epochs and fork versions.
+pub const ETHEREUM_SEPOLIA_FORKS: [ForkActivation; 6] = [
+    ForkActivation::new(50, [0x90, 0, 0, 0x70]),
+    ForkActivation::new(100, [0x90, 0, 0, 0x71]),
+    ForkActivation::new(56_832, [0x90, 0, 0, 0x72]),
+    ForkActivation::new(132_608, [0x90, 0, 0, 0x73]),
+    ForkActivation::new(222_464, [0x90, 0, 0, 0x74]),
+    ForkActivation::new(272_640, [0x90, 0, 0, 0x75]),
+];
+/// Ethereum Sepolia Gloas activation (2026-10-06T13:53:36Z).
+pub const ETHEREUM_SEPOLIA_GLOAS: ForkActivation = ForkActivation::new(353_024, [0x90, 0, 0, 0x76]);
+/// Last Ethereum Sepolia epoch profile version 1 supports (2027-06-30T00:00:00Z).
+pub const ETHEREUM_SEPOLIA_SUPPORTED_UNTIL_EPOCH: u64 = 412_968;
+/// Last Ethereum Sepolia epoch profile version 2 supports (2027-12-31T00:00:00Z).
+pub const ETHEREUM_SEPOLIA_V2_SUPPORTED_UNTIL_EPOCH: u64 = 454_368;
 /// EIP-2935 history storage contract.
 pub const ETHEREUM_HISTORY_STORAGE_ADDRESS: [u8; 20] = [
     0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53,
     0x20, 0x00, 0x29, 0x35,
 ];
-/// Keccak-256 of the EIP-2935 history storage contract code on mainnet.
+/// Keccak-256 of the EIP-2935 history storage contract code, the same on every network.
 pub const ETHEREUM_HISTORY_STORAGE_CODE_HASH: [u8; 32] = [
     0x6e, 0x49, 0xe6, 0x67, 0x82, 0x03, 0x7c, 0x05, 0x55, 0x89, 0x78, 0x70, 0xe2, 0x9f, 0xa5, 0xe5,
     0x52, 0xda, 0xf4, 0x71, 0x95, 0x52, 0x13, 0x1a, 0x0a, 0xbc, 0xe7, 0x79, 0xda, 0xec, 0x0a, 0x5d,
@@ -86,9 +113,14 @@ pub const ETHEREUM_MAX_BACKFILL_HEADERS: usize = 256;
 /// Largest amount by which a source slot may lead the Taira block time.
 pub const MAX_SOURCE_FUTURE_MS: u64 = 60_000;
 
+/// Tag of the Gloas activation in the policy bytes. A profile that does not schedule Gloas
+/// commits no such bytes, so the preimage of mainnet version 1 stays fixed.
+const ETHEREUM_GLOAS_TAG: &[u8] = b"SCCP/LC/ETHEREUM/GLOAS/V1";
+
 /// Compiled Ethereum chain profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EthereumChainProfileV1 {
+    network: SccpNetworkV1,
     /// Beacon genesis time (seconds).
     pub genesis_time_s: u64,
     /// Slot duration (seconds).
@@ -97,6 +129,8 @@ pub struct EthereumChainProfileV1 {
     pub genesis_validators_root: [u8; 32],
     /// Altair-through-Fulu activations.
     pub forks: [ForkActivation; 6],
+    /// Gloas activation; a version without it refuses Gloas evidence.
+    pub gloas: Option<ForkActivation>,
     /// Last supported epoch; anything signed or finalized later fails closed.
     pub supported_until_epoch: u64,
     /// EIP-2935 history storage contract.
@@ -109,28 +143,65 @@ pub struct EthereumChainProfileV1 {
 
 /// Ethereum mainnet profile version 1 (active from genesis).
 pub const ETHEREUM_MAINNET: EthereumChainProfileV1 = EthereumChainProfileV1 {
+    network: SccpNetworkV1::EthereumMainnet,
     genesis_time_s: ETHEREUM_MAINNET_GENESIS_TIME_S,
     seconds_per_slot: ETHEREUM_SECONDS_PER_SLOT,
     genesis_validators_root: ETHEREUM_MAINNET_GENESIS_VALIDATORS_ROOT,
     forks: ETHEREUM_MAINNET_FORKS,
+    gloas: None,
     supported_until_epoch: ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH,
     history_storage_address: ETHEREUM_HISTORY_STORAGE_ADDRESS,
     history_storage_code_hash: ETHEREUM_HISTORY_STORAGE_CODE_HASH,
     history_serve_window: ETHEREUM_HISTORY_SERVE_WINDOW,
 };
 
+/// Ethereum mainnet profile version 2. Only the Gloas activation differs from version 1.
+pub const ETHEREUM_MAINNET_V2: EthereumChainProfileV1 = EthereumChainProfileV1 {
+    gloas: Some(ETHEREUM_MAINNET_GLOAS),
+    ..ETHEREUM_MAINNET
+};
+
 /// Ethereum mainnet profile versions compiled into this release, append-only: version `v` is
 /// element `v − 1`.
-pub const ETHEREUM_MAINNET_VERSIONS: &[EthereumChainProfileV1] = &[ETHEREUM_MAINNET];
+pub const ETHEREUM_MAINNET_VERSIONS: &[EthereumChainProfileV1] =
+    &[ETHEREUM_MAINNET, ETHEREUM_MAINNET_V2];
+
+/// Ethereum Sepolia profile version 1.
+pub const ETHEREUM_SEPOLIA: EthereumChainProfileV1 = EthereumChainProfileV1 {
+    network: SccpNetworkV1::EthereumSepolia,
+    genesis_time_s: ETHEREUM_SEPOLIA_GENESIS_TIME_S,
+    seconds_per_slot: ETHEREUM_SECONDS_PER_SLOT,
+    genesis_validators_root: ETHEREUM_SEPOLIA_GENESIS_VALIDATORS_ROOT,
+    forks: ETHEREUM_SEPOLIA_FORKS,
+    gloas: Some(ETHEREUM_SEPOLIA_GLOAS),
+    supported_until_epoch: ETHEREUM_SEPOLIA_SUPPORTED_UNTIL_EPOCH,
+    history_storage_address: ETHEREUM_HISTORY_STORAGE_ADDRESS,
+    history_storage_code_hash: ETHEREUM_HISTORY_STORAGE_CODE_HASH,
+    history_serve_window: ETHEREUM_HISTORY_SERVE_WINDOW,
+};
+
+/// Ethereum Sepolia profile version 2. Only the end differs from version 1.
+pub const ETHEREUM_SEPOLIA_V2: EthereumChainProfileV1 =
+    ETHEREUM_SEPOLIA.with_supported_until_epoch(ETHEREUM_SEPOLIA_V2_SUPPORTED_UNTIL_EPOCH);
+
+/// Ethereum Sepolia profile versions compiled into this release, append-only.
+pub const ETHEREUM_SEPOLIA_VERSIONS: &[EthereumChainProfileV1] =
+    &[ETHEREUM_SEPOLIA, ETHEREUM_SEPOLIA_V2];
 
 impl EthereumChainProfileV1 {
+    /// Ethereum network that this profile binds.
+    #[must_use]
+    pub const fn network(&self) -> SccpNetworkV1 {
+        self.network
+    }
+
     /// The validated fork schedule.
     ///
     /// # Errors
     ///
-    /// Returns the schedule error of a malformed profile (never for [`ETHEREUM_MAINNET`]).
+    /// Returns the schedule error of a malformed profile (never for a compiled version).
     pub fn schedule(&self) -> Result<ForkSchedule, EthereumLightClientError> {
-        ForkSchedule::new(self.genesis_validators_root, self.forks)
+        ForkSchedule::new(self.genesis_validators_root, self.forks, self.gloas)
     }
 
     /// The same profile with another `supported_until` epoch (a later profile version).
@@ -216,10 +287,11 @@ impl EthereumChainProfileV1 {
         }
     }
 
-    /// Canonical fixed-layout bytes committed by the policy hash.
+    /// Canonical fixed-layout bytes committed by the policy hash, followed by the tagged Gloas
+    /// activation when the profile schedules it. The genesis validators root names the network.
     #[must_use]
     pub fn policy_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
+        let mut out = Vec::with_capacity(320);
         out.extend_from_slice(b"SCCP/LC/PROFILE/ETHEREUM/V1");
         out.extend_from_slice(&self.genesis_time_s.to_be_bytes());
         out.extend_from_slice(&self.seconds_per_slot.to_be_bytes());
@@ -241,6 +313,11 @@ impl EthereumChainProfileV1 {
             out.extend_from_slice(&u64::try_from(bound).unwrap_or(u64::MAX).to_be_bytes());
         }
         out.extend_from_slice(&MAX_SOURCE_FUTURE_MS.to_be_bytes());
+        if let Some(gloas) = self.gloas {
+            out.extend_from_slice(ETHEREUM_GLOAS_TAG);
+            out.extend_from_slice(&gloas.epoch().to_be_bytes());
+            out.extend_from_slice(&gloas.version());
+        }
         out
     }
 
@@ -437,8 +514,12 @@ pub const TON_TESTNET_V2: TonChainProfileV1 = TonChainProfileV1 {
     freshness_extension_ms: TON_TESTNET_FRESHNESS_EXTENSION_MS,
     ..TON_TESTNET
 };
+/// TON testnet V3. Only the end differs from V2 (2027-12-31T00:00:00Z).
+pub const TON_TESTNET_V3: TonChainProfileV1 =
+    TON_TESTNET_V2.with_supported_until_ms(1_830_211_200_000);
 /// Compiled TON testnet versions in activation order.
-pub const TON_TESTNET_VERSIONS: &[TonChainProfileV1] = &[TON_TESTNET, TON_TESTNET_V2];
+pub const TON_TESTNET_VERSIONS: &[TonChainProfileV1] =
+    &[TON_TESTNET, TON_TESTNET_V2, TON_TESTNET_V3];
 
 impl TonChainProfileV1 {
     /// TON network whose global ID, zerostate and signing sets this profile binds.
@@ -514,6 +595,145 @@ impl TonChainProfileV1 {
     }
 }
 
+/// Most parent links from a certified Solana block down to an older one.
+pub const SOLANA_MAX_PARENT_LINKS: usize = 32;
+/// Most validators in a Solana set: Solana admits no more vote accounts to an epoch.
+pub const SOLANA_MAX_VALIDATORS: usize = 2_000;
+/// Most signers with an unrecorded key in one Solana certificate. The work of a transaction bounds
+/// them further.
+pub const SOLANA_MAX_EXTRA_SIGNERS: usize = 512;
+
+/// Compiled profile of a Solana cluster (`specs/sccp_solana.md` §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolanaChainProfileV1 {
+    network: SccpNetworkV1,
+    /// Hash of the cluster's genesis configuration.
+    pub genesis_hash: [u8; 32],
+    /// First epoch of regular length. Earlier slots are not supported.
+    pub first_normal_epoch: u64,
+    /// First slot of that epoch.
+    pub first_normal_slot: u64,
+    /// Slots of a regular epoch.
+    pub slots_per_epoch: u64,
+    /// Last supported block time (ms); later blocks fail closed. Proofs rest on Solana's rule that a block
+    /// holds no transaction with an invalid nonce, so this ends before any release that changes
+    /// the rule.
+    pub supported_until_ms: u64,
+}
+
+/// Solana testnet version 1. The schedule is the cluster's `EpochSchedule` sysvar.
+pub const SOLANA_TESTNET: SolanaChainProfileV1 = SolanaChainProfileV1 {
+    network: SccpNetworkV1::SolanaTestnet,
+    genesis_hash: SOLANA_TESTNET_GENESIS_HASH,
+    first_normal_epoch: 14,
+    first_normal_slot: 524_256,
+    slots_per_epoch: 432_000,
+    // 2027-03-30T00:00:00Z
+    supported_until_ms: 1_806_364_800_000,
+};
+
+/// Solana testnet version 2. Like each later version it ends 90 days after its predecessor and
+/// is activated only after the check of `specs/sccp_solana.md` §5.3 (2027-06-28T00:00:00Z).
+pub const SOLANA_TESTNET_V2: SolanaChainProfileV1 =
+    SOLANA_TESTNET.with_supported_until_ms(1_814_140_800_000);
+/// Solana testnet version 3 (2027-09-26T00:00:00Z).
+pub const SOLANA_TESTNET_V3: SolanaChainProfileV1 =
+    SOLANA_TESTNET.with_supported_until_ms(1_821_916_800_000);
+/// Solana testnet version 4 (2027-12-25T00:00:00Z).
+pub const SOLANA_TESTNET_V4: SolanaChainProfileV1 =
+    SOLANA_TESTNET.with_supported_until_ms(1_829_692_800_000);
+
+/// Compiled Solana testnet versions in activation order.
+pub const SOLANA_TESTNET_VERSIONS: &[SolanaChainProfileV1] = &[
+    SOLANA_TESTNET,
+    SOLANA_TESTNET_V2,
+    SOLANA_TESTNET_V3,
+    SOLANA_TESTNET_V4,
+];
+
+impl SolanaChainProfileV1 {
+    /// Solana cluster that this profile binds.
+    #[must_use]
+    pub const fn network(&self) -> SccpNetworkV1 {
+        self.network
+    }
+
+    /// The same profile with another `supported_until` time.
+    #[must_use]
+    pub const fn with_supported_until_ms(mut self, until_ms: u64) -> Self {
+        self.supported_until_ms = until_ms;
+        self
+    }
+
+    /// The same profile with another epoch schedule, for local clusters of tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub const fn with_schedule(
+        mut self,
+        first_normal_epoch: u64,
+        first_normal_slot: u64,
+        slots_per_epoch: u64,
+    ) -> Self {
+        self.first_normal_epoch = first_normal_epoch;
+        self.first_normal_slot = first_normal_slot;
+        self.slots_per_epoch = slots_per_epoch;
+        self
+    }
+
+    /// Epoch of `slot`, or `None` before the first regular epoch.
+    #[must_use]
+    pub const fn epoch_of(&self, slot: u64) -> Option<u64> {
+        let Some(offset) = slot.checked_sub(self.first_normal_slot) else {
+            return None;
+        };
+        let Some(epochs) = offset.checked_div(self.slots_per_epoch) else {
+            return None;
+        };
+        self.first_normal_epoch.checked_add(epochs)
+    }
+
+    /// First slot of `epoch`, or `None` before the first regular epoch.
+    #[must_use]
+    pub fn first_slot(&self, epoch: u64) -> Option<u64> {
+        epoch
+            .checked_sub(self.first_normal_epoch)?
+            .checked_mul(self.slots_per_epoch)?
+            .checked_add(self.first_normal_slot)
+    }
+
+    /// The bytes that [`Self::profile_hash`] commits.
+    #[must_use]
+    pub fn policy_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(b"SCCP/LC/PROFILE/SOLANA/V1");
+        out.extend_from_slice(&self.genesis_hash);
+        for value in [
+            self.first_normal_epoch,
+            self.first_normal_slot,
+            self.slots_per_epoch,
+            self.supported_until_ms,
+        ] {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        for bound in [
+            SOLANA_MAX_PARENT_LINKS,
+            SOLANA_MAX_VALIDATORS,
+            SOLANA_MAX_EXTRA_SIGNERS,
+        ] {
+            out.extend_from_slice(&u64::try_from(bound).unwrap_or(u64::MAX).to_be_bytes());
+        }
+        out.extend_from_slice(&MAX_SOURCE_FUTURE_MS.to_be_bytes());
+        out
+    }
+
+    /// Keccak-256 of [`Self::policy_bytes`]: the hash an `ActivateLightClientProfile` names and
+    /// world state records for this version (§4.13.2).
+    #[must_use]
+    pub fn profile_hash(&self) -> [u8; 32] {
+        keccak256(&[&self.policy_bytes()])
+    }
+}
+
 /// One profile per source chain: the profiles a verifier call runs under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SccpChainProfilesV1 {
@@ -525,8 +745,10 @@ pub struct SccpChainProfilesV1 {
     pub ton: TonChainProfileV1,
     /// TON testnet.
     pub ton_testnet: TonChainProfileV1,
-    /// Solana mainnet, once a version is active.
-    pub solana: Option<SolanaChainProfileV1>,
+    /// Solana testnet.
+    pub solana_testnet: SolanaChainProfileV1,
+    /// Ethereum Sepolia.
+    pub ethereum_sepolia: EthereumChainProfileV1,
 }
 
 /// Version 1 of every network: the profiles active from genesis.
@@ -535,7 +757,8 @@ pub const GENESIS_PROFILES: SccpChainProfilesV1 = SccpChainProfilesV1 {
     bsc: BSC_MAINNET_VERSIONS[0],
     ton: TON_MAINNET_VERSIONS[0],
     ton_testnet: TON_TESTNET_VERSIONS[0],
-    solana: None,
+    solana_testnet: SOLANA_TESTNET_VERSIONS[0],
+    ethereum_sepolia: ETHEREUM_SEPOLIA_VERSIONS[0],
 };
 
 /// The newest compiled version of every network.
@@ -544,10 +767,22 @@ pub const LATEST_PROFILES: SccpChainProfilesV1 = SccpChainProfilesV1 {
     bsc: BSC_MAINNET_VERSIONS[BSC_MAINNET_VERSIONS.len() - 1],
     ton: TON_MAINNET_VERSIONS[TON_MAINNET_VERSIONS.len() - 1],
     ton_testnet: TON_TESTNET_VERSIONS[TON_TESTNET_VERSIONS.len() - 1],
-    solana: Some(SOLANA_MAINNET_VERSIONS[SOLANA_MAINNET_VERSIONS.len() - 1]),
+    solana_testnet: SOLANA_TESTNET_VERSIONS[SOLANA_TESTNET_VERSIONS.len() - 1],
+    ethereum_sepolia: ETHEREUM_SEPOLIA_VERSIONS[ETHEREUM_SEPOLIA_VERSIONS.len() - 1],
 };
 
 impl SccpChainProfilesV1 {
+    /// Resolve the Ethereum verifier profile for a selected SCCP network.
+    #[must_use]
+    pub fn ethereum_for(&self, network: SccpNetworkV1) -> Option<&EthereumChainProfileV1> {
+        let profile = match network {
+            SccpNetworkV1::EthereumMainnet => &self.ethereum,
+            SccpNetworkV1::EthereumSepolia => &self.ethereum_sepolia,
+            _ => return None,
+        };
+        (profile.network() == network).then_some(profile)
+    }
+
     /// Resolve the TON verifier profile for a selected SCCP network.
     #[must_use]
     pub fn ton_for(&self, network: SccpNetworkV1) -> Option<&TonChainProfileV1> {
@@ -557,17 +792,6 @@ impl SccpChainProfilesV1 {
             _ => return None,
         };
         (profile.network() == network).then_some(profile)
-    }
-
-    /// The active Solana profile.
-    ///
-    /// # Errors
-    ///
-    /// [`SccpLcError::UnsupportedNetwork`] while no version is active.
-    pub fn solana(&self) -> Result<&SolanaChainProfileV1, SccpLcError> {
-        self.solana.as_ref().ok_or(SccpLcError::UnsupportedNetwork(
-            SccpNetworkV1::SolanaMainnet,
-        ))
     }
 
     /// Version 1 of every network ([`GENESIS_PROFILES`]).
@@ -590,13 +814,11 @@ impl SccpChainProfilesV1 {
     pub const fn supported_until_ms(&self, network: SccpNetworkV1) -> Option<u64> {
         match network {
             SccpNetworkV1::EthereumMainnet => self.ethereum.supported_until_ms(),
+            SccpNetworkV1::EthereumSepolia => self.ethereum_sepolia.supported_until_ms(),
             SccpNetworkV1::BscMainnet => self.bsc.supported_until_ms.checked_add(1),
             SccpNetworkV1::TonMainnet => self.ton.supported_until_ms.checked_add(1),
             SccpNetworkV1::TonTestnet => self.ton_testnet.supported_until_ms.checked_add(1),
-            SccpNetworkV1::SolanaMainnet => match self.solana {
-                Some(profile) => profile.supported_until_ms.checked_add(1),
-                None => None,
-            },
+            SccpNetworkV1::SolanaTestnet => self.solana_testnet.supported_until_ms.checked_add(1),
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
@@ -604,7 +826,11 @@ impl SccpChainProfilesV1 {
     /// The same profiles with another Ethereum profile.
     #[must_use]
     pub const fn with_ethereum(mut self, ethereum: EthereumChainProfileV1) -> Self {
-        self.ethereum = ethereum;
+        match ethereum.network {
+            SccpNetworkV1::EthereumMainnet => self.ethereum = ethereum,
+            SccpNetworkV1::EthereumSepolia => self.ethereum_sepolia = ethereum,
+            _ => panic!("expected Ethereum profile"),
+        }
         self
     }
 
@@ -612,13 +838,6 @@ impl SccpChainProfilesV1 {
     #[must_use]
     pub const fn with_bsc(mut self, bsc: BscChainProfileV1) -> Self {
         self.bsc = bsc;
-        self
-    }
-
-    /// The same profiles with `solana` active.
-    #[must_use]
-    pub const fn with_solana(mut self, solana: SolanaChainProfileV1) -> Self {
-        self.solana = Some(solana);
         self
     }
 
@@ -630,6 +849,13 @@ impl SccpChainProfilesV1 {
             SccpNetworkV1::TonTestnet => self.ton_testnet = ton,
             _ => panic!("expected TON profile"),
         }
+        self
+    }
+
+    /// The same profiles with another Solana profile.
+    #[must_use]
+    pub const fn with_solana(mut self, solana: SolanaChainProfileV1) -> Self {
+        self.solana_testnet = solana;
         self
     }
 }
@@ -650,17 +876,20 @@ pub struct SccpLcProfileCatalogV1<'a> {
     pub ton: &'a [TonChainProfileV1],
     /// TON testnet versions.
     pub ton_testnet: &'a [TonChainProfileV1],
-    /// Solana mainnet versions.
-    pub solana: &'a [SolanaChainProfileV1],
+    /// Solana testnet versions.
+    pub solana_testnet: &'a [SolanaChainProfileV1],
+    /// Ethereum Sepolia versions.
+    pub ethereum_sepolia: &'a [EthereumChainProfileV1],
 }
 
 /// The profile versions compiled into this release.
 pub const COMPILED_CATALOG: SccpLcProfileCatalogV1<'static> = SccpLcProfileCatalogV1 {
-    solana: SOLANA_MAINNET_VERSIONS,
     ethereum: ETHEREUM_MAINNET_VERSIONS,
     bsc: BSC_MAINNET_VERSIONS,
     ton: TON_MAINNET_VERSIONS,
     ton_testnet: TON_TESTNET_VERSIONS,
+    solana_testnet: SOLANA_TESTNET_VERSIONS,
+    ethereum_sepolia: ETHEREUM_SEPOLIA_VERSIONS,
 };
 
 /// Element `version − 1` of `versions` (`None` for version 0 or an uncompiled version).
@@ -689,7 +918,8 @@ impl SccpLcProfileCatalogV1<'_> {
             SccpNetworkV1::BscMainnet => newest(self.bsc.len()),
             SccpNetworkV1::TonMainnet => newest(self.ton.len()),
             SccpNetworkV1::TonTestnet => newest(self.ton_testnet.len()),
-            SccpNetworkV1::SolanaMainnet => newest(self.solana.len()),
+            SccpNetworkV1::SolanaTestnet => newest(self.solana_testnet.len()),
+            SccpNetworkV1::EthereumSepolia => newest(self.ethereum_sepolia.len()),
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => 0,
         }
     }
@@ -711,15 +941,18 @@ impl SccpLcProfileCatalogV1<'_> {
             SccpNetworkV1::TonTestnet => {
                 at_version(self.ton_testnet, version).map(|profile| profile.profile_hash())
             }
-            SccpNetworkV1::SolanaMainnet => {
-                at_version(self.solana, version).map(|profile| profile.profile_hash())
+            SccpNetworkV1::SolanaTestnet => {
+                at_version(self.solana_testnet, version).map(|profile| profile.profile_hash())
+            }
+            SccpNetworkV1::EthereumSepolia => {
+                at_version(self.ethereum_sepolia, version).map(|profile| profile.profile_hash())
             }
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
 
-    /// Version 1 of every network with its hash, and none for Solana: the active selection of
-    /// a state that records no activation. A catalog without version 1 of a network yields a zero hash, which
+    /// Version 1 of every network with its hash: the active selection of a state that records
+    /// no activation. A catalog without version 1 of a network yields a zero hash, which
     /// [`Self::resolve`] refuses.
     #[must_use]
     pub fn genesis(&self) -> SccpLcActiveProfilesV1 {
@@ -734,7 +967,8 @@ impl SccpLcProfileCatalogV1<'_> {
             bsc: genesis(SccpNetworkV1::BscMainnet),
             ton: genesis(SccpNetworkV1::TonMainnet),
             ton_testnet: genesis(SccpNetworkV1::TonTestnet),
-            solana: None,
+            solana_testnet: genesis(SccpNetworkV1::SolanaTestnet),
+            ethereum_sepolia: genesis(SccpNetworkV1::EthereumSepolia),
         }
     }
 
@@ -809,30 +1043,48 @@ impl SccpLcProfileCatalogV1<'_> {
                 active.ton_testnet,
                 TonChainProfileV1::profile_hash,
             )?,
-            solana: active
-                .solana
-                .map(|profile| {
-                    pick(
-                        self.solana,
-                        SccpNetworkV1::SolanaMainnet,
-                        profile,
-                        SolanaChainProfileV1::profile_hash,
-                    )
-                })
-                .transpose()?,
+            solana_testnet: pick(
+                self.solana_testnet,
+                SccpNetworkV1::SolanaTestnet,
+                active.solana_testnet,
+                SolanaChainProfileV1::profile_hash,
+            )?,
+            ethereum_sepolia: pick(
+                self.ethereum_sepolia,
+                SccpNetworkV1::EthereumSepolia,
+                active.ethereum_sepolia,
+                EthereumChainProfileV1::profile_hash,
+            )?,
         })
     }
 }
 
 /// The external networks that carry a light-client profile, in the order the active-profile
 /// hash commits them.
-pub const SCCP_LC_PROFILE_NETWORKS_V1: [SccpNetworkV1; 5] = [
+pub const SCCP_LC_PROFILE_NETWORKS_V1: [SccpNetworkV1; 6] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
     SccpNetworkV1::TonTestnet,
-    SccpNetworkV1::SolanaMainnet,
+    SccpNetworkV1::SolanaTestnet,
+    SccpNetworkV1::EthereumSepolia,
 ];
+
+/// The networks whose version one belongs to the foundation of every Taira network. A chain
+/// that a later release adds is absent here: a network that was founded before it must keep
+/// its policy hash, its pruning schedule and its block quotas when it runs that release.
+pub const SCCP_LC_BASELINE_NETWORKS_V1: [SccpNetworkV1; 4] = [
+    SccpNetworkV1::EthereumMainnet,
+    SccpNetworkV1::BscMainnet,
+    SccpNetworkV1::TonMainnet,
+    SccpNetworkV1::TonTestnet,
+];
+
+/// Whether version one of `network` belongs to the foundation of every Taira network.
+#[must_use]
+pub fn is_baseline_network(network: SccpNetworkV1) -> bool {
+    SCCP_LC_BASELINE_NETWORKS_V1.contains(&network)
+}
 
 /// One network's active profile: its version and the hash world state recorded for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -854,13 +1106,14 @@ pub struct SccpLcActiveProfilesV1 {
     pub ton: SccpLcProfileRefV1,
     /// TON testnet.
     pub ton_testnet: SccpLcProfileRefV1,
-    /// Solana mainnet, once a version is active.
-    pub solana: Option<SccpLcProfileRefV1>,
+    /// Solana testnet.
+    pub solana_testnet: SccpLcProfileRefV1,
+    /// Ethereum Sepolia.
+    pub ethereum_sepolia: SccpLcProfileRefV1,
 }
 
 impl SccpLcActiveProfilesV1 {
-    /// The active profile of `network` (`None` for Taira, which has none, and for Solana until
-    /// a version is activated).
+    /// The active profile of `network` (`None` for Taira, which has none).
     #[must_use]
     pub const fn get(&self, network: SccpNetworkV1) -> Option<SccpLcProfileRefV1> {
         match network {
@@ -868,7 +1121,8 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::BscMainnet => Some(self.bsc),
             SccpNetworkV1::TonMainnet => Some(self.ton),
             SccpNetworkV1::TonTestnet => Some(self.ton_testnet),
-            SccpNetworkV1::SolanaMainnet => self.solana,
+            SccpNetworkV1::SolanaTestnet => Some(self.solana_testnet),
+            SccpNetworkV1::EthereumSepolia => Some(self.ethereum_sepolia),
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
@@ -881,26 +1135,36 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::BscMainnet => self.bsc = profile,
             SccpNetworkV1::TonMainnet => self.ton = profile,
             SccpNetworkV1::TonTestnet => self.ton_testnet = profile,
-            SccpNetworkV1::SolanaMainnet => self.solana = Some(profile),
+            SccpNetworkV1::SolanaTestnet => self.solana_testnet = profile,
+            SccpNetworkV1::EthereumSepolia => self.ethereum_sepolia = profile,
             SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {}
         }
         self
     }
 
-    /// Keccak-256 commitment to the active version and profile hash of every network, in
-    /// network order: the SCCP light-client input of the confidential feature digest. A network
-    /// without an active profile adds nothing.
+    /// Keccak-256 commitment to the active version and profile hash of every baseline network,
+    /// in network order: the SCCP light-client input of the confidential feature digest.
     ///
     /// It depends only on the selection, so compiling a version that is not active leaves it
-    /// unchanged.
+    /// unchanged. A chain that a later release adds enters with its domain once a network has
+    /// activated another version of it. Its version one is active in every release that
+    /// compiles it, also on networks founded before, so it cannot change their digest. The
+    /// verifier that the signed genesis selects binds the hash of that version instead.
     #[must_use]
     pub fn policy_hash(&self) -> [u8; 32] {
         let mut bytes = Vec::with_capacity(SCCP_LC_PROFILE_NETWORKS_V1.len() * 36);
         for network in SCCP_LC_PROFILE_NETWORKS_V1 {
-            if let Some(profile) = self.get(network) {
-                bytes.extend_from_slice(&profile.version.to_be_bytes());
-                bytes.extend_from_slice(&profile.profile_hash);
+            let Some(profile) = self.get(network) else {
+                continue;
+            };
+            if !is_baseline_network(network) {
+                if profile.version == GENESIS_PROFILE_VERSION {
+                    continue;
+                }
+                bytes.extend_from_slice(&network.domain_id().to_be_bytes());
             }
+            bytes.extend_from_slice(&profile.version.to_be_bytes());
+            bytes.extend_from_slice(&profile.profile_hash);
         }
         keccak256(&[b"SCCP/LC/ACTIVE_PROFILES/V1", &bytes])
     }
@@ -959,7 +1223,7 @@ impl std::error::Error for SccpLcProfileUnavailableV1 {}
 
 #[cfg(test)]
 mod tests {
-    use super::{super::solana::SOLANA_MAINNET, *};
+    use super::*;
     use crate::ethereum_native::EthereumFork;
 
     #[test]
@@ -987,6 +1251,123 @@ mod tests {
         assert_eq!(
             ETHEREUM_MAINNET.history_contract_active_from_ms(),
             Some(1_746_612_311_000)
+        );
+    }
+
+    #[test]
+    fn sepolia_and_gloas_schedules_match_the_consensus_config() {
+        // The epochs, versions and roots are those of two independent beacon servers of each
+        // network, read on 2026-12-31.
+        let sepolia = ETHEREUM_SEPOLIA.schedule().expect("valid Sepolia schedule");
+        assert_eq!(ETHEREUM_SEPOLIA.network(), SccpNetworkV1::EthereumSepolia);
+        assert_eq!(
+            sepolia.genesis_validators_root(),
+            ETHEREUM_SEPOLIA_GENESIS_VALIDATORS_ROOT
+        );
+        // 2026-10-06T13:53:36Z and 2027-01-26T14:40:23Z.
+        for (profile, epoch, before, after, start_ms) in [
+            (
+                ETHEREUM_SEPOLIA,
+                353_024,
+                [0x90, 0, 0, 0x75],
+                [0x90, 0, 0, 0x76],
+                1_791_294_816_000,
+            ),
+            (
+                ETHEREUM_MAINNET_V2,
+                505_600,
+                [6, 0, 0, 0],
+                [7, 0, 0, 0],
+                1_800_974_423_000,
+            ),
+        ] {
+            let schedule = profile.schedule().expect("valid schedule");
+            assert_eq!(profile.slot_start_ms(epoch * 32), Some(start_ms));
+            let (fork, activation) = schedule.fork_at_slot(epoch * 32 - 1).expect("Fulu");
+            assert_eq!((fork, activation.version()), (EthereumFork::Fulu, before));
+            let (fork, activation) = schedule.fork_at_slot(epoch * 32).expect("Gloas");
+            assert_eq!((fork, activation.version()), (EthereumFork::Gloas, after));
+            assert!(profile.supports_slot(epoch * 32));
+            // A sync-committee period starts with the fork, so no committee is taught by an
+            // update that mixes both header layouts.
+            assert_eq!(epoch % 256, 0);
+        }
+        // Version 1 of mainnet claims this time but knows no fork after Fulu.
+        assert_eq!(
+            ETHEREUM_MAINNET
+                .schedule()
+                .expect("version 1")
+                .fork_at_slot(505_600 * 32)
+                .map(|(fork, _)| fork),
+            Ok(EthereumFork::Fulu)
+        );
+        let until = ETHEREUM_SEPOLIA.supported_until_ms().expect("time");
+        assert!(until > 1_814_313_600_000 && until <= 1_814_313_600_000 + 384_000);
+        // Prague activated on Sepolia at 2025-03-05T07:29:36Z.
+        assert_eq!(
+            ETHEREUM_SEPOLIA.history_contract_active_from_ms(),
+            Some(1_741_159_776_000)
+        );
+    }
+
+    #[test]
+    fn ethereum_profile_hashes_are_frozen_and_bind_the_network() {
+        for (profile, length, hash) in [
+            (
+                ETHEREUM_MAINNET,
+                255,
+                [
+                    0xe7, 0xe0, 0x4e, 0xc6, 0x5e, 0x85, 0x12, 0x48, 0x55, 0xe0, 0xc7, 0x50, 0xa6,
+                    0x3d, 0xe3, 0x7a, 0x44, 0x85, 0xbe, 0xcc, 0x8e, 0xc6, 0x98, 0x83, 0x5f, 0x58,
+                    0x9e, 0x6e, 0x61, 0x8b, 0x43, 0x1c,
+                ],
+            ),
+            (
+                ETHEREUM_MAINNET_V2,
+                292,
+                [
+                    0x98, 0xd2, 0x99, 0xef, 0x82, 0x8a, 0xa7, 0xba, 0x9e, 0x3b, 0x42, 0x39, 0x55,
+                    0x9f, 0xeb, 0x7f, 0xda, 0xe2, 0xef, 0xd3, 0x42, 0xa7, 0x27, 0x2f, 0x6d, 0x33,
+                    0x66, 0xb3, 0x10, 0xd3, 0x4e, 0x0f,
+                ],
+            ),
+            (
+                ETHEREUM_SEPOLIA,
+                292,
+                [
+                    0xd0, 0x38, 0x0c, 0x6d, 0x04, 0x7d, 0xb5, 0x08, 0xbb, 0xb8, 0xf1, 0xee, 0x50,
+                    0xfd, 0xde, 0x67, 0x57, 0x04, 0xbb, 0xdb, 0x1d, 0x6d, 0xbe, 0x85, 0xf4, 0x0d,
+                    0x6d, 0x95, 0xae, 0x81, 0x9f, 0x0e,
+                ],
+            ),
+        ] {
+            assert_eq!(profile.policy_bytes().len(), length);
+            assert_eq!(profile.profile_hash(), hash);
+        }
+        assert!(
+            ETHEREUM_MAINNET_V2
+                .policy_bytes()
+                .starts_with(&ETHEREUM_MAINNET.policy_bytes())
+        );
+        let profiles = GENESIS_PROFILES.with_ethereum(ETHEREUM_MAINNET_V2);
+        assert_eq!(profiles.ethereum, ETHEREUM_MAINNET_V2);
+        assert_eq!(profiles.ethereum_sepolia, ETHEREUM_SEPOLIA);
+        for (network, expected) in [
+            (SccpNetworkV1::EthereumMainnet, Some(&ETHEREUM_MAINNET_V2)),
+            (SccpNetworkV1::EthereumSepolia, Some(&ETHEREUM_SEPOLIA)),
+            (SccpNetworkV1::BscMainnet, None),
+        ] {
+            assert_eq!(profiles.ethereum_for(network), expected);
+        }
+        // A profile stored under another network is never used for it.
+        let swapped = SccpChainProfilesV1 {
+            ethereum_sepolia: ETHEREUM_MAINNET,
+            ..GENESIS_PROFILES
+        };
+        assert!(
+            swapped
+                .ethereum_for(SccpNetworkV1::EthereumSepolia)
+                .is_none()
         );
     }
 
@@ -1079,6 +1460,48 @@ mod tests {
     }
 
     #[test]
+    fn solana_epochs_follow_the_schedule_of_the_cluster() {
+        let profile = SOLANA_TESTNET;
+        assert_eq!(profile.network(), SccpNetworkV1::SolanaTestnet);
+        assert_eq!(profile.epoch_of(524_255), None, "a shorter warm-up epoch");
+        assert_eq!(profile.epoch_of(524_256), Some(14));
+        assert_eq!(profile.epoch_of(524_256 + 431_999), Some(14));
+        assert_eq!(profile.epoch_of(524_256 + 432_000), Some(15));
+        // Reported by the cluster on 2026-12-30.
+        assert_eq!(profile.epoch_of(482_639_825), Some(1_130));
+        assert_eq!(profile.first_slot(1_130), Some(482_636_256));
+        assert_eq!(profile.first_slot(13), None);
+        assert_eq!(profile.first_slot(u64::MAX), None);
+        assert_eq!(profile.with_schedule(0, 0, 0).epoch_of(7), None);
+        let other = profile.with_schedule(1, 32, 64);
+        assert_eq!(
+            (other.epoch_of(95), other.first_slot(2)),
+            (Some(1), Some(96))
+        );
+    }
+
+    #[test]
+    fn a_solana_profile_hash_binds_every_field() {
+        let base = SOLANA_TESTNET;
+        assert_eq!(base.profile_hash(), keccak256(&[&base.policy_bytes()]));
+        assert_eq!(base.policy_bytes().len(), 25 + 32 + 8 * 8);
+        let mut other_cluster = base;
+        other_cluster.genesis_hash[0] ^= 1;
+        for mutated in [
+            other_cluster,
+            base.with_schedule(15, 524_256, 432_000),
+            base.with_schedule(14, 524_257, 432_000),
+            base.with_schedule(14, 524_256, 432_001),
+            base.with_supported_until_ms(1),
+        ] {
+            assert_ne!(mutated.profile_hash(), base.profile_hash());
+        }
+        let profiles = GENESIS_PROFILES.with_solana(other_cluster);
+        assert_eq!(profiles.solana_testnet, other_cluster);
+        assert_eq!(profiles.ton_testnet, GENESIS_PROFILES.ton_testnet);
+    }
+
+    #[test]
     fn profile_hash_binds_every_profile_field() {
         let genesis = *SccpChainProfilesV1::genesis();
         assert_eq!(
@@ -1100,10 +1523,17 @@ mod tests {
         );
     }
 
-    /// Ethereum versions of a later release that appends version 2.
-    const EXTENDED_ETHEREUM: [EthereumChainProfileV1; 2] = [
+    /// Ethereum versions of a later release that appends version 3.
+    const EXTENDED_ETHEREUM: [EthereumChainProfileV1; 3] = [
         ETHEREUM_MAINNET,
-        ETHEREUM_MAINNET.with_supported_until_epoch(ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH + 1),
+        ETHEREUM_MAINNET_V2,
+        ETHEREUM_MAINNET_V2.with_supported_until_epoch(ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH + 1),
+    ];
+    /// Sepolia versions of a later release that appends version 3.
+    const EXTENDED_SEPOLIA: [EthereumChainProfileV1; 3] = [
+        ETHEREUM_SEPOLIA,
+        ETHEREUM_SEPOLIA_V2,
+        ETHEREUM_SEPOLIA.with_supported_until_epoch(ETHEREUM_SEPOLIA_V2_SUPPORTED_UNTIL_EPOCH + 1),
     ];
     /// BSC versions of a later release that appends version 2.
     const EXTENDED_BSC: [BscChainProfileV1; 2] = [
@@ -1115,21 +1545,29 @@ mod tests {
         TON_MAINNET,
         TON_MAINNET.with_supported_until_ms(TON_MAINNET_SUPPORTED_UNTIL_MS + 1),
     ];
-    /// Solana versions of a later release that appends version 2.
-    const EXTENDED_SOLANA: [SolanaChainProfileV1; 2] = [
-        SOLANA_MAINNET,
-        SolanaChainProfileV1 {
-            supported_until_ms: SOLANA_MAINNET.supported_until_ms + 1,
-            ..SOLANA_MAINNET
-        },
+    /// Solana versions of a later release that appends version 5.
+    const EXTENDED_SOLANA: [SolanaChainProfileV1; 5] = [
+        SOLANA_TESTNET,
+        SOLANA_TESTNET_V2,
+        SOLANA_TESTNET_V3,
+        SOLANA_TESTNET_V4,
+        SOLANA_TESTNET.with_supported_until_ms(SOLANA_TESTNET_V4.supported_until_ms + 1),
     ];
-    /// A later release: version 2 of every network appended to the compiled versions.
+    /// TON testnet versions of a later release that appends version 4.
+    const EXTENDED_TON_TESTNET: [TonChainProfileV1; 4] = [
+        TON_TESTNET,
+        TON_TESTNET_V2,
+        TON_TESTNET_V3,
+        TON_TESTNET_V3.with_supported_until_ms(TON_TESTNET_V3.supported_until_ms + 1),
+    ];
+    /// A later release: one more version of every network than this release compiles.
     const EXTENDED: SccpLcProfileCatalogV1<'static> = SccpLcProfileCatalogV1 {
         ethereum: &EXTENDED_ETHEREUM,
         bsc: &EXTENDED_BSC,
         ton: &EXTENDED_TON,
-        ton_testnet: TON_TESTNET_VERSIONS,
-        solana: &EXTENDED_SOLANA,
+        ton_testnet: &EXTENDED_TON_TESTNET,
+        solana_testnet: &EXTENDED_SOLANA,
+        ethereum_sepolia: &EXTENDED_SEPOLIA,
     };
 
     #[test]
@@ -1139,10 +1577,18 @@ mod tests {
             genesis.supported_until_ms(SccpNetworkV1::EthereumMainnet),
             ETHEREUM_MAINNET.supported_until_ms()
         );
+        assert_eq!(
+            genesis.supported_until_ms(SccpNetworkV1::EthereumSepolia),
+            ETHEREUM_SEPOLIA.supported_until_ms()
+        );
         for (network, inclusive) in [
             (SccpNetworkV1::BscMainnet, BSC_MAINNET_SUPPORTED_UNTIL_MS),
             (SccpNetworkV1::TonMainnet, TON_MAINNET_SUPPORTED_UNTIL_MS),
             (SccpNetworkV1::TonTestnet, TON_TESTNET.supported_until_ms),
+            (
+                SccpNetworkV1::SolanaTestnet,
+                SOLANA_TESTNET.supported_until_ms,
+            ),
         ] {
             assert_eq!(genesis.supported_until_ms(network), Some(inclusive + 1));
         }
@@ -1165,7 +1611,6 @@ mod tests {
             0x32, 0xca, 0x57, 0x95,
         ];
         assert_eq!(catalog.profile_hash(network, 2), Some(expected));
-        assert_eq!(catalog.profile_hash(network, 3), None);
         assert_eq!(catalog.profile_hash(SccpNetworkV1::TonMainnet, 2), None);
         let v2 = SccpLcProfileRefV1 {
             version: 2,
@@ -1217,6 +1662,100 @@ mod tests {
         assert_eq!(TON_MAINNET.freshness_after_round_ms(3_600), None);
     }
 
+    /// Signed selections name these hashes, so no release edits a version. Each later version
+    /// extends its predecessor and changes nothing else.
+    #[test]
+    fn later_testnet_versions_are_frozen_and_only_extend_the_end() {
+        const DAY_MS: u64 = 86_400_000;
+        let catalog = SccpLcProfileCatalogV1::compiled();
+        for (network, version, hash) in [
+            (
+                SccpNetworkV1::SolanaTestnet,
+                1,
+                [
+                    0x7c, 0x06, 0xf6, 0x78, 0x2a, 0xcc, 0xf1, 0xfc, 0x5b, 0x20, 0x93, 0xb4, 0xe7,
+                    0x26, 0xd5, 0x03, 0xae, 0x7c, 0x4b, 0x2f, 0xf9, 0x55, 0x5e, 0x33, 0x96, 0xd2,
+                    0x27, 0x44, 0x2f, 0x0d, 0x18, 0xfb,
+                ],
+            ),
+            (
+                SccpNetworkV1::SolanaTestnet,
+                2,
+                [
+                    0xa9, 0xb3, 0x8c, 0x79, 0x09, 0x78, 0x55, 0x6e, 0xa3, 0x6f, 0x5a, 0x3e, 0x30,
+                    0x75, 0xfc, 0x41, 0x6e, 0x4a, 0xe1, 0xf2, 0xa9, 0x0f, 0x0b, 0x50, 0x84, 0xc5,
+                    0xd2, 0xe8, 0xc1, 0x4e, 0x56, 0x8a,
+                ],
+            ),
+            (
+                SccpNetworkV1::SolanaTestnet,
+                3,
+                [
+                    0x40, 0x35, 0x30, 0xe9, 0x5a, 0x92, 0x45, 0x42, 0xdd, 0xd9, 0xc1, 0x19, 0xd8,
+                    0xb5, 0xd3, 0x43, 0xd9, 0x46, 0xa0, 0xe9, 0x1e, 0xc4, 0xc2, 0xf1, 0x97, 0x6f,
+                    0x82, 0x47, 0x21, 0xc5, 0x9f, 0x72,
+                ],
+            ),
+            (
+                SccpNetworkV1::SolanaTestnet,
+                4,
+                [
+                    0xce, 0x3f, 0x26, 0xce, 0xa9, 0x59, 0xa8, 0x83, 0xfa, 0x60, 0x8c, 0xda, 0x1e,
+                    0x72, 0x59, 0xe4, 0x72, 0xaa, 0xac, 0x4e, 0x75, 0x72, 0x1a, 0x14, 0x85, 0xa0,
+                    0x78, 0x38, 0xa3, 0x26, 0x50, 0xfe,
+                ],
+            ),
+            (
+                SccpNetworkV1::TonTestnet,
+                3,
+                [
+                    0x09, 0xa4, 0xcb, 0xea, 0x24, 0xee, 0xb2, 0xe0, 0x79, 0x26, 0x77, 0xbd, 0xa2,
+                    0x80, 0xd1, 0xca, 0x03, 0x7b, 0x6b, 0xe7, 0x52, 0xe2, 0x92, 0xc0, 0x80, 0x11,
+                    0xe3, 0x09, 0xc4, 0x3c, 0x4a, 0x40,
+                ],
+            ),
+            (
+                SccpNetworkV1::EthereumSepolia,
+                2,
+                [
+                    0xa5, 0x78, 0x0d, 0x7f, 0x7b, 0x80, 0x7a, 0xd8, 0x01, 0x67, 0xd2, 0x67, 0x71,
+                    0xac, 0xc9, 0xc9, 0x03, 0x08, 0x32, 0x05, 0xd0, 0x29, 0x4f, 0xa7, 0xa4, 0x89,
+                    0x9e, 0x32, 0xb9, 0x0f, 0xd4, 0xf0,
+                ],
+            ),
+        ] {
+            assert_eq!(
+                catalog.profile_hash(network, version),
+                Some(hash),
+                "{network:?} version {version}"
+            );
+        }
+
+        // 2027-03-30, 2027-06-28, 2027-09-26 and 2027-12-25.
+        for (index, version) in SOLANA_TESTNET_VERSIONS.iter().enumerate() {
+            let end = 1_806_364_800_000 + 90 * DAY_MS * u64::try_from(index).unwrap();
+            assert_eq!(*version, SOLANA_TESTNET.with_supported_until_ms(end));
+        }
+        let last_midnight = 1_830_211_200_000;
+        assert_eq!(
+            TON_TESTNET_V3,
+            TonChainProfileV1 {
+                supported_until_ms: last_midnight,
+                ..TON_TESTNET_V2
+            }
+        );
+        assert_eq!(
+            ETHEREUM_SEPOLIA_V2,
+            EthereumChainProfileV1 {
+                supported_until_epoch: 454_368,
+                ..ETHEREUM_SEPOLIA
+            }
+        );
+        // The last supported epoch contains 2027-12-31T00:00:00Z.
+        let until = ETHEREUM_SEPOLIA_V2.supported_until_ms().expect("time");
+        assert!(until > last_midnight && until <= last_midnight + 384_000);
+    }
+
     #[test]
     fn versions_are_append_only_and_numbered_from_one() {
         let compiled = SccpLcProfileCatalogV1::compiled();
@@ -1235,8 +1774,10 @@ mod tests {
         );
         assert_eq!(
             GENESIS_PROFILES
-                .with_ton(TON_TESTNET_V2)
-                .with_solana(SOLANA_MAINNET),
+                .with_ton(TON_TESTNET_V3)
+                .with_ethereum(ETHEREUM_MAINNET_V2)
+                .with_ethereum(ETHEREUM_SEPOLIA_V2)
+                .with_solana(SOLANA_TESTNET_V4),
             LATEST_PROFILES
         );
         assert_eq!(*SccpChainProfilesV1::latest(), LATEST_PROFILES);
@@ -1244,12 +1785,15 @@ mod tests {
 
         let extended = EXTENDED;
         for network in SCCP_LC_PROFILE_NETWORKS_V1 {
-            assert_eq!(extended.latest_version(network), 2);
-            assert_eq!(
-                extended.profile_hash(network, 1),
-                compiled.profile_hash(network, 1),
-                "appending a version never changes an earlier one"
-            );
+            let latest = compiled.latest_version(network);
+            assert_eq!(extended.latest_version(network), latest + 1);
+            for version in 1..=latest {
+                assert_eq!(
+                    extended.profile_hash(network, version),
+                    compiled.profile_hash(network, version),
+                    "appending a version never changes an earlier one"
+                );
+            }
         }
     }
 
@@ -1262,83 +1806,97 @@ mod tests {
             extended.genesis().policy_hash(),
             compiled.genesis().policy_hash()
         );
-        let v2 = SccpLcProfileRefV1 {
-            version: 2,
-            profile_hash: EXTENDED_ETHEREUM[1].profile_hash(),
+        let v3 = SccpLcProfileRefV1 {
+            version: 3,
+            profile_hash: EXTENDED_ETHEREUM[2].profile_hash(),
         };
-        let activated = extended.genesis().with(SccpNetworkV1::EthereumMainnet, v2);
+        let activated = extended.genesis().with(SccpNetworkV1::EthereumMainnet, v3);
         assert_ne!(activated.policy_hash(), extended.genesis().policy_hash());
-        assert_eq!(activated.get(SccpNetworkV1::EthereumMainnet), Some(v2));
+        assert_eq!(activated.get(SccpNetworkV1::EthereumMainnet), Some(v3));
         assert_eq!(activated.get(SccpNetworkV1::SoraTaira), None);
         assert_eq!(
-            activated.with(SccpNetworkV1::SoraTaira, v2),
+            activated.with(SccpNetworkV1::SoraTaira, v3),
             activated,
             "Taira has no profile"
         );
-        let resolved = extended.resolve(&activated).expect("version 2 is compiled");
-        assert_eq!(resolved.ethereum, EXTENDED_ETHEREUM[1]);
+        let resolved = extended.resolve(&activated).expect("version 3 is compiled");
+        assert_eq!(resolved.ethereum, EXTENDED_ETHEREUM[2]);
         assert_eq!(resolved.bsc, BSC_MAINNET);
         // The hash binds the version number as well as the content.
         let renumbered = activated.with(
             SccpNetworkV1::EthereumMainnet,
-            SccpLcProfileRefV1 { version: 3, ..v2 },
+            SccpLcProfileRefV1 { version: 4, ..v3 },
         );
         assert_ne!(renumbered.policy_hash(), activated.policy_hash());
     }
 
+    /// The digest of a network founded before the later chains existed. Every block commits to it.
     #[test]
-    fn solana_changes_nothing_until_its_first_version_is_activated() {
-        let network = SccpNetworkV1::SolanaMainnet;
-        let compiled = SccpLcProfileCatalogV1::compiled();
-        let genesis = compiled.genesis();
-        assert_eq!(genesis.get(network), None);
+    fn a_later_chain_leaves_the_policy_hash_of_older_networks_unchanged() {
         assert_eq!(
-            GENESIS_PROFILES.solana(),
-            Err(SccpLcError::UnsupportedNetwork(network))
+            SCCP_LC_PROFILE_NETWORKS_V1[..SCCP_LC_BASELINE_NETWORKS_V1.len()],
+            SCCP_LC_BASELINE_NETWORKS_V1
         );
-        assert_eq!(GENESIS_PROFILES.supported_until_ms(network), None);
-        // The digest covers the other networks alone, as it did before Solana existed.
+        let genesis = SccpLcProfileCatalogV1::compiled().genesis();
         let mut bytes = Vec::new();
-        for profile in [
-            genesis.ethereum,
-            genesis.bsc,
-            genesis.ton,
-            genesis.ton_testnet,
-        ] {
-            bytes.extend_from_slice(&profile.version.to_be_bytes());
+        for network in SCCP_LC_BASELINE_NETWORKS_V1 {
+            assert!(is_baseline_network(network));
+            let profile = genesis.get(network).expect("baseline profile");
+            bytes.extend_from_slice(&1_u32.to_be_bytes());
             bytes.extend_from_slice(&profile.profile_hash);
         }
-        let before = keccak256(&[b"SCCP/LC/ACTIVE_PROFILES/V1", &bytes]);
-        assert_eq!(genesis.policy_hash(), before);
-        let first = SccpLcProfileRefV1 {
-            version: 1,
-            profile_hash: SOLANA_MAINNET.profile_hash(),
-        };
-        let active = genesis.with(network, first);
-        assert_ne!(active.policy_hash(), before);
-        let profiles = compiled.resolve(&active).expect("version 1 is compiled");
-        assert_eq!(profiles.solana(), Ok(&SOLANA_MAINNET));
+        let older = keccak256(&[b"SCCP/LC/ACTIVE_PROFILES/V1", &bytes]);
+        assert_eq!(genesis.policy_hash(), older);
+
+        let mut digests = vec![older];
+        for later in &SCCP_LC_PROFILE_NETWORKS_V1[SCCP_LC_BASELINE_NETWORKS_V1.len()..] {
+            assert!(!is_baseline_network(*later));
+            let first = genesis.get(*later).expect("compiled profile");
+            let other = SccpLcProfileRefV1 {
+                profile_hash: [7; 32],
+                ..first
+            };
+            assert_eq!(genesis.with(*later, other).policy_hash(), older);
+            // An activation is a decision of the network itself, so its digest names it.
+            for activated in [first, other] {
+                digests.push(
+                    genesis
+                        .with(
+                            *later,
+                            SccpLcProfileRefV1 {
+                                version: 2,
+                                ..activated
+                            },
+                        )
+                        .policy_hash(),
+                );
+            }
+        }
+        let count = digests.len();
         assert_eq!(
-            profiles.supported_until_ms(network),
-            Some(SOLANA_MAINNET.supported_until_ms + 1)
+            count, 5,
+            "Solana testnet and Ethereum Sepolia are later chains"
         );
+        digests.sort_unstable();
+        digests.dedup();
+        assert_eq!(digests.len(), count, "every digest names its network");
     }
 
     #[test]
     fn resolution_fails_closed_on_an_uncompiled_or_different_version() {
         let compiled = SccpLcProfileCatalogV1::compiled();
-        let v2 = SccpLcProfileRefV1 {
-            version: 2,
-            profile_hash: EXTENDED_ETHEREUM[1].profile_hash(),
+        let v3 = SccpLcProfileRefV1 {
+            version: 3,
+            profile_hash: EXTENDED_ETHEREUM[2].profile_hash(),
         };
-        let activated = compiled.genesis().with(SccpNetworkV1::EthereumMainnet, v2);
+        let activated = compiled.genesis().with(SccpNetworkV1::EthereumMainnet, v3);
         let missing = SccpLcProfileUnavailableV1::NotCompiled {
             network: SccpNetworkV1::EthereumMainnet,
-            version: 2,
+            version: 3,
         };
         assert_eq!(compiled.resolve(&activated), Err(missing));
         assert_eq!(
-            compiled.check(SccpNetworkV1::EthereumMainnet, v2),
+            compiled.check(SccpNetworkV1::EthereumMainnet, v3),
             Err(missing)
         );
         assert!(missing.to_string().contains("ethereum-mainnet"));

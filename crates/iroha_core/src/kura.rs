@@ -346,6 +346,8 @@ pub struct Kura {
     /// Authenticated native identities of checkpoint heights for off-chain
     /// history reads; node-local and never consensus authority.
     history_checkpoints: history_checkpoints::HistoryCheckpoints,
+    outbound_certificates:
+        std::sync::OnceLock<Arc<crate::sumeragi::finality::outbound::OutboundStoreV1>>,
     /// Retained current-attestation authority over this store's frames; empty
     /// and detached until its node-local producer attaches.
     retained_attestation: crate::sumeragi::finality::RetainedAttestation,
@@ -549,6 +551,19 @@ impl Kura {
     /// Node-local checkpoints that let off-chain history reads start below the tip.
     pub(crate) fn history_checkpoints(&self) -> &history_checkpoints::HistoryCheckpoints {
         &self.history_checkpoints
+    }
+    /// Outbound SCCP certificates of this node's final blocks, once their worker runs.
+    pub(crate) fn outbound_certificates(
+        &self,
+    ) -> Option<&crate::sumeragi::finality::outbound::OutboundStoreV1> {
+        self.outbound_certificates.get().map(AsRef::as_ref)
+    }
+    /// Show readers the certificates that the worker keeps. Only its first call counts.
+    pub(crate) fn attach_outbound_certificates(
+        &self,
+        store: Arc<crate::sumeragi::finality::outbound::OutboundStoreV1>,
+    ) {
+        let _ = self.outbound_certificates.set(store);
     }
     /// Retained authority current attestations may rely on while its producer runs.
     pub(crate) fn retained_attestation(&self) -> &crate::sumeragi::finality::RetainedAttestation {
@@ -1731,6 +1746,7 @@ impl Kura {
             history_checkpoints: history_checkpoints::HistoryCheckpoints::new(
                 config.history_checkpoint_cache_capacity.get(),
             ),
+            outbound_certificates: std::sync::OnceLock::new(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
             block_notify_rx: Mutex::new(Some(block_notify_rx)),
@@ -1968,6 +1984,7 @@ impl Kura {
             parent_frames: Default::default(),
             early_bodies: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::default(),
+            outbound_certificates: std::sync::OnceLock::new(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
             block_notify_rx: Mutex::new(Some(block_notify_rx)),
@@ -2897,18 +2914,33 @@ impl Kura {
         let canonical_directory = if relative.as_os_str().is_empty() {
             canonical_root
         } else {
-            let canonical_directory = std::fs::canonicalize(expected_directory)
-                .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
-            if canonical_directory != canonical_root.join(relative) {
-                return Err(Error::IO(
+            // The directory itself was checked above. If every ancestor below the root is a direct
+            // directory too, the path below the resolved root is already canonical.
+            let indirect = || {
+                Error::IO(
                     std::io::Error::new(
                         ErrorKind::InvalidData,
                         "sidecar directory contains a symlink or escapes the Kura root",
                     ),
                     expected_directory.to_path_buf(),
-                ));
+                )
+            };
+            let mut ancestor = store_root.to_path_buf();
+            let mut names = relative.components().peekable();
+            while let Some(name) = names.next() {
+                if !matches!(name, std::path::Component::Normal(_)) {
+                    return Err(indirect());
+                }
+                ancestor.push(name);
+                if names.peek().is_some() {
+                    let metadata = secure_file_metadata::from_path(&ancestor)
+                        .map_err(|error| Error::IO(error, ancestor.clone()))?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(indirect());
+                    }
+                }
             }
-            canonical_directory
+            canonical_root.join(relative)
         };
         let after = secure_file_metadata::from_path(expected_directory)
             .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
@@ -2996,9 +3028,23 @@ impl Kura {
                 path.to_path_buf(),
             ));
         }
-        let canonical_path =
-            std::fs::canonicalize(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        if canonical_path.parent() != Some(canonical_directory) {
+        // The entry is no link, so it is inside the canonical directory exactly if the parent it was
+        // found through is still that directory.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "sidecar path is not an immediate child of its expected directory",
+                ),
+                path.to_path_buf(),
+            ));
+        };
+        let parent = secure_file_metadata::from_path(parent)
+            .map_err(|err| Error::IO(err, path.to_path_buf()))?;
+        if parent.file_type().is_symlink()
+            || !parent.is_dir()
+            || !Self::sidecar_directory_binding_unchanged(directory_metadata, &parent)
+        {
             return Err(Error::IO(
                 std::io::Error::new(
                     ErrorKind::InvalidData,
@@ -3008,7 +3054,7 @@ impl Kura {
             ));
         }
         Ok(Some(StableSidecarMetadata {
-            canonical_path,
+            canonical_path: canonical_directory.join(name),
             file: metadata,
             directory: directory_metadata.clone(),
         }))
@@ -10066,6 +10112,17 @@ impl BlockStore {
                         temporary_path,
                     ));
                 }
+                // As for a fresh temporary: neither its bytes nor the block files it names may
+                // follow the rename. A barrier may never reach the device for a file that has
+                // nothing left to write, so this is a durable sync.
+                #[cfg(test)]
+                COMMIT_MARKER_STAGE_SYNCS.with(|count| count.set(count.get() + 1));
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(cfg!(windows))
+                    .open(&temporary_path)
+                    .and_then(|staged| staged.sync_all())
+                    .map_err(|error| Error::IO(error, temporary_path.clone()))?;
                 None
             }
             Err(error) => return Err(Error::IO(error, temporary_path)),
@@ -10546,9 +10603,8 @@ impl BlockStore {
         self.fsync.clear();
         Ok(())
     }
-    /// Sync the journals, the index last, so that the commit marker only advances after
-    /// data, hashes and index. A pending marker makes them durable with its own final sync;
-    /// without one they sync by themselves.
+    /// Sync all three journals before the commit marker, whose staged file orders them before
+    /// its name and whose final sync makes them durable; without a marker they sync by themselves.
     fn sync_journals(&mut self) -> Result<()> {
         self.sync_target(FsyncTarget::Data, Self::ensure_data_file)?;
         self.sync_target(FsyncTarget::Hashes, Self::ensure_hashes_file)?;

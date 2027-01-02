@@ -285,7 +285,7 @@ mod tests {
                 .enumerate()
                 .skip(schedule.offer_tps)
                 .map(|(i, row)| match row {
-                    Outcome::Applied(time) => *time - schedule.arrival(i),
+                    Outcome::Applied(time) => time.checked_sub(schedule.arrival(i)).unwrap(),
                     Outcome::Missing | Outcome::Rejected => Duration::MAX,
                 })
                 .collect();

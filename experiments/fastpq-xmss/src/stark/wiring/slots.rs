@@ -15,12 +15,12 @@ use primitives::{
 #[cfg(feature = "prover")]
 use rayon::prelude::*;
 
-use super::{Circuit, F, LOCAL, Layout, STRIDE, decode, domains, encode, offset};
+use super::{Circuit, F, LOCAL, Layout, STRIDE, decode, encode, offset};
 #[cfg(feature = "prover")]
 use super::{DEPTH, State, byte_dot, circuit::BITS};
 
 /// Balance the dimensions on small traces. At most 512 columns keep the
-/// expanded bit matrices bounded. Every domain spans whole columns.
+/// expanded bit matrices bounded. The physical prefix spans whole columns.
 fn column_log(log_n: usize) -> usize {
     (log_n / 2).min(STRIDE.ilog2() as usize)
 }
@@ -34,28 +34,42 @@ fn subset(weights: &[F]) -> [F; 256] {
     table
 }
 
-/// Evaluate every slot bit at the vote point. Eight votes at a time are
+/// Add the common state of a group of padding rows with their total weight.
+#[cfg(feature = "prover")]
+fn add_padding(dst: &mut [F], padding: &State, weight: F) {
+    for (lane, &word) in padding.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            dst[64 * lane + bits.trailing_zeros() as usize] += weight;
+            bits &= bits - 1;
+        }
+    }
+}
+
+/// Evaluate every slot bit at the low point. Eight rows at a time are
 /// transposed, then a subset lookup accumulates their field weights. This
 /// uses the pinned SIMD kernels where available and a portable fallback.
 #[cfg(feature = "prover")]
 fn at_blocks(states: &[State], eq: &[F], padding: State, columns: usize) -> Vec<F> {
     let count = eq.len();
-    // Only committed columns have a Keccak image. The omitted suffix
-    // projects to zero for both X and Y, including at non-Boolean points.
     debug_assert!(states.len() <= count * columns && states.len().is_multiple_of(count));
-    let tables: Vec<_> = eq[..count].chunks(8).map(subset).collect();
+    let tables: Vec<_> = eq.chunks(8).map(subset).collect();
+    let total = eq.iter().copied().sum();
     let mut out = vec![F::ZERO; columns * BITS];
-    out[..states.len() / count * BITS]
-        .par_chunks_exact_mut(BITS)
+    out.par_chunks_exact_mut(BITS)
         .enumerate()
         .for_each(|(slot, dst)| {
+            // Omitted columns have zero selectors but still participate in
+            // the high-coordinate folds as X = 0 and Y = Keccak(0).
+            let Some(column) = states.get(slot * count..(slot + 1) * count) else {
+                add_padding(dst, &padding, total);
+                return;
+            };
             let mut skipped = F::ZERO;
             for (group, table) in tables.iter().enumerate() {
                 let first = group * 8;
                 let votes = (count - first).min(8);
-                // The last physical domain can contain complete padding groups.
-                // Accumulate their common state once, including Keccak(0).
-                if (0..votes).all(|v| states[slot * count + first + v] == padding) {
+                if (0..votes).all(|v| column[first + v] == padding) {
                     skipped += table[(1 << votes) - 1];
                     continue;
                 }
@@ -68,7 +82,7 @@ fn at_blocks(states: &[State], eq: &[F], padding: State, columns: usize) -> Vec<
                         .take(votes)
                         .enumerate()
                     {
-                        *word = states[slot * count + first + v][lane].to_le_bytes();
+                        *word = column[first + v][lane].to_le_bytes();
                     }
                     if bytes == [0; 64] {
                         continue;
@@ -81,12 +95,7 @@ fn at_blocks(states: &[State], eq: &[F], padding: State, columns: usize) -> Vec<
                 }
             }
             if skipped != F::ZERO {
-                for (lane, mut word) in padding.into_iter().enumerate() {
-                    while word != 0 {
-                        dst[64 * lane + word.trailing_zeros() as usize] += skipped;
-                        word &= word - 1;
-                    }
-                }
+                add_padding(dst, &padding, skipped);
             }
         });
     out
@@ -98,7 +107,7 @@ fn dot(a: &[F], b: &[F]) -> F {
 
 /// Each round pairs consecutive groups of `stride` elements. Within
 /// columns the groups are two halves. Across columns they are adjacent
-/// 1,600-bit rows, so a domain collapses before it mixes with its neighbor.
+/// 1,600-bit rows.
 #[cfg(feature = "prover")]
 fn coefficients(weights: &[F], bits: &[F], stride: usize) -> [F; 2] {
     let mut g = [F::ZERO; 2];
@@ -191,7 +200,7 @@ pub(super) fn prove(
     votes: Vec<F>,
     mix: &[F],
     states: [&[State]; 2],
-) -> Vec<OutputClaim> {
+) -> OutputClaim {
     let local = circuit.weights(mix, None);
     let mut pieces = fragments(layout, &votes, &local, states);
     let mut instance = Vec::with_capacity(layout.log_n());
@@ -234,23 +243,8 @@ pub(super) fn prove(
         weights
     });
     drop(pieces);
-    // Save only two weighted state vectors per domain. After binding
-    // log2(size) low coordinates, its states have reduced to one row.
-    let mut reduced = vec![[Vec::new(), Vec::new()]; layout.domains.len()];
-    for round in 0..=high {
-        let mut start = 0;
-        for (saved, &size) in reduced.iter_mut().zip(&layout.domains) {
-            if size == 1 << instance.len() {
-                let index = (start / size) * BITS;
-                for side in 0..2 {
-                    saved[side].extend_from_slice(&bits[side][index..index + BITS]);
-                }
-            }
-            start += size;
-        }
-        if round == high {
-            break;
-        }
+    // Bind all column coordinates, including those selecting virtual padding.
+    for _ in 0..high {
         let a = coefficients(&weights[0], &bits[0], BITS);
         let b = coefficients(&weights[1], &bits[1], BITS);
         ps.add_scalars(&[a[0] + b[0], a[1] + b[1]]);
@@ -260,25 +254,22 @@ pub(super) fn prove(
             bind(v, r, BITS);
         }
     }
-    let [wx, wy] = weights;
-    let mut claims = Vec::with_capacity(layout.domains.len());
-    for (&size, [x, y]) in layout.domains.iter().zip(reduced) {
-        let shape = Shape::new(size, DEPTH);
-        debug_assert_eq!(x.len(), BITS);
-        debug_assert_eq!(y.len(), BITS);
-        let input = dot(&wx, &x);
-        let value = dot(&wy, &y);
-        ps.add_scalars(&[input, value]);
-        let mut block_weights = wx.clone();
-        block_weights.resize(64 << shape.slot_log(), F::ZERO);
-        claims.push(OutputClaim {
-            instance: instance[..shape.n_log()].to_vec(),
-            weights: wy.clone(),
-            value,
-            block_weights,
-        });
+    let shape = Shape::new(1 << layout.log_n(), DEPTH);
+    let [mut block_weights, weights] = weights;
+    let [x, y] = bits;
+    debug_assert_eq!(instance.len(), shape.n_log());
+    debug_assert_eq!(x.len(), BITS);
+    debug_assert_eq!(y.len(), BITS);
+    let input = dot(&block_weights, &x);
+    let value = dot(&weights, &y);
+    ps.add_scalars(&[input, value]);
+    block_weights.resize(64 << shape.slot_log(), F::ZERO);
+    OutputClaim {
+        instance,
+        weights,
+        value,
+        block_weights,
     }
-    claims
 }
 
 pub(super) fn verify(
@@ -288,7 +279,7 @@ pub(super) fn verify(
     votes: Vec<F>,
     projections: &[F],
     mix: &[F],
-) -> Result<Vec<WiringClaims>, VerifierError> {
+) -> Result<WiringClaims, VerifierError> {
     let log_n = layout.log_n();
     let mut claim = dot(projections, mix);
     let mut instance = Vec::with_capacity(log_n);
@@ -310,74 +301,71 @@ pub(super) fn verify(
         offset::weight(&votes, &instance, run.start, run.len())
     });
     let [wx, wy] = circuit.weights(mix, Some(&local));
-    // The global multilinear evaluation is the sum of the two local
-    // evaluations times their high-bit selectors. Bind all local claims
-    // before either Keccak reduction draws its first challenge.
-    let mut claims = Vec::with_capacity(layout.domains.len());
-    let mut start = 0;
-    for &size in &layout.domains {
-        let log = size.ilog2() as usize;
-        let input = tr.next_scalar()?;
-        let output = tr.next_scalar()?;
-        claim += domains::selector(&instance, start, log) * (decode(input) + decode(output));
-        claims.push((
-            instance[..log].iter().copied().map(encode).collect(),
-            wx.iter().copied().map(encode).collect(),
-            input,
-            wy.iter().copied().map(encode).collect(),
-            output,
-        ));
-        start += size;
-    }
-    if claim != F::ZERO {
+    let input = tr.next_scalar()?;
+    let output = tr.next_scalar()?;
+    if claim != decode(input) + decode(output) {
         return Err(VerifierError::KeccakOpening);
     }
-    Ok(claims)
+    Ok((
+        instance.into_iter().map(encode).collect(),
+        wx.into_iter().map(encode).collect(),
+        input,
+        wy.into_iter().map(encode).collect(),
+        output,
+    ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prover"))]
 mod tests {
     use super::*;
 
     #[test]
-    fn split_columns_fold_into_independent_domain_evaluations() {
-        for written in [1024usize, 2961, 39500] {
-            let sizes = domains::plan(written);
-            let n = written.next_power_of_two();
-            let log = n.ilog2() as usize;
-            let point: Vec<_> = (0..log).map(|i| F::new(i as u64 + 2, 4, 9)).collect();
+    fn omitted_columns_match_a_full_keccak_trace_at_non_boolean_points() {
+        use primitives::hash::keccak_f;
+
+        let mut image = [0; 25];
+        keccak_f(&mut image);
+        assert_ne!(image, [0; 25]);
+        // Stop before, at, and after a column boundary, then cover both
+        // an entire virtual trace and a larger prefix with an omitted tail.
+        for (log, written, physical) in [
+            (10, 735, 736),
+            (10, 736, 736),
+            (10, 737, 768),
+            (10, 1024, 1024),
+            (12, 2961, 3072),
+        ] {
             let low = log - column_log(log);
-            let mut padding = [0; 25];
-            primitives::hash::keccak_f(&mut padding);
-            let mut states = vec![padding; sizes.iter().sum()];
-            for (i, state) in states[..written].iter_mut().enumerate() {
-                state[0] = (i as u64).wrapping_mul(37);
+            let columns = 1 << column_log(log);
+            let point: Vec<_> = (0..log)
+                .map(|i| F::new(i as u64 + 2, written as u64, 9))
+                .collect();
+            let eq = eq_table_serial(&point[..low]);
+            let full = eq_table_serial(&point);
+            let mut x = vec![[0; 25]; full.len()];
+            for (i, state) in x[..written].iter_mut().enumerate() {
+                state[0] = (i as u64 + 1) * 37;
+                state[24] = (i as u64) << 63;
             }
-            let mut bits = at_blocks(&states, &eq_table_serial(&point[..low]), padding, n >> low);
-            let mut expected = F::ZERO;
-            let mut start = 0;
-            let bit = 5;
-            for size in sizes {
-                let k = size.ilog2() as usize;
-                let weights = eq_table_serial(&point[..k]);
-                let local: F = weights
-                    .iter()
-                    .zip(&states[start..start + size])
-                    .filter(|(_, state)| state[0] >> bit & 1 == 1)
-                    .map(|(&w, _)| w)
-                    .sum();
-                let mut copy = bits.clone();
-                for &r in &point[low..k] {
-                    bind(&mut copy, r, BITS);
+            let mut y = x.clone();
+            y.iter_mut().for_each(keccak_f);
+            for (trace, padding) in [(&x, [0; 25]), (&y, image)] {
+                let mut bits = at_blocks(&trace[..physical], &eq, padding, columns);
+                assert_eq!(bits, at_blocks(trace, &eq, padding, columns));
+                for &r in &point[low..] {
+                    bind(&mut bits, r, BITS);
                 }
-                assert_eq!(copy[(start >> k) * BITS + bit], local);
-                expected += domains::selector(&point, start, k) * local;
-                start += size;
+                assert_eq!(bits.len(), BITS);
+                for bit in [0, image[0].trailing_zeros() as usize, 127, BITS - 1] {
+                    let expected: F = full
+                        .iter()
+                        .zip(trace)
+                        .filter(|(_, state)| state[bit / 64] >> (bit % 64) & 1 == 1)
+                        .map(|(&w, _)| w)
+                        .sum();
+                    assert_eq!(bits[bit], expected, "written {written}, bit {bit}");
+                }
             }
-            for &r in &point[low..] {
-                bind(&mut bits, r, BITS);
-            }
-            assert_eq!(bits[bit], expected);
         }
     }
 
@@ -396,9 +384,11 @@ mod tests {
         let width = n >> column_log(layout.log_n());
         let votes: Vec<_> = (2..6).map(|i| F::new(i, 1, 3)).collect();
         let ranks = eq_table_serial(&votes);
-        let mut x = vec![[0; 25]; n];
+        let physical = layout.written().next_multiple_of(width);
+        assert!(physical < n);
+        let mut x = vec![[0; 25]; physical];
         let mut y = x.clone();
-        for i in 0..n {
+        for i in 0..physical {
             x[i][0] = (i & 1) as u64;
             y[i][24] = (((i >> 1) & 1) as u64) << 63;
         }
@@ -445,15 +435,16 @@ mod tests {
             let eq = (1..=count)
                 .map(|i| F::new(i as u64, 3, 5))
                 .collect::<Vec<_>>();
-            let mut states = vec![padding; count * STRIDE];
+            let mut states = vec![padding; count * 8];
             states[3 * count + 1][19] ^= 0x101;
             states[7 * count + 1] = [0; 25];
             let bits = at_blocks(&states, &eq, padding, STRIDE);
-            for row in [0, 3, 7] {
+            for row in [0, 3, 7, 8, STRIDE - 1] {
                 for bit in 0..BITS {
                     let mut expected = F::ZERO;
                     for (i, &w) in eq.iter().enumerate() {
-                        if states[row * count + i][bit / 64] >> (bit % 64) & 1 != 0 {
+                        let state = states.get(row * count + i).unwrap_or(&padding);
+                        if state[bit / 64] >> (bit % 64) & 1 != 0 {
                             expected += w;
                         }
                     }

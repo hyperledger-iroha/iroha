@@ -22,7 +22,7 @@ I105 strings without surrounding whitespace. For host tests, set
 built bridge. Android packages the bridge through the generated native artifact
 pipeline described in `CLAUDE.md`.
 
-`ParliamentApiV1.Proposal.fromJson` validates all 18 SCCP action bodies and the
+`ParliamentApiV1.Proposal.fromJson` validates all 19 SCCP action bodies and the
 exact ordered subject-revision set. It checks numeric and network bounds,
 duplicate registration destinations and the joint parameter constraints before
 a proposal can be drafted. `release_stranded` uses the native account codec for
@@ -1598,9 +1598,9 @@ not grant runtime admission. Availability is per protocol; it retains the curren
 network, compiled tuple, policy, cryptographic, permission, replay and resource
 checks without requiring all twelve protocols to be available.
 
-X.509 remains unavailable with `joint-security-reduction-incomplete` because its
-joint Fiat–Shamir security reduction is incomplete. Its request-binding helpers
-remain inspectable, but the current catalog cannot authorize X.509 submission.
+X.509 has no native engine and remains unavailable with
+`joint-security-reduction-incomplete`. Its request-binding helpers remain
+inspectable, but the current catalog cannot authorize X.509 submission.
 
 X.509 uses `SubmitPrivacyZkX509CertificateV1.fromStatementV1` with the independent
 statement and attachment action ordinal. Its context retains the separate privacy ordinal and
@@ -1610,7 +1610,7 @@ the raw proof, preserve its index and kind, and bind the final attachment statem
 signing. `toInstructionBoxV1` requires current capability admission. The request contains no
 proof bytes; the signed `Proof`/`ActionProof` occurrence owns the proof.
 
-`ci/check_privacy_jvm_sdk.sh` selects both the Kotlin X.509 producer tests and the Java
+`ci/check_privacy_jvm_sdk.sh` selects both the Kotlin X.509 request tests and the Java
 consumer tests alongside canonical transaction, attachment, signer, hash and fixture controls
 and its existing suites. Their native execution requires a matching bridge and authentically
 regenerated Exact12 and signed-attachment fixtures.
@@ -2330,17 +2330,6 @@ handle only releases ownership. The marker frame is published before an immutabl
 selection, and nothing is returned until both are durable; a missing selected original is
 refused. Recovery may complete a missing selection for a present valid original. This local
 mechanism does not establish protection against complete filesystem rollback.
-
-### X.509 ownership signing
-
-`ZkX509SigningPreparationV1.prepareOwnershipSigningV1` delegates canonical
-Norito X.509 statement preparation to the existing native privacy bridge. Its
-`message` is for a P-256 `SHA256withECDSA` signer; `digest` is for a prehash signer.
-The application keeps its certificate subject key and normalizes the returned
-signature to low-s fixed 64-byte `r || s` before witness construction. Java callers
-use the same static Kotlin factory and defensive `getMessage()`/`getDigest()`
-accessors. Native unavailability is an explicit error. This API does not acquire
-authoritative State, prove credentials, pair hosts, submit, or establish readiness.
 
 ## Multisig registration
 

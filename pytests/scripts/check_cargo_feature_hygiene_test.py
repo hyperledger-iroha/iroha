@@ -1426,14 +1426,35 @@ def test_cli_executable_keeps_only_real_target_and_option_features() -> None:
     assert set(document["features"]["default"]) == {"cli", "bridge", "offline-visual-codecs"}
 
 
+def test_xmss_proof_production_requires_explicit_selection() -> None:
+    feature = "xmss-finality"
+    for package, edge in (
+        ("iroha_core", "dep:fastpq_xmss_receiver"),
+        ("irohad_lib", "iroha_core/xmss-finality"),
+        ("irohad", "irohad_lib/xmss-finality"),
+        ("iroha_kagami", "iroha_core/xmss-finality"),
+    ):
+        manifest = _guarded_document(package)
+        assert _guarded_errors(package, manifest) == []
+        assert feature in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES[package]
+        assert manifest["features"][feature] == [edge]
+        manifest["features"]["default"].append(feature)
+        assert any(feature in error for error in _guarded_errors(package, manifest))
+    receiver = _guarded_document("iroha_core")["dependencies"]["fastpq_xmss_receiver"]
+    assert receiver["optional"] is True
+    assert receiver["features"] == ["prover"]
+
+
 def test_peer_transport_selects_the_native_cipher_only_for_its_consumer() -> None:
     """Peer records use the TLS provider without changing standalone crypto defaults."""
     crypto = _guarded_document("iroha_crypto")
     peers = _guarded_document("iroha_p2p")
     assert _guarded_errors("iroha_crypto", crypto) == []
     assert "p2p-accel" in FEATURE_HYGIENE.CONTEXTUAL_SHIPPING_FEATURES["iroha_crypto"]
-    assert crypto["features"]["p2p-accel"] == ["dep:aws-lc-rs"]
+    assert crypto["features"]["p2p-accel"] == ["dep:aws-lc-rs", "aes-gcm/aes"]
     assert crypto["dependencies"]["aws-lc-rs"]["optional"] is True
+    assert crypto["dependencies"]["aes-gcm"]["default-features"] is False
+    assert "aes" not in crypto["dependencies"]["aes-gcm"]["features"]
     assert "p2p-accel" in peers["features"]["default"]
     assert peers["features"]["p2p-accel"] == ["iroha_crypto/p2p-accel"]
 

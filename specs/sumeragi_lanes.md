@@ -188,7 +188,19 @@ lanes acquire authority only after the actual H2 successor authenticates genesis
 The installed schedule retains the original complete creation frame and its prepaid selected
 committee/key/epoch graph; immutable record comparison uses a streaming identity rather than a
 second lane-record clone. A cancelled request is completed or explicitly rejected before a new
-request can replace that original acquisition. Before advancing its certificate cursor, this
+request can replace that original acquisition.
+
+One walk of the global prefix serves every lane. Each carrier commits the complete lane state, so
+the walk selects every incarnation it meets and keeps its certificate cursor, one fixed-size row
+per incarnation and the authenticated write root of each creation carrier. The next lookup, for
+another lane or after new blocks, verifies only the later carriers up to its own captured tip. It
+reads the creation and tip contexts from the archive again and checks them against those roots.
+The kept prefix is local memory: it is never stored, sent or accepted from a peer, it is dropped
+after every refused history, and a prefix of another chain or tip is not continued. Without it a
+validator that restarts would walk the whole chain once per lane, and each block that arrives
+during a walk would throw that walk away. The lane history thread advances the prefix in bounded
+turns while the chain grows, so a lane that opens later needs only the last blocks. Such a turn
+grants no authority. Before advancing its certificate cursor, this
 reader acquires the exact signed availability table, result witness and canonical resultless
 proposal in the original State pool. Partial backing and completed archive bytes survive local
 refusal; the independent historical committee still verifies every QC and signed RS16 relation.

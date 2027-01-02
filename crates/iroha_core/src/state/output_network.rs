@@ -920,22 +920,19 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
     {
         return Err("Network attempt differs from its exact authenticated projection".into());
     }
-    // A signerless ballot is decided against the board World keeps for its scope, and boards
-    // exist only where this block's governance pass ran Parliament's items: on the global
-    // chain's ordinary carrier of a root whose selection installs the anonymous family
-    // (`specs/parliament_private_ballot_design.md` §3.6, §12.3 slice 4). Every other block
-    // that carries one is invalid, exactly as on a release without the family.
+    // Both kinds of board require an ordinary global carrier. Only the Parliament
+    // pass can authorize evaluation against a Parliament board. Application polls
+    // use their own selected owner and ledger time, without a governance partition.
     let ballot = match input {
         TransactionEntrypoint::AnonymousBallot(envelope) => Some(envelope),
         TransactionEntrypoint::External(_)
         | TransactionEntrypoint::SealedCommitment(_)
         | TransactionEntrypoint::SealedReveal(_) => None,
     };
-    // SPEC: §13.4 HC815 — only a block whose pass ran Parliament's items executes ballots.
-    if ballot.is_some()
-        && !state.parliament_pass_ran()
-        && !cfg!(all(test, sumeragi_core_mutation = "HC815"))
-    {
+    // SPEC: §13.4 HC815 — only a block whose pass ran Parliament's items executes its ballots.
+    let parliament =
+        state.parliament_pass_ran() || cfg!(all(test, sumeragi_core_mutation = "HC815"));
+    if ballot.is_some() && !parliament && !state.application_poll_carrier {
         return Err(
             "an anonymous ballot input needs a block whose governance pass ran Parliament's items"
                 .into(),
@@ -980,7 +977,7 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
                 // The proof alone authorizes the input: no instruction, fee, trigger or
                 // callback runs. An invalid ballot is a verdict on the block and leaves no
                 // row; a refusal the node cannot decide defers the block.
-                match execute_ballot_input(transaction, envelope, input_index) {
+                match execute_ballot_input(transaction, envelope, input_index, parliament) {
                     Ok(BallotInputOutcomeV1::Accepted) => Ok(Vec::new()),
                     Ok(BallotInputOutcomeV1::Rejected(reason)) => {
                         Err(TransactionRejectionReason::AnonymousBallot(reason))

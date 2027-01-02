@@ -16,7 +16,7 @@ use crate::{NetworkId, account::AccountId};
 use norito::codec::{Decode, Encode};
 
 mod mandate;
-pub use mandate::{ApplicationOutcomesV1, MandateReadV1, MandateSummaryV1};
+pub use mandate::{ApplicationOutcomesV1, ClearingOutcomesV1, MandateReadV1, MandateSummaryV1};
 
 /// Committed review record. The public evidence references exclude the
 /// identities of applicants, supporters and authors, and all private claims.
@@ -763,6 +763,63 @@ pub struct OrderStatusV1 {
 }
 
 impl OrderStatusV1 {
+    // Called only for a commissioning observation. Domestic draws are
+    // anonymous in this projection. Their exact amounts and release dates
+    // require the original schedule.
+    fn valid_commissioning(&self, height: u64) -> bool {
+        // Apply, two provider responses, Choose, five approvals, Subscribe,
+        // Reserve and Start. Count one Reconcile per finding, plus Pending
+        // before compensation. Raw counters may still be out of bounds.
+        let mut operations = 12_u128
+            + u128::from(self.covered_settlements)
+            + u128::from(self.expired_settlements)
+            + 2 * u128::from(self.compensated_settlements);
+        let mut released = 0_u128;
+        let mut cancelled_covered = 0;
+        let mut expired = self.expired_settlements != 0 || self.compensated_settlements != 0;
+        for bill in self.external.iter().flatten() {
+            if bill
+                .deadline
+                .checked_add(2)
+                .is_none_or(|first| first > self.due)
+            {
+                return false;
+            }
+            let consents = u128::from(bill.local_consent)
+                + u128::from(bill.common_consent)
+                + u128::from(bill.foreign_consent == Some(true));
+            operations += consents;
+            if bill.finality == Some(FinalityV1::Covered) {
+                // At least one backing action followed by Finalize.
+                operations += 2;
+            }
+            match bill.disposition {
+                ExternalDispositionV1::Released => released += 1,
+                ExternalDispositionV1::Cancelled => {
+                    expired = true;
+                    // Even termination preserves a nonempty settlement
+                    // book through its deadline. An empty book can lapse
+                    // early. After the deadline consents alone can expire
+                    // without an explicit cancellation.
+                    if consents != 0 && height <= bill.deadline {
+                        return false;
+                    }
+                    if bill.finality == Some(FinalityV1::Covered) {
+                        // A backed book also needs an explicit cancellation.
+                        operations += 1;
+                        cancelled_covered += 1;
+                    }
+                }
+                ExternalDispositionV1::Open => return false,
+            }
+        }
+        // Inspect and Release at least once. One Expire may void multiple
+        // unpaid claims. Historical coverage of a void claim funds no release.
+        operations += 2 * released.max(1) + u128::from(expired);
+        u128::from(self.revision) >= operations
+            && (cancelled_covered == 0 || self.covered_settlements > cancelled_covered)
+    }
+
     // Domestic draws can contribute to each finality count as well.
     // Every unresolved outside bill must be represented exactly once.
     fn valid_external(&self, height: u64) -> bool {
@@ -872,6 +929,17 @@ impl OrderReadV1 {
                         || s.outstanding != 0
                         || s.undrawn != 0))
                 || s.stage == StageV1::Facility
+                || (s.stage == StageV1::Commissioning
+                    && (s.protection == 0
+                        || s.covered_settlements == 0
+                        || s.due == u64::MAX
+                        || !s.valid_commissioning(height)
+                        || s.undrawn != 0
+                        || s.outstanding == 0
+                        || s.lost != 0
+                        || s.junior_lost != 0
+                        || s.junior_open != 0
+                        || s.fees_paid != 0))
                 || s.recovered > s.lost
                 || s.junior_open > s.outstanding
                 || s.junior_undrawn > s.undrawn
@@ -1461,14 +1529,12 @@ mod tests {
         assert_eq!(h.uncompensated_loss(), Err(RefusalV1::Evidence));
     }
 
-    #[test]
-    fn projections_bind_order_arrears_to_the_read_height_and_keep_the_last_stage() {
+    fn current_order() -> (NetworkId, OrderStatusV1) {
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([5; 32]),
         ));
-        let order = [8; 32];
-        let mut s = OrderStatusV1 {
-            order,
+        let status = OrderStatusV1 {
+            order: [8; 32],
             facility: [9; 32],
             mandate: [10; 32],
             revision: 7,
@@ -1494,6 +1560,63 @@ mod tests {
             contested_claims: 0,
             external: [None; 16],
         };
+        (network, status)
+    }
+
+    #[test]
+    fn commissioning_preserves_any_external_consent_through_the_claim_deadline() {
+        let (network, current) = current_order();
+        let empty = ExternalClaimV1 {
+            deadline: 30,
+            local_consent: false,
+            common_consent: false,
+            foreign_consent: Some(false),
+            residual_risk: SettlementRiskV1::Foreign,
+            backed: false,
+            finality: None,
+            contested: false,
+            disposition: ExternalDispositionV1::Cancelled,
+        };
+        let observe = |height, bill, revision| {
+            let mut status = OrderStatusV1 {
+                revision,
+                stage: StageV1::Commissioning,
+                expired_settlements: 0,
+                compensated_settlements: 0,
+                fees_paid: 0,
+                junior_open: 0,
+                ..current
+            };
+            status.external[0] = Some(bill);
+            OrderReadV1::project(network, height, status.order, Some(status))
+        };
+        // One domestic release, plus Expire on an extinguished mandate.
+        assert!(observe(29, empty, 16).is_ok());
+        assert!(observe(30, empty, 16).is_ok());
+        for consent in [
+            ExternalClaimV1 {
+                local_consent: true,
+                ..empty
+            },
+            ExternalClaimV1 {
+                common_consent: true,
+                ..empty
+            },
+            ExternalClaimV1 {
+                foreign_consent: Some(true),
+                ..empty
+            },
+        ] {
+            assert_eq!(observe(29, consent, 17), Err(RefusalV1::Evidence));
+            assert_eq!(observe(30, consent, 17), Err(RefusalV1::Evidence));
+            assert!(observe(31, consent, 17).is_ok());
+        }
+    }
+
+    #[test]
+    fn projections_bind_order_arrears_to_the_read_height_and_keep_the_last_stage() {
+        let (network, mut s) = current_order();
+        let order = s.order;
         let observe = |height, row| OrderReadV1::project(network, height, order, row);
         assert!(observe(99, None).unwrap().status.is_none());
         assert_eq!(observe(88, Some(s)).unwrap().status, Some(s));
@@ -1503,6 +1626,42 @@ mod tests {
         let view = observe(89, Some(s)).unwrap();
         assert_eq!(view.status.unwrap().stage, StageV1::Current);
         assert_eq!(read_frame::<OrderReadV1>(&frame(&view).unwrap()), Ok(view));
+        let mut plant = OrderStatusV1 {
+            revision: 15,
+            stage: StageV1::Commissioning,
+            expired_settlements: 0,
+            compensated_settlements: 0,
+            fees_paid: 0,
+            junior_open: 0,
+            ..s
+        };
+        let waiting = observe(89, Some(plant)).unwrap();
+        assert_eq!(
+            read_frame::<OrderReadV1>(&frame(&waiting).unwrap()),
+            Ok(waiting)
+        );
+        for impossible in [
+            OrderStatusV1 {
+                revision: 14,
+                ..plant
+            },
+            OrderStatusV1 {
+                protection: 0,
+                ..plant
+            },
+            OrderStatusV1 {
+                covered_settlements: 0,
+                ..plant
+            },
+        ] {
+            assert_eq!(observe(89, Some(impossible)), Err(RefusalV1::Evidence));
+        }
+        plant.undrawn = 1;
+        assert_eq!(observe(89, Some(plant)), Err(RefusalV1::Evidence));
+        plant.undrawn = 0;
+        plant.outstanding = 0;
+        plant.arrears = 0;
+        assert_eq!(observe(89, Some(plant)), Err(RefusalV1::Evidence));
         let mut position = s;
         let bill = ExternalClaimV1 {
             deadline: 75,
@@ -1524,6 +1683,24 @@ mod tests {
         };
         cancelled.external[15] = Some(historical);
         assert!(observe(89, Some(cancelled)).is_ok());
+
+        let mut imported = waiting.status.unwrap();
+        imported.revision = 20; // Three consents, one pledge and Finalize.
+        imported.external[0] = Some(ExternalClaimV1 {
+            deadline: imported.due - 2,
+            ..bill
+        });
+        assert!(observe(89, Some(imported)).is_ok());
+        imported.revision -= 1;
+        assert_eq!(observe(89, Some(imported)), Err(RefusalV1::Evidence));
+        imported.revision = 23;
+        imported.external[0].as_mut().unwrap().deadline += 1;
+        assert_eq!(observe(89, Some(imported)), Err(RefusalV1::Evidence));
+        imported.external[0] = Some(historical);
+        assert_eq!(observe(89, Some(imported)), Err(RefusalV1::Evidence));
+        // A separate domestic release can still support the principal.
+        imported.covered_settlements = 2;
+        assert!(observe(89, Some(imported)).is_ok());
         cancelled.external[15] = Some(ExternalClaimV1 {
             foreign_consent: Some(false),
             ..historical
@@ -1537,6 +1714,7 @@ mod tests {
         });
         for stage in [
             StageV1::Current,
+            StageV1::Commissioning,
             StageV1::Workout,
             StageV1::Impaired,
             StageV1::Closed,

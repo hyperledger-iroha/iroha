@@ -25,9 +25,18 @@ fn assert_sccp_localnet_profile(
         })
         .collect::<Vec<_>>();
     assert_eq!(initializers.len(), 1, "SCCP initializes exactly once");
+    // Destinations know the BLS keys with which this committee votes.
+    assert!(!sccp_outbound_dir(directory, 0).exists());
+    assert!(
+        !manifest
+            .effective_parameters()
+            .unwrap()
+            .custom()
+            .contains_key(iroha_data_model::parameter::sccp_outbound_seats::parameter_id())
+    );
     let (position, initializer) = initializers[0];
     assert_eq!(manifest.transactions()[position].instructions().len(), 1);
-    assert_eq!(initializer.parameters, SccpParametersV1::taira_default());
+    assert_eq!(initializer.parameters, SccpParametersV1::taira_genesis());
     assert_ne!(initializer.reset_nonce, [0; 32]);
     assert!(
         !manifest
@@ -99,7 +108,7 @@ fn assert_sccp_localnet_profile(
         timing.epoch_length_blocks.get() * timing.block_cadence_ms().get() >= SCCP_MIN_EPOCH_MS_V1
     );
     let policy = PublicLaneStakingPolicy::from_parameters(&parameters).unwrap();
-    assert_eq!(policy.unbonding_delay_ms, 1_814_400_000);
+    assert_eq!(policy.unbonding_delay_ms, 3_196_800_000);
     assert_eq!(policy.max_slash_bps, 10_000);
     for index in 0..4 {
         let config: toml::Value = toml::from_str(

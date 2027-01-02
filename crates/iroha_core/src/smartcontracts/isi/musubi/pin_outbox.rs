@@ -9,10 +9,12 @@ use iroha_data_model::{
     transaction::{Executable, SignedTransaction, TransactionEntrypoint},
 };
 
-// These are local relative source-read limits, not consensus rejection bounds or a chain-age
-// ceiling. Recent floors cost only their distance from the original State execution tip.
-const MAX_FLOOR_SOURCE_WORK: u64 = 4_096;
-const MAX_FLOOR_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of blocks between a Check's signed floor and the block that executes it.
+///
+/// This is a consensus rule on signed and committed heights, not a chain-age ceiling. The
+/// publication service takes its floor from the current tip and ends a round after 60 seconds,
+/// so its Check fits at every cadence of up to four blocks per second.
+pub(super) const MAX_FLOOR_DISTANCE: u64 = 256;
 
 /// Private one-use evidence retained only by the executor of the original signed External.
 /// No decoder, instruction caller, snapshot, or nested execution can construct this owner.
@@ -318,11 +320,7 @@ impl Execute for CheckMusubiPinOutboxV1 {
         )?;
         self.validate_fields()
             .map_err(|error| invalid_parameter(error.reason()))?;
-        state.authenticate_musubi_pin_outbox_floor(
-            self.floor,
-            MAX_FLOOR_SOURCE_WORK,
-            MAX_FLOOR_SOURCE_BYTES,
-        )?;
+        state.authenticate_musubi_pin_outbox_floor(self.floor, MAX_FLOOR_DISTANCE)?;
         // Lookup is authority-wide. Neither the signed local session nor its inventory can
         // hide an existing row, and Present compares every field, including original advance.
         let current = state.world.musubi_pin_outbox_high_waters.get(authority);

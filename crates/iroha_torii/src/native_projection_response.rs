@@ -3,7 +3,9 @@
 use super::*;
 use iroha_allocation::AllocationBudget;
 use iroha_core::{
-    state::{NativeExecutionTip, StateReadOnly},
+    state::{
+        NativeExecutionTip, State as CoreState, StateReadOnly, StateView, WorldStateSnapshotError,
+    },
     sumeragi::certified_chain::{CertifiedChain, CommittedBlock, QcVerification},
 };
 use iroha_data_model::sumeragi::finality::NativeFinalityLimits;
@@ -26,6 +28,30 @@ pub fn reduced_credit_refusal(error: Error) -> Error {
             iroha_data_model::query::error::QueryExecutionFail::Conversion(_),
         )) => capacity(),
         error => error,
+    }
+}
+
+/// Open one State view on a blocking worker.
+///
+/// Another reader or a publication can refuse the view for a moment. The worker waits on
+/// exactly that owner, prepaid by `waiters`, and tries again until `deadline`.
+pub fn view_after_busy<'a>(
+    state: &'a CoreState,
+    waiters: &AllocationBudget,
+    deadline: std::time::Instant,
+) -> Result<StateView<'a>, WorldStateSnapshotError> {
+    CoreState::snapshot_after_busy(waiters, deadline, || {
+        state.try_view_once().map_err(WorldStateSnapshotError::View)
+    })
+}
+
+/// The refusal of a State view that stayed busy until its deadline, or is broken.
+pub fn view_error(error: WorldStateSnapshotError) -> Error {
+    match error {
+        WorldStateSnapshotError::View(error) => crate::app_auth::authorization_view_error(error),
+        error => Error::Query(iroha_data_model::ValidationFail::InternalError(
+            error.to_string(),
+        )),
     }
 }
 

@@ -211,8 +211,10 @@ fn validate_taira_storage_profile_v1(
 ) -> Result<(), String> {
     use iroha_config::parameters::defaults::taira;
 
-    // Keep every retained split readable for rollback and preflight. Match
+    // Keep every older split readable for rollback and preflight. Match
     // each budget only with its own exact weights and provider policy.
+    let original = !sorafs_provider_enabled
+        && local_budget_bytes == Some(taira::ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES);
     let retained =
         !sorafs_provider_enabled && local_budget_bytes == Some(taira::RETAINED_STORAGE_BYTES);
     let expanded = !sorafs_provider_enabled
@@ -230,6 +232,11 @@ fn validate_taira_storage_profile_v1(
     } else if expanded {
         (
             taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES,
+            TAIRA_SORAFS_STORAGE_CAP_BYTES_V1,
+        )
+    } else if original {
+        (
+            taira::ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES,
             TAIRA_SORAFS_STORAGE_CAP_BYTES_V1,
         )
     } else {
@@ -254,6 +261,12 @@ fn validate_taira_storage_profile_v1(
             taira::EXPANDED_NEXUS_KURA_BLOCKS_BPS,
             taira::EXPANDED_NEXUS_WSV_SNAPSHOTS_BPS,
             taira::EXPANDED_NEXUS_SORAFS_BPS,
+        )
+    } else if original || sorafs_provider_enabled {
+        (
+            taira::ORIGINAL_NEXUS_KURA_BLOCKS_BPS,
+            taira::ORIGINAL_NEXUS_WSV_SNAPSHOTS_BPS,
+            taira::ORIGINAL_NEXUS_SORAFS_BPS,
         )
     } else {
         (
@@ -284,15 +297,20 @@ fn validate_taira_storage_profile_v1(
 }
 
 pub(crate) fn validate_taira_launcher_config_v1(config: &Config) -> Result<(), String> {
-    if config
+    let local_budget = config
         .nexus
         .storage
         .local_budget_bytes
-        .map(iroha_config_base::util::Bytes::get)
-        == Some(iroha_config::parameters::defaults::taira::RETAINED_STORAGE_BYTES)
+        .map(iroha_config_base::util::Bytes::get);
+    if local_budget == Some(iroha_config::parameters::defaults::taira::RETAINED_STORAGE_BYTES)
         && !iroha_config::sora_profile::retained_taira_storage_ready(config)
     {
         return Err("Taira retained storage requires Strict startup and the exact effective component limits".to_owned());
+    }
+    if local_budget == Some(TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1)
+        && !iroha_config::sora_profile::canonical_taira_storage_ready(config)
+    {
+        return Err("Taira canonical storage requires Strict startup and the exact effective component limits".to_owned());
     }
     if config.nexus.storage.max_wsv_memory_bytes.get()
         != iroha_config::parameters::defaults::taira::NEXUS_MAX_WSV_MEMORY_BYTES
@@ -1098,7 +1116,7 @@ mod tests {
             )
         };
         canonical().expect("canonical Taira storage profile");
-        assert_eq!(TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1, 4 * 1024 * 1024 * 1024);
+        assert_eq!(TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1, 20 * 1024 * 1024 * 1024);
         assert_eq!(TAIRA_SORAFS_STORAGE_CAP_BYTES_V1, 2560 * 1024 * 1024);
         assert!(
             validate_taira_storage_profile_v1(
@@ -1245,7 +1263,15 @@ mod tests {
         let mut shifted = expanded;
         shifted.kura_blocks_bps -= 1;
         shifted.wsv_snapshots_bps += 1;
-        let old = TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1;
+        let original = NexusStorageWeights {
+            kura_blocks_bps: 2500,
+            wsv_snapshots_bps: 1250,
+            sorafs_bps: 6250,
+        };
+        let old = 4_u64 * 1024 * 1024 * 1024;
+        check(old, old, original, Some(cap), false, cap).unwrap();
+        let new = TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1;
+        check(new, new, canonical_storage_weights(), Some(cap), false, cap).unwrap();
         for (local, effective, weights, source, provider, actual) in [
             (next, next, expanded, Some(cap), false, cap),
             (next, next, drift, Some(cap), false, cap),
@@ -1256,6 +1282,12 @@ mod tests {
             (next, budget, retained, Some(cap), false, cap),
             (budget, budget, retained, Some(cap), false, cap),
             (old, old, expanded, Some(cap), false, cap),
+            (old, old, canonical_storage_weights(), Some(cap), false, cap),
+            (old, new, original, Some(cap), false, cap),
+            (new, new, original, Some(cap), false, cap),
+            (new, new, retained, Some(cap), false, cap),
+            (new, old, canonical_storage_weights(), Some(cap), false, cap),
+            (new, new, canonical_storage_weights(), Some(cap), true, cap),
             (budget, old, expanded, Some(cap), false, cap),
             (budget + 1, budget + 1, expanded, Some(cap), false, cap),
             (
@@ -1297,7 +1329,11 @@ mod tests {
             validate_taira_storage_profile_v1(
                 Some(budget),
                 Some(effective),
-                canonical_storage_weights(),
+                NexusStorageWeights {
+                    kura_blocks_bps: 2500,
+                    wsv_snapshots_bps: 1250,
+                    sorafs_bps: 6250,
+                },
                 Some(cap),
                 true,
                 capacity,

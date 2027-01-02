@@ -6,8 +6,6 @@ in a private directory outside Git. Later invocations need no options. Taira
 can initialize vacant seats. Incompatible occupied seats require a separately
 certified full-State transition and retain their original signed history. One
 named network can be replaced under the owner's recorded exception.
-Every successful invocation, including a repeat, runs paid test transactions
-from new faucet-funded accounts. --plan-only never builds, contacts hosts or writes.
 """
 from __future__ import annotations
 
@@ -22,9 +20,11 @@ import secrets
 import stat
 import subprocess
 import sys
+import threading
 
 import taira_constants as constants
 import taira_deploy_build as build
+import taira_deploy_genesis as founding
 import taira_deploy_host as host
 from taira_deploy_history import BPNG
 import taira_release as release
@@ -33,7 +33,18 @@ import taira_update as update
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+COMMISSION_MODULES = (
+    'taira_kusd_capacity',
+    'taira_kusd_mounts',
+    'taira_kusd_incumbents',
+    'taira_kusd_paired_inputs',
+    'taira_kusd_custody',
+    'taira_kusd_public_routes',
+    'taira_kusd_original',
+    'taira_kusd_commission',
+)
 CONTROLLERS = {
+    *(name + ".py" for name in COMMISSION_MODULES),
     "deploy_taira.py", "taira_deploy_build.py", "taira_deploy_host.py",
     "taira_deploy_genesis.py", "taira_deploy_history.py", "taira_deploy_reset.py", "taira_release.py",
     "release_artifact_contract.py", "taira_cargo_cache.py", "taira_cargo_artifact.py",
@@ -118,13 +129,15 @@ def approve_settings(args, signer):
     tools = build.inspect_build_tools()
     profile = dict(signer=signer, zig_sha256=tools["zig"][1], cargo_zigbuild_sha256=tools["cargo-zigbuild"][1],
                    identity=str(identity), known_hosts=str(pin),
-                   edge_user=args.edge_user or prior.get("edge_user", "taira-edge"),
+                   edge_user=args.edge_user or prior.get("edge_user", "taira-kusd-edge"),
                    base_port=args.base_api_port if args.base_api_port is not None else
                    prior.get("base_port", host.OVH_BASE_PORT))
     if signer.startswith("SHA256:"):
         profile["controller_public_key"] = str(args.controller_public_key or
             prior.get("controller_public_key", ssh / "id_ed25519.pub"))
     need(identity.is_absolute() and identity.is_file(), "select an existing absolute SSH identity with --identity")
+    need(profile["edge_user"] == "taira-kusd-edge", "dedicated edge account required")
+    need(profile["base_port"] == host.OVH_BASE_PORT, "isolated validator ports required")
     host.api_ports(profile["base_port"])
     routes(profile)
     if prior != profile:
@@ -157,9 +170,35 @@ def routes(profile):
     return {"guest_ssh": guest, "edge_ssh": edge}
 
 
+@contextlib.contextmanager
+def repeat_progress(log):
+    """Show the worker's own progress lines at this terminal while it runs. The rest stays in the private log."""
+    ended = threading.Event()
+
+    def repeat():
+        rest = b""
+        with log.open("rb") as lines:
+            while True:
+                last = ended.wait(1)
+                *whole, rest = (rest + lines.read()).split(b"\n")
+                for line in whole:
+                    text = line.decode("utf-8", "replace")
+                    if text.startswith("[Taira] ") and text.isprintable():
+                        print(text, file=sys.stderr, flush=True)
+                if last:
+                    return
+    reader = threading.Thread(target=repeat, daemon=True)
+    reader.start()
+    try:
+        yield
+    finally:
+        ended.set()
+        reader.join()
+
+
 def remote(transport, attempt, name, function, *args):
     """Execute the checked host controller over the existing fixed OVH SSH route."""
-    need(function in ("inspect_host", "initialize", "replacement_outcome", "verify_running"),
+    need(function in ("inspect_host", "ready", "initialize", "replacement_outcome", "verify_running", "retire_rollback"),
          "unsupported Taira host operation")
     # Commissioning evidence is data only. Use the signed controller's
     # verifier even when the installed release is an older revision.
@@ -168,6 +207,10 @@ def remote(transport, attempt, name, function, *args):
         names.extend(("taira_constants", "taira_retry"))
     elif function == "replacement_outcome":
         names.extend(("taira_constants", "taira_retry", "taira_deploy_history"))
+    if function in ("inspect_host", "ready", "initialize"):
+        names = ["taira_update_guest", "taira_constants", "taira_retry", *COMMISSION_MODULES]
+    if function == "retire_rollback":
+        names = ["taira_update_guest", "taira_constants", "taira_retry", *COMMISSION_MODULES, "taira_deploy_reset"]
     modules = {name: retry.public_record(HERE / (name + ".py")) for name in names}
     worker = retry.public_record(HERE / "taira_deploy_host.py")
     code = f"""import os,sys,types,json
@@ -190,8 +233,9 @@ print(json.dumps(result))
     with result.open("xb") as out, log.open("xb") as err:
         os.fchmod(out.fileno(), 0o600)
         os.fchmod(err.fileno(), 0o600)
-        child = subprocess.run(argv, input=code.encode(), stdout=out, stderr=err,
-                               timeout={"inspect_host": 180, "verify_running": 1800}.get(function))
+        with repeat_progress(log):
+            child = subprocess.run(argv, input=code.encode(), stdout=out, stderr=err,
+                                   timeout={"inspect_host": 600, "ready": 900, "verify_running": 900}.get(function))
     need(child.returncode == 0, f"{name} failed. Check {log} and the retained host attempt")
     response = read(result)
     need(response != {"action": "reset-pending"},
@@ -238,6 +282,23 @@ def local(script, arguments, attempt, phase):
     need(child.returncode == 0, f"{phase} failed. Check {output}")
 
 
+def retained_renderer(record, state):
+    """Use only the exact renderer pinned by the installed configuration."""
+    expected = record["renderer_sha256"]
+    # The controller retains this source even if the config commit has left Git.
+    for path in state.glob("attempt-*/taira_validator_unit.py"):
+        if not re.fullmatch(r"attempt-[a-f0-9]{24}", path.parent.name):
+            continue
+        try:
+            return retry.public_record(path, expected, private=True)
+        except (OSError, retry.RetryError):
+            continue
+    body = subprocess.check_output(["git", "--no-replace-objects", "show",
+                                    record["config_release"] + ":scripts/taira_validator_unit.py"], cwd=ROOT)
+    need(update.sha(body) == expected, "retained renderer does not match the config release")
+    return body
+
+
 def update_existing(record, candidate, attempt, *, signer):
     """Supply generated observations and invoke the maintained all-binary updater."""
     args = ["--deployment", attempt / "deployment.json"]
@@ -251,10 +312,7 @@ def update_existing(record, candidate, attempt, *, signer):
     if update.sha(retry.public_record(renderer)) != record["renderer_sha256"]:
         # The renderer is public signed source. Never execute an arbitrary remote copy.
         path = attempt / "taira_validator_unit.py"
-        body = subprocess.check_output(["git", "--no-replace-objects", "show",
-                                        record["config_release"] + ":scripts/taira_validator_unit.py"], cwd=ROOT)
-        need(update.sha(body) == record["renderer_sha256"], "retained renderer does not match the config release")
-        retry.write_public_bytes(path, body)
+        retry.write_public_bytes(path, retained_renderer(record, attempt.parent))
         extra.extend(("--retained-renderer", path))
     progress(f"Staging and verifying all binaries, then updating four validators. Log in {attempt / 'update.log'}")
     outcome = local("taira_update.py", [*args, "--deploy", "--expected-signer", signer,
@@ -308,22 +366,16 @@ def record_archive(attempt, operation, decision, network, archive, source=None):
 
 
 def approved_replacement(args, commit):
-    """Accept only the owner's recorded exception, named in full together with the keys its genesis seats."""
+    """Accept only the owner's recorded exception, named in full together with its SCCP operator."""
     if args.replace_network is None:
         need(args.sccp_operator_public_key is None, "--sccp-operator-public-key requires --replace-network")
-        need(args.fhe_governor_public_key is None, "--fhe-governor-public-key requires --replace-network")
         return None
     need(not args.preserve_ledger, "--preserve-ledger cannot replace a Taira network")
     need(constants.canonical_network_id(args.replace_network) == host.guest.REPLACEABLE_TAIRA,
          "the owner approved an empty genesis for one other Taira network only")
     need(re.fullmatch("ed0120[0-9A-F]{64}", args.sccp_operator_public_key or ""),
          "--replace-network requires the Ed25519 --sccp-operator-public-key of an account the owner controls")
-    replacement = dict(network_id=args.replace_network, sccp_operator=args.sccp_operator_public_key, commit=commit)
-    if args.fhe_governor_public_key is not None:
-        need(re.fullmatch("ed0120[0-9A-F]{64}", args.fhe_governor_public_key),
-             "--fhe-governor-public-key requires the Ed25519 key of an account the owner controls")
-        replacement["fhe_governor"] = args.fhe_governor_public_key
-    return replacement
+    return dict(network_id=args.replace_network, sccp_operator=args.sccp_operator_public_key, commit=commit)
 
 
 def completed_network(result, commit, *evidence):
@@ -380,9 +432,12 @@ def recover_replacement(state, network, transport, attempt, inputs):
     return network, None
 
 
-def initialize(candidate, profile, transport, attempt, replacement=None):
+def initialize(candidate, profile, transport, attempt, replacement=None, *, commission=None):
     """Transfer signed source and executables, then delegate fresh genesis to the native owner."""
     digest = update.sha(retry.public_record(candidate.result))
+    import taira_kusd_commission as dual
+    need(replacement is None and commission, "dedicated first installation only")
+    dual.packet(commission, candidate.commit, digest)
     plan = dict(schema="taira.release-transfer.v1", provider="ovh", runtime_root=str(host.RUNTIME),
                 controller_commit=candidate.commit, expected_commit=candidate.commit,
                 controller_signer=profile["signer"], expected_signer=profile["signer"],
@@ -394,11 +449,21 @@ def initialize(candidate, profile, transport, attempt, replacement=None):
         args.extend(("--controller-public-key", profile["controller_public_key"]))
     progress("Transferring the complete signed release and source")
     local("taira_release_transfer.py", args, attempt, "transfer")
+    # A refusal of the host is still free here. It makes the same checks again before its genesis.
+    progress("Checking the received release, the older validators and the prepared seats on the host")
+    remote(transport, attempt, "ready", "ready", candidate.commit, digest, candidate.digests, profile["base_port"], commission)
     operation = "cutover-" + secrets.token_hex(16)
     progress(f"Generating signed genesis and installing full_inrou under {host.RUNTIME / operation}")
     request = [candidate.commit, digest, operation, candidate.digests, None, profile["base_port"]]
     if replacement is None:
-        return completed_network(remote(transport, attempt, "first-install", "initialize", *request), candidate.commit)
+        admission = dual.packet(commission, candidate.commit, digest)
+        # The record below uses up the attempt, so this is the last moment to refuse for free.
+        dual.start_founding(admission, dual.HANDOVER_TIME)
+        record = "commission-second.json" if "prior_terminal_sha256" in admission else "commission-attempt.json"
+        retry.write_public(attempt.parent / record,
+                           dual.marker(admission, candidate.commit, operation))
+        result = remote(transport, attempt, "first-install", "initialize", *request, None, commission)
+        return completed_network(result, candidate.commit)
     # The host can complete after this connection ends. The next run asks for this operation.
     retry.write_public(attempt / "replacement.json", dict(operation=operation, replacement=replacement))
     result = remote(transport, attempt, "replacement", "initialize", *request, replacement)
@@ -406,26 +471,23 @@ def initialize(candidate, profile, transport, attempt, replacement=None):
 
 
 def verify_installed(transport, attempt, network, inputs, candidate):
-    """Only a completed public-user exercise on the selected release can finish a rollout."""
-    progress("Checking all four validators, then testing public signers, tokens, SCCP and contracts")
+    """Prove all four running validators, their programs and AppArmor labels against this release."""
     verified = remote(transport, attempt, "verify", "verify_running", network, *inputs,
                       candidate.commit, candidate.digests)
-    need(verified.get("commit") == candidate.commit and verified.get("network_id") == network
-         and verified.get("verified") is True, "the running Taira release does not match this deployment")
-    receipt = verified.get("public_nexus")
-    need(isinstance(receipt, dict) and receipt.get("network_id") == network,
-         "missing public Nexus verification for the installed network")
-    host.validate_public_receipt(receipt, network, verified.get("algorithms"))
-    progress(f"Verified {len(verified['algorithms'])} signing algorithms, token issuance and transfers, "
-             f"SCCP registration and contract state. Receipts in {attempt / 'verify.json'}")
+    need(verified == {"commit": candidate.commit, "network_id": network, "verified": True},
+         "the running Taira release does not match this deployment")
 
 
 def deploy(args):
     """Deploy a compatible update or a fresh, independently signed Taira network."""
+    if args.commission_sha256 is not None:
+        founding.require_selection()
     state = args.state_dir
+    need(state == Path.home() / ".iroha/taira-kusd-deploy", "isolated controller state required")
     progress("Checking signed release and controller sources")
     commit, signer = build.signed_head(ROOT)
     signed_sources(commit)
+    need(args.replace_network is None, "no existing network may be replaced")
     replacement = approved_replacement(args, commit)
     profile = approve_settings(args, signer)
     transport = routes(profile)
@@ -435,23 +497,84 @@ def deploy(args):
     attempt.mkdir(mode=0o700)
     progress(f"Checking four Taira seats. Private records in {attempt}")
     inputs = (host.api_ports(profile["base_port"]), update.sha(retry.public_record(HERE / "taira_validator_unit.py")))
-    network, recovered = recover_replacement(state, network, transport, attempt, inputs)
-    if recovered is not None and replacement == recovered:
-        replacement = None
-    observed = remote(transport, attempt, "inspection", "inspect_host", network, *inputs, commit)
+    need(not list(state.glob("attempt-*/replacement.json")), "no prior replacements in sidecar state")
+    commission = None
+    marker = state / "commission-attempt.json"
+    resume = None
+    terminal = state / "commission-not-applied.json"
+    second = state / "commission-second.json"
+    undone = state / "commission-rolled-back.json"
+    need(not (os.path.lexists(terminal) and os.path.lexists(undone)), "conflicting terminal decisions")
+    need(not (args.reconcile_commission and args.retire_rollback), "choose one reconciliation")
+    if os.path.lexists(undone) or args.retire_rollback:
+        terminal = undone
+    if args.reconcile_commission or args.retire_rollback:
+        need(network is None and os.path.lexists(marker) and not os.path.lexists(terminal)
+             and not os.path.lexists(second), "only one unanchored first operation may be reconciled")
+    if network is None:
+        need(args.commission_sha256 is not None, "unanchored seats require commissioning evidence")
+    if args.commission_sha256 is not None:
+        need(network is None and not args.preserve_ledger and
+             re.fullmatch("[0-9a-f]{64}", args.commission_sha256), "invalid first-install request")
+        import taira_kusd_commission as dual
+        raw = retry.public_record(state / ("commission-" + args.commission_sha256 + ".json"),
+                                  args.commission_sha256, private=True, limit=1024**2)
+        commission = dict(raw=raw, digest=args.commission_sha256)
+        receipt = retry.decode(raw)
+        selection = dual.packet(commission, commit, receipt["observation"]["plan"]["build_receipt_sha256"])
+        if os.path.lexists(terminal):
+            dual.next_marker(read(marker), read(terminal), selection)
+            marker = second
+        else:
+            need("prior_terminal_sha256" not in selection and not os.path.lexists(second),
+                 "missing independent terminal decision")
+        if os.path.lexists(marker):
+            resume = read(marker)
+            need(resume["commit"] == commit, "must recover with the same signed release")
+    if args.reconcile_commission:
+        dual.renewable(selection, resume, "nonapplication")
+        outcome = remote(transport, attempt, "reconcile", "inspect_host", None, *inputs, commit,
+                         commission, resume, True)
+        expected = dict(schema="tonswap.taira-dual.nonapplication.v1", operation=resume["operation"],
+                        marker_sha256=dual.c.canonical_sha256(resume), reason=outcome.get("reason"),
+                        review_sha256=dual.c.canonical_sha256(selection), applied=False, deployment_authorized=False)
+        need(outcome == expected and outcome["reason"] in dual.NOT_APPLIED,
+             "incomplete terminal nonapplication proof")
+        retry.write_public(terminal, expected)
+        progress("Preserved the original attempt. No installation started. Separate fresh review required.")
+        return
+    if args.retire_rollback:
+        dual.renewable(selection, resume, "rolled-back")
+        outcome = remote(transport, attempt, "retire", "retire_rollback", inputs[0], commit, commission, resume)
+        expected = dict(schema="tonswap.taira-dual.rolled-back.v1", reason="rolled-back-completely",
+                        marker_sha256=dual.c.canonical_sha256(resume), review_sha256=dual.c.canonical_sha256(selection),
+                        operation=resume["operation"], native_receipt_sha256=outcome.get("native_receipt_sha256"),
+                        applied=True, deployment_authorized=False)
+        need(outcome == expected, "incomplete terminal rollback proof")
+        dual.c.digest(outcome["native_receipt_sha256"], "native rollback receipt")
+        retry.write_public(terminal, expected)
+        progress("Seats cleared after the native rollback. Nothing was installed. Separate fresh review required.")
+        return
+    observed = remote(transport, attempt, "inspection", "inspect_host", network, *inputs, commit, commission, resume)
     need(observed["action"] != "catalog8-occupied",
          "The BPNG catalog8 validators occupy Taira. An owner-authorized transition to "
          "the native reset guards is required before replacing this installation.")
     fresh = observed["action"] == "initialize"
     if fresh:
+        need(resume is None, "never replay a prior commission")
+        need(commission is not None, "first installation requires a reviewed commission packet")
         need(not args.preserve_ledger, "--preserve-ledger requires an existing Taira installation")
         need(not os.path.lexists(anchor), "this controller already has a Taira ledger. Refusing fresh genesis")
+        dual.start_founding(selection, dual.HANDOVER_TIME)
     else:
         record = installation_record(observed, transport, attempt, network)
         if network is None:
+            need(commission and resume and observed["action"] == "adopt"
+                 and record["current"]["commit"] == commit,
+                 "an unanchored installation requires the exact commissioning attempt")
             network = record["network_id"]
-            retry.write_public(anchor, {"network_id": network})
-            progress("Recovered the Taira network identity from its completed commissioning")
+            need(network not in (host.guest.ORIGINAL_TAIRA, host.guest.REPLACEABLE_TAIRA),
+                 "a prior network cannot be adopted")
     need(replacement is None or not fresh and network == replacement["network_id"]
          and record["current"]["commit"] != commit,
          "the approved replacement needs its named network installed and a different release")
@@ -465,8 +588,14 @@ def deploy(args):
         pin_replacement(state, replacement["network_id"], network)
         # Only after the anchor names the new network: a validator outside its AppArmor
         # profile then fails this command and every repeat, but hides nothing.
+        verify_installed(transport, attempt, network, inputs, candidate)
         fresh = True
     elif not fresh and record["current"]["commit"] == commit:
+        verify_installed(transport, attempt, network, inputs, candidate)
+        if resume is not None:
+            again = remote(transport, attempt, "recovered", "inspect_host", None, *inputs, commit, commission, resume)
+            need(again["commissioning"] == observed["commissioning"], "recovery proof changed")
+            retry.write_public(anchor, {"network_id": network})
         progress("This exact Taira release is already installed")
     elif not fresh:
         decision = update_existing(record, candidate, attempt, signer=profile["signer"])
@@ -474,21 +603,24 @@ def deploy(args):
              "Incompatible occupied Taira history requires a certified full-State genesis. "
              "Retain all four stores and the existing network anchor.")
     else:
-        network = initialize(candidate, profile, transport, attempt)
+        network = initialize(candidate, profile, transport, attempt, commission=commission)
+        need(network not in (host.guest.ORIGINAL_TAIRA, host.guest.REPLACEABLE_TAIRA), "unexpected incumbent")
+        verify_installed(transport, attempt, network, inputs, candidate)
+        again = remote(transport, attempt, "installed", "inspect_host", None, *inputs, commit, commission, read(marker))
+        need(again["commissioning"]["network_id"] == network, "new ledger proof changed")
         retry.write_public(anchor, {"network_id": network})
-    verify_installed(transport, attempt, network, inputs, candidate)
     retry.write_public(attempt / "completed.json", {"commit": commit, "network_id": network, "fresh_genesis": fresh})
     progress(f"Complete. Taira {commit[:12]} on {network}")
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    result.add_argument("--state-dir", type=Path, default=Path.home() / ".iroha/taira-deploy",
+    result.add_argument("--state-dir", type=Path, default=Path.home() / ".iroha/taira-kusd-deploy",
                         help="private operator settings, resumable builds and attempts")
     result.add_argument("--identity", type=Path, help="private SSH identity path for the provisioned OVH login")
     result.add_argument("--known-hosts", type=Path, help="public file containing the provisioned OVH Ed25519 key")
     result.add_argument("--controller-public-key", type=Path, help="public .pub file for SSH-signed Git commits")
-    result.add_argument("--edge-user", help="approved unprivileged edge service account (default taira-edge)")
+    result.add_argument("--edge-user", help="approved unprivileged edge service account (taira-kusd-edge)")
     result.add_argument("--base-api-port", type=int,
                         help=f"first of four consecutive Torii loopback ports (OVH default {host.OVH_BASE_PORT})")
     result.add_argument("--preserve-ledger", action="store_true",
@@ -496,33 +628,38 @@ def parser():
     result.add_argument("--replace-network", metavar="NETWORK_ID",
                         help="replace the one network covered by the owner's recorded exception with an empty genesis")
     result.add_argument("--sccp-operator-public-key", metavar="PUBLIC_KEY",
-                        help="with --replace-network, the owner-held key that administers test bridge routes")
-    result.add_argument("--fhe-governor-public-key", metavar="PUBLIC_KEY",
-                        help="with --replace-network, the owner-held key that governs the Taira FHE test policy")
+                        help="with --replace-network, the owner-held key that administers the SCCP test routes")
+    result.add_argument("--reconcile-commission", action="store_true",
+                        help="record the proof that the first attempt never started native apply, and stop")
+    result.add_argument("--retire-rollback", action="store_true",
+                        help="after a proven complete native rollback, clear the four seats, record it and stop")
+    result.add_argument("--commission-sha256", help="independent hash of the approved first-install packet")
     result.add_argument("--plan-only", action="store_true", help="print the local release scope without SSH or builds")
     return result
 
 
 def main():
     args = parser().parse_args()
+    need(args.replace_network is None and args.sccp_operator_public_key is None,
+         "no network replacement or operator override")
+    need(args.state_dir == Path.home() / ".iroha/taira-kusd-deploy", "dedicated state directory only")
     if args.plan_only:
         replacement = approved_replacement(args, None)
         scope = ("same ledger only" if args.preserve_ledger
                  else "full_inrou on fresh genesis" if replacement is not None
                  else "compatible update or full_inrou on vacant seats")
         print(f"Taira OVH Linux x86_64  •  4 validators  •  {scope}")
-        print("Verify all public Nexus signing algorithms, token creation, mint and transfer, "
-              "SCCP registration, contract deployment, call and state readback.")
-        print("Every deployment uses new ordinary accounts and spends faucet XOR, including repeats.")
         print("Build and install", ", ".join(name for name, _ in release.BINARIES))
         print("Enable package defaults plus", ", ".join(release.TAIRA_RELEASE_FEATURES))
+        if not args.preserve_ledger:
+            print("If this founds a network, its first block decides:")
+            for line in founding.choices():
+                print(f"  {line}")
         if args.preserve_ledger:
             print("Stop on vacant seats or incompatible history. Never generate genesis.")
         elif replacement is not None:
             print(f"Replace {args.replace_network} with an empty genesis and archive its four ledgers.")
-            print(f"Bridge operator {args.sccp_operator_public_key}. Keep the original BPNG network running.")
-            if "fhe_governor" in replacement:
-                print(f"FHE test policy governor {replacement['fhe_governor']}.")
+            print(f"SCCP operator {args.sccp_operator_public_key}. Keep the original BPNG network running.")
             return
         else:
             print("Keep compatible history. Initialize vacant seats only. Stop on incompatible history.")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Capture Ethereum mainnet light-client and execution responses for SCCP fixtures.
+"""Capture Ethereum light-client and execution responses for SCCP fixtures.
 
-Usage: python3 fixtures/sccp/rpc/eth/capture.py <output directory>
+Usage: python3 fixtures/sccp/rpc/eth/capture.py <mainnet|sepolia> <output directory>
 
 Captures, within a few minutes (so that the finalized block is still inside the
 eth_getProof window):
@@ -11,9 +11,11 @@ eth_getProof window):
 3. the light-client updates of the previous and the current period;
 4. the headers of the event block B (the block with the fewest transactions
    among the 64 before E) through E, the receipts of B, and the EIP-2935
-   history-contract proof of slot B mod 8191 at E.
+   history-contract proof of slot B mod 8191 at E;
+5. from Gloas on, whose beacon headers name their execution block only by hash,
+   the execution header of the bootstrap and of every update's finalized header.
 
-See README.md in this directory for the recorded summary.
+See README.md in the output directory for the recorded summary.
 """
 import json
 import os
@@ -21,19 +23,29 @@ import sys
 import urllib.error
 import urllib.request
 
-BEACON = "https://ethereum-beacon-api.publicnode.com"
-EXEC = "https://ethereum-rpc.publicnode.com"
-# publicnode refuses eth_getProof beyond a short window behind the head.
-PROOF_EXEC = "https://eth.drpc.org"
+# The beacon API, the execution API, and an execution API that serves eth_getProof at a finalized
+# block. On mainnet publicnode refuses it beyond a short window behind the head.
+SOURCES = {
+    "mainnet": (
+        "https://ethereum-beacon-api.publicnode.com",
+        "https://ethereum-rpc.publicnode.com",
+        "https://eth.drpc.org",
+    ),
+    "sepolia": (
+        "https://ethereum-sepolia-beacon-api.publicnode.com",
+        "https://ethereum-sepolia-rpc.publicnode.com",
+        "https://ethereum-sepolia-rpc.publicnode.com",
+    ),
+}
 HISTORY_CONTRACT = "0x0000F90827F1C53a10cb7A02335B175320002935"
 HISTORY_SERVE_WINDOW = 8191
 SLOTS_PER_PERIOD = 8192
 HEADERS = {"user-agent": "curl/8.7.1"}
 
 
-def get(path):
+def get(beacon, path):
     request = urllib.request.Request(
-        BEACON + path, headers={"accept": "application/json", **HEADERS}
+        beacon + path, headers={"accept": "application/json", **HEADERS}
     )
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
@@ -42,7 +54,7 @@ def get(path):
         return error.code, error.read()
 
 
-def rpc(method, params, url=EXEC):
+def rpc(method, params, url):
     body = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     ).encode()
@@ -53,7 +65,8 @@ def rpc(method, params, url=EXEC):
         return response.status, response.read()
 
 
-def main(out):
+def main(network, out):
+    BEACON, EXEC, PROOF_EXEC = SOURCES[network]
     os.makedirs(out, exist_ok=True)
     index = {}
 
@@ -67,37 +80,66 @@ def main(out):
 
     beacon_request = lambda path: {"method": "GET", "path": path, "accept": "application/json"}
 
+    def save_block(name, status, block, request):
+        count = len(block["transactions"])
+        block["transactions"] = []
+        raw = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": block}, sort_keys=True, indent=1
+        ).encode()
+        save(
+            name,
+            status,
+            raw,
+            request,
+            EXEC,
+            trimmed=f"transactions array ({count} hashes) removed; header fields unchanged",
+        )
+
+    def execution_number(header, name=None):
+        """The block number of a beacon header, whose named block is saved as `name`."""
+        if "execution" in header:
+            return int(header["execution"]["block_number"])
+        params = [header["execution_block_hash"], False]
+        status, raw = rpc("eth_getBlockByHash", params, EXEC)
+        block = json.loads(raw)["result"]
+        if name:
+            save_block(name, status, block, {"method": "eth_getBlockByHash", "params": params})
+        return int(block["number"], 16)
+
     path = "/eth/v1/beacon/light_client/finality_update"
-    status, raw = get(path)
+    status, raw = get(BEACON, path)
     finality = json.loads(raw)
     save("finality_update.json", status, raw, beacon_request(path), BEACON)
     finalized_slot = int(finality["data"]["finalized_header"]["beacon"]["slot"])
     period = finalized_slot // SLOTS_PER_PERIOD
-    e_number = int(finality["data"]["finalized_header"]["execution"]["block_number"])
+    e_number = execution_number(finality["data"]["finalized_header"])
 
     bootstrap_slot = None
     for back in range(1, 64):
         slot = period * SLOTS_PER_PERIOD - back * 32 * 40
-        status, raw = get(f"/eth/v1/beacon/headers/{slot}")
+        status, raw = get(BEACON, f"/eth/v1/beacon/headers/{slot}")
         root = json.loads(raw).get("data", {}).get("root")
         if not root:
             continue
         path = f"/eth/v1/beacon/light_client/bootstrap/{root}"
-        status, raw = get(path)
+        status, raw = get(BEACON, path)
         if status == 200:
             bootstrap_slot = slot
             save("bootstrap.json", status, raw, beacon_request(path), BEACON)
+            execution_number(json.loads(raw)["data"]["header"], "bootstrap_block.json")
             break
     assert bootstrap_slot is not None, "no bootstrap served for the previous period"
 
     path = f"/eth/v1/beacon/light_client/updates?start_period={period - 1}&count=2"
-    status, raw = get(path)
+    status, raw = get(BEACON, path)
     save("updates.json", status, raw, beacon_request(path), BEACON)
+    for index_in_list, update in enumerate(json.loads(raw)):
+        execution_number(update["data"]["finalized_header"], f"update_block_{index_in_list}.json")
 
     best = None
     blocks = {}
     for number in range(e_number - 64, e_number + 1):
-        status, raw = rpc("eth_getBlockByNumber", [hex(number), False])
+        status, raw = rpc("eth_getBlockByNumber", [hex(number), False], EXEC)
         block = json.loads(raw)["result"]
         blocks[number] = (status, block)
         count = len(block["transactions"])
@@ -106,22 +148,15 @@ def main(out):
     b_number = best[0]
     for number in range(b_number, e_number + 1):
         status, block = blocks[number]
-        count = len(block["transactions"])
-        block["transactions"] = []
-        raw = json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "result": block}, sort_keys=True, indent=1
-        ).encode()
-        save(
+        save_block(
             f"block_{number}.json",
             status,
-            raw,
+            block,
             {"method": "eth_getBlockByNumber", "params": [hex(number), False]},
-            EXEC,
-            trimmed=f"transactions array ({count} hashes) removed; header fields unchanged",
         )
 
     params = [hex(b_number)]
-    status, raw = rpc("eth_getBlockReceipts", params)
+    status, raw = rpc("eth_getBlockReceipts", params, EXEC)
     save(
         f"receipts_{b_number}.json",
         status,
@@ -157,4 +192,4 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2])

@@ -2,11 +2,6 @@
 fn nonzero(byte: u8) -> [u8; 32] {
     [byte; 32]
 }
-fn network_id(byte: u8) -> NetworkId {
-    NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
-        Hash::prehashed(nonzero(byte)),
-    ))
-}
 fn p256_point(multiple: u64) -> PrivacyP256PointV1 {
     let compressed = crate::privacy_engines::p256::CompressedPointV1::from_projective(
         ProjectivePoint::generator() * Scalar::from(multiple),

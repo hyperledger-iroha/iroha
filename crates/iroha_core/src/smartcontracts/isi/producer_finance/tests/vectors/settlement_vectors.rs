@@ -358,6 +358,8 @@ impl Invoice {
             order: c.order,
             claim: c.schedule[0].id,
             deadline: c.schedule[0].deadline,
+            reviewer: digest(&m.appeal).unwrap(),
+            review_at: c.review_at().unwrap(),
             currency: [60; 32],
             custodian: digest(&m.custodian).unwrap(),
             inspector: digest(&c.inspector).unwrap(),

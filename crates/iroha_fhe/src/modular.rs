@@ -255,24 +255,6 @@ pub fn primitive_root_of_order_with_candidate_limit(
     None
 }
 
-/// Residue of a big-endian byte string modulo a word modulus by Horner's rule.
-///
-/// The accumulator stays canonical, so each step is a branch-free canonical
-/// addition of a `u128`-reduced product. Returns zero when `modulus` is zero.
-#[must_use]
-pub fn reduce_be_bytes_mod_u64(bytes: &[u8], modulus: u64) -> u64 {
-    if modulus == 0 {
-        return 0;
-    }
-    bytes.iter().fold(0_u64, |accumulator, byte| {
-        add_mod_canonical_u64(
-            mul_mod_u64(accumulator, 256 % modulus, modulus),
-            u64::from(*byte) % modulus,
-            modulus,
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,7 +368,6 @@ mod tests {
         assert_eq!(mod_pow_u64(3, 0, 0), 1);
         assert_eq!(mod_pow_u64(3, 2, 0), 0);
         assert_eq!(mod_inv_prime_u64(3, 0), None);
-        assert_eq!(reduce_be_bytes_mod_u64(&[1, 2, 3], 0), 0);
         assert!(!is_primitive_root_of_order(0, 3, 4));
         assert_eq!(primitive_root_of_order_with_candidate_limit(0, 4, 8), None);
     }
@@ -528,24 +509,6 @@ mod tests {
                 .expect("registered limb supports order 128");
             assert!(is_primitive_root_of_order(modulus, root, 128));
         }
-    }
-
-    #[test]
-    fn big_endian_bytes_reduce_like_the_integer_they_encode() {
-        let bytes = [
-            0x12_u8, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x0F, 0x1E, 0x2D, 0x3C, 0x4B,
-        ];
-        let mut wide = 0_u128;
-        for byte in bytes {
-            wide = (wide << 8) | u128::from(byte);
-        }
-        for modulus in [1_u64, 2, 17, 2_013_265_921, (1 << 62) - 57, u64::MAX] {
-            assert_eq!(
-                u128::from(reduce_be_bytes_mod_u64(&bytes, modulus)),
-                wide % u128::from(modulus)
-            );
-        }
-        assert_eq!(reduce_be_bytes_mod_u64(&[], 17), 0);
     }
 
     #[test]

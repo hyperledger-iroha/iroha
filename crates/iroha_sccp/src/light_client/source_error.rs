@@ -1,10 +1,8 @@
 //! Typed source-retry classification shared by callers of the native verifier.
 
-use super::{BscLcError, EthereumLcError, SccpLcError, TonLcError};
+use super::{BscLcError, EthereumLcError, SccpLcError, SolanaLcError, TonLcError};
 use crate::{
-    ethereum_native::EthereumLightClientError,
-    ethereum_source::EthereumExecutionError,
-    solana::{attestation::SolanaAttestationError, proof::SolanaProofError},
+    ethereum_native::EthereumLightClientError, ethereum_source::EthereumExecutionError,
     ton_native::TonNativeSourceError,
 };
 
@@ -80,19 +78,21 @@ impl SccpLcError {
                 },
             },
             Self::Solana(error) => match error {
-                SolanaProofError::NoEvent
-                | SolanaProofError::UnsupportedTime { .. }
-                | SolanaProofError::InFuture { .. }
-                | SolanaProofError::Attestation(SolanaAttestationError::BadCommittee) => false,
-                SolanaProofError::Record(_)
-                | SolanaProofError::BadClock
-                | SolanaProofError::OtherCluster
-                | SolanaProofError::Attestation(
-                    SolanaAttestationError::OtherGeneration { .. }
-                    | SolanaAttestationError::BadSigners
-                    | SolanaAttestationError::NotMember
-                    | SolanaAttestationError::BadSignature,
-                ) => true,
+                SolanaLcError::UnsupportedFork { .. }
+                | SolanaLcError::UnsupportedSlot { .. }
+                | SolanaLcError::MalformedStoredSet { .. }
+                | SolanaLcError::MalformedEvent
+                | SolanaLcError::NotNextSet { .. }
+                | SolanaLcError::ResourceLimit => false,
+                SolanaLcError::InvalidSigners
+                | SolanaLcError::InvalidAggregateSignature
+                | SolanaLcError::InsufficientStake { .. }
+                | SolanaLcError::BrokenAncestry { .. }
+                | SolanaLcError::InvalidShred
+                | SolanaLcError::InvalidMarker
+                | SolanaLcError::InvalidTransaction
+                | SolanaLcError::WitnessMismatch
+                | SolanaLcError::InvalidSet => true,
             },
         }
     }
@@ -176,10 +176,6 @@ mod tests {
             SccpLcError::Bsc(BscLcError::InvalidAggregateSignature),
             SccpLcError::Bsc(BscLcError::Receipt(EthereumLcError::AncestryAnchorMismatch)),
             SccpLcError::Ton(TonLcError::Native(TonNativeSourceError::InvalidSignatures)),
-            SccpLcError::Solana(SolanaProofError::Attestation(
-                SolanaAttestationError::BadSignature,
-            )),
-            SccpLcError::Solana(SolanaProofError::BadClock),
         ];
         for error in positive {
             assert!(error.is_invalid_source_data(), "{error:?}");
@@ -215,10 +211,6 @@ mod tests {
             SccpLcError::Ton(TonLcError::Native(TonNativeSourceError::ResourceLimit)),
             SccpLcError::Ton(TonLcError::Native(
                 TonNativeSourceError::UnsuccessfulTransaction,
-            )),
-            SccpLcError::Solana(SolanaProofError::NoEvent),
-            SccpLcError::Solana(SolanaProofError::Attestation(
-                SolanaAttestationError::BadCommittee,
             )),
         ];
         for error in negative {

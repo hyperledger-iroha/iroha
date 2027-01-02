@@ -44,6 +44,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     ) -> Result<u64, ivm::VMError> {
         let mut boundary_gas = ivm::gas::G_CALL_CONTRACT;
         let meter = |gas, error| ivm::VMError::metered(gas, error);
+        ivm::host::preflight_reserved_syscall_gas(vm, boundary_gas)?;
         if self.nested_contract_call_depth >= MAX_NESTED_CONTRACT_CALL_DEPTH {
             return Err(meter(
                 boundary_gas,

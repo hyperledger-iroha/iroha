@@ -11,11 +11,14 @@
 //! ethereum_execution = []
 //! ethereum_beacon = []
 //! bsc = []
-//! solana = []
 //! ton_liteservers = []
 //! ton_testnet_liteservers = []
+//! solana_testnet = []
+//! ethereum_sepolia_execution = []
+//! ethereum_sepolia_beacon = []
 //!
-//! [sccp.fee_caps]                     # refuse EIP-1559 quotes above these (wei, nonzero)
+//! [sccp.fee_caps]                     # refuse EIP-1559 quotes above these (wei, nonzero);
+//!                                     # the Ethereum caps hold for mainnet and Sepolia
 //! ethereum_max_fee_per_gas_wei = 200000000000         # 200 gwei
 //! ethereum_max_total_fee_wei = 250000000000000000     # 0.25 ETH: gasLimit × maxFeePerGas
 //! bsc_max_fee_per_gas_wei = 20000000000               # 20 gwei
@@ -34,7 +37,6 @@
 //! runtime_code_hash = "0x…"           # EVM: keccak256 of the runtime code
 //! # TON instead: master_account = "0x…" and
 //! # minter_code, wallet_code, bucket_code = { hash = "0x…", depth = N }
-//! # Solana instead: program = "<Base58>", route = "<Base58>" and program_hash = "0x…"
 //! ```
 //!
 //! # Where the table lives
@@ -146,7 +148,7 @@ pub struct SccpClientConfig {
     pub secret_headers: Vec<SccpSecretHeader>,
     /// Pinned deployments.
     pub deployments: SccpPinnedDeploymentsV1,
-    /// EIP-1559 fee caps of Ethereum transactions.
+    /// EIP-1559 fee caps of Ethereum transactions, on mainnet and Sepolia.
     pub ethereum_fee_caps: EvmFeeCapsV1,
     /// EIP-1559 fee caps of BSC transactions.
     pub bsc_fee_caps: EvmFeeCapsV1,
@@ -157,7 +159,9 @@ impl SccpClientConfig {
     #[must_use]
     pub fn evm_fee_caps(&self, network: SccpNetworkV1) -> Option<EvmFeeCapsV1> {
         match network {
-            SccpNetworkV1::EthereumMainnet => Some(self.ethereum_fee_caps),
+            SccpNetworkV1::EthereumMainnet | SccpNetworkV1::EthereumSepolia => {
+                Some(self.ethereum_fee_caps)
+            }
             SccpNetworkV1::BscMainnet => Some(self.bsc_fee_caps),
             _ => None,
         }
@@ -360,7 +364,6 @@ fn parse_endpoints(
             errors,
         ),
         bsc: http(&user.bsc, "bsc", endpoints::BSC, errors),
-        solana: http(&user.solana, "solana", endpoints::SOLANA, errors),
         ton_liteservers: ton(
             &user.ton_liteservers,
             "ton_liteservers",
@@ -371,6 +374,24 @@ fn parse_endpoints(
             &user.ton_testnet_liteservers,
             "ton_testnet_liteservers",
             endpoints::TON_TESTNET_LITESERVERS,
+            errors,
+        ),
+        solana_testnet: http(
+            &user.solana_testnet,
+            "solana_testnet",
+            endpoints::SOLANA_TESTNET,
+            errors,
+        ),
+        ethereum_sepolia_execution: http(
+            &user.ethereum_sepolia_execution,
+            "ethereum_sepolia_execution",
+            endpoints::ETHEREUM_SEPOLIA_EXECUTION,
+            errors,
+        ),
+        ethereum_sepolia_beacon: http(
+            &user.ethereum_sepolia_beacon,
+            "ethereum_sepolia_beacon",
+            endpoints::ETHEREUM_SEPOLIA_BEACON,
             errors,
         ),
     }
@@ -474,13 +495,6 @@ fn ton_code(field: &str, entry: Option<&SccpTonCodeEntry>) -> Result<SccpTonCode
     })
 }
 
-/// Decode the Base58 address of a Solana account.
-fn solana_account(field: &str, text: Option<&str>) -> Result<[u8; 32], String> {
-    let text = text.ok_or_else(|| format!("{field} is required for Solana"))?;
-    iroha_sccp::solana::address::decode(text)
-        .ok_or_else(|| format!("{field} must be a Solana address in Base58"))
-}
-
 /// Build the deployment of one entry, checking that exactly the fields of its family are set.
 fn entry_deployment(
     entry: &SccpPinnedDeploymentEntry,
@@ -502,29 +516,14 @@ fn entry_deployment(
         || entry.wallet_code.is_some()
         || entry.bucket_code.is_some();
     let solana_fields =
-        entry.program.is_some() || entry.route.is_some() || entry.program_hash.is_some();
-    if solana_fields && network != SccpNetworkV1::SolanaMainnet {
+        entry.program.is_some() || entry.program_hash.is_some() || entry.bridge.is_some();
+    if solana_fields && !network.is_solana() {
         return Err(format!(
-            "program, route and program_hash are not {} fields",
+            "program, program_hash and bridge are not {} fields",
             entry.network
         ));
     }
-    let deployment = if network == SccpNetworkV1::SolanaMainnet {
-        if evm_fields || ton_fields {
-            return Err("Solana takes only program, route and program_hash".to_owned());
-        }
-        SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
-            program: solana_account("program", entry.program.as_deref())?,
-            route: solana_account("route", entry.route.as_deref())?,
-            program_hash: parse_hex_fixed::<32>(
-                "program_hash",
-                entry
-                    .program_hash
-                    .as_deref()
-                    .ok_or("program_hash is required for Solana")?,
-            )?,
-        })
-    } else if network.is_ton() {
+    let deployment = if network.is_ton() {
         if evm_fields {
             return Err("address and runtime_code_hash are not TON fields".to_owned());
         }
@@ -537,6 +536,27 @@ fn entry_deployment(
             minter_code: ton_code("minter_code", entry.minter_code.as_ref())?,
             wallet_code: ton_code("wallet_code", entry.wallet_code.as_ref())?,
             bucket_code: ton_code("bucket_code", entry.bucket_code.as_ref())?,
+        })
+    } else if network.is_solana() {
+        if evm_fields || ton_fields {
+            return Err("a Solana deployment has only program, program_hash and bridge".to_owned());
+        }
+        let key = |name: &str, value: &Option<String>| {
+            value
+                .as_deref()
+                .and_then(iroha_sccp_rpc::solana::base58::decode_key)
+                .ok_or_else(|| format!("{name} must be a Solana address"))
+        };
+        SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+            program: key("program", &entry.program)?,
+            program_hash: parse_hex_fixed::<32>(
+                "program_hash",
+                entry
+                    .program_hash
+                    .as_deref()
+                    .ok_or("program_hash is required for Solana")?,
+            )?,
+            bridge: key("bridge", &entry.bridge)?,
         })
     } else {
         if ton_fields {
@@ -638,8 +658,46 @@ mod tests {
             wallet_code: None,
             bucket_code: None,
             program: None,
-            route: None,
             program_hash: None,
+            bridge: None,
+        }
+    }
+
+    #[test]
+    fn a_solana_pin_takes_its_own_fields_only() {
+        let key = |byte: u8| iroha_sccp_rpc::solana::base58::encode(&[byte; 32]);
+        let good = SccpPinnedDeploymentEntry {
+            network: "solana-testnet".to_owned(),
+            address: None,
+            runtime_code_hash: None,
+            program: Some(key(1)),
+            program_hash: Some(format!("0x{}", "02".repeat(32))),
+            bridge: Some(key(3)),
+            ..evm_entry("", 1)
+        };
+        assert_eq!(
+            entry_deployment(&good).expect("pin"),
+            (
+                SccpNetworkV1::SolanaTestnet,
+                SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+                    program: [1; 32],
+                    program_hash: [2; 32],
+                    bridge: [3; 32],
+                })
+            )
+        );
+        let changes: [fn(&mut SccpPinnedDeploymentEntry); 6] = [
+            |entry| entry.program = None,
+            |entry| entry.program_hash = None,
+            |entry| entry.bridge = Some("0x03".to_owned()),
+            |entry| entry.address = Some("11".repeat(20)),
+            |entry| entry.master_account = Some("11".repeat(32)),
+            |entry| entry.network = "ton-testnet".to_owned(),
+        ];
+        for change in changes {
+            let mut other = good.clone();
+            change(&mut other);
+            assert!(entry_deployment(&other).is_err());
         }
     }
 
@@ -726,6 +784,11 @@ mod tests {
                 max_total_fee: u128::from(defaults::ETHEREUM_MAX_TOTAL_FEE_WEI),
             })
         );
+        assert_eq!(
+            config.evm_fee_caps(SccpNetworkV1::EthereumSepolia),
+            config.evm_fee_caps(SccpNetworkV1::EthereumMainnet)
+        );
+        assert_eq!(config.evm_fee_caps(SccpNetworkV1::SolanaTestnet), None);
         assert_eq!(
             config.evm_fee_caps(SccpNetworkV1::BscMainnet),
             Some(EvmFeeCapsV1 {
@@ -819,10 +882,6 @@ bucket_code = {{ hash = "0x{h}", depth = 3 }}
         assert_eq!(
             config.endpoints.bsc,
             compiled_http_endpoints(node_defaults::sccp::endpoints::BSC)
-        );
-        assert_eq!(
-            config.endpoints.solana,
-            compiled_http_endpoints(node_defaults::sccp::endpoints::SOLANA)
         );
         assert_eq!(config.endpoints.ton_liteservers.len(), 1);
         assert_eq!(config.endpoints.ton_testnet_liteservers.len(), 1);
@@ -992,51 +1051,6 @@ bucket_code = {{ hash = "0x{h}", depth = 3 }}
         assert!(
             entry_deployment(&evm_fields_on_ton).is_err(),
             "TON takes no EVM fields"
-        );
-
-        let solana = SccpPinnedDeploymentEntry {
-            network: "solana-mainnet".to_owned(),
-            address: None,
-            runtime_code_hash: None,
-            program: Some(iroha_sccp::solana::address::encode(&[7; 32])),
-            route: Some(iroha_sccp::solana::address::encode(&[8; 32])),
-            program_hash: Some(format!("0x{}", "09".repeat(32))),
-            ..good.clone()
-        };
-        assert_eq!(
-            entry_deployment(&solana),
-            Ok((
-                SccpNetworkV1::SolanaMainnet,
-                SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
-                    program: [7; 32],
-                    route: [8; 32],
-                    program_hash: [9; 32],
-                })
-            ))
-        );
-        let mut hexadecimal = solana.clone();
-        hexadecimal.route = Some(format!("0x{}", "08".repeat(32)));
-        assert!(
-            entry_deployment(&hexadecimal)
-                .unwrap_err()
-                .contains("Base58")
-        );
-        let mut incomplete = solana.clone();
-        incomplete.program_hash = None;
-        assert!(
-            entry_deployment(&incomplete)
-                .unwrap_err()
-                .contains("required")
-        );
-        let mut both = solana.clone();
-        both.address.clone_from(&good.address);
-        assert!(entry_deployment(&both).unwrap_err().contains("only"));
-        let mut elsewhere = solana;
-        elsewhere.network = "ton-mainnet".to_owned();
-        assert!(
-            entry_deployment(&elsewhere)
-                .unwrap_err()
-                .contains("not ton")
         );
 
         let mut errors = Vec::new();

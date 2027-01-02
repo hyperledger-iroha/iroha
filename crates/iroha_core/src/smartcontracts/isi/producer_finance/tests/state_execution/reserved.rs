@@ -4,6 +4,7 @@ use crate::runtime::obligations::{Step, step};
 
 mod advance;
 mod enrolled;
+mod plant;
 mod policy;
 mod productive;
 mod succession;
@@ -12,6 +13,10 @@ mod uid;
 // The fixture has no enacted authorization. Replay its monetary journal and
 // reconcile claims independently, leaving the startup authority gate intact.
 pub(super) fn check_replay(state: &State, m: &MandateV1) {
+    assert!(replay_prefix(state, m));
+}
+
+fn replay_prefix(state: &State, m: &MandateV1) -> bool {
     let view = state.view();
     let world = view.world();
     let book = read::<Book>(world, "book", m.facility).unwrap().unwrap();
@@ -64,7 +69,12 @@ pub(super) fn check_replay(state: &State, m: &MandateV1) {
         }
         accounts.check(&replay.book).unwrap();
     }
-    assert!(withheld);
+    for (id, loan) in &replay.loans {
+        assert_eq!(
+            read::<Loan>(world, "order", *id).unwrap().as_ref(),
+            Some(loan)
+        );
+    }
     assert_eq!(replay.book, book);
     let id = m.id().unwrap();
     assert_eq!(
@@ -92,6 +102,7 @@ pub(super) fn check_replay(state: &State, m: &MandateV1) {
         validate_restore(world, state.network_id_ref(), height, Some(height * 1_000)),
         Err("economic State reconciliation failed (Unauthorized)".to_owned())
     );
+    withheld
 }
 
 fn check_provider(state: &State, m: &MandateV1, h: u64, paid: u64, revision: u64) {

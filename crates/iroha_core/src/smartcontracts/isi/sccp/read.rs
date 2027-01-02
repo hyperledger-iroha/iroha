@@ -117,6 +117,8 @@ fn capabilities_fields(
         chain_id,
         profiles,
         profiles_policy_hash,
+        outbound_transfer_limits: super::transfer_limit::in_force(world)
+            .map_err(|_| native::SccpNativeReadError::Unavailable("SCCP transfer limits"))?,
         limits: SccpReadLimitsV1::v1(),
         path_templates,
     })
@@ -347,10 +349,7 @@ mod tests {
         let mut stx = block.transaction();
         let genesis = light_client_profiles(&*stx.world, 4);
         let networks: Vec<_> = genesis.iter().map(|status| status.network).collect();
-        let mut expected = SCCP_LC_PROFILE_NETWORKS_V1.to_vec();
-        // Solana has no version until the Parliament activates the first one.
-        expected.retain(|network| !network.is_attested());
-        assert_eq!(networks, expected);
+        assert_eq!(networks, SCCP_LC_PROFILE_NETWORKS_V1.to_vec());
         let catalog = SccpLcProfileCatalogV1::compiled();
         for status in &genesis {
             assert_eq!(status.version, 1);

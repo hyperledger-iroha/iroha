@@ -40,6 +40,7 @@ This crate hosts cross-component tests for Iroha.
   [opt-in FFmpeg test](../specs/taikai_ingest_plan.md#decode-a-mirrored-stream-after-losing-the-first-operator)
   runs two CLI watchers and decodes both renditions from the surviving shards.
 - Native SCCP genesis and finality: `cargo test -p integration_tests --test sccp_lanes -- --nocapture` requires four production validator processes, genuine NPoS registrations before SCCP initialization, an ordinary committed transaction and the same certified SCCP result on every peer, each authenticated against signed genesis with an exact quorum. It also rejects a privileged SCCP proposal while the qualified Parliament ballot is unavailable. No `parliament-test-signers` feature is used; this smoke test does not qualify an external value corridor. After success it exports only public signed genesis, the initial generation and an original live certificate to `target/sccp-continuation/live-fourpeer-sccp.json` for independent destination checkpoint replay. For concurrent runs set `IROHA_TEST_SCCP_EVIDENCE_DIR` to a fresh private directory per invocation. The checkpoint, heartbeat progress, rotation and forgery exports use the same directory.
+- SCCP routes of the Taira testnet, on request: `sccp_sepolia` and `sccp_solana` found a network with the testnets recipe of the SCCP foundation and drive the released commands against the contract of this checkout on a local EVM under Sepolia's chain id, and against a local Solana cluster. `sccp_all_routes` runs both and the TON route on one network at the same time. The head of each test file lists what it needs. Each of these tests waits for a real change of the validator generation, so it takes about 80 minutes.
 - Native payment receipt and customer credit: `cargo test -p integration_tests --test core_api native_payment_receipt:: -- --nocapture` joins actual Core execution and nonzero fees to independently genesis-pinned SDK verification and the durable bank inbox/outbox. It covers distinct carriers for one payer-owned intent, insufficient funds, rejection of the duplicate as a successful receipt, recovery after certified replay, and credit recovery at the final block without successor traffic. A separately finalized full return uses one receiver-owned identity across gateways and restart, charges once, and preserves the original successful receipt. Its four fixture validators certify execution in process; it does not qualify a deployed four-peer network.
 - Real native payment recovery: `cargo test -p integration_tests --test core_api native_payment_network:: -- --nocapture` requires four live validator processes, a funded payer and a nonzero fee. It restarts all validators and the payment/inbox owners, reauthenticates the final payment from independent genesis pins, retries from a second gateway journal and checks one monetary effect and one customer credit without producing a successor block. A skipped network startup fails this acceptance scenario.
 - The explicit KAGEMUSHA network setup exporter is
@@ -758,22 +759,6 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   executor path. The fixture builders are non-shipping and require the explicit
   feature. Run the enforced release gate with
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_retained_network::canonical_retained_exact12_actions_survive_four_peer_adversarial_replay_and_restart -- --exact --nocapture --test-threads=1`.
-- The positive ZK-AMS/Vega acceptance suite in
-  `tests/privacy_exact12_zk_ams_vega_network.rs` exercises canonical native
-  proving under default protocol limits, issuer and registry governance,
-  corrupted statement/proof and parameter binding rejection, exact replay,
-  four-validator finality, and restarted-validator recovery. It remains an
-  enforced release-evidence gate: an unavailable native relation is a failure.
-  Run the combined scenario with
-  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_zk_ams_vega_network::canonical_zk_ams_and_vega_actions_survive_four_validator_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
-- The positive ZK-X509 production-action scenario in
-  `tests/privacy_exact12_zk_x509_network.rs` retains trust-anchor,
-  certificate-policy and signed-CRL governance, native semantic negatives,
-  exact replay, and cold-restart coverage. Its compiled profile currently
-  refuses because the joint security reduction is incomplete, so the scenario
-  fails before it can establish network acceptance. Resource receipts alone
-  cannot satisfy that missing cryptographic construction. Run it with
-  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_zk_x509_network::canonical_zk_x509_action_survives_four_peer_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
 - The canonical exact-12 catalog and ordinary resource-policy network scenario
   lives in `tests/privacy_exact12_activation_network.rs` in `network_functional`.
   It checks native availability without protocol registration, unauthorized and

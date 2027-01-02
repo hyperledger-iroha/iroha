@@ -6328,6 +6328,14 @@ const CARRIERS: &[Carrier] = &[
                 "bounded PQ beacon availability packet checked against the locally authenticated committee and certified round",
             ),
             (
+                "NetworkMessage.SccpShare",
+                "bounded shares and certificates of final blocks for other chains, each checked against the receiver's own final block, and requests that name heights only",
+            ),
+            (
+                "NetworkMessage.Xmss",
+                "bounded request for, or public XMSS share of, one committed Global height: a share is verified against the genesis roster, and no packet orders or signs anything",
+            ),
+            (
                 "NetworkMessage.PeersGossiper",
                 "peer addresses and transport capabilities",
             ),
@@ -10282,7 +10290,7 @@ fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
     let owners = domain_owners();
     for (literal, path, owner) in [
         (
-            r"iroha.sccp.light_client.solana-mainnet.v1",
+            r"iroha.sccp.light_client.solana-testnet.v1",
             "crates/iroha_core/src/runtime/catalog/global_foundation.rs",
             DomainOwner::Other(Use::Name),
         ),
@@ -10964,11 +10972,12 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// their fixtures may name the model without creating that owner. A new canonical ballot
 /// table or cell requires review of its corpus, roster and result commitments.
 ///
-/// The node links `iroha_parliament_ballot` for the anonymous family (design §12.3,
-/// slices 2 and 3) and for the application polls: the family's reducer drives the board's registration ledger and seal, its
-/// lifecycle adapters and its positioned pass drive the board's schedule, opening, casting
-/// clock and closure, and the `iroha.governance.parliament.anonymous.v1` addition keeps its
-/// attempts, credentials and boards in exactly three tables. The node separately binds
+/// The node links `iroha_parliament_ballot` for the anonymous family (design §12.3, slices 2
+/// and 3) and for the application polls reviewed below. In the family its reducer drives the
+/// board's registration ledger and seal, its lifecycle adapters and its positioned pass drive
+/// the board's schedule, opening, casting clock and closure, and the
+/// `iroha.governance.parliament.anonymous.v1` addition keeps its attempts, credentials and
+/// boards in exactly three tables. The node separately binds
 /// the SCCP service statement and reconciliation review. Each ballot model tag hashes one
 /// record or message those tables keep as content (a roster, a registration mapping, a corpus
 /// entry, a closure, and in a lifecycle receipt an attempt State or a board record); none
@@ -10979,17 +10988,27 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// row. The registration custody in `parliament_registration.rs` writes no State and has one
 /// consumer, the credential handler.
 ///
-/// Application polls (`specs/application_polls.md`) keep their boards and ballots outside
-/// those tables, as rows of `world.smart_contract_state`. They may, because they are no
-/// Parliament State: that canonical table is bound row by row into the certified World state
-/// root, the poll module writes only under its own prefix, which no contract can own
-/// (`no_contract_reaches_an_application_poll_row`), it writes no other table, and every
-/// ballot asks Parliament's board table first. Its ML-DSA owner also reads the consensus
-/// schedule and takes a one-use permission that the executor keeps in the transaction and
-/// never in State. [`assert_application_poll_custody`]
-/// checks these reasons. Ballot State outside the three tables and the poll prefix, another
-/// node use of a ballot crate, a State write in the custody or another consumer requires this
-/// review again.
+/// The application polls of `governance/application_poll.rs` add no table and use no `PARL/`
+/// tag. Every row they keep is a row of `world.smart_contract_state` under the prefix
+/// `sc/application_poll_v1/`: one board per poll, one summary of the result of an ended poll
+/// with at least one ballot, its deadline, the seat counters and the ring of the last 200
+/// enrollments. Three paths write there and no other: the enrollment, which is the only
+/// instruction of a transaction signed by the account that it seats, the anonymous ballot
+/// input with its proof, and the start of a block, which retires ended polls and boards that
+/// did not reach three seats in time. A contract writes below `sc/` followed by the 64
+/// hexadecimal digits of its own address digest, and a program without a contract address is
+/// refused below `sc/`. The digests that the node writes into these rows name the poll
+/// (`iroha.app.poll.v1`, also in the row name), the accounts of the seats and the frame of
+/// each counted ballot, and the summary of an ended poll keeps the digest of its result for a
+/// recount (`iroha.app.poll.result.v1`). Credential commitments and nullifiers are values of
+/// the enrollments and ballots themselves. The digest of the sealed roster
+/// (`uranai.taira.sealed.v1`) is computed again from the board whenever a ballot names it and
+/// enters a row only within the result digest. Each digest covers one record and none is a
+/// commitment of State: the World root binds these rows like every other row of their table.
+///
+/// Ballot State outside the three tables and that prefix, another writer of the prefix,
+/// another node use of a ballot crate, a State write in the custody or another consumer
+/// requires this review again.
 #[test]
 fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     const MODULE: &str = "crates/iroha_data_model/src/governance/anonymous_ballot";
@@ -11176,6 +11195,10 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     // Its verifier uses the envelope and payload digests for local scheduling and keeps
     // proof results only for identical frames and contexts. Neither the pool nor its
     // admission test fixture owns a State table or contributes a World commitment.
+    // The application polls check the stamp and the proof of a ballot against their own board,
+    // once for admission and again inside the block that records it. The ballot partition
+    // admits and verifies their ballots too: it tells an invalid proof from a local failure
+    // and keeps both outcomes outside State. The last two uses of the verifier are its tests.
     // The codec refusal adapter borrows the original local cause through typed ballot errors.
     assert_eq!(
         node_uses,
@@ -11214,7 +11237,7 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
             ),
             (
                 "crates/iroha_core/src/queue/anonymous_ballots.rs",
-                "use iroha_parliament_ballot::application::{Error as Verification, precheck};"
+                "use iroha_parliament_ballot::application::Error as Verification;"
             ),
             (
                 "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
@@ -11223,6 +11246,14 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
             (
                 "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
                 "use iroha_parliament_ballot::{ballot::precheck_admission_v1, board::BoardsAtAdmissionV1};"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
+                "use iroha_parliament_ballot::ballot::VerificationUnavailableV1;"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
+                "|| iroha_parliament_ballot::application::verify(session, poll, &seats, &envelope),"
             ),
         ],
         "the node uses a ballot crate differently: {REVIEW}"
@@ -11304,8 +11335,8 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         "{REVIEW}"
     );
 
-    // The module writes three rows under its own prefix. The Parliament board is
-    // consulted only to keep its scopes separate from the application route.
+    // The module reads the block, the network, the stamp policy and the selection. It never
+    // names the board of Parliament: each route below asks that board first.
     let module = compact(POLL);
     let (module, _) = module
         .split_once("#[cfg(test)]")
@@ -11313,36 +11344,36 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     assert_eq!(
         members(module, "tx."),
         names(&[
-            "block_height",
+            "_curr_block",
             "block_unix_timestamp_ms",
+            "direct_application_enrollment",
             "direct_mldsa_poll_enrollment",
             "network_id",
             "world",
         ]),
         "{REVIEW}"
     );
-    // The permission is a flag of the running transaction. Enrollment takes it, so one signed
-    // instruction registers once; no row records it.
-    assert_eq!(module.matches("direct_mldsa_poll_enrollment").count(), 1);
-    assert!(
-        module.contains("!std::mem::take(&muttx.direct_mldsa_poll_enrollment)"),
-        "{REVIEW}"
-    );
+    // Both permissions are flags of the running transaction. Enrollment takes them, so one
+    // signed instruction registers once; no row records them.
+    for flag in [
+        "direct_application_enrollment",
+        "direct_mldsa_poll_enrollment",
+    ] {
+        assert_eq!(module.matches(flag).count(), 1, "{flag}: {REVIEW}");
+        assert!(
+            module.contains(&format!("!std::mem::take(&muttx.{flag})")),
+            "{flag}: {REVIEW}"
+        );
+    }
     assert_eq!(
         members(module, "world."),
-        names(&[
-            "parliament_anonymous_boards",
-            "runtime_selection",
-            "smart_contract_state"
-        ]),
+        names(&["parameters", "runtime_selection", "smart_contract_state"]),
         "{REVIEW}"
     );
-    assert_eq!(module.matches("parliament_anonymous_boards").count(), 1);
-    assert!(module.contains("world.parliament_anonymous_boards().get(scope).is_none()"));
+    assert!(!module.contains("parliament_anonymous_boards"), "{REVIEW}");
     let history = compact(HISTORY);
-    let (history, _) = history
-        .split_once("#[cfg(test)]")
-        .expect("history tests last");
+    // Tests of this module, when it holds any, come last; without them the whole file counts.
+    let history = history.split("#[cfg(test)]").next().unwrap_or_default();
     assert_eq!(
         members(history, "world."),
         names(&["smart_contract_state"]),
@@ -11354,7 +11385,11 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         "{REVIEW}"
     );
     assert!(!history.contains("smart_contract_state."), "{REVIEW}");
-    assert_eq!(members(history, "history."), names(&["block"]), "{REVIEW}");
+    assert_eq!(
+        members(history, "history."),
+        names(&["authenticated_execution"]),
+        "{REVIEW}"
+    );
     assert!(!history.contains("StateTransaction"), "{REVIEW}");
     // The rules of the ML-DSA owner only read: the selected owner and the schedule of this height.
     let rules = compact(MLDSA);
@@ -11375,9 +11410,17 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     for write in [".insert(", ".remove(", ".get_mut(", ".set("] {
         assert!(!rules.contains(write), "{write}: {REVIEW}");
     }
-    // The executor gives the permission to one directly signed instruction and withdraws it.
+    // The executor gives each permission to one directly signed instruction and withdraws it.
     let executor = compact(EXECUTOR);
-    assert_eq!(executor.matches("application_poll::").count(), 1);
+    assert_eq!(executor.matches("application_poll::").count(), 2);
+    assert_eq!(executor.matches("direct_application_enrollment").count(), 2);
+    let (_, sole) = executor
+        .split_once("state_transaction.direct_application_enrollment=matches!(")
+        .expect("the executor decides whether the instruction is the sole signed one");
+    assert!(
+        sole.contains("state_transaction.direct_application_enrollment=false;"),
+        "{REVIEW}"
+    );
     assert_eq!(executor.matches("direct_mldsa_poll_enrollment").count(), 2);
     let (_, armed) = executor
         .split_once(
@@ -11392,20 +11435,37 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     let table_uses = module.replace("smart_contract_state()", "smart_contract_state");
     assert_eq!(
         members(&table_uses, "smart_contract_state."),
-        names(&["get", "insert"]),
+        names(&["get", "insert", "range", "remove"]),
         "{REVIEW}"
     );
-    let written: Vec<&str> = module
-        .split("smart_contract_state.insert(")
-        .skip(1)
-        .filter_map(|call| call.split_once(',').map(|(key, _)| key))
-        .collect();
+    let changed = |call: &str, end: &str| -> Vec<String> {
+        module
+            .split(call)
+            .skip(1)
+            .filter_map(|rest| rest.split_once(end).map(|(key, _)| key.to_owned()))
+            .collect()
+    };
+    // Counters, the board, its deadlines, the ring of enrollments, the result summary and the
+    // board with one more ballot. A start of a block removes the rows that it found below the
+    // prefix; a zero counter and a passed opening leave no row.
     assert_eq!(
-        written,
-        ["path", "proof_key(&poll.session", "key(&poll.session)"],
+        changed("smart_contract_state.insert(", ","),
+        [
+            "name",
+            "poll_path",
+            "expiry(opens",
+            "expiry(closes+RETENTION",
+            "slot",
+            "result(&session)",
+            "key(&poll.session)",
+        ],
         "{REVIEW}"
     );
-    assert_eq!(module.matches("letpath=key(&session);").count(), 1);
+    assert_eq!(
+        changed("smart_contract_state.remove(", ")"),
+        ["name", "expiry(opens,&session", "row", "index"],
+        "{REVIEW}"
+    );
     // Both key functions, and nothing else in the module, build a key, and from the prefix.
     let text = source(POLL);
     let text = text
@@ -11419,10 +11479,16 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
             .filter(|literal| literal.contains("PREFIX") || literal.contains("sc/"))
             .copied()
             .collect::<Vec<_>>(),
-        [PREFIX, "{PREFIX}{}", "{PREFIX}{}/{}"],
+        [PREFIX, "{PREFIX}{}", "{PREFIX}{suffix}"],
         "{REVIEW}"
     );
-    assert_eq!(module.matches(".parse()").count(), 2, "{REVIEW}");
+    // The third parsed name is the stamp policy among the parameters, not a row.
+    assert_eq!(module.matches(".parse()").count(), 3, "{REVIEW}");
+    assert_eq!(
+        module.matches("STAMP_PARAMETER.parse()").count(),
+        1,
+        "{REVIEW}"
+    );
     let scope = iroha_data_model::governance::anonymous_ballot::BallotScopeV1::new([7; 64]);
     assert_eq!(
         crate::governance::application_poll::scope_key(&scope).as_ref(),
@@ -11451,11 +11517,14 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         consumers,
         [
             "crates/iroha_core/src/block.rs",
+            "crates/iroha_core/src/block/genesis_child_runtime.rs",
             EXECUTOR,
             INPUT,
             "crates/iroha_core/src/pipeline/access.rs",
             QUEUE,
+            "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
             "crates/iroha_core/src/smartcontracts/isi/account.rs",
+            "crates/iroha_core/src/state/governance_start.rs",
         ],
         "the application polls gained another consumer: {REVIEW}"
     );
@@ -11464,7 +11533,7 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     assert!(
         input.contains(
             "iftx.world.parliament_anonymous_boards.get(&decoded.ballot.scope).is_none()\
-             {returncrate::governance::application_poll::execute(tx,&decoded,input_index);}"
+             {returncrate::governance::application_poll::execute(tx,&decoded,envelope,input_index);}"
         ),
         "{REVIEW}"
     );
@@ -11472,10 +11541,14 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     let lookups: Vec<&str> = queue.split("application_poll::lookup(").collect();
     assert_eq!(
         lookups.len(),
-        4,
-        "the queue asks for a poll three times: {REVIEW}"
+        5,
+        "the queue asks for a poll four times: {REVIEW}"
     );
-    for before in &lookups[..3] {
+    assert!(
+        lookups[0].ends_with("world.parliament_anonymous_boards().get(scope).is_none()&&matches!("),
+        "{REVIEW}"
+    );
+    for before in &lookups[1..4] {
         assert!(
             before.contains("parliament_anonymous_boards()")
                 && before.contains(".get(&scope)")
@@ -13102,8 +13175,8 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
     let envelope = carrier("node_network_envelope");
     let mut network = carrier_types(envelope);
     assert_eq!(network[0].0, "NetworkMessage");
-    assert_eq!(network[0].1.len(), 13);
-    for variant in ["DaProposal", "PqBeacon"] {
+    assert_eq!(network[0].1.len(), 15);
+    for variant in ["DaProposal", "PqBeacon", "SccpShare", "Xmss"] {
         assert!(
             network[0]
                 .1

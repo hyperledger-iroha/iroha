@@ -55,15 +55,16 @@ fn constants_match_the_spec_constant_summary() {
 }
 
 #[test]
-fn fixed_exempt_quotas_are_one_keepalive_one_evidence_and_one_advance_per_source_chain() {
-    let chains = SCCP_SOURCE_CHAINS_V1
-        .into_iter()
-        .filter(|network| !network.is_attested())
+fn fixed_exempt_quotas_are_one_keepalive_one_evidence_and_one_advance_per_baseline_chain() {
+    let later = SCCP_SOURCE_CHAINS_V1
+        .iter()
+        .filter(|network| {
+            use crate::bridge::SccpNetworkV1::{EthereumSepolia, SolanaTestnet};
+            matches!(network, SolanaTestnet | EthereumSepolia)
+        })
         .count();
-    assert_eq!(
-        SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1,
-        2 + u32::try_from(chains).expect("chain count")
-    );
+    let baseline = u32::try_from(SCCP_SOURCE_CHAINS_V1.len() - later).expect("chain count");
+    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 1 + 1 + baseline);
     assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 6);
     // Every admitted cap leaves at least one self-claim slot beside the fixed quotas.
     const {
@@ -107,6 +108,30 @@ fn taira_default_is_the_genesis_table_and_valid() {
         SCCP_UNBONDING_DELAY_MS
     );
     assert_eq!(parameters.validate_against(&context(None)), Ok(()));
+}
+
+#[test]
+fn taira_genesis_is_valid_for_thirty_days_and_needs_thirty_seven_days_of_unbonding() {
+    let genesis = SccpParametersV1::taira_genesis();
+    assert_eq!(
+        genesis,
+        with(|p| p.committee_validity_ms = 30 * DAY_MS),
+        "only the validity differs from the defaults"
+    );
+    assert_eq!(genesis.validate(), Ok(()));
+    let bound = |unbonding_delay_ms| {
+        genesis.validate_against(&SccpParameterContextV1 {
+            unbonding_delay_ms,
+            ..context(None)
+        })
+    };
+    assert_eq!(bound(37 * DAY_MS), Ok(()));
+    for too_short in [37 * DAY_MS - 1, SCCP_UNBONDING_DELAY_MS] {
+        assert_eq!(
+            bound(too_short),
+            Err(SccpParametersError::UnbondingDelayTooShort)
+        );
+    }
 }
 
 #[test]

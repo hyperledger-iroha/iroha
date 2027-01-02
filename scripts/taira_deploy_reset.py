@@ -6,7 +6,9 @@ This worker never treats an unhealthy, stopped or unknown ledger as vacant.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -14,24 +16,34 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from urllib.parse import urlsplit
+import urllib.request
 
 import taira_retry as native
 import taira_update_guest as guest
 from taira_constants import canonical_network_id
 
 
-RUNTIME = Path("/private/runtime/taira-public-reset")
+RUNTIME = Path("/data/taira-kusd/private/runtime/taira-public-reset")
 OWNER = 0
-SERVICE = Path("/srv/taira")
-STATE = Path("/var/lib/taira")
+SERVICE = Path("/data/taira-kusd/srv/taira")
+STATE = Path("/data/taira-kusd/var/lib/taira")
 GUARDS = STATE / ".public-reset-control-v1"
 UNITS = Path("/etc/systemd/system")
 SYSTEMCTL = "/usr/bin/systemctl"
 PROC = Path("/proc")
 ROLES = tuple(f"taira-validator-{n}" for n in range(1, 5))
 SCOPE = "full_inrou"
+# Small programs carry the votes of the draw between the validators, and without them the chain stops at block 2. A step of
+# its own has installed them before. They wait for the number of the network in the file `network` of this folder.
+VOTES = Path("/usr/local/lib/taira-kusd-votes")
+VOTE_KEEPERS = tuple(f"taira-kusd-votes-keep@{n}.service" for n in range(1, 5))
+# How long a chain may stand at its first two blocks before the log says why, in seconds.
+VOTE_PATIENCE = 180
 require = native.require
 
 
@@ -80,7 +92,7 @@ def _retained_route(custody: Path, capability: dict, ports: list[int]) -> None:
             "a deployment must republish the live public route unchanged")
 
 
-def _custody(custody: Path, ports: list[int]) -> tuple[dict, list[str]]:
+def _custody(custody: Path, ports: list[int], selection=None) -> tuple[dict, list[str]]:
     """Bind each validator guard and filesystem to the independently captured host pair."""
     require(os.geteuid() == OWNER, "native Taira deployment requires the root controller")
     _directory(custody)
@@ -117,13 +129,17 @@ def _custody(custody: Path, ports: list[int]) -> tuple[dict, list[str]]:
         }, f"{slug} guard does not match the provisioned Taira authority")
         hashes.append(hashlib.sha256(raw).hexdigest())
     require(hashes[0] == guest["guard_sha256"], "Taira coordinator guard differs from the host pair")
-    _retained_route(custody, capability, ports)
+    if selection is None:
+        _retained_route(custody, capability, ports)
+    else:
+        from taira_kusd_commission import verify_route
+        verify_route(custody, capability, ports, selection)
     return capability, hashes
 
 
-def check_vacant(custody: Path, ports: list[int]) -> tuple[dict, list[str]]:
+def check_vacant(custody: Path, ports: list[int], selection=None) -> tuple[dict, list[str]]:
     """Require existing owner custody, four empty state roots and no selected release."""
-    binding = _custody(custody, ports)
+    binding = _custody(custody, ports, selection)
     for slug in ROLES:
         require(not any((STATE / slug).iterdir()), f"{slug} has existing state")
         for entry in (SERVICE / slug).iterdir():
@@ -196,7 +212,7 @@ def _running_release(i: int, deployment: dict, plan: dict | None, previous_hash:
     journal = native.direct(ledger / journal_path).lstat()
     require(stat.S_ISREG(journal.st_mode) and journal.st_uid == OWNER and journal.st_size > 0,
             f"{slug} has no retained ledger")
-    unit = UNITS / f"iroha3d-{slug}.service"
+    unit = UNITS / (slug.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
     state = guest.systemd(unit.name)
     require(state["ActiveState"] == "active" and state["SubState"] == "running"
             and state["ControlPID"] == "0" and int(state["MainPID"]) > 0,
@@ -275,6 +291,16 @@ def check_occupied(custody: Path, deployment: dict) -> tuple[dict, list[str], li
     return capability, guards, releases
 
 
+# One physical OVH host, including all artifact uploads, preseed and recovery budgets, must fit
+# the native twelve-hour maximum execution lease. `convergence` waits for four new validators and
+# `canary` covers all eight signed steps, four restarts and the wait for them. A restarted
+# validator executes the genesis again, and running out of time there rolls the whole founding
+# back. So these two get the room, and an upload or one restart command does not.
+TIMEOUTS = dict(stop_secs=60, install_secs=170, reset_secs=120, preseed_secs=1800,
+                start_secs=300, convergence_secs=500, canary_secs=500, restart_secs=150,
+                edge_secs=120, cleanup_secs=120, rollback_secs=240)
+
+
 def _topology(bin_dir: Path, commit: str, genesis: dict, source_manifest: Path,
               custody: Path, capability: dict, guards: list[str], releases: list[dict] | None) -> dict:
     """Project only owner-selected inputs. The native CLI derives every candidate pin."""
@@ -296,7 +322,7 @@ def _topology(bin_dir: Path, commit: str, genesis: dict, source_manifest: Path,
     for i, slug in enumerate(ROLES):
         service = SERVICE / slug
         release = service / "releases" / commit
-        unit = f"iroha3d-{slug}.service"
+        unit = (slug.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
         binaries = [artifact(role, bin_dir / name, release / "bin" / name)
                     for role, name in native.BINARY_ROLES.items()]
         validators.append(dict(
@@ -338,11 +364,7 @@ def _topology(bin_dir: Path, commit: str, genesis: dict, source_manifest: Path,
                      minimum_age_secs=86400, retain_successful_releases=2,
                      delete_only_marker_bound_generated_paths=True, preserve_state=True,
                      preserve_secrets=True, preserve_rollback_release=True),
-        # One physical OVH host, including all artifact uploads, preseed and recovery
-        # budgets, must fit the native twelve-hour maximum execution lease.
-        timeouts=dict(stop_secs=60, install_secs=240, reset_secs=120, preseed_secs=1800,
-                      start_secs=300, convergence_secs=300, canary_secs=300, restart_secs=300,
-                      edge_secs=120, cleanup_secs=120, rollback_secs=240),
+        timeouts=dict(TIMEOUTS),
     )
 
 
@@ -375,7 +397,7 @@ def _provision_units(inventory: dict, created: dict) -> None:
     _directory(UNITS, private=False)
     pending = {}
     for slug, row in zip(ROLES, inventory["validators"], strict=True):
-        path = UNITS / f"iroha3d-{slug}.service"
+        path = UNITS / (slug.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
         unit = row["artifacts"][-1]
         require(row["systemd_unit"] == path.name and unit["role"] == "validator_unit"
                 and unit["sha256"] == row["systemd_unit_sha256"], "signed unit identity differs")
@@ -424,7 +446,55 @@ def _undo_units(created: dict) -> None:
     require(not retained, "preflight failed, could not safely remove " + ", ".join(retained))
 
 
-def _inputs(genesis: dict, custody: Path, beacon: dict) -> tuple[list, list, list]:
+def retire_rolled_back(inventory: dict, journal: dict, output: Path) -> None:
+    """Clear the four seats after a proven native rollback. Repeatable after an interruption.
+
+    Native rollback leaves its uploads and the four inactive initial units. The uploads move into
+    the attempt folder. A unit goes only while it equals the original retained in that folder.
+    The validated native `journal` names the seats with an upload.
+    """
+    nonce = inventory["authorization_nonce"]
+    require(re.fullmatch("[0-9a-f]{32}", nonce) and output.parent == RUNTIME, "wrong retired attempt")
+    archive = output / "retired-uploads"
+    archive.mkdir(mode=0o700, exist_ok=True)
+    device = _directory(archive)
+    moves, units = [], {}
+    touched = journal["touched_validators"]
+    # A seat is named before its first upload, so the last one of a failed `stage` can be without one.
+    unsure = touched[-1:] if journal["next_step"] == native.qualification_steps(SCOPE).index("stage") else []
+    for slug, row in zip(ROLES, inventory["validators"], strict=True):
+        namespace, target = SERVICE / slug / ".public-reset-upload-v1", archive / slug
+        require(_directory(namespace) == device, "uploads are on another filesystem")
+        found = [entry.name for entry in namespace.iterdir()]
+        retired = os.path.lexists(target)
+        require((slug in touched or not retired) and (
+                found == ([nonce] if slug in touched and not retired else []) or slug in unsure and not found),
+                f"{slug} has an upload of another attempt")
+        if found:
+            _directory(namespace / nonce)
+            moves.append((namespace, target))
+        path = UNITS / (slug.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
+        unit = row["artifacts"][-1]
+        require(row["slug"] == slug and row["systemd_unit"] == path.name and unit["role"] == "validator_unit"
+                and unit["sha256"] == row["systemd_unit_sha256"], "signed unit identity differs")
+        original = Path(unit["local_path"])
+        require(original.is_relative_to(output), "unit original is not retained with the attempt")
+        data = native.public_record(original, unit["sha256"], limit=1024**2)
+        if os.path.lexists(path):
+            _inactive(path, missing=False)
+            require(native.public_record(path, limit=1024**2) == data, f"{path.name} changed after the rollback")
+            units[path] = (path.lstat(), data)
+    # Every seat was checked before the first change.
+    for namespace, target in moves:
+        os.rename(namespace / nonce, target)
+        native.sync_directory(archive)
+        native.sync_directory(namespace)
+    _undo_units(units)
+    if not units:
+        _reload()
+
+
+def _inputs(genesis: dict, custody: Path) -> tuple[list, list, list]:
     paths = [
         "--public-inputs", genesis["public_inputs"],
         "--runtime-client-config", genesis["runtime_client"],
@@ -437,12 +507,108 @@ def _inputs(genesis: dict, custody: Path, beacon: dict) -> tuple[list, list, lis
         "--known-hosts", str(custody / "known_hosts"),
     ]
     static, grouped = native.local_arguments(json.dumps(paths), SCOPE)
-    derived = [*static, "--beacon-inputs", beacon["beacon_inputs"],
-               "--beacon-validator-unit", *beacon["beacon_units"]]
+    derived = [*static, *(item for row in genesis["seats"] for item in ("--pq-seat", row["source_path"]))]
     return static, derived, native.apply_arguments(grouped, SCOPE)
 
 
-def _check_inventory(value: dict, intent: dict, commit: str, genesis_hash: str) -> None:
+def _authentication(inventory: Path, authorization: Path, custody: Path) -> list:
+    return ["--inventory", inventory, "--authorization", authorization,
+            "--trusted-public-key", custody / "trusted-public-key.json", "--ssh-identity", custody / "id_ed25519",
+            "--known-hosts", custody / "known_hosts"]
+
+
+def check_vote_carriers() -> None:
+    """All four keepers run. They are the last thing that their own step starts."""
+    answer = guest.command([SYSTEMCTL, "show", "--property=ActiveState", "--value", *VOTE_KEEPERS])
+    require(answer.split() == [b"active"] * len(VOTE_KEEPERS),
+            "the programs that carry the votes between the validators are not all there. Install them first")
+    info = native.direct(VOTES).lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o755,
+            f"unsafe folder of the vote carriers: {VOTES}")
+
+
+def tell_vote_carriers(network_id: str) -> None:
+    """Give them the number of the signed network. It replaces that of an earlier attempt, and a rollback leaves it."""
+    number = canonical_network_id(network_id)[5:69].lower()
+    check_vote_carriers()
+    new = VOTES / ".network.new"
+    new.unlink(missing_ok=True)
+    native.write_public_bytes(new, f"TAIRA_NETWORK={number}\n".encode(), mode=0o644)
+    os.replace(new, VOTES / "network")
+    native.sync_directory(VOTES)
+
+
+def _blocks(port: int) -> int | None:
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/status", headers={"Accept": "application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as answer:
+            return int(json.loads(answer.read(4_000_000))["blocks"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None   # It does not run yet, or not any more.
+
+
+@contextlib.contextmanager
+def watch_votes(ports: list[int]):
+    """Say it in plain words if the chain does not get beyond block 2 after its start. This changes nothing."""
+    ended = threading.Event()
+
+    def watch():
+        since = None
+        while not ended.wait(10):
+            heights = [height for height in map(_blocks, ports) if height is not None]
+            if heights and max(heights) > 2:
+                return
+            since = (since or time.monotonic()) if heights else None
+            if since is not None and time.monotonic() - since >= VOTE_PATIENCE:
+                print(f"[Taira] The chain still stands at block {max(heights)}. Without work that is right. If work is "
+                      "waiting, the votes do not arrive: look at the carriers (vote_carriers.py --look)",
+                      file=sys.stderr, flush=True)
+                return
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        ended.set()
+        thread.join()
+
+
+def check_programs(bins: Path) -> None:
+    """Ask the programs whether they know every command of the founding with all its options.
+
+    The first unknown one would stop the founding when the attempt is already recorded, perhaps after the hours of the
+    one-time keys.
+
+    With `--help` at the end a program reads the options in front of it and then does nothing. The values only have the
+    right form, and nothing looks for the files.
+    """
+    from taira_deploy_genesis import clock_account, native_commands
+    none = Path("/none")
+    paths = {name: str(none) for name in ("public_inputs", "runtime_client", "operator_key", "onboarding_token", "inrou_stage")}
+    genesis = dict(paths, validator_clients=[str(none)] * 4, initial_units=[str(none)] * 4,
+                   seats=[{"source_path": str(none)}] * 4)
+    _, local, runtime = _inputs(genesis, none)
+    authentication = _authentication(none, none, none)
+    cli = [bins / "iroha", "taira", "public-reset"]
+    for command in (
+            *native_commands(bins, guest.REPLACEABLE_TAIRA),
+            [*cli, "assemble", "--intent", none, *local, "--output", none],
+            [*cli, "authorize", "--inventory", none, *local, "--trusted-public-key", none, "--signing-key-fd", 3,
+             "--output", none],
+            [*cli, "preflight", *authentication], [*cli, "apply", *authentication, *runtime]):
+        words = [*map(str, command), "--help"]
+        # The name of a command stands in front of its options and its first value.
+        start = {"--config": 3, "--machine": 2}.get(words[1], 1)
+        name = " ".join([Path(words[0]).name,
+                         *itertools.takewhile(re.compile("[a-z][a-z-]*").fullmatch, words[start:])])
+        # An empty environment, because the commands read nothing from it here.
+        code = subprocess.run(words, env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60).returncode
+        require(code == 0, f"this release does not know `{name}` with the options of the founding")
+    clock_account(bins / "iroha")
+
+
+def _check_inventory(value: dict, intent: dict, commit: str, genesis_hash: str, seats: list) -> None:
     """Check the actual native assembly before opening any release-owner signing descriptor."""
     native.require_candidate_probe_inventory(value)
     require(value["revision"]["commit"] == commit and value["next_genesis_hash"] == genesis_hash
@@ -450,6 +616,9 @@ def _check_inventory(value: dict, intent: dict, commit: str, genesis_hash: str) 
                 "authorization_nonce", "deployment_id", "previous_genesis_hash", "qualification_scope",
                 "validator_clients", "hosts")) and value["edge"]["initial_state"] == intent["edge"]["initial_state"],
             "native assembly differs from the proposed full Taira network")
+    # There is no other draw than the one with the keys of the seats.
+    require(value["beacon_bootstrap"] is None and value["pq_bootstrap"]["seats"] == seats,
+            "native assembly has other keys of the validators than the founding")
     for row, expected in zip(value["validators"], intent["validators"], strict=True):
         require(row["initial_state"] == expected["initial_state"]
                 and row["slug"] == expected["slug"]
@@ -459,9 +628,13 @@ def _check_inventory(value: dict, intent: dict, commit: str, genesis_hash: str) 
 
 
 def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source_manifest: Path,
-                 custody: Path, *, apply: bool, deployment: dict | None = None) -> dict:
+                 custody: Path, *, apply: bool, deployment: dict | None = None,
+                 selection=None, prior=None, commission=None) -> dict:
     """Preview a checked inventory. Fresh genesis needs vacant seats or the owner's one exception."""
-    from taira_deploy_genesis import prepare_beacon
+    import taira_kusd_commission as dual
+    require(deployment is None and selection and commission and prior, "new isolated vacant seats only")
+    build = selection["observation"]["plan"]["build_receipt_sha256"]
+    require(selection == dual.packet(commission, commit, build), "wrong commissioning request")
 
     require(deployment is None or not apply or deployment["network_id"] == guest.REPLACEABLE_TAIRA,
             "occupied Taira seats require a certified full-State transition and permit preview only")
@@ -472,7 +645,7 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
             and bin_dir.parts[-2:] == ("artifacts", "bin"), "wrong Taira run or signed import")
     if deployment is None:
         ports = [urlsplit(row["probe_origin"]).port for row in _public(Path(genesis["validator_clients_file"]))]
-        capability, guards = check_vacant(custody, ports)
+        capability, guards = check_vacant(custody, ports, selection)
         releases = None
     else:
         capability, guards, releases = check_occupied(custody, deployment)
@@ -486,8 +659,7 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     draft, inventory, authorization = (assembly / name for name in
                                        ("topology-intent.json", "inventory.json", "authorization.json"))
     native.write_public(draft, intent)
-    beacon = prepare_beacon(output, bin_dir, draft)
-    static, local, runtime = _inputs(genesis, custody, beacon)
+    static, local, runtime = _inputs(genesis, custody)
     native.write_public(assembly / "native-local-args.json", static)
     native.write_public(assembly / "native-assembly-args.json", local)
     cli = [bin_dir / "iroha", "taira", "public-reset"]
@@ -495,7 +667,7 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
                       logs / "assemble", phase="assemble")
     raw = native.public_record(inventory, private=True)
     assembled = native.decode(raw)
-    _check_inventory(assembled, intent, commit, genesis["genesis_hash"])
+    _check_inventory(assembled, intent, commit, genesis["genesis_hash"], genesis["seats"])
     result = dict(commit=commit, deployment_id=intent["deployment_id"], qualification_scope=SCOPE,
                   network_id=genesis["network_id"], genesis_hash=genesis["genesis_hash"],
                   inventory=str(inventory), completed=False)
@@ -504,15 +676,24 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     if not apply:
         return result
 
+    sizing = dual.staged(selection, assembled, genesis['inrou_stage'], bin_dir, commit)
+    native.write_public(assembly / "capacity.json", sizing)
+    dual.recheck(commission, commit, build, prior)
+    require(check_vacant(custody, ports, selection) == (capability, guards), "custody changed before authorization")
+    # Genesis is signed, and no validator runs yet.
+    tell_vote_carriers(genesis["network_id"])
     journal = _prepare_journal_root()
     trusted = custody / "trusted-public-key.json"
+    dual.start_only(selection)
+    native.write_public(output / "authorization-started.json", {"inventory": hashlib.sha256(raw).hexdigest()})
     native.authorize_native(cli, assembly, local, {"signing_key": custody / "owner-signing-key",
                                                   "trusted_public_key": trusted}, logs / "authorize")
-    authentication = ["--inventory", inventory, "--authorization", authorization,
-                      "--trusted-public-key", trusted, "--ssh-identity", custody / "id_ed25519",
-                      "--known-hosts", custody / "known_hosts"]
+    # The time in the signature itself. The program checks the whole release again before it signs, and counts from here.
+    signed_at = json.loads(native.public_record(authorization, private=True))["claims"]["issued_at_unix_ms"] / 1000
+    authentication = _authentication(inventory, authorization, custody)
     if deployment is None:
-        require(check_vacant(custody, ports) == (capability, guards), "Taira first-install custody changed")
+        dual.recheck(commission, commit, build, prior)
+        require(check_vacant(custody, ports, selection) == (capability, guards), "Taira first-install custody changed")
     else:
         require(check_occupied(custody, deployment) == (capability, guards, releases),
                 "Taira predecessor or custody changed")
@@ -520,6 +701,8 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     template = bin_dir.parents[1] / 'source/source/configs/soranexus/taira/inrou-ovh.apparmor.in'
     guest.install_inrou_profile(native.public_record(template, limit=16384), commit)
     created = {}
+    # Read before the attempt counts as started, because nothing may stop it between that and the native apply.
+    watched = [urlsplit(row["probe_origin"]).port for row in _public(Path(genesis["validator_clients_file"]))]
     try:
         # On occupied seats only the native coordinator may archive state, stop
         # services, swap units or restore the signed predecessor.
@@ -529,13 +712,17 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
         frontier = native.preflight_identity(output, assembled)
         require(frontier["inventory_sha256"] == hashlib.sha256(raw).hexdigest(),
                 "native preflight did not check the assembled deployment")
+        check_vote_carriers()
+        require(0 <= time.time() - signed_at <= dual.APPLY_WITHIN,
+                "the signature is too old to start apply. Nothing was applied")
         native.write_public(output / "apply-started.json", frontier)
     except BaseException:
         _undo_units(created)
         raise
     # From this point the durable native journal exclusively owns recovery.
-    native.run_native([*cli, "apply", *authentication, *runtime], logs / "apply", phase="apply",
-                      journal_path=journal / (intent["deployment_id"] + ".journal.json"))
+    with watch_votes(watched):
+        native.run_native([*cli, "apply", *authentication, *runtime], logs / "apply", phase="apply",
+                          journal_path=journal / (intent["deployment_id"] + ".journal.json"))
     proof = native.completed_attempt({"runtime_root": str(RUNTIME)}, output, required=True)
     # Commissioning is complete and stays up: a validator outside its profile only fails
     # this command and later checks of the installed release. After a replacement the
@@ -543,5 +730,5 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     # failure here would leave the anchor on a network that no longer runs.
     if deployment is None:
         for role in ROLES:
-            guest.require_inrou_label(role, int(guest.systemd(f"iroha3d-{role}.service")["MainPID"]), commit)
+            guest.require_inrou_label(role, int(guest.systemd((role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"))["MainPID"]), commit)
     return dict(result, completed=True, receipt=proof["path"], receipt_sha256=proof["sha256"])

@@ -51,6 +51,8 @@ fn block(raw: &[Vec<u8>]) -> EvmBlock {
             excess_blob_gas: None,
             parent_beacon_block_root: None,
             requests_hash: None,
+            block_access_list_hash: None,
+            slot_number: None,
         },
         transactions: raw.iter().map(|raw| keccak256(&[raw])).collect(),
         uncles: vec![],

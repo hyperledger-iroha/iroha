@@ -10260,6 +10260,9 @@ fn decode_world_fields_for_chain(
         global_beacon_latest_pulse,
         global_beacon_pulses,
         global_beacon_pulse_slots: Storage::default(),
+        // Snapshot fields can never supply PQ sortition entropy. The certified
+        // prefix walk reconstructs the index for both cuts before publication.
+        pq_governance_draws: Storage::default(),
         merge_hint_roots,
         merge_global_state_root,
         consensus_evidence,

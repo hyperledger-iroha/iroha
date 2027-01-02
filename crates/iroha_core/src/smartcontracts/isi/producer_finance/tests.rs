@@ -1820,15 +1820,14 @@ mod civic_replay;
 #[path = "loan_tests.rs"]
 mod loan_tests;
 
-fn dock_order() -> Pilot {
-    let m = sample_mandate();
-    let mut p = Pilot::new(m.clone());
-    let mut c = order(&m);
-    c.schedule[0].settlement = Some(guidance::SettlementTermsV1 {
+fn import_terms(m: &MandateV1, c: &CommitmentV1, index: usize) -> guidance::SettlementTermsV1 {
+    guidance::SettlementTermsV1 {
         mandate: c.mandate,
         order: c.order,
-        claim: c.schedule[0].id,
-        deadline: c.schedule[0].deadline,
+        claim: c.schedule[index].id,
+        deadline: c.schedule[index].deadline,
+        reviewer: digest(&m.appeal).unwrap(),
+        review_at: c.review_at().unwrap(),
         currency: [60; 32],
         custodian: digest(&m.custodian).unwrap(),
         inspector: digest(&c.inspector).unwrap(),
@@ -1842,7 +1841,14 @@ fn dock_order() -> Pilot {
             local_due: 12000,
             local_currency: [61; 32],
         },
-    });
+    }
+}
+
+fn dock_order() -> Pilot {
+    let m = sample_mandate();
+    let mut p = Pilot::new(m.clone());
+    let mut c = order(&m);
+    c.schedule[0].settlement = Some(import_terms(&m, &c, 0));
     for party in [
         m.appeal.clone(),
         m.manager.clone(),

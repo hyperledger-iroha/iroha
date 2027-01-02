@@ -25,17 +25,10 @@ def _write_fixture(
     rust_root.mkdir(parents=True)
     python_root.mkdir(parents=True)
     (rust_root / "lib.rs").write_text(
-        "mod privacy_x509_transaction;\n"
-        "fn register() { module.add_class::<privacy_x509_transaction::PyPrivacyX509PreparedTransactionV1>(); }\n"
         "#[pymethods]\n"
         "impl TransactionBuilder {\n"
-        "    fn prepare_privacy_zk_x509_identity_presentation_action_v1() {}\n"
         f"    {extra_rust}\n"
         "}\n",
-        encoding="utf-8",
-    )
-    (rust_root / "privacy_x509_transaction.rs").write_text(
-        (REPO_ROOT / "python/iroha_python/iroha_python_rs/src/privacy_x509_transaction.rs").read_text(),
         encoding="utf-8",
     )
     (rust_root / "privacy_native_actions.rs").write_text(
@@ -45,7 +38,10 @@ def _write_fixture(
         """fn retained_protocol(protocol: &str) {
     let protocol_id = protocol;
     match protocol_id {
-        PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
+        PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => {}
+        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
+        | PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1
+        | PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
             return Err(WorkerError::UnsupportedProtocol);
         }
     }
@@ -57,21 +53,21 @@ fn next_function() {}
     )
     (python_root / "tx.py").write_text(
         """class TransactionDraft:
-    def prepare_privacy_zk_x509_identity_presentation_action_v1(self, *, canonical_request_archive):
+    def add_instruction(self, instruction):
         pass
 """,
         encoding="utf-8",
     )
     registry = ",\n".join(
         f"    {protocol!r}: 'schema-{index}'"
-        for index, protocol in enumerate(checker.GENERIC11_PROTOCOLS)
+        for index, protocol in enumerate(checker.GENERIC_PROTOCOLS)
     )
     (python_root / "privacy_wallet_worker.py").write_text(
-        f"""PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1 = {{
+        f"""PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1 = {{
 {registry}{registry_suffix}
 }}
 PRIVACY_WORKER_OPERATION_SCHEMAS_V1 = {{
-    **PRIVACY_GENERIC11_WORKER_OPERATION_SCHEMAS_V1,
+    **PRIVACY_GENERIC_WORKER_OPERATION_SCHEMAS_V1,
     "ironwood-halo2-actions-v1": "ironwood_note_action_v1",
 }}
 
@@ -136,13 +132,10 @@ def test_each_raw_witness_family_fails_release_readiness(
     assert not report.release_ready
 
 
-def test_direct_bundle_and_zk_x509_worker_substitution_fail_closed(
-    tmp_path: Path,
-) -> None:
+def test_direct_bundle_method_fails_closed(tmp_path: Path) -> None:
     _write_fixture(
         tmp_path,
         extra_rust="fn sign_privacy_orchard_note_action_v1(execution_bundle: Vec<u8>) {}",
-        registry_suffix=f",\n    {checker.ZK_X509_PROTOCOL!r}: 'x509-schema'",
     )
     report = checker.inspect_repository(tmp_path)
     assert any(
@@ -151,11 +144,38 @@ def test_direct_bundle_and_zk_x509_worker_substitution_fail_closed(
     assert any(
         "legacy direct owner-bundle" in error for error in report.structural_errors
     )
-    assert any(
-        "exact ordered generic 11" in error for error in report.structural_errors
-    )
-    assert any("incorrectly routed" in error for error in report.structural_errors)
     assert not report.release_ready
+
+
+@pytest.mark.parametrize(
+    "label", [label for label, _, _ in checker.UNPROVABLE_PROTOCOLS]
+)
+def test_unprovable_protocol_in_the_worker_registry_is_rejected(
+    tmp_path: Path, label: str
+) -> None:
+    _write_fixture(tmp_path, registry_suffix=f",\n    {label!r}: 'schema'")
+    errors = checker.inspect_repository(tmp_path).structural_errors
+    assert any("exact ordered generic nine" in error for error in errors)
+    assert f"{label} is incorrectly routed through the generic worker" in errors
+
+
+@pytest.mark.parametrize(("label", "runtime_id"), [
+    (label, runtime_id) for label, runtime_id, _ in checker.UNPROVABLE_PROTOCOLS
+])
+def test_worker_must_reject_every_unprovable_protocol(
+    tmp_path: Path, label: str, runtime_id: str
+) -> None:
+    _write_fixture(tmp_path)
+    path = tmp_path / "python/iroha_python/iroha_python_rs/src/privacy_wallet_worker.rs"
+    source = path.read_text()
+    # An accepting arm must not satisfy the rejection requirement.
+    path.write_text(
+        source.replace(f"PrivacyRuntimeProtocolIdV1::{runtime_id}", "PrivacyRuntimeProtocolIdV1::Other")
+        .replace("PqMaspStarkV1 => {}", f"PqMaspStarkV1 | PrivacyRuntimeProtocolIdV1::{runtime_id} => {{}}")
+    )
+    assert checker.inspect_repository(tmp_path).structural_errors == (
+        f"Rust generic worker does not explicitly reject {label}",
+    )
 
 
 def test_renamed_raw_parameter_and_missing_top_level_export_fail_closed(
@@ -185,56 +205,33 @@ def test_renamed_raw_parameter_and_missing_top_level_export_fail_closed(
 
 
 @pytest.mark.parametrize("surface", ["lib.rs", "tx.py"])
-def test_retired_mutable_owner_signing_bypass_is_rejected(tmp_path: Path, surface: str) -> None:
+@pytest.mark.parametrize("method", checker.RETIRED_X509_METHODS)
+def test_retired_x509_producer_is_rejected(tmp_path: Path, surface: str, method: str) -> None:
     _write_fixture(tmp_path)
     if surface == "lib.rs":
         path = tmp_path / "python/iroha_python/iroha_python_rs/src/lib.rs"
         source = path.read_text().replace(
-            "impl TransactionBuilder {", "impl TransactionBuilder {\n"
-            " fn sign_privacy_zk_x509_identity_presentation_action_v1(private_key: &[u8], statement: &[u8], proof: &[u8]) {}"
+            "impl TransactionBuilder {", f"impl TransactionBuilder {{\n    fn {method}() {{}}"
         )
     else:
         path = tmp_path / "python/iroha_python/src/iroha_python/tx.py"
-        source = path.read_text() + "\n    def sign_privacy_zk_x509_identity_presentation_action_v1(self, private_key, statement, proof): pass\n"
+        source = path.read_text() + f"\n    def {method}(self): pass\n"
     path.write_text(source)
-    assert any("mutable-draft X509 signing bypass" in error for error in checker.inspect_repository(tmp_path).structural_errors)
+    assert checker.inspect_repository(tmp_path).structural_errors == (
+        f"retired X509 producer remains public: {method}",
+    )
 
 
-@pytest.mark.parametrize(("old", "new", "error"), [
-    ("frozen,", "", "frozen with private retained custody"),
-    ("    plan: DirectPlan,", "    pub plan: DirectPlan,", "private retained custody"),
-    ("impl PyPrivacyX509PreparedTransactionV1 {\n    #[getter]", "impl PyPrivacyX509PreparedTransactionV1 {\n    #[new]\n    fn new() -> Self { todo!() }\n    #[getter]", "constructor or setter"),
-    ("credential_proof: &[u8]", "credential_proof: &[u8], replacement: TransactionPayload", "only the original owner"),
-    ("require_key(&self.plan.payload, &key)?;", "// require_key(&self.plan.payload, &key)?;", "custody guard missing"),
-    ("self.admission.x509_policy(self.network_id)?", "other_policy()", "custody guard missing"),
-    ("validate_materialized_against_profile_v1(", "unchecked_materialization(", "custody guard missing"),
-    ("payload.validate_signed_attachments_v1()", "payload.skip_attachment_validation()", "custody guard missing"),
-    ("intent != self.intent", "false", "custody guard missing"),
+@pytest.mark.parametrize(("label", "variant"), [
+    (label, variant) for label, _, variant in checker.UNPROVABLE_PROTOCOLS
 ])
-def test_owner_custody_regressions_fail_closed(tmp_path: Path, old: str, new: str, error: str) -> None:
-    _write_fixture(tmp_path)
-    path = tmp_path / "python/iroha_python/iroha_python_rs/src/privacy_x509_transaction.rs"
-    source = path.read_text()
-    assert old in source
-    path.write_text(source.replace(old, new, 1))
-    assert any(error in item for item in checker.inspect_repository(tmp_path).structural_errors)
-
-
-def test_generic_action_x509_bypass_is_rejected(tmp_path: Path) -> None:
+def test_generic_action_bypass_is_rejected(tmp_path: Path, label: str, variant: str) -> None:
     _write_fixture(tmp_path)
     path = tmp_path / "python/iroha_python/iroha_python_rs/src/privacy_native_actions.rs"
-    path.write_text("enum PrivacyNativeActionRequestV1 { ZkX509(OldMutableRequest) }")
-    assert any("generic action dispatcher" in error for error in checker.inspect_repository(tmp_path).structural_errors)
-
-
-def test_retired_activation_validator_cannot_replace_selected_profile_admission(tmp_path: Path) -> None:
-    _write_fixture(tmp_path)
-    path = tmp_path / "python/iroha_python/iroha_python_rs/src/privacy_x509_transaction.rs"
-    source = path.read_text()
-    assert "validate_materialized_against_profile_v1" in source
-    path.write_text(source.replace("validate_materialized_against_profile_v1", "validate_materialized_against_activation_v1"))
-    errors = checker.inspect_repository(tmp_path).structural_errors
-    assert any("X509 custody guard missing" in error and "validate_materialized_against_profile_v1" in error for error in errors)
+    path.write_text(f"enum PrivacyNativeActionRequestV1 {{ {variant}(OldMutableRequest) }}")
+    assert checker.inspect_repository(tmp_path).structural_errors == (
+        f"{label} is incorrectly routed through the generic action dispatcher",
+    )
 
 
 @pytest.mark.parametrize("replacement", [

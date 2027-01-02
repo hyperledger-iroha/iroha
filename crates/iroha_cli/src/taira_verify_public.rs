@@ -102,25 +102,16 @@ impl VerifyPublic {
         store.import_key_pair(WALLET, &network, &signers[&Algorithm::Ed25519])?;
         let config = store.load_config(WALLET)?;
         let client = Client::new(config.clone())?;
-        let bridge = client.sccp().capabilities().wrap_err("SCCP discovery")?;
-        ensure!(
-            &bridge.network_id == self.network_id.as_bytes()
-                && bridge.chain_id == DEFAULT_CHAIN_ID
-                && bridge.parameters.is_some_and(|p| p.enabled)
-                && bridge
-                    .path_templates
-                    .iter()
-                    .any(|p| p == iroha_torii_shared::route_catalog::sccp::TOKEN.path()),
-            "SCCP is disabled, missing the token endpoint, or serving a different network"
-        );
         fund(&store, &config, &discovery).wrap_err("fund ordinary Nexus account")?;
         let label = format!("verify{}", hex::encode(rand::random::<[u8; 8]>()));
         let domain =
             acquire_namespace(&store, &config, &label).wrap_err("acquire public namespace")?;
-        let token = exercise_token(&client, &config, domain, signers)
-            .wrap_err("ordinary token lifecycle")?;
         let contract =
             exercise_contract(&client, &label).wrap_err("ordinary contract lifecycle")?;
+        // Keep independent Applied receipts if a later, governed feature is unavailable.
+        eprintln!("Verified public contract {}", json::to_json(&contract)?);
+        let token = exercise_token(&client, &config, domain, signers)
+            .wrap_err("ordinary token lifecycle")?;
         let report = norito::json!({
             "network_id": (self.network_id.to_string()),
             "account": (config.account.to_string()),
@@ -203,7 +194,7 @@ fn exercise_token(
     let mut senders: Vec<_> = signers.into_iter().collect();
     senders.sort_by_key(|(algorithm, _)| *algorithm != Algorithm::Ed25519);
     let mut hashes = BTreeMap::new();
-    let mut registration = None;
+    let mut registrar = None;
     for (i, (algorithm, key_pair)) in senders.iter().enumerate() {
         let account = AccountId::new(key_pair.public_key().clone());
         let sender = Client::new(Config {
@@ -211,21 +202,6 @@ fn exercise_token(
             account: account.clone(),
             ..config.clone()
         })?;
-        if *algorithm == Algorithm::Secp256k1 {
-            let hash = sender.submit(RegisterSccpTokenV1 { asset_definition: id.clone() }, fee())
-                .wrap_err("SCCP registration by a non-issuer failed. Check activation of iroha.sccp.tokens.v1")?;
-            let receipt = client
-                .sccp()
-                .token(&id)
-                .wrap_err("read back paid SCCP registration")?;
-            ensure!(
-                receipt.asset_definition == id
-                    && receipt.registered_by == account
-                    && receipt.registered_at_height > 0,
-                "SCCP registration receipt mismatch"
-            );
-            registration = Some((hash.to_string(), receipt.registered_at_height));
-        }
         let mut transfers = Vec::with_capacity(2);
         let next = if let Some((_, key)) = senders.get(i + 1) {
             let next = AccountId::new(key.public_key().clone());
@@ -248,8 +224,10 @@ fn exercise_token(
             .submit_all(transfers, fee())
             .wrap_err_with(|| format!("{algorithm} transfer must reach Applied"))?;
         hashes.insert(algorithm.as_static_str(), transfer.to_string());
+        if *algorithm == Algorithm::Secp256k1 {
+            registrar = Some(sender);
+        }
     }
-    let (sccp, height) = registration.ok_or_else(|| eyre!("missing SCCP transaction"))?;
     let balance = client
         .client()
         .query_single(FindAssetById::new(owned.clone()))?;
@@ -257,10 +235,62 @@ fn exercise_token(
         balance.id() == &owned && balance.value() == &supply,
         "returned token supply differs"
     );
-    Ok(norito::json!({
+    let mut token = norito::json!({
         "definition": (id.to_string()), "create": (create.to_string()), "mint": (mint.to_string()),
-        "transfers": hashes, "sccp": sccp, "registration_height": height
-    }))
+        "transfers": hashes
+    });
+    eprintln!(
+        "Verified public token round trip {}",
+        json::to_json(&token)?
+    );
+
+    // SCCP charges XOR. Its registrar need not still hold the newly minted token.
+    let sender = registrar.ok_or_else(|| eyre!("missing non-issuer SCCP registrar"))?;
+    let account = sender.client().account().clone();
+    ensure!(
+        account != config.account,
+        "SCCP registrar must be a non-issuer"
+    );
+    let bridge = client.sccp().capabilities().wrap_err("SCCP discovery")?;
+    ensure!(
+        &bridge.network_id == config.network_id.as_bytes()
+            && bridge.chain_id == DEFAULT_CHAIN_ID
+            && bridge.parameters.is_some_and(|p| p.enabled)
+            && bridge
+                .path_templates
+                .iter()
+                .any(|p| p == iroha_torii_shared::route_catalog::sccp::TOKEN.path()),
+        "SCCP is disabled, missing the token endpoint, or serving a different network"
+    );
+    let hash = sender
+        .submit(
+            RegisterSccpTokenV1 {
+                asset_definition: id.clone(),
+            },
+            fee(),
+        )
+        .wrap_err(
+            "SCCP registration by a non-issuer failed. Check activation of iroha.sccp.tokens.v1",
+        )?;
+    let receipt = client
+        .sccp()
+        .token(&id)
+        .wrap_err("read back paid SCCP registration")?;
+    ensure!(
+        receipt.asset_definition == id
+            && receipt.registered_by == account
+            && receipt.registered_at_height > 0,
+        "SCCP registration receipt mismatch"
+    );
+    let fields = token
+        .as_object_mut()
+        .ok_or_else(|| eyre!("missing token results"))?;
+    fields.insert("sccp".to_owned(), Value::from(hash.to_string()));
+    fields.insert(
+        "registration_height".to_owned(),
+        Value::from(receipt.registered_at_height),
+    );
+    Ok(token)
 }
 
 /// Compile the release exercise for both the public invocation and local IVM test.

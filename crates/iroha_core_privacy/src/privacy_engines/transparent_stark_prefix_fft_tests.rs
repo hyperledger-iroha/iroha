@@ -238,7 +238,7 @@ fn common22_prefix_fft_reports_full_output_parity_and_timings() {
                     let actual = inputs.par_iter().map(|input| goldilocks_evaluate_coset_v1(input, size, root, shift).unwrap()).collect::<Vec<_>>();
                     let prefix_seconds = before.elapsed().as_secs_f64();
                     assert_eq!(actual, expected);
-                    eprintln!("X509_PREFIX_FFT_V1 native_log={native_log} common_log=22 width={width} workers={workers} dense_seconds={dense_seconds:.6} prefix_seconds={prefix_seconds:.6} speedup={:.3} parity=exact", dense_seconds / prefix_seconds);
+                    eprintln!("PREFIX_FFT_V1 native_log={native_log} common_log=22 width={width} workers={workers} dense_seconds={dense_seconds:.6} prefix_seconds={prefix_seconds:.6} speedup={:.3} parity=exact", dense_seconds / prefix_seconds);
                 }
             }
         });

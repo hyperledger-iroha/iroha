@@ -21,7 +21,7 @@ class ValidatorUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             role = UNIT.ROLES[0]
-            output = root / f"iroha3d-{role}.service"
+            output = root / (role.replace("taira-", "taira-kusd-", 1) + ".service")
             command = [sys.executable, "-I", str(SOURCE), "--role", role,
                        "--runtime-key", str(root / "absent-key"),
                        "--output", str(output)]
@@ -67,8 +67,8 @@ key, credential, code = __import__('sys').argv[1:]
 expected = [Path(key).read_bytes(), Path(credential).read_bytes()]
 class StopExec(Exception): pass
 def observe_exec(path, argv):
-    assert argv == ['/srv/taira/taira-validator-1/current/bin/iroha3d_taira',
-                    '--config', '/srv/taira/taira-validator-1/current/config/config.toml', '--sora']
+    assert argv == ['/data/taira-kusd/srv/taira/taira-validator-1/current/bin/iroha3d_taira', '--config',
+                    '/data/taira-kusd/srv/taira/taira-validator-1/current/config/config.toml', '--sora']
     assert path == argv[0]
     for fd, value in zip((198, 200), expected):
         assert os.get_inheritable(fd)

@@ -126,10 +126,20 @@ fn active_account_code_binds_address_and_exact_current_layout() {
         )
         .is_err()
     );
-    assert!(account_code(&[], &address).is_err());
+    // An absent minter is reported as such (live answered an empty state for it, which used
+    // to read as "cell is not canonical SnakeBytes").
     let mut absent = CellBuilder::new();
     absent.store_bit(false).unwrap();
-    assert!(account_code(&absent.build().to_boc().unwrap(), &address).is_err());
+    for state in [Vec::new(), absent.build().to_boc().unwrap()] {
+        let error = account_code(&state, &address).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "TON account 0:{} does not exist: the minter is not deployed",
+                hex::encode(address)
+            )
+        );
+    }
 }
 
 #[test]

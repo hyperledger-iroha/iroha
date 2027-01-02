@@ -156,8 +156,9 @@ pub const MLDSA_APPLICATION_POLLS: Addition = Addition {
     ..APPLICATION_POLLS
 };
 
-/// Direct ML-DSA-65 registration and an NPoS threshold beacon, with a
-/// signed XMSS roster. Selection is fixed by the original global foundation.
+/// Direct ML-DSA-65 registration, 22-bit work and public ballot history.
+/// The signed XMSS roster fixes the NPoS seats and the original beacon family.
+/// The published module identifier is unchanged for either family.
 pub const MLDSA_THRESHOLD_POLLS: Addition = Addition {
     module: "iroha.governance.application_polls_mldsa_threshold.v1",
     ..APPLICATION_POLLS

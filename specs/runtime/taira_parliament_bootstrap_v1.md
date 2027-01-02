@@ -2,7 +2,8 @@
 
 The deployment scope is the complete chain and genesis pair. Two independent owner
 decisions exist, each for one four-seat certificate. Neither authorizes a transaction on
-the other deployment. Both are limited to anonymous Parliament and its required
+the other deployment. A later network on the Taira chain uses the operator of its signed
+genesis instead. All are limited to anonymous Parliament and its required
 dependencies. Other certified installation paths retain their original genesis checks.
 
 ## Public Taira 2536
@@ -23,6 +24,33 @@ proposal takes its own notice and support window from committed policy.
 This owner decision is distinct from the signatures, support attestations and the
 activation receipt. Its digest cannot activate `iroha.npos.election.v1`. That addition
 requires a separate anonymous runtime-upgrade proposal and a binding Parliament result.
+
+## A later network on the Taira chain
+
+Such a network has no recorded decision, because its genesis hash is unknown when its release is
+built. The release names a [rule](parliament-bootstrap-genesis-operator-v1.json), SHA-256
+`443c458059db21224d731723a99c6f90c453f80404a4d36ca4f4bee00a1edfd8`. The rule is no owner
+decision. The decision is the transaction that the genesis operator signs and sends. Core accepts it only if:
+
+- the chain is the Taira chain and the network is neither 4978 nor 2536;
+- the signed genesis set `sccp_test_network_operator`. No later transaction can set or change it;
+- this operator is the sender of the transaction and the runtime proposer of the plan;
+- the plan names the digest of the rule;
+- no other change set is scheduled. This activation replaces the selection that each of them starts from, so an
+  upgrade planned in genesis would lapse for good;
+- all four scheduled validators signed the plan, and every check of the
+  [certificate and boundary](#certificate-and-boundary) passes.
+
+The operator cannot activate anything without all four validators, and the validators cannot
+without the operator. A network without an operator cannot use this path. A production network
+must not set the parameter.
+
+The plan freezes the notice. One block and zero milliseconds is the shortest. The change set can activate at
+exactly one height. All four attestations must be committed before it and the notice must have elapsed, or it
+lapses. Nothing can cancel it before that height. Choose a distant height. A lapsed attempt selected nothing, so the
+operator and all four validators may sign a new certificate for a later height. Every other outcome spends the rule. Draft the change set on the running network, so the certificate also
+binds its predecessor. After activation the operator is the only account that can create anonymous
+runtime-upgrade attempts through the certificate. Parliament still decides every proposal.
 
 ## Original Taira 4978
 
@@ -72,19 +100,50 @@ Its identity and signing preimage use their own `iroha:runtime:taira-parliament-
 
 A four-seat signature from another plan has no effect. The certificate must be the sole instruction of a direct external transaction on the universal
 root. The boundary requires the exact Taira deployment and the scheduled roster. It also checks the
-expiry and the notice, and that the proposer account exists. It recomputes the change set from
+expiry and the notice, and that the proposer account exists. On a later network it also checks the
+genesis operator. It recomputes the change set from
 committed State and refuses any difference. The publication list contains exactly the definitions
 missing at P. It is empty if P already holds them all. The handler calls `change_set::enact` and
 retains the certificate at `runtime/taira_parliament_bootstrap/certificate`.
 
-The first committed schedule on each deployment consumes its own authorization. No later certificate is accepted, even
-after a lapse. Every validator attests as usual, and `activate_due` applies the change set at its
+The first committed schedule on each deployment consumes its own authorization. On 4978 and 2536 no later certificate
+is accepted, even after a lapse. On a later network only a lapsed attempt can be replaced, by a new certificate. Every validator attests as usual, and `activate_due` applies the change set at its
 height. `iroha taira parliament-bootstrap prepare|sign|assemble` builds the certificate offline from
 the drafted change-set JSON.
 
+## Indexed schedule
+
+The optional `assemble --compact` form uses the distinct wire ID
+`iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1`. Its only field is a byte
+vector containing a canonical dense Norito `IndexedCertificateV1` frame. Its size is
+limited to 1 MiB. The frame contains a V1 certificate with empty list slots and
+the Bind steps removed, an ID dictionary, a dictionary of lists of ID indexes,
+list references in traversal order and the removed bindings in ascending original
+position. Both dictionaries have zero-based 16-bit indexes assigned at first
+encounter. Positions count every transition from zero.
+
+Visit definitions in publication order. For an interface, visit events. For an
+implementation, visit the instruction entrypoint list when present, then reads,
+writes, scans, events, permissions, parameters and invokes. Intern each list's
+IDs in list order, including repeated uses of a list. After the lists, visit
+each binding's interface then implementation. Each binding also carries its
+32-bit position, a byte count and the remaining wire-ID suffix. The count
+is the longest whole UTF-8 prefix shared with the preceding binding (initially
+empty), up to 255 bytes. Expanded names together are limited to 8 MiB. Reject invalid positions, missing or
+extra references, alternate dictionaries and nonempty slots. Enforce the
+per-list bound, a total of 262144 expanded list entries, and the original
+8 MiB certificate bound. Repacking must reproduce the submitted frame exactly.
+
+The indexed form needs no external dictionary. Both forms authenticate the
+same expanded signing bytes and all four signatures, check the full activation
+against committed State and spend the same single-use authorization. Each
+requires its own transaction admission marker. The ledger retains the original
+certificate. Existing historical instructions keep their wire identity.
+Use this option only on networks that have deployed the indexed instruction.
+
 ## Authority after activation
 
-Core verifies the retained certificate and its deployment-specific digest on Taira’s universal root, then joins its signed change set
+Core verifies the retained certificate and the digest and operator of its deployment on Taira’s universal root, then joins its signed change set
 and notice to the record activated at the plan’s effective height. Both snapshot cuts check the
 plan against their own height and original World rows. Local codec refusals defer the check.
 

@@ -295,7 +295,7 @@ pub fn record_proven(
         return Err(refuse("the message is already proven"));
     }
     super::reconciliation::check_open(&*state_transaction.world, (network, revision))?;
-    super::risk::enroll(state_transaction, network, message_id)?;
+    super::risk::enroll(state_transaction, message_id)?;
     super::reconciliation::adjust_face(state_transaction, (network, revision), amount, true)?;
     let height = state_transaction._curr_block.height().get();
     store::inbound_messages::insert(
@@ -371,10 +371,10 @@ mod tests {
                 let mut bytes = vec![0; 4];
                 bytes.extend_from_slice(&[0x44; 32]);
                 bytes
-            } else if network.is_evm() {
-                vec![0x44; 20]
-            } else {
+            } else if network.is_solana() {
                 vec![0x44; 32]
+            } else {
+                vec![0x44; 20]
             };
             let owned = SccpTransferPayloadV1::inbound(
                 network,

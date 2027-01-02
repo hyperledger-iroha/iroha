@@ -2218,28 +2218,10 @@ four-byte `noritoDiscriminant`, `canonicalTypedVariantLabel`,
 `expectedProofSystem`, and `expectedEngine`; the proof-system and native-engine
 tags remain distinct Swift types even where their current numeric ordinals
 coincide. Unknown tags and legacy variant labels fail closed.
-`ZkX509SigningPreparationV1.prepareOwnershipSigningV1(statementNorito:)` accepts
-one canonical Norito `PrivacyStatementV1` archive carrying the X.509 variant.
-The current native holder implementation returns its canonical `message` and
-32-byte SHA-256 `digest` together. A P-256 message-signing API hashes `message`
-exactly once; a prehash API signs `digest` directly. Keep the subject key in the
-external signer and normalize its signature to low-s, fixed 64-byte `r || s`
-before building a witness. This preparation neither authenticates current
-State nor proves a credential, pairs a device, or establishes network readiness.
-Missing native support and noncanonical or wrong-protocol input fail explicitly.
 
-`PrivacyX509DirectTransactionV1.prepare` retains one direct, proof-free X509
-request and its exact transaction fields. It derives the ordered intent and
-ActionStatement from the canonical signed-attachment plan and exposes the
-materialized statement for proving. `sign(rawProof:signingKey:)` revalidates the
-original network admission, binds the exact raw Proof/ActionProof occurrence,
-and signs with the matching single Ed25519 authority. It enforces the 9 MiB proof
-and 10 MiB complete signed-transaction ceilings, including version and signature
-framing. Oversize transport returns `transactionBounds`. The X509 execution wire
-is `iroha.privacy.submit_zk_x509_certificate.v1`; the generic submit-proof wire
-is refused for X509. This builder does not create contract or mixed-action
-bindings. It does not establish proof validity, State freshness, or production
-qualification; unavailable native or network admission still refuses construction.
+The X509 execution wire is `iroha.privacy.submit_zk_x509_certificate.v1`; the
+generic submit-proof wire is refused for X509. The SDK decodes and inspects the
+on-chain X509 types and has no holder signing or proving API.
 The Exact12 X509 row carries its original ActionStatement frame in the intent
 projection field; the other eleven protocols retain their existing projections.
 
@@ -3140,7 +3122,7 @@ durations and exact ballot directions. Arbitrary `NoritoJSON` public-input
 objects are intentionally not accepted.
 
 SCCP governance reads and `ToriiParliamentProposalV1` draft inputs validate all
-18 action bodies, their exact ordered base subjects, deployment destinations,
+19 action bodies, their exact ordered base subjects, deployment destinations,
 amounts, light-client settings and parameter bounds. The public draft parser also
 rejects duplicate JSON keys and noncanonical integer tokens. Live network identity,
 authorization, bootstrap authentication and committed state remain node checks.

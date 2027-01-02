@@ -20,7 +20,7 @@ def route : Pools.Route :=
 
 def state : State :=
   ⟨⟨ctx, policy, storage, fun _ => none, fun _ => none, fun _ => []⟩, budget, route, fun _ => none,
-    fun _ => [], fun _ => [], fun _ => [], fun _ => [], fun _ => none⟩
+    fun _ => [], fun _ => [], fun _ => [], fun _ => [], fun _ => none, fun _ => some false⟩
 
 def world : World State :=
   ⟨⟨fun d => if d = ⟨3⟩ then some ⟨none⟩ else none, fun _ => none, fun _ => 0, fun a => a == ⟨2⟩⟩, govAuthz,
@@ -35,6 +35,19 @@ theorem ivm_succeeds :
     (IrohaIvmPrivateNoteStarkV1.run crypto gov 1 4 reserve [11, 12, 13]).succeeds world = true := by
   decide +kernel
 witness "iroha.privacy.bootstrap_proof_managed_pool.v1" / "IrohaIvmPrivateNoteStarkV1" := ivm_succeeds
+
+/-- The IVM pool is refused on a reserve that something else pays from, on an unreadable record and on
+existing funds. A pool without a public reserve reads none of them. -/
+theorem occupied_reserve_refused :
+    let at_ := fun (use : Option Bool) (balance : Option Nat) =>
+      { world with ledger := { world.ledger with bal := fun _ => balance }
+                   fam := { state with inUse := fun _ => use } }
+    let ivm := fun use balance =>
+      (IrohaIvmPrivateNoteStarkV1.run crypto gov 1 4 reserve [11, 12, 13]).succeeds (at_ use balance)
+    ivm (some true) none = false ∧ ivm none none = false ∧ ivm (some false) (some 1) = false ∧
+      ivm (some false) (some 0) = true ∧
+      (PqMaspStarkV1.run crypto gov 1 ⟨3⟩ [11, 12, 13]).succeeds (at_ (some true) (some 1)) = true := by
+  decide +kernel
 
 theorem masp_succeeds :
     (PqMaspStarkV1.run crypto gov 1 ⟨3⟩ [11, 12, 13]).succeeds world = true := by decide +kernel

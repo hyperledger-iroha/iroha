@@ -221,15 +221,11 @@ pub const SELECTOR_ROUTE_REVISION: [u8; 4] = hex("1818891a");
 pub const SIG_MAX_WRAPPED_SUPPLY: &str = "maxWrappedSupply()";
 /// Selector of [`SIG_MAX_WRAPPED_SUPPLY`].
 pub const SELECTOR_MAX_WRAPPED_SUPPLY: [u8; 4] = hex("d8bc4dcd");
-/// `contractURI()`, the ERC-7572 token metadata.
-pub const SIG_CONTRACT_URI: &str = "contractURI()";
-/// Selector of [`SIG_CONTRACT_URI`].
-pub const SELECTOR_CONTRACT_URI: [u8; 4] = hex("e8a3d485");
 
 /// Every entry point and view of §5.2.2 as `(function name, canonical signature, selector)`,
-/// in the order of the specification table; the four unchanged views and the token metadata
-/// come last. The ERC-20 surface is not listed.
-pub const SELECTORS: [(&str, &str, [u8; 4]); 25] = [
+/// in the order of the specification table; the four unchanged views come last. The ERC-20
+/// surface is not listed.
+pub const SELECTORS: [(&str, &str, [u8; 4]); 24] = [
     (
         "submitCheckpoints",
         SIG_SUBMIT_CHECKPOINTS,
@@ -310,7 +306,6 @@ pub const SELECTORS: [(&str, &str, [u8; 4]); 25] = [
         SIG_MAX_WRAPPED_SUPPLY,
         SELECTOR_MAX_WRAPPED_SUPPLY,
     ),
-    ("contractURI", SIG_CONTRACT_URI, SELECTOR_CONTRACT_URI),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -735,7 +730,7 @@ mod tests {
     }
 
     /// The §5.2.2 selector table, as the specification prints it.
-    const SPEC_SELECTORS: [(&str, &str); 25] = [
+    const SPEC_SELECTORS: [(&str, &str); 24] = [
         ("submitCheckpoints", "07a5e706"),
         ("finalizeFromTaira", "10efea88"),
         ("finalizeFromCheckpoint", "55c39595"),
@@ -760,7 +755,6 @@ mod tests {
         ("tairaNetworkId", "6b91d731"),
         ("routeRevision", "1818891a"),
         ("maxWrappedSupply", "d8bc4dcd"),
-        ("contractURI", "e8a3d485"),
     ];
 
     /// The §5.2.2 event table: the name and the first bytes of `topic0`.

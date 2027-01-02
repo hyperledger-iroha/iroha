@@ -336,6 +336,18 @@ pub(super) fn blocked(
     lookup: &impl DefinitionLookup,
 ) -> Option<String> {
     let status = |id: &DefinitionId| world.runtime_migrations.get(id).map(|record| record.status);
+    blocking_migration(change_set, predecessor, lookup, status).map(|(_, reason)| reason)
+}
+
+/// The same progress rule at block start and before a node issues new support.
+/// Keep the identity of the first blocker so a signer can report its committed
+/// status without parsing the activation diagnostic or guessing the migration.
+pub(super) fn blocking_migration(
+    change_set: &ChangeSetV1,
+    predecessor: &RootSelectionV1,
+    lookup: &impl DefinitionLookup,
+    status: impl Fn(&DefinitionId) -> Option<MigrationStatusV1>,
+) -> Option<(DefinitionId, String)> {
     let retires = |descriptor: &MigrationDescriptorV1| {
         change_set.transitions.iter().any(|transition| {
             matches!(transition, SelectionTransitionV1::RetireStorage(storage)
@@ -346,7 +358,7 @@ pub(super) fn blocked(
         match transition {
             SelectionTransitionV1::Activate(id) if migration(lookup, id).is_some() => {
                 if status(id).is_some() {
-                    return Some(format!("migration {id} already ran on this root"));
+                    return Some((*id, format!("migration {id} already ran on this root")));
                 }
             }
             SelectionTransitionV1::Restrict {
@@ -354,8 +366,11 @@ pub(super) fn blocked(
                 restriction: RestrictionKindV1::CompletionOnly,
             } if migration(lookup, definition).is_some() => {
                 if !matches!(status(definition), Some(MigrationStatusV1::Complete(_))) {
-                    return Some(format!(
-                        "migration {definition} cuts over only once every old row is staged"
+                    return Some((
+                        *definition,
+                        format!(
+                            "migration {definition} cuts over only once every old row is staged"
+                        ),
                     ));
                 }
             }
@@ -380,9 +395,12 @@ pub(super) fn blocked(
                     (false, _) => false,
                 };
                 if !allowed {
-                    return Some(format!(
-                        "migration {id} is retired only once its old storage is drained, and \
+                    return Some((
+                        *id,
+                        format!(
+                            "migration {id} is retired only once its old storage is drained, and \
                          replaced only before its cutover"
+                        ),
                     ));
                 }
             }

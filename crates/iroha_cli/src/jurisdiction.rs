@@ -25,8 +25,10 @@ const JDG_JSON_MAX_TOTAL_ELEMENTS_V1: usize = 4 * JDG_JSON_MAX_SEQUENCE_ELEMENTS
 const JDG_INPUT_MAX_DECODE_ALLOCATION_BYTES_V1: usize = 64 * 1024 * 1024;
 const JDG_INPUT_MAX_NESTING_DEPTH_V1: usize = 32;
 const JDG_SDN_REGISTRY_MAX_RECORDS_V1: usize = 4_096;
-// Binary byte vectors consume sequence elements, so their ceiling follows the
-// complete input corridor. JSON containers retain the committee-derived limit.
+// Each byte of a state delta, DA acknowledgement or proof counts as an
+// element in both Norito and numeric JSON arrays. Count committee and
+// access lists separately after decoding the typed JSON under the same
+// input, allocation and depth limits. The SDN registry has its own budget.
 const JDG_BINARY_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     JDG_INPUT_MAX_BYTES_V1,
     JDG_INPUT_MAX_BYTES_V1,
@@ -149,19 +151,48 @@ fn validate_attestation(
 fn load_attestation(path: Option<&PathBuf>) -> Result<JdgAttestation> {
     let bytes = read_input_bytes(path, "JDG attestation")?;
     if first_non_whitespace_byte(&bytes) == Some(b'{') {
-        admit_jdg_json(&bytes, "JDG attestation")?;
-        return norito::with_decode_limits_scope(JDG_JSON_DECODE_LIMITS_V1, || {
+        admit_jdg_json(&bytes, "JDG attestation", JDG_BINARY_DECODE_LIMITS_V1)?;
+        let attestation = norito::with_decode_limits_scope(JDG_BINARY_DECODE_LIMITS_V1, || {
             json::from_slice::<JdgAttestation>(&bytes)
         })
-        .map_err(|error| eyre!("decode JDG attestation JSON: {error}"));
+        .map_err(|error| eyre!("decode JDG attestation JSON: {error}"))?;
+        check_attestation_lists(&attestation)?;
+        return Ok(attestation);
     }
     decode_from_bytes_with_limits(&bytes, JDG_BINARY_DECODE_LIMITS_V1)
         .map_err(|error| eyre!("decode JDG attestation Norito: {error}"))
 }
+fn check_attestation_lists(attestation: &JdgAttestation) -> Result<()> {
+    let access = &attestation.access_set;
+    let signature = &attestation.signature;
+    let max = JDG_JSON_MAX_SEQUENCE_ELEMENTS_V1;
+    if attestation.signer_set.len() > max
+        || signature.signatures.len() > max
+        || signature
+            .signer_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap.len() > max)
+        || attestation.sdn_commitments.len() > max
+        || access.reads.len() > max
+        || access.writes.len() > max
+        || signature
+            .signatures
+            .iter()
+            .chain(&access.reads)
+            .chain(&access.writes)
+            .any(|item| item.len() > max)
+    {
+        return Err(eyre!(
+            "JDG attestation committee, signature or access list exceeds {max} entries"
+        ));
+    }
+    Ok(())
+}
+
 fn load_sdn_enforcer(path: &PathBuf, policy: JdgSdnPolicy) -> Result<JdgSdnEnforcer> {
     let bytes = read_input_bytes(Some(path), "JDG SDN registry")?;
     let records: Vec<JdgSdnKeyRecord> = if first_non_whitespace_byte(&bytes) == Some(b'[') {
-        admit_jdg_json(&bytes, "JDG SDN registry")?;
+        admit_jdg_json(&bytes, "JDG SDN registry", JDG_JSON_DECODE_LIMITS_V1)?;
         norito::with_decode_limits_scope(JDG_JSON_DECODE_LIMITS_V1, || json::from_slice(&bytes))
             .map_err(|error| eyre!("decode JDG SDN registry JSON: {error}"))?
     } else {
@@ -188,10 +219,10 @@ fn first_non_whitespace_byte(bytes: &[u8]) -> Option<u8> {
         .copied()
         .find(|byte| !byte.is_ascii_whitespace())
 }
-fn admit_jdg_json(bytes: &[u8], label: &str) -> Result<()> {
+fn admit_jdg_json(bytes: &[u8], label: &str, limits: DecodeLimits) -> Result<()> {
     json::preflight_slice(
         bytes,
-        JsonPreflightLimits::from_decode_limits(JDG_INPUT_MAX_BYTES_V1, JDG_JSON_DECODE_LIMITS_V1),
+        JsonPreflightLimits::from_decode_limits(JDG_INPUT_MAX_BYTES_V1, limits),
     )
     .map(|_| ())
     .map_err(|error| eyre!("{label} JSON exceeds its lexical resource bounds: {error}"))
@@ -429,6 +460,25 @@ mod tests {
     }
     use std::io::Write;
     #[test]
+    fn state_delta_bytes_are_not_committee_members() -> Result<()> {
+        let signer = checked_jurisdiction_ed25519_key_fixture();
+        let key = checked_jurisdiction_ed25519_key_fixture();
+        let mut attestation = sample_attestation(&sample_scope(), &signer, &key, true)?;
+        attestation.post_state_delta = vec![0xBA; 450_794];
+        let file = write_json_payload(&attestation);
+        let path = file.path().to_path_buf();
+        assert_eq!(load_attestation(Some(&path))?, attestation);
+        let over = JDG_JSON_MAX_SEQUENCE_ELEMENTS_V1 + 1;
+        attestation.signature.signer_bitmap = Some(vec![0; over]);
+        assert!(check_attestation_lists(&attestation).is_err());
+        attestation.signature.signer_bitmap = None;
+        attestation.signature.signatures.resize_with(over, Vec::new);
+        assert!(check_attestation_lists(&attestation).is_err());
+        let array = format!("[{}0]", "0,".repeat(over - 1));
+        assert!(admit_jdg_json(array.as_bytes(), "registry", JDG_JSON_DECODE_LIMITS_V1).is_err());
+        Ok(())
+    }
+    #[test]
     fn verifies_attestation_with_registry() -> Result<()> {
         let scope = sample_scope();
         let signer = checked_jurisdiction_ed25519_key_fixture();
@@ -511,13 +561,14 @@ mod tests {
             "[".repeat(JDG_INPUT_MAX_NESTING_DEPTH_V1),
             "]".repeat(JDG_INPUT_MAX_NESTING_DEPTH_V1)
         );
-        admit_jdg_json(exact.as_bytes(), "fixture").expect("exact JSON depth is admitted");
+        admit_jdg_json(exact.as_bytes(), "fixture", JDG_JSON_DECODE_LIMITS_V1)
+            .expect("exact JSON depth is admitted");
         let over = format!(
             "{}0{}",
             "[".repeat(JDG_INPUT_MAX_NESTING_DEPTH_V1 + 1),
             "]".repeat(JDG_INPUT_MAX_NESTING_DEPTH_V1 + 1)
         );
-        let error = admit_jdg_json(over.as_bytes(), "fixture")
+        let error = admit_jdg_json(over.as_bytes(), "fixture", JDG_JSON_DECODE_LIMITS_V1)
             .expect_err("first over-limit JSON depth must fail");
         assert!(error.to_string().contains("lexical resource bounds"));
         assert!(error.to_string().contains("NestingDepth"));

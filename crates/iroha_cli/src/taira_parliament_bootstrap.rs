@@ -21,7 +21,12 @@ use iroha_crypto::{PrivateKey, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
     account::{AccountAddress, AccountAddressError, AccountId},
-    isi::{InstructionBox, taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1},
+    isi::{
+        InstructionBox,
+        taira_parliament_bootstrap::{
+            ScheduleCompactTairaParliamentBootstrapV1, ScheduleTairaParliamentBootstrapV1,
+        },
+    },
     runtime::{
         lifecycle::{ChangeSetV1, RuntimeNoticeV1},
         taira_parliament_bootstrap::{
@@ -91,7 +96,8 @@ pub struct ContextArgs {
     /// Last block timestamp that may schedule this plan, in Unix milliseconds.
     #[arg(long)]
     expires_at_unix_ms: u64,
-    /// SHA-256 of the retained owner authorization; must be the one this release names.
+    /// SHA-256 of the retained owner authorization, or of the operator rule on a later network;
+    /// must be one this release names.
     #[arg(long, value_parser = parse_digest)]
     authorization_digest_hex: [u8; 32],
     /// Reviewed release evidence digest.
@@ -100,7 +106,8 @@ pub struct ContextArgs {
     /// Reviewed immutable definition source closure evidence digest.
     #[arg(long, value_parser = parse_digest)]
     source_closure_digest_hex: [u8; 32],
-    /// The one account that may create anonymous runtime-upgrade attempts after activation.
+    /// The one account that may create anonymous runtime-upgrade attempts after activation. Under
+    /// the operator rule it is the genesis operator, who must also send the transaction.
     #[arg(long, value_parser = parse_runtime_proposer)]
     runtime_proposer: AccountId,
     /// Exact `ChangeSetV1` JSON of the node-side draft of the family's activation.
@@ -170,6 +177,9 @@ pub struct SignArgs {
 /// Exactly four public signature shares and a transaction-stdin destination.
 #[derive(Debug, clap::Args)]
 pub struct AssembleArgs {
+    /// Emit the indexed instruction on deployments with compact bootstrap support.
+    #[arg(long)]
+    compact: bool,
     /// Reviewed plan and expected context.
     #[command(flatten)]
     draft: DraftArgs,
@@ -231,8 +241,13 @@ impl Command {
                     .map(|path| decode_canonical(&read_bounded(path, MAX_SHARE_BYTES)?))
                     .collect::<Result<Vec<ParliamentBootstrapSignatureShare>>>()?;
                 let certificate = assemble(draft, shares)?;
-                let instruction =
-                    InstructionBox::from(ScheduleTairaParliamentBootstrapV1 { certificate });
+                let instruction = if args.compact {
+                    InstructionBox::from(
+                        ScheduleCompactTairaParliamentBootstrapV1::from_certificate(certificate)?,
+                    )
+                } else {
+                    InstructionBox::from(ScheduleTairaParliamentBootstrapV1 { certificate })
+                };
                 let json =
                     norito::json::to_vec(&vec![STANDARD.encode(norito::to_bytes(&instruction)?)])?;
                 write_new(&args.output, &json)?;
@@ -279,7 +294,7 @@ fn prepare(
     // Plan validation checks the deployment, owner decision and proposer together.
     let change_set: ChangeSetV1 = norito::json::from_slice(&read_pinned(
         &context.change_set_json,
-        MAX_CERTIFICATE_BYTES,
+        crate::MAX_CLI_STDIN_BYTES_V1,
         context.change_set_blake3_hex,
     )?)?;
     let committee = roster

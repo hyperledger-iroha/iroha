@@ -225,6 +225,10 @@ fn certified_boundaries_use_exactly_one_representable_height() {
         (Some(AdmittedSchedule::TimeIronwood([1; 32])), None),
         (Some(AdmittedSchedule::ReadScope([2; 32])), None),
         (Some(AdmittedSchedule::ParliamentBootstrap([3; 32])), None),
+        (
+            Some(AdmittedSchedule::CompactParliamentBootstrap([6; 32])),
+            None,
+        ),
         (None, Some((KeyedStateStep::KernelAdoption, [4; 32]))),
         (None, Some((KeyedStateStep::ProfileCutover, [5; 32]))),
     ] {

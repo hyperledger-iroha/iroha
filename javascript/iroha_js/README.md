@@ -1252,8 +1252,8 @@ the bounded canonical decoder; transaction construction must then call
 implementation under committed resource policy and byte-exact equality with the
 selected local compiled-profile row and authoritative top-level network identity.
 Review receipts and all-protocol qualification records are not admission requirements.
-An incomplete X509 joint security reduction remains an explicit unsupported
-implementation reason; sample proof verification is not that reduction. The admission result
+X509 has no native engine; its capability row reports the unavailable reason
+`joint-security-reduction-incomplete`. The admission result
 retains that exact network and Torii origin. There is no browser, JSON snapshot, or
 mock authorization fallback. The generic
 request/build/verify dispatcher and its free-form algorithm aliases do not
@@ -2170,7 +2170,7 @@ const page = await client.listSccpRecentMessagesV1({
 
 The methods send no configured credentials and return validated native snake_case JSON. Networks
 in records retain `{ network: "ethereum_mainnet", profile: null }`; query filters use the current
-`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, or `solana-mainnet` profile keys. Integer JSON values exceeding the
+`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-testnet`, or `ethereum-sepolia` profile keys. Integer JSON values exceeding the
 safe JavaScript range remain `bigint`; native decimal strings remain strings. Capabilities, registry,
 and recent-message responses are capped at 256 KiB, 4 MiB, and 1 MiB respectively. Recent pages
 contain at most 50 messages and can be empty with a continuation cursor when the native scan budget
@@ -5057,35 +5057,6 @@ Norito encoding. Election creation and finalization enforce the V1 range of
 2–64 options. These builders validate input shape only. See [governance vote
 circuits](../../specs/zk_envelopes.md#governance-vote-circuits) for the
 registry limits on ballot and tally proofs.
-
-### Direct X509 preparation and signing
-
-The Node.js `@iroha/iroha-js/privacy-x509` entry point exports
-`preparePrivacyX509DirectTransactionV1` and `buildPrivacyX509DirectTransactionV1`.
-Preparation accepts an authenticated Torii capability manifest, exact `NetworkId`,
-canonical proof-free request, original authority, fee payment, explicit creation
-time and positive TTL, and optional nonce and metadata. Choose the original TTL
-to cover proof generation and submission; preparation supplies no implicit lifetime.
-It retains one direct action and one
-original Proof/ActionProof occurrence. The prepared object's byte getters return
-copies; pass `materializedStatementNorito` to the holder prover, then call
-`prepared.sign(rawProof, privateKey)` with the authority's exact 32-byte Ed25519
-key. The one-call form accepts the same inputs plus `{ prove, privateKey }`; its
-callback receives that exact statement before signing.
-
-The Rust owner derives the ordered intent and ActionStatement using the canonical
-model, and repeats selected-profile, network, authority and committed-limit checks
-at signing. It also requires the canonical X5S1 container and its exact original
-statement/network header binding before signing. Returned signed bytes cover the entire original payload and proof
-occurrence. An offline decoded manifest, supplied digest, fake capability object,
-mixed action or alternate native bridge cannot authorize this producer. The API
-does not submit transactions or claim proof/State verification.
-
-X509 currently refuses construction with the actual
-`JointSecurityReductionIncomplete` failure. The producer does not substitute
-fixture bytes or a documentary receipt for the missing joint-security construction.
-Its native tests distinguish structural planning/transaction-signature checks from
-valid credential-proof acceptance.
 
 ### Native-independent Exact12 fixture codec
 

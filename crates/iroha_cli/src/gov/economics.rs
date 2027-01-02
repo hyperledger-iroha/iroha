@@ -23,6 +23,8 @@ use norito::{json, json::Value};
 pub enum Command {
     /// Review an order in English or Japanese and optionally prepare its unsigned operation.
     Application(Box<application::Application>),
+    /// Prepare an unsigned plant certificate as the original inspector or appeal reviewer.
+    PrepareCommissioning(Box<application::Commissioning>),
     /// Review an economic motion or prepare an unsigned, sequence-bound ballot attempt.
     Attempt(Box<attempt::Attempt>),
     /// Review the office that a motion gives this account or prepare its unsigned acceptance.
@@ -44,7 +46,7 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         amount: u64,
     },
-    /// Reconcile orders and outcomes by original mandate, including later recoveries.
+    /// Report sealed intakes, orders and recoveries by original mandate.
     Mandate(Identifier),
     /// Verify every origination ledger against one same-height facility observation.
     Reconcile {
@@ -210,8 +212,21 @@ fn prepare_claim(
 }
 
 fn mandate(view: MandateReadV1) -> Value {
+    let unfiled = view.unfiled_at_expiry();
     let summary = view.summary.map(|row| {
         let a = row.outcomes;
+        let clearing = row.clearing.map(|c| {
+            let applications = u128::from(c.zero_fill) + u128::from(c.positive);
+            json!({
+                "sealed_at":(c.sealed_at.to_string()),
+                "expires_at":(c.expires_at.to_string()),
+                "applications":(applications.to_string()),
+                "zero_fill":(c.zero_fill.to_string()),
+                "positive":(c.positive.to_string()),
+                "filed":(a.filed.to_string()),
+                "unfiled_at_expiry":(unfiled.map(|n| n.to_string()))
+            })
+        });
         json!({
             "facility":(hex::encode(row.facility)),
             "sequence":(row.sequence.to_string()),
@@ -220,6 +235,7 @@ fn mandate(view: MandateReadV1) -> Value {
             "asset":(row.currency.asset.to_string()),
             "scale":(row.currency.scale),
             "totals":(totals(&row.totals)),
+            "clearing":(clearing),
             "outcomes":{
                 "filed":(a.filed.to_string()),
                 "live":(a.live.to_string()),
@@ -454,6 +470,11 @@ impl Run for Command {
             Self::Application(args) => args.review(&client.account_client()?, |facility| {
                 client.get_economic_facility(facility)
             })?,
+            Self::PrepareCommissioning(args) => args.prepare(
+                &client.account_client()?,
+                |id| client.get_economic_receipt(id),
+                |id| client.get_economic_order(id),
+            )?,
             Self::Attempt(args) => args.review(&client.account_client()?, |facility| {
                 client.get_economic_facility(facility)
             })?,
@@ -788,7 +809,8 @@ mod tests {
     #[test]
     fn economic_cli_distinguishes_nonresponses_and_absent_mandates() {
         use iroha_data_model::governance::economics::{
-            MandateV1, read_frame, reads::MandateSummaryV1,
+            MandateV1, read_frame,
+            reads::{ClearingOutcomesV1, MandateSummaryV1},
         };
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([17; 32]),
@@ -820,7 +842,8 @@ mod tests {
         row.outcomes.declined = 3;
         let project = |summary| mandate(MandateReadV1::project(network, 200, id, summary).unwrap());
         assert!(project(None)["summary"].is_null());
-        let result = project(Some(row));
+        let result = project(Some(row.clone()));
+        assert!(result["summary"]["clearing"].is_null());
         assert_eq!(result["summary"]["funding"].as_str(), Some("Subscribed"));
         let counts = &result["summary"]["outcomes"];
         assert_eq!(counts["filed"].as_str(), Some("6"));
@@ -828,6 +851,23 @@ mod tests {
         assert_eq!(counts["lapsed"].as_str(), Some("2"));
         assert_eq!(counts["declined"].as_str(), Some("3"));
         assert_eq!(counts["repaid"].as_str(), Some("0"));
+        row.clearing = Some(ClearingOutcomesV1 {
+            sealed_at: 11,
+            expires_at: 200,
+            zero_fill: 3,
+            positive: 8,
+        });
+        let open = mandate(MandateReadV1::project(network, 199, id, Some(row.clone())).unwrap());
+        assert!(open["summary"]["clearing"]["unfiled_at_expiry"].is_null());
+        let closed = project(Some(row));
+        let intake = &closed["summary"]["clearing"];
+        assert_eq!(intake["sealed_at"].as_str(), Some("11"));
+        assert_eq!(intake["expires_at"].as_str(), Some("200"));
+        assert_eq!(intake["applications"].as_str(), Some("11"));
+        assert_eq!(intake["zero_fill"].as_str(), Some("3"));
+        assert_eq!(intake["positive"].as_str(), Some("8"));
+        assert_eq!(intake["filed"].as_str(), Some("6"));
+        assert_eq!(intake["unfiled_at_expiry"].as_str(), Some("2"));
     }
 
     #[test]

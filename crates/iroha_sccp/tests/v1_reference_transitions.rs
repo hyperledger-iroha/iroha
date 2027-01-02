@@ -2801,7 +2801,7 @@ fn abi_tables_are_recomputed_from_the_canonical_signatures() {
 
     let entries = |table: &Value| table.as_object().expect("a table").len();
     let selectors = selectors_json();
-    assert_eq!(entries(&selectors), 25);
+    assert_eq!(entries(&selectors), 24);
     assert_eq!(
         selectors["submitCheckpoints"],
         obj([

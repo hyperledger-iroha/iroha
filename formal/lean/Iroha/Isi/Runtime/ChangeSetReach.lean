@@ -18,7 +18,8 @@ inductive Step (c : Crypto) (k : Keys) (index : List Nat) : World State → Worl
   | child {w w' who a} : (attestChild c k who a).run w = .ok ((), w') → Step c k index w w'
   | authorize {w w' who cert} : (authorize c k index who cert).run w = .ok ((), w') → Step c k index w w'
   | taira {w w' kind who cert} : (taira c index kind who cert).run w = .ok ((), w') → Step c k index w w'
-  | arm {w : World State} {kind cert} : Step c k index w { w with fam := arm c kind cert w.fam }
+  | arm {w : World State} {kind who cert} :
+    Step c k index w { w with fam := arm c kind who cert w.fam }
   | block {w : World State} {t} : Boundary w.fam t → Step c k index w { w with fam := t }
 
 def Final : Status → Prop

@@ -974,13 +974,7 @@ mod tests {
         }
         for route in sccp::ROUTES {
             assert!(CATALOGED_ROUTES.contains(route));
-            // Asking for signatures has a body. It changes nothing on Taira either.
-            let method = if *route == sccp::SOLANA_ATTESTATIONS {
-                HttpMethod::Post
-            } else {
-                HttpMethod::Get
-            };
-            assert_eq!(route.method(), method);
+            assert_eq!(route.method(), HttpMethod::Get);
             assert_eq!(route.effect(), RouteEffect::ReadOnly);
             assert_eq!(route.admission(), AdmissionPolicy::Public);
             assert_eq!(route.surface(), ApiSurface::Public);
@@ -2756,12 +2750,8 @@ mod tests {
         }
     }
     #[test]
-    fn anonymous_ballot_proof_admission_is_limited_to_ballot_posts() {
-        let poll = runtime_governance::GOV_APPLICATION_POLL_SUBMIT;
-        assert_eq!(poll.path(), "/v1/gov/anonymous-ballots/polls");
-        assert_eq!(poll.authentication(), AuthenticationPolicy::Unauthenticated);
-        assert_eq!(poll.method(), HttpMethod::Post);
-        validate_catalog(&[poll]).expect("application ballot submission");
+    fn anonymous_ballot_proof_admission_is_scoped_to_the_two_unauthenticated_post_mutations() {
+        // Both classes carry the same canonical signerless frame.
         let submit = runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT;
         assert_eq!(
             submit.stable_route_id(),
@@ -2776,7 +2766,13 @@ mod tests {
             AuthenticationPolicy::Unauthenticated
         );
         assert_eq!(submit.effect(), RouteEffect::Mutation);
-        validate_catalog(&[submit]).expect("the ballot submission route is valid");
+        let poll = runtime_governance::GOV_ANONYMOUS_BALLOT_POLL_SUBMIT;
+        assert_eq!(poll.path(), "/v1/gov/anonymous-ballots/polls");
+        assert_eq!(poll.method(), HttpMethod::Post);
+        assert_eq!(poll.admission(), AdmissionPolicy::AnonymousBallotProof);
+        assert_eq!(poll.authentication(), AuthenticationPolicy::Unauthenticated);
+        assert_eq!(poll.effect(), RouteEffect::Mutation);
+        validate_catalog(&[submit, poll]).expect("both submission routes are valid");
         assert_eq!(
             CATALOGED_ROUTE_FAMILIES
                 .iter()
@@ -2789,17 +2785,22 @@ mod tests {
                 "governance.application_poll.submit"
             ]
         );
-        // Poll evidence has no single-receipt query.
+        // Public projections require no caller credentials.
         for (read, id, path) in [
-            (
-                runtime_governance::GOV_APPLICATION_POLL_PAGE,
-                "governance.application_poll.page",
-                "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
-            ),
             (
                 runtime_governance::GOV_ANONYMOUS_BALLOT_BOARD_READ,
                 "governance.anonymous_ballot.board.read",
                 "/v1/gov/anonymous-ballots/boards/{scope}",
+            ),
+            (
+                runtime_governance::GOV_ANONYMOUS_BALLOT_POLL_READ,
+                "governance.application_poll.read",
+                "/v1/gov/anonymous-ballots/polls/{session}",
+            ),
+            (
+                runtime_governance::GOV_ANONYMOUS_BALLOT_POLL_PAGE_READ,
+                "governance.application_poll.page.read",
+                "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
             ),
             (
                 runtime_governance::GOV_ANONYMOUS_BALLOT_ATTEMPT_READ,

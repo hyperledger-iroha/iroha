@@ -100,10 +100,8 @@ fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
         let mut bytes = vec![0; 4];
         bytes.extend_from_slice(&[seed; 32]);
         bytes
-    } else if network.is_evm() {
-        vec![seed; 20]
     } else {
-        vec![seed; 32]
+        vec![seed; 20]
     }
 }
 
@@ -2562,52 +2560,9 @@ fn large_inbound_release_waits_for_original_grace_and_discharges_once() {
     assert_escrow_invariant(&*stx.world, "large release");
 }
 
-#[test]
-fn an_attested_refund_waits_a_day_and_counts_toward_the_daily_limit() {
-    use crate::smartcontracts::isi::sccp::risk::DAY_MS;
-    use mv::storage::StorageReadOnly as _;
-    const SOL: SccpNetworkV1 = SccpNetworkV1::SolanaMainnet;
-    let state = state();
-    let mut block = state.block(header(5));
-    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"attested-refund"));
-    install(&mut stx);
-    escrow::open_attested_route(&mut stx, SOL).expect("the first profile opens the route");
-    let activation = SccpRouteActivationV1::Bidirectional;
-    install_value_route(&mut stx, SOL, 1, activation, 1_000 * ONE_XOR);
-
-    let error = record_outbound(&mut stx, SOL, 101, &holder()).expect_err("above the limit");
-    assert!(error.to_string().contains("in one day"), "{error}");
-
-    let sender = authority(90);
-    let ids = [0, 1].map(|nonce| seed_outbound(&mut stx, SOL, nonce, &sender, 60 * ONE_XOR));
-    let proven = *store::liability_clock::get(&*stx.world);
-    for nonce in [0, 1] {
-        void_expired(&mut stx, SOL, nonce).expect("a void");
-    }
-    assert_eq!(voided_events(&stx), [(0, true), (1, true)]);
-    for id in ids {
-        assert!(outbound_status(&stx, &id).is_refund_pending());
-        let unlock = stx.world.sccp_release_at.get(&hex::encode(id)).copied();
-        assert_eq!(unlock, Some(proven + DAY_MS));
-    }
-    let refund = |stx: &mut StateTransaction<'_, '_>, days: u64, nonce| {
-        store::liability_clock::set(stx, proven + days * DAY_MS);
-        execute_settle(SettleSccpV1::refund(SOL, 1, nonce), &holder(), stx)
-    };
-    refund(&mut stx, 0, 0).expect_err("within the first day");
-    refund(&mut stx, 1, 0).expect("after a day");
-    assert_eq!(xor_balance(&*stx.world, &sender), 60 * ONE_XOR);
-    // The first refund still counts on the next day, so both together exceed a tenth of the cap.
-    refund(&mut stx, 1, 1).expect_err("the same day");
-    refund(&mut stx, 2, 1).expect_err("the day after");
-    refund(&mut stx, 3, 1).expect("two days later");
-    assert_eq!(xor_balance(&*stx.world, &sender), 120 * ONE_XOR);
-    assert!(stx.world.sccp_release_at.iter().next().is_none());
-    assert_pending_counts(&stx, "attested refunds");
-    assert_escrow_invariant(&*stx.world, "attested refunds");
-}
-
+mod ethereum_sepolia;
 mod multisig_refund;
+mod solana_testnet;
 mod sorafs;
 mod source_controls;
 mod ton_testnet;

@@ -18,12 +18,6 @@ namespace Iroha.Isi.Governance.Sccp
 /-- `10^(28-9)`: ledger units per Taira unit. -/
 def unit : Nat := 10 ^ 19
 
-/-- `SccpNetworkV1::is_attested`: Taira's own validators attest the events of Solana (domain 8). -/
-def attested (network : Nat) : Bool := network == 8
-
-/-- `solana_limits::RELEASE_DELAY_MS`: one liability day. -/
-def attestedDelay : Nat := 86400000
-
 inductive Activation where | staged | bidirectional | paused | inboundOnly | retired
   deriving DecidableEq
 
@@ -180,12 +174,15 @@ structure State (P : Type) where
   checkpoint : (network proof height : Nat) → Option SourcePoint
   /-- `risk::check_new_exposure` projects executable completion paths, a fresh client
   with verifier support through the horizon and self-bond net of prior pending penalties.
+  The bond must cover what every route has locked and the amount that this transfer adds.
   TON freshness requires the selected profile and current signing epoch. Original
   resource refusal defers execution outside this committed-state projection. -/
-  exposure : Nat × Nat → Bool
+  exposure : Nat × Nat → (amount : Nat) → Bool
+  /-- `transfer_limit::get`: the largest amount of one transfer on a route. Every route starts
+  with a limit; the Parliament raises it or removes it (`none`). -/
+  transferLimit : (network : Nat) → Option Nat
   latestDeadline : Nat × Nat → Nat
-  /-- Liability clock, grace, enrollment and total released over this day and the last.
-  Refunds of an attested network are enrolled under their outbound message. -/
+  /-- Liability clock, grace, enrollment and total released over this day and the last. -/
   clock : Nat
   grace : Nat
   unlock : Nat → Option Nat

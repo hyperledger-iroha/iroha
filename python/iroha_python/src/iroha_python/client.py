@@ -11531,7 +11531,6 @@ _PIPELINE_STATUS_MAX_BYTES = 64 * 1024
 _STATUS_WAIT_BUDGET: ContextVar[tuple[object, Optional[Callable[[], Optional[float]]]]] = (
     ContextVar("_STATUS_WAIT_BUDGET", default=(None, None))
 )
-_ZK_X509_PRIVACY_PROTOCOL_ID_V1 = "iroha-zk-x509-stark-p256-v1"
 _CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1 = b"iroha:contract-call-batch-binding:v1\0"
 _CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1 = b"iroha:contract-call-batch-arguments:v1\0"
 _CONTRACT_CALL_BATCH_INSTRUCTION_DOMAIN_V1 = (
@@ -12126,90 +12125,12 @@ class ToriiClient(
     ) -> "PrivacyExact12CapabilityManifestV1":
         """Fetch native-validated committed state for this exact HTTPS Torii network.
 
-        The native boundary owns the immutable origin seal used by transaction
-        construction. Public archive decoding remains inspection-only.
+        The native boundary owns the immutable origin seal that every capability
+        check requires. Public archive decoding remains inspection-only.
         """
         return _require_crypto()._fetch_privacy_exact12_capability_manifest_v1(
             self, canonical_auth
         )
-
-    def submit_signed_privacy_zk_x509_identity_presentation_action_v1(
-        self,
-        signed_transaction_versioned: bytes | bytearray | memoryview,
-        *,
-        canonical_auth: ToriiCanonicalRequestAuth,
-        network_id: "NetworkId",
-        wait: bool = True,
-        interval: float = 1.0,
-        timeout: Optional[float] = 30.0,
-        max_attempts: Optional[int] = None,
-        on_status: Optional[Callable[[Optional[str], Any, int], None]] = None,
-    ) -> tuple["SignedTransactionEnvelope", Any]:
-        """Authenticate, live-gate, and submit one exact ZK-X509 action.
-
-        The signed wire is inspected locally against the exact ``network_id``
-        before any network operation.  A fresh authoritative capability
-        snapshot must then expose the unique ZK-X509 row with an available
-        compiled profile and an active governed lifecycle.  No submission is
-        attempted when either check fails.
-        """
-
-        signing_context = self._require_local_signing_context(
-            "submit_signed_privacy_zk_x509_identity_presentation_action_v1"
-        )
-        network_id = _normalize_network_id(network_id, "network_id")
-        if network_id != signing_context.network_id:
-            raise ValueError(
-                "network_id does not match ToriiClient local_signing_context"
-            )
-        crypto = _require_crypto()
-        inspection = (
-            crypto.inspect_signed_privacy_zk_x509_identity_presentation_action_v1(
-                signed_transaction_versioned,
-                network_id,
-            )
-        )
-        if not isinstance(inspection, Mapping) or inspection.get(
-            "protocol_id"
-        ) != _ZK_X509_PRIVACY_PROTOCOL_ID_V1:
-            raise RuntimeError(
-                "native ZK-X509 inspector returned a mismatched privacy protocol"
-            )
-        wire = bytes(signed_transaction_versioned)
-        manifest = self.privacy_capabilities_v1(canonical_auth=canonical_auth)
-        capability = manifest.require_network_capability(
-            _ZK_X509_PRIVACY_PROTOCOL_ID_V1
-        )
-        if not isinstance(capability, Mapping) or capability.get(
-            "protocol_id"
-        ) != _ZK_X509_PRIVACY_PROTOCOL_ID_V1:
-            raise RuntimeError(
-                "native Exact12 capability gate returned a mismatched privacy protocol"
-            )
-        envelope = crypto.signed_transaction_envelope_from_versioned_v1(
-            wire,
-            signing_context.network_id,
-            chain_discriminant=self._require_chain_discriminant("signed_transaction_envelope_from_versioned_v1"),
-        )
-        authenticated_wire = getattr(envelope, "signed_transaction_versioned", None)
-        if not isinstance(authenticated_wire, (bytes, bytearray, memoryview)) or bytes(
-            authenticated_wire
-        ) != wire:
-            raise RuntimeError(
-                "authenticated ZK-X509 transaction envelope changed the submitted wire"
-            )
-
-        if wait:
-            result = self.submit_transaction_envelope_and_wait(
-                envelope,
-                interval=interval,
-                timeout=timeout,
-                max_attempts=max_attempts,
-                on_status=on_status,
-            )
-        else:
-            result = self.submit_transaction_envelope(envelope)
-        return envelope, result
 
     @property
     def sorafs_alias_policy(self) -> SorafsAliasPolicy:

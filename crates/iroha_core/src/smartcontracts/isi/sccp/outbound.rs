@@ -76,7 +76,7 @@ pub fn sender_bytes(account: &AccountId) -> Result<Vec<u8>, Error> {
 }
 
 /// Check §4.4 step 5: `recipient` is valid for `network`'s codec and is not the destination
-/// deployment itself (the EVM contract, the TON minter, or the Solana program or its route).
+/// deployment itself (the EVM contract, the TON minter, or the Solana program or bridge).
 fn check_recipient(
     network: SccpNetworkV1,
     deployment: &SccpDeploymentV1,
@@ -89,7 +89,7 @@ fn check_recipient(
         SccpDeploymentV1::Evm(evm) => recipient == evm.address.as_slice(),
         SccpDeploymentV1::Ton(ton) => recipient.get(4..) == Some(ton.master_account.as_slice()),
         SccpDeploymentV1::Solana(solana) => {
-            recipient == solana.program.as_slice() || recipient == solana.route.as_slice()
+            recipient == solana.program.as_slice() || recipient == solana.bridge.as_slice()
         }
     };
     if is_deployment {
@@ -165,6 +165,13 @@ pub fn execute_record(
             "amount {amount} is below the minimum {min_outbound_amount}"
         )));
     }
+    if let Some(limit) = super::transfer_limit::get(state_transaction, network)?
+        && amount > limit
+    {
+        return Err(refuse(format_args!(
+            "amount {amount} is above the transfer limit {limit} set by the Parliament"
+        )));
+    }
     check_lane_amount(amount, SccpNetworkV1::SoraTaira, network)
         .map_err(|error| refuse(format_args!("amount: {error}")))?;
     // Steps 4–5: sender and recipient.
@@ -181,20 +188,18 @@ pub fn execute_record(
     {
         return Err(refuse("the revision's supply cap would be exceeded"));
     }
-    if network.is_attested()
-        && !super::solana_limits::returnable(revision.max_wrapped_supply, amount)
-    {
-        return Err(refuse(
-            "the amount exceeds what this route may return in one day",
-        ));
-    }
     // Step 7: leaf capacity.
     if leaves::block_at_capacity(world, height) {
         return Err(refuse(
             "the block already holds the maximum number of leaves",
         ));
     }
-    super::risk::check_new_exposure(state_transaction, network, instruction.expected_revision)?;
+    super::risk::check_new_exposure(
+        state_transaction,
+        network,
+        instruction.expected_revision,
+        amount,
+    )?;
     let args = OutboundRecordArgsV1 {
         network,
         revision: instruction.expected_revision,
@@ -899,6 +904,88 @@ mod tests {
     }
 
     #[test]
+    fn the_parliament_limits_raises_and_removes_the_amount_of_one_transfer() {
+        use crate::smartcontracts::Execute as _;
+        use iroha_data_model::{
+            isi::{SetParameter, error::InvalidParameterError},
+            parameter::{Parameter, sccp_transfer_limits},
+            sccp::governance::SccpSetOutboundTransferLimitActionV1,
+        };
+        let network = SccpNetworkV1::EthereumMainnet;
+        let state = funded_state();
+        let mut block = state.block(header(5));
+        let mut stx =
+            block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"transfer-limit-record"));
+        setup(&mut stx, (1 << 96) - 1);
+        let decide = |stx: &mut StateTransaction<'_, '_>, max_amount| {
+            super::super::transfer_limit::set(
+                stx,
+                SccpSetOutboundTransferLimitActionV1 {
+                    network,
+                    max_amount,
+                },
+            )
+        };
+        let limit = |stx: &StateTransaction<'_, '_>| {
+            super::super::transfer_limit::get(stx, network).expect("readable limit")
+        };
+        // Before any vote, one transfer carries at most 1 000 XOR.
+        assert_eq!(limit(&stx), Some(1_000 * ONE_XOR));
+        assert!(
+            refusal(execute_record(
+                record(1_001, [0x22; 20]),
+                &authority(1),
+                &mut stx
+            ))
+            .contains("above the transfer limit")
+        );
+        // An ordinary parameter change cannot move it, whoever signs it.
+        let forged = sccp_transfer_limits::after(
+            Vec::new(),
+            SccpSetOutboundTransferLimitActionV1 {
+                network,
+                max_amount: None,
+            },
+        )
+        .expect("parameter");
+        assert_eq!(
+            SetParameter::new(Parameter::Custom(forged)).execute(&authority(1), &mut stx),
+            Err(Error::InvalidParameter(InvalidParameterError::SmartContract(
+                "SCCP transfer limits can only be changed by an enacted SCCP governance proposal"
+                    .to_owned(),
+            )))
+        );
+        assert_eq!(limit(&stx), Some(1_000 * ONE_XOR));
+        // A limit under the minimum transfer would close the route.
+        assert!(refusal(decide(&mut stx, Some(ONE_XOR - 1))).contains("below the minimum"));
+        decide(&mut stx, Some(2 * ONE_XOR)).expect("lowered");
+        assert!(
+            refusal(execute_record(
+                record(3, [0x22; 20]),
+                &authority(1),
+                &mut stx
+            ))
+            .contains("above the transfer limit")
+        );
+        decide(&mut stx, Some(3 * ONE_XOR)).expect("raised");
+        execute_record(record(3, [0x22; 20]), &authority(1), &mut stx).expect("fits the limit");
+        decide(&mut stx, None).expect("removed");
+        assert_eq!(limit(&stx), None);
+        let shown = super::super::transfer_limit::in_force(&*stx.world).expect("shown limits");
+        assert_eq!(shown.len(), store::routes::iter(&*stx.world).count());
+        assert!(
+            shown.iter().all(|row| {
+                row.max_amount == (row.network != network).then_some(1_000 * ONE_XOR)
+            })
+        );
+        // Another route keeps its own limit.
+        assert_eq!(
+            super::super::transfer_limit::get(&stx, SccpNetworkV1::BscMainnet).expect("limit"),
+            Some(1_000 * ONE_XOR)
+        );
+    }
+
+    #[test]
     fn frozen_client_and_aggregate_exposure_refuse_before_lock() {
         use iroha_data_model::sccp::light_client::{
             SccpLcFreezeReasonV1, SccpLcParliamentFreezeV1,
@@ -923,14 +1010,25 @@ mod tests {
         );
         client.frozen = None;
         store::light_clients::insert(&mut stx, network, client).unwrap();
-        super::super::risk::check_new_exposure(&mut stx, network, 1).expect("single cap covered");
+        super::super::risk::check_new_exposure(&mut stx, network, 1, ONE_XOR)
+            .expect("one locked XOR covered");
         super::super::test_support::install_value_route(
             &mut stx,
             SccpNetworkV1::BscMainnet,
             1,
             SccpRouteActivationV1::InboundOnly,
-            1_000_000 * ONE_XOR,
+            (1 << 96) - 1,
         );
+        super::super::risk::check_new_exposure(&mut stx, network, 1, ONE_XOR)
+            .expect("a destination without a cap is no exposure until value is locked for it");
+        let mut other = store::routes::get(&*stx.world, &SccpNetworkV1::BscMainnet)
+            .cloned()
+            .expect("route");
+        // Two of the four fixture validators can each lose 10% of 10 million XOR.
+        other.revisions.get_mut(&1).expect("revision").liability = 2_000_000 * ONE_XOR;
+        store::routes::insert(&mut stx, SccpNetworkV1::BscMainnet, other).expect("route");
+        super::super::risk::check_new_exposure(&mut stx, network, 1, 0)
+            .expect("the existing liability exactly fits the coalition's collateral");
         assert!(
             refusal(execute_record(
                 record(1, [0x22; 20]),

@@ -1535,6 +1535,70 @@ async fn acquire_finite_finality_credit(
     )?);
     Ok(admission)
 }
+/// Join `envelope`'s original pool credit to an admitted request that owns none yet,
+/// waiting for other readers within `deadline`.
+async fn acquire_query_memory_credit(
+    app: &SharedAppState,
+    mut admission: QueryAdmissionPermit,
+    envelope: QueryFanoutMemoryEnvelope,
+    deadline: tokio::time::Instant,
+    retry_workers: bool,
+) -> Result<QueryAdmissionPermit, Response> {
+    let pool = &app.query_fanout_inflight;
+    let bytes =
+        u64::try_from(envelope.working_set_bytes).map_err(|_| query_fanout_memory_exhausted())?;
+    let permit = loop {
+        if let Some(permit) = pool.try_acquire_parts([bytes]) {
+            break permit;
+        }
+        // The default native reservation fills the entire fanout pool. A
+        // routed read may already own bytes and need a worker to finish. Give
+        // back both workers before joining the bounded FIFO and never wait
+        // for a worker while holding the newly granted bytes.
+        drop(admission);
+        if app.query_queue_timeout.is_zero() || tokio::time::Instant::now() >= deadline {
+            return Err(query_fanout_memory_exhausted());
+        }
+        let permit = tokio::time::timeout_at(
+            deadline,
+            acquire_query_pool_credit(app, envelope.working_set_bytes),
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|_| tokio::time::Instant::now() < deadline)
+        .ok_or_else(query_fanout_memory_exhausted)?;
+        if let Some(renewed) = try_acquire_query_admission(app, true) {
+            if renewed.fanout_memory.is_some() {
+                return Err(query_fanout_memory_exhausted());
+            }
+            admission = renewed;
+            break permit;
+        }
+        drop(permit);
+        if !retry_workers {
+            return Err(query_fanout_memory_exhausted());
+        }
+        // A CPU-first reader may still need those bytes. Retire them before
+        // waiting for the workers and retry under the original deadline.
+        admission = tokio::time::timeout_at(deadline, acquire_query_admission(app, true))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|renewed| {
+                tokio::time::Instant::now() < deadline && renewed.fanout_memory.is_none()
+            })
+            .ok_or_else(query_fanout_memory_exhausted)?;
+    };
+    history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)
+        .map_err(|_| query_fanout_memory_exhausted())?;
+    admission.fanout_memory = Some(QueryFanoutMemoryReservation::from_admitted_fanout(
+        permit,
+        envelope,
+        pool.generation(),
+    )?);
+    Ok(admission)
+}
 #[expect(
     clippy::result_large_err,
     reason = "Capacity rejections retain the complete Axum response inline without adding a box allocation."
@@ -1662,7 +1726,10 @@ const ROUTED_READ_OWNER_PHASE_UNITS: [usize; 3] = [256 * 1024, 2 * 1024 * 1024, 
 /// A read starts with the smallest owner that admits its target and declared body
 /// and moves to the next one only when a limit derived from its owner refuses it.
 fn routed_read_owner_working_sets(app: &AppState) -> impl Iterator<Item = usize> {
-    let ceiling = app.query_fanout_working_set_bytes;
+    routed_read_owner_working_sets_to(app.query_fanout_working_set_bytes)
+}
+/// The same candidates for a read that may take an owner of up to `ceiling` bytes.
+fn routed_read_owner_working_sets_to(ceiling: usize) -> impl Iterator<Item = usize> {
     let fixed = query_fanout_fixed_overhead_bytes();
     ROUTED_READ_OWNER_PHASE_UNITS
         .into_iter()

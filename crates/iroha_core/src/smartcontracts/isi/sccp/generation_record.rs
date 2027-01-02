@@ -61,11 +61,20 @@ impl From<AllocationRefusal> for GenerationRecordReadError {
 }
 
 /// Borrowed immutable registration fields, before any funded copy.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct MemberRef<'a> {
     pub(super) lane_id: LaneId,
     pub(super) validator: &'a AccountId,
     pub(super) activation_height: u64,
+}
+impl<'a> From<&'a SccpGenerationMemberV1> for MemberRef<'a> {
+    fn from(member: &'a SccpGenerationMemberV1) -> Self {
+        Self {
+            lane_id: member.lane_id,
+            validator: &member.validator,
+            activation_height: member.activation_height,
+        }
+    }
 }
 
 /// World value retaining original committee allocations through COW, undo and publication.
@@ -368,9 +377,13 @@ impl RetainedSccpGeneration {
         let mut control = budget.try_reserve_bytes(control)?;
         let shell =
             ChargedShared::<GenerationBody>::reserve_from(&mut control).map_err(shared_error)?;
-        // Admit an upper allowance before decode. A concurrent limit/usage change
+        // Admit an upper allowance before decode: at most the record's canonical decode
+        // bound, never the rest of the shared pool. A concurrent limit/usage change
         // can refuse this original attempt; it cannot replenish an outer scope.
-        let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
+        let available = budget
+            .limit_bytes()
+            .saturating_sub(budget.reserved_bytes())
+            .min(norito::canonical_decode_limits(source.len()).max_total_allocated_bytes());
         let allowance = budget.try_reserve_bytes(available)?;
         let limits =
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, available, usize::MAX);
@@ -430,11 +443,7 @@ impl RetainedSccpGeneration {
         }
         let mut members = [None; 31];
         for (slot, source) in members.iter_mut().zip(&source.members) {
-            *slot = source.as_ref().map(|member| MemberRef {
-                lane_id: member.lane_id,
-                validator: &member.validator,
-                activation_height: member.activation_height,
-            });
+            *slot = source.as_ref().map(MemberRef::from);
         }
         Self::from_members(
             source,

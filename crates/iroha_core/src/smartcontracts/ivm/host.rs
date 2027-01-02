@@ -13291,6 +13291,164 @@ mod pointer_abi_tests {
             }
         }
     }
+    /// The rule lets a root contract read its own global balance and nothing more. Each refused
+    /// case breaks exactly one condition, and the caller has no read right of its own.
+    #[test]
+    fn own_vault_balance_needs_every_condition_of_the_rule() {
+        use crate::runtime::{change_set::PublishedDefinitions, release_catalog};
+        use iroha_data_model::prelude::*;
+
+        let bound = bound_test_contract_host();
+        let vault = bound
+            .current_contract_runtime_context
+            .as_ref()
+            .unwrap()
+            .contract_subject
+            .clone();
+        let (caller, other) = (ALICE_ID.clone(), BOB_ID.clone());
+        let domain = DomainId::try_new("wonderland", "universal").unwrap();
+        let [global, restricted] = ["gold", "silver"].map(|name| {
+            AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+        });
+        let mut world = World::with_assets(
+            [Domain::new(domain.clone()).build(&caller)],
+            [&caller, &other, &vault].map(|id| Account::new(id.clone()).build(id)),
+            [
+                AssetDefinition::numeric(
+                    global.clone(),
+                    "gold".to_owned(),
+                    AssetBalancePolicy::Global,
+                    None,
+                )
+                .build(&caller),
+                AssetDefinition::numeric(
+                    restricted.clone(),
+                    "silver".to_owned(),
+                    AssetBalancePolicy::DataspaceRestricted,
+                    Some(domain),
+                )
+                .build(&caller),
+            ],
+            [Asset::new(
+                AssetId::of(global.clone(), vault.clone()),
+                Quantity::from(5_u32),
+            )],
+            [],
+        );
+        // The contract may read the other account, so only the rule's own check refuses that case.
+        world.account_permissions.insert(
+            vault.clone(),
+            [Permission::from(
+                iroha_executor_data_model::permission::query::CanReadAccountData {
+                    account: other.clone(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let header = BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        for (case, allowed) in [
+            ("before the rule", false),
+            ("own balance", true),
+            ("nested call", false),
+            ("authorization of a nested call", false),
+            ("trigger", false),
+            ("view", false),
+            ("another caller", false),
+            ("another entrypoint", false),
+            ("another contract", false),
+            ("another subject", false),
+            ("another account", false),
+            ("restricted asset", false),
+            ("own balance again", true),
+        ] {
+            if case == "own balance" {
+                let current = tx.world.runtime_selection().clone();
+                let published = PublishedDefinitions(&tx.world.runtime_definitions);
+                let applied = release_catalog()
+                    .unwrap()
+                    .activation(
+                        vault_deposit_query::MODULE,
+                        &current,
+                        &published,
+                        *tx.network_id(),
+                        1,
+                        [1; 32],
+                    )
+                    .unwrap()
+                    .apply(&current, &published)
+                    .unwrap();
+                for (id, descriptor) in applied.published {
+                    tx.world.runtime_definitions.insert(id, descriptor);
+                }
+                *tx.world.runtime_selection.get_mut() = applied.selection;
+            }
+            let mut host = bound_test_host_with_state();
+            host.set_query_state(&tx);
+            let (mut account, mut definition) = (&vault, &global);
+            let context = host.current_contract_runtime_context.as_mut().unwrap();
+            let authorization = host.current_entrypoint_authorization.as_mut().unwrap();
+            match case {
+                "nested call" => host.nested_contract_call_depth = 1,
+                "authorization of a nested call" => {
+                    let parent = authorization.clone();
+                    *authorization = authorization.clone().with_parent(Some(parent));
+                }
+                "trigger" => host.current_trigger_id = Some("probe".parse().unwrap()),
+                "view" => host.execution_class = HostExecutionClass::View,
+                "another caller" => authorization.authority = other.clone(),
+                "another entrypoint" => context.entrypoint = "inner".to_owned(),
+                "another contract" => {
+                    context.contract_address = ContractAddress::derive(
+                        tx.network_id(),
+                        &caller,
+                        43,
+                        DataSpaceId::UNIVERSAL,
+                    )
+                    .unwrap();
+                }
+                "another subject" => {
+                    context.contract_subject = other.clone();
+                    account = &other;
+                }
+                "another account" => account = &other,
+                "restricted asset" => definition = &restricted,
+                _ => {}
+            }
+            let mut vm = IVM::new(10_000);
+            let account = store_tlv(&mut vm, PointerType::AccountId, &norito_blob(account));
+            let definition = store_tlv(
+                &mut vm,
+                PointerType::AssetDefinitionId,
+                &norito_blob(definition),
+            );
+            vm.set_register(10, account);
+            vm.set_register(11, definition);
+            let result = host.syscall(ivm_sys::SYSCALL_GET_ACCOUNT_BALANCE, &mut vm);
+            if allowed {
+                result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                let output = vm.memory.validate_tlv(vm.register(10)).unwrap();
+                let balance = QuantityValueV1::decode_frame(output.payload).unwrap();
+                assert_eq!(balance.into_quantity(), Quantity::from(5_u32), "{case}");
+            } else {
+                let error = result.expect_err(case);
+                assert!(
+                    matches!(
+                        error.as_unmetered(),
+                        VmErrorRef::Trap(VmTrap::PermissionDenied)
+                    ),
+                    "{case}: {error:?}"
+                );
+            }
+        }
+    }
     #[test]
     fn call_contract_rejects_at_deterministic_nesting_depth_before_frame_growth() {
         let mut host = bound_test_contract_host();

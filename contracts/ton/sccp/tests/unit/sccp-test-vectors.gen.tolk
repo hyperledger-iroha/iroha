@@ -2220,7 +2220,7 @@ fun vecInitBoundExits(): array<int> {
 import "@acton/fmt"
 
 const VEC_ALL_PAYLOAD_DIRECTIONS = 6
-const VEC_ALL_PAYLOAD_REJECTIONS = 35
+const VEC_ALL_PAYLOAD_REJECTIONS = 38
 const VEC_ALL_TREE_ROOTS = 18
 const VEC_ALL_TREE_PATHS = 665
 const VEC_ALL_TREE_NEGATIVES = 6
@@ -3295,8 +3295,38 @@ fun vecRejectedPayload(index: int): VecRejectedPayload {
             exit: 412,
         };
     }
-    // xor_on_the_kusd_route: source BadAsset; TON BadPayload
+    // solana_amount_2_pow_64: source TonAmountBound; TON BadPayload
     if (index == 33) {
+        return {
+            pieces: [
+                "02010000000000000008000000000000000700000001000001a31d82ac0000000000010003786f7200000000000000010000000000000000030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b4608002064b8b8391d1701a1708b2e39024450".hexToSlice(),
+                "030e979200516ea974cd1cbef36a5a019b01001874616972615f736f6c616e615f746573746e65745f786f72".hexToSlice(),
+            ],
+            exit: 408,
+        };
+    }
+    // solana_zero_account: source BadRecipient; TON BadPayload
+    if (index == 34) {
+        return {
+            pieces: [
+                "02010000000000000008000000000000000700000001000001a31d82ac0000000000010003786f720000000000000000ffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46080020000000000000000000000000000000".hexToSlice(),
+                "000000000000000000000000000000000001001874616972615f736f6c616e615f746573746e65745f786f72".hexToSlice(),
+            ],
+            exit: 408,
+        };
+    }
+    // solana_account_31_bytes: source BadRecipient; TON BadPayload
+    if (index == 35) {
+        return {
+            pieces: [
+                "02010000000000000008000000000000000700000001000001a31d82ac0000000000010003786f720000000000000000ffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b4608001f64b8b8391d1701a1708b2e39024450".hexToSlice(),
+                "030e979200516ea974cd1cbef36a5a0101001874616972615f736f6c616e615f746573746e65745f786f72".hexToSlice(),
+            ],
+            exit: 408,
+        };
+    }
+    // xor_on_the_kusd_route: source BadAsset; TON BadPayload
+    if (index == 36) {
         return {
             pieces: [
                 "02010000000000000007000000000000000700000001000001a31d82ac0000000000010003786f7200000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b460700240000000064b8b8391d1701a1708b2e".hexToSlice(),
@@ -3306,7 +3336,7 @@ fun vecRejectedPayload(index: int): VecRejectedPayload {
         };
     }
     // kusd_on_the_xor_route: source BadAsset; TON BadPayload
-    if (index == 34) {
+    if (index == 37) {
         return {
             pieces: [
                 "02010000000000000006000000000000000700000001000001a31d82ac00000000000100046b75736400000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b460700240000000064b8b8391d1701a1708b".hexToSlice(),

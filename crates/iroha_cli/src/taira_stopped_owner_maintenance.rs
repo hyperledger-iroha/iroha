@@ -646,7 +646,10 @@ fn require_cohort_vacant(scope: &MaintenanceScope, deadline: Instant) -> Result<
     require_root_directory(&scope.config, false, "maintenance config root")?;
     require_root_directory(&scope.state, false, "maintenance state root")?;
     for (slot, slug) in super::super::VALIDATOR_SLUGS.iter().enumerate() {
-        let unit = format!("iroha3d-{slug}.service");
+        let unit = format!(
+            "{}.service",
+            slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+        );
         let fragment = Path::new("/etc/systemd/system").join(&unit);
         require_root_no_symlink_ancestors(&fragment, "maintenance installed unit")?;
         let (file, snapshot) = open_pinned_regular(&fragment, "maintenance installed unit")?;
@@ -849,8 +852,8 @@ mod tests {
             norito::json!({"schema": "taira.daemon-update.plan.v2", "operation": operation,
                 "commit": ("b".repeat(40)), "units": units,
                 "deployment": {"schema": "taira.runtime-deployment.v2",
-                    "runtime_root": "/private/runtime/taira", "config_root": "/srv/taira",
-                    "state_root": "/var/lib/taira", "roles": (super::super::super::VALIDATOR_SLUGS.to_vec()),
+                    "runtime_root": "/private/runtime/taira", "config_root": "/data/taira-kusd/srv/taira",
+                    "state_root": "/data/taira-kusd/var/lib/taira", "roles": (super::super::super::VALIDATOR_SLUGS.to_vec()),
                     "current": {"kind": "completed-update", "commit": ("c".repeat(40)),
                         "daemon": "/private/runtime/taira/selected/bin/iroha3d_taira",
                         "attempt_name": "prior-update", "plan_schema": "taira.daemon-update.plan.v2",
@@ -870,8 +873,8 @@ mod tests {
             daemons.as_object_mut().unwrap().insert(
                 role.into(),
                 norito::json!({
-                    "command": (format!("/srv/taira/{role}/current/bin/iroha3d_taira")),
-                    "resolved": (format!("/srv/taira/{role}/releases/{release}/bin/iroha3d_taira")),
+                    "command": (format!("/data/taira-kusd/srv/taira/{role}/current/bin/iroha3d_taira")),
+                    "resolved": (format!("/data/taira-kusd/srv/taira/{role}/releases/{release}/bin/iroha3d_taira")),
                     "sha256": "b764f5485343264985e5b257433eef77a4adf64c04f695f24c093de311f8e192",
                     "size": 321_112_736_u64,
                 }),
@@ -880,7 +883,7 @@ mod tests {
         let deployment = plan.get_mut("deployment").unwrap().as_object_mut().unwrap();
         deployment.insert(
             "runtime_root".into(),
-            norito::json!("/private/runtime/taira-public-reset"),
+            norito::json!("/data/taira-kusd/private/runtime/taira-public-reset"),
         );
         deployment.insert("config_release".into(), norito::json!(release));
         deployment.insert(
@@ -890,7 +893,7 @@ mod tests {
             }),
         );
         request.operation_directory = format!(
-            "/private/runtime/taira-public-reset/update-{}",
+            "/data/taira-kusd/private/runtime/taira-public-reset/update-{}",
             "a".repeat(32)
         );
         (request, plan)
@@ -904,17 +907,20 @@ mod tests {
         let paths = scope.vacant_paths();
         assert_eq!(
             &paths[..2],
-            &[Path::new("/srv/taira"), Path::new("/var/lib/taira")]
+            &[
+                Path::new("/data/taira-kusd/srv/taira"),
+                Path::new("/data/taira-kusd/var/lib/taira")
+            ]
         );
         for (index, role) in super::super::super::VALIDATOR_SLUGS.iter().enumerate() {
             let daemon = &scope.previous_daemons[index];
             let observed = daemon.observed.as_ref().expect("observed per-role pin");
             let release = PathBuf::from(format!(
-                "/srv/taira/{role}/releases/c30e0b18cd7f5b9e1d680abe6478aea7f37ea5b9"
+                "/data/taira-kusd/srv/taira/{role}/releases/c30e0b18cd7f5b9e1d680abe6478aea7f37ea5b9"
             ));
             assert_eq!(
                 observed.selector,
-                PathBuf::from(format!("/srv/taira/{role}/current"))
+                PathBuf::from(format!("/data/taira-kusd/srv/taira/{role}/current"))
             );
             assert_eq!(observed.release, release);
             assert_eq!(daemon.resolved, release.join("bin/iroha3d_taira"));
@@ -961,12 +967,14 @@ mod tests {
         for (field, value) in [
             (
                 "command",
-                norito::json!("/srv/taira/taira-validator-3/current/bin/iroha3d_taira"),
+                norito::json!(
+                    "/data/taira-kusd/srv/taira/taira-validator-3/current/bin/iroha3d_taira"
+                ),
             ),
             (
                 "resolved",
                 norito::json!(
-                    "/srv/taira/taira-validator-3/releases/c30e0b18cd7f5b9e1d680abe6478aea7f37ea5b9/bin/iroha3d_taira"
+                    "/data/taira-kusd/srv/taira/taira-validator-3/releases/c30e0b18cd7f5b9e1d680abe6478aea7f37ea5b9/bin/iroha3d_taira"
                 ),
             ),
             (

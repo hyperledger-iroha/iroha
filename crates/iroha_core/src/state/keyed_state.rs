@@ -178,19 +178,21 @@ impl std::ops::Deref for FundedKeyedStateRows {
 impl State {
     /// Return originals for the requested keys and witnesses against a single certified
     /// post-execution State. The caller owns authorization and retains the bounded working
-    /// set through encoding. A missing native version cannot grant presence or absence.
+    /// set through encoding. `view` is the view of this State in which the caller found `tip`;
+    /// it is released before the proof is built, so no second acquisition can be refused or
+    /// see a later publication. A missing native version cannot grant presence or absence.
     ///
     /// # Errors
     /// The proof is not available for this profile or height, the certified block differs
     /// from the original publication, the keys are malformed, or capacity is exhausted.
     pub fn keyed_state_rows(
         &self,
+        view: StateView<'_>,
         tip: &CommittedBlock,
         selectors: &[(String, Vec<u8>)],
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<FundedKeyedStateRows, String> {
         check_selection(tip, selectors)?;
-        let view = self.try_view_once().map_err(|error| error.to_string())?;
         let native = view
             .native_execution_tip()
             .ok_or("no native State publication")?;

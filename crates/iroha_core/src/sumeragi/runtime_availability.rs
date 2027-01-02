@@ -39,7 +39,7 @@ pub mod history;
 mod parent_ladder;
 mod selection;
 mod taira;
-use history::HistoryScan;
+use history::{HistoryScan, LanePrefix};
 use parent_ladder::ParentLadder;
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
@@ -358,11 +358,22 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
     }
 }
 
+/// Identity of a scan that no lane has asked for. No carrier can create it, so this scan gives no
+/// authority. It verifies the carriers and selects the lanes that it meets.
+const FOLLOWER: (LaneId, [u8; 32]) = (LaneId::SINGLE, [0; 32]);
+/// Carriers that the applied chain may be ahead of the verified prefix before it is followed.
+const FOLLOW_LAG: u64 = 16;
+/// Carriers that one turn verifies at most. The calling thread has other work as well.
+const FOLLOW_TURN: u64 = 32;
+
 /// Lane authority pinned to the native State's network, chain and actual BLS admission owner.
 pub struct NativeLaneStoreAuthorities {
     state: Arc<State>,
     crypto: Arc<BlsCrypto>,
     scan: Mutex<Option<HistoryScan>>,
+    // What the last completed scan verified, for the next lane and the next block. Only the
+    // holder of the scan guard takes this guard, and never across a read.
+    prefix: Mutex<Option<LanePrefix>>,
 }
 impl NativeLaneStoreAuthorities {
     /// Use State's original archive pool and the same BLS owner as the lane stores.
@@ -372,6 +383,7 @@ impl NativeLaneStoreAuthorities {
             state,
             crypto,
             scan: Mutex::new(None),
+            prefix: Mutex::new(None),
         }
     }
 
@@ -437,10 +449,11 @@ impl NativeLaneStoreAuthorities {
             }
             // This completed result belongs to the cancelled request. Explicitly abandon it,
             // returning its source/config charges before admitting the newly requested owner.
-            *pending_scan = None;
+            // The verified prefix belongs to no request and stays.
+            self.abandon_completed(pending_scan.take());
         }
         if pending_scan.is_none() {
-            *pending_scan = HistoryScan::open_retaining(releases, lane, incarnation)?;
+            *pending_scan = self.open_resumed(releases, lane, incarnation)?;
         }
         let Some(scan) = pending_scan.as_mut() else {
             return Ok(None);
@@ -458,13 +471,102 @@ impl NativeLaneStoreAuthorities {
             self.state.state_view_generation(),
         ) {
             // This completed prefix belongs to a different publication cut. A new lookup
-            // starts against the new original cut; no authority has escaped this attempt.
-            *pending_scan = None;
+            // starts against the new original cut; no authority has escaped this attempt. It
+            // continues after the verified carriers, so new blocks cannot hold it back forever.
+            self.abandon_completed(pending_scan.take());
             return Err(pending("native State publication changed during authority lookup").into());
         }
         let scan = pending_scan.take().expect("completed original scan");
         let lane_cut_tip = scan.lane_cut_tip();
-        Ok(scan.finish().map(|authority| (authority, lane_cut_tip)))
+        let (authority, verified) = scan.finish_lookup();
+        self.retain_prefix(verified);
+        Ok(authority.map(|authority| (authority, lane_cut_tip)))
+    }
+
+    // Open a scan at the present State and continue the retained prefix in it. The caller holds
+    // the scan guard.
+    fn open_resumed(
+        &self,
+        releases: &mut StateViewReleases<'_>,
+        lane: LaneId,
+        incarnation: [u8; 32],
+    ) -> Result<Option<HistoryScan>, Attempt<io::Error>> {
+        let mut opened = HistoryScan::open_retaining(releases, lane, incarnation)?;
+        if let Some(scan) = opened.as_mut() {
+            let mut prefix = self.prefix.lock();
+            *prefix = prefix.take().and_then(|verified| scan.resume(verified));
+        }
+        Ok(opened)
+    }
+
+    // Verify at most `turn` carriers once the chain is `lag` carriers ahead of the prefix.
+    fn follow_within(&self, lag: u64, turn: u64) -> Result<(), Attempt<io::Error>> {
+        self.state
+            .ivm_execution_budget()
+            .with_deferred_refund_notifications(|_| {
+                // As in a lookup, the State reader notices retire after the scan guard.
+                let mut releases = StateViewReleases::new(&self.state);
+                self.follow_with_scan(lag, turn, &mut releases)
+            })
+    }
+
+    #[inline(never)]
+    fn follow_with_scan(
+        &self,
+        lag: u64,
+        turn: u64,
+        releases: &mut StateViewReleases<'_>,
+    ) -> Result<(), Attempt<io::Error>> {
+        let (lane, incarnation) = FOLLOWER;
+        let Some(mut pending_scan) = self.scan.try_lock() else {
+            return Ok(());
+        };
+        if pending_scan.is_none() {
+            // Without a prefix no lane has asked yet, and the first lookup makes the walk.
+            let committed = u64::try_from(self.state.kura().blocks_count()).unwrap_or(u64::MAX);
+            let behind = self
+                .prefix
+                .lock()
+                .as_ref()
+                .is_some_and(|prefix| committed.saturating_sub(prefix.height()) >= lag);
+            if !behind {
+                return Ok(());
+            }
+            *pending_scan = self.open_resumed(releases, lane, incarnation)?;
+        }
+        // A refused lookup keeps its slot. Its caller retries it.
+        let Some(scan) = pending_scan
+            .as_mut()
+            .filter(|scan| scan.matches(lane, &incarnation))
+        else {
+            return Ok(());
+        };
+        match scan.advance(turn) {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                self.abandon_completed(pending_scan.take());
+                Ok(())
+            }
+            Err(error) => {
+                if error.io_kind() != io::ErrorKind::WouldBlock {
+                    *pending_scan = None;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    // Drop the lane result of a completed scan and keep the prefix it has verified. The caller
+    // still holds the scan guard.
+    fn abandon_completed(&self, scan: Option<HistoryScan>) {
+        self.retain_prefix(scan.and_then(|scan| scan.finish_lookup().1));
+    }
+
+    // A scan for one unfit lane gives no prefix, and then the retained one is still the best.
+    fn retain_prefix(&self, verified: Option<LanePrefix>) {
+        if let Some(verified) = verified {
+            *self.prefix.lock() = Some(verified);
+        }
     }
 }
 
@@ -527,6 +629,14 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
             }),
         }))
     }
+
+    fn follow(&self) {
+        if let Err(error) = self.follow_within(FOLLOW_LAG, FOLLOW_TURN)
+            && error.io_kind() != io::ErrorKind::WouldBlock
+        {
+            iroha_logger::warn!(%error, "sumeragi: the committed prefix of the lane stores was refused; the next lane lookup verifies it from genesis");
+        }
+    }
 }
 
 // The fixed native geometry bounds this credential view. Original PoPs stay in the creation
@@ -585,6 +695,11 @@ mod refund_tests;
 
 #[cfg(test)]
 impl NativeLaneStoreAuthorities {
+    /// Give the verified prefix back. Tests that compare the charges of a lookup alone call this
+    /// first: the prefix keeps the last verified carrier and its header in the original pool.
+    pub(in crate::sumeragi) fn release_prefix_for_test(&self) {
+        drop(self.prefix.lock().take());
+    }
     /// Probe the actual scan mutex without waiting in a synchronous reader callback.
     pub(in crate::sumeragi) fn scan_unlocked_for_reader_test(&self) -> bool {
         self.scan.try_lock().is_some()

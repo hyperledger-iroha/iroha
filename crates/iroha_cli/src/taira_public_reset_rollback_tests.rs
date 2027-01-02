@@ -52,7 +52,7 @@ impl Network {
         let directory = super::super::private_custody_test_dir("taira-rollback-");
         let guest = SimulatedGuest::activate(directory.path())?;
         for path in [
-            "/var/lib/taira/.public-reset-control-v1",
+            "/data/taira-kusd/var/lib/taira/.public-reset-control-v1",
             super::super::JOURNAL_ROOT,
         ] {
             create_private_directory(&guest.path(path))?;
@@ -121,7 +121,7 @@ impl Network {
     }
 
     fn service(&self, slug: &str) -> PathBuf {
-        self.guest.path("/srv/taira").join(slug)
+        self.guest.path("/data/taira-kusd/srv/taira").join(slug)
     }
 
     fn release(&self, slug: &str, commit: &str) -> PathBuf {
@@ -129,12 +129,12 @@ impl Network {
     }
 
     fn state(&self, slug: &str) -> PathBuf {
-        self.guest.path("/var/lib/taira").join(slug)
+        self.guest.path("/data/taira-kusd/var/lib/taira").join(slug)
     }
 
     fn reset_guard(&self, slug: &str) -> PathBuf {
         self.guest
-            .path("/var/lib/taira/.public-reset-control-v1")
+            .path("/data/taira-kusd/var/lib/taira/.public-reset-control-v1")
             .join(slug)
     }
 
@@ -365,7 +365,7 @@ impl Network {
         }
         if self
             .guest
-            .path("/var/lib/taira-deployment/.reset-owner.json")
+            .path("/data/taira-kusd/var/lib/taira-deployment/.reset-owner.json")
             .exists()
         {
             found.push(OWNED.to_owned());
@@ -377,14 +377,14 @@ impl Network {
     fn coordination(&self, replacement: &Replacement) -> PathBuf {
         let endpoint = &replacement.validator("taira-validator-1").endpoint;
         self.guest
-            .path("/var/lib/taira/.public-reset-control-v1/hosts")
+            .path("/data/taira-kusd/var/lib/taira/.public-reset-control-v1/hosts")
             .join(&endpoint.host_identity_sha256)
     }
 
     fn lifecycle_record(&self, replacement: &Replacement, suffix: &str) -> PathBuf {
         let nonce = &replacement.inventory.authorization_nonce;
         self.guest
-            .path("/var/lib/taira-deployment")
+            .path("/data/taira-kusd/var/lib/taira-deployment")
             .join(format!("reset-{nonce}-{suffix}.json"))
     }
 
@@ -617,7 +617,10 @@ fn previous_genesis_hash() -> Hash {
 }
 
 fn unit_name(slug: &str) -> String {
-    format!("iroha3d-{slug}.service")
+    format!(
+        "{}.service",
+        slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+    )
 }
 
 fn daemon_arguments(current: &Path) -> Vec<String> {
@@ -847,7 +850,9 @@ fn a_substituted_state_is_refused_before_the_validator_is_stopped() -> Result<()
         replacement.dispatch(validator, HostAction::Stage)?;
     }
     let state = network.state(slug);
-    let original = network.guest.path("/var/lib/taira/original-state");
+    let original = network
+        .guest
+        .path("/data/taira-kusd/var/lib/taira/original-state");
     fs::rename(&state, &original)?;
     create_private_directory(state.join(LEDGER).parent().expect("ledger directory"))?;
     create_private_directory(&state)?;
@@ -925,7 +930,7 @@ fn a_held_guest_refuses_the_next_replacement_at_preflight() -> Result<()> {
     refused('6', 'b', "another authorization owns a nonterminal host")?;
 
     // Progress without its lease and an owner without either are refused as well.
-    let held = network.guest.path("/var/lib/taira/held");
+    let held = network.guest.path("/data/taira-kusd/var/lib/taira/held");
     create_private_directory(&held)?;
     fs::rename(coordination.join("lease.json"), held.join("lease.json"))?;
     refused('7', 'c', "host progress without lease must be absent")?;
@@ -1020,6 +1025,33 @@ fn a_rollback_closes_an_operation_that_died_before_its_intent() -> Result<()> {
     Ok(())
 }
 
+/// The intent of a manager operation is durable before `systemd-run` is asked. A retry after a cut
+/// between the two submits it once, and a retry after its success does not submit it again.
+#[test]
+fn a_retry_submits_a_recorded_manager_operation_that_never_reached_systemd() -> Result<()> {
+    let network = Network::start(true)?;
+    let slug = "taira-validator-1";
+    let unit = unit_name(slug);
+    let first = network.authorize(&"5".repeat(40), &"a".repeat(32))?;
+    let admitted = first.admission(slug, HostAction::Stop, "")?;
+    let (intent, created) = ensure_manager_intent(&admitted, "stop", "stop", &unit)?;
+    assert!(created && network.guest.daemon(&unit).is_some());
+    assert_eq!(
+        inspect_manager_operation(&intent, admitted.action_deadline)?,
+        ManagerOperationEvidence::Absent
+    );
+    for _ in 0..2 {
+        // The simulated manager refuses a second submission of the same operation.
+        run_durable_manager_operation(&admitted, "stop", "stop", &unit)?;
+        assert!(network.guest.daemon(&unit).is_none());
+    }
+    assert_eq!(
+        inspect_manager_operation(&intent, admitted.action_deadline)?,
+        ManagerOperationEvidence::Applied
+    );
+    Ok(())
+}
+
 /// Only an operation without any trace, on a guest that is still its predecessor, needs no
 /// retained lease for its rollback. A refusal records nothing.
 #[test]
@@ -1043,7 +1075,9 @@ fn a_started_operation_needs_its_own_lease_for_its_rollback() -> Result<()> {
 
     // A validator that is not the signed predecessor.
     let state = network.state("taira-validator-3");
-    let original = network.guest.path("/var/lib/taira/original-state");
+    let original = network
+        .guest
+        .path("/data/taira-kusd/var/lib/taira/original-state");
     fs::rename(&state, &original)?;
     create_private_directory(&state)?;
     require_refusal("signed directory identity")?;
@@ -1104,7 +1138,9 @@ fn a_state_that_is_substituted_after_the_stop_is_never_moved() -> Result<()> {
         }
     }
     let state = network.state(slug);
-    let original = network.guest.path("/var/lib/taira/original-state");
+    let original = network
+        .guest
+        .path("/data/taira-kusd/var/lib/taira/original-state");
     fs::rename(&state, &original)?;
     create_private_directory(state.join(LEDGER).parent().expect("ledger directory"))?;
     create_private_directory(&state)?;

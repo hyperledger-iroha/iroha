@@ -16,7 +16,7 @@ def emptyLedger : Ledger := ⟨fun _ => none, fun _ => none, fun _ => 0, fun _ =
 def emptyAuthz : Authz := ⟨fun _ => [], fun _ => [], fun _ => none⟩
 
 def crypto : Crypto :=
-  ⟨fun _ => true, fun rule _ _ _ => rule == .committed, fun _ _ => true, 0, fun _ _ _ => true, fun _ => true⟩
+  ⟨fun _ => true, fun rule _ _ _ => rule == .committed, fun _ _ => true, 0, 9, fun _ _ _ => true, fun _ => true⟩
 
 def keys : Keys := ⟨fun _ => 1, fun _ _ => true, fun _ => true, fun _ => 5, fun _ => 9⟩
 
@@ -124,12 +124,31 @@ witness "iroha.runtime.taira_read_scope.schedule.v1" := readScope_succeeds
 arms its marker and the handler stores the schedule. -/
 def bootstrapWorld : World State :=
   let s := { baseState with identity := none, globalScope := true, registeredAccount := (· == certificate.runtimeProposer) }
-  ⟨emptyLedger, emptyAuthz, arm crypto .parliamentBootstrap certificate s⟩
+  ⟨emptyLedger, emptyAuthz, arm crypto .parliamentBootstrap ⟨1⟩ certificate s⟩
 
 theorem bootstrap_succeeds :
     (scheduleBootstrap crypto [] ⟨1⟩ certificate).succeeds bootstrapWorld = true := by decide +kernel
 
 witness "iroha.runtime.taira_parliament_bootstrap.schedule.v1" := bootstrap_succeeds
+witness "iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1" := bootstrap_succeeds
+
+/-- A later network has no recorded decision, only the operator of its signed genesis. -/
+def operatorWorld (who : AccountId) (cert : Certificate) : World State :=
+  let s := { baseState with
+    identity := none, globalScope := true, taira := false, operator := some certificate.runtimeProposer
+    registeredAccount := fun _ => true }
+  ⟨emptyLedger, emptyAuthz, arm crypto .parliamentBootstrap who cert s⟩
+
+/-- The operator schedules with its own rule. Another sender, a plan for another proposer and the
+digest of a recorded decision do not. -/
+theorem only_the_operator_succeeds_on_a_later_network :
+    let plan := { certificate with authorization := crypto.operatorRule }
+    let ran := fun who cert =>
+      (scheduleBootstrap crypto [] who cert).succeeds (operatorWorld who cert)
+    ran certificate.runtimeProposer plan = true ∧ ran ⟨1⟩ plan = false ∧
+      ran ⟨1⟩ { plan with runtimeProposer := ⟨1⟩ } = false ∧
+      ran certificate.runtimeProposer certificate = false := by
+  decide +kernel
 
 /-! ## Candidate admission with an original network receipt and a full support window -/
 
@@ -193,7 +212,7 @@ theorem candidate_requires_original_direct_grant_without_deployment_authority :
 /-- Each keyed step is certified in a fresh, universal-scope signed overlay. -/
 def keyedWorld (step : KeyedStep) : World State :=
   let s := { baseState with identity := none, globalScope := true }
-  ⟨emptyLedger, emptyAuthz, arm crypto step.slot certificate s⟩
+  ⟨emptyLedger, emptyAuthz, arm crypto step.slot ⟨1⟩ certificate s⟩
 
 theorem keyedKernel_succeeds :
     (scheduleKeyed crypto [] .kernel ⟨1⟩ certificate).succeeds (keyedWorld .kernel) = true := by

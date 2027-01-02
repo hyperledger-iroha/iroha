@@ -31,6 +31,8 @@ halo2curves = { workspace = true, optional = true }
 # beacon chain of `test_support` signs with it.
 blstrs = { version = "0.7.1", default-features = false }
 group = { version = "0.13", default-features = false }
+# Solana program addresses are the hashes that are no point of the Ed25519 curve.
+curve25519-dalek = { version = "5.0.0", default-features = false }
 iroha_crypto = { path = "../iroha_crypto", features = [
   "node-crypto",
 ], default-features = false }

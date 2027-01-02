@@ -33,9 +33,9 @@
 //! pinned frame it cannot produce are the node's own failures ([`BallotInputErrorV1::is_local`]):
 //! the block is deferred, never judged.
 //!
-//! Only a block whose governance pass ran Parliament's items executes ballots: the caller
-//! refuses the input on every other root and carrier
-//! (`crate::state::StateBlock::parliament_pass_ran`), where no board exists.
+//! Only a block whose governance pass ran Parliament's items executes Parliament ballots.
+//! Application polls use an independent permission on the ordinary global carrier.
+//! A Parliament scope can never fall through to the application verifier.
 //!
 //! **Per-block budget** ([`BallotBlockBudgetV1`], design §3.6 "Per block" and §3.10). A block
 //! carries at most `B_work` ballots and `B_bytes` verifier-input bytes, both read from the
@@ -54,7 +54,8 @@ use std::cell::OnceCell;
 use iroha_data_model::{
     governance::anonymous_ballot::{
         AnonymousBallotCodecErrorV1, AnonymousBallotRejectionV1, BallotScopeV1,
-        CanonicalAnonymousBallotEnvelopeV1, EncodedBallotContextV1, ParliamentBallotBoardRecordV1,
+        CanonicalAnonymousBallotEnvelopeV1, EncodedBallotContextV1, NullifierV1,
+        ParliamentBallotBoardRecordV1,
     },
     parameter::Parameters,
 };
@@ -181,6 +182,7 @@ pub(crate) fn execute_ballot_input(
     tx: &mut StateTransaction<'_, '_>,
     envelope: &CanonicalAnonymousBallotEnvelopeV1,
     input_index: u32,
+    parliament_pass_ran: bool,
 ) -> Result<BallotInputOutcomeV1, BallotInputErrorV1> {
     let decoded = envelope.envelope().map_err(|err| match err {
         AnonymousBallotCodecErrorV1::DecodeUnavailable(_) => {
@@ -196,7 +198,12 @@ pub(crate) fn execute_ballot_input(
         .get(&decoded.ballot.scope)
         .is_none()
     {
-        return crate::governance::application_poll::execute(tx, &decoded, input_index);
+        return crate::governance::application_poll::execute(tx, &decoded, envelope, input_index);
+    }
+    if !parliament_pass_ran {
+        return Err(BallotInputErrorV1::BlockInvalid(
+            BlockInvalidReasonV1::UnknownScope,
+        ));
     }
     let header = tx._curr_block;
     let network_id = tx.network_id;
@@ -248,6 +255,9 @@ pub(crate) enum BallotBudgetErrorV1 {
     /// No sealed binding body of the block's parent State has the ballot's scope.
     #[error("an anonymous-ballot input names a scope without a sealed board")]
     UnknownScope,
+    /// An application poll was closed or its nullifier committed in the parent.
+    #[error("the parent already decided this application ballot")]
+    ApplicationDecided,
     /// The block carries one byte-identical carrier twice.
     #[error("the block carries one anonymous-ballot carrier twice")]
     DuplicateCarrier,
@@ -307,6 +317,7 @@ pub(crate) fn verifier_input_bytes<'board>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BallotBlockBudgetV1 {
     reservations: u32,
+    applications: u32,
     bytes: u64,
     reservation_limit: u32,
     byte_limit: u64,
@@ -353,10 +364,36 @@ impl BallotBlockBudgetV1 {
         })?;
         Ok(Self {
             reservations: ballot.max_verification_reservations_per_block,
+            applications: 0,
             bytes: ballot.max_verifier_input_bytes_per_block,
             reservation_limit: ballot.max_verification_reservations_per_block,
             byte_limit: ballot.max_verifier_input_bytes_per_block,
         })
+    }
+
+    /// On a mixed root reserve at least half the guaranteed worst-case slots
+    /// (including any odd slot) for Parliament. An application input costs at
+    /// most one such slot. The overall work and byte limits still apply.
+    ///
+    /// # Errors
+    /// A class or aggregate limit was reached. Refusal spends no budget.
+    pub(crate) fn charge_application(
+        &mut self,
+        bytes: u64,
+        mixed: bool,
+    ) -> Result<(), BallotBudgetErrorV1> {
+        if mixed {
+            let limit = iroha_data_model::governance::anonymous_ballot::reserved_ballot_slots_v1(
+                self.reservation_limit,
+                self.byte_limit,
+            ) / 2;
+            if self.applications >= limit {
+                return Err(BallotBudgetErrorV1::Reservations { limit });
+            }
+        }
+        self.charge(bytes)?;
+        self.applications += 1;
+        Ok(())
     }
 
     /// Charge one ballot whose verification copies `verifier_input_bytes`: one whole
@@ -400,7 +437,8 @@ impl BallotBlockBudgetV1 {
 pub(crate) fn check_block_ballot_budget<'ballots, 'board>(
     parameters: &Parameters,
     board_of: impl Fn(&BallotScopeV1) -> Option<&'board ParliamentBallotBoardRecordV1>,
-    has_poll: impl Fn(&BallotScopeV1) -> bool,
+    check_poll: impl Fn(&BallotScopeV1, &NullifierV1) -> Result<(), BallotBudgetErrorV1>,
+    has_parliament: impl Fn() -> bool,
     ballots: impl IntoIterator<Item = &'ballots CanonicalAnonymousBallotEnvelopeV1>,
 ) -> Result<(), BallotBudgetErrorV1> {
     let mut budget = None;
@@ -414,23 +452,19 @@ pub(crate) fn check_block_ballot_budget<'ballots, 'board>(
             // A block without ballots never reads the committed policy.
             empty => empty.insert(BallotBlockBudgetV1::of(parameters)?),
         };
-        let bytes = match verifier_input_bytes(&board_of, envelope) {
+        match verifier_input_bytes(&board_of, envelope) {
             Err(BallotBudgetErrorV1::UnknownScope) => {
-                let scope = envelope
+                let decoded = envelope
                     .envelope()
-                    .map_err(BallotBudgetErrorV1::Unavailable)?
-                    .ballot
-                    .scope;
-                if !has_poll(&scope) {
-                    return Err(BallotBudgetErrorV1::UnknownScope);
-                }
-                u64::try_from(envelope.as_bytes().len())
+                    .map_err(BallotBudgetErrorV1::Unavailable)?;
+                check_poll(&decoded.ballot.scope, &decoded.ballot.nullifier)?;
+                let bytes = u64::try_from(envelope.as_bytes().len())
                     .unwrap_or(u64::MAX)
-                    .saturating_add(crate::governance::application_poll::CONTEXT_BYTES)
+                    .saturating_add(crate::governance::application_poll::CONTEXT_BYTES);
+                budget.charge_application(bytes, has_parliament())?;
             }
-            result => result?,
-        };
-        budget.charge(bytes)?;
+            result => budget.charge(result?)?,
+        }
     }
     Ok(())
 }

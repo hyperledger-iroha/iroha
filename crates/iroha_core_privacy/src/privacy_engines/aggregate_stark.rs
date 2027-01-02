@@ -7,23 +7,8 @@
 //! minimal batched Merkle multiproofs, shared binary FRI, and opened-query
 //! verification. It deliberately contains no X.509, private-note, or PQ-MASP
 //! policy.
-#[cfg(test)]
-pub(crate) mod commitment_observation;
-#[cfg(test)]
-mod commitment_observation_tests;
-#[path = "aggregate_stark/joined_trace.rs"]
-pub mod joined_trace;
 use super::privacy_outer_hash::PRIVACY_OUTER_DIGEST_BYTES_V1;
-use super::privacy_outer_hash::{
-    PrivacyOuterDomainPrefixV1, PrivacyOuterLastFieldStreamV1, PrivacyOuterPairPrefixV1,
-};
-pub mod retained_commitment;
-#[path = "aggregate_stark/retained_scalar_commitment.rs"]
-pub(crate) mod retained_scalar_commitment;
-#[path = "aggregate_stark/row_streams.rs"]
-mod row_streams;
-#[path = "aggregate_stark/streaming_commitment.rs"]
-mod streaming_commitment;
+use super::privacy_outer_hash::{PrivacyOuterDomainPrefixV1, PrivacyOuterPairPrefixV1};
 use super::transparent_stark::map_digest_stream_error_v1;
 use super::transparent_stark::{
     ExactProofReaderV1, GOLDILOCKS_GENERATOR_V1, GoldilocksFieldV1 as F, GoldilocksFp4V1 as E,
@@ -31,22 +16,16 @@ use super::transparent_stark::{
     TransparentStarkErrorV1, TransparentTranscriptV1, append_u16_v1, append_u32_v1, append_u64_v1,
     derive_unique_query_indices_v1, ensure_fri_terminal_degree_fp4_v1, fri_fold_pair_fp4_v1,
     fri_fold_pair_with_inverse_x_fp4_v1, goldilocks_batch_invert_v1,
-    goldilocks_fp4_evaluate_coset_v1, goldilocks_fp4_ifft_v1, goldilocks_primitive_root_v1,
-    privacy_outer_digest_frame_v1, privacy_outer_merkle_node_v1, random_goldilocks_fp4_v1,
+    goldilocks_fp4_evaluate_coset_v1, goldilocks_primitive_root_v1, privacy_outer_digest_frame_v1,
+    privacy_outer_merkle_node_v1, random_goldilocks_fp4_v1,
 };
 #[cfg(test)]
-use super::transparent_stark::{
-    ReplayableTraceMaskV1, goldilocks_ifft_v1, masked_trace_coefficients_on_coset_v1,
-    masked_trace_coefficients_with_mask_v1, masked_trace_lde_column_with_mask_v1,
-    privacy_outer_last_field_stream_v1, sample_trace_mask_v1,
-};
+use super::transparent_stark::{goldilocks_fp4_ifft_v1, goldilocks_ifft_v1};
 use fastpq_isi::FASTPQ_QUERY_COUNT_V1;
 #[cfg(test)]
 use iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1;
 use rand::TryRng;
 use rayon::prelude::*;
-use row_streams::RowStreamsV1;
-pub(crate) use row_streams::initial_payload_v1 as streaming_row_state_payload_v1;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 const FRI_MASK_LEAF_DOMAIN_V1: &[u8] = b"iroha:privacy:aggregate-stark:fri-mask-oracle-leaf:v1";
@@ -80,14 +59,6 @@ pub const fn aggregate_stark_reserved_domains_v1() -> [&'static [u8]; 5] {
 pub const DEEP_FRI_BASE_BATCH_ROWS_V1: usize = 1 << 12;
 /// Canonical independent row batch used by materialized FRI folding.
 const FRI_FOLD_PARALLEL_BATCH_ROWS_V1: usize = 1 << 12;
-/// Exact maximum number of independent LDE columns resident in one parallel dispatch.
-///
-/// Callers process these source-ordered batches sequentially. Peak transform scratch therefore
-/// remains bounded by this protocol-source constant even when Rayon's global pool is wider or is
-/// configured differently by the surrounding process. The historical `MASKED_TRACE` name is
-/// retained because release-readiness certificates bind it directly; the same ceiling now covers
-/// verifier-fixed and DEEP-opening column transforms too.
-pub const MASKED_TRACE_LDE_COLUMN_BATCH_V1: usize = 8;
 /// Shared aggregate-STARK failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum AggregateStarkErrorV1 {
@@ -181,8 +152,7 @@ pub struct AggregateStarkParametersV1 {
     pub(crate) proof_magic: [u8; 4],
     /// SHAKE domain for the private boundary masks of adjacent quotient blocks.
     ///
-    /// None selects disjoint blocks. The zk-X509 profiles blind those separately
-    /// (`zk_x509/composition_masking.rs`); proof-managed note profiles require a domain and
+    /// None selects disjoint blocks. Proof-managed note profiles require a domain and
     /// refuse None outside the test-only unmasked control.
     pub(crate) quotient_mask_domain: Option<&'static [u8]>,
     /// Exact proof version.
@@ -236,27 +206,6 @@ impl AggregateStarkParametersV1 {
             .checked_mul(2)
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
     }
-    /// Exact reviewed CA padding reduction. This does not offer arbitrary
-    /// relation layouts a larger native-to-LDE ratio. Thirteen trace chunks
-    /// contain base695/aux128; four separate chunks contain composition values.
-    fn compact_ca_private_padding_v1(self) -> bool {
-        self.proof_magic == *b"X5C2"
-            && self.proof_version == 1
-            && self.fri_commitment_layout == AggregateFriCommitmentLayoutV1::Paired
-            && self.security_lanes == 1
-            && self.query_count == 136
-            && self.blowup_log2 == 4
-            && self.terminal_log2 == 10
-            && self.terminal_degree_bound == 143
-            && self.composition_degree_chunks == 4
-            && self.minimum_trace_log2 == 12
-            && self.maximum_trace_log2 == 12
-            && self.maximum_trace_groups == 1
-            && self.maximum_segment_instances == 13
-            && self.maximum_base_columns_per_instance == 64
-            && self.maximum_aux_columns_per_instance == 64
-            && self.maximum_proof_bytes == 1_498_816
-    }
     /// Validate every closed proof-system dimension.
     pub(crate) fn validate(self) -> Result<(), AggregateStarkErrorV1> {
         let terminal_size = self.terminal_size()?;
@@ -272,11 +221,7 @@ impl AggregateStarkParametersV1 {
             || self.query_count
                 != usize::try_from(FASTPQ_QUERY_COUNT_V1)
                     .expect("the frozen query count fits usize")
-            || if self.proof_magic == *b"X5C2" {
-                !self.compact_ca_private_padding_v1()
-            } else {
-                self.blowup_log2 != 3
-            }
+            || self.blowup_log2 != 3
             || self.terminal_degree_bound >= terminal_size
             || self.composition_degree_chunks == 0
             || self.composition_degree_chunks > usize::from(u16::MAX)
@@ -407,40 +352,10 @@ impl AggregateTraceGroupLayoutV1 {
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
     }
 }
-/// Immutable physical commitment and queried-row layout selected by the relation.
-/// DEEP current/next openings are unchanged in every case. A reduced layout is
-/// never selected by proof bytes, and the generic relation verifier rejects it
-/// until the caller supplies complete OODS enforcement through a dedicated API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AggregateTraceLayoutV1 {
-    /// One base/aux root per logical group and current/next query rows.
-    GroupedCurrentNext,
-    /// One base/aux root per logical group and current query rows only.
-    GroupedCurrent,
-    /// One joined base root and one joined aux root; current query rows only.
-    JoinedCurrent,
-}
-impl AggregateTraceLayoutV1 {
-    fn next_width_v1(self, width: usize) -> usize {
-        match self {
-            Self::GroupedCurrentNext => width,
-            Self::GroupedCurrent | Self::JoinedCurrent => 0,
-        }
-    }
-    fn query_rows_v1(self) -> usize {
-        match self {
-            Self::GroupedCurrentNext => 2,
-            Self::GroupedCurrent | Self::JoinedCurrent => 1,
-        }
-    }
-}
-/// Disjoint row identity: a valid individual group index is always smaller.
-const JOINED_TRACE_GROUP_MARKER_V1: usize = u16::MAX as usize;
 /// Verifier-derived ordered aggregate commitment layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateProofLayoutV1 {
     common_lde_log2: u8,
-    trace_layout: AggregateTraceLayoutV1,
     trace_groups: Vec<AggregateTraceGroupLayoutV1>,
 }
 impl AggregateProofLayoutV1 {
@@ -453,18 +368,6 @@ impl AggregateProofLayoutV1 {
         parameters: AggregateStarkParametersV1,
         trace_groups: Vec<AggregateTraceGroupLayoutV1>,
     ) -> Result<Self, AggregateStarkErrorV1> {
-        Self::new_with_trace_layout_v1(
-            parameters,
-            trace_groups,
-            AggregateTraceLayoutV1::GroupedCurrentNext,
-        )
-    }
-    /// Construct a relation-fixed physical layout; proof bytes cannot change it.
-    pub(crate) fn new_with_trace_layout_v1(
-        parameters: AggregateStarkParametersV1,
-        trace_groups: Vec<AggregateTraceGroupLayoutV1>,
-        trace_layout: AggregateTraceLayoutV1,
-    ) -> Result<Self, AggregateStarkErrorV1> {
         parameters.validate()?;
         let maximum_native_log2 = trace_groups
             .last()
@@ -475,7 +378,6 @@ impl AggregateProofLayoutV1 {
             .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
         let layout = Self {
             common_lde_log2,
-            trace_layout,
             trace_groups,
         };
         layout.validate(parameters)?;
@@ -494,13 +396,6 @@ impl AggregateProofLayoutV1 {
     /// Ordered trace-group descriptors.
     pub(crate) fn trace_groups(&self) -> &[AggregateTraceGroupLayoutV1] {
         &self.trace_groups
-    }
-    /// Number of physical base/aux root pairs in this relation's exact wire.
-    pub(crate) fn trace_commitment_count_v1(&self) -> usize {
-        match self.trace_layout {
-            AggregateTraceLayoutV1::JoinedCurrent => 1,
-            _ => self.trace_groups.len(),
-        }
     }
     /// Number of binary FRI rounds.
     pub(crate) fn fri_rounds(
@@ -598,19 +493,6 @@ impl AggregateProofLayoutV1 {
         parameters: AggregateStarkParametersV1,
     ) -> Result<(), AggregateStarkErrorV1> {
         parameters.validate()?;
-        if parameters.compact_ca_private_padding_v1()
-            && (self.trace_layout != AggregateTraceLayoutV1::GroupedCurrent
-                || self.common_lde_log2 != 16
-                || self.trace_groups.as_slice()
-                    != [AggregateTraceGroupLayoutV1 {
-                        native_trace_log2: 12,
-                        base_width: 695,
-                        aux_width: 128,
-                        segment_instances: 13,
-                    }])
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
         let fri_mask_coefficients = self.fri_mask_coefficient_count(parameters)?;
         let minimum_fri_mask_coefficients =
             self.minimum_protocol_fri_mask_coefficients(parameters)?;
@@ -659,19 +541,6 @@ impl AggregateProofLayoutV1 {
                 .checked_add(group.segment_instances)
                 .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
             previous_log2 = Some(group.native_trace_log2);
-        }
-        if self.trace_layout == AggregateTraceLayoutV1::JoinedCurrent {
-            for base in [true, false] {
-                self.trace_groups.iter().try_fold(0_usize, |sum, group| {
-                    sum.checked_add(if base {
-                        group.base_width
-                    } else {
-                        group.aux_width
-                    })
-                    .filter(|&width| u16::try_from(width).is_ok())
-                    .ok_or(AggregateStarkErrorV1::InvalidLayout)
-                })?;
-            }
         }
         let expected_common = self
             .trace_groups
@@ -1100,29 +969,6 @@ pub struct AggregateDeepLaneMixV1 {
     pub(crate) trace_groups: Vec<AggregateDeepTraceGroupMixV1>,
     /// Composition-chunk mixes.
     pub(crate) composition: Vec<E>,
-}
-/// Original authenticated trace commitment selected by a supplemental opening.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AggregateSupplementalColumnV1 {
-    /// Column in the original base commitment.
-    Base(usize),
-    /// Column in the original auxiliary commitment.
-    Auxiliary(usize),
-}
-/// A caller-derived additional opening of an existing authenticated trace column.
-/// The caller binds the immutable family/point/column plan and all values before mixing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AggregateSupplementalDeepOpeningV1 {
-    /// Logical trace-group index.
-    pub(crate) group: usize,
-    /// Original commitment family and column inside the logical group.
-    pub(crate) column: AggregateSupplementalColumnV1,
-    /// Nonzero out-of-domain point derived by the owning relation.
-    pub(crate) point: E,
-    /// Canonical claimed column value at that point.
-    pub(crate) value: E,
-    /// Independent post-opening batching coefficient for the sole FRI lane.
-    pub(crate) mix: E,
 }
 /// Canonical opened fields passed to a relation evaluator.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1601,8 +1447,7 @@ fn fri_pair_leaf_hash_v1(
     let round = u16::try_from(round)
         .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
         .to_be_bytes();
-    // Non-query streaming commitments can still contain private masked values.
-    // Clear every owned encoding buffer; Copy field arguments/register spills
+    // Unopened layers can still contain private masked values. Clear every owned encoding buffer; Copy field arguments/register spills
     // are outside the erasure guarantee provided by these storage owners.
     let mut pair = zeroize::Zeroizing::new([0_u8; 64]);
     let low_encoding = zeroize::Zeroizing::new(low.to_be_bytes());
@@ -1922,712 +1767,13 @@ fn appended_words_v1(bytes: &mut Vec<u8>, words: usize) -> &mut [[u8; 8]] {
     bytes.resize(start + 8 * words, 0);
     bytes[start..].as_chunks_mut::<8>().0
 }
-/// Root and canonical minimal frontier produced without retaining a Merkle tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamingMerkleCommitmentV1 {
-    /// Root of the complete power-of-two leaf stream.
-    pub(crate) root: PrivacyOuterDigestV1,
-    /// Canonically ordered minimal frontier for the requested leaves.
-    pub(crate) frontier: Vec<PrivacyOuterDigestV1>,
-}
-/// Incremental binary Merkle accumulator with a query-aware frontier plan.
-///
-/// Leaves must be appended in ascending index order. The accumulator retains
-/// one pending subtree per level and only those sibling hashes required by the
-/// requested canonical multiproof. Its memory is therefore
-/// `O(log(leaf_count) + frontier_len)` rather than `O(leaf_count)`.
-pub struct StreamingMerkleAccumulatorV1 {
-    node_prefixes: Vec<PrivacyOuterDomainPrefixV1>,
-    leaf_count: usize,
-    next_leaf: usize,
-    pending: Vec<Option<PrivacyOuterDigestV1>>,
-    frontier_positions: BTreeMap<(usize, usize), usize>,
-    frontier: Vec<Option<PrivacyOuterDigestV1>>,
-}
-impl StreamingMerkleAccumulatorV1 {
-    /// Create an accumulator for an exact leaf count and sorted unique opening set.
-    ///
-    /// An empty opening set is permitted for the transcript's root-only
-    /// commitment pass.
-    pub(crate) fn new(
-        context: TransparentStarkDigestContextV1,
-        node_role: &'static [u8],
-        leaf_count: usize,
-        opening_indices: &[usize],
-    ) -> Result<Self, AggregateStarkErrorV1> {
-        context.validate().map_err(map_transparent_error_v1)?;
-        if node_role.is_empty()
-            || u16::try_from(node_role.len()).is_err()
-            || leaf_count == 0
-            || !leaf_count.is_power_of_two()
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        if !opening_indices.is_empty() {
-            validate_canonical_index_set_v1(leaf_count, opening_indices)?;
-        }
-        let height = usize::try_from(leaf_count.ilog2())
-            .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
-        let mut node_prefixes = Vec::new();
-        node_prefixes
-            .try_reserve_exact(height)
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        if node_prefixes.capacity() > usize::BITS as usize {
-            return Err(AggregateStarkErrorV1::AllocationFailure);
-        }
-        let catalog =
-            crate::privacy_engines::transparent_stark::TransparentStarkDigestContextV1::catalog_v1(
-            );
-        for level in 1..=height {
-            let domain = context
-                .domain_v1(
-                    &catalog,
-                    node_role,
-                    b"binary-merkle-node",
-                    level as u64,
-                    0,
-                    0,
-                )
-                .map_err(map_transparent_error_v1)?;
-            node_prefixes.push(
-                PrivacyOuterDomainPrefixV1::new(domain)
-                    .ok_or(AggregateStarkErrorV1::InvalidLayout)?,
-            );
-        }
-        let mut frontier_positions = BTreeMap::new();
-        let mut current = opening_indices.iter().copied().collect::<BTreeSet<_>>();
-        let mut level_size = leaf_count;
-        let mut level = 0_usize;
-        let mut frontier_len = 0_usize;
-        while level_size > 1 && !current.is_empty() {
-            for &index in &current {
-                if !current.contains(&(index ^ 1)) {
-                    if frontier_positions
-                        .insert((level, index ^ 1), frontier_len)
-                        .is_some()
-                    {
-                        return Err(AggregateStarkErrorV1::InternalInvariant);
-                    }
-                    frontier_len = frontier_len
-                        .checked_add(1)
-                        .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-                }
-            }
-            current = current.into_iter().map(|index| index >> 1).collect();
-            level_size >>= 1;
-            level += 1;
-        }
-        if !opening_indices.is_empty()
-            && (current.len() != 1
-                || !current.contains(&0)
-                || frontier_len != multiproof_frontier_len_v1(leaf_count, opening_indices)?)
-        {
-            return Err(AggregateStarkErrorV1::InternalInvariant);
-        }
-        let mut pending = Vec::new();
-        pending
-            .try_reserve_exact(
-                height
-                    .checked_add(1)
-                    .ok_or(AggregateStarkErrorV1::InvalidLayout)?,
-            )
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        pending.resize(height + 1, None);
-        let mut frontier = Vec::new();
-        frontier
-            .try_reserve_exact(frontier_len)
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        frontier.resize(frontier_len, None);
-        Ok(Self {
-            node_prefixes,
-            leaf_count,
-            next_leaf: 0,
-            pending,
-            frontier_positions,
-            frontier,
-        })
-    }
-    fn capture(
-        &mut self,
-        level: usize,
-        index: usize,
-        node: PrivacyOuterDigestV1,
-    ) -> Result<(), AggregateStarkErrorV1> {
-        let Some(position) = self.frontier_positions.get(&(level, index)).copied() else {
-            return Ok(());
-        };
-        let slot = self
-            .frontier
-            .get_mut(position)
-            .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
-        if slot.replace(node).is_some() {
-            return Err(AggregateStarkErrorV1::InternalInvariant);
-        }
-        Ok(())
-    }
-    /// Append one complete aligned subtree whose lower frontier was captured.
-    fn append_subtree_v1(
-        &mut self,
-        mut level: usize,
-        mut node: PrivacyOuterDigestV1,
-    ) -> Result<(), AggregateStarkErrorV1> {
-        let subtree_leaves = 1usize
-            .checked_shl(
-                u32::try_from(level).map_err(|_| AggregateStarkErrorV1::InvalidProofShape)?,
-            )
-            .ok_or(AggregateStarkErrorV1::InvalidProofShape)?;
-        if !self.next_leaf.is_multiple_of(subtree_leaves)
-            || self
-                .next_leaf
-                .checked_add(subtree_leaves)
-                .is_none_or(|end| end > self.leaf_count)
-            || self
-                .pending
-                .get(..level)
-                .is_none_or(|slots| slots.iter().any(Option::is_some))
-        {
-            return Err(AggregateStarkErrorV1::InvalidProofShape);
-        }
-        let mut index = self.next_leaf >> level;
-        self.capture(level, index, node)?;
-        loop {
-            let slot = self
-                .pending
-                .get_mut(level)
-                .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
-            if index & 1 == 0 {
-                if slot.replace(node).is_some() {
-                    return Err(AggregateStarkErrorV1::InternalInvariant);
-                }
-                break;
-            }
-            let left = slot
-                .take()
-                .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
-            let parent_index = index >> 1;
-            node = self
-                .node_prefixes
-                .get(level)
-                .ok_or(AggregateStarkErrorV1::InternalInvariant)?
-                .hash_at_with_counter(parent_index as u64, 0, &[left.as_bytes(), node.as_bytes()])
-                .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-            index = parent_index;
-            level += 1;
-            self.capture(level, index, node)?;
-        }
-        self.next_leaf = self
-            .next_leaf
-            .checked_add(subtree_leaves)
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        Ok(())
-    }
-    /// Finish the exact stream and return its root and requested frontier.
-    pub(crate) fn finish(mut self) -> Result<StreamingMerkleCommitmentV1, AggregateStarkErrorV1> {
-        if self.next_leaf != self.leaf_count {
-            return Err(AggregateStarkErrorV1::InvalidProofShape);
-        }
-        let height = usize::try_from(self.leaf_count.ilog2())
-            .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
-        if self.pending[..height].iter().any(Option::is_some) {
-            return Err(AggregateStarkErrorV1::InternalInvariant);
-        }
-        if self.frontier.iter().any(Option::is_none) {
-            return Err(AggregateStarkErrorV1::InternalInvariant);
-        }
-        let root = self.pending[height]
-            .take()
-            .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
-        let frontier = core::mem::take(&mut self.frontier)
-            .into_iter()
-            .map(|node| node.ok_or(AggregateStarkErrorV1::InternalInvariant))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(StreamingMerkleCommitmentV1 { root, frontier })
-    }
-}
-impl Drop for StreamingMerkleAccumulatorV1 {
-    fn drop(&mut self) {
-        for node in self.pending.iter_mut().chain(&mut self.frontier).flatten() {
-            node.zeroize_v1();
-        }
-    }
-}
-/// Commit an exact leaf iterator with logarithmic tree memory.
-#[cfg(test)]
-pub fn streaming_merkle_commitment_v1<I>(
-    context: TransparentStarkDigestContextV1,
-    node_role: &'static [u8],
-    leaf_count: usize,
-    opening_indices: &[usize],
-    leaves: I,
-) -> Result<StreamingMerkleCommitmentV1, AggregateStarkErrorV1>
-where
-    I: IntoIterator<Item = Result<PrivacyOuterDigestV1, AggregateStarkErrorV1>>,
-{
-    let mut accumulator =
-        StreamingMerkleAccumulatorV1::new(context, node_role, leaf_count, opening_indices)?;
-    streaming_commitment::append_leaves_v1(&mut accumulator, leaves.into_iter())?;
-    accumulator.finish()
-}
-/// Fixed finalization scratch, including named worker temporaries and prefixes.
-/// The row-state allocation itself remains charged separately by its caller.
-pub fn streaming_row_finalization_payload_bound_v1() -> Result<usize, AggregateStarkErrorV1> {
-    streaming_commitment::initial_payload_bound_v1()
-}
-/// Result of one column-streamed vector-row commitment pass.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamingRowCommitmentResultV1 {
-    /// Root and canonical frontier of the committed vector rows.
-    pub(crate) commitment: StreamingMerkleCommitmentV1,
-    /// Exact requested vector rows keyed by ascending LDE index.
-    pub(crate) opened_rows: BTreeMap<usize, Vec<F>>,
-}
-/// Only the coalescer can construct the preflighted variant's capability.
-/// Ordinary APIs always retain the complete canonical-field scan.
-enum StreamingColumnsV1<'a, C> {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only the test-only ordinary column entries construct unchecked input"
-        )
-    )]
-    Unchecked(&'a [C]),
-    Preflighted(joined_trace::PreflightedInitialColumnsV1<'a, C>),
-}
 
-impl<C> StreamingColumnsV1<'_, C> {
-    fn columns_v1(&self) -> &[C] {
-        match self {
-            Self::Unchecked(columns) => columns,
-            Self::Preflighted(columns) => columns.columns_v1(),
-        }
-    }
-}
-
-/// Bounded column-batch vector-row commitment builder.
-///
-/// This is the bounded-memory replacement for retaining every LDE column.
-/// Each row owns one incremental SHA3-384 byte state while columns are supplied in
-/// canonical order. The final leaf digests are immediately consumed by
-/// [`StreamingMerkleAccumulatorV1`], so neither leaves nor tree levels are
-/// retained. A second deterministic pass after Fiat–Shamir query derivation
-/// supplies the canonical frontier and the small set of opened rows.
-pub struct StreamingRowCommitmentV1 {
-    #[cfg(test)]
-    observation: commitment_observation::ContextV1,
-    rows: usize,
-    width: usize,
-    received_columns: usize,
-    failed: bool,
-    context: TransparentStarkDigestContextV1,
-    node_role: &'static [u8],
-    digest_streams: RowStreamsV1,
-    opening_indices: Vec<usize>,
-    opened_rows: BTreeMap<usize, Vec<F>>,
-}
-impl StreamingRowCommitmentV1 {
-    /// Start an exact row commitment pass.
-    pub(crate) fn new(
-        context: TransparentStarkDigestContextV1,
-        leaf_role: &[u8],
-        node_role: &'static [u8],
-        group: usize,
-        rows: usize,
-        width: usize,
-        opening_indices: &[usize],
-    ) -> Result<Self, AggregateStarkErrorV1> {
-        context.validate().map_err(map_transparent_error_v1)?;
-        if leaf_role.is_empty()
-            || node_role.is_empty()
-            || rows == 0
-            || !rows.is_power_of_two()
-            || width == 0
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        if !opening_indices.is_empty() {
-            validate_canonical_index_set_v1(rows, opening_indices)
-                .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
-        }
-        let group = u16::try_from(group)
-            .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-            .to_be_bytes();
-        let width_u16 = u16::try_from(width)
-            .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-            .to_be_bytes();
-        let value_bytes = width
-            .checked_mul(core::mem::size_of::<u64>())
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        let mut digest_streams = RowStreamsV1::with_capacity_v1(rows)?;
-        {
-            let catalog = crate::privacy_engines::transparent_stark::TransparentStarkDigestContextV1::catalog_v1();
-            let domain = context
-                .domain_v1(&catalog, leaf_role, b"vector-row-leaf", 0, 0, 0)
-                .map_err(map_transparent_error_v1)?;
-            let prefix = PrivacyOuterDomainPrefixV1::new(domain)
-                .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-            digest_streams.initialize_v1(
-                &prefix,
-                rows,
-                u64::from(u16::from_be_bytes(group)),
-                &[&group, &width_u16],
-                value_bytes,
-            )?;
-        }
-
-        let mut opened_rows = BTreeMap::new();
-        for &index in opening_indices {
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(width)
-                .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-            if opened_rows.insert(index, values).is_some() {
-                return Err(AggregateStarkErrorV1::InvalidLayout);
-            }
-        }
-        Ok(Self {
-            #[cfg(test)]
-            observation: commitment_observation::ContextV1::default(),
-            rows,
-            width,
-            received_columns: 0,
-            failed: false,
-            context,
-            node_role,
-            digest_streams,
-            opening_indices: opening_indices.to_vec(),
-            opened_rows,
-        })
-    }
-    /// Attach the original diagnostic parent without moving private backings.
-    #[cfg(test)]
-    pub(crate) fn with_observation_v1(
-        mut self,
-        observation: commitment_observation::ContextV1,
-    ) -> Self {
-        self.observation = observation;
-        self
-    }
-    /// Absorb one complete LDE column in canonical column order.
-    #[cfg(test)]
-    pub(crate) fn absorb_column(&mut self, column: &[F]) -> Result<(), AggregateStarkErrorV1> {
-        self.absorb_columns_v1(&[column])
-    }
-    /// Absorb at most eight adjacent columns, with exact row-major byte order.
-    ///
-    /// Independent row states run in parallel. Each active row chunk owns one
-    /// clearing 64-byte packing buffer; no row matrix or result vector is
-    /// allocated. The complete batch is checked before any hash state changes.
-    /// An unexpected stream failure poisons the builder and selects the error
-    /// at the earliest row, independently of worker completion order.
-    #[cfg(test)]
-    pub(crate) fn absorb_columns_v1<C: AsRef<[F]> + Sync>(
-        &mut self,
-        columns: &[C],
-    ) -> Result<(), AggregateStarkErrorV1> {
-        self.absorb_columns_with_packing_v1::<64, C>(columns)
-    }
-
-    /// Original fully validated sixteen-column entry for the independent test
-    /// reference and generic-input refusal oracle. Production initial replay
-    /// uses the coalescer capability; ordinary query replay stays at eight.
-    #[cfg(test)]
-    pub(crate) fn absorb_initial_columns_v1<C: AsRef<[F]> + Sync>(
-        &mut self,
-        columns: &[C],
-    ) -> Result<(), AggregateStarkErrorV1> {
-        self.absorb_columns_with_packing_v1::<128, C>(columns)
-    }
-
-    /// Accept only immutable fields proven by the initial coalescer's complete
-    /// incoming-batch preflight. Shape and stream-state checks remain mandatory.
-    fn absorb_preflighted_initial_columns_v1(
-        &mut self,
-        columns: joined_trace::PreflightedInitialColumnsV1<'_, &[F]>,
-    ) -> Result<(), AggregateStarkErrorV1> {
-        self.absorb_input_with_packing_v1::<128, _>(StreamingColumnsV1::Preflighted(columns))
-    }
-
-    #[cfg(test)]
-    fn absorb_columns_with_packing_v1<const PACKED_BYTES: usize, C: AsRef<[F]> + Sync>(
-        &mut self,
-        columns: &[C],
-    ) -> Result<(), AggregateStarkErrorV1> {
-        self.absorb_input_with_packing_v1::<PACKED_BYTES, C>(StreamingColumnsV1::Unchecked(columns))
-    }
-
-    fn absorb_input_with_packing_v1<const PACKED_BYTES: usize, C: AsRef<[F]> + Sync>(
-        &mut self,
-        input: StreamingColumnsV1<'_, C>,
-    ) -> Result<(), AggregateStarkErrorV1> {
-        const {
-            assert!(PACKED_BYTES == 64 || PACKED_BYTES == 128);
-        }
-        let columns = input.columns_v1();
-        #[cfg(test)]
-        let admission = self
-            .observation
-            .enter(commitment_observation::OperationV1::ColumnAdmission);
-        if self.failed
-            || columns.is_empty()
-            || columns.len() > PACKED_BYTES / core::mem::size_of::<u64>()
-            || self
-                .received_columns
-                .checked_add(columns.len())
-                .is_none_or(|end| end > self.width)
-            || columns
-                .iter()
-                .any(|column| column.as_ref().len() != self.rows)
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        if matches!(&input, StreamingColumnsV1::Unchecked(_)) {
-            let noncanonical = |column: &C| !canonical_field_column_v1(column.as_ref());
-            if if self.rows >= 1 << 22 {
-                columns.par_iter().any(noncanonical)
-            } else {
-                columns.iter().any(noncanonical)
-            } {
-                return Err(AggregateStarkErrorV1::NonCanonicalField);
-            }
-        }
-        #[cfg(test)]
-        admission.complete();
-        #[cfg(test)]
-        let absorption = self
-            .observation
-            .enter(commitment_observation::OperationV1::RowAbsorption);
-        self.failed = true;
-        let failure = self.digest_streams.absorb_v1::<PACKED_BYTES, C>(columns);
-        if let Some((_, error)) = failure {
-            return Err(map_transparent_error_v1(map_digest_stream_error_v1(error)));
-        }
-        for &index in &self.opening_indices {
-            let row = self
-                .opened_rows
-                .get_mut(&index)
-                .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
-            for column in columns {
-                row.push(column.as_ref()[index]);
-            }
-        }
-        self.received_columns += columns.len();
-        self.failed = false;
-        #[cfg(test)]
-        absorption.complete();
-        Ok(())
-    }
-    fn clear_private_opened_rows_v1(&mut self) {
-        for row in self.opened_rows.values_mut() {
-            zeroize_field_column_v1(row);
-        }
-    }
-    /// Retain clearing sibling-pair roots during the original root-only pass.
-    pub(crate) fn finish_retaining_cut_v1(
-        mut self,
-    ) -> Result<
-        (
-            StreamingRowCommitmentResultV1,
-            retained_commitment::RetainedMerkleCutV1,
-        ),
-        AggregateStarkErrorV1,
-    > {
-        #[cfg(test)]
-        let preparation = self
-            .observation
-            .enter(commitment_observation::OperationV1::FinishPreparation);
-        if self.failed
-            || self.digest_streams.capacity() != self.rows
-            || self.received_columns != self.width
-            || !self.opening_indices.is_empty()
-            || !self.opened_rows.is_empty()
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        let mut cut = retained_commitment::RetainedMerkleCutV1::new_v1(self.rows)?;
-        let mut accumulator =
-            StreamingMerkleAccumulatorV1::new(self.context, self.node_role, self.rows, &[])?;
-        #[cfg(test)]
-        preparation.complete();
-        streaming_commitment::finish_owned_rows_retaining_v1(
-            &mut accumulator,
-            &mut self.digest_streams,
-            &mut cut,
-            #[cfg(test)]
-            &self.observation,
-        )?;
-        #[cfg(test)]
-        let root_binding = self
-            .observation
-            .enter(commitment_observation::OperationV1::RootBinding);
-        let commitment = accumulator.finish()?;
-        cut.bind_root_v1(commitment.root)?;
-        #[cfg(test)]
-        root_binding.complete();
-        Ok((
-            StreamingRowCommitmentResultV1 {
-                commitment,
-                opened_rows: BTreeMap::new(),
-            },
-            cut,
-        ))
-    }
-    /// Finalize the exact-width vector rows into a streaming Merkle commitment.
-    #[cfg(test)]
-    pub(crate) fn finish(
-        mut self,
-    ) -> Result<StreamingRowCommitmentResultV1, AggregateStarkErrorV1> {
-        if self.failed
-            || self.digest_streams.capacity() != self.rows
-            || self.received_columns != self.width
-            || self
-                .opened_rows
-                .values()
-                .any(|values| values.len() != self.width)
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        let mut accumulator = StreamingMerkleAccumulatorV1::new(
-            self.context,
-            self.node_role,
-            self.rows,
-            &self.opening_indices,
-        )?;
-        streaming_commitment::finish_owned_rows_v1(&mut accumulator, &mut self.digest_streams)?;
-        let commitment = accumulator.finish()?;
-        Ok(StreamingRowCommitmentResultV1 {
-            commitment,
-            opened_rows: core::mem::take(&mut self.opened_rows),
-        })
-    }
-}
-impl Drop for StreamingRowCommitmentV1 {
-    fn drop(&mut self) {
-        // Failed/incomplete passes have not released these rows as proof data.
-        // Successful finalization transfers them to the public-opening result.
-        self.clear_private_opened_rows_v1();
-    }
-}
-
-/// Secret replay material for one exact ordered set of streamed trace columns.
-///
-/// This type deliberately implements neither `Clone` nor `Debug`. Dropping it
-/// recursively overwrites every mask coefficient through
-/// [`ReplayableTraceMaskV1`].
-#[cfg(test)]
-pub struct StreamingTraceMaskSetV1 {
-    native_trace_log2: u8,
-    lde_log2: u8,
-    masks: Vec<ReplayableTraceMaskV1>,
-}
-#[path = "aggregate_stark/initial_evaluated_column.rs"]
-pub(crate) mod initial_evaluated_column;
-
-/// Owner of one secret-bearing field column that overwrites every cell on
-/// every return path.
-pub struct ZeroizingFieldColumnV1(Vec<F>);
-impl ZeroizingFieldColumnV1 {
-    /// Transfer an already allocated private column into its clearing owner.
-    pub(crate) fn from_vec_v1(values: Vec<F>) -> Self {
-        Self(values)
-    }
-
-    /// Transfer completed transform words without duplicating private output,
-    /// then validate every residue before returning the new clearing owner.
-    /// Invalid words are erased through that owner and are never published.
-    #[allow(unsafe_code)]
-    pub(crate) fn from_canonical_words_v1(words: Vec<u64>) -> Result<Self, AggregateStarkErrorV1> {
-        // No fallible operation or callback occurs between taking the word
-        // allocation and installing its new clearing owner.
-        let mut words = core::mem::ManuallyDrop::new(words);
-        // SAFETY: F is repr(transparent) over u64, with identical size/alignment
-        // and no destructor; every u64 is a valid F bit pattern. Canonicality is
-        // checked below, before any arithmetic or publication of field values.
-        // This is the sole owning pointer; length, capacity and allocator are
-        // preserved, and ManuallyDrop prevents a second release of the words.
-        let fields = unsafe {
-            Vec::from_raw_parts(
-                words.as_mut_ptr().cast::<F>(),
-                words.len(),
-                words.capacity(),
-            )
-        };
-        let column = Self(fields);
-        if !canonical_field_column_v1(&column) {
-            return Err(AggregateStarkErrorV1::NonCanonicalField);
-        }
-        Ok(column)
-    }
-
-    fn zeroize_v1(&mut self) {
-        #[cfg(test)]
-        let observation = field_column_erasure::before_clear_v1(&self.0);
-        zeroize_field_column_v1(&mut self.0);
-        #[cfg(test)]
-        field_column_erasure::after_clear_v1(&self.0, observation);
-    }
-}
-
-#[cfg(test)]
-#[path = "aggregate_stark/field_column_erasure_tests.rs"]
-pub mod field_column_erasure;
-
-impl core::ops::Deref for ZeroizingFieldColumnV1 {
-    type Target = [F];
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl AsRef<[F]> for ZeroizingFieldColumnV1 {
-    fn as_ref(&self) -> &[F] {
-        &self.0
-    }
-}
-impl Drop for ZeroizingFieldColumnV1 {
-    fn drop(&mut self) {
-        #[cfg(test)]
-        let observed = field_column_inspection::before_v1(&self.0);
-        self.zeroize_v1();
-        #[cfg(test)]
-        field_column_inspection::after_v1(observed, &self.0);
-    }
-}
-/// Test-only counts around the original final-column eraser.
-#[cfg(test)]
-#[path = "aggregate_stark/field_column_inspection.rs"]
-pub mod field_column_inspection;
 fn zeroize_field_column_v1(values: &mut [F]) {
     for value in values {
         value.zeroize_v1();
     }
 }
 
-/// Validate disjoint borrowed tiles before any caller publishes field values.
-fn canonical_field_column_v1(values: &[F]) -> bool {
-    const TILE: usize = 1 << 14;
-    let valid = |tile: &[F]| tile.iter().all(|value| F::canonical(value.0).is_some());
-    // Full common-domain columns benefit from tiling; measured native-log19
-    // columns are faster on the original serial scan.
-    if values.len() >= 1 << 22 && rayon::current_num_threads() > 1 {
-        values.par_chunks(TILE).all(valid)
-    } else {
-        valid(values)
-    }
-}
-
-/// Release completed batches after their last successful use. Each original
-/// owner still erases itself serially; error and unwind paths schedule no work.
-/// No private allocation is added and the existing hashing pool is already live.
-fn drop_completed_field_columns_v1(columns: Vec<ZeroizingFieldColumnV1>) {
-    if columns.len() > 1
-        && columns.iter().any(|column| column.len() >= 1 << 16)
-        && rayon::current_num_threads() > 1
-    {
-        columns.into_par_iter().for_each(drop);
-    } else {
-        drop(columns);
-    }
-}
 /// Owner of one secret-bearing quartic-extension column that overwrites every
 /// base-field coefficient on every return path.
 struct ZeroizingExtensionFieldColumnV1(Vec<E>);
@@ -2692,454 +1838,12 @@ fn zeroize_extension_field_column_v1(values: &mut [E]) {
         value.zeroize_v1();
     }
 }
-#[cfg(test)]
-impl StreamingTraceMaskSetV1 {
-    /// Number of committed columns.
-    pub(crate) fn width(&self) -> usize {
-        self.masks.len()
-    }
-}
-/// Secret retained masked polynomials for one exact streamed trace commitment.
-///
-/// Each column stores ascending coefficients of
-/// `T(X) + r(X) * (X^n - 1)`, rather than a common-domain LDE. This lets a
-/// prover evaluate the same committed polynomial on its large commitment
-/// domain, a smaller quotient domain, and transcript-derived DEEP points
-/// without anonymous matrix scratch. The type implements neither `Clone` nor
-/// `Debug`; every coefficient is overwritten recursively on drop.
-#[cfg(test)]
-pub struct MaskedTracePolynomialSetV1 {
-    native_trace_log2: u8,
-    commitment_lde_log2: u8,
-    columns: Vec<ZeroizingFieldColumnV1>,
-}
-#[cfg(test)]
-impl MaskedTracePolynomialSetV1 {
-    /// Sample and retain native masked polynomials before their physical row
-    /// commitment is chosen. The caller owns the immutable logical layout;
-    /// this does not derive challenges or expose unmasked witness coefficients.
-    /// Shape checks and retained-column-list reservation precede witness callbacks;
-    /// per-column allocations fail through the same clearing owners.
-    pub(crate) fn sample_columns_v1<R, S>(
-        native_trace_log2: u8,
-        commitment_lde_log2: u8,
-        width: usize,
-        mask_degree: usize,
-        rng: &mut R,
-        mut source: S,
-    ) -> Result<Self, AggregateStarkErrorV1>
-    where
-        R: TryRng,
-        S: FnMut(usize) -> Result<Vec<F>, AggregateStarkErrorV1>,
-    {
-        let native_rows = checked_domain_size_v1(native_trace_log2)?;
-        let commitment_rows = checked_domain_size_v1(commitment_lde_log2)?;
-        if native_trace_log2 >= commitment_lde_log2
-            || width == 0
-            || u16::try_from(width).is_err()
-            || native_rows
-                .checked_add(mask_degree)
-                .is_none_or(|highest| highest >= commitment_rows)
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        let mut columns = Vec::new();
-        columns
-            .try_reserve_exact(width)
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        for column_index in 0..width {
-            let native = ZeroizingFieldColumnV1(source(column_index)?);
-            if native.len() != native_rows {
-                return Err(AggregateStarkErrorV1::InvalidLayout);
-            }
-            let mask = sample_trace_mask_v1(mask_degree, rng).map_err(map_transparent_error_v1)?;
-            let coefficients = ZeroizingFieldColumnV1(
-                masked_trace_coefficients_with_mask_v1(
-                    &native,
-                    native_trace_log2,
-                    mask.coefficients(),
-                )
-                .map_err(map_transparent_error_v1)?,
-            );
-            columns.push(coefficients);
-        }
-
-        let polynomials = Self {
-            native_trace_log2,
-            commitment_lde_log2,
-            columns,
-        };
-        polynomials.validate_v1()?;
-        Ok(polynomials)
-    }
-
-    fn validate_v1(&self) -> Result<(usize, usize), AggregateStarkErrorV1> {
-        let native_rows = checked_domain_size_v1(self.native_trace_log2)?;
-        let commitment_rows = checked_domain_size_v1(self.commitment_lde_log2)?;
-        let coefficient_count = self
-            .columns
-            .first()
-            .map(|column| column.len())
-            .filter(|count| *count > native_rows && *count <= commitment_rows)
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        if self.native_trace_log2 >= self.commitment_lde_log2
-            || self.columns.iter().any(|column| {
-                column.len() != coefficient_count
-                    || column.iter().any(|value| F::canonical(value.0).is_none())
-            })
-        {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        Ok((native_rows, commitment_rows))
-    }
-    /// Number of committed columns.
-    pub(crate) fn width(&self) -> usize {
-        self.columns.len()
-    }
-    /// Native trace-domain logarithm shared by every retained polynomial.
-    pub(crate) const fn native_trace_log2(&self) -> u8 {
-        self.native_trace_log2
-    }
-    /// Logarithm of the domain used by the transcript-bound commitment.
-    pub(crate) const fn commitment_lde_log2(&self) -> u8 {
-        self.commitment_lde_log2
-    }
-    /// Exact ascending coefficients of one retained masked polynomial.
-    pub(crate) fn column_coefficients_v1(
-        &self,
-        column: usize,
-    ) -> Result<&[F], AggregateStarkErrorV1> {
-        self.validate_v1()?;
-        self.columns
-            .get(column)
-            .map(|values| values.0.as_slice())
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)
-    }
-    /// Evaluate one retained column on a canonical generator coset.
-    pub(crate) fn evaluate_column_on_coset_v1(
-        &self,
-        column: usize,
-        evaluation_log2: u8,
-    ) -> Result<ZeroizingFieldColumnV1, AggregateStarkErrorV1> {
-        let coefficients = self.column_coefficients_v1(column)?;
-        Ok(ZeroizingFieldColumnV1(
-            masked_trace_coefficients_on_coset_v1(
-                coefficients,
-                self.native_trace_log2,
-                evaluation_log2,
-            )
-            .map_err(map_transparent_error_v1)?,
-        ))
-    }
-    /// Evaluate every retained column on one verifier-derived coset.
-    #[cfg(test)]
-    pub(crate) fn evaluate_columns_on_coset_v1(
-        &self,
-        evaluation_log2: u8,
-    ) -> Result<Vec<ZeroizingFieldColumnV1>, AggregateStarkErrorV1> {
-        self.validate_v1()?;
-        let mut columns = Vec::new();
-        columns
-            .try_reserve_exact(self.width())
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        for column in 0..self.width() {
-            columns.push(self.evaluate_column_on_coset_v1(column, evaluation_log2)?);
-        }
-        Ok(columns)
-    }
-}
 fn checked_domain_size_v1(log2: u8) -> Result<usize, AggregateStarkErrorV1> {
     1_usize
         .checked_shl(u32::from(log2))
         .ok_or(AggregateStarkErrorV1::InvalidLayout)
 }
-/// Dimensions selected for one masked trace commitment.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub struct MaskedTraceShapeV1 {
-    /// Canonical trace-group index.
-    pub group: usize,
-    /// Logarithm of the native trace row count.
-    pub native_trace_log2: u8,
-    /// Logarithm of the commitment evaluation row count.
-    pub lde_log2: u8,
-    /// Number of trace columns.
-    pub width: usize,
-    /// Degree of the sampled trace mask.
-    pub mask_degree: usize,
-}
 
-#[cfg(test)]
-fn validate_masked_trace_commitment_shape_v1(
-    leaf_domain: &[u8],
-    node_domain: &[u8],
-    shape: MaskedTraceShapeV1,
-    opening_indices: &[usize],
-) -> Result<(usize, usize), AggregateStarkErrorV1> {
-    let MaskedTraceShapeV1 {
-        group,
-        native_trace_log2,
-        lde_log2,
-        width,
-        mask_degree,
-    } = shape;
-    let native_rows = checked_domain_size_v1(native_trace_log2)?;
-    let lde_rows = checked_domain_size_v1(lde_log2)?;
-    if leaf_domain.is_empty()
-        || node_domain.is_empty()
-        || native_trace_log2 >= lde_log2
-        || width == 0
-        || u16::try_from(group).is_err()
-        || u16::try_from(width).is_err()
-        || u16::try_from(leaf_domain.len()).is_err()
-        || native_rows
-            .checked_add(mask_degree)
-            .is_none_or(|highest| highest >= lde_rows)
-    {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    if !opening_indices.is_empty() {
-        validate_canonical_index_set_v1(lde_rows, opening_indices)
-            .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
-    }
-    Ok((native_rows, lde_rows))
-}
-/// Sample replayable masks and commit columns generated one at a time.
-#[cfg(test)]
-pub fn commit_masked_trace_columns_v1<R, S>(
-    context: TransparentStarkDigestContextV1,
-    leaf_domain: &[u8],
-    node_domain: &'static [u8],
-    shape: MaskedTraceShapeV1,
-    opening_indices: &[usize],
-    rng: &mut R,
-    mut source: S,
-) -> Result<(StreamingRowCommitmentResultV1, StreamingTraceMaskSetV1), AggregateStarkErrorV1>
-where
-    R: TryRng,
-    S: FnMut(usize) -> Result<Vec<F>, AggregateStarkErrorV1>,
-{
-    let MaskedTraceShapeV1 {
-        group,
-        native_trace_log2,
-        lde_log2,
-        width,
-        mask_degree,
-    } = shape;
-    let (native_rows, lde_rows) = validate_masked_trace_commitment_shape_v1(
-        leaf_domain,
-        node_domain,
-        MaskedTraceShapeV1 {
-            group,
-            native_trace_log2,
-            lde_log2,
-            width,
-            mask_degree,
-        },
-        opening_indices,
-    )?;
-    let mut commitment = StreamingRowCommitmentV1::new(
-        context,
-        leaf_domain,
-        node_domain,
-        group,
-        lde_rows,
-        width,
-        opening_indices,
-    )?;
-    let mut masks = Vec::new();
-    masks
-        .try_reserve_exact(width)
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    for column_index in 0..width {
-        let native = ZeroizingFieldColumnV1(source(column_index)?);
-        if native.len() != native_rows {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        let mask = sample_trace_mask_v1(mask_degree, rng).map_err(map_transparent_error_v1)?;
-        let lde = ZeroizingFieldColumnV1(
-            masked_trace_lde_column_with_mask_v1(
-                &native,
-                native_trace_log2,
-                lde_log2,
-                mask.coefficients(),
-            )
-            .map_err(map_transparent_error_v1)?,
-        );
-        commitment.absorb_column(&lde)?;
-        masks.push(mask);
-    }
-    Ok((
-        commitment.finish()?,
-        StreamingTraceMaskSetV1 {
-            native_trace_log2,
-            lde_log2,
-            masks,
-        },
-    ))
-}
-/// Deterministically replay one streamed trace commitment with the original
-/// secret masks after Fiat–Shamir queries are fixed.
-#[cfg(test)]
-pub fn replay_masked_trace_columns_v1<S>(
-    context: TransparentStarkDigestContextV1,
-    leaf_domain: &[u8],
-    node_domain: &'static [u8],
-    group: usize,
-    masks: &StreamingTraceMaskSetV1,
-    opening_indices: &[usize],
-    mut source: S,
-) -> Result<StreamingRowCommitmentResultV1, AggregateStarkErrorV1>
-where
-    S: FnMut(usize) -> Result<Vec<F>, AggregateStarkErrorV1>,
-{
-    let native_rows = checked_domain_size_v1(masks.native_trace_log2)?;
-    let lde_rows = checked_domain_size_v1(masks.lde_log2)?;
-    let mut commitment = StreamingRowCommitmentV1::new(
-        context,
-        leaf_domain,
-        node_domain,
-        group,
-        lde_rows,
-        masks.width(),
-        opening_indices,
-    )?;
-    for (column_index, mask) in masks.masks.iter().enumerate() {
-        let native = ZeroizingFieldColumnV1(source(column_index)?);
-        if native.len() != native_rows {
-            return Err(AggregateStarkErrorV1::InvalidLayout);
-        }
-        let lde = ZeroizingFieldColumnV1(
-            masked_trace_lde_column_with_mask_v1(
-                &native,
-                masks.native_trace_log2,
-                masks.lde_log2,
-                mask.coefficients(),
-            )
-            .map_err(map_transparent_error_v1)?,
-        );
-        commitment.absorb_column(&lde)?;
-    }
-    commitment.finish()
-}
-/// Sample masks, commit their LDEs, and retain only the masked coefficients.
-///
-/// All verifier-derived shape checks and commitment allocations finish before
-/// the witness source is called. The retained coefficient set is sufficient
-/// to replay the exact commitment, evaluate smaller quotient cosets, and
-/// construct DEEP openings without materializing anonymous common-domain
-/// scratch.
-#[cfg(test)]
-pub fn commit_masked_trace_polynomial_columns_v1<R, S>(
-    context: TransparentStarkDigestContextV1,
-    leaf_domain: &[u8],
-    node_domain: &'static [u8],
-    shape: MaskedTraceShapeV1,
-    opening_indices: &[usize],
-    rng: &mut R,
-    source: S,
-) -> Result<(StreamingRowCommitmentResultV1, MaskedTracePolynomialSetV1), AggregateStarkErrorV1>
-where
-    R: TryRng,
-    S: FnMut(usize) -> Result<Vec<F>, AggregateStarkErrorV1>,
-{
-    let MaskedTraceShapeV1 {
-        group,
-        native_trace_log2,
-        lde_log2: commitment_lde_log2,
-        width,
-        mask_degree,
-    } = shape;
-    let (_, commitment_rows) = validate_masked_trace_commitment_shape_v1(
-        leaf_domain,
-        node_domain,
-        MaskedTraceShapeV1 {
-            group,
-            native_trace_log2,
-            lde_log2: commitment_lde_log2,
-            width,
-            mask_degree,
-        },
-        opening_indices,
-    )?;
-    let mut commitment = StreamingRowCommitmentV1::new(
-        context,
-        leaf_domain,
-        node_domain,
-        group,
-        commitment_rows,
-        width,
-        opening_indices,
-    )?;
-    let polynomials = MaskedTracePolynomialSetV1::sample_columns_v1(
-        native_trace_log2,
-        commitment_lde_log2,
-        width,
-        mask_degree,
-        rng,
-        source,
-    )?;
-    // The profile's eight-column batch is a memory ceiling as well as a
-    // throughput choice. Coefficients and masks are sampled serially above,
-    // preserving the byte-exact transcript, while independent LDEs within
-    // each bounded batch may use the active Rayon pool. No pool setting can
-    // make more than eight transforms resident, and roots are still absorbed
-    // in canonical column order.
-    for batch in polynomials.columns.chunks(MASKED_TRACE_LDE_COLUMN_BATCH_V1) {
-        let evaluations = batch
-            .par_iter()
-            .map(|coefficients| {
-                masked_trace_coefficients_on_coset_v1(
-                    coefficients,
-                    native_trace_log2,
-                    commitment_lde_log2,
-                )
-                .map(ZeroizingFieldColumnV1)
-                .map_err(map_transparent_error_v1)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        commitment.absorb_columns_v1(&evaluations)?;
-    }
-    Ok((commitment.finish()?, polynomials))
-}
-/// Replay a retained masked-polynomial commitment and requested row frontier.
-///
-/// No native witness source or mask RNG is needed: the exact committed
-/// polynomials, including canonical trailing zero coefficients, are owned by
-/// `polynomials`.
-#[cfg(test)]
-pub fn replay_masked_trace_polynomial_columns_v1(
-    context: TransparentStarkDigestContextV1,
-    leaf_domain: &[u8],
-    node_domain: &'static [u8],
-    group: usize,
-    polynomials: &MaskedTracePolynomialSetV1,
-    opening_indices: &[usize],
-) -> Result<StreamingRowCommitmentResultV1, AggregateStarkErrorV1> {
-    let (_, commitment_rows) = polynomials.validate_v1()?;
-    let mut commitment = StreamingRowCommitmentV1::new(
-        context,
-        leaf_domain,
-        node_domain,
-        group,
-        commitment_rows,
-        polynomials.width(),
-        opening_indices,
-    )?;
-    for batch_start in (0..polynomials.width()).step_by(MASKED_TRACE_LDE_COLUMN_BATCH_V1) {
-        let batch_end = batch_start
-            .checked_add(MASKED_TRACE_LDE_COLUMN_BATCH_V1)
-            .map_or_else(|| polynomials.width(), |end| end.min(polynomials.width()));
-        let evaluations = (batch_start..batch_end)
-            .into_par_iter()
-            .map(|column| {
-                polynomials.evaluate_column_on_coset_v1(column, polynomials.commitment_lde_log2)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        commitment.absorb_columns_v1(&evaluations)?;
-    }
-    commitment.finish()
-}
 /// Commit one aggregate composition lane.
 pub fn composition_tree_v1(
     domains: &AggregateStarkDomainsV1,
@@ -3186,152 +1890,7 @@ pub fn composition_tree_v1(
         },
     )
 }
-/// Commit one aggregate composition lane without retaining a Merkle tree.
-#[cfg(test)]
-pub fn streaming_composition_commitment_v1(
-    domains: &AggregateStarkDomainsV1,
-    lane: usize,
-    chunks: &[Vec<E>],
-    opening_indices: &[usize],
-) -> Result<StreamingMerkleCommitmentV1, AggregateStarkErrorV1> {
-    composition_commitment_with_cut_v1(domains, lane, chunks, opening_indices, false, None)
-        .map(|result| result.0)
-}
 
-pub(crate) fn retain_composition_commitment_v1(
-    domains: &AggregateStarkDomainsV1,
-    lane: usize,
-    chunks: &[Vec<E>],
-) -> Result<
-    (
-        StreamingMerkleCommitmentV1,
-        Option<retained_scalar_commitment::RetainedScalarCutV1>,
-    ),
-    AggregateStarkErrorV1,
-> {
-    composition_commitment_with_cut_v1(domains, lane, chunks, &[], true, None)
-}
-
-pub(crate) fn open_retained_composition_v1(
-    domains: &AggregateStarkDomainsV1,
-    lane: usize,
-    chunks: &[Vec<E>],
-    opening_indices: &[usize],
-    expected: PrivacyOuterDigestV1,
-    cut: Option<&retained_scalar_commitment::RetainedScalarCutV1>,
-) -> Result<StreamingMerkleCommitmentV1, AggregateStarkErrorV1> {
-    composition_commitment_with_cut_v1(
-        domains,
-        lane,
-        chunks,
-        opening_indices,
-        false,
-        Some((cut, expected)),
-    )
-    .map(|result| result.0)
-}
-
-fn composition_commitment_with_cut_v1(
-    domains: &AggregateStarkDomainsV1,
-    lane: usize,
-    chunks: &[Vec<E>],
-    opening_indices: &[usize],
-    retain: bool,
-    replay: Option<(
-        Option<&retained_scalar_commitment::RetainedScalarCutV1>,
-        PrivacyOuterDigestV1,
-    )>,
-) -> Result<
-    (
-        StreamingMerkleCommitmentV1,
-        Option<retained_scalar_commitment::RetainedScalarCutV1>,
-    ),
-    AggregateStarkErrorV1,
-> {
-    domains.validate()?;
-    let rows = chunks
-        .first()
-        .map(Vec::len)
-        .filter(|rows| *rows != 0 && rows.is_power_of_two())
-        .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-    if chunks.iter().any(|chunk| chunk.len() != rows) {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    // Selected replay must not skip canonicality checks on unopened source cells.
-    if chunks
-        .par_iter()
-        .any(|chunk| chunk.par_iter().any(|value| !value.is_canonical()))
-    {
-        return Err(AggregateStarkErrorV1::NonCanonicalField);
-    }
-    let lane_bytes = u16::try_from(lane)
-        .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-        .to_be_bytes();
-    let width = u16::try_from(chunks.len())
-        .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-        .to_be_bytes();
-    let payload = chunks
-        .len()
-        .checked_mul(32)
-        .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-    let catalog = TransparentStarkDigestContextV1::catalog_v1();
-    let domain = domains
-        .digest_context
-        .domain_v1(
-            &catalog,
-            domains.composition_leaf,
-            b"composition-vector-leaf",
-            0,
-            0,
-            0,
-        )
-        .map_err(map_transparent_error_v1)?;
-    let prefix =
-        PrivacyOuterDomainPrefixV1::new(domain).ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-    let leaf = |index: usize| {
-        let mut stream = prefix
-            .last_field_stream_at_with_counter(
-                index as u64,
-                lane as u64,
-                &[&lane_bytes, &width],
-                payload,
-            )
-            .map_err(map_digest_stream_error_v1)
-            .map_err(map_transparent_error_v1)?;
-        for chunk in chunks {
-            let bytes = zeroize::Zeroizing::new(chunk[index].to_be_bytes());
-            stream
-                .update(&bytes[..])
-                .map_err(map_digest_stream_error_v1)
-                .map_err(map_transparent_error_v1)?;
-        }
-        stream
-            .finalize_in_place_v1()
-            .map_err(map_digest_stream_error_v1)
-            .map_err(map_transparent_error_v1)
-    };
-    if let Some((cut, expected)) = replay {
-        retained_scalar_commitment::open_v1(
-            domains.digest_context,
-            domains.composition_node,
-            rows,
-            opening_indices,
-            expected,
-            cut,
-            leaf,
-        )
-        .map(|commitment| (commitment, None))
-    } else {
-        retained_scalar_commitment::commit_v1(
-            domains.digest_context,
-            domains.composition_node,
-            rows,
-            opening_indices,
-            retain,
-            leaf,
-        )
-    }
-}
 /// Evaluate each committed quotient chunk on the same full coset, in canonical chunk order.
 pub(crate) fn evaluate_composition_coefficients_v1(
     coefficients: &[Vec<E>],
@@ -3731,7 +2290,7 @@ pub(super) fn evaluate_fp4_coefficients_at_fp4_v1(coefficients: &[E], point: E) 
 fn base_coset_coefficients_v1(
     evaluations: &[F],
     lde_log2: u8,
-) -> Result<ZeroizingFieldColumnV1, AggregateStarkErrorV1> {
+) -> Result<Vec<F>, AggregateStarkErrorV1> {
     if evaluations.len() != checked_domain_size_v1(lde_log2)? {
         return Err(AggregateStarkErrorV1::InvalidLayout);
     }
@@ -3739,15 +2298,16 @@ fn base_coset_coefficients_v1(
     let inverse_shift = F(GOLDILOCKS_GENERATOR_V1)
         .inv()
         .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
-    let mut coefficients = ZeroizingFieldColumnV1(evaluations.to_vec());
-    goldilocks_ifft_v1(&mut coefficients.0, root).map_err(map_transparent_error_v1)?;
+    let mut coefficients = evaluations.to_vec();
+    goldilocks_ifft_v1(&mut coefficients, root).map_err(map_transparent_error_v1)?;
     let mut inverse_shift_power = F::ONE;
-    for coefficient in &mut coefficients.0 {
+    for coefficient in &mut coefficients {
         *coefficient = coefficient.mul(inverse_shift_power);
         inverse_shift_power = inverse_shift_power.mul(inverse_shift);
     }
     Ok(coefficients)
 }
+#[cfg(test)]
 fn fp4_coset_coefficients_v1(
     evaluations: &[E],
     lde_log2: u8,
@@ -3786,6 +2346,7 @@ pub fn evaluate_base_coset_polynomial_at_fp4_points_v1(
         .collect())
 }
 /// Evaluate one committed Fp4 coset codeword at an arbitrary Fp4 point.
+#[cfg(test)]
 pub fn evaluate_fp4_coset_polynomial_at_point_v1(
     evaluations: &[E],
     lde_log2: u8,
@@ -3794,98 +2355,8 @@ pub fn evaluate_fp4_coset_polynomial_at_point_v1(
     let coefficients = fp4_coset_coefficients_v1(evaluations, lde_log2)?;
     Ok(evaluate_fp4_coefficients_at_fp4_v1(&coefficients, point))
 }
-#[cfg(test)]
-fn evaluate_masked_native_column_at_points_v1(
-    native: &[F],
-    native_trace_log2: u8,
-    mask: &ReplayableTraceMaskV1,
-    points: &[E],
-) -> Result<Vec<E>, AggregateStarkErrorV1> {
-    if native.len() != checked_domain_size_v1(native_trace_log2)? || points.is_empty() {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    let root = goldilocks_primitive_root_v1(native_trace_log2).map_err(map_transparent_error_v1)?;
-    let mut coefficients = ZeroizingFieldColumnV1(native.to_vec());
-    goldilocks_ifft_v1(&mut coefficients.0, root).map_err(map_transparent_error_v1)?;
-    let trace_size = native.len();
-    Ok(points
-        .iter()
-        .copied()
-        .map(|point| {
-            let trace = evaluate_base_coefficients_at_fp4_v1(&coefficients, point);
-            let randomizer = evaluate_base_coefficients_at_fp4_v1(mask.coefficients(), point);
-            trace.add(point.pow(trace_size as u128).sub(E::ONE).mul(randomizer))
-        })
-        .collect())
-}
-/// Evaluate all replayable masked-native columns at `z` and
-/// `z * omega_H` without retaining their common-domain LDEs.
-#[cfg(test)]
-pub fn evaluate_masked_native_columns_at_deep_v1<S>(
-    masks: &StreamingTraceMaskSetV1,
-    point: E,
-    mut source: S,
-) -> Result<(Vec<E>, Vec<E>), AggregateStarkErrorV1>
-where
-    S: FnMut(usize) -> Result<Vec<F>, AggregateStarkErrorV1>,
-{
-    if masks.width() == 0 {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    let next_root =
-        goldilocks_primitive_root_v1(masks.native_trace_log2).map_err(map_transparent_error_v1)?;
-    let next_point = point.mul_base(next_root);
-    let mut current = Vec::new();
-    let mut next = Vec::new();
-    current
-        .try_reserve_exact(masks.width())
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    next.try_reserve_exact(masks.width())
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    for (column, mask) in masks.masks.iter().enumerate() {
-        let native = ZeroizingFieldColumnV1(source(column)?);
-        let values = evaluate_masked_native_column_at_points_v1(
-            &native,
-            masks.native_trace_log2,
-            mask,
-            &[point, next_point],
-        )?;
-        current.push(values[0]);
-        next.push(values[1]);
-    }
-    Ok((current, next))
-}
-/// Evaluate every retained masked polynomial at `z` and `z * omega_H`.
-///
-/// The DEEP point must be canonical and outside the native trace subgroup.
-/// Evaluation is direct from the retained coefficients, so neither the native
-/// witness columns nor a commitment-domain codeword are reconstructed.
-#[cfg(test)]
-pub fn evaluate_masked_trace_polynomial_columns_at_deep_v1(
-    polynomials: &MaskedTracePolynomialSetV1,
-    point: E,
-) -> Result<(Vec<E>, Vec<E>), AggregateStarkErrorV1> {
-    let (native_rows, _) = polynomials.validate_v1()?;
-    if !point.is_canonical() || fp4_is_in_trace_subgroup_v1(point, native_rows) {
-        return Err(AggregateStarkErrorV1::DeepOpening);
-    }
-    let next_root = goldilocks_primitive_root_v1(polynomials.native_trace_log2)
-        .map_err(map_transparent_error_v1)?;
-    let next_point = point.mul_base(next_root);
-    let mut current = Vec::new();
-    let mut next = Vec::new();
-    current
-        .try_reserve_exact(polynomials.width())
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    next.try_reserve_exact(polynomials.width())
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    for column in &polynomials.columns {
-        current.push(evaluate_base_coefficients_at_fp4_v1(column, point));
-        next.push(evaluate_base_coefficients_at_fp4_v1(column, next_point));
-    }
-    Ok((current, next))
-}
 /// Evaluate all composition chunks at the transcript-derived DEEP point.
+#[cfg(test)]
 pub fn evaluate_composition_chunks_at_deep_v1(
     compositions: &[Vec<Vec<E>>],
     parameters: AggregateStarkParametersV1,
@@ -4199,111 +2670,7 @@ pub fn fri_tree_v1(
         },
     )
 }
-/// Commit one FRI layer without retaining a Merkle tree.
-pub fn streaming_fri_commitment_v1(
-    domains: &AggregateStarkDomainsV1,
-    commitment_layout: AggregateFriCommitmentLayoutV1,
-    lane: usize,
-    round: usize,
-    values: &[E],
-    opening_indices: &[usize],
-) -> Result<StreamingMerkleCommitmentV1, AggregateStarkErrorV1> {
-    fri_commitment_with_cut_v1(
-        domains,
-        commitment_layout,
-        lane,
-        round,
-        values,
-        opening_indices,
-        false,
-        None,
-    )
-    .map(|result| result.0)
-}
 
-#[allow(clippy::too_many_arguments)]
-fn fri_commitment_with_cut_v1(
-    domains: &AggregateStarkDomainsV1,
-    commitment_layout: AggregateFriCommitmentLayoutV1,
-    lane: usize,
-    round: usize,
-    values: &[E],
-    opening_indices: &[usize],
-    retain: bool,
-    replay: Option<(
-        Option<&retained_scalar_commitment::RetainedScalarCutV1>,
-        PrivacyOuterDigestV1,
-    )>,
-) -> Result<
-    (
-        StreamingMerkleCommitmentV1,
-        Option<retained_scalar_commitment::RetainedScalarCutV1>,
-    ),
-    AggregateStarkErrorV1,
-> {
-    domains.validate()?;
-    let leaf_count = commitment_layout.leaf_count(values.len())?;
-    if values.par_iter().any(|value| !value.is_canonical()) {
-        return Err(AggregateStarkErrorV1::NonCanonicalField);
-    }
-    let lane_bytes = u16::try_from(lane)
-        .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-        .to_be_bytes();
-    let round_bytes = u16::try_from(round)
-        .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-        .to_be_bytes();
-    let phase: &[u8] = match commitment_layout {
-        AggregateFriCommitmentLayoutV1::Scalar => b"fri-layer-leaf",
-        AggregateFriCommitmentLayoutV1::Paired => b"fri-layer-pair-leaf",
-    };
-    let catalog = TransparentStarkDigestContextV1::catalog_v1();
-    let domain = domains
-        .digest_context
-        .domain_v1(&catalog, domains.fri_leaf, phase, round as u64, 0, 0)
-        .map_err(map_transparent_error_v1)?;
-    let prefix =
-        PrivacyOuterDomainPrefixV1::new(domain).ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-    let leaf = |index: usize| {
-        let mut bytes = zeroize::Zeroizing::new([0u8; 64]);
-        let low = zeroize::Zeroizing::new(values[index].to_be_bytes());
-        bytes[..32].copy_from_slice(&low[..]);
-        let length = if commitment_layout == AggregateFriCommitmentLayoutV1::Paired {
-            let high = zeroize::Zeroizing::new(values[index + leaf_count].to_be_bytes());
-            bytes[32..].copy_from_slice(&high[..]);
-            64
-        } else {
-            32
-        };
-        prefix
-            .hash_at_with_counter(
-                index as u64,
-                lane as u64,
-                &[&lane_bytes, &round_bytes, &bytes[..length]],
-            )
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)
-    };
-    if let Some((cut, expected)) = replay {
-        retained_scalar_commitment::open_v1(
-            domains.digest_context,
-            domains.fri_node,
-            leaf_count,
-            opening_indices,
-            expected,
-            cut,
-            leaf,
-        )
-        .map(|commitment| (commitment, None))
-    } else {
-        retained_scalar_commitment::commit_v1(
-            domains.digest_context,
-            domains.fri_node,
-            leaf_count,
-            opening_indices,
-            retain,
-            leaf,
-        )
-    }
-}
 /// Absorb the complete relation domain and ordered group layout before roots.
 pub fn absorb_layout_v1(
     transcript: &mut TransparentTranscriptV1,
@@ -4321,15 +2688,6 @@ pub fn absorb_layout_v1(
     encoding.extend_from_slice(relation_layout_domain);
     if parameters.fri_commitment_layout == AggregateFriCommitmentLayoutV1::Paired {
         encoding.extend_from_slice(b":fri-ordered-low-high-pair-leaves:v1");
-    }
-    match layout.trace_layout {
-        AggregateTraceLayoutV1::GroupedCurrentNext => {}
-        AggregateTraceLayoutV1::GroupedCurrent => {
-            encoding.extend_from_slice(b":trace-grouped-current-only:v1")
-        }
-        AggregateTraceLayoutV1::JoinedCurrent => {
-            encoding.extend_from_slice(b":trace-joined-current-only:v1")
-        }
     }
     encoding.push(layout.common_lde_log2);
     append_u16_v1(
@@ -4523,12 +2881,6 @@ pub fn trace_group_opening_indices_v1(
     layout: &AggregateProofLayoutV1,
     group: usize,
 ) -> Result<Vec<usize>, AggregateStarkErrorV1> {
-    if group >= layout.trace_commitment_count_v1() {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    if layout.trace_layout != AggregateTraceLayoutV1::GroupedCurrentNext {
-        return composition_opening_indices_v1(queries, layout);
-    }
     let group = *layout
         .trace_groups
         .get(group)
@@ -4757,7 +3109,7 @@ pub fn validate_proof_shape_v1(
 ) -> Result<(), AggregateStarkErrorV1> {
     layout.validate(parameters)?;
     if proof.version != parameters.proof_version
-        || proof.trace_groups.len() != layout.trace_commitment_count_v1()
+        || proof.trace_groups.len() != layout.trace_groups.len()
         || proof.composition_roots.len() != parameters.security_lanes
         || proof.composition_frontiers.len() != parameters.security_lanes
         || proof.fri_mask_roots.len() != parameters.security_lanes
@@ -4786,9 +3138,9 @@ pub fn validate_proof_shape_v1(
         }
         for (opening, group) in query.trace_groups.iter().zip(&layout.trace_groups) {
             if opening.base_current.len() != group.base_width
-                || opening.base_next.len() != layout.trace_layout.next_width_v1(group.base_width)
+                || opening.base_next.len() != group.base_width
                 || opening.aux_current.len() != group.aux_width
-                || opening.aux_next.len() != layout.trace_layout.next_width_v1(group.aux_width)
+                || opening.aux_next.len() != group.aux_width
             {
                 return Err(AggregateStarkErrorV1::InvalidProofShape);
             }
@@ -4910,7 +3262,8 @@ fn deep_insertion_offset_v1(
         .checked_add(core::mem::size_of::<u16>() * 2)
         .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
     let roots = layout
-        .trace_commitment_count_v1()
+        .trace_groups
+        .len()
         .checked_mul(2)
         .and_then(|roots| roots.checked_add(parameters.security_lanes))
         .and_then(|roots| roots.checked_add(parameters.security_lanes))
@@ -4995,7 +3348,8 @@ fn encoded_non_frontier_bytes_v1(
         .checked_add(core::mem::size_of::<u16>() * 2)
         .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
     let trace_roots = layout
-        .trace_commitment_count_v1()
+        .trace_groups
+        .len()
         .checked_mul(2)
         .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
     let fri_roots = parameters
@@ -5042,7 +3396,7 @@ fn encoded_non_frontier_bytes_v1(
                 .ok_or(AggregateStarkErrorV1::InvalidLayout)
         })?;
     let trace_fields = total_width
-        .checked_mul(layout.trace_layout.query_rows_v1())
+        .checked_mul(2)
         .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
     let fri_fields = parameters
         .security_lanes
@@ -5166,7 +3520,7 @@ pub fn maximum_encoded_proof_bytes_v1(
     let non_frontier = encoded_non_frontier_bytes_v1(parameters, layout)?;
     let trace_opened = parameters
         .query_count
-        .checked_mul(layout.trace_layout.query_rows_v1())
+        .checked_mul(2)
         .ok_or(AggregateStarkErrorV1::InvalidLayout)?
         .min(layout.common_lde_size());
     let trace_frontier =
@@ -5195,7 +3549,8 @@ pub fn maximum_encoded_proof_bytes_v1(
             .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
     }
     let frontier_hashes = layout
-        .trace_commitment_count_v1()
+        .trace_groups
+        .len()
         .checked_mul(2)
         .and_then(|groups| groups.checked_mul(trace_frontier))
         .and_then(|value| {
@@ -5416,7 +3771,7 @@ pub fn decode_proof_v1(
     }
     let version = reader.u16().map_err(reader_error_v1)?;
     let group_count = usize::from(reader.u16().map_err(reader_error_v1)?);
-    if group_count != layout.trace_commitment_count_v1() {
+    if group_count != layout.trace_groups.len() {
         return Err(AggregateStarkErrorV1::InvalidProofShape);
     }
     let base_roots = take_hashes_v1(&mut reader, group_count)?;
@@ -5452,15 +3807,9 @@ pub fn decode_proof_v1(
                 .map(|group| {
                     Ok(AggregateTraceGroupQueryV1 {
                         base_current: take_base_fields_v1(&mut reader, group.base_width)?,
-                        base_next: take_base_fields_v1(
-                            &mut reader,
-                            layout.trace_layout.next_width_v1(group.base_width),
-                        )?,
+                        base_next: take_base_fields_v1(&mut reader, group.base_width)?,
                         aux_current: take_base_fields_v1(&mut reader, group.aux_width)?,
-                        aux_next: take_base_fields_v1(
-                            &mut reader,
-                            layout.trace_layout.next_width_v1(group.aux_width),
-                        )?,
+                        aux_next: take_base_fields_v1(&mut reader, group.aux_width)?,
                     })
                 })
                 .collect::<Result<Vec<_>, AggregateStarkErrorV1>>()?;
@@ -5758,349 +4107,7 @@ pub fn build_fri_lane_v1(
         terminal_values,
     })
 }
-/// Bounded-memory transcript material for one FRI lane.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AggregateStreamingFriLaneMaterialV1 {
-    /// Layer roots, including the terminal layer.
-    pub(crate) roots: Vec<PrivacyOuterDigestV1>,
-    /// Fiat–Shamir folding challenge for each non-terminal layer.
-    pub(crate) betas: Vec<E>,
-    /// Exact terminal evaluations.
-    pub(crate) terminal_values: Vec<E>,
-}
-/// Private scalar cuts retained alongside the unchanged public FRI material.
-pub(crate) struct AggregateRetainedStreamingFriLaneV1 {
-    pub(crate) material: AggregateStreamingFriLaneMaterialV1,
-    cuts: Vec<Option<retained_scalar_commitment::RetainedScalarCutV1>>,
-}
-impl AggregateRetainedStreamingFriLaneV1 {
-    pub(crate) fn cut_payload_bytes_v1(&self) -> Result<usize, AggregateStarkErrorV1> {
-        if self.cuts.capacity() != self.cuts.len() {
-            return Err(AggregateStarkErrorV1::InvalidProofShape);
-        }
-        let initial = self
-            .cuts
-            .capacity()
-            .checked_mul(core::mem::size_of::<
-                Option<retained_scalar_commitment::RetainedScalarCutV1>,
-            >())
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        self.cuts.iter().flatten().try_fold(initial, |total, cut| {
-            total
-                .checked_add(cut.allocated_payload_bytes_v1()?)
-                .ok_or(AggregateStarkErrorV1::InvalidLayout)
-        })
-    }
-}
-/// Post-query openings and frontiers for one streamed FRI lane.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AggregateStreamingFriLaneOpeningsV1 {
-    /// Openings in the caller's canonical transcript-query order.
-    pub(crate) queries: Vec<AggregateFriLaneQueryV1>,
-    /// Canonical minimal frontier for each non-terminal layer.
-    pub(crate) round_frontiers: Vec<Vec<PrivacyOuterDigestV1>>,
-}
-/// Commit and transcript-bind a complete FRI lane while retaining only one
-/// current layer and one half-sized successor layer.
-#[cfg(test)]
-pub fn build_streaming_fri_lane_v1(
-    parameters: AggregateStarkParametersV1,
-    domains: &AggregateStarkDomainsV1,
-    layout: &AggregateProofLayoutV1,
-    lane: usize,
-    base_values: Vec<E>,
-    transcript: &mut TransparentTranscriptV1,
-) -> Result<AggregateStreamingFriLaneMaterialV1, AggregateStarkErrorV1> {
-    build_streaming_fri_lane_with_cuts_v1(
-        parameters,
-        domains,
-        layout,
-        lane,
-        base_values,
-        transcript,
-        false,
-    )
-    .map(|retained| retained.material)
-}
 
-pub(crate) fn build_retained_streaming_fri_lane_v1(
-    parameters: AggregateStarkParametersV1,
-    domains: &AggregateStarkDomainsV1,
-    layout: &AggregateProofLayoutV1,
-    lane: usize,
-    base_values: Vec<E>,
-    transcript: &mut TransparentTranscriptV1,
-) -> Result<AggregateRetainedStreamingFriLaneV1, AggregateStarkErrorV1> {
-    build_streaming_fri_lane_with_cuts_v1(
-        parameters,
-        domains,
-        layout,
-        lane,
-        base_values,
-        transcript,
-        true,
-    )
-}
-
-fn build_streaming_fri_lane_with_cuts_v1(
-    parameters: AggregateStarkParametersV1,
-    domains: &AggregateStarkDomainsV1,
-    layout: &AggregateProofLayoutV1,
-    lane: usize,
-    base_values: Vec<E>,
-    transcript: &mut TransparentTranscriptV1,
-    retain: bool,
-) -> Result<AggregateRetainedStreamingFriLaneV1, AggregateStarkErrorV1> {
-    let base_values = ZeroizingExtensionFieldColumnV1(base_values);
-    layout.validate(parameters)?;
-    domains.validate()?;
-    if lane >= parameters.security_lanes || base_values.len() != layout.common_lde_size() {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    let fri_rounds = layout.fri_rounds(parameters)?;
-    let mut cuts = Vec::new();
-    if retain {
-        cuts.try_reserve_exact(fri_rounds)
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        if cuts.capacity() != fri_rounds {
-            return Err(AggregateStarkErrorV1::AllocationFailure);
-        }
-    }
-    let mut roots = Vec::new();
-    roots
-        .try_reserve_exact(
-            fri_rounds
-                .checked_add(1)
-                .ok_or(AggregateStarkErrorV1::InvalidLayout)?,
-        )
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    let mut betas = Vec::new();
-    betas
-        .try_reserve_exact(fri_rounds)
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    let mut current = base_values;
-    let mut domain_shift = F(GOLDILOCKS_GENERATOR_V1);
-    let mut domain_root =
-        goldilocks_primitive_root_v1(layout.common_lde_log2).map_err(map_transparent_error_v1)?;
-    for round in 0..fri_rounds {
-        let (commitment, cut) = fri_commitment_with_cut_v1(
-            domains,
-            parameters.fri_commitment_layout,
-            lane,
-            round,
-            &current,
-            &[],
-            retain,
-            None,
-        )?;
-        if retain {
-            cuts.push(cut);
-        }
-        absorb_fri_root_v1(transcript, domains, lane, round, &commitment.root)?;
-        let beta = transcript
-            .challenge_fp4(domains.fri_beta_label)
-            .map_err(map_transparent_error_v1)?;
-        let next = ZeroizingExtensionFieldColumnV1(fold_fri_layer_v1(
-            &current,
-            beta,
-            domain_shift,
-            domain_root,
-        )?);
-        roots.push(commitment.root);
-        betas.push(beta);
-        current = next;
-        domain_shift = domain_shift.mul(domain_shift);
-        domain_root = domain_root.mul(domain_root);
-    }
-    if current.len() != parameters.terminal_size()? {
-        return Err(AggregateStarkErrorV1::InternalInvariant);
-    }
-    ensure_fri_terminal_degree_fp4_v1(
-        &current,
-        parameters.terminal_log2,
-        parameters.terminal_degree_bound,
-    )
-    .map_err(map_transparent_error_v1)?;
-    let terminal = streaming_fri_commitment_v1(
-        domains,
-        parameters.fri_commitment_layout,
-        lane,
-        fri_rounds,
-        &current,
-        &[],
-    )?;
-    absorb_fri_root_v1(transcript, domains, lane, fri_rounds, &terminal.root)?;
-    roots.push(terminal.root);
-    Ok(AggregateRetainedStreamingFriLaneV1 {
-        material: AggregateStreamingFriLaneMaterialV1 {
-            roots,
-            betas,
-            terminal_values: current.into_vec_v1(),
-        },
-        cuts,
-    })
-}
-/// Replay a committed FRI lane after transcript queries are fixed, retaining
-/// only the exact opened pairs and canonical minimal frontiers.
-#[cfg(test)]
-pub fn open_streaming_fri_lane_v1(
-    parameters: AggregateStarkParametersV1,
-    domains: &AggregateStarkDomainsV1,
-    layout: &AggregateProofLayoutV1,
-    lane: usize,
-    base_values: Vec<E>,
-    material: &AggregateStreamingFriLaneMaterialV1,
-    query_indices: &[usize],
-) -> Result<AggregateStreamingFriLaneOpeningsV1, AggregateStarkErrorV1> {
-    open_streaming_fri_lane_with_cuts_v1(
-        parameters,
-        domains,
-        layout,
-        lane,
-        base_values,
-        material,
-        query_indices,
-        None,
-    )
-}
-
-pub(crate) fn open_retained_streaming_fri_lane_v1(
-    parameters: AggregateStarkParametersV1,
-    domains: &AggregateStarkDomainsV1,
-    layout: &AggregateProofLayoutV1,
-    lane: usize,
-    base_values: Vec<E>,
-    retained: &AggregateRetainedStreamingFriLaneV1,
-    query_indices: &[usize],
-) -> Result<AggregateStreamingFriLaneOpeningsV1, AggregateStarkErrorV1> {
-    open_streaming_fri_lane_with_cuts_v1(
-        parameters,
-        domains,
-        layout,
-        lane,
-        base_values,
-        &retained.material,
-        query_indices,
-        Some(&retained.cuts),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn open_streaming_fri_lane_with_cuts_v1(
-    parameters: AggregateStarkParametersV1,
-    domains: &AggregateStarkDomainsV1,
-    layout: &AggregateProofLayoutV1,
-    lane: usize,
-    base_values: Vec<E>,
-    material: &AggregateStreamingFriLaneMaterialV1,
-    query_indices: &[usize],
-    cuts: Option<&[Option<retained_scalar_commitment::RetainedScalarCutV1>]>,
-) -> Result<AggregateStreamingFriLaneOpeningsV1, AggregateStarkErrorV1> {
-    let base_values = ZeroizingExtensionFieldColumnV1(base_values);
-    layout.validate(parameters)?;
-    domains.validate()?;
-    let fri_rounds = layout.fri_rounds(parameters)?;
-    if lane >= parameters.security_lanes
-        || base_values.len() != layout.common_lde_size()
-        || material.roots.len() != fri_rounds + 1
-        || cuts.is_some_and(|cuts| cuts.len() != fri_rounds)
-        || material.betas.len() != fri_rounds
-        || material.terminal_values.len() != parameters.terminal_size()?
-        || query_indices.len() != parameters.query_count
-        || query_indices
-            .iter()
-            .any(|index| *index >= layout.common_lde_size())
-        || query_indices.iter().copied().collect::<BTreeSet<_>>().len() != query_indices.len()
-    {
-        return Err(AggregateStarkErrorV1::InvalidProofShape);
-    }
-    let mut queries = Vec::new();
-    queries
-        .try_reserve_exact(query_indices.len())
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    for _ in query_indices {
-        let mut rounds = Vec::new();
-        rounds
-            .try_reserve_exact(fri_rounds)
-            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        queries.push(AggregateFriLaneQueryV1 { rounds });
-    }
-    let mut round_frontiers = Vec::new();
-    round_frontiers
-        .try_reserve_exact(fri_rounds)
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    let mut layer_indices = query_indices.to_vec();
-    let mut current = base_values;
-    let mut domain_shift = F(GOLDILOCKS_GENERATOR_V1);
-    let mut domain_root =
-        goldilocks_primitive_root_v1(layout.common_lde_log2).map_err(map_transparent_error_v1)?;
-    for round in 0..fri_rounds {
-        let half = current.len() / 2;
-        let opening_indices = layer_indices
-            .iter()
-            .flat_map(|index| {
-                let low = *index % half;
-                match parameters.fri_commitment_layout {
-                    AggregateFriCommitmentLayoutV1::Scalar => vec![low, low + half],
-                    AggregateFriCommitmentLayoutV1::Paired => vec![low],
-                }
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let (commitment, _) = fri_commitment_with_cut_v1(
-            domains,
-            parameters.fri_commitment_layout,
-            lane,
-            round,
-            &current,
-            &opening_indices,
-            false,
-            cuts.map(|cuts| (cuts[round].as_ref(), material.roots[round])),
-        )?;
-        if commitment.root != material.roots[round] {
-            return Err(AggregateStarkErrorV1::InternalInvariant);
-        }
-        for (query, index) in queries.iter_mut().zip(&layer_indices) {
-            let low = *index % half;
-            query.rounds.push(AggregateFriRoundOpeningV1 {
-                low: current[low].coefficients().map(F::value),
-                high: current[low + half].coefficients().map(F::value),
-            });
-        }
-        let next = ZeroizingExtensionFieldColumnV1(fold_fri_layer_v1(
-            &current,
-            material.betas[round],
-            domain_shift,
-            domain_root,
-        )?);
-        for index in &mut layer_indices {
-            *index %= half;
-        }
-        round_frontiers.push(commitment.frontier);
-        current = next;
-        domain_shift = domain_shift.mul(domain_shift);
-        domain_root = domain_root.mul(domain_root);
-    }
-    if current.0.as_slice() != material.terminal_values.as_slice() {
-        return Err(AggregateStarkErrorV1::InternalInvariant);
-    }
-    let terminal = streaming_fri_commitment_v1(
-        domains,
-        parameters.fri_commitment_layout,
-        lane,
-        fri_rounds,
-        &current,
-        &[],
-    )?;
-    if terminal.root != material.roots[fri_rounds] {
-        return Err(AggregateStarkErrorV1::InternalInvariant);
-    }
-    Ok(AggregateStreamingFriLaneOpeningsV1 {
-        queries,
-        round_frontiers,
-    })
-}
 /// Construct all exact opened values for one shared query index.
 pub fn build_query_v1(
     parameters: AggregateStarkParametersV1,
@@ -6111,9 +4118,6 @@ pub fn build_query_v1(
     fri_masks: &[AggregateFriMaskOracleMaterialV1],
     fri_lanes: &[AggregateFriLaneMaterialV1],
 ) -> Result<AggregateQueryProofV1, AggregateStarkErrorV1> {
-    if layout.trace_layout == AggregateTraceLayoutV1::JoinedCurrent {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
     layout.validate(parameters)?;
     if index >= layout.common_lde_size()
         || trace_groups.len() != layout.trace_groups.len()
@@ -6151,26 +4155,18 @@ pub fn build_query_v1(
                 .into_iter()
                 .map(|value| value.0)
                 .collect(),
-            base_next: if layout.trace_layout == AggregateTraceLayoutV1::GroupedCurrentNext {
-                row_at_v1(&material.base_lde, next)?
-                    .into_iter()
-                    .map(|value| value.0)
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            base_next: row_at_v1(&material.base_lde, next)?
+                .into_iter()
+                .map(|value| value.0)
+                .collect(),
             aux_current: row_at_v1(&material.aux_lde, index)?
                 .into_iter()
                 .map(|value| value.0)
                 .collect(),
-            aux_next: if layout.trace_layout == AggregateTraceLayoutV1::GroupedCurrentNext {
-                row_at_v1(&material.aux_lde, next)?
-                    .into_iter()
-                    .map(|value| value.0)
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            aux_next: row_at_v1(&material.aux_lde, next)?
+                .into_iter()
+                .map(|value| value.0)
+                .collect(),
         });
     }
     let composition_values = compositions
@@ -6223,9 +4219,6 @@ pub fn build_all_frontiers_v1(
     fri_masks: &[AggregateFriMaskOracleMaterialV1],
     fri_lanes: &[AggregateFriLaneMaterialV1],
 ) -> Result<QueryFrontiersV1, AggregateStarkErrorV1> {
-    if layout.trace_layout == AggregateTraceLayoutV1::JoinedCurrent {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
     layout.validate(parameters)?;
     if queries.len() != parameters.query_count
         || trace_groups.len() != layout.trace_groups.len()
@@ -6319,66 +4312,6 @@ struct OpenedQueryHashesV1 {
     leaves: Vec<OpenedQueryLeafV1>,
     outcome: Result<(), AggregateStarkErrorV1>,
 }
-/// Exact joined-row framing over already disclosed logical group slices.
-fn joined_query_trace_leaf_v1(
-    query: &AggregateQueryProofV1,
-    layout: &AggregateProofLayoutV1,
-    domains: &AggregateStarkDomainsV1,
-    index: usize,
-    base: bool,
-) -> Result<PrivacyOuterDigestV1, AggregateStarkErrorV1> {
-    let width = layout.trace_groups.iter().try_fold(0_usize, |sum, group| {
-        sum.checked_add(if base {
-            group.base_width
-        } else {
-            group.aux_width
-        })
-        .ok_or(AggregateStarkErrorV1::InvalidLayout)
-    })?;
-    let mut fields = zeroize::Zeroizing::new(Vec::new());
-    fields
-        .try_reserve_exact(
-            width
-                .checked_mul(8)
-                .ok_or(AggregateStarkErrorV1::InvalidLayout)?,
-        )
-        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    for opening in &query.trace_groups {
-        let values = if base {
-            &opening.base_current
-        } else {
-            &opening.aux_current
-        };
-        for &value in values {
-            F::canonical(value).ok_or(AggregateStarkErrorV1::NonCanonicalField)?;
-            let packed = zeroize::Zeroizing::new(value.to_be_bytes());
-            fields.extend_from_slice(&packed[..]);
-        }
-    }
-    if fields.len() != width * 8 {
-        return Err(AggregateStarkErrorV1::InvalidProofShape);
-    }
-    let group = u16::try_from(JOINED_TRACE_GROUP_MARKER_V1)
-        .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-        .to_be_bytes();
-    let width = u16::try_from(width)
-        .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?
-        .to_be_bytes();
-    privacy_outer_digest_frame_v1(
-        domains.digest_context,
-        if base {
-            domains.base_leaf
-        } else {
-            domains.aux_leaf
-        },
-        b"vector-row-leaf",
-        0,
-        u64::try_from(index).map_err(|_| AggregateStarkErrorV1::InvalidLayout)?,
-        u64::from(u16::MAX),
-        &[&group, &width, &fields],
-    )
-    .map_err(map_transparent_error_v1)
-}
 /// Called only after complete proof-shape and domain validation by the verifier.
 fn hash_opened_query_leaves_v1(
     query: &AggregateQueryProofV1,
@@ -6404,96 +4337,72 @@ fn hash_opened_query_leaves_v1(
             .checked_mul(leaves_per_lane)
             .and_then(|count| {
                 layout
-                    .trace_commitment_count_v1()
-                    .checked_mul(2 * layout.trace_layout.query_rows_v1())
+                    .trace_groups
+                    .len()
+                    .checked_mul(4)
                     .and_then(|trace_count| count.checked_add(trace_count))
             })
             .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
         leaves
             .try_reserve_exact(leaf_capacity)
             .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-        if layout.trace_layout == AggregateTraceLayoutV1::JoinedCurrent {
-            for base in [true, false] {
-                leaves.push(OpenedQueryLeafV1 {
-                    target: if base {
-                        OpenedLeafTargetV1::Base(0)
-                    } else {
-                        OpenedLeafTargetV1::Auxiliary(0)
-                    },
+        for (group_index, (opening, descriptor)) in query
+            .trace_groups
+            .iter()
+            .zip(&layout.trace_groups)
+            .enumerate()
+        {
+            let next = (index + descriptor.next_stride(layout.common_lde_log2)?)
+                % layout.common_lde_size();
+            let base_current = canonical_fields_v1(&opening.base_current, descriptor.base_width)?;
+            let base_next = canonical_fields_v1(&opening.base_next, descriptor.base_width)?;
+            let aux_current = canonical_fields_v1(&opening.aux_current, descriptor.aux_width)?;
+            let aux_next = canonical_fields_v1(&opening.aux_next, descriptor.aux_width)?;
+            leaves.push(OpenedQueryLeafV1 {
+                target: OpenedLeafTargetV1::Base(group_index),
+                index,
+                digest: row_leaf_hash_v1(
+                    domains.digest_context,
+                    domains.base_leaf,
+                    group_index,
                     index,
-                    digest: joined_query_trace_leaf_v1(query, layout, domains, index, base)?,
-                });
-            }
-        } else {
-            for (group_index, (opening, descriptor)) in query
-                .trace_groups
-                .iter()
-                .zip(&layout.trace_groups)
-                .enumerate()
-            {
-                let next = (index + descriptor.next_stride(layout.common_lde_log2)?)
-                    % layout.common_lde_size();
-                let base_current =
-                    canonical_fields_v1(&opening.base_current, descriptor.base_width)?;
-                let base_next = canonical_fields_v1(
-                    &opening.base_next,
-                    layout.trace_layout.next_width_v1(descriptor.base_width),
-                )?;
-                let aux_current = canonical_fields_v1(&opening.aux_current, descriptor.aux_width)?;
-                let aux_next = canonical_fields_v1(
-                    &opening.aux_next,
-                    layout.trace_layout.next_width_v1(descriptor.aux_width),
-                )?;
-                leaves.push(OpenedQueryLeafV1 {
-                    target: OpenedLeafTargetV1::Base(group_index),
-                    index,
-                    digest: row_leaf_hash_v1(
-                        domains.digest_context,
-                        domains.base_leaf,
-                        group_index,
-                        index,
-                        &base_current,
-                    )?,
-                });
-                if layout.trace_layout == AggregateTraceLayoutV1::GroupedCurrentNext {
-                    leaves.push(OpenedQueryLeafV1 {
-                        target: OpenedLeafTargetV1::Base(group_index),
-                        index: next,
-                        digest: row_leaf_hash_v1(
-                            domains.digest_context,
-                            domains.base_leaf,
-                            group_index,
-                            next,
-                            &base_next,
-                        )?,
-                    });
-                }
+                    &base_current,
+                )?,
+            });
+            leaves.push(OpenedQueryLeafV1 {
+                target: OpenedLeafTargetV1::Base(group_index),
+                index: next,
+                digest: row_leaf_hash_v1(
+                    domains.digest_context,
+                    domains.base_leaf,
+                    group_index,
+                    next,
+                    &base_next,
+                )?,
+            });
 
-                leaves.push(OpenedQueryLeafV1 {
-                    target: OpenedLeafTargetV1::Auxiliary(group_index),
+            leaves.push(OpenedQueryLeafV1 {
+                target: OpenedLeafTargetV1::Auxiliary(group_index),
+                index,
+                digest: row_leaf_hash_v1(
+                    domains.digest_context,
+                    domains.aux_leaf,
+                    group_index,
                     index,
-                    digest: row_leaf_hash_v1(
-                        domains.digest_context,
-                        domains.aux_leaf,
-                        group_index,
-                        index,
-                        &aux_current,
-                    )?,
-                });
-                if layout.trace_layout == AggregateTraceLayoutV1::GroupedCurrentNext {
-                    leaves.push(OpenedQueryLeafV1 {
-                        target: OpenedLeafTargetV1::Auxiliary(group_index),
-                        index: next,
-                        digest: row_leaf_hash_v1(
-                            domains.digest_context,
-                            domains.aux_leaf,
-                            group_index,
-                            next,
-                            &aux_next,
-                        )?,
-                    });
-                }
-            }
+                    &aux_current,
+                )?,
+            });
+            leaves.push(OpenedQueryLeafV1 {
+                target: OpenedLeafTargetV1::Auxiliary(group_index),
+                index: next,
+                digest: row_leaf_hash_v1(
+                    domains.digest_context,
+                    domains.aux_leaf,
+                    group_index,
+                    next,
+                    &aux_next,
+                )?,
+            });
         }
         for lane in 0..parameters.security_lanes {
             let composition = canonical_fp4_fields_v1(
@@ -6591,10 +4500,10 @@ pub fn verify_all_merkle_openings_v1(
     if expected_indices.len() != parameters.query_count {
         return Err(AggregateStarkErrorV1::TranscriptMismatch);
     }
-    let mut base_leaves = (0..layout.trace_commitment_count_v1())
+    let mut base_leaves = (0..layout.trace_groups.len())
         .map(|_| BTreeMap::new())
         .collect::<Vec<_>>();
-    let mut aux_leaves = (0..layout.trace_commitment_count_v1())
+    let mut aux_leaves = (0..layout.trace_groups.len())
         .map(|_| BTreeMap::new())
         .collect::<Vec<_>>();
     let mut composition_leaves = (0..parameters.security_lanes)
@@ -6646,7 +4555,7 @@ pub fn verify_all_merkle_openings_v1(
         }
     }
     let mut jobs = Vec::new();
-    for group in 0..layout.trace_commitment_count_v1() {
+    for group in 0..layout.trace_groups.len() {
         jobs.push(MerkleVerificationJobV1 {
             node_role: domains.base_node,
             root: &proof.trace_groups[group].base_root,
@@ -6843,11 +4752,6 @@ pub fn verify_opened_query_relations_v1<Evaluator: AggregateOpenedRowEvaluatorV1
     terminals: &[Vec<E>],
     evaluator: &mut Evaluator,
 ) -> Result<(), AggregateStarkErrorV1> {
-    if layout.trace_layout != AggregateTraceLayoutV1::GroupedCurrentNext {
-        // TODO: reduced query rows require a dedicated, complete-OODS-checked
-        // relation entry point. A codec/commitment descriptor is insufficient.
-        return Err(AggregateStarkErrorV1::ConstraintOpening);
-    }
     validate_proof_shape_v1(proof, parameters, layout)?;
     if expected_indices.len() != parameters.query_count
         || fri_betas.len() != parameters.security_lanes
@@ -6935,95 +4839,6 @@ pub fn verify_opened_query_relations_with_deep_v1<Evaluator: AggregateOpenedRowE
     terminals: &[Vec<E>],
     evaluator: &mut Evaluator,
 ) -> Result<(), AggregateStarkErrorV1> {
-    if layout.trace_layout != AggregateTraceLayoutV1::GroupedCurrentNext {
-        // TODO: reduced query rows require a dedicated, complete-OODS-checked
-        // relation entry point. A codec/commitment descriptor is insufficient.
-        return Err(AggregateStarkErrorV1::ConstraintOpening);
-    }
-    verify_deep_query_bindings_v1(
-        proof,
-        deep,
-        deep_point,
-        deep_mixes,
-        parameters,
-        layout,
-        expected_indices,
-        fri_betas,
-        terminals,
-        Some(evaluator),
-        &[],
-    )
-}
-/// Bind every full DEEP trace/composition claim to authenticated current-only
-/// query rows and the committed FRI polynomial after the relation has checked
-/// its complete extension-field AIR at the transcript-derived DEEP point.
-///
-/// The caller must perform that complete relation check first. This entry is
-/// restricted to an immutable reduced-row layout and cannot invoke a partial
-/// scalar row callback as a substitute for the full OODS relation.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_opened_query_relations_after_complete_oods_v1(
-    proof: &AggregateStarkProofV1,
-    deep: &AggregateDeepProofV1,
-    deep_point: E,
-    deep_mixes: &[AggregateDeepLaneMixV1],
-    parameters: AggregateStarkParametersV1,
-    layout: &AggregateProofLayoutV1,
-    expected_indices: &[usize],
-    fri_betas: &[Vec<E>],
-    terminals: &[Vec<E>],
-    supplemental: &[AggregateSupplementalDeepOpeningV1],
-) -> Result<(), AggregateStarkErrorV1> {
-    if layout.trace_layout == AggregateTraceLayoutV1::GroupedCurrentNext {
-        return Err(AggregateStarkErrorV1::ConstraintOpening);
-    }
-    verify_deep_query_bindings_v1(
-        proof,
-        deep,
-        deep_point,
-        deep_mixes,
-        parameters,
-        layout,
-        expected_indices,
-        fri_betas,
-        terminals,
-        None,
-        supplemental,
-    )
-}
-#[allow(clippy::too_many_arguments)]
-fn verify_deep_query_bindings_v1(
-    proof: &AggregateStarkProofV1,
-    deep: &AggregateDeepProofV1,
-    deep_point: E,
-    deep_mixes: &[AggregateDeepLaneMixV1],
-    parameters: AggregateStarkParametersV1,
-    layout: &AggregateProofLayoutV1,
-    expected_indices: &[usize],
-    fri_betas: &[Vec<E>],
-    terminals: &[Vec<E>],
-    mut evaluator: Option<&mut dyn AggregateOpenedRowEvaluatorV1>,
-    supplemental: &[AggregateSupplementalDeepOpeningV1],
-) -> Result<(), AggregateStarkErrorV1> {
-    if (!supplemental.is_empty() && parameters.security_lanes != 1)
-        || supplemental.iter().any(|opening| {
-            opening.point == E::ZERO
-                || !opening.point.is_canonical()
-                || !opening.value.is_canonical()
-                || !opening.mix.is_canonical()
-                || layout
-                    .trace_groups
-                    .get(opening.group)
-                    .is_none_or(|group| match opening.column {
-                        AggregateSupplementalColumnV1::Base(column) => column >= group.base_width,
-                        AggregateSupplementalColumnV1::Auxiliary(column) => {
-                            column >= group.aux_width
-                        }
-                    })
-        })
-    {
-        return Err(AggregateStarkErrorV1::DeepOpening);
-    }
     validate_proof_shape_v1(proof, parameters, layout)?;
     validate_deep_proof_shape_v1(deep, parameters, layout)?;
     validate_deep_lane_mixes_v1(deep_mixes, parameters, layout)?;
@@ -7059,15 +4874,9 @@ fn verify_deep_query_bindings_v1(
                         &opening.base_current,
                         descriptor.base_width,
                     )?,
-                    base_next: canonical_fields_v1(
-                        &opening.base_next,
-                        layout.trace_layout.next_width_v1(descriptor.base_width),
-                    )?,
+                    base_next: canonical_fields_v1(&opening.base_next, descriptor.base_width)?,
                     aux_current: canonical_fields_v1(&opening.aux_current, descriptor.aux_width)?,
-                    aux_next: canonical_fields_v1(
-                        &opening.aux_next,
-                        layout.trace_layout.next_width_v1(descriptor.aux_width),
-                    )?,
+                    aux_next: canonical_fields_v1(&opening.aux_next, descriptor.aux_width)?,
                 })
             })
             .collect::<Result<Vec<_>, AggregateStarkErrorV1>>()?;
@@ -7078,20 +4887,18 @@ fn verify_deep_query_bindings_v1(
                 &query.composition_values[lane],
                 parameters.composition_degree_chunks,
             )?;
-            if let Some(evaluator) = evaluator.as_deref_mut() {
-                let composition =
-                    recompose_composition_value_v1(&composition_chunks, x, parameters, layout)?;
-                let expected = evaluator.evaluate_opened_row_v1(
-                    index,
-                    lane,
-                    &opened_groups,
-                    &composition_chunks,
-                )?;
-                if composition != expected.composition {
-                    return Err(AggregateStarkErrorV1::ConstraintOpening);
-                }
+            let composition =
+                recompose_composition_value_v1(&composition_chunks, x, parameters, layout)?;
+            let expected = evaluator.evaluate_opened_row_v1(
+                index,
+                lane,
+                &opened_groups,
+                &composition_chunks,
+            )?;
+            if composition != expected.composition {
+                return Err(AggregateStarkErrorV1::ConstraintOpening);
             }
-            let mut fri_base = deep_ali_mixed_opening_v1(
+            let fri_base = deep_ali_mixed_opening_v1(
                 (query_point, deep_point),
                 layout,
                 &opened_groups,
@@ -7100,30 +4907,6 @@ fn verify_deep_query_bindings_v1(
                 &deep_compositions[lane],
                 &deep_mixes[lane],
             )?;
-            for extra in supplemental {
-                let value = opened_groups
-                    .get(extra.group)
-                    .and_then(|group| match extra.column {
-                        AggregateSupplementalColumnV1::Base(column) => {
-                            group.base_current.get(column)
-                        }
-                        AggregateSupplementalColumnV1::Auxiliary(column) => {
-                            group.aux_current.get(column)
-                        }
-                    })
-                    .copied()
-                    .ok_or(AggregateStarkErrorV1::DeepOpening)?;
-                let inverse = query_point
-                    .sub(extra.point)
-                    .inv()
-                    .ok_or(AggregateStarkErrorV1::DeepOpening)?;
-                fri_base = fri_base.add(
-                    extra
-                        .mix
-                        .mul(E::from_base(value).sub(extra.value))
-                        .mul(inverse),
-                );
-            }
             let fri_mask = E::canonical(query.fri_mask_values[lane])
                 .ok_or(AggregateStarkErrorV1::NonCanonicalField)?;
             verify_fri_query_v1(
@@ -7139,12 +4922,6 @@ fn verify_deep_query_bindings_v1(
     }
     Ok(())
 }
-#[cfg(test)]
-#[path = "aggregate_stark/reduced_trace_tests.rs"]
-mod reduced_trace_tests;
-#[cfg(test)]
-#[path = "aggregate_stark/retained_polynomial_tests.rs"]
-mod retained_polynomial_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7647,11 +5424,6 @@ mod tests {
             &public,
         )
         .expect("transcript")
-    }
-    fn mutate_digest_v1(digest: PrivacyOuterDigestV1) -> PrivacyOuterDigestV1 {
-        let mut words = digest.to_bytes();
-        words[0] ^= 1;
-        PrivacyOuterDigestV1::from_bytes(words)
     }
     #[test]
     fn borrowed_domains_preserve_refusal_order_and_exact_transcript_framing() {
@@ -8268,13 +6040,29 @@ mod tests {
                 .unwrap();
         assert_eq!(tree.root(), expected.root());
         let indices = [0, 3, 7];
-        let streamed =
-            streaming_fri_commitment_v1(&DOMAINS, mode, 3, 5, &values, &indices).unwrap();
-        assert_eq!(streamed.root, tree.root());
-        assert_eq!(
-            streamed.frontier,
-            canonical_multiproof_frontier_v1(&tree, 8, &indices).unwrap()
-        );
+        verify_canonical_multiproof_v1(
+            DOMAINS.digest_context,
+            DOMAINS.fri_node,
+            &tree.root(),
+            8,
+            &indices
+                .map(|index| {
+                    let leaf = fri_pair_leaf_hash_v1(
+                        &DOMAINS,
+                        3,
+                        5,
+                        index,
+                        values[index],
+                        values[index + 8],
+                    )
+                    .unwrap();
+                    (index, leaf)
+                })
+                .into_iter()
+                .collect(),
+            &canonical_multiproof_frontier_v1(&tree, 8, &indices).unwrap(),
+        )
+        .unwrap();
         let opening = fri_pair_leaf_hash_v1(&DOMAINS, 3, 5, 0, values[0], values[8]).unwrap();
         for altered in [
             fri_pair_leaf_hash_v1(&DOMAINS, 3, 5, 0, values[0].add(E::ONE), values[8]),
@@ -8291,19 +6079,12 @@ mod tests {
                 fri_tree_v1(&DOMAINS, mode, 0, 0, &values[..size]).err(),
                 Some(AggregateStarkErrorV1::InvalidLayout)
             );
-            assert!(
-                streaming_fri_commitment_v1(&DOMAINS, mode, 0, 0, &values[..size], &[]).is_err()
-            );
         }
         assert!(fri_pair_leaf_hash_v1(&DOMAINS, usize::MAX, 0, 0, E::ZERO, E::ZERO).is_err());
         assert!(fri_pair_leaf_hash_v1(&DOMAINS, 0, usize::MAX, 0, E::ZERO, E::ZERO).is_err());
         let singleton = fri_tree_v1(&DOMAINS, mode, 0, 0, &values[..2]).unwrap();
         let leaf = fri_pair_leaf_hash_v1(&DOMAINS, 0, 0, 0, values[0], values[1]).unwrap();
         assert_eq!(singleton.root(), leaf);
-        let streamed =
-            streaming_fri_commitment_v1(&DOMAINS, mode, 0, 0, &values[..2], &[0]).unwrap();
-        assert_eq!(streamed.root, leaf);
-        assert!(streamed.frontier.is_empty());
         verify_canonical_multiproof_v1(
             DOMAINS.digest_context,
             DOMAINS.fri_node,
@@ -8536,703 +6317,7 @@ mod tests {
             })
         }
     }
-    #[test]
-    fn streaming_merkle_matches_materialized_tree_and_canonical_frontier() {
-        let leaves = (0_u64..64)
-            .map(|index| {
-                privacy_outer_digest_frame_v1(
-                    DOMAINS.digest_context,
-                    b"aggregate-streaming-leaf",
-                    b"test-leaf",
-                    0,
-                    index,
-                    0,
-                    &[&index.to_be_bytes()],
-                )
-                .expect("leaf")
-            })
-            .collect::<Vec<_>>();
-        let tree = PrivacyOuterMerkleTreeV1::from_leaves(
-            leaves.clone(),
-            DOMAINS.digest_context,
-            b"aggregate-streaming-node",
-        )
-        .expect("tree");
-        for indices in [
-            Vec::new(),
-            vec![0],
-            vec![63],
-            vec![0, 1],
-            vec![1, 2, 7, 19, 32, 62],
-            (0..64).step_by(3).collect::<Vec<_>>(),
-            (0..64).collect::<Vec<_>>(),
-        ] {
-            let streamed = streaming_merkle_commitment_v1(
-                DOMAINS.digest_context,
-                b"aggregate-streaming-node",
-                leaves.len(),
-                &indices,
-                leaves.iter().copied().map(Ok),
-            )
-            .expect("streamed commitment");
-            assert_eq!(streamed.root, tree.root());
-            if indices.is_empty() {
-                assert!(streamed.frontier.is_empty());
-                continue;
-            }
-            assert_eq!(
-                streamed.frontier,
-                canonical_multiproof_frontier_v1(&tree, leaves.len(), &indices)
-                    .expect("materialized frontier")
-            );
-            let opened = indices
-                .iter()
-                .copied()
-                .map(|index| (index, leaves[index]))
-                .collect::<BTreeMap<_, _>>();
-            verify_canonical_multiproof_v1(
-                DOMAINS.digest_context,
-                b"aggregate-streaming-node",
-                &streamed.root,
-                leaves.len(),
-                &opened,
-                &streamed.frontier,
-            )
-            .expect("streaming frontier verifies");
-        }
-    }
-    #[test]
-    fn streaming_merkle_rejects_noncanonical_or_inexact_streams() {
-        let leaves = (0_u64..8)
-            .map(|index| {
-                privacy_outer_digest_frame_v1(
-                    DOMAINS.digest_context,
-                    b"aggregate-streaming-hostile-leaf",
-                    b"test-leaf",
-                    0,
-                    index,
-                    0,
-                    &[&index.to_be_bytes()],
-                )
-                .expect("leaf")
-            })
-            .collect::<Vec<_>>();
-        for indices in [vec![1, 1], vec![2, 1], vec![8]] {
-            assert!(
-                StreamingMerkleAccumulatorV1::new(
-                    DOMAINS.digest_context,
-                    b"aggregate-streaming-hostile-node",
-                    leaves.len(),
-                    &indices,
-                )
-                .is_err()
-            );
-        }
-        assert!(
-            StreamingMerkleAccumulatorV1::new(DOMAINS.digest_context, b"", leaves.len(), &[],)
-                .is_err()
-        );
-        assert!(
-            StreamingMerkleAccumulatorV1::new(
-                DOMAINS.digest_context,
-                b"aggregate-streaming-hostile-node",
-                leaves.len() - 1,
-                &[],
-            )
-            .is_err()
-        );
-        let missing = streaming_merkle_commitment_v1(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-hostile-node",
-            leaves.len(),
-            &[1],
-            leaves[..leaves.len() - 1].iter().copied().map(Ok),
-        );
-        assert_eq!(missing, Err(AggregateStarkErrorV1::InvalidProofShape));
-        let trailing = streaming_merkle_commitment_v1(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-hostile-node",
-            leaves.len(),
-            &[1],
-            leaves
-                .iter()
-                .copied()
-                .chain(core::iter::once(leaves[0]))
-                .map(Ok),
-        );
-        assert_eq!(trailing, Err(AggregateStarkErrorV1::InvalidProofShape));
-    }
-    #[test]
-    fn column_streamed_vector_rows_match_exact_leaf_framing_and_openings() {
-        let rows = 64;
-        let columns = (0_u64..7)
-            .map(|column| {
-                (0_u64..u64::try_from(rows).expect("rows"))
-                    .map(|row| F::reduce(u128::from(column + 3) * u128::from(row + 11)))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let indices = vec![0, 1, 7, 31, 63];
-        let tree = row_tree_v1(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-row-leaf",
-            b"aggregate-streaming-row-node",
-            2,
-            &columns,
-            rows,
-        )
-        .expect("materialized row tree");
-        let mut streamed = StreamingRowCommitmentV1::new(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-row-leaf",
-            b"aggregate-streaming-row-node",
-            2,
-            rows,
-            columns.len(),
-            &indices,
-        )
-        .expect("streaming row builder");
-        for column in &columns {
-            streamed.absorb_column(column).expect("column");
-        }
-        let result = streamed.finish().expect("streaming rows");
-        assert_eq!(result.commitment.root, tree.root());
-        assert_eq!(
-            result.commitment.frontier,
-            canonical_multiproof_frontier_v1(&tree, rows, &indices).expect("materialized frontier")
-        );
-        for index in indices {
-            let expected = columns
-                .iter()
-                .map(|column| column[index])
-                .collect::<Vec<_>>();
-            assert_eq!(result.opened_rows.get(&index), Some(&expected));
-            assert_eq!(
-                row_leaf_hash_v1(
-                    DOMAINS.digest_context,
-                    b"aggregate-streaming-row-leaf",
-                    2,
-                    index,
-                    result.opened_rows.get(&index).expect("opened row"),
-                )
-                .expect("leaf"),
-                row_leaf_hash_v1(
-                    DOMAINS.digest_context,
-                    b"aggregate-streaming-row-leaf",
-                    2,
-                    index,
-                    &expected,
-                )
-                .expect("reference leaf")
-            );
-        }
-    }
-    #[test]
-    fn batched_streamed_rows_preserve_scalar_frames_frontiers_and_worker_parity() {
-        let rows = 2048;
-        let indices = [0, 1, 1023, 1024, 2047];
-        for width in [1, 8, 11, 17] {
-            let columns = (0..width)
-                .map(|column| {
-                    (0..rows)
-                        .map(|row| match (row + column) % 3 {
-                            0 => F::ZERO,
-                            1 => F(
-                                crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1
-                                    - 1,
-                            ),
-                            _ => F((row * 31 + column * 17) as u64),
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            // Independent full-row framing does not use the incremental stream.
-            let expected = row_tree_v1(
-                DOMAINS.digest_context,
-                DOMAINS.base_leaf,
-                DOMAINS.base_node,
-                65_535,
-                &columns,
-                rows,
-            )
-            .unwrap();
-            let frontier = canonical_multiproof_frontier_v1(&expected, rows, &indices).unwrap();
-            for threads in [1, 4] {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap()
-                    .install(|| {
-                        for batch_width in [1, MASKED_TRACE_LDE_COLUMN_BATCH_V1] {
-                            let mut actual = StreamingRowCommitmentV1::new(
-                                DOMAINS.digest_context,
-                                DOMAINS.base_leaf,
-                                DOMAINS.base_node,
-                                65_535,
-                                rows,
-                                width,
-                                &indices,
-                            )
-                            .unwrap();
-                            for batch in columns.chunks(batch_width) {
-                                actual.absorb_columns_v1(batch).unwrap();
-                            }
-                            let actual = actual.finish().unwrap();
-                            assert_eq!(actual.commitment.root, expected.root());
-                            assert_eq!(actual.commitment.frontier, frontier);
-                            for index in indices {
-                                assert_eq!(
-                                    actual.opened_rows[&index],
-                                    columns
-                                        .iter()
-                                        .map(|column| column[index])
-                                        .collect::<Vec<_>>()
-                                );
-                            }
-                        }
-                    });
-            }
-        }
-    }
 
-    #[test]
-    fn batched_streamed_rows_validate_all_columns_before_changing_state() {
-        let rows = 8;
-        let columns = vec![vec![F(3); rows], vec![F(7); rows]];
-        let mut actual = StreamingRowCommitmentV1::new(
-            DOMAINS.digest_context,
-            DOMAINS.base_leaf,
-            DOMAINS.base_node,
-            0,
-            rows,
-            2,
-            &[1],
-        )
-        .unwrap();
-        assert_eq!(
-            actual.absorb_columns_v1::<Vec<F>>(&[]),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        let too_many = vec![vec![F::ZERO; rows]; MASKED_TRACE_LDE_COLUMN_BATCH_V1 + 1];
-        assert_eq!(
-            actual.absorb_columns_v1(&too_many),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        let wrong_rows = vec![columns[0].clone(), vec![F(11); rows - 1]];
-        assert_eq!(
-            actual.absorb_columns_v1(&wrong_rows),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        let mut invalid = columns.clone();
-        invalid[1][rows - 1] = F(crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1);
-        assert_eq!(
-            actual.absorb_columns_v1(&invalid),
-            Err(AggregateStarkErrorV1::NonCanonicalField)
-        );
-        assert_eq!(actual.received_columns, 0);
-        assert!(!actual.failed);
-        assert!(actual.opened_rows[&1].is_empty());
-        actual.absorb_columns_v1(&columns).unwrap();
-        assert_eq!(
-            actual.absorb_columns_v1(&columns[..1]),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        let expected = row_tree_v1(
-            DOMAINS.digest_context,
-            DOMAINS.base_leaf,
-            DOMAINS.base_node,
-            0,
-            &columns,
-            rows,
-        )
-        .unwrap();
-        assert_eq!(actual.finish().unwrap().commitment.root, expected.root());
-    }
-
-    #[test]
-    fn batched_streamed_rows_poison_on_partial_hash_failure() {
-        for threads in [1, 4] {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap()
-                .install(|| {
-                    let mut actual = StreamingRowCommitmentV1::new(
-                        DOMAINS.digest_context,
-                        DOMAINS.aux_leaf,
-                        DOMAINS.aux_node,
-                        0,
-                        2048,
-                        2,
-                        &[0, 2047],
-                    )
-                    .unwrap();
-                    // Internal corruption models an unexpected late hasher error.
-                    // The public preflight succeeds; other row chunks may finish.
-                    actual.digest_streams.corrupt_remaining_v1(1025, 8);
-                    let columns = [vec![F(3); 2048], vec![F(5); 2048]];
-                    assert!(actual.absorb_columns_v1(&columns).is_err());
-                    assert!(actual.failed);
-                    assert_eq!(actual.received_columns, 0);
-                    assert!(actual.opened_rows.values().all(Vec::is_empty));
-                    assert_eq!(
-                        actual.absorb_columns_v1(&columns),
-                        Err(AggregateStarkErrorV1::InvalidLayout)
-                    );
-                    assert_eq!(actual.finish(), Err(AggregateStarkErrorV1::InvalidLayout));
-                });
-        }
-    }
-
-    #[test]
-    fn column_streamed_vector_rows_reject_shape_and_order_abuse() {
-        assert!(
-            StreamingRowCommitmentV1::new(
-                DOMAINS.digest_context,
-                b"aggregate-streaming-row-leaf",
-                b"aggregate-streaming-row-node",
-                0,
-                8,
-                2,
-                &[2, 1],
-            )
-            .is_err()
-        );
-        let mut incomplete = StreamingRowCommitmentV1::new(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-row-leaf",
-            b"aggregate-streaming-row-node",
-            0,
-            8,
-            2,
-            &[1],
-        )
-        .expect("builder");
-        assert_eq!(
-            incomplete.absorb_column(&[F::ZERO; 7]),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        incomplete
-            .absorb_column(&[F::ZERO; 8])
-            .expect("first column");
-        assert_eq!(
-            incomplete.finish(),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        let mut overfull = StreamingRowCommitmentV1::new(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-row-leaf",
-            b"aggregate-streaming-row-node",
-            0,
-            8,
-            1,
-            &[],
-        )
-        .expect("builder");
-        overfull.absorb_column(&[F::ZERO; 8]).expect("sole column");
-        assert_eq!(
-            overfull.absorb_column(&[F::ZERO; 8]),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-    }
-    #[test]
-    fn replayable_masked_column_commitment_matches_materialized_lde() {
-        let native_columns = (0_u64..5)
-            .map(|column| {
-                (0_u64..8)
-                    .map(|row| F::reduce(u128::from(column + 7) * u128::from(row + 13)))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let mut rng = ChaCha12Rng::from_seed([0x42; 32]);
-        let (root_only, masks) = commit_masked_trace_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-masked-leaf",
-            b"aggregate-streaming-masked-node",
-            MaskedTraceShapeV1 {
-                group: 3,
-                native_trace_log2: 3,
-                lde_log2: 6,
-                width: native_columns.len(),
-                mask_degree: 7,
-            },
-            &[],
-            &mut rng,
-            |column| Ok(native_columns[column].clone()),
-        )
-        .expect("initial masked commitment");
-        let indices = [0, 1, 7, 31, 63];
-        let replay = replay_masked_trace_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-masked-leaf",
-            b"aggregate-streaming-masked-node",
-            3,
-            &masks,
-            &indices,
-            |column| Ok(native_columns[column].clone()),
-        )
-        .expect("masked replay");
-        assert_eq!(replay.commitment.root, root_only.commitment.root);
-        let materialized = native_columns
-            .iter()
-            .zip(&masks.masks)
-            .map(|(column, mask)| {
-                masked_trace_lde_column_with_mask_v1(column, 3, 6, mask.coefficients())
-                    .expect("materialized masked LDE")
-            })
-            .collect::<Vec<_>>();
-        let tree = row_tree_v1(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-masked-leaf",
-            b"aggregate-streaming-masked-node",
-            3,
-            &materialized,
-            64,
-        )
-        .expect("materialized tree");
-        assert_eq!(replay.commitment.root, tree.root());
-        assert_eq!(
-            replay.commitment.frontier,
-            canonical_multiproof_frontier_v1(&tree, 64, &indices).expect("materialized frontier")
-        );
-        for index in indices {
-            assert_eq!(
-                replay.opened_rows.get(&index),
-                Some(
-                    &materialized
-                        .iter()
-                        .map(|column| column[index])
-                        .collect::<Vec<_>>()
-                )
-            );
-        }
-    }
-    #[test]
-    fn replayable_masked_column_commitment_rejects_shape_substitution() {
-        let columns = [vec![F::ZERO; 8], vec![F::ONE; 8]];
-        let mut rng = ChaCha12Rng::from_seed([0x24; 32]);
-        assert!(
-            commit_masked_trace_columns_v1(
-                DOMAINS.digest_context,
-                b"aggregate-streaming-masked-leaf",
-                b"aggregate-streaming-masked-node",
-                MaskedTraceShapeV1 {
-                    group: 0,
-                    native_trace_log2: 3,
-                    lde_log2: 6,
-                    width: columns.len(),
-                    mask_degree: 7
-                },
-                &[],
-                &mut rng,
-                |column| Ok(columns[column][..7].to_vec()),
-            )
-            .is_err()
-        );
-        let (_, masks) = commit_masked_trace_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-streaming-masked-leaf",
-            b"aggregate-streaming-masked-node",
-            MaskedTraceShapeV1 {
-                group: 0,
-                native_trace_log2: 3,
-                lde_log2: 6,
-                width: columns.len(),
-                mask_degree: 7,
-            },
-            &[],
-            &mut rng,
-            |column| Ok(columns[column].clone()),
-        )
-        .expect("commitment");
-        assert_eq!(
-            replay_masked_trace_columns_v1(
-                DOMAINS.digest_context,
-                b"aggregate-streaming-masked-leaf",
-                b"aggregate-streaming-masked-node",
-                0,
-                &masks,
-                &[2, 1],
-                |column| Ok(columns[column].clone()),
-            ),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        assert!(
-            replay_masked_trace_columns_v1(
-                DOMAINS.digest_context,
-                b"aggregate-streaming-masked-leaf",
-                b"aggregate-streaming-masked-node",
-                0,
-                &masks,
-                &[1],
-                |_column| Ok(vec![F::ZERO; 7]),
-            )
-            .is_err()
-        );
-    }
-    #[test]
-    fn retained_masked_polynomials_are_exact_commitment_coset_and_deep_replays() {
-        let native_columns = (0_u64..3)
-            .map(|column| {
-                (0_u64..8)
-                    .map(|row| F::reduce(u128::from(column + 11) * u128::from(row + 17) + 5))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let commitment_indices = [1, 9, 31];
-        let mut replayable_rng = ChaCha12Rng::from_seed([0xD1; 32]);
-        let (replayable_commitment, masks) = commit_masked_trace_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-retained-polynomial-leaf",
-            b"aggregate-retained-polynomial-node",
-            MaskedTraceShapeV1 {
-                group: 2,
-                native_trace_log2: 3,
-                lde_log2: 6,
-                width: native_columns.len(),
-                mask_degree: 3,
-            },
-            &commitment_indices,
-            &mut replayable_rng,
-            |column| Ok(native_columns[column].clone()),
-        )
-        .expect("replayable-mask commitment");
-        let mut retained_rng = ChaCha12Rng::from_seed([0xD1; 32]);
-        let (retained_commitment, polynomials) = commit_masked_trace_polynomial_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-retained-polynomial-leaf",
-            b"aggregate-retained-polynomial-node",
-            MaskedTraceShapeV1 {
-                group: 2,
-                native_trace_log2: 3,
-                lde_log2: 6,
-                width: native_columns.len(),
-                mask_degree: 3,
-            },
-            &commitment_indices,
-            &mut retained_rng,
-            |column| Ok(native_columns[column].clone()),
-        )
-        .expect("retained-polynomial commitment");
-        assert_eq!(retained_commitment, replayable_commitment);
-        assert_eq!(polynomials.width(), native_columns.len());
-        assert_eq!(polynomials.native_trace_log2(), 3);
-        assert_eq!(polynomials.commitment_lde_log2(), 6);
-        for (column, mask) in masks.masks.iter().enumerate() {
-            let expected = masked_trace_coefficients_with_mask_v1(
-                &native_columns[column],
-                3,
-                mask.coefficients(),
-            )
-            .expect("reference coefficients");
-            assert_eq!(
-                polynomials
-                    .column_coefficients_v1(column)
-                    .expect("retained coefficients"),
-                expected
-            );
-        }
-        let replay_indices = [0, 7, 17, 63];
-        let replayable = replay_masked_trace_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-retained-polynomial-leaf",
-            b"aggregate-retained-polynomial-node",
-            2,
-            &masks,
-            &replay_indices,
-            |column| Ok(native_columns[column].clone()),
-        )
-        .expect("mask replay");
-        let retained = replay_masked_trace_polynomial_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-retained-polynomial-leaf",
-            b"aggregate-retained-polynomial-node",
-            2,
-            &polynomials,
-            &replay_indices,
-        )
-        .expect("coefficient replay");
-        assert_eq!(retained, replayable);
-        assert_eq!(
-            replay_masked_trace_polynomial_columns_v1(
-                DOMAINS.digest_context,
-                b"aggregate-retained-polynomial-leaf",
-                b"aggregate-retained-polynomial-node",
-                2,
-                &polynomials,
-                &[2, 1],
-            ),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        let reduced_coset = polynomials
-            .evaluate_columns_on_coset_v1(4)
-            .expect("reduced quotient coset");
-        for (column, mask) in masks.masks.iter().enumerate() {
-            let expected = masked_trace_lde_column_with_mask_v1(
-                &native_columns[column],
-                3,
-                4,
-                mask.coefficients(),
-            )
-            .expect("reference reduced coset");
-            assert_eq!(&*reduced_coset[column], &expected);
-        }
-        let point = E::canonical([7, 1, 2, 3]).expect("canonical extension point");
-        let replayable_deep = evaluate_masked_native_columns_at_deep_v1(&masks, point, |column| {
-            Ok(native_columns[column].clone())
-        })
-        .expect("mask DEEP values");
-        let retained_deep =
-            evaluate_masked_trace_polynomial_columns_at_deep_v1(&polynomials, point)
-                .expect("retained DEEP values");
-        assert_eq!(retained_deep, replayable_deep);
-        assert_eq!(
-            evaluate_masked_trace_polynomial_columns_at_deep_v1(&polynomials, E::ONE),
-            Err(AggregateStarkErrorV1::DeepOpening)
-        );
-    }
-    #[test]
-    fn retained_polynomial_shape_and_secret_zeroizers_reject_mutation() {
-        let columns = [vec![F::ONE; 8], vec![F(2); 8]];
-        let mut rng = ChaCha12Rng::from_seed([0xD4; 32]);
-        let (_, mut polynomials) = commit_masked_trace_polynomial_columns_v1(
-            DOMAINS.digest_context,
-            b"aggregate-retained-mutation-leaf",
-            b"aggregate-retained-mutation-node",
-            MaskedTraceShapeV1 {
-                group: 0,
-                native_trace_log2: 3,
-                lde_log2: 6,
-                width: columns.len(),
-                mask_degree: 3,
-            },
-            &[],
-            &mut rng,
-            |column| Ok(columns[column].clone()),
-        )
-        .expect("retained polynomial set");
-        polynomials.columns[1].0.pop();
-        assert_eq!(
-            replay_masked_trace_polynomial_columns_v1(
-                DOMAINS.digest_context,
-                b"aggregate-retained-mutation-leaf",
-                b"aggregate-retained-mutation-node",
-                0,
-                &polynomials,
-                &[],
-            ),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        );
-        let mut base_values = vec![F(9), F(17), F(33)];
-        zeroize_field_column_v1(&mut base_values);
-        assert!(base_values.iter().all(|value| *value == F::ZERO));
-        let mut extension_values = vec![
-            E::canonical([1, 2, 3, 4]).expect("extension"),
-            E::canonical([5, 6, 7, 8]).expect("extension"),
-        ];
-        zeroize_extension_field_column_v1(&mut extension_values);
-        assert!(extension_values.iter().all(|value| *value == E::ZERO));
-    }
     #[test]
     fn trace_vanishing_period_matches_every_scalar_coset_inverse() {
         for (trace_log2, coset_log2) in [(0, 1), (3, 5), (8, 11), (14, 17)] {
@@ -9568,8 +6653,8 @@ mod tests {
     fn secret_material_wipe_routines_cover_owned_columns_and_layers() {
         fn assert_clone<T: Clone>() {}
 
-        let mut base = ZeroizingFieldColumnV1(vec![F::ONE; 4]);
-        base.zeroize_v1();
+        let mut base = vec![F::ONE; 4];
+        zeroize_field_column_v1(&mut base);
         assert!(base.iter().all(|value| *value == F::ZERO));
         let mut extension = ZeroizingExtensionFieldColumnV1(vec![E::ONE; 4]);
         extension.zeroize_v1();
@@ -9584,117 +6669,7 @@ mod tests {
         assert_clone::<AggregateFriLaneMaterialV1>();
     }
     #[test]
-    fn streaming_composition_and_fri_match_materialized_commitments_and_openings() {
-        for commitment_layout in [
-            AggregateFriCommitmentLayoutV1::Scalar,
-            AggregateFriCommitmentLayoutV1::Paired,
-        ] {
-            let parameters = AggregateStarkParametersV1 {
-                fri_commitment_layout: commitment_layout,
-                ..PARAMETERS
-            };
-            let layout = layout();
-            let rows = layout.common_lde_size();
-            let root =
-                goldilocks_primitive_root_v1(layout.common_lde_log2).expect("common-domain root");
-            let mut point = F(GOLDILOCKS_GENERATOR_V1);
-            let values = (0..rows)
-                .map(|_| {
-                    let value = F(5).add(F(3).mul(point)).add(F(2).mul(point.mul(point)));
-                    point = point.mul(root);
-                    E::from_base(value)
-                })
-                .collect::<Vec<_>>();
-            let indices = (0..parameters.query_count)
-                .map(|index| index * 3 + 1)
-                .collect::<Vec<_>>();
-            let composition_chunks = vec![values.clone()];
-            let composition_tree =
-                composition_tree_v1(&DOMAINS, 0, &composition_chunks).expect("composition tree");
-            let streamed_composition =
-                streaming_composition_commitment_v1(&DOMAINS, 0, &composition_chunks, &indices)
-                    .expect("streaming composition");
-            assert_eq!(streamed_composition.root, composition_tree.root());
-            assert_eq!(
-                streamed_composition.frontier,
-                canonical_multiproof_frontier_v1(&composition_tree, rows, &indices)
-                    .expect("composition frontier")
-            );
-            let mut materialized_transcript = transcript();
-            let materialized = build_fri_lane_v1(
-                parameters,
-                &DOMAINS,
-                &layout,
-                0,
-                values.clone(),
-                &mut materialized_transcript,
-            )
-            .expect("materialized FRI");
-            let mut streaming_transcript = transcript();
-            let streamed = build_streaming_fri_lane_v1(
-                parameters,
-                &DOMAINS,
-                &layout,
-                0,
-                values.clone(),
-                &mut streaming_transcript,
-            )
-            .expect("streaming FRI");
-            assert_eq!(streamed.roots, materialized.roots);
-            assert_eq!(streamed.terminal_values, materialized.terminal_values);
-            assert_eq!(
-                streaming_transcript.state(),
-                materialized_transcript.state()
-            );
-            let openings = open_streaming_fri_lane_v1(
-                parameters, &DOMAINS, &layout, 0, values, &streamed, &indices,
-            )
-            .expect("streaming FRI openings");
-            let rounds = layout.fri_rounds(parameters).expect("FRI rounds");
-            let mut layer_indices = indices.clone();
-            for round in 0..rounds {
-                let half = materialized.layers[round].len() / 2;
-                let opening_indices = layer_indices
-                    .iter()
-                    .flat_map(|index| {
-                        let low = *index % half;
-                        match commitment_layout {
-                            AggregateFriCommitmentLayoutV1::Scalar => vec![low, low + half],
-                            AggregateFriCommitmentLayoutV1::Paired => vec![low],
-                        }
-                    })
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    openings.round_frontiers[round],
-                    canonical_multiproof_frontier_v1(
-                        &materialized.trees[round],
-                        commitment_layout
-                            .leaf_count(materialized.layers[round].len())
-                            .unwrap(),
-                        &opening_indices,
-                    )
-                    .expect("materialized FRI frontier")
-                );
-                for (position, index) in layer_indices.iter_mut().enumerate() {
-                    let low = *index % half;
-                    assert_eq!(
-                        openings.queries[position].rounds[round],
-                        AggregateFriRoundOpeningV1 {
-                            low: materialized.layers[round][low].coefficients().map(F::value),
-                            high: materialized.layers[round][low + half]
-                                .coefficients()
-                                .map(F::value),
-                        }
-                    );
-                    *index = low;
-                }
-            }
-        }
-    }
-    #[test]
-    fn zk_x509_fri_terminal_cosets_keep_the_exact_degree_cutoff() {
+    fn fri_terminal_cosets_keep_the_exact_degree_cutoff() {
         // Direct evaluation on both physical terminal cosets. Avoid the prover
         // FFT and fold helpers. The last allowed input monomial is odd at
         // every fold, while the first forbidden one is even at each fold.
@@ -9779,7 +6754,7 @@ mod tests {
     }
 
     #[test]
-    fn zk_x509_weighted_paths_count_original_indices_at_both_terminal_depths() {
+    fn weighted_fri_paths_count_original_indices_at_both_terminal_depths() {
         // Exercise the query relation alone. All descendants of the chosen
         // terminal coordinate form one coset, so the two full-depth paths
         // can be checked exhaustively without building unrelated subtrees.
@@ -9871,97 +6846,6 @@ mod tests {
             }
             assert!(accepted > 0 && accepted < count);
             assert_eq!(weights, [accepted]);
-        }
-    }
-
-    #[test]
-    fn streaming_fri_replay_rejects_material_and_query_substitution() {
-        let layout = layout();
-        let root =
-            goldilocks_primitive_root_v1(layout.common_lde_log2).expect("common-domain root");
-        let mut point = F(GOLDILOCKS_GENERATOR_V1);
-        let values = (0..layout.common_lde_size())
-            .map(|_| {
-                let value = F(5).add(F(3).mul(point)).add(F(2).mul(point.mul(point)));
-                point = point.mul(root);
-                E::from_base(value)
-            })
-            .collect::<Vec<_>>();
-        let mut prover_transcript = transcript();
-        let material = build_streaming_fri_lane_v1(
-            PARAMETERS,
-            &DOMAINS,
-            &layout,
-            0,
-            values.clone(),
-            &mut prover_transcript,
-        )
-        .expect("streaming FRI");
-        let indices = (0..PARAMETERS.query_count)
-            .map(|index| index * 3 + 1)
-            .collect::<Vec<_>>();
-        let mut changed = material.clone();
-        changed.roots[0] = mutate_digest_v1(changed.roots[0]);
-        assert!(
-            open_streaming_fri_lane_v1(
-                PARAMETERS,
-                &DOMAINS,
-                &layout,
-                0,
-                values.clone(),
-                &changed,
-                &indices,
-            )
-            .is_err()
-        );
-        changed = material.clone();
-        changed.betas[0] = changed.betas[0].add(E::ONE);
-        assert!(
-            open_streaming_fri_lane_v1(
-                PARAMETERS,
-                &DOMAINS,
-                &layout,
-                0,
-                values.clone(),
-                &changed,
-                &indices,
-            )
-            .is_err()
-        );
-        changed = material.clone();
-        changed.terminal_values[0] = E::ONE;
-        assert!(
-            open_streaming_fri_lane_v1(
-                PARAMETERS,
-                &DOMAINS,
-                &layout,
-                0,
-                values.clone(),
-                &changed,
-                &indices,
-            )
-            .is_err()
-        );
-        let mut missing = indices.clone();
-        missing.pop();
-        let mut duplicate = indices.clone();
-        let first = duplicate[0];
-        *duplicate.last_mut().expect("nonempty query fixture") = first;
-        let mut out_of_range = indices.clone();
-        *out_of_range.last_mut().expect("nonempty query fixture") = layout.common_lde_size();
-        for hostile in [missing, duplicate, out_of_range] {
-            assert!(
-                open_streaming_fri_lane_v1(
-                    PARAMETERS,
-                    &DOMAINS,
-                    &layout,
-                    0,
-                    values.clone(),
-                    &material,
-                    &hostile,
-                )
-                .is_err()
-            );
         }
     }
 
@@ -10969,10 +7853,6 @@ mod tests {
             domains.validate(),
             Err(AggregateStarkErrorV1::InvalidLayout)
         );
-        assert!(matches!(
-            StreamingMerkleAccumulatorV1::new(DOMAINS.digest_context, oversized_domain, 2, &[0],),
-            Err(AggregateStarkErrorV1::InvalidLayout)
-        ));
         assert_eq!(
             verify_canonical_multiproof_v1(
                 DOMAINS.digest_context,
@@ -11005,10 +7885,6 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "aggregate_stark_compact_ca_geometry_tests.rs"]
-mod compact_ca_geometry_tests;
 
 #[cfg(test)]
 pub(super) fn model_composition_leaf(

@@ -120,6 +120,35 @@ fn cli_json_preflight_rejects_sequence_limit_plus_one() {
         .expect_err("the typed decoder must not receive an oversized sequence");
     assert!(error.to_string().contains("admit JSON input"));
 }
+/// Parliament sends its runtime change set as one instruction of this size.
+#[test]
+fn cli_json_accepts_one_instruction_with_a_long_payload() {
+    for length in [
+        MAX_CLI_JSON_SEQUENCE_ELEMENTS_V1 + 1,
+        450_794,
+        2 * 1024 * 1024,
+    ] {
+        let instructions = vec![InstructionBox::from(Log::new(
+            Level::INFO,
+            "a".repeat(length),
+        ))];
+        let input = norito::json::to_json(&instructions).expect("render instructions");
+        let parsed = parse_json::<Vec<InstructionBox>>(&input).expect("a long payload is no list");
+        assert!(parsed == instructions, "{length} bytes change on the way");
+    }
+}
+#[test]
+fn cli_json_rejects_an_instruction_above_the_field_limit() {
+    let instructions = vec![InstructionBox::from(Log::new(
+        Level::INFO,
+        "a".repeat(MAX_CLI_JSON_FIELD_BYTES_V1 + 1),
+    ))];
+    let input = norito::json::to_json(&instructions).expect("render instructions");
+    assert!(input.len() < MAX_CLI_STDIN_BYTES_V1);
+    let error = parse_json::<Vec<InstructionBox>>(&input)
+        .expect_err("one instruction must stay below the field limit");
+    assert!(error.to_string().contains("admit JSON input"), "{error}");
+}
 #[test]
 fn parse_register_account_id_accepts_canonical_i105_literal() {
     let literal = sample_canonical_i105_literal(23);
@@ -1466,6 +1495,68 @@ fn printjsoncontext_writes_data_lines_to_stdout_in_json_mode() {
     assert_eq!(stdout, "input,status\n");
 }
 #[test]
+fn taira_race_commands_are_offline_and_refuse_an_incomplete_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = tmp.path().join("draft");
+    let mut args = vec![
+        "iroha".to_owned(),
+        "taira".to_owned(),
+        "race-plan".to_owned(),
+        "--kernel-height".to_owned(),
+        "2400".to_owned(),
+        "--cutover-height".to_owned(),
+        "2520".to_owned(),
+        "--kernel-qualification".to_owned(),
+        "11".repeat(32),
+        "--cutover-qualification".to_owned(),
+        "22".repeat(32),
+        "--output".to_owned(),
+        output.to_str().unwrap().to_owned(),
+    ];
+    let parsed = Args::try_parse_from(&args).unwrap();
+    let Command::Taira(crate::taira::Command::RacePlan(plan)) = parsed.command else {
+        panic!("expected taira race-plan");
+    };
+    assert!(plan.create_taira().is_err());
+    assert!(!output.exists());
+    args.extend(["--taira-foundation", "--pq-beacon"].map(str::to_owned));
+    assert!(Args::try_parse_from(&args).is_err());
+    args.extend(
+        [
+            "--stock-heights",
+            "2640",
+            "2760",
+            "2880",
+            "--stock-qualifications",
+        ]
+        .map(str::to_owned),
+    );
+    args.extend(["33", "44", "55"].map(|s| s.repeat(32)));
+    assert!(Args::try_parse_from(&args).is_err());
+    args.extend(["--stock-retire-height", "3000"].map(str::to_owned));
+    assert!(Args::try_parse_from(&args).is_err());
+    args.push("--stock-retire-qualification".to_owned());
+    args.push("66".repeat(32));
+    let parsed = Args::try_parse_from(&args).unwrap();
+    reject_irrelevant_local_tool_globals(&parsed, "taira race-plan").unwrap();
+    let Command::Taira(crate::taira::Command::RacePlan(plan)) = parsed.command else {
+        panic!("expected taira race-plan");
+    };
+    plan.create_taira().unwrap();
+    for name in ["genesis-custom.json", "parameter.norito", "schema.hex"] {
+        assert!(output.join(name).is_file());
+    }
+    let fees = Args::try_parse_from(["iroha", "taira", "check-race-fees", "--custom", "fees.json"])
+        .unwrap();
+    reject_irrelevant_local_tool_globals(&fees, "taira check-race-fees").unwrap();
+    assert!(matches!(
+        fees.command,
+        Command::Taira(crate::taira::Command::CheckRaceFees { .. })
+    ));
+    assert!(Args::try_parse_from(["iroha", "taira", "check-race-fees"]).is_err());
+}
+
+#[test]
 fn taira_doctor_cli_parses_public_root_and_json() {
     let args = Args::try_parse_from([
         "iroha",
@@ -1674,6 +1765,29 @@ fn taira_public_reset_local_inputs_require_a_dedicated_operator_key() {
         argv.extend(["--validator-operator-key", "/private/runtime/operator.key"]);
         Args::try_parse_from(&argv)
             .expect("parse complete local custody arguments without opening files");
+        let mut seats = argv.clone();
+        let start = seats
+            .iter()
+            .position(|arg| *arg == "--beacon-inputs")
+            .unwrap();
+        let end = seats
+            .iter()
+            .position(|arg| *arg == "--native-edge-capability")
+            .unwrap();
+        let flags = [
+            "--pq-seat",
+            "/private/runtime/1/pq-finality",
+            "--pq-seat",
+            "/private/runtime/2/pq-finality",
+            "--pq-seat",
+            "/private/runtime/3/pq-finality",
+            "--pq-seat",
+            "/private/runtime/4/pq-finality",
+        ];
+        seats.splice(start..end, flags);
+        Args::try_parse_from(&seats).expect("four enrollment paths without a second set of units");
+        seats.extend(["--beacon-inputs", "/private/runtime/beacon-inputs.json"]);
+        assert!(Args::try_parse_from(&seats).is_err());
         argv.extend(["--edge-unit", "/private/runtime/edge.service"]);
         let retired = Args::try_parse_from(argv)
             .expect_err("the independent native edge requires a capability, not a Linux unit");
@@ -3106,6 +3220,32 @@ fn inherited_config_cli_requires_explicit_provenance_and_rejects_mixed_sources()
     }
 }
 
+#[test]
+fn syntax_error_in_client_configuration_does_not_show_its_line() {
+    const KEY: &str = "NOT-A-KEY";
+    let file = NamedTempFile::new().expect("client configuration file");
+    for line in [
+        format!("private_key = \"{KEY}"),
+        format!("private_key = {KEY}"),
+        format!("private_key \"{KEY}\""),
+    ] {
+        fs::write(file.path(), format!("[account]\n{line}\n")).expect("write broken TOML");
+        let path = file.path().to_path_buf();
+        for load_path in [LoadPath::Explicit(path.clone()), LoadPath::Default(path)] {
+            let report = load_cli_client_config(load_path)
+                .map(drop)
+                .expect_err("broken TOML must fail");
+            let rendered = [CliOutputFormat::Text, CliOutputFormat::Json].map(|format| {
+                let json_lines = false;
+                render_cli_error(&report, OutputSelection { format, json_lines }).output
+            });
+            for shown in rendered.into_iter().chain([format!("{report:?}")]) {
+                assert!(!shown.contains(KEY), "{shown}");
+                assert!(shown.contains("at line 2, column "), "{shown}");
+            }
+        }
+    }
+}
 #[test]
 fn cli_loader_owns_filesystem_sections_before_sdk_validation() {
     let file = NamedTempFile::new().expect("client configuration file");

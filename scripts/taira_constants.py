@@ -12,9 +12,9 @@ PEER_COUNT = 4
 SLUGS = tuple(f"taira-validator-{index}" for index in range(1, PEER_COUNT + 1))
 # The original network owns https://taira.sora.org. A network founded by the native
 # reset has its own names, so publishing it never moves the original one.
-RESET_ORIGIN = "https://reset.sorafs.taira.sora.org"
+RESET_ORIGIN = "https://taira.sora.org:9445"
 RESET_VALIDATOR_ORIGINS = tuple(
-    f"https://reset-{index}.sorafs.taira.sora.org/" for index in range(1, PEER_COUNT + 1)
+    f"https://kusd-{index}.sorafs.taira.sora.org:9445/" for index in range(1, PEER_COUNT + 1)
 )
 
 

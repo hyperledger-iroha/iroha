@@ -41,7 +41,6 @@ HARNESS_TESTS = "crates/iroha_core/src/smartcontracts/isi/asset/privacy_economic
 RESERVE_TESTS = "crates/iroha_core/src/smartcontracts/isi/asset/privacy_public_reserve_tests.rs"
 INCLUDE = 'include!("asset/privacy_economic_invariant_tests.rs");'
 PGC_ARM = "VerifiedPrivacyLedgerEffectsV1::AnonymousPgcPayment(effect) => {"
-X509_ARM = "VerifiedPrivacyLedgerEffectsV1::ZkX509Certificate(effect) => {"
 CUSTODY_MISMATCH = '"verified privacy pool bridge does not match governed reserve custody"'
 # The funded-allowance owner repeats this refusal earlier in asset.rs; the cited bridge site is the
 # one occurrence followed by `.into()` inside `execute_verified_privacy_pool_public_balance_transfer`.
@@ -394,11 +393,10 @@ class ClosedLists(Base):
         self.assert_fails(run("check_closed_lists", overrides=overrides), "closed_lists.ledger_effects: source has ['BridgeMint'] unrecorded")
 
     def test_value_free_arm_that_starts_moving_value_fails(self) -> None:
-        overrides = inserted_after("crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs",
-                                   "    let trust_anchor = snapshot.trust_anchor();",
-                                   "\n    let _fee = Quantity::from(1_u32);")
+        overrides = replaced(HANDLERS, "            VerifiedPrivacyLedgerEffectsV1::None => state_transaction\n                .reserve_privacy_action(",
+                             "            VerifiedPrivacyLedgerEffectsV1::None => state_transaction\n                .charge(Quantity::from(1_u32))\n                .reserve_privacy_action(")
         errors = run("check_closed_lists", overrides=overrides)
-        self.assert_fails(errors, "closed_lists.ledger_effects.ZkX509Certificate: the arm names `Quantity`")
+        self.assert_fails(errors, "closed_lists.ledger_effects.None: the arm names `Quantity`")
 
     def test_value_free_class_needs_its_forbidden_list_and_no_rows(self) -> None:
         def edit(matrix: dict) -> None:

@@ -18,8 +18,8 @@ use super::{
 };
 use crate::{
     sumeragi::epoch::{
-        ValidatorEpochBoundaryV1, ValidatorEpochDecisionV1,
-        tests::{fixture, retained},
+        VOTING_UPGRADE_VERSION, ValidatorEpochBoundaryV1, ValidatorEpochDecisionV1,
+        tests::{fixture, fixture_with_algorithm, retained},
     },
     sumeragi_finality::{
         ChainParamsRecord, ExecutionCommitment, NativeLaneStateProof, ScheduleOutcome,
@@ -1173,20 +1173,37 @@ fn committee_root_is_defined_for_1_to_255_keys() {
 
 /// A successor that activates another committee at the boundary (a key change).
 fn activated(previous: &ValidatorEpochContextV1) -> ValidatorEpochContextV1 {
+    let next = activating(previous, &fixture(7));
+    next.validate_successor(previous).unwrap();
+    next
+}
+
+/// The epoch after `previous` with the committee of `seats`.
+fn activating(
+    previous: &ValidatorEpochContextV1,
+    seats: &ValidatorEpochContextV1,
+) -> ValidatorEpochContextV1 {
     let mut next = retained(previous);
-    next.committee = fixture(7).committee;
+    next.committee.clone_from(&seats.committee);
     next.authorization.authority_generation += 1;
     next.authorization.transition_id = [0x61; 32];
     next.authorization.decision = ValidatorEpochDecisionV1::Activate;
     next.authorization.authority_id = next.generation().generation_id().unwrap();
-    next.validate_successor(previous).unwrap();
     next
 }
 
 /// A valid body at `height` of the four-seat fixture epoch (heights 1..=10); with a
 /// successor, the boundary decision at the epoch's last height.
 fn body_at(height: u64, successor: Option<ValidatorEpochContextV1>) -> ExecutionResultCommitment {
-    let current = fixture(4);
+    body_over(fixture(4), height, successor)
+}
+
+/// [`body_at`] over the epoch `current`.
+fn body_over(
+    current: ValidatorEpochContextV1,
+    height: u64,
+    successor: Option<ValidatorEpochContextV1>,
+) -> ExecutionResultCommitment {
     let params = ChainParamsRecord::from_core(&ChainParams::default());
     let authorized = successor.clone().unwrap_or_else(|| current.clone());
     let slot = |height| {
@@ -1510,6 +1527,81 @@ fn certified_result_decode_checks_c1_to_c4_and_scope() {
     for scope in [TairaGlobal, NonGlobal] {
         assert!(changing.decode(&inactive, scope).is_ok());
     }
+}
+
+/// The roots of BLS keys that an ML-DSA-65 committee has as its genesis seats: two values that
+/// no body can name.
+const SEATED_ROOT: [u8; 32] = [0x5a; 32];
+const OTHER_SEATED_ROOT: [u8; 32] = [0x5b; 32];
+
+#[test]
+fn ml_dsa_voters_bind_every_key_change_to_a_change_of_voters() {
+    let current = fixture_with_algorithm(4, Algorithm::MlDsa);
+    let seated = |fields| SccpFinalityHeaderFieldsV1 {
+        committee_root: SEATED_ROOT,
+        ..fields
+    };
+
+    // C3 has nothing to compare: the body names the voters, not the keys of destinations.
+    let mut plain = Stored::new(body_over(current.clone(), 5, None));
+    plain.expect(&seated(active_fields(&plain.body)), Ok(()));
+    let inactive = inactive_for(&plain.body);
+    assert!(plain.decode(&inactive, TairaGlobal).is_ok());
+    assert_certified_eq!(
+        plain.decode(&header(&seated(active_fields(&plain.body))), NonGlobal),
+        Err(CertifiedResultError::ActiveOutsideGlobal)
+    );
+
+    // Without a boundary, and at one that keeps the voters, a heartbeat is the only rotation.
+    let retaining = body_over(current.clone(), 10, Some(retained(&current)));
+    for mut kept in [plain, Stored::new(retaining)] {
+        kept.expect(&seated(active_fields(&kept.body)), Ok(()));
+        kept.expect(&seated(rotating_fields(&kept.body, SEATED_ROOT)), Ok(()));
+        kept.expect(
+            &seated(rotating_fields(&kept.body, OTHER_SEATED_ROOT)),
+            Err(CertifiedResultError::RotationMismatch),
+        );
+    }
+
+    // Other voters have other keys, so the header rotates to another root.
+    let successor = activating(&current, &fixture_with_algorithm(7, Algorithm::MlDsa));
+    successor.validate_successor(&current).unwrap();
+    let mut changing = Stored::new(body_over(current, 10, Some(successor)));
+    changing.expect(
+        &seated(rotating_fields(&changing.body, OTHER_SEATED_ROOT)),
+        Ok(()),
+    );
+    changing.expect(
+        &seated(rotating_fields(&changing.body, SEATED_ROOT)),
+        Err(CertifiedResultError::RotationMismatch),
+    );
+    changing.expect(
+        &seated(active_fields(&changing.body)),
+        Err(CertifiedResultError::RotationMismatch),
+    );
+}
+
+#[test]
+fn bls_voters_that_hand_over_to_ml_dsa_still_name_their_own_root() {
+    // The first epoch that can start with another voting algorithm is the third after genesis.
+    let current = retained(&retained(&fixture(4)));
+    let last = current.authorization.last_height;
+    let mut successor = activating(&current, &fixture_with_algorithm(4, Algorithm::MlDsa));
+    successor.authorization.version = VOTING_UPGRADE_VERSION;
+    successor.authorization.authority_id = successor.generation().generation_id().unwrap();
+    successor.validate_successor(&current).unwrap();
+    let mut handing = Stored::new(body_over(current, last, Some(successor)));
+    let root = current_root(&handing.body);
+    // The successors keep the keys of destinations or change them; the body shows neither.
+    handing.expect(&rotating_fields(&handing.body, root), Ok(()));
+    handing.expect(&rotating_fields(&handing.body, SEATED_ROOT), Ok(()));
+    handing.expect(
+        &SccpFinalityHeaderFieldsV1 {
+            committee_root: SEATED_ROOT,
+            ..rotating_fields(&handing.body, SEATED_ROOT)
+        },
+        Err(CertifiedResultError::CommitteeRootMismatch),
+    );
 }
 
 #[test]

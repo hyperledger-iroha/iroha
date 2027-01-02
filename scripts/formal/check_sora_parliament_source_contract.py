@@ -1597,7 +1597,7 @@ def require_block_start_construction(state: str) -> None:
     # genesis foundation, no Network signature receipts and an empty slash journal.
     owners = (
         (path, "pub(super) fn construct_acquired_block<'state, R>(", "impl State", (lint,),
-         "original writers and armed continuation", "adb11b2b953dd18872e86c018671525eab0bdfe923752b069cc5423fea0c60b4"),
+         "original writers and armed continuation", "bd6c41e88ad890b5c3fcbe277edd2dee49dfed42c273d573e361130202fd9897"),
         (path, "fn finish_state_block_construction<R>(", None, ("#[inline(never)]",),
          "bounded borrowed finish", "aa4f6e7dd39969dd98751ac40f7f1b87bd4664a960a937cd8ccadc99487831b1"),
         (acquisition_path, "macro_rules! runtime_cells", None, (),
@@ -1619,7 +1619,7 @@ def require_block_start_construction(state: str) -> None:
         (state_path, "pub struct StateBlock<'state>", None, (),
          "original armed State owner", "ee7a37d3566f8a3fad4f005953b388cb00aeb4324a49d8243cfb5c0e755b3cd9"),
         (state_path, "pub struct StateBlockFields<'state>", None, (fields_lint,),
-         "original armed State owner fields and paired cfg", "eb5f0187784ed7c8e9ab72374c75858d1cbe9145ebf0cfb899448eda7f3a625c"),
+         "original armed State owner fields and paired cfg", "0bb6d22c51a9fc4f6f0a1d18bdc51314215612b971cd9b8f6d819b328a223fef"),
         (state_path, "fn from_fields(", "impl<'state> StateBlock<'state>", (),
          "original armed State owner", "098683d5a1eef932becc2dc383c875f30a3bea4b6f2dcebb15bc3022b8cd21ce"),
         (state_path, "impl mv::BlockRetirement for StateBlock<'_>", None, (),
@@ -1644,7 +1644,7 @@ def require_block_start_construction(state: str) -> None:
     # This still trusts the surrounding Rust crate/dependency resolver/compiler;
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
-        (path, "d694204747a41789095c7da99feef666ad4312e211f2ef1ae5af861ea8e1c4d8"),
+        (path, "134e64f1d29b7d4932f47cd5539aab2dac956da8e766f336a964a68cd97b89b9"),
         # The status projection takes the same World parameters directly.
         # Block construction and its acquired owners are unchanged.
         (runtime_path, "770e88992257a03184373d5fdcc9099addbc6d16052931e647bb4db8bf535aa0"),
@@ -1715,7 +1715,7 @@ ANONYMOUS_BALLOT_PUBLIC_ROUTES = (
     ("SUBMIT", "governance.anonymous_ballot.submit", "/v1/gov/anonymous-ballots",
      "handler_gov_anonymous_ballot_submit"),
     ("POLL_SUBMIT", "governance.application_poll.submit", "/v1/gov/anonymous-ballots/polls",
-     "handler_gov_application_poll_submit"),
+     "handler_gov_application_ballot_submit"),
 )
 # Public evidence reads of the family: (tag, operation, path, Torii handler, projection owner).
 # No read takes a credential, a seat, an assignment or a nullifier as a selector.
@@ -1726,9 +1726,9 @@ ANONYMOUS_BALLOT_PUBLIC_READS = (
     ("POLL_READ", "governance.application_poll.read",
      "/v1/gov/anonymous-ballots/polls/{session}",
      "handler_gov_application_poll_read", "project"),
-    ("POLL_PAGE", "governance.application_poll.page",
+    ("POLL_PAGE_READ", "governance.application_poll.page.read",
      "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
-     "handler_gov_application_poll_page", "project_page"),
+     "handler_gov_application_poll_page_read", "page"),
     ("ATTEMPT_READ", "governance.anonymous_ballot.attempt.read",
      "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
      "handler_gov_anonymous_parliament_attempt_read", "handle_gov_anonymous_parliament_attempt_read"),
@@ -1745,70 +1745,8 @@ ANONYMOUS_BALLOT_UNADDRESSED_BODY_READ = re.compile(
 )
 
 
-def _ballot_descriptor(tag: str) -> str:
-    if tag in ("POLL_SUBMIT", "POLL_PAGE"):
-        return "GOV_APPLICATION_" + tag
-    return "GOV_ANONYMOUS_BALLOT_" + tag
-
-
-def _require_application_poll_evidence(torii: str, torii_path: str) -> None:
-    """Both reads use one committed view. Only the page reader fetches block bodies."""
-    evidence = compact_rust(mask_rust(rust_item(torii, "async fn application_poll_evidence(", torii_path)))
-    reads = (
-        "check_access(&app,&headers,Some(remote.ip()),endpoint).await?;",
-        "Arc::clone(&app.anonymous_ballot_ingress_inflight).try_acquire_owned()",
-        "letview=app.state.query_view();",
-        "letnow=view.authenticated_query_ledger_time_ms()",
-        "letheight=view.height()asu64;",
-        "ifletSome(page)=page{lethistory=view.canonical_history().with_frame_pool(app.endpoint_execution.budget());",
-        "iroha_core::governance::application_poll::project_page(view.world(),&history,id,height,page,)",
-        "}else{iroha_core::governance::application_poll::project(view.world(),id,now,height)}",
-    )
-    if (evidence.count("app.state.") != 1 or evidence.count("view.canonical_history()") != 1
-            or any(evidence.count(read) != 1 for read in reads)):
-        raise RuntimeError(f"{torii_path}: application poll must read one committed session")
-
-    poll_path = "crates/iroha_core/src/governance/application_poll.rs"
-    poll = read(poll_path)
-    projection = compact_rust(mask_rust(rust_item(poll, "pub fn project(", poll_path)))
-    if ("Poll::decode(session,bytes)" not in projection
-            or "in&poll.entries{" not in projection or "hex::encode(seat.1)" not in projection
-            or "seat.0" in projection or "Envelope::decode_canonical_bounded(frame)" not in projection
-            or "history::summary(world,&poll,height)?" not in projection
-            or "seats.len()>LIMIT||entries.len()>seats.len()" not in compact_rust(mask_rust(poll))
-            or "constLIMIT:usize=100;" not in compact_rust(mask_rust(poll))):
-        raise RuntimeError(f"{poll_path}: application poll must project bounded public records")
-
-    history_path = "crates/iroha_core/src/governance/application_poll/history.rs"
-    history = read(history_path)
-
-    def item(declaration: str) -> str:
-        return compact_rust(mask_rust(rust_item(history, declaration, history_path)))
-
-    summary, page = item("pub(super) fn summary("), item("pub fn project_page(")
-    ordered, frame = item("fn ordered("), item("fn frame(")
-    if ("constPAGE_SIZE:usize=2;" not in compact_rust(mask_rust(history))
-            or "letrows=ordered(world,poll,height)?;" not in summary
-            or "poll.seats.iter().map(|(_,seat)|Value::String(hex::encode(seat)))" not in summary
-            or "result_root(poll,&rows)" not in summary
-            or "ifpage>=50||!available(world)||!super::threshold(world)" not in page
-            or "Poll::decode(session,bytes)" not in page
-            or "letrows=ordered(world,&poll,height)?;" not in page
-            or "rows.chunks(PAGE_SIZE).nth(usize::from(page))" not in page
-            or "row.frame(history)" not in page
-            or "rows.sort_unstable_by_key(|row|(row.height,row.position))" not in ordered
-            or "letblock=history.block(height)" not in frame
-            or "letposition=usize::try_from(self.position)" not in frame
-            or "block.network_entrypoint_at(position)" not in frame
-            or "ifdigest(&[frame.as_bytes()])!=self.hash{returnErr(" not in frame
-            or "Ok(hex::encode(frame.as_bytes()))" not in frame
-            or any("rows.iter().map(Receipt::row)" not in body for body in (summary, page))
-            or any(token in summary + page for token in ("seat.0", "nullifier", "authority", "account"))):
-        raise RuntimeError(f"{history_path}: application poll requires bounded canonical evidence")
-
-
 def require_anonymous_ballot_public_route() -> None:
-    """Pin both account- and session-free ballot submissions and their public evidence routes.
+    """Pin the anonymous family's public surface: two account- and session-free submission routes.
 
     The baseline `/v1/gov/parliament/*` set stays pinned by
     `require_retired_parliament_release_exposure`. This rule keeps the anonymous family's own
@@ -1821,14 +1759,13 @@ def require_anonymous_ballot_public_route() -> None:
     torii_path = "crates/iroha_torii/src/lib.rs"
     catalog, torii = read(catalog_path), read(torii_path)
     routes = {row[0]: row[2] for row in ANONYMOUS_BALLOT_PUBLIC_ROUTES + ANONYMOUS_BALLOT_PUBLIC_READS}
-    declarations = ("SUBMIT", "BOARD_READ", "POLL_SUBMIT", "POLL_PAGE", "POLL_READ", "ATTEMPT_READ")
-    registry = ("SUBMIT", "BOARD_READ", "POLL_READ", "POLL_SUBMIT", "POLL_PAGE", "ATTEMPT_READ")
+    declarations = ("SUBMIT", "POLL_SUBMIT", "BOARD_READ", "POLL_READ", "POLL_PAGE_READ", "ATTEMPT_READ")
     catalog_code = mask_rust(catalog)
     catalog_text = strip_rust_comments(catalog)
     torii_code = compact_rust(mask_rust(torii))
     found = tuple(re.findall(r"\bGOV_(?:ANONYMOUS_BALLOT|APPLICATION_POLL)_[A-Z_]+\b", catalog_code))
-    if (set(routes) != set(declarations) or set(routes) != set(registry)
-            or found != tuple(map(_ballot_descriptor, declarations + registry))):
+    if (set(routes) != set(declarations)
+            or found != tuple("GOV_ANONYMOUS_BALLOT_" + tag for tag in declarations * 2)):
         raise RuntimeError(f"{catalog_path}: anonymous-ballot route definition/registry set changed")
     paths = tuple(re.findall(r'"(/v1/gov/anonymous-ballots[^"\n]*)"', catalog_text))
     if paths != tuple(routes[tag] for tag in declarations):
@@ -1851,17 +1788,15 @@ def require_anonymous_ballot_public_route() -> None:
             raise RuntimeError(f"{torii_path}: {descriptor_id} requires its bounded authenticated mount")
     gov_path = "crates/iroha_torii/src/gov.rs"
     gov = read(gov_path)
-    _require_application_poll_evidence(torii, torii_path)
     for tag, operation, path, handler, owner in ANONYMOUS_BALLOT_PUBLIC_READS:
-        projections = "NONE" if tag in ("POLL_READ", "POLL_PAGE") else "OPENAPI_AND_SDK"
-        name = _ballot_descriptor(tag)
-        matches = list(re.finditer(rf"\bpub\s+const\s+{name}\s*:", catalog_code))
+        projections = "NONE" if tag in ("POLL_READ", "POLL_PAGE_READ") else "OPENAPI_AND_SDK"
+        matches = list(re.finditer(rf"\bpub\s+const\s+GOV_ANONYMOUS_BALLOT_{tag}\s*:", mask_rust(catalog)))
         if len(matches) != 1:
             raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor is not unique")
         start = matches[0].start()
         descriptor = compact_rust(strip_rust_comments(catalog[start:catalog.index(";", start) + 1]))
         expected = compact_rust(
-            f"pub const {name}: RouteDescriptor = RouteDescriptor::new("
+            f"pub const GOV_ANONYMOUS_BALLOT_{tag}: RouteDescriptor = RouteDescriptor::new("
             f'"{operation}", HttpMethod::Get, "{path}", ApiSurface::Public, Listener::Torii, '
             "RouteEffect::ReadOnly, AdmissionPolicy::Public,)"
             '.with_feature_gate(FeatureGate::Feature("app_api"))'
@@ -1869,21 +1804,53 @@ def require_anonymous_ballot_public_route() -> None:
         )
         if descriptor != expected:
             raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor changed")
-        mount = f"{name} => public_get({handler});"
+        mount = f"GOV_ANONYMOUS_BALLOT_{tag} => public_get({handler});"
         if torii_code.count(compact_rust(mount)) != 1:
             raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} mount changed")
-        # Only the page route may select a bounded page within a public poll.
-        if tag in ("POLL_READ", "POLL_PAGE"):
-            selector, page = ("AxPath(session): AxPath<String>", "None") if tag == "POLL_READ" else (
-                "AxPath((session, page)): AxPath<(String, u8)>", "Some(page)")
-            wrapper = (
-                f"async fn {handler}(State(app): State<SharedAppState>, headers: axum::http::HeaderMap,"
-                "axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,"
-                f"{selector},) -> Result<Response, Error> {{"
-                f"application_poll_evidence(app, headers, remote, session, {page}).await }}"
-            )
-            if live_rust_item(torii, f"async fn {handler}(", torii_path)[1] != compact_rust(wrapper):
-                raise RuntimeError(f"{torii_path}: {tag} requires only the original public path parameters")
+        # The projection is the whole committed record of one public key: no secret material,
+        # and no request field beyond the path parameter selects anything.
+        if tag in ("POLL_READ", "POLL_PAGE_READ"):
+            caller = compact_rust(mask_rust(rust_item(torii, f"async fn {handler}(", torii_path)))
+            body = compact_rust(mask_rust(rust_item(torii, "async fn read_poll(", torii_path)))
+            selector, forwarding = (("AxPath(session):AxPath<String>", "session,None")
+                                    if tag == "POLL_READ" else
+                                    ("AxPath((session,page)):AxPath<(String,u8)>", "session,Some(page)"))
+            if (caller.count("AxPath(") != 1 or selector not in caller
+                    or f"read_poll(app,headers,remote,socket,{forwarding}).await" not in caller
+                    or caller.count("axum::Extension(socket):axum::Extension<PollSocket>") != 1
+                    or caller.count("Extension<") != 1
+                    or "Extension<" in body or any(field in body+caller for field in ("Query<", "Json<"))
+                    or "letview=app.state.query_view();" not in body
+                    or "view.authenticated_query_ledger_time_ms()" not in body
+                    or ("let(pool,seconds)=ifpage.is_some(){(Arc::clone(&app.application_poll_page_inflight),60)}"
+                        "else{(Arc::clone(&app.application_poll_read_inflight),20)};") not in body
+                    or "letpermit=pool.try_acquire_owned()" not in body
+                    or "letdeadline=socket.arm(tokio::time::Instant::now()+Duration::from_secs(seconds));" not in body
+                    or "Bytes::from_owner(PollResponse{data,_deadline:deadline,_permit:permit,})" not in body
+                    or "application_poll_page_inflight: Arc::new(tokio::sync::Semaphore::new(4))" not in torii
+                    or "application_poll_read_inflight: Arc::new(tokio::sync::Semaphore::new(16))" not in torii
+                    or "let expired = poll_expired.notified();" not in torii
+                    or "() = expired => Ok(())" not in torii
+                    or "anonymous_ballot_ingress_inflight" in body
+                    or "application_poll::project(view.world(),id,now,view.height()asu64)" not in body
+                    or "application_poll::page(&view,id,usize::from(number))" not in body):
+                raise RuntimeError(f"{torii_path}: application poll must read one committed session")
+            poll_path = "crates/iroha_core/src/governance/application_poll.rs"
+            poll = read(poll_path)
+            history_path = poll_path[:-3]+"/history.rs"
+            history = read(history_path)
+            projection = compact_rust(mask_rust(rust_item(history, "pub fn project(", history_path)))
+            page = compact_rust(mask_rust(rust_item(history, "pub fn page(", history_path)))
+            if ("Poll::decode(session,bytes)" not in projection
+                    or "in&poll.entries{" not in projection or "hex::encode(seat.1)" not in projection
+                    or "seat.0" in projection or "proof.as_bytes()" in projection
+                    or "votes.chunks(PAGE).nth(number)" not in page
+                    or page.count("history.authenticated_execution(at)") != 2
+                    or "digest(&[frame.as_bytes()])" not in page
+                    or "constPAGE:usize=2;" not in compact_rust(mask_rust(history))
+                    or "seats.len()>LIMIT||entries.len()>seats.len()" not in compact_rust(mask_rust(poll))
+                    or "constLIMIT:usize=100;" not in compact_rust(mask_rust(poll))):
+                raise RuntimeError(f"{poll_path}: application poll must project bounded public records")
             continue
         projection = mask_rust(rust_item(gov, f"pub fn {owner}(", gov_path))
         signature = compact_rust(projection[:projection.index("{")])
@@ -1897,16 +1864,23 @@ def require_anonymous_ballot_public_route() -> None:
         for forbidden in ("secret", "CredentialHandle", "nullifier", "assignment_id", "account"):
             if re.search(rf"\b{forbidden}\b", projection):
                 raise RuntimeError(f"{gov_path}: {owner} names {forbidden}")
+    # The shared reader charges the client address that its header map names. Both routes
+    # must pass an empty map, and may name HeaderMap for nothing else.
+    submission = mask_rust(rust_item(torii, "async fn submit_anonymous_ballot(", torii_path))
+    submission, readers = ANONYMOUS_BALLOT_UNADDRESSED_BODY_READ.subn("(", submission)
+    if readers != 1 or len(re.findall(r"\bread_\w*body\w*", submission)) != 1:
+        raise RuntimeError(
+            f"{torii_path}: submit_anonymous_ballot must read its body once, without a caller address")
+    shares = mask_rust(rust_item(torii, "impl BallotIngressShares {", torii_path))
     for tag, operation, path, handler in ANONYMOUS_BALLOT_PUBLIC_ROUTES:
-        name = _ballot_descriptor(tag)
         projections = "NONE" if tag == "POLL_SUBMIT" else "OPENAPI_AND_SDK"
-        matches = list(re.finditer(rf"\bpub\s+const\s+{name}\s*:", catalog_code))
+        matches = list(re.finditer(rf"\bpub\s+const\s+GOV_ANONYMOUS_BALLOT_{tag}\s*:", mask_rust(catalog)))
         if len(matches) != 1:
             raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor is not unique")
         start = matches[0].start()
         descriptor = compact_rust(strip_rust_comments(catalog[start:catalog.index(";", start) + 1]))
         expected = compact_rust(
-            f"pub const {name}: RouteDescriptor = RouteDescriptor::new("
+            f"pub const GOV_ANONYMOUS_BALLOT_{tag}: RouteDescriptor = RouteDescriptor::new("
             f'"{operation}", HttpMethod::Post, "{path}", ApiSurface::Public, Listener::Torii, '
             "RouteEffect::Mutation, AdmissionPolicy::AnonymousBallotProof,)"
             ".with_authentication(AuthenticationPolicy::Unauthenticated)"
@@ -1916,42 +1890,46 @@ def require_anonymous_ballot_public_route() -> None:
         )
         if descriptor != expected:
             raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor changed")
-        mount = (f"{name} => limited_unauthenticated_post("
+        mount = (f"GOV_ANONYMOUS_BALLOT_{tag} => limited_unauthenticated_post("
                  f"{handler}, anonymous_ballot_body_limit);")
         if torii_code.count(compact_rust(mount)) != 1:
             raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} mount changed")
-        application = "true" if tag == "POLL_SUBMIT" else "false"
-        wrapper = (
+        wrapper = mask_rust(rust_item(torii, f"async fn {handler}(", torii_path))
+        route_class = "true" if tag == "POLL_SUBMIT" else "false"
+        exact = compact_rust(
             f"async fn {handler}(State(app): State<SharedAppState>, request: axum::http::Request<Body>,)"
-            f" -> Result<Response, Error> {{ submit_ballot(app, request, {application}).await }}"
+            f" -> Result<Response, Error> {{ submit_anonymous_ballot(app, request, {route_class}).await }}"
         )
-        if live_rust_item(torii, f"async fn {handler}(", torii_path)[1] != compact_rust(wrapper):
-            raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} submission wrapper changed")
-    # The shared reader charges the client address that its header map names. Both routes
-    # must pass an empty map, and may name HeaderMap for nothing else.
-    body = mask_rust(rust_item(torii, "async fn submit_ballot(", torii_path))
-    body, readers = ANONYMOUS_BALLOT_UNADDRESSED_BODY_READ.subn("(", body)
-    if readers != 1 or len(re.findall(r"\bread_\w*body\w*", body)) != 1:
-        raise RuntimeError(f"{torii_path}: submit_ballot must read its body once, without a caller address")
-    for forbidden in ANONYMOUS_BALLOT_HANDLER_FORBIDDEN:
-        if re.search(rf"\b{re.escape(forbidden)}\b", body):
-            raise RuntimeError(
-                f"{torii_path}: submit_ballot reads a caller credential or an ordinary permit: {forbidden}"
-            )
-    for required in ("anonymous_ballot_rate_limiter", "anonymous_ballot_ingress_inflight",
-                     "anonymous_ballot_max_body_bytes"):
-        if not re.search(rf"\b{required}\b", body):
-            raise RuntimeError(f"{torii_path}: submit_ballot lost its own bound {required}")
-    require_ordered_once(torii_path, "submit_ballot", compact_rust(body), (
-        "CanonicalAnonymousBallotEnvelopeV1::from_canonical_bytes(body.to_vec())",
-        "ifapplication{letdecoded=matchenvelope.envelope()",
-        "if!iroha_core::governance::application_poll::is_threshold_ballot("
-        "worker_app.state.query_view().world(),&decoded.ballot.scope,)"
-        "{returnOk(AnonymousBallotIngressOutcome::Malformed);}",
-        "routing::accept_transaction_for_ingress(",
-        "TransactionEntrypoint::AnonymousBallot(envelope)",
-        "worker_app.queue.push(accepted,worker_app.state.view())",
-    ))
+        if compact_rust(wrapper) != exact:
+            raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} class changed")
+        for forbidden in ANONYMOUS_BALLOT_HANDLER_FORBIDDEN:
+            if re.search(rf"\b{re.escape(forbidden)}\b", submission + shares):
+                raise RuntimeError(
+                    f"{torii_path}: {handler} reads a caller credential or an ordinary permit: {forbidden}"
+                )
+    flow = compact_rust(submission)
+    steps = (
+        "BallotAdmission::for_ingress(&app.state.world)",
+        "(BallotAdmission::Mixed,_)=>Some(",
+        "app.ballot_ingress_shares.acquire(application)",
+        "app.anonymous_ballot_rate_limiter.allow(ANONYMOUS_BALLOT_INGRESS_RATE_KEY)",
+        "ifapp.anonymous_ballot_ingress_inflight.available_permits()==0{returnErr(throttled());}",
+        "read_unverified_body(app.anonymous_ballot_max_body_bytes,DEFAULT_ROUTE_TIMEOUT,)",
+        "app.anonymous_ballot_ingress_inflight.clone().acquire_owned()",
+        "let_class_permit=class_permit;",
+        "ifBallotAdmission::of(view.world())!=mode",
+        "ifBallotAdmission::is_application_scope(view.world(),&scope)!=application",
+        "worker_app.queue.push(accepted,view)",
+    )
+    if any(flow.count(step) != 1 for step in steps) or list(map(flow.index, steps)) != sorted(map(flow.index, steps)):
+        raise RuntimeError(f"{torii_path}: anonymous-ballot class or aggregate bound changed")
+    for required in ("applications:share(jobs/2,rate/2,burst/2)",
+                     "parliament:share(jobs.div_ceil(2),rate.div_ceil(2),burst.div_ceil(2))",
+                     "ifapplication{&self.applications}else{&self.parliament}",
+                     "share.inflight.clone().try_acquire_owned()",
+                     "share.rate.allow(ANONYMOUS_BALLOT_INGRESS_RATE_KEY)"):
+        if compact_rust(shares).count(required) != 1:
+            raise RuntimeError(f"{torii_path}: anonymous-ballot ingress partition changed")
     entrypoint = compact_rust(strip_rust_comments(
         rust_item(torii, "async fn handler_post_transaction_entrypoint(", torii_path)))
     refusal = compact_rust(
@@ -1976,9 +1954,10 @@ def require_anonymous_ballot_public_route() -> None:
         rust_item(torii, "fn is_anonymous_ballot_submission_metadata(", torii_path)))
     if predicate != compact_rust(
         "fn is_anonymous_ballot_submission_metadata(route: &MatchedRouteMetadata) -> bool {"
-        "let id = route.stable_route_id();"
-        "id == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()"
-        " || id == route_catalog::runtime_governance::GOV_APPLICATION_POLL_SUBMIT.stable_route_id() }"
+        "route.stable_route_id() == "
+        "route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()"
+        "|| route.stable_route_id() == "
+        "route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_POLL_SUBMIT.stable_route_id() }"
     ):
         raise RuntimeError(f"{torii_path}: the anonymous-ballot route predicate changed")
 
@@ -2082,31 +2061,11 @@ def require_retired_parliament_release_exposure() -> None:
                 raise RuntimeError(f"{path}: current Parliament handler body changed: {name}")
     startup = rust_item(daemon, "async fn activate_with_runtime_deps(", daemon_path)
     builder = rust_item(startup, "let runtime_deps = (|| {", daemon_path)
-    # The only additional attachment is the SCCP Solana attestor. Its setter
-    # preserves the other dependencies and absence keeps the original builder.
-    setter = construction_rust_item(located_torii, "pub fn with_solana_attestor(", torii_path,
-                                    "impl ToriiRuntimeDeps", ("#[must_use]",))
-    if rust_token_digest(setter) != rust_token_digest("""
-        pub fn with_solana_attestor(mut self, attestor: Arc<sccp::solana::SolanaAttestor>) -> Self {
-            self.solana_attestor = Some(attestor);
-            self
-        }
-    """):
-        raise RuntimeError(f"{torii_path}: unexpected work in the Solana attestor setter")
-    continuation = compact_rust("""
-        )();
-        let runtime_deps = if let Some(attestor) = solana_attestor {
-            runtime_deps.with_solana_attestor(attestor)
-        } else {
-            runtime_deps
-        };
-        let queue_backpressure = queue.backpressure_handle();
-    """)
     # BLS-normal and ML-DSA-65 nodes use their own key for both private
     # settlement signers. The builder installs no Parliament share provider.
     if (compact_rust(mask_rust(startup)).count("letruntime_deps=(||{") != 1
             or rust_token_digest(builder) != "4b2d9d93cab975f812570a11edf7485432adb219992a4f91b49f64d8f83cebd9"
-            or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(continuation)):
+            or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(")();letqueue_backpressure=")):
         raise RuntimeError(f"{daemon_path}: current Torii dependency construction changed")
 
 
@@ -2314,7 +2273,13 @@ def require_governance_start_dispatch(dispatch: str) -> None:
     ordered = (
         "ifstate.sumeragi_schedule.original_root_scope()!=Some(SumeragiRootScope::Global)"
         "{returnbefore_enactments(state);}",
-        "run_on_global_chain(state,before_enactments)",
+        "run_on_global_chain(state,before_enactments)?;"
+        "ifcrate::governance::application_poll::selected(&state.world){",
+        "letcutoff=state.native_execution_tip().map_or(0,|tip|tip.creation_time_ms());",
+        "letdue=application_poll::due(&state.world,cutoff);",
+        "application_poll::retire(&muttx,due).map_err(",
+        "tx.apply();}}"
+        "state.application_poll_carrier=crate::governance::application_poll::selected(&state.world);",
         "letinstalled=crate::runtime::parliament_anonymous_installed(state.world.runtime_selection())"
         ".map_err(StateBlockStartError::Policy)?",
         "letparliament=installed.then(||{",
@@ -4885,7 +4850,7 @@ def require_native_beacon_pulse_application(
         "letdraw=super::pq_beacon::validate_control(tip.root_scope(),current,&block.header(),"
         "native_header,evidence,).map_err(|error|Self::execution_context_error(error.to_string()))?;",
         "successor_context.pq_beacon=Some(super::pq_beacon::CheckedControl::new("
-        "native_header.height,expected_context,boundary,));returnOk((None,draw));}",
+        "native_header.height,expected_context,draw,boundary,));returnOk((None,draw));}",
         "ifevidence.is_some(){returnErr(Self::execution_context_error(,));}",
         "letpulse=crate::sumeragi::epoch_beacon::control::decode(&native_header.control_witness)"
         ".map_err(|error|Self::execution_context_error(error.to_string()))?;Ok((pulse,None))",
@@ -4956,17 +4921,27 @@ def require_native_beacon_pulse_application(
         "letcurrent=&schedule.ready(height)?.epoch;",
         "letpq=current.authorization.beacon==iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1;"
         "letlease=successor.and_then(|original|original.pq_beacon.as_ref());"
+        "letopening=lease.and_then(|control|control.opening());"
+        "ifopening.is_some()!=(pq&&height.checked_add(1)==Some(current.authorization.last_height))"
+        "{returnErr(ScheduleError::Epoch(",
+        # The recorded opening names the network, its own height and the one verified word.
+        "letgovernance=opening.map(|word|{letnetwork=&current.network_id;letsession="
+        "iroha_data_model::governance::types::BeaconSessionId::for_network_v1(network);"
+        "((session,height),crate::beacon::pq_governance_pulse_id_v1(network,height,word),)});",
+        "ifself.world.pq_governance_draws.get(slot).is_some(){returnErr(ScheduleError::Epoch(",
         "ifpq!=lease.is_some()||lease.is_some_and(|lease|!lease.matches(height,expected_context))"
         "{returnErr(ScheduleError::Epoch(",
         capture.format(epoch="current"),
         "letfrozen=ifletSome(lease)=lease{letselected=lease.take_boundary().ok_or_else(",
         "ifselected.current()!=current||selected.boundary().height!=height{returnErr(",
+        "ifletSome((slot,id))=governance{self.world.pq_governance_draws.insert(slot,id);}",
         application,
     )
     positions = [request.find(token) for token in request_order]
     if (any(request.count(token) != 1 for token in request_order)
             or positions != sorted(positions) or not request.endswith(application)
-            or request.count(".global_beacon_pulses.insert(") != 1):
+            or request.count(".global_beacon_pulses.insert(") != 1
+            or request.count(".pq_governance_draws.insert(") != 1):
         raise RuntimeError(
             f"{schedule_path}: only the verified height-roster pulse may be applied, once"
         )
@@ -7062,6 +7037,7 @@ def main() -> int:
             "parliament_certificate_enactment_height_v1(",
             "observed_head != certificate.expected_head",
             "apply_parliament_proposal_effect_v1",
+            "parliament_sortition_seed_v1",
             "parliament_finalized_pulse_seed_v1",
             "parliament_verified_pulse_available_v1",
             "entry.request.target_seats != configured_target",
@@ -7181,10 +7157,23 @@ def main() -> int:
     )
     for branch_start, branch_end, bindings in (
         (
+            # Sortition takes the recorded post-quantum opening of the height, or the same
+            # finalized threshold pulse as before. Both bind the pulse identifier.
+            "fn parliament_sortition_seed_v1(",
+            "fn parliament_finalized_pulse_seed_v1(",
+            (
+                "crate::beacon::verified_pq_governance_pulse_v1(",
+                "&state_transaction.network_id",
+                "ensure_parliament_logical_beacon_v1(session_id, state_transaction)?",
+                "expected != *pulse_id.as_bytes()",
+                "parliament_finalized_pulse_seed_v1(session_id, height, pulse_id, state_transaction)",
+            ),
+        ),
+        (
             "gov::ParliamentLifecycleTransitionV1::ConsumeSortitionPulseBatch(payload) => {",
             "gov::ParliamentLifecycleTransitionV1::BeginInvitationAcceptance(payload) => {",
             (
-                "parliament_finalized_pulse_seed_v1(",
+                "parliament_sortition_seed_v1(",
                 "payload.request_ids",
                 "payload.beacon_session_id",
                 "payload.pulse_height",

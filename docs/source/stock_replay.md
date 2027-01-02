@@ -602,10 +602,50 @@ A chain with a provenance policy requiring network-bound endorsements needs
 the ordinary post-genesis governance path. Existing networks cannot adopt
 this plan through a later parameter update.
 
+For a fresh Taira Cars root use `seat-parliament --application-polls=ml-dsa-65`
+with the SCCP operator, `--sccp-testnets --private-payments --sccp-token-registration`
+and a signed XMSS roster. The separate ML-DSA-65 genesis key cannot occupy a seat.
+Use `iroha-stock genesis-plan --taira-foundation --pq-beacon` with
+`--kernel-height`, `--cutover-height`, `--kernel-qualification`,
+`--cutover-qualification`, three `--stock-heights`, three `--stock-qualifications`,
+`--stock-retire-height`, `--stock-retire-qualification` and `--output`.
+Each qualification identifies reviewed evidence for its own successor.
+Include both generated parameters exactly once without reformatting their payloads.
+The signed `runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1` and runtime notice
+must precede the plan. The founding rates in XOR are zero base, zero per byte,
+0.0001 per instruction and 0.000000005 per gas unit. These rates apply to all
+transactions. Before signing, check the original custom parameters object from
+the unique fee assignment with `iroha-stock check-taira-fees --custom PATH`.
+Repeat the check if the live policy changes. The release procedure checks fees
+independently from the consensus rules for scheduling an upgrade.
+
+The plan starts at the actual signed selection and its published definitions.
+It preserves the SCCP verifiers, private payments, application ballots, vault
+deposits and token registration. Check all six records after founding. For
+each change request `iroha runtime upgrade attest --id HEX` through each
+validator. Check the full committee's attestations, notice and migration
+progress before each activation. A lapsed record cannot be activated by late
+support. The fifth step selects Stock while the old session migration still
+depends on its original services profile. The sixth retires that migration
+and the drained table. Even with an empty source, reserve at least one
+intervening block for the drain. Wait for `Complete` before any validator
+supports cutover, then for `Drained` before any validator supports retirement.
+Planned heights alone are insufficient. If a late cutover and a fully supported
+retirement are due together, retirement lapses permanently before the drain runs.
+On a quiet network the operator must provide ordinary work for those blocks.
+
+Do not schedule a Parliament services change until all six steps are active
+and the migration is retired. Check the deployed selection against the
+retirement successor in `stock.retire.selection` and verify the resulting
+schema against `schema.hex`. A later Parliament activation changes the schema
+again. Verify the new schema in witness and wallet policies before opening
+races. Keep paid races closed through all activation and proof checks.
+
 For the fixed profile this founding recipe requires four seats. To qualify
 a new PQ NPoS deployment with 4 to 31 seats of the form `3f+1`, use
-`iroha-stock genesis-plan --pq-beacon` with the same height and qualification
-arguments. Merge both entries from `genesis-custom.json` into the signed
+`iroha-stock genesis-plan --pq-beacon` with the baseline height and qualification
+arguments. The retirement options belong only to `--taira-foundation`.
+Merge both entries from `genesis-custom.json` into the signed
 parameters. Independently pin this profile with `iroha-stock policy --pq-beacon`.
 An NPoS root with an installed threshold beacon cannot pass this check.
 Successful policy creation establishes offline pins only. See the
@@ -633,9 +673,7 @@ separate. The [account ID cutover](../../specs/account_id_commitment.md#92-owner
 grants no authority to replace an occupied network on confirmed
 incompatibility. The deployment stops and all four stores stay in place. A
 distinct network needs a separately authorized genesis that preserves the
-complete current State. The one exception is the
-[approved replacement](taira_release.md#replace-the-one-approved-network) of a
-single named network. Original transactions remain evidence under their
+complete current State. Original transactions remain evidence under their
 prior NetworkId. The [release catalog](../../specs/runtime_baseline_catalog.json)
 added `world.account_controllers` and changed `iroha.baseline` and `abi.v1`,
 moving the baseline selection from `56c23286…` to `618f1b7d…`. Core derives
@@ -686,6 +724,33 @@ page or conflicting lineage stops publication. Keep the archive
 and witness replicas separate from the web root, and serve only the
 specified history, current and receipt routes. Never serve the lock files,
 the local observation inventory or a directory listing.
+
+### Separate decision and vote sources
+
+For `history`, `witness`, `publish` and `stream`, use the optional
+`--decision-export DIR` to read public PQ decisions from `DIR/archive/`.
+Always point `--export` to the local export root. It supplies the genesis
+proof, any migration-era native proofs, this validator's own votes and
+the local session rows. The separate `--rows` option for a stream still
+selects staged session proofs.
+
+For example, a replica enrolled with `--omit-decision-export` can use a
+locally staged read-only copy of the public decisions from a full seat.
+
+```sh
+iroha-stock stream --policy "$POLICY" --export "$LOCAL_EXPORT" \
+  --decision-export "$FULL_EXPORT" witness --home "$WITNESS_HOME"
+```
+
+The supplied source must cover every PQ height from the first successor
+through the requested tip. A missing or invalid decision stops replay.
+An omitted witness vote must be verified from the witness's local export.
+No shared vote can stand in for it. Without the additional option the
+reader uses the local archive for all records. Commissioning a later
+interval still requires a complete `--handoff-export`. Preserve independent
+backups of the full history and copy only public data between operators.
+
+### Repeated publication
 
 For repeated publication, supervise `iroha-stock stream --policy FILE
 --export DIRECTORY witness --home HOME` or the corresponding

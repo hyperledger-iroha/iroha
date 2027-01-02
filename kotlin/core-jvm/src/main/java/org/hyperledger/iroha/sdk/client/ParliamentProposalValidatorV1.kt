@@ -17,8 +17,8 @@ internal object ParliamentProposalValidatorV1 {
     private val U64_MAX = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
     private val FIRST_RELEASE_MAX_EXACT_JSON_U64 = BigInteger("9007199254740991")
     private const val SCCP_GOVERNANCE_MAX_ENTRIES = 16
+    private val evmNetworks = setOf("ethereum_mainnet", "bsc_mainnet", "ethereum_sepolia")
     private val tonNetworks = setOf("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
-    private const val SOLANA = "solana_mainnet"
 
     // The light client of `ton_testnet` verifies this route, which has none of its own.
     private val networksWithoutLightClient = setOf("ton_testnet_kusd")
@@ -29,7 +29,8 @@ internal object ParliamentProposalValidatorV1 {
             "ton_mainnet",
             "ton_testnet",
             "ton_testnet_kusd",
-            "solana_mainnet",
+            "solana_testnet",
+            "ethereum_sepolia",
         )
 
     // Rust enum declaration order fixes the canonical subject-revision list.
@@ -63,6 +64,7 @@ internal object ParliamentProposalValidatorV1 {
             "quarantine_revision" to ("forgery_hold" to setOf("revision")),
             "open_reconciliation" to ("forgery_hold" to setOf("revision", "window_ms")),
             "set_fast_pause_suspended" to ("fast_pause_control" to setOf("duration_ms")),
+            "set_outbound_transfer_limit" to ("route" to setOf("max_amount")),
         )
     private const val JSON_SAFE_MAX = 9_007_199_254_740_991L
     private val SCCP_PARAMETER_BOUNDS =
@@ -247,12 +249,7 @@ internal object ParliamentProposalValidatorV1 {
             "register_route" -> {
                 val word = sccpDeployment(value["deployment"], requireNotNull(network), "$label.deployment")
                 sccpCommitteePin(value["initial_committee"], "$label.initial_committee")
-                val bits =
-                    when (network) {
-                        in tonNetworks -> 96
-                        SOLANA -> 64
-                        else -> 128
-                    }
+                val bits = if (network in evmNetworks) 128 else if (network in tonNetworks) 96 else 64
                 sccpAmount(
                     value["max_wrapped_supply"],
                     "$label.max_wrapped_supply",
@@ -295,19 +292,26 @@ internal object ParliamentProposalValidatorV1 {
             "set_taira_paused", "set_destination_paused" ->
                 require(value["paused"] is Boolean) { "$label.paused must be a boolean" }
             "activate_light_client_profile" -> {
-                // Solana has no light-client profile from genesis, so its first one is version 1.
-                sccpUint(value["version"], "$label.version", if (network == SOLANA) 1 else 2, 0xffff_ffffL)
+                sccpUint(value["version"], "$label.version", 2, 0xffff_ffffL)
                 bytes(value["profile_hash"], 32, "$label.profile_hash", true)
             }
             "install_trusted_checkpoint" -> {
-                require(network !in tonNetworks && network != SOLANA) {
-                    "$label.network must be an EVM network; other light clients read no checkpoints"
-                }
+                require(network in evmNetworks) { "$label.network must be an EVM chain; other light clients read no checkpoints" }
                 sccpCheckpoint(value["checkpoint"], "$label.checkpoint")
             }
             "attest_deployment_progress" -> sccpProgress(value["at"], "$label.at")
             "open_reconciliation" -> sccpUint(value["window_ms"], "$label.window_ms", 1)
             "set_fast_pause_suspended" -> sccpUint(value["duration_ms"], "$label.duration_ms", 0, 7_776_000_000L)
+            // Null removes the limit.
+            "set_outbound_transfer_limit" ->
+                if (value["max_amount"] != null) {
+                    sccpAmount(
+                        value["max_amount"],
+                        "$label.max_amount",
+                        BigInteger.ONE,
+                        BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE),
+                    )
+                }
         }
     }
 
@@ -343,15 +347,7 @@ internal object ParliamentProposalValidatorV1 {
         val record = objectValue(value, label)
         exact(record, setOf("family", "deployment"), label)
         val body = objectValue(record["deployment"], "$label.deployment")
-        if (record["family"] == "solana" && network == SOLANA) {
-            exact(body, setOf("program", "route", "program_hash"), "$label.deployment")
-            val program = bytes(body["program"], 32, "$label.deployment.program", true)
-            val route = bytes(body["route"], 32, "$label.deployment.route", true)
-            require(!program.contentEquals(route)) { "$label.deployment.route must differ from the program" }
-            bytes(body["program_hash"], 32, "$label.deployment.program_hash", false)
-            return route
-        }
-        if (record["family"] == "evm" && network !in tonNetworks && network != SOLANA) {
+        if (record["family"] == "evm" && network in evmNetworks) {
             exact(body, setOf("address", "runtime_code_hash"), "$label.deployment")
             val address = bytes(body["address"], 20, "$label.deployment.address", true)
             bytes(body["runtime_code_hash"], 32, "$label.deployment.runtime_code_hash", false)
@@ -367,6 +363,12 @@ internal object ParliamentProposalValidatorV1 {
                 sccpUint(code["depth"], "$label.deployment.$field.depth", 0, 65535)
             }
             return word
+        }
+        if (record["family"] == "solana" && network == "solana_testnet") {
+            exact(body, setOf("program", "program_hash", "bridge"), "$label.deployment")
+            bytes(body["program"], 32, "$label.deployment.program", true)
+            bytes(body["program_hash"], 32, "$label.deployment.program_hash", false)
+            return bytes(body["bridge"], 32, "$label.deployment.bridge", true)
         }
         throw IllegalArgumentException("$label.family must match the external network")
     }
@@ -402,13 +404,11 @@ internal object ParliamentProposalValidatorV1 {
             "$label.network must match the action network"
         }
         for (field in jsonFields) {
-            val derived =
-                when (field) {
-                    "ws_bound_ms" -> network in tonNetworks
-                    "checkpoint_stride" -> network in tonNetworks || network == SOLANA
-                    else -> false
-                }
-            sccpUint(params[field], "$label.$field", if (derived) 0 else 1, if (derived) 0 else JSON_SAFE_MAX)
+            // TON derives its bound from key blocks. Only EVM light clients store checkpoints.
+            val unused =
+                (field == "ws_bound_ms" && network in tonNetworks) ||
+                    (field == "checkpoint_stride" && network !in evmNetworks)
+            sccpUint(params[field], "$label.$field", if (unused) 0 else 1, if (unused) 0 else JSON_SAFE_MAX)
         }
         require(
             sccpUint(params["ws_bound_ms"], "$label.ws_bound_ms", 0) <=

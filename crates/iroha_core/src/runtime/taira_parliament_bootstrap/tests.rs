@@ -215,6 +215,9 @@ fn the_wire_stays_outside_the_frozen_baseline() {
     assert!(!is_baseline_instruction(
         ScheduleTairaParliamentBootstrapV1::WIRE_ID
     ));
+    assert!(!is_baseline_instruction(
+        ScheduleCompactTairaParliamentBootstrapV1::WIRE_ID
+    ));
     assert!(!is_baseline_instruction(ScheduleTairaReadScopeV1::WIRE_ID));
     let catalog = super::super::release_catalog().expect("catalog");
     assert!(
@@ -586,4 +589,48 @@ fn only_parliament_recognizes_the_2536_genesis() {
     let foreign =
         NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x61; 32])));
     assert!(!is_deployment(&chain, foreign));
+}
+
+#[test]
+fn compact_schedule_uses_the_original_boundary_and_spends_the_same_receipt() {
+    let mut fixture = repaired_chain();
+    let chain_id = fixture.chain.state().view().chain_id.clone();
+    super::super::taira_activation::fixture_deployment::allow(
+        &chain_id,
+        fixture.chain.network_id(),
+    );
+    let cert = sign(plan(&fixture));
+    let compact =
+        ScheduleCompactTairaParliamentBootstrapV1::from_certificate(cert.clone()).unwrap();
+    assert_eq!(compact.unpack_unverified().unwrap(), cert);
+    let mut bad = compact.clone();
+    bad.payload.push(0);
+    let time = fixture.next_time_ms();
+    let signer = crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::key(6);
+    let invalid = fixture.chain.sign(&signer, [bad.into()], time - 1);
+    assert!(!super::super::taira_activation::queue_admits(
+        &fixture.chain.state().view(),
+        &invalid
+    ));
+    let tx = fixture.chain.sign(&signer, [compact.into()], time - 1);
+    assert!(super::super::taira_activation::queue_admits(
+        &fixture.chain.state().view(),
+        &tx
+    ));
+    assert_eq!(fixture.chain.commit_at(time, vec![tx]), [true]);
+    assert_eq!(
+        retained(fixture.chain.state().view().world())
+            .unwrap()
+            .as_ref(),
+        Some(&cert)
+    );
+    let retry = fixture.chain.sign(
+        &signer,
+        [ScheduleTairaParliamentBootstrapV1 { certificate: cert }.into()],
+        time,
+    );
+    assert!(!super::super::taira_activation::queue_admits(
+        &fixture.chain.state().view(),
+        &retry
+    ));
 }

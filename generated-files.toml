@@ -1097,3 +1097,16 @@ generator = "python3 scripts/petal_weights.py"
 generator_sources = ["scripts/petal_weights.py"]
 inputs = ["crates/iroha_petal/src/kana/weights.rs"]
 check = "python3 scripts/petal_weights.py --check"
+
+[[generated]]
+name = "sccp-solana-bls-constants"
+kind = "file"
+outputs = ["contracts/solana/sccp/program/src/bls/constants.rs"]
+generator = "python3 contracts/solana/sccp/scripts/generate_constants.py --write && rustfmt contracts/solana/sccp/program/src/bls/constants.rs"
+generator_sources = ["contracts/solana/sccp/scripts/generate_constants.py"]
+inputs = [
+  "scripts/sccp_reference/__init__.py",
+  "scripts/sccp_reference/bls12_381.py",
+  "scripts/sccp_reference/hash_to_curve.py",
+]
+check = "python3 contracts/solana/sccp/scripts/generate_constants.py --check"

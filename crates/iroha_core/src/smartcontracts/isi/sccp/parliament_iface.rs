@@ -223,18 +223,22 @@ fn pulse_availability<'world, W: WorldReadOnly>(
     if !installed {
         return Ok(None);
     }
-    let carried = world
-        .consensus_schedule()
-        .ready(next_height)
-        .ok()
-        .is_some_and(|config| {
-            crate::sumeragi::epoch_beacon::required(
-                iroha_data_model::block::consensus::SumeragiRootScope::Global,
-                world,
-                &config.epoch,
-                next_height,
-            ) == Ok(true)
-        });
+    let schedule = world.consensus_schedule();
+    let committed = next_height
+        .checked_sub(1)
+        .filter(|height| *height != 0 && Some(*height) == schedule.tip());
+    let carried = committed
+        .and_then(|height| schedule.ready_after_tip(height))
+        .is_some_and(|config| carries_sortition_pulse(world, &config.epoch, next_height));
+    // The parent's authenticated schedule supplies the network for older
+    // openings, even if a pending boundary cannot yet name the next seats.
+    let pq_network = committed
+        .and_then(|height| schedule.ready(height).ok())
+        .filter(|config| {
+            config.epoch.authorization.beacon
+                == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+        })
+        .map(|config| config.epoch.network_id);
     // One chain has one logical beacon session: every committed pulse names its network.
     let session = world
         .global_beacon_pulses()
@@ -244,14 +248,74 @@ fn pulse_availability<'world, W: WorldReadOnly>(
             iroha_data_model::governance::types::BeaconSessionId::for_network_v1(&pulse.network_id)
         });
     Ok(Some(move |slot| {
-        (slot == next_height && carried)
-            || session.is_some_and(|session| {
-                world
-                    .global_beacon_pulse_slots()
-                    .get(&(session, slot))
-                    .is_some()
-            })
+        if slot == 0 || slot > next_height {
+            return false;
+        }
+        if slot == next_height {
+            return carried;
+        }
+        if let Some(network) = pq_network {
+            return crate::beacon::verified_pq_governance_pulse_v1(world, &network, slot).is_some();
+        }
+        session.is_some_and(|session| {
+            world
+                .global_beacon_pulse_slots()
+                .get(&(session, slot))
+                .is_some()
+        })
     }))
+}
+
+/// The freeze at B−2 is a mandatory control too, but cannot supply randomness.
+/// Only the opening at B−1 can make governance work due in the candidate.
+fn carries_sortition_pulse(
+    world: &impl WorldReadOnly,
+    epoch: &iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1,
+    height: u64,
+) -> bool {
+    height > 1
+        && height >= epoch.authorization.first_height
+        && height.checked_add(1) == Some(epoch.authorization.last_height)
+        && crate::sumeragi::epoch_beacon::required(
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            world,
+            epoch,
+            height,
+        ) == Ok(true)
+}
+
+/// The panel owner reads only the ID. The draw issuer checks the original network and carrier.
+pub(super) struct PausePulse {
+    pub(super) pulse_id: [u8; 32],
+    network_id: iroha_data_model::NetworkId,
+    height: u64,
+}
+
+/// Only the original global execution can authorize a panel. On a PQ root
+/// the pristine schedule step admits the verified opening before G0 runs.
+/// Neither a historical opening nor an ordinary World overlay is a source.
+pub(super) fn original_pause_pulse(state: &crate::state::StateBlock<'_>) -> Option<PausePulse> {
+    use crate::state::StateReadOnly;
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+    let height = state._curr_block.height().get();
+    if state.sumeragi_schedule.original_root_scope()? != SumeragiRootScope::Global {
+        return None;
+    }
+    if let Some(pulse) = state.sumeragi_schedule.original_native_pulse() {
+        return Some(PausePulse {
+            pulse_id: pulse.pulse_id,
+            network_id: pulse.network_id,
+            height: pulse.height,
+        });
+    }
+    let network_id = *state.network_id();
+    let (pulse_id, _) =
+        crate::beacon::verified_pq_governance_pulse_v1(&state.world, &network_id, height)?;
+    Some(PausePulse {
+        pulse_id,
+        network_id,
+        height,
+    })
 }
 
 /// Borrowed original parent draw. The external owner enforces the 8 MiB / 65,536
@@ -295,10 +359,7 @@ pub(super) fn pause_draw<'a, 'world>(
     use ivm::error::ExecutionDeferral::LocalInvariantViolation;
 
     let world = &state.world;
-    let pulse = state
-        .sumeragi_schedule
-        .original_native_pulse()
-        .ok_or(LocalInvariantViolation)?;
+    let pulse = original_pause_pulse(state).ok_or(LocalInvariantViolation)?;
     let parent = state
         .native_execution_tip()
         .ok_or(LocalInvariantViolation)?;
@@ -417,6 +478,50 @@ pub(super) fn pause_eligibility<'a, W: crate::state::WorldReadOnly + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_pq_opening_supplies_sortition_not_the_freeze_or_boundary() {
+        use super::super::test_support::{blank_state, header};
+        use iroha_data_model::sumeragi_finality::{
+            authenticated_genesis, test_fixtures::NativeFinalityFixture,
+        };
+        let chain = NativeFinalityFixture::start_pq_beacon("parliament-pq-opening");
+        let (epoch, _) = authenticated_genesis(chain.genesis()).unwrap().into_parts();
+        let state = blank_state();
+        let block = state.block(header(2));
+        let last = epoch.authorization.last_height;
+        assert!(
+            crate::sumeragi::epoch_beacon::required(
+                iroha_data_model::block::consensus::SumeragiRootScope::Global,
+                &block.world,
+                &epoch,
+                last - 2,
+            )
+            .unwrap()
+        );
+        for height in [0, 1, last - 2, last, u64::MAX] {
+            assert!(!carries_sortition_pulse(&block.world, &epoch, height));
+        }
+        assert!(carries_sortition_pulse(&block.world, &epoch, last - 1));
+        assert!(original_pause_pulse(&block).is_none());
+    }
+
+    #[test]
+    fn a_missing_parent_schedule_does_not_announce_a_future_opening() {
+        use crate::{
+            runtime::{activate_additions_for_testing, catalog::additions::PARLIAMENT_ANONYMOUS},
+            state::World,
+        };
+        let world = World::new();
+        activate_additions_for_testing(&world, PARLIAMENT_ANONYMOUS.module).unwrap();
+        let block = world.block();
+        for next in [0, 1, 2, u64::MAX] {
+            let available = pulse_availability(&block, next).unwrap().unwrap();
+            for slot in [0, 1, next.saturating_sub(1), next, u64::MAX] {
+                assert!(!available(slot));
+            }
+        }
+    }
 
     #[test]
     fn the_binding_ballot_is_unavailable_until_the_parliament_provides_it() {

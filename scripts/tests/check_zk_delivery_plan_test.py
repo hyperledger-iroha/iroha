@@ -3502,14 +3502,14 @@ class CommandLineTests(unittest.TestCase):
 class RepositoryFileTests(unittest.TestCase):
     """The real graph, plan and ledger; each pin changes only with a deliberate edit."""
 
-    CONSTRAINTS_SHA256 = "ba253b1cd565510b4ebddff0752226dbce82fcefbb460257d029790dbc55380d"
-    DELIVERY_SURFACES_SHA256 = "b09e271cb83139ac0f223868c9441a19f9ac5ebfb3dd582c64093522f074c4cd"
+    CONSTRAINTS_SHA256 = "8b600ebee51f969987969b0e0d178030134a3dccda460b9651a8c77db00896ad"
+    DELIVERY_SURFACES_SHA256 = "629ae1fc60b8fe5ce21b4cc6b689585cf00917232dfa623d857be11da13311d0"
     LEDGER_FINGERPRINT = "224122c9908cf16222641c34800f84eea3cc4e55a0e68d05953ebdd984ca9bae"
     # The whole ledger, including the text its source fingerprint leaves out (titles, severities, mappings).
-    LEDGER_SHA256 = "b5208231ce1568242cc42eadbc0fceb6cddd7b5e0084db79daef4676fea53d0d"
+    LEDGER_SHA256 = "3e6d419e1c54868ccfebc9953acfa326e405c09c60f888269a9e20d6dcae6cc7"
     REQUIRED_TASK_IDS = [
         "B.1", "B.2", "B.3", "G.1", "G.2", "G.3", "G.4", "G.5", "M.1", "M.2", "M.3", "R.0", "R.3", "R.7", "R.8",
-        "R.9", "R.10", "R.11", "R.12", "C.8", "C.9", "X.5", "X.6", "P.7", "P.8", "P.9", "T.1", "E.1", "F.5",
+        "R.9", "R.10", "R.11", "R.12", "C.8", "C.9", "X.6", "P.7", "P.8", "P.9", "T.1", "E.1", "F.5",
     ]
     NON_GATING_TASKS = ["H.3", "V.4", "V.6", "S.6", "A.4", "B.3", "P.6", "V.3", "V.5"]
     ORIGINAL_TASK_IDS = [
@@ -3530,10 +3530,10 @@ class RepositoryFileTests(unittest.TestCase):
         report = CHECKER.check_plan(self.graph, self.plan, self.ledger, REPOSITORY)
         self.assertEqual(report["errors"], [])
         self.assertIs(report["ok"], True)
-        self.assertEqual((report["task_count"], report["delivery_count"]), (91, 32))
+        self.assertEqual((report["task_count"], report["delivery_count"]), (86, 29))
         self.assertEqual(report["roots"], sorted(self.graph["start_immediately"]))
         self.assertEqual(len(report["roots"]), 15)
-        self.assertEqual(sum(report["status_counts"].values()), 91)
+        self.assertEqual(sum(report["status_counts"].values()), 86)
         # Every task is counted, and the total is the number of open items.
         self.assertEqual(list(report["open_platform_todos"]), sorted(record["id"] for record in self.graph["tasks"]))
         self.assertEqual(sum(report["open_platform_todos"].values()), report["open_platform_todo_total"])

@@ -153,6 +153,7 @@ fn rehearse() -> Result<()> {
         &Prefix {
             policy: policy_path,
             export: export.path().to_owned(),
+            decision_export: None,
             height: 5,
         },
         mirror.path(),

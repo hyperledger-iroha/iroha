@@ -48,6 +48,54 @@ cargo build -p irohad_lib --release --no-default-features --lib
 
 This flag can be combined with the `--features` flag in order to precisely specify the feature set that you wish.
 
+### PQ enrollment on a newly founded Taira network
+
+When the signed global NPoS genesis selects `sumeragi_pq_beacon` version `v1`,
+each validator needs the ordinary ML-DSA-65 enrollment. Run this once in that
+validator's private working directory after verifying the signed genesis and
+the separate genesis and validator public keys.
+
+```bash
+iroha3d_taira enroll --network-id "$NETWORK_ID" \
+  --genesis-authority "$GENESIS_PUBLIC_KEY" --validator "$VALIDATOR_PUBLIC_KEY" \
+  --replicas 3 --retain-public-stock
+```
+
+By default each seat exports every decision. On a newly enrolled replica,
+`--omit-decision-export` skips the redundant public decision files. Keep at
+least one full export from genesis and an independent recovery copy for
+Stock witnesses. All seats still need local vote, quorum, beacon and session
+retention. See [the replica layout](../../docs/source/sumeragi_pq_archive.md#replica-decision-exports).
+
+The example uses four validators. Exchange and authenticate only their public
+`pq-finality/export/enrollment.norito` files. In each private working directory,
+use the independently verified SHA-256, network ID and chain label to install the
+same pins in signed committee order.
+
+```bash
+iroha3d_taira pins --genesis "$SIGNED_GENESIS" --genesis-sha256 "$GENESIS_SHA256" \
+  --network-id "$NETWORK_ID" --chain "$CHAIN" \
+  --enrollment "$SEAT_1" --enrollment "$SEAT_2" \
+  --enrollment "$SEAT_3" --enrollment "$SEAT_4"
+```
+
+Check that all four `pq-finality/pins.norito` files are identical before authorizing
+the inventory. The command refuses to replace a different file. Configure the
+three vote mirrors before startup. A full node also needs the public PQ draw files
+for replay. This launcher currently attaches that source only for enrolled validators.
+See the [installation and recovery instructions](../../docs/source/sumeragi_pq_archive.md).
+
+For the unsigned founding plan, `iroha taira race-plan --taira-foundation --pq-beacon`
+takes the six heights, six qualification digests and output directory documented in
+[Stock replay](../../docs/source/stock_replay.md). Before signing, run
+`iroha taira check-race-fees --custom PATH` on the original custom parameters
+object containing the single proposed `root_fees_v1`. Both commands run offline.
+
+Keep custody and signing records local and current. Never roll the whole
+directory back, overwrite it, or repeat enrollment after an interruption.
+Startup checks the pins and binds the PQ ceremony directories before replay.
+`enroll-taira` is reserved for the original network's BLS migration.
+
 ### Runtime checkpoint transport
 
 `--receive-runtime-checkpoint-from <Torii-origin-or-package-URL>

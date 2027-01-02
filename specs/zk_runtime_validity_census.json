@@ -883,17 +883,27 @@
    "owner": null,
    "path": "crates/irohad/src/main.rs",
    "symbol": "install_zk_config_before_kura_replay",
-   "gates": "Reads and writes of `config.zk` outside the configuration crate: the daemon installing local resources into State (install_node_zk), starting the local diagnostic ZK lane from the node's own verifier settings, FASTPQ prover selection, device labels and the offline replay check, which restores a snapshot with the node's ZK resources as Strict startup does; the staged-genesis builder and the test network installing the same local resources; and the localnet builder passing the settings value to the execution-policy digest.",
+   "gates": "The Taira profile sets the local FASTPQ sidecar size when the operator omits it. Other uses of `config.zk` include the daemon installing local resources into State (install_node_zk), starting the local diagnostic ZK lane from the node's own verifier settings, FASTPQ prover selection, device labels and the offline replay check, which restores a snapshot with the node's ZK resources as Strict startup does; the staged-genesis builder and the test network installing the same local resources; and the localnet builder passing the settings value to the execution-policy digest.",
    "decided_by": "Stays node-local: the settings value a configuration produces holds this node's local resources and the protocol-default validity values, because the node schema has no validity field (cfg.zk.node_schema).",
    "attribution": "read",
-   "note": "Negative test: installs_actual_zk_and_settlement_config_before_kura_replay (irohad) asserts that an SCCP limit placed in a settings value by hand does not reach State. The writes are `config.zk.fastpq.*` assignments of the daemon's FASTPQ command-line overrides. The two startup_preparation reads moved from main: one configures local FASTPQ sidecar limits, and one supplies node ZK resources to snapshot recovery before the same install/replay boundary; neither introduces an independent validity-policy owner. iroha_test_network retained_genesis.rs passes the runtime ZK configuration to config::validate_genesis_with_runtime_config, which installs it through install_node_zk (local resources only); the committed policy of the genesis under validation supplies validity.",
+   "note": "Negative test: installs_actual_zk_and_settlement_config_before_kura_replay (irohad) asserts that an SCCP limit placed in a settings value by hand does not reach State. The daemon writes `config.zk.fastpq.*` for command-line overrides. SoraProfileSelection::apply supplies the default for `proof_sidecar_max_bytes` on Taira and preserves an explicit value. Kura applies it to local proof persistence. The two startup_preparation reads moved from main: one configures local FASTPQ sidecar limits, and one supplies node ZK resources to snapshot recovery before the same install/replay boundary; neither introduces an independent validity-policy owner. iroha_test_network retained_genesis.rs passes the runtime ZK configuration to config::validate_genesis_with_runtime_config, which installs it through install_node_zk (local resources only); the committed policy of the genesis under validation supplies validity.",
    "tests": [
+    {
+     "path": "crates/iroha_config/src/sora_profile.rs",
+     "name": "taira_fastpq_storage_applies_to_sora_validators_and_observers"
+    },
+    {
+     "path": "crates/iroha_config/src/sora_profile.rs",
+     "name": "explicit_and_inherited_fastpq_limits_keep_the_whole_parsed_policy"
+    },
     {
      "path": "crates/irohad/src/main.rs",
      "name": "installs_actual_zk_and_settlement_config_before_kura_replay"
     }
    ],
    "sites": [
+    ["crates/iroha_config/src/sora_profile.rs", "node_config_read", "zk", 1],
+    ["crates/iroha_config/src/sora_profile.rs", "zk_settings_write", "fastpq", 1],
     ["crates/iroha_deploy/src/genesis/staging.rs", "node_config_read", "zk", 1],
     ["crates/iroha_deploy/src/localnet/service_authorities.rs", "node_config_read", "zk", 1],
     ["crates/iroha_test_network/src/config.rs", "node_config_read", "zk", 1],
@@ -1255,19 +1265,6 @@
    ]
   },
   {
-   "id": "env.zk_x509.diagnostic_prover",
-   "kind": "environment",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs",
-   "symbol": "IROHA_X509_PUBLIC_CANDIDATE",
-   "gates": "The ZK-X509 diagnostic prover reads its output directory and a public candidate selector from the environment.",
-   "decided_by": "Stays local: a measurement harness (E.1), not admission.",
-   "attribution": "read",
-   "note": "engine_prover_diagnostic.rs produces measurements; the verifier path reads no environment.",
-   "sites": []
-  },
-  {
    "id": "gate.privacy.activation_registry",
    "kind": "activation_lifecycle",
    "status": "done",
@@ -1373,29 +1370,23 @@
    "id": "gate.zk_x509.activation_readiness",
    "kind": "activation_lifecycle",
    "status": "unsupported",
-   "owner": "X.3",
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-   "symbol": "require_consensus_security_v1",
-   "gates": "X509 consensus use reports JointSecurityReductionIncomplete for the missing joint round-by-round/Fiat–Shamir construction.",
-   "decided_by": "Complete the two-domain joint reduction and its exact implementation correspondence. Review/resource certificates are not inputs to this refusal.",
+   "owner": "P.6",
+   "path": "crates/iroha_core_privacy/src/privacy_profiles.rs",
+   "symbol": "JointSecurityReductionIncomplete",
+   "gates": "X509 consensus use reports JointSecurityReductionIncomplete: no native engine exists.",
+   "decided_by": "The compiled profile arm is a constant refusal until governance retires the protocol. No record, configuration or feature changes it.",
    "attribution": "read",
    "anchors": [
     {
-     "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-     "contains": "pub(crate) fn require_consensus_security_v1()"
+     "path": "crates/iroha_core_privacy/src/privacy_profiles.rs",
+     "contains": "Err(CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete { protocol_id })"
     }
    ],
    "sites": [],
    "tests": [
     {
-     "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-     "name": "documentary_evidence_cannot_supply_the_missing_joint_security_construction"
-    }
-   ],
-   "removed": [
-    {
-     "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-     "contains": "require_activation_readiness_v1"
+     "path": "crates/iroha_core_privacy/src/privacy_profiles_tests.rs",
+     "name": "zk_x509_keeps_its_exact_refusal_without_an_engine"
     }
    ]
   },
@@ -1487,7 +1478,7 @@
     ["crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs", "chain_literal", "TairaGlobal", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "bsc-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ethereum-mainnet", 1],
-    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "solana-mainnet", 1],
+    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "solana-testnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "sora-taira", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-testnet", 1],
@@ -3292,7 +3283,6 @@
    "sites": [
     ["crates/iroha_core/src/da/proofs.rs", "unavailable", "unsupported", 2],
     ["crates/iroha_core_zk/src/lib.rs", "unavailable", "unsupported", 6],
-    ["crates/iroha_core_zk/src/rns_native_source_v1.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core_zk/src/verification.rs", "unavailable", "unsupported", 4],
     ["crates/iroha_data_model/src/zk_validity_policy.rs", "unavailable", "unsupported", 2],
     ["crates/iroha_zkp_halo2/src/errors.rs", "unavailable", "unsupported", 1],
@@ -3347,13 +3337,12 @@
    "kind": "activation_lifecycle",
    "status": "local_resource",
    "owner": "F.4",
-   "path": "crates/iroha_core_zk/src/rns_native_source_v1.rs",
-   "symbol": "UnsupportedPlatform",
+   "path": "crates/iroha_zkp_halo2/src/generalized_bulletproof.rs",
+   "symbol": "RandomnessUnavailable",
    "gates": "generic proof admission: typed failures of this node's own entropy source, allocator, storage, accelerator, host or platform (RandomnessUnavailable, EntropyUnavailable, AllocationUnavailable, UnsupportedPlatform and the like).",
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "sites": [
-    ["crates/iroha_core_zk/src/rns_native_source_v1.rs", "unavailable", "local_resource", 4],
     ["crates/iroha_zkp_halo2/src/generalized_bulletproof.rs", "unavailable", "local_resource", 2]
    ]
   },
@@ -4117,18 +4106,13 @@
    "attribution": "read",
    "note": "Revocation of a committed issuer, credential or policy record. The checker derives the class from the source: the identifier is the name of an enum whose variants are exactly `Active` and `Revoked`, with or without `Superseded` (census `scan.revocation_enums`). The record is usable from the transaction that registers it; nothing is activated. The task acceptance requires key and policy revocation to be preserved, so these checks stay. Remaining field reads named lifecycle in Core, verifier, statement, issuance and release composition code inspect these issuer, credential, CRL or policy records; they are not protocol availability lifecycle records.",
    "sites": [
-    ["crates/iroha_core/src/privacy_release_evidence.rs", "activation", "revocation_state", 1],
     ["crates/iroha_core/src/privacy_release_evidence/network_actions/retained.rs", "activation", "revocation_state", 2],
     ["crates/iroha_core/src/smartcontracts/isi/privacy.rs", "activation", "lifecycle", 7],
     ["crates/iroha_core/src/smartcontracts/isi/privacy.rs", "activation", "revocation_state", 10],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/merkle.rs", "activation", "lifecycle", 15],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/merkle.rs", "activation", "revocation_state", 4],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs", "activation", "lifecycle", 3],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs", "activation", "revocation_state", 4],
     ["crates/iroha_core_privacy/src/privacy_state.rs", "activation", "lifecycle", 17],
     ["crates/iroha_core_privacy/src/privacy_state.rs", "activation", "revocation_state", 22],
-    ["crates/iroha_core_privacy/src/privacy_verifier.rs", "activation", "lifecycle", 2],
-    ["crates/iroha_core_privacy/src/privacy_verifier.rs", "activation", "revocation_state", 4],
+    ["crates/iroha_core_privacy/src/privacy_verifier.rs", "activation", "lifecycle", 1],
+    ["crates/iroha_core_privacy/src/privacy_verifier.rs", "activation", "revocation_state", 2],
     ["crates/iroha_data_model/src/privacy/credentials.rs", "activation", "lifecycle", 65],
     ["crates/iroha_data_model/src/privacy/credentials.rs", "activation", "revocation_state", 42],
     ["crates/iroha_data_model/src/privacy/statements.rs", "activation", "lifecycle", 7],
@@ -4198,7 +4182,6 @@
    "attribution": "read",
    "note": "Release/deployment records remain portable diagnostic evidence with authentic signatures, restart/canary/convergence checks and canonical tuples. Their committed World storage and registration instruction are removed. Capability readiness is the actual native Available/Unavailable result; neither a qualification record nor an all-protocol release manifest authorizes proof submission.",
    "sites": [
-    ["crates/iroha_core_privacy/src/privacy_profiles.rs", "qualification", "readiness", 4],
     ["crates/iroha_data_model/src/privacy.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/privacy/capability_manifest.rs", "qualification", "readiness", 17],
     ["crates/iroha_data_model/src/privacy/release_manifest.rs", "qualification", "qualification", 67],
@@ -4233,14 +4216,14 @@
    "note": "Two groups. The accurate errors of an engine or profile this binary does not complete: `EngineUnavailable`, `ProtocolUnavailable`, `CompiledProfileUnavailable`, `PrivacyCompiledProfileUnavailableReasonV1` and `UnsupportedCompression`, and the typed refusal of the single Exact12 dispatch, `PrivacyVerificationErrorV1::UnsupportedOperation` carrying `PrivacyUnsupportedOperationV1` (crates/iroha_core_privacy/src/privacy_dispatch.rs, privacy_verifier.rs; mapped to an instruction error in crates/iroha_core/src/smartcontracts/isi/privacy.rs). That refusal names the role and one concrete limitation of the typed dispatch registry, is returned before any proof byte is read, depends on no activation record, configuration or feature, and replaced the variant that existed only without the `zk-stark` feature, `PrivacyEngineUnavailableFailureV1` (P.1); the owners of the five refused roles are P.15, C.5, P.14 and X.3. Retired protocol lifecycle reasons and activation records are removed; remaining unavailable outcomes represent actual missing native constructions or invalid carried parameters. Issuance-service answers, statement validation and local entropy have their own entries (privacy.issuance_service, privacy.statement_validation, privacy.local_resource). The unsupported-class row in privacy.rs records the instruction error projection of PrivacyVerificationErrorV1::UnsupportedOperation.",
    "sites": [
     ["crates/iroha_core/src/privacy_release_evidence.rs", "unavailable", "unavailable", 5],
-    ["crates/iroha_core/src/privacy_release_evidence/network_actions.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_core/src/privacy_release_evidence/network_actions/retained.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/privacy.rs", "unavailable", "unsupported", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core_privacy/src/privacy_dispatch.rs", "unavailable", "unsupported", 14],
     ["crates/iroha_core_privacy/src/privacy_engines/p256.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_core_privacy/src/privacy_profiles.rs", "unavailable", "unavailable", 17],
+    ["crates/iroha_core_privacy/src/privacy_profiles.rs", "unavailable", "unavailable", 16],
     ["crates/iroha_core_privacy/src/privacy_verifier.rs", "unavailable", "unavailable", 3],
-    ["crates/iroha_core_privacy/src/privacy_verifier.rs", "unavailable", "unsupported", 4],
+    ["crates/iroha_core_privacy/src/privacy_verifier.rs", "unavailable", "unsupported", 10],
     ["crates/iroha_data_model/src/privacy/capability_manifest.rs", "unavailable", "unavailable", 8],
     ["crates/iroha_data_model/src/privacy/protocol.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_data_model/src/privacy/protocol.rs", "unavailable", "unsupported", 2]
@@ -4294,7 +4277,7 @@
    "gates": "Exact12 privacy protocol registry: typed rejections of a carried value the statement format does not define.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`UnsupportedDisclosedAttributeIndex` and `UnsupportedX509DisclosedAttributeIndex` in crates/iroha_data_model/src/privacy/credentials.rs, proofs.rs and statements.rs, and `UnsupportedSimpleValue` in the Vega CBOR reader: validation of carried bytes, the same on every validator. No operation is unfinished and nothing is switched.",
+   "note": "`UnsupportedDisclosedAttributeIndex` and `UnsupportedX509DisclosedAttributeIndex` in crates/iroha_data_model/src/privacy/credentials.rs, proofs.rs and statements.rs: validation of carried bytes, the same on every validator. No operation is unfinished and nothing is switched.",
    "sites": [
     ["crates/iroha_data_model/src/privacy/credentials.rs", "unavailable", "unsupported", 2],
     ["crates/iroha_data_model/src/privacy/proofs.rs", "unavailable", "unsupported", 1],
@@ -4522,7 +4505,7 @@
    "gates": "SCCP proofs: code that names an activation or a lifecycle state.",
    "decided_by": "Outside the ZK delivery plan; recorded for visibility only.",
    "attribution": "path_rule",
-   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The installed SCCP storage transform and the runtime layout table name SccpLcProfileActivationV1 as the stored value type. The network key expands while the profile row retains its type. These declarations do not activate a profile. The module names that an SCCP catalog addition may follow are listed by ReleaseCatalog::native_bundles in runtime/catalog/single_rebind.rs; the governed selection still activates the addition.",
+   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The installed SCCP storage transform and the runtime layout table name SccpLcProfileActivationV1 as the stored value type. The network key expands while the profile row retains its type. These declarations do not activate a profile. The module names that an SCCP catalog addition may follow are listed by ReleaseCatalog::native_bundles in runtime/catalog/single_rebind.rs; the governed selection still activates the addition. The founding of a testnets network (sccp/init.rs) calls activate_founding_profiles in sccp/light_clients.rs, which records one fixed version of each source chain whose verifier and hash the signed genesis selects, with activation_height one block after genesis and proposal_id zero. A release that compiles further versions writes the same rows, a later version that the genesis selects gets none, and a smaller foundation writes none.",
    "sites": [
     ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 10],
     ["crates/iroha_cli/src/sccp/origin.rs", "activation", "activation", 9],
@@ -4538,14 +4521,15 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/execution/event_graph.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/restoration.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/restoration/facts/taira.rs", "activation", "activation", 2],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/generation_record.rs", "activation", "activation", 3],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/generation_record.rs", "activation", "activation", 5],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/generations.rs", "activation", "activation", 7],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "activation", "activation", 40],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "suspended", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs", "activation", "activation", 8],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "activation", "activation", 13],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "activation", "activation", 19],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/init.rs", "activation", "activation", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "activation", "activation", 23],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read.rs", "activation", "activation", 2],
@@ -4576,7 +4560,7 @@
     ["crates/iroha_data_model/src/sccp/events.rs", "activation", "activation", 6],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "suspended", 1],
     ["crates/iroha_data_model/src/sccp/generation.rs", "activation", "activation", 2],
-    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 20],
+    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 19],
     ["crates/iroha_data_model/src/sccp/governance.rs", "unavailable", "suspended", 6],
     ["crates/iroha_data_model/src/sccp/light_client.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/native.rs", "activation", "activation", 5],
@@ -4652,7 +4636,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery.rs", "wall_clock", "instant", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/execution.rs", "time_budget", "deadline", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "time_budget", "deadline", 10],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "time_budget", "deadline", 30],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "time_budget", "deadline", 31],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "wall_clock", "instant", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/evidence.rs", "time_budget", "deadline", 5],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "time_budget", "deadline", 6],
@@ -4717,7 +4701,7 @@
    "gates": "Native canonical capability decoding, expected network, selected tuple and final construction checks.",
    "decided_by": "Actual selected implementation and current bounded policy; no documentary activation or qualification record.",
    "attribution": "read",
-   "note": "Native C/JNI/N-API consumers validate canonical archives and network/genesis, compare the selected remote/local semantic tuple and enforce effective resource limits. privacy_construction.rs owns shared final-construction validation; the dedicated X509 owner retains the original prepared transaction. Missing native security construction remains a typed refusal, not a flag or release receipt. The fixture codecs transport diagnostic data.",
+   "note": "Native C/JNI/N-API consumers validate canonical archives and network/genesis, compare the selected remote/local semantic tuple and enforce effective resource limits. privacy_construction.rs owns shared final-construction validation. Missing native security construction remains a typed refusal, not a flag or release receipt. The fixture codecs transport diagnostic data.",
    "sites": [
     ["crates/connect_norito_bridge/src/lib.rs", "global_manifest", "capability_manifest", 8],
     ["crates/connect_norito_bridge/src/lib.rs", "global_manifest", "exact12", 17],
@@ -4728,12 +4712,8 @@
     ["crates/connect_norito_bridge/src/platform_jni/part_3.rs", "global_manifest", "exact12", 12],
     ["crates/connect_norito_bridge/src/privacy_construction.rs", "global_manifest", "capability_manifest", 6],
     ["crates/connect_norito_bridge/src/privacy_construction.rs", "global_manifest", "exact12", 4],
-    ["crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs", "global_manifest", "capability_manifest", 2],
-    ["crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs", "global_manifest", "exact12", 3],
-    ["crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs", "qualification", "readiness", 2],
     ["crates/iroha_js_host/src/lib.rs", "global_manifest", "capability_manifest", 3],
-    ["crates/iroha_js_host/src/lib.rs", "global_manifest", "exact12", 11],
-    ["crates/iroha_js_host/src/privacy_x509_transaction.rs", "global_manifest", "exact12", 5]
+    ["crates/iroha_js_host/src/lib.rs", "global_manifest", "exact12", 11]
    ]
   },
   {
@@ -5234,105 +5214,6 @@
    ]
   },
   {
-   "id": "vega.revocation_state",
-   "kind": "activation_lifecycle",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core/src/privacy_release_evidence/vega.rs",
-   "symbol": "PrivacyVegaIssuerRecordLifecycleV1",
-   "gates": "Vega credentials: the in-force state of a committed record, a lifecycle enum whose variants are exactly Active and Revoked (or Active, Superseded and Revoked), and the record field that holds it.",
-   "decided_by": "Committed State already decides it.",
-   "attribution": "read",
-   "note": "Revocation of a committed issuer, credential or policy record. The checker derives the class from the source: the identifier is the name of an enum whose variants are exactly `Active` and `Revoked`, with or without `Superseded` (census `scan.revocation_enums`). The record is usable from the transaction that registers it; nothing is activated. The task acceptance requires key and policy revocation to be preserved, so these checks stay.",
-   "sites": [
-    ["crates/iroha_core/src/privacy_release_evidence/vega.rs", "activation", "revocation_state", 2],
-    ["crates/iroha_core_privacy/src/privacy_engines/vega.rs", "activation", "lifecycle", 1],
-    ["crates/iroha_core_privacy/src/privacy_engines/vega.rs", "activation", "revocation_state", 2]
-   ]
-  },
-  {
-   "id": "vega.qualification",
-   "kind": "readiness_qualification",
-   "status": "open",
-   "owner": "P.14",
-   "path": "crates/iroha_core_privacy/src/privacy_engines/vega/artifacts.rs",
-   "symbol": "VegaMdlFigure9ArtifactQualificationErrorV1",
-   "gates": "Vega credentials: code that names a qualification, a readiness record or a reviewer.",
-   "decided_by": "Remove as a prerequisite of use. Proof validity under the committed relation, key and policy State decides; qualification and review records stay evidence outside consensus.",
-   "attribution": "read",
-   "note": "`qualify_and_install_vega_mdl_figure9_prover_artifacts_v1`, `qualify_and_install_vega_mdl_figure9_verifier_artifact_v1` and `VegaMdlFigure9ArtifactQualificationErrorV1` (crates/iroha_core_privacy/src/privacy_engines/vega.rs and vega/artifacts.rs): the Figure 9 prover and verifier artifacts are read from a source, compared with the pinned schema, profile, relation, provenance and digests and installed into the process. Until a verifier artifact is installed the engine has none (entry vega.unavailable), so availability of Vega verification on a node depends on a local installation step. `zk_ams_mkhe_readiness_v1` in crates/iroha_zkp_halo2/src/vega.rs is the re-export of the ZK-AMS readiness record (entry zk_ams.qualification).",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/vega.rs", "qualification", "qualification", 3],
-    ["crates/iroha_core_privacy/src/privacy_engines/vega/artifacts.rs", "qualification", "qualification", 36],
-    ["crates/iroha_zkp_halo2/src/vega.rs", "qualification", "readiness", 1]
-   ]
-  },
-  {
-   "id": "vega.unavailable",
-   "kind": "activation_lifecycle",
-   "status": "unsupported",
-   "owner": "P.14",
-   "path": "crates/iroha_core/src/privacy_release_evidence/vega.rs",
-   "symbol": "unavailable",
-   "gates": "Vega credentials: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
-   "decided_by": "For the first group: an unfinished operation keeps an accurate typed error that no configuration, feature or environment changes, and stays mandatory work of the owner; a finished operation removes it. For the second group nothing changes: it is ordinary validation of carried bytes, identical on every validator.",
-   "attribution": "read",
-   "note": "Unfinished engine: `VegaPrivacyActionBuildErrorV1::CompiledProfileUnavailable` (crates/iroha_core_privacy/src/privacy_engines/vega.rs) and the `ProtocolUnavailable`, `EngineUnavailable` and `CompiledProfileUnavailable` outcomes the release-evidence builder records (crates/iroha_core/src/privacy_release_evidence/vega.rs). In privacy_engines/vega.rs the bare `Unavailable` is `VegaRandomSourceErrorV1::Unavailable`, the entropy failure of this node, and `UnsupportedAuthority` / `UnsupportedMultisigAuthority` reject an authority kind the statement does not define. Random-source and artifact-source failures in the other Vega files are entry vega.local_resource.",
-   "sites": [
-    ["crates/iroha_core/src/privacy_release_evidence/vega.rs", "unavailable", "unavailable", 10],
-    ["crates/iroha_core_privacy/src/privacy_engines/vega.rs", "unavailable", "unavailable", 4],
-    ["crates/iroha_core_privacy/src/privacy_engines/vega.rs", "unavailable", "unsupported", 5]
-   ]
-  },
-  {
-   "id": "vega.local_resource",
-   "kind": "activation_lifecycle",
-   "status": "local_resource",
-   "owner": "P.14",
-   "path": "crates/iroha_core_privacy/src/privacy_engines/vega.rs",
-   "symbol": "RandomnessUnavailable",
-   "gates": "Vega credentials: typed failures of this node's own entropy source, allocator, storage, accelerator, host or platform (RandomnessUnavailable, EntropyUnavailable, AllocationUnavailable, UnsupportedPlatform and the like).",
-   "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
-   "attribution": "path_rule",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/vega.rs", "unavailable", "local_resource", 2],
-    ["crates/iroha_core_privacy/src/privacy_engines/vega/artifacts.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_zkp_halo2/src/vega/engine.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_zkp_halo2/src/vega/masked_relaxed.rs", "unavailable", "unavailable", 1]
-   ]
-  },
-  {
-   "id": "vega.statement_validation",
-   "kind": "activation_lifecycle",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core_privacy/src/privacy_engines/vega/cbor.rs",
-   "symbol": "UnsupportedSimpleValue",
-   "gates": "Vega credentials: typed rejections of a carried value the statement format does not define.",
-   "decided_by": "Committed State already decides it.",
-   "attribution": "read",
-   "note": "`UnsupportedDisclosedAttributeIndex` and `UnsupportedX509DisclosedAttributeIndex` in crates/iroha_data_model/src/privacy/credentials.rs, proofs.rs and statements.rs, and `UnsupportedSimpleValue` in the Vega CBOR reader: validation of carried bytes, the same on every validator. No operation is unfinished and nothing is switched.",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/vega/cbor.rs", "unavailable", "unsupported", 2]
-   ]
-  },
-  {
-   "id": "vega.wall_clock",
-   "kind": "wall_clock",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_zkp_halo2/src/vega/secret_msm_timing.rs",
-   "symbol": ".elapsed(",
-   "gates": "Vega credentials: a wall clock or elapsed-time reading on the proof path.",
-   "decided_by": "Committed State already decides it.",
-   "attribution": "path_rule",
-   "note": "Timing harness of the secret multi-scalar multiplication (secret_msm_timing.rs).",
-   "sites": [
-    ["crates/iroha_zkp_halo2/src/vega/secret_msm_timing.rs", "wall_clock", "elapsed", 2],
-    ["crates/iroha_zkp_halo2/src/vega/secret_msm_timing.rs", "wall_clock", "instant", 2]
-   ]
-  },
-  {
    "id": "verange.unavailable",
    "kind": "activation_lifecycle",
    "status": "not_a_gate",
@@ -5510,11 +5391,11 @@
    "gates": "Parliament anonymous ballot lifecycle stages, frozen attempt durations, and the selected runtime support for admitting and completing a production attempt.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "The lifecycle identifiers (FrozenLifecyclePolicyV1, lifecycle_policy, the Lifecycle error field, ParliamentLifecycleParametersV1 with its error type and module, and LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1) name the attempt durations frozen at admission from the committed parliament_lifecycle_v1 parameter and compared with committed block time, and the byte cap of a lifecycle receipt row; `qualification_window_ms` is the frozen duration of the Qualification stage of an attempt. None reads an environment variable, node configuration, feature, digest, chain identity, signer, switch, manifest or wall clock. The release gate of the same product is voting.anonymous_ballot_qualification. Governance certificate lifecycle validation and the attempt identity and CloseQualificationEarly instruction refer to the same committed stage order, frozen policy and governance clock; Qualification here is an attempt stage, distinct from the release qualification of purpose.rs. is_production identifies the carried Qualified or NetworkBootstrap purpose. Core uses it to determine whether a certified attempt is terminal and to require the G3 result owner and handlers at admission. A successor runtime selection must preserve this support while a production attempt is pending. UnsupportedCandidate maps validation of the fixed V1 candidate version and semantic profile, selected only by original genesis, to its typed error; it does not certify qualification. validate_board_lifecycle (parliament_anonymous/ballot_lifecycle.rs) cross-checks a persisted board's opening schedule and closure against the reducer on restore; it reads the same committed stage order and confers no activation authority. anonymous_ballot/output.rs names the committed block-start lifecycle receipts (GovernanceLifecycleItemV1, LifecycleAppliedV1, LifecycleBoardDigestV1); its StartQualification and EndQualification items anchor and end the attempt's Qualification stage and are not the release qualification. The checked attempt constructor initializes the same Qualification stage while retaining an original identity-encoder refusal. Restore checks production attempts for a G3 owner. SCCP rechecks original board lifecycle against its certificate. During installation, UnsupportedRuntime aborts the local overlay. Only a completed policy refusal can lapse the addition. The separate release envelope remains open in voting.anonymous_ballot_qualification.",
+   "note": "The lifecycle identifiers (FrozenLifecyclePolicyV1, lifecycle_policy, the Lifecycle error field, ParliamentLifecycleParametersV1 with its error type and module, and LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1) name the attempt durations frozen at admission from the committed parliament_lifecycle_v1 parameter and compared with committed block time, and the byte cap of a lifecycle receipt row; `qualification_window_ms` is the frozen duration of the Qualification stage of an attempt. None reads an environment variable, node configuration, feature, digest, chain identity, signer, switch, manifest or wall clock. The release gate of the same product is voting.anonymous_ballot_qualification. Governance certificate lifecycle validation and the attempt identity and CloseQualificationEarly instruction refer to the same committed stage order, frozen policy and governance clock; Qualification here is an attempt stage, distinct from the release qualification of purpose.rs. is_production identifies the carried Qualified or NetworkBootstrap purpose. Core uses it to determine whether a certified attempt is terminal and to require the G3 result owner and handlers at admission. A successor runtime selection must preserve this support while a production attempt is pending. UnsupportedCandidate maps validation of the fixed V1 candidate version and semantic profile, selected only by original genesis, to its typed error; it does not certify qualification. validate_board_lifecycle (parliament_anonymous/ballot_lifecycle.rs) cross-checks a persisted board's opening schedule and closure against the reducer on restore; it reads the same committed stage order and confers no activation authority. anonymous_ballot/output.rs names the committed block-start lifecycle receipts (GovernanceLifecycleItemV1, LifecycleAppliedV1, LifecycleBoardDigestV1); its StartQualification and EndQualification items anchor and end the attempt's Qualification stage and are not the release qualification. The checked attempt constructor initializes the same Qualification stage while retaining an original identity-encoder refusal. Restore checks production attempts for a G3 owner. SCCP rechecks original board lifecycle against its certificate. During installation, UnsupportedRuntime aborts the local overlay. It also covers a runtime selection whose application poll owner cannot be read, when polls are installed for the first time. Only a completed policy refusal can lapse the addition. The separate release envelope remains open in voting.anonymous_ballot_qualification.",
    "sites": [
     ["crates/iroha_core/src/governance/parliament_anonymous.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/governance/parliament_anonymous.rs", "chain_condition", "production", 1],
-    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs", "unavailable", "unsupported", 6],
+    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs", "unavailable", "unsupported", 7],
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs", "chain_condition", "production", 1],
@@ -5691,263 +5572,35 @@
    ]
   },
   {
-   "id": "zk_ams.digest_identity",
-   "kind": "digest",
-   "status": "open",
-   "owner": "C.5",
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/release_evidence.rs",
-   "symbol": "validator_binary_digest",
-   "gates": "ZK-AMS and MKHE: code that names a source, binary, build, catalog or release digest.",
-   "decided_by": "A semantic relation and parameter identity in committed State. Source, build and executable digests remain evidence metadata and select no proof guarantee.",
-   "attribution": "read",
-   "note": "`validator_binary_digest` (crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/release_evidence.rs): the digest of the validator binary recorded in ZK-AMS MKHE release evidence. Evidence metadata that the release manifest of entry zk_ams.global_manifest binds; it must not become an admission input.",
-   "sites": [
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/release_evidence.rs", "digest_identity", "binary", 12]
-   ]
-  },
-  {
-   "id": "zk_ams.global_manifest",
-   "kind": "global_manifest",
-   "status": "open",
-   "owner": "C.5",
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-   "symbol": "ZkAmsMkheReleaseManifestV1",
-   "gates": "ZK-AMS and MKHE: code that names the Exact12 catalog, a capability or release manifest or an availability pin.",
-   "decided_by": "Remove. Each protocol is valid by its own committed relation identity and keys; no all-protocol manifest or zero pin decides availability.",
-   "attribution": "read",
-   "note": "`ZkAmsMkheReleaseManifestV1`, `zk_ams_mkhe_release_manifest_v1` and `release_manifest_digest_v1` (crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs): the release manifest of the MKHE construction, whose `require_release_ready_v1` returns `ReleaseUnavailable` until every readiness flag is set (entry zk_ams.qualification).",
-   "sites": [
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs", "global_manifest", "release_manifest", 12]
-   ]
-  },
-  {
-   "id": "zk_ams.qualification",
-   "kind": "readiness_qualification",
-   "status": "unsupported",
-   "owner": "C.5",
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs",
-   "symbol": "readiness",
-   "gates": "ZK-AMS and MKHE: code that names a qualification, a readiness record or a reviewer.",
-   "decided_by": "Remove as a prerequisite of use. Proof validity under the committed relation, key and policy State decides; qualification and review records stay evidence outside consensus.",
-   "attribution": "read",
-   "note": "The compile-time readiness record of ZK-AMS MKHE: `ZkAmsMkheReadinessV1`, `zk_ams_mkhe_readiness_v1`, the `..._READINESS_V1` / `..._READINESS_V2` constants of each relation module and the `..._QUALIFIED_V1` / `..._QUALIFIED_V2` flags they aggregate (crates/iroha_zkp_halo2/src/vega/zk_ams and its mkhe modules). The flags are `false` (entry zk_ams.unfinished_constant): the record states which steps of the construction are not implemented, verified or measured, and the compiled profile reports unavailable while any is open. It depends on no configuration or feature. C.5 finishes the construction; the record is not a permission to be granted.",
-   "sites": [
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "qualification", "readiness", 12],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "qualification", "readiness", 3],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_radix_range_v2.rs", "qualification", "qualification", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1.rs", "qualification", "qualification", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs", "qualification", "qualification", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs", "qualification", "readiness", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs", "qualification", "qualification", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs", "qualification", "readiness", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1.rs", "qualification", "qualification", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs", "qualification", "readiness", 21],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory.rs", "qualification", "qualification", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory.rs", "qualification", "readiness", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_rlwe_direct.rs", "qualification", "qualification", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader.rs", "qualification", "qualification", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_fri_complete.rs", "qualification", "readiness", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_section_codec.rs", "qualification", "qualification", 2]
-   ]
-  },
-  {
-   "id": "zk_ams.unavailable",
-   "kind": "activation_lifecycle",
-   "status": "unsupported",
-   "owner": "C.5",
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-   "symbol": "CompiledProfileUnavailable",
-   "gates": "ZK-AMS and MKHE: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
-   "decided_by": "For the first group: an unfinished operation keeps an accurate typed error that no configuration, feature or environment changes, and stays mandatory work of the owner; a finished operation removes it. For the second group nothing changes: it is ordinary validation of carried bytes, identical on every validator.",
-   "attribution": "read",
-   "note": "`ZkAmsMkheErrorV1::ReleaseUnavailable` (mkhe.rs, manifest.rs: the Phase II/III release gates are not all closed) and `CompiledProfileUnavailable` (crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs): accurate errors of the unfinished MKHE construction. `SourceUnavailable` in the membership and inverse-product modules reports a one-shot source that was already taken, an ordering error inside the prover. The bare `Unavailable` in privacy_engines/zk_ams.rs is the entropy failure of this node (`ProverRandomnessErrorV1::Unavailable`, `MaskedRelaxedRandomErrorV1::Unavailable`). The random source in vega/zk_ams.rs and the platform backend in rns_native_source.rs are entry zk_ams.local_resource. noise_feasibility.rs reports CompleteDirectKeySetUnavailable for its diagnostic DirectThreeRoundAlternative: complete 32-key, 38-digit proof admission is absent. Honest-source/noise accounting does not certify that alternative or alter protocol parameters.",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "unavailable", "unavailable", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/noise_feasibility.rs", "unavailable", "unavailable", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_inverse_product_sumcheck.rs", "unavailable", "unavailable", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_membership_direct.rs", "unavailable", "unavailable", 3]
-   ]
-  },
-  {
-   "id": "zk_ams.local_resource",
-   "kind": "activation_lifecycle",
-   "status": "local_resource",
-   "owner": "C.5",
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-   "symbol": "randomness_unavailable",
-   "gates": "ZK-AMS and MKHE: typed failures of this node's own entropy source, allocator, storage, accelerator, host or platform (RandomnessUnavailable, EntropyUnavailable, AllocationUnavailable, UnsupportedPlatform and the like).",
-   "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
-   "attribution": "path_rule",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "unavailable", "local_resource", 10],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "unavailable", "local_resource", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "unavailable", "local_resource", 1],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_source.rs", "unavailable", "unavailable", 2]
-   ]
-  },
-  {
-   "id": "zk_ams.unfinished_constant",
-   "kind": "activation_lifecycle",
-   "status": "unsupported",
-   "owner": "C.5",
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory.rs",
-   "symbol": "const RANGE_AND_CARRY_RELATIONS_VERIFIED_V1: bool = false;",
-   "gates": "ZK-AMS and MKHE: `bool` constants set to `false` whose names say that a step, relation, engine or integration is available, implemented, verified, qualified, complete or ready.",
-   "decided_by": "Nothing replaces them: each constant is the compile-time record that the named step is not finished, and the code that reads it refuses or reports not-ready. No configuration, feature or environment changes one. The owner sets a constant to `true` only with the implementation it names, and removes the constant when the status record is no longer read.",
-   "attribution": "read",
-   "sites": [
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_radix_range_v2.rs", "unfinished_constant", "false", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra.rs", "unfinished_constant", "false", 7],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1.rs", "unfinished_constant", "false", 3],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1.rs", "unfinished_constant", "false", 3],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1.rs", "unfinished_constant", "false", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs", "unfinished_constant", "false", 6],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs", "unfinished_constant", "false", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/global_lookup_statement_v1/vector_arithmetic_plane_openings_v1.rs", "unfinished_constant", "false", 5],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/phase23_rns_link_external_source.rs", "unfinished_constant", "false", 4],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_centering_subtraction_relation.rs", "unfinished_constant", "false", 8],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_product.rs", "unfinished_constant", "false", 5],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_range_carry_product.rs", "unfinished_constant", "false", 6],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_inventory.rs", "unfinished_constant", "false", 13],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_rlwe_direct.rs", "unfinished_constant", "false", 11],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_existing_radix_commitment_view.rs", "unfinished_constant", "false", 7],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_inverse_product_sumcheck.rs", "unfinished_constant", "false", 3],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_membership_direct.rs", "unfinished_constant", "false", 3],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader.rs", "unfinished_constant", "false", 5],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_q_mask_linear_relations.rs", "unfinished_constant", "false", 6],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_qpcs_fri_complete.rs", "unfinished_constant", "false", 2],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_radix_complement_linear_relation.rs", "unfinished_constant", "false", 8],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_section_codec.rs", "unfinished_constant", "false", 3],
-    ["crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_small_sign_disjointness_product.rs", "unfinished_constant", "false", 5]
-   ]
-  },
-  {
-   "id": "zk_x509.air_selector",
-   "kind": "activation_lifecycle",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_call_bus_stark.rs",
-   "symbol": "ZkX509ShaCallActivationV1",
-   "gates": "ZK-X509: selector and role names of the STARK relation that contain the word `activation`.",
-   "decided_by": "Committed State already decides it.",
-   "attribution": "read",
-   "note": "`ZkX509ShaCallActivationV1` (Required, OptionalPrivate, Inactive), `role_activation_v1`, `expected_activation` and the fixed column `FIX_ACTIVATION_CONTINUE` in the ZK-X509 accumulator, SHA call-bus and RFC 5280 AIR files: whether a row of the trace calls the hash bus. Constraint terms of the relation, identical for every verifier; nothing is switched on at run time. The verifier-owned sha_frame_byte_v1 uses the same schedule selector: a publicly inactive disclosure slot hashes the canonical empty message and has no frame-prefix bytes. Required and privately optional slots retain their message-frame constraints. This classifies the source term only; it does not certify remaining SHA source-linkage or joint-security work.",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_private_links.rs", "activation", "activation", 2],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stark.rs", "activation", "activation", 7],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_binding_glue.rs", "activation", "activation", 2],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_copy_census.rs", "activation", "activation", 2],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_name_policy.rs", "activation", "activation", 1],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_name_values.rs", "activation", "activation", 1],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs", "activation", "activation", 5],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_call_bus_stark.rs", "activation", "activation", 16],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_frame_prefix.rs", "activation", "activation", 3],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/sha_projection_bus.rs", "activation", "activation", 2],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_digest_joins.rs", "activation", "activation", 6],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_public_sha_digests.rs", "activation", "activation", 3]
-   ]
-  },
-  {
-   "id": "zk_x509.digest_identity",
-   "kind": "digest",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-   "symbol": "rustc_commit_hash",
-   "gates": "ZK-X509: code that names a source, binary, build, catalog or release digest.",
-   "decided_by": "A semantic relation and parameter identity in committed State. Source, build and executable digests remain evidence metadata and select no proof guarantee.",
-   "attribution": "read",
-   "note": "Compiler/resource capture identities remain diagnostic evidence only. Ordinary runtime admission does not compile or inspect these certificate fields.",
-   "sites": [
-    ["crates/iroha_core/src/privacy_release_evidence/zk_x509.rs", "digest_identity", "build", 5]
-   ]
-  },
-  {
-   "id": "zk_x509.qualification",
-   "kind": "readiness_qualification",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-   "symbol": "readiness_certificates",
-   "gates": "Retained X509 diagnostic evidence validators and capture-only/test-only bookkeeping.",
-   "decided_by": "No diagnostic certificate decides runtime validity; the concrete missing joint security construction is reported separately.",
-   "attribution": "read",
-   "note": "The old checklist is now test-only diagnostic evidence. The soundness arithmetic is conditional and cannot establish the missing joint reduction. Resource certificate validation is confined to diagnostic capture/test builds.",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs", "qualification", "readiness", 1]
-   ]
-  },
-  {
    "id": "zk_x509.time_budget",
    "kind": "wall_clock",
    "status": "not_a_gate",
    "owner": null,
-   "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-   "symbol": "deadline_exclusive_millis",
+   "path": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
+   "symbol": "presentation_deadline_unix_ms",
    "gates": "ZK-X509: a timeout, deadline or millisecond budget on the proof path.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`presentation_deadline_unix_ms` (crates/iroha_data_model/src/privacy/zk_x509_interval.rs) is a const function of the signed certificate and CRL intervals and the presentation window (X.1); `deadline_exclusive_millis` in crates/iroha_core/src/privacy_release_evidence/zk_x509.rs compares measured prover finish times of release evidence with that statement deadline, in a tool that no validator runs. No local clock decides validity. PrivacyZkX509HolderScheduleV1::assess in the same file is a holder-side estimate that compares its own planned completion with that statement deadline and answers WithinBudget or Reprepare; it never accepts or extends the deadline and no validator runs it. Holder lifecycle prepare/release budget checks preserve the original signed deadline; those local scheduling decisions cannot extend a statement or alter validator validity.",
+   "note": "`presentation_deadline_unix_ms` (crates/iroha_data_model/src/privacy/zk_x509_interval.rs) is a const function of the signed certificate and CRL intervals and the presentation window (X.1). No local clock decides validity. PrivacyZkX509HolderScheduleV1::assess in the same file is a holder-side estimate that compares its own planned completion with that statement deadline and answers WithinBudget or Reprepare; it never accepts or extends the deadline and no validator runs it.",
    "sites": [
-    ["crates/iroha_core/src/privacy_release_evidence/zk_x509.rs", "time_budget", "deadline", 3],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder/lifecycle.rs", "time_budget", "deadline", 2],
     ["crates/iroha_data_model/src/privacy/zk_x509_interval.rs", "time_budget", "deadline", 4]
-   ]
-  },
-  {
-   "id": "zk_x509.unavailable",
-   "kind": "activation_lifecycle",
-   "status": "unsupported",
-   "owner": "X.4",
-   "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-   "symbol": "ProtocolUnavailable",
-   "gates": "ZK-X509: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
-   "decided_by": "For the first group: an unfinished operation keeps an accurate typed error that no configuration, feature or environment changes, and stays mandatory work of the owner; a finished operation removes it. For the second group nothing changes: it is ordinary validation of carried bytes, identical on every validator.",
-   "attribution": "read",
-   "note": "Release capture and native X509 consumers report an unavailable selected construction. JointSecurityReductionIncomplete remains an explicit runtime refusal until the missing joint security reduction is established; no activation or qualification receipt can substitute.",
-   "sites": [
-    ["crates/iroha_core/src/privacy_release_evidence/zk_x509.rs", "unavailable", "unavailable", 6],
-    ["crates/iroha_core_privacy/src/privacy_verifier/x509_attachment.rs", "unavailable", "unsupported", 1]
    ]
   },
   {
    "id": "zk_x509.local_resource",
    "kind": "activation_lifecycle",
    "status": "local_resource",
-   "owner": "X.4",
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stark.rs",
-   "symbol": "RandomnessUnavailable",
+   "owner": "I.3",
+   "path": "crates/iroha_core/src/smartcontracts/ivm/host/x509_attachment.rs",
+   "symbol": "AllocationDeferred",
    "gates": "ZK-X509: typed failures of this node's own entropy source, allocator, storage, accelerator, host or platform (RandomnessUnavailable, EntropyUnavailable, AllocationUnavailable, UnsupportedPlatform and the like).",
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "sites": [
     ["crates/iroha_core/src/executor/attachment_custody/x509.rs", "unavailable", "local_resource", 1],
-    ["crates/iroha_core/src/smartcontracts/ivm/host/x509_attachment.rs", "unavailable", "local_resource", 6],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/accumulator_stark.rs", "unavailable", "local_resource", 5],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark.rs", "unavailable", "local_resource", 5],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform.rs", "unavailable", "local_resource", 1]
+    ["crates/iroha_core/src/smartcontracts/ivm/host/x509_attachment.rs", "unavailable", "local_resource", 6]
    ],
-   "note": "X509 attachment custody keeps original decode/allocation refusal typed through SignedAttachmentErrorV1::LocalResource. The IVM owner maps original local failures to AllocationDeferred or ExecutionDeferred, preserving charged ownership through queue application; they do not become proof-invalidity verdicts. This source census is not whole-node local-resource qualification. The native CPU adapter supplies a DeviceUnavailable callback while setting backend=None; columns_v1 consequently selects the existing CPU branch before that callback can be invoked. This syntactic resource token adds no proof-validity or activation condition."
-  },
-  {
-   "id": "zk_x509.wall_clock",
-   "kind": "wall_clock",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-   "symbol": ".elapsed(",
-   "gates": "ZK-X509: a wall clock or elapsed-time reading on the proof path.",
-   "decided_by": "Committed State already decides it.",
-   "attribution": "path_rule",
-   "note": "Timing of the ZK-X509 diagnostic prover and of release evidence collection. The 300-second target is an engineering target of the resource contract, never validity.",
-   "sites": [
-    ["crates/iroha_core/src/privacy_release_evidence/zk_x509.rs", "wall_clock", "elapsed", 3],
-    ["crates/iroha_core/src/privacy_release_evidence/zk_x509.rs", "wall_clock", "instant", 3],
-    ["crates/iroha_core/src/privacy_release_evidence/zk_x509.rs", "wall_clock", "system_time", 3]
-   ]
+   "note": "X509 attachment custody keeps original decode/allocation refusal typed through SignedAttachmentErrorV1::LocalResource. The IVM owner maps original local failures to AllocationDeferred or ExecutionDeferred, preserving charged ownership through queue application; they do not become proof-invalidity verdicts. This source census is not whole-node local-resource qualification."
   },
   {
    "id": "sdk_csharp.exact12_capability",
@@ -5961,6 +5614,7 @@
    "attribution": "read",
    "note": "The SDK verifies canonical capability bytes, expected network/genesis, actual native implementation availability, the exact selected compiled semantic tuple and effective resource limits. Protocol lifecycle, activation and deployment qualification prerequisites are removed. Native/archive and final proof-construction checks remain mandatory. Fixture bundles are data transport. This records source behavior, not complete SDK, network, cryptographic or platform qualification.",
    "sites": [
+    ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyCapabilityUnavailableException.cs", "sdk_availability", "exact12", 2],
     ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyExact12CapabilityManifestV1.cs", "sdk_availability", "capability_manifest", 22],
     ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyExact12CapabilityManifestV1.cs", "sdk_availability", "exact12", 79],
     ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyExact12CapabilityManifestV1.cs", "sdk_availability", "readiness", 49],
@@ -5970,10 +5624,9 @@
     ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyNative.cs", "sdk_availability", "capability_manifest", 18],
     ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyNative.cs", "sdk_availability", "exact12", 55],
     ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyNative.cs", "sdk_availability", "readiness", 1],
-    ["csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyX509PreparedTransactionV1.cs", "sdk_availability", "exact12", 5],
     ["csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.PrivacyCapabilities.cs", "sdk_availability", "capability_manifest", 3],
     ["csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.PrivacyCapabilities.cs", "sdk_availability", "exact12", 4],
-    ["csharp/src/Hyperledger.Iroha.Sdk/Transactions/TransactionBuilder.cs", "sdk_availability", "exact12", 5]
+    ["csharp/src/Hyperledger.Iroha.Sdk/Transactions/TransactionBuilder.cs", "sdk_availability", "exact12", 4]
    ]
   },
   {
@@ -6009,14 +5662,13 @@
     ["javascript/iroha_js/src/index.js", "sdk_availability", "exact12", 6],
     ["javascript/iroha_js/src/norito.js", "sdk_availability", "exact12", 165],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "capability_manifest", 32],
-    ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "exact12", 95],
+    ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "exact12", 93],
     ["javascript/iroha_js/src/privacyCapabilities.js", "sdk_availability", "readiness", 27],
     ["javascript/iroha_js/src/privacyCapabilityAdmission.js", "sdk_availability", "capability_manifest", 1],
     ["javascript/iroha_js/src/privacyCapabilityAdmission.js", "sdk_availability", "exact12", 11],
     ["javascript/iroha_js/src/privacyCapabilityTransport.js", "sdk_availability", "capability_manifest", 3],
     ["javascript/iroha_js/src/privacyCapabilityTransport.js", "sdk_availability", "exact12", 6],
     ["javascript/iroha_js/src/privacyExact12Network.js", "sdk_availability", "exact12", 4],
-    ["javascript/iroha_js/src/privacyX509Transaction.js", "sdk_availability", "exact12", 3],
     ["javascript/iroha_js/src/public/norito.js", "sdk_availability", "exact12", 6],
     ["javascript/iroha_js/src/toriiClient.js", "sdk_availability", "capability_manifest", 7],
     ["javascript/iroha_js/src/toriiClient.js", "sdk_availability", "exact12", 10],
@@ -6127,7 +5779,7 @@
    "gates": "Kotlin/Java/Android SDK: words that a detector matches in names and comments.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "Qualified struct identifiers (`qualifiedStruct`, `isCanonicalQualifiedStructIdentifier`, `fully-qualified`), the word `qualifier`, retail `qualifying_payments`, account onboarding and dataspace readiness, consensus seat readiness, accelerator qualification, and doc comments. A few of the comments describe the Exact12 admission of entry `sdk_kotlin.exact12_capability` (HttpClientTransport.kt, tx.py, crypto.py, crypto.js); a comment gates nothing and the code they describe is counted there. The X.509 signing-preparation and KAGEMUSHA fold-progress readiness hits are API documentation: they grant no release readiness or monetary completion.",
+   "note": "Qualified struct identifiers (`qualifiedStruct`, `isCanonicalQualifiedStructIdentifier`, `fully-qualified`), the word `qualifier`, retail `qualifying_payments`, account onboarding and dataspace readiness, consensus seat readiness, accelerator qualification, and doc comments. A few of the comments describe the Exact12 admission of entry `sdk_kotlin.exact12_capability` (HttpClientTransport.kt, tx.py, crypto.py, crypto.js); a comment gates nothing and the code they describe is counted there. The KAGEMUSHA fold-progress readiness hits are API documentation: they grant no release readiness or monetary completion.",
    "sites": [
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/alias/AccountOnboardingModels.kt", "sdk_availability", "readiness", 12],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/alias/AliasNames.kt", "sdk_availability", "qualification", 3],
@@ -6142,7 +5794,6 @@
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/consensus/ValidatorStakingNoritoV1.kt", "sdk_availability", "readiness", 21],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/petal/PetalDecoder.kt", "sdk_availability", "qualification", 1],
     ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/petal/PetalKana.kt", "sdk_availability", "qualification", 1],
-    ["kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ZkX509SigningPreparationV1.kt", "sdk_availability", "readiness", 1],
     ["kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletEnrollmentV1.kt", "sdk_availability", "qualification", 2],
     ["kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletFoldProgressV1.kt", "sdk_availability", "readiness", 1],
     ["kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletV1.kt", "sdk_availability", "readiness", 2]
@@ -6180,14 +5831,12 @@
     ["python/iroha_python/src/iroha_python/__init__.py", "sdk_availability", "capability_manifest", 10],
     ["python/iroha_python/src/iroha_python/__init__.py", "sdk_availability", "exact12", 47],
     ["python/iroha_python/src/iroha_python/client.py", "sdk_availability", "capability_manifest", 4],
-    ["python/iroha_python/src/iroha_python/client.py", "sdk_availability", "exact12", 13],
+    ["python/iroha_python/src/iroha_python/client.py", "sdk_availability", "exact12", 12],
     ["python/iroha_python/src/iroha_python/crypto.py", "sdk_availability", "capability_manifest", 31],
     ["python/iroha_python/src/iroha_python/crypto.py", "sdk_availability", "exact12", 49],
     ["python/iroha_python/src/iroha_python/privacy_catalog.py", "sdk_availability", "capability_manifest", 1],
     ["python/iroha_python/src/iroha_python/privacy_catalog.py", "sdk_availability", "exact12", 2],
-    ["python/iroha_python/src/iroha_python/privacy_exact12.py", "sdk_availability", "exact12", 284],
-    ["python/iroha_python/src/iroha_python/tx.py", "sdk_availability", "capability_manifest", 12],
-    ["python/iroha_python/src/iroha_python/tx.py", "sdk_availability", "exact12", 8]
+    ["python/iroha_python/src/iroha_python/privacy_exact12.py", "sdk_availability", "exact12", 284]
    ]
   },
   {
@@ -6256,7 +5905,7 @@
     ["IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift", "sdk_availability", "exact12", 147],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift", "sdk_availability", "capability_manifest", 16],
     ["IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift", "sdk_availability", "exact12", 31],
-    ["IrohaSwift/Sources/IrohaSwift/PrivacyX509TransactionV1.swift", "sdk_availability", "exact12", 8],
+    ["IrohaSwift/Sources/IrohaSwift/PrivacyX509WireV1.swift", "sdk_availability", "exact12", 5],
     ["IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "sdk_availability", "capability_manifest", 5],
     ["IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "sdk_availability", "exact12", 14],
     ["IrohaSwift/Sources/IrohaSwift/TxBuilder.swift", "sdk_availability", "exact12", 17]
@@ -6289,7 +5938,7 @@
    "gates": "Swift SDK: words that a detector matches in names and comments.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "Qualified struct identifiers (`qualifiedStruct`, `isCanonicalQualifiedStructIdentifier`, `fully-qualified`), the word `qualifier`, retail `qualifying_payments`, account onboarding and dataspace readiness, consensus seat readiness, accelerator qualification, and doc comments. A few of the comments describe the Exact12 admission of entry `sdk_swift.exact12_capability` (HttpClientTransport.kt, tx.py, crypto.py, crypto.js); a comment gates nothing and the code they describe is counted there. KagemushaWalletApplePlatformV1.swift and KagemushaWalletAppleSystemV1.swift mention in comments that platform rollback qualification stays open; no code reads a qualification record. The X.509 signing-preparation and KAGEMUSHA fold-progress readiness hits are API documentation: they grant no release readiness or monetary completion. The runtime change-set proposal models name `qualification`, the 32-byte digest of the composition the proposer tested and validators attest to (specs/live_runtime_upgrades.md §6); the SDK checks its hex shape, and Core binds it into the committed change set. It is a field of committed governance State, not a qualification record.",
+   "note": "Qualified struct identifiers (`qualifiedStruct`, `isCanonicalQualifiedStructIdentifier`, `fully-qualified`), the word `qualifier`, retail `qualifying_payments`, account onboarding and dataspace readiness, consensus seat readiness, accelerator qualification, and doc comments. A few of the comments describe the Exact12 admission of entry `sdk_swift.exact12_capability` (HttpClientTransport.kt, tx.py, crypto.py, crypto.js); a comment gates nothing and the code they describe is counted there. KagemushaWalletApplePlatformV1.swift and KagemushaWalletAppleSystemV1.swift mention in comments that platform rollback qualification stays open; no code reads a qualification record. The KAGEMUSHA fold-progress readiness hits are API documentation: they grant no release readiness or monetary completion. The runtime change-set proposal models name `qualification`, the 32-byte digest of the composition the proposer tested and validators attest to (specs/live_runtime_upgrades.md §6); the SDK checks its hex shape, and Core binds it into the committed change set. It is a field of committed governance State, not a qualification record.",
    "sites": [
     ["IrohaSwift/Sources/IrohaSwift/AccelerationSettings.swift", "sdk_availability", "qualification", 2],
     ["IrohaSwift/Sources/IrohaSwift/ConnectClient.swift", "sdk_availability", "qualification", 1],
@@ -6306,8 +5955,7 @@
     ["IrohaSwift/Sources/IrohaSwift/ToriiSumeragiModels.swift", "sdk_availability", "readiness", 2],
     ["IrohaSwift/Sources/IrohaSwift/TransactionEncoder.swift", "sdk_availability", "qualification", 1],
     ["IrohaSwift/Sources/IrohaSwift/ValidatorStakingNoritoV1.swift", "sdk_availability", "qualification", 2],
-    ["IrohaSwift/Sources/IrohaSwift/ValidatorStakingNoritoV1.swift", "sdk_availability", "readiness", 18],
-    ["IrohaSwift/Sources/IrohaSwift/ZkX509SigningPreparationV1.swift", "sdk_availability", "readiness", 1]
+    ["IrohaSwift/Sources/IrohaSwift/ValidatorStakingNoritoV1.swift", "sdk_availability", "readiness", 18]
    ]
   },
   {
@@ -6335,7 +5983,7 @@
    "gates": "SCCP original source and restoration custody, native-only decoder boundaries, compiled light-client profile availability, pending settlement reasons and incomplete destination operations.",
    "decided_by": "Outside the ZK delivery plan; native SCCP source and operation requirements remain independently enforced.",
    "attribution": "read",
-   "note": "Native committee, rotation, finality, message and control HTTP reads now invoke the admitted original native reader. Missing or inconsistent original source/rotation custody remains unavailable, not authenticated absence; actual Pruned has its own response. UnsupportedScope requires the actual Global root. Request deadline/cancellation is 408 and local capacity or source refusal is 503, with no-store responses. Forgery synchronous execution rechecks the original parent and uses a sticky local storage refusal for missing/inconsistent source or resource failure before any deterministic result can publish; bad signed evidence remains a separate protocol rejection. Native evidence-record and funded-attribution decoders explicitly refuse SCCP data: they are not the independent SccpRestore archive reauthentication owner selected by sumeragi/evidence/restoration.rs. Missing required original anchors refuse that SCCP restoration; decoded snapshot claims are not authority. Light-client profile absence still arms VerifierArtifactsUnavailable during execution, and fee-sink absence remains a deterministic pending reason. RegisterRoute launch gaps remain sccp.qualification. The block hook now calls generation/anchor pruning, which preserves pending forgery penalties and retained generation boundaries. Generation/anchor allocation failure remains Deferred rather than deterministic Degraded. This inventory does not qualify complete SCCP delivery. The CLI TON evidence helper (iroha_cli sccp/ton.rs) turns BuildError::Unavailable of the account-state proof builder into no evidence (`Ok(None)`): a local client outcome, not authenticated absence. Current forgery/read proofs preserve UnsupportedGeometry and the original physical pairing/allocation refusal; neither is authenticated absence. ForgeryLocalRefusal now distinguishes Storage(original), armed on State, from Execution(original), retained in World as execution deferral. Count changes do not qualify SCCP delivery. The borrowed source_error signature preserves original refusal classification. Coalition collateral additionally refuses missing committed staking policy explicitly; this new unavailable occurrence is not a readiness gate. Fee exemption (sccp/fees.rs) reads keepalive::DueWorkUnavailable as no due Parliament work, so that keepalive is not fee-exempt; it is not a readiness gate either. A failed native read of Parliament or reconciliation authority yields Unavailable. The governance clock refuses an undecidable due prefix before block execution.",
+   "note": "Native committee, rotation, finality, message and control HTTP reads now invoke the admitted original native reader. Missing or inconsistent original source/rotation custody remains unavailable, not authenticated absence; actual Pruned has its own response. UnsupportedScope requires the actual Global root. Request deadline/cancellation is 408 and local capacity or source refusal is 503, with no-store responses. Forgery synchronous execution rechecks the original parent and uses a sticky local storage refusal for missing/inconsistent source or resource failure before any deterministic result can publish; bad signed evidence remains a separate protocol rejection. Native evidence-record and funded-attribution decoders explicitly refuse SCCP data: they are not the independent SccpRestore archive reauthentication owner selected by sumeragi/evidence/restoration.rs. Missing required original anchors refuse that SCCP restoration; decoded snapshot claims are not authority. Light-client profile absence still arms VerifierArtifactsUnavailable during execution, and fee-sink absence remains a deterministic pending reason. RegisterRoute launch gaps remain sccp.qualification. The block hook now calls generation/anchor pruning, which preserves pending forgery penalties and retained generation boundaries. Generation/anchor allocation failure remains Deferred rather than deterministic Degraded. This inventory does not qualify complete SCCP delivery. The CLI TON evidence helper (iroha_cli sccp/ton.rs) turns BuildError::Unavailable of the account-state proof builder into no evidence (`Ok(None)`): a local client outcome, not authenticated absence. Current forgery/read proofs preserve UnsupportedGeometry and the original physical pairing/allocation refusal; neither is authenticated absence. ForgeryLocalRefusal now distinguishes Storage(original), armed on State, from Execution(original), retained in World as execution deferral. Count changes do not qualify SCCP delivery. The borrowed source_error signature preserves original refusal classification. Coalition collateral additionally refuses missing committed staking policy explicitly; this new unavailable occurrence is not a readiness gate. Fee exemption (sccp/fees.rs) reads keepalive::DueWorkUnavailable as no due Parliament work, so that keepalive is not fee-exempt; it is not a readiness gate either. A failed native read of Parliament authority, reconciliation authority or the outbound transfer limits yields Unavailable. The governance clock refuses an undecidable due prefix before block execution. A network founded without the Solana verifier refuses to initialize a Solana light client with NotSelected, a deterministic rejection. The keeper reports missing Solana proof material as BuildError::Unavailable and tries again: a local outcome, not authenticated absence. The native certificate read of a block whose committee voted with ML-DSA-65 answers Unavailable when this node keeps no outbound certificates, when their storage cannot be read, or when the certificate is not complete yet: a local read outcome, not authenticated absence.",
    "sites": [
     ["crates/iroha_cli/src/sccp/mod.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_cli/src/sccp/ton.rs", "unavailable", "unavailable", 1],
@@ -6353,11 +6001,11 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance_clock.rs", "unavailable", "unavailable", 11],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/hook.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs", "unavailable", "unavailable", 14],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "unavailable", "unavailable", 14],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "unavailable", "unavailable", 15],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs", "unavailable", "unavailable", 14],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read.rs", "unavailable", "unavailable", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "unavailable", "unavailable", 27],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "unavailable", "unavailable", 25],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "unavailable", "unavailable", 30],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "unavailable", "unavailable", 10],
@@ -6368,10 +6016,9 @@
     ["crates/iroha_core/src/sumeragi/evidence_history/funded_attribution/restore.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 5],
+    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
-    ["crates/iroha_torii/src/sccp/solana/service.rs", "unavailable", "unavailable", 1],
-    ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 4],
+    ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "unavailable", "unavailable", 20]
@@ -6916,52 +6563,6 @@
    "sites": [
     ["crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs", "unavailable", "unsupported", 1]
-   ]
-  },
-  {
-   "id": "zk_x509.der_profile",
-   "kind": "activation_lifecycle",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der.rs",
-   "symbol": "UnsupportedNamedCurve",
-   "gates": "The canonical DER profile rejects unsupported signature/public-key algorithms, named curves and universal tags. These are deterministic carried-byte/profile restrictions, not switches that enable a native implementation.",
-   "decided_by": "Exact carried bytes and selected actual implementation; no documentary runtime prerequisite.",
-   "attribution": "read",
-   "note": "The canonical DER profile rejects unsupported signature/public-key algorithms, named curves and universal tags. These are deterministic carried-byte/profile restrictions, not switches that enable a native implementation.",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/der.rs", "unavailable", "unsupported", 4],
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/errors.rs", "unavailable", "unsupported", 4]
-   ]
-  },
-  {
-   "id": "zk_x509.holder_lifecycle",
-   "kind": "activation_lifecycle",
-   "status": "not_a_gate",
-   "owner": null,
-   "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder.rs",
-   "symbol": "mod lifecycle;",
-   "gates": "Holder lifecycle is the prepare/prove/release ownership sequence. Its committed trust-anchor/CRL checks and original deadline remain binding; the module name is not protocol activation.",
-   "decided_by": "Exact carried bytes and selected actual implementation; no documentary runtime prerequisite.",
-   "attribution": "read",
-   "note": "Holder lifecycle is the prepare/prove/release ownership sequence. Its committed trust-anchor/CRL checks and original deadline remain binding; the module name is not protocol activation.",
-   "sites": [
-    ["crates/iroha_core_privacy/src/privacy_engines/zk_x509/holder.rs", "activation", "lifecycle", 2]
-   ]
-  },
-  {
-   "id": "sdk_bridge.x509_unavailable",
-   "kind": "activation_lifecycle",
-   "status": "unsupported",
-   "owner": "X.4",
-   "path": "crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs",
-   "symbol": "JointSecurityReductionIncomplete",
-   "gates": "The C X509 constructor reports the actual selected native missing-construction reason, including JointSecurityReductionIncomplete. A remote manifest or ordinary policy cannot make the local construction available.",
-   "decided_by": "Exact carried bytes and selected actual implementation; no documentary runtime prerequisite.",
-   "attribution": "read",
-   "note": "The C X509 constructor reports the actual selected native missing-construction reason, including JointSecurityReductionIncomplete. A remote manifest or ordinary policy cannot make the local construction available.",
-   "sites": [
-    ["crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs", "unavailable", "unavailable", 13]
    ]
   },
   {
@@ -7746,6 +7347,7 @@
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
    "iroha-core-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "json": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
+   "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."},
    "mutation-testing": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "node": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "privacy-release-evidence": {"class": "availability_gate", "entry": "feature.privacy_release_evidence", "cfg_sites": 1},
@@ -7759,16 +7361,16 @@
    "telemetry": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 2},
    "test-network-private-settlement-evidence": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0},
+   "xmss-finality": {"class": "service_surface", "reason": "Enables local production of auxiliary XMSS proofs after finality. Archive reads and consensus validation remain available in every build."},
    "zk-ipa-native": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 1},
    "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 20},
    "zk-proof-tags": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0},
-   "zk-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."}
+   "zk-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."}
   },
   "iroha_core_privacy": {
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "fastpq-replay-measurement": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "privacy-release-evidence": {"class": "availability_gate", "entry": "feature.privacy_release_evidence", "cfg_sites": 14},
+   "privacy-release-evidence": {"class": "availability_gate", "entry": "feature.privacy_release_evidence", "cfg_sites": 6},
    "simd": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "test-utils": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."}
   },
@@ -7846,7 +7448,8 @@
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "dev-tools": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 5},
-   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0}
+   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
+   "xmss-finality": {"class": "service_surface", "reason": "Adds the Kagami command for enrolling a local validator before genesis. Verification of the committed roster remains unconditional."}
   },
   "iroha_p2p": {
    "bench": {"class": "development_or_test", "reason": "Non-shipping Criterion adapters expose the existing authenticated record path through peer::benchmark and receive_credit::stream::benchmark; the bench target requires this feature. No alternate admission or validation branch."},
@@ -7900,8 +7503,8 @@
   "iroha_zkp_halo2": {
    "bench": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
-   "full": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 23},
-   "model-primitives": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 2},
+   "full": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 22},
+   "model-primitives": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 1},
    "parallel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "schema-structural": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."}
   },
@@ -7926,7 +7529,8 @@
    "telemetry": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
    "test-network-disposable-broker": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 6},
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 4},
-   "test-network-private-settlement-route-control": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0}
+   "test-network-private-settlement-route-control": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0},
+   "xmss-finality": {"class": "service_surface", "reason": "Forwards the optional auxiliary proof producer to iroha_core. The validator still applies the same committed rules."}
   },
   "ivm": {
    "beep": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
@@ -7942,9 +7546,9 @@
   }
  },
  "summary": {
-  "entries": 255,
-  "sites": 1709,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 134, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 155, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 234,
+  "sites": 1598,
+  "by_status": {"done": 18, "local_resource": 23, "not_a_gate": 124, "open": 36, "out_of_plan": 21, "unsupported": 12},
+  "by_owner": {"-": 145, "A.3": 2, "B.2": 3, "C.2": 1, "C.6": 4, "F.4": 30, "I.3": 1, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.6": 1, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1}
  }
 }

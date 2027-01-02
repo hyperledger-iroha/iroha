@@ -7,6 +7,9 @@
 //! candidate activation in signed genesis. Each node drafts and attests the exact
 //! addition before activation at block start. The subsequent anonymous vote and its
 //! independent replay exercise candidate testing only. Production remains unavailable.
+//!
+//! The [`operator`] trials use the production path of a later network on the Taira chain instead:
+//! the operator of the signed genesis and all four validators activate the family together.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -27,6 +30,10 @@ pub(crate) mod harness;
 
 #[path = "support/anonymous_ballot_corridor.rs"]
 mod anonymous_ballot;
+#[path = "governed_activation/operator.rs"]
+mod operator;
+#[allow(dead_code, reason = "these trials move nothing over a bridge")]
+mod sccp_trial;
 
 /// Room after drafting for scheduling and relaying the four individual attestations.
 const LEAD_BLOCKS: u64 = 24;
@@ -371,7 +378,10 @@ fn check_candidate_genesis(
 fn four_validators_activate_the_anonymous_ballot_candidate_and_replay() -> Result<()> {
     use iroha_crypto::Signature;
     use iroha_data_model::{
-        governance::anonymous_ballot::parliament_ballot_qualified_v1,
+        governance::anonymous_ballot::{
+            ParliamentBallotPurposeV1, ParliamentCandidateTestingPolicyV1,
+            parliament_ballot_qualified_v1,
+        },
         isi::{
             SetParameter, parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
         },
@@ -394,7 +404,7 @@ fn four_validators_activate_the_anonymous_ballot_candidate_and_replay() -> Resul
         parliament_candidate_activation_grant_v1(),
     )));
     // The network drops before its runtime and beacon owners on every error path.
-    let provisioned = anonymous_ballot::start_provisioned(builder, context)?;
+    let provisioned = anonymous_ballot::start_provisioned(builder, context, true)?;
     let (network, runtime, _) = &provisioned;
     check_candidate_genesis(network, true)?;
     let daemon = std::env::var_os("TEST_NETWORK_BIN_IROHAD")
@@ -482,7 +492,14 @@ fn four_validators_activate_the_anonymous_ballot_candidate_and_replay() -> Resul
     eprintln!("BALLOT_STAGE stage=candidate_attested validators=4");
     let activated = harness::await_activation(network, &client, scheduled)?;
     eprintln!("BALLOT_STAGE stage=candidate_activated height={effective_height}");
-    anonymous_ballot::exercise(network, runtime, digest)?;
+    anonymous_ballot::exercise(
+        network,
+        runtime,
+        digest,
+        ParliamentBallotPurposeV1::CandidateTesting(
+            ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
+        ),
+    )?;
     let (network, runtime, _beacon) = provisioned;
     runtime.block_on(network.shutdown_and_release());
     eprintln!(
@@ -556,6 +573,56 @@ fn an_inactive_creator_needs_the_exact_queue_verdict() -> Result<()> {
     Ok(())
 }
 
+/// Submit `instruction` and require the verdict that the selected runtime has no such definition.
+/// A diagnostic about funding, signing, notice or policy is another verdict.
+async fn require_inactive(
+    client: &iroha::blocking::Client,
+    instruction: iroha_data_model::isi::InstructionBox,
+) -> Result<()> {
+    use iroha::client::{AccountTransactionDraft, FeeQuoteRequest};
+    use iroha_data_model::transaction::FeePaymentIntent;
+    let account = client.account_client();
+    let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
+        [instruction],
+        FeePaymentIntent::authority(Vec::new(), None),
+        Default::default(),
+    ))?;
+    let quote = account
+        .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
+        .await?;
+    ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "fee quote changed the payer or gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    let signed = account.sign_transaction(payload)?;
+    let endpoint = client
+        .client()
+        .endpoint()
+        .join(iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path())?;
+    let mut response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()?
+        .post(endpoint)
+        .header("Content-Type", "application/x-norito")
+        .header("Accept", "application/x-norito")
+        .body(signed.encode_wire_v1()?)
+        .send()
+        .await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len().saturating_add(chunk.len()) <= 64 * 1024,
+            "oversized transaction response"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    require_inactive_creator(response.status(), response.headers(), &body)
+}
+
 #[test]
 #[ignore = "T4 requires four disposable validators and the signed candidate-only genesis"]
 fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition() -> Result<()> {
@@ -605,50 +672,7 @@ fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition()
             == Some(CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID),
         "unexpected runtime creator wire"
     );
-    runtime.block_on(async {
-        use iroha::client::{AccountTransactionDraft, FeeQuoteRequest};
-        use iroha_data_model::transaction::FeePaymentIntent;
-        let account = client.account_client();
-        let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
-            [instruction],
-            FeePaymentIntent::authority(Vec::new(), None),
-            Default::default(),
-        ))?;
-        let quote = account
-            .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
-            .await?;
-        ensure!(
-            payload
-                .fee_payment
-                .has_same_payer_and_gas_bound(&quote.intent),
-            "fee quote changed the payer or gas bound"
-        );
-        payload.fee_payment = quote.intent;
-        let signed = account.sign_transaction(payload)?;
-        let endpoint = client
-            .client()
-            .endpoint()
-            .join(iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path())?;
-        let mut response = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()?
-            .post(endpoint)
-            .header("Content-Type", "application/x-norito")
-            .header("Accept", "application/x-norito")
-            .body(signed.encode_wire_v1()?)
-            .send()
-            .await?;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                body.len().saturating_add(chunk.len()) <= 64 * 1024,
-                "oversized transaction response"
-            );
-            body.extend_from_slice(&chunk);
-        }
-        require_inactive_creator(response.status(), response.headers(), &body)
-    })?;
+    runtime.block_on(require_inactive(&client, instruction))?;
     harness::carry_to_height(
         &network,
         &client,

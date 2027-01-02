@@ -183,6 +183,41 @@ mod tests {
     }
 
     #[test]
+    fn retained_taira_genesis_entry_fits_without_changing_admission() {
+        use iroha_config::parameters::defaults::taira::{
+            FASTPQ_ARTIFACT_POLICY, FASTPQ_PROOF_SIDECAR_MAX_BYTES, RETAINED_FASTPQ_POLICY,
+        };
+
+        // Height 1, statement 3 on 2536F596. Every citizen was funded and bonded.
+        let effects = 32;
+        let capacity = FASTPQ_PROOF_SIDECAR_MAX_BYTES.get() as usize;
+        for policy in [FASTPQ_ARTIFACT_POLICY, RETAINED_FASTPQ_POLICY] {
+            assert!(capacity <= policy.max_artifact_bytes.get());
+        }
+        let (proving, verify) = producer_limits(capacity).unwrap();
+        let plan = offline_compact::quantity_artifact_resources(effects, 0).unwrap();
+        assert_eq!(FastpqSourcePolicyV1::bootstrap().intrinsic.max_deltas, 16);
+        assert!(verify.public_statement.max_effects >= effects);
+        assert!(proving.private_smt.max_updates >= effects * 2);
+        assert!(proving.max_total_trace_cells >= plan.total_trace_cells);
+        assert!(verify.bundle.max_segments >= effects);
+        assert!(verify.bundle.max_total_queries >= plan.total_queries);
+        assert!(verify.bundle.max_total_segment_bytes >= plan.maximum_total_segment_frame_bytes);
+        assert!(verify.bundle.max_wire_bytes >= plan.maximum_bundle_frame_bytes);
+        assert!(verify.transport.max_bundle_frame_bytes >= plan.maximum_bundle_frame_bytes);
+        assert!(verify.transport.max_wire_bytes >= 15_581_375);
+        let framed = plan.maximum_bundle_frame_bytes + verify.public_statement.max_public_bytes;
+        assert!(framed + 4096 <= verify.transport.max_wire_bytes);
+        assert!(
+            verify.total_decode.max_total_elements()
+                > framed + plan.maximum_total_segment_frame_bytes
+        );
+        let (_, limited) = producer_limits(8 * 1024 * 1024).unwrap();
+        assert_eq!(limited.transport.max_wire_bytes, 8 * 1024 * 1024);
+        assert!(limited.bundle.max_wire_bytes < plan.maximum_bundle_frame_bytes);
+    }
+
+    #[test]
     fn taira_entry_sizes_prepare_identically_for_production_and_recovery() {
         use crate::fastpq::finalized_source::test_fixture::original_source_with_batch_size;
         use iroha_config::parameters::defaults::taira::FASTPQ_PROOF_SIDECAR_MAX_BYTES;

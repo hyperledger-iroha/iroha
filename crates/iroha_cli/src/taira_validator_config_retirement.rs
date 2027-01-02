@@ -1,6 +1,7 @@
 //! Exact configuration migrations for the root-owned routine Taira updater.
 //!
-//! The operator may provision `/srv/taira/ram-lfe-programs.toml`, the complete `torii.ram_lfe` table.
+//! The operator may provision `/data/taira-kusd/srv/taira/ram-lfe-programs.toml`, the complete
+//! `torii.ram_lfe` table.
 //! Preparation retains one copy beside each original config, so later checks reproduce the exact
 //! projection without reading the provisioned file again.
 //!
@@ -27,7 +28,7 @@ const INSTALLED: &str = "config-retirement-installed.json";
 const RESTORED: &str = "config-retirement-restored.json";
 /// Optional root-private resolver table: one `programs` array and nothing else.
 #[cfg(target_os = "linux")]
-const RAM_LFE_PROGRAMS: &str = "/srv/taira/ram-lfe-programs.toml";
+const RAM_LFE_PROGRAMS: &str = "/data/taira-kusd/srv/taira/ram-lfe-programs.toml";
 
 /// Native configuration retirement without loading client credentials.
 #[derive(Debug, clap::Args)]
@@ -146,10 +147,10 @@ fn expand_base_storage(table: &mut toml::Table) -> Result<bool> {
         return Ok(false);
     }
     let original = match bytes(storage, "local_budget_bytes") {
-        Some(taira::NEXUS_STORAGE_BUDGET_BYTES) => [
-            taira::NEXUS_KURA_BLOCKS_BPS,
-            taira::NEXUS_WSV_SNAPSHOTS_BPS,
-            taira::NEXUS_SORAFS_BPS,
+        Some(taira::ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES) => [
+            taira::ORIGINAL_NEXUS_KURA_BLOCKS_BPS,
+            taira::ORIGINAL_NEXUS_WSV_SNAPSHOTS_BPS,
+            taira::ORIGINAL_NEXUS_SORAFS_BPS,
         ],
         Some(taira::EXPANDED_NEXUS_STORAGE_BUDGET_BYTES) => [
             taira::EXPANDED_NEXUS_KURA_BLOCKS_BPS,
@@ -342,8 +343,9 @@ fn validate_config(bytes: &[u8], path: &Path) -> Result<()> {
     selected.apply(&mut config);
     config.apply_storage_budget();
     ensure!(
-        iroha_config::sora_profile::retained_taira_storage_ready(&config),
-        "projected validator storage differs from the retained Taira target"
+        iroha_config::sora_profile::retained_taira_storage_ready(&config)
+            || iroha_config::sora_profile::canonical_taira_storage_ready(&config),
+        "projected validator storage differs from the exact Taira targets"
     );
     Ok(())
 }
@@ -463,7 +465,10 @@ fn vacant(
         .as_array()
         .ok_or_else(|| eyre!("retirement units missing"))?;
     for (row, role) in units.iter().zip(super::super::VALIDATOR_SLUGS) {
-        let unit = format!("iroha3d-{role}.service");
+        let unit = format!(
+            "{}.service",
+            role.replacen("taira-validator-", "taira-kusd-validator-", 1)
+        );
         let fragment = Path::new("/etc/systemd/system").join(&unit);
         require_root_no_symlink_ancestors(&fragment, "retirement unit")?;
         let (file, snap) = open_pinned_regular(&fragment, "retirement unit")?;
@@ -561,7 +566,7 @@ fn run(action: Action, request: &maintenance::MaintenanceRequest) -> Result<json
                 .parent()
                 .and_then(Path::parent)
                 .ok_or_else(|| eyre!("retirement target lacks release"))?;
-            let selector = PathBuf::from(format!("/srv/taira/{role}/current"));
+            let selector = PathBuf::from(format!("/data/taira-kusd/srv/taira/{role}/current"));
             require_root_no_symlink_ancestors(&selector, "retirement selector")?;
             ensure!(
                 fs::symlink_metadata(&selector)?.uid() == 0 && fs::read_link(&selector)? == target,

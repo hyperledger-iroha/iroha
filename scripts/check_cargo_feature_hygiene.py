@@ -518,6 +518,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "state-commitment-prototypes",
  "test-network-parliament-signers",
  "test-network-private-settlement-evidence",
+ "xmss-finality",
  "zk-proof-tags",
  "zk-tests"),
     "iroha_core_zk": (
@@ -550,7 +551,8 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "telegram-alerts",
  "test-network-disposable-broker",
  "test-network-parliament-signers",
- "test-network-private-settlement-route-control"),
+ "test-network-private-settlement-route-control",
+ "xmss-finality"),
     "iroha_cli_lib": ("cli_integration_harness",),
     "iroha": (
         "kaigi-soranet",
@@ -577,10 +579,10 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
         "metal-hardware-tests",
     ),
     "iroha_primitives": ("bench", "trybuild-tests"),
-    "iroha_kagami": ("dev-tools",),
+    "iroha_kagami": ("dev-tools", "xmss-finality"),
     "iroha_zkp_halo2": ("bench", "schema-structural"),
 
-    "irohad": ("accel-cuda", "accel-metal", "beep", "dev-telemetry", "dev-tools", "external-software-signer-bin", "fastpq-gpu", "pq-launcher-bin", "profiling-endpoint", "sm-ffi-openssl", "telegram-alerts", "test-network-disposable-broker", "test-network-parliament-signers", "test-network-private-settlement-route-control"),
+    "irohad": ("accel-cuda", "accel-metal", "beep", "dev-telemetry", "dev-tools", "external-software-signer-bin", "fastpq-gpu", "pq-launcher-bin", "profiling-endpoint", "sm-ffi-openssl", "telegram-alerts", "test-network-disposable-broker", "test-network-parliament-signers", "test-network-private-settlement-route-control", "xmss-finality"),
     "iroha_cli": ("cli_integration_harness", "dev-tools", "stock-operator-bin"),
     "iroha_core_privacy": ("fastpq-replay-measurement", "privacy-release-evidence", "test-utils"),
     "iroha_core_timed_ovn": ("test-utils",),
@@ -639,6 +641,7 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("iroha_core", "zk-tests", "iroha_core_zk/zk-tests"),
     ("iroha_genesis", "sm-ffi-openssl", "iroha_config/sm-ffi-openssl"),
     ("iroha_genesis", "sm-ffi-openssl", "iroha_crypto/sm-ffi-openssl"),
+    ("iroha_kagami", "xmss-finality", "iroha_core/xmss-finality"),
     ("iroha_torii", "test-fixtures", "iroha_core/iroha-core-tests"),
     ("iroha_torii", "test-network-private-settlement-route-control", "iroha_core/test-network-private-settlement-evidence"),
     ("iroha_torii", "zk-proof-tags", "iroha_core/zk-proof-tags"),
@@ -656,6 +659,7 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("irohad", "test-network-disposable-broker", "irohad_lib/test-network-disposable-broker"),
     ("irohad", "test-network-parliament-signers", "irohad_lib/test-network-parliament-signers"),
     ("irohad", "test-network-private-settlement-route-control", "irohad_lib/test-network-private-settlement-route-control"),
+    ("irohad", "xmss-finality", "irohad_lib/xmss-finality"),
     ("irohad_lib", "accel-cuda", "iroha_core/cuda"),
     ("irohad_lib", "accel-cuda", "norito/codec-gpu-cuda"),
     ("irohad_lib", "accel-metal", "iroha_crypto/mldsa-metal"),
@@ -671,6 +675,7 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("irohad_lib", "telegram-alerts", "iroha_telemetry/telegram"),
     ("irohad_lib", "test-network-parliament-signers", "iroha_core/test-network-parliament-signers"),
     ("irohad_lib", "test-network-private-settlement-route-control", "iroha_torii/test-network-private-settlement-route-control"),
+    ("irohad_lib", "xmss-finality", "iroha_core/xmss-finality"),
 )
 
 # Recorded when the rule was introduced; each forwards from a feature outside

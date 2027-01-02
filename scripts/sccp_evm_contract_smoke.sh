@@ -9,7 +9,7 @@
 # copy, runs the provider test, and runs the four EDR suites (BLS library,
 # fixture replay, behaviour, gas) against the locked build. Every suite runs
 # under both the Prague and the Osaka rules and, where a row binds a network,
-# under chain ids 1 and 56. The gas suite compares every §5.4 row with
+# under chain ids 1, 56 and 11155111. The gas suite compares every §5.4 row with
 # `contracts/evm/sccp/test/gas_baseline_v1.json`.
 #
 # Prerequisites: Python 3.9+, Node.js >= 22.23.4 with npm, and HTTPS for the first
@@ -180,7 +180,7 @@ done
 unset SCCP_CONTRACT_ARTIFACT_LOCK SCCP_GAS_BASELINE SCCP_ERROR_COVERAGE_REPORT
 GAS_REPORT="$WORK_DIR/gas.json"
 for suite in "${SUITES[@]}"; do
-  echo "Running $suite on the locked native EDR runtime (Prague and Osaka; chain ids 1 and 56)."
+  echo "Running $suite on the locked native EDR runtime (Prague and Osaka; chain ids 1, 56 and 11155111)."
   rm -f "$GAS_REPORT"
   SCCP_EVM_RUNTIME_DIR="$RUNTIME_DIR" \
   SCCP_CONTRACT_ARTIFACT_MANIFEST="$MANIFEST" \
@@ -191,7 +191,7 @@ done
 
 # The gas suite ran last and gates every row against the committed baseline
 # (0.9..1.1 x). Its report must cover the baseline's rows for both hardforks
-# and both profiles, so a row that silently stopped being measured fails here.
+# and every profile, so a row that silently stopped being measured fails here.
 "$PYTHON_BIN" - "$GAS_REPORT" contracts/evm/sccp/test/gas_baseline_v1.json <<'PY'
 import json
 import sys
@@ -203,7 +203,7 @@ if set(report) != {"prague", "osaka"} or set(baseline) != {"prague", "osaka"}:
 for hardfork, rows in baseline.items():
     if set(report[hardfork]) != set(rows):
         raise SystemExit(f"{hardfork}: measured rows differ from the baseline: {sorted(set(report[hardfork]) ^ set(rows))}")
-    incomplete = [label for label, profiles in report[hardfork].items() if set(profiles) != {"ethereum", "bsc"}]
+    incomplete = [label for label, profiles in report[hardfork].items() if set(profiles) != {"ethereum", "bsc", "sepolia"}]
     if incomplete:
         raise SystemExit(f"{hardfork}: measured gas is missing a profile for: {incomplete}")
 PY

@@ -16,7 +16,6 @@ use iroha_data_model::{
     },
 };
 
-use super::solana::{SccpLcAttestingV1, SccpLcAttestorsV1};
 use crate::v1::hashes::keccak256;
 
 pub mod admitted;
@@ -67,9 +66,6 @@ pub trait SccpLcStateView {
     ) -> Option<SccpLcConsensusSetRefV1<'_>>;
     /// The stored checkpoint of `network` at `source_height`.
     fn checkpoint(&self, network: SccpNetworkV1, source_height: u64) -> Option<SccpLcCheckpointV1>;
-    /// Taira's identity and current committee, whose signatures count for a network with
-    /// attested events ([`SccpNetworkV1::is_attested`]). `None` refuses every such proof.
-    fn attesting(&self) -> Option<SccpLcAttestingV1<'_>>;
 }
 
 /// A signing set's supersession by a successor, recorded by source time.
@@ -350,7 +346,7 @@ pub enum SccpLcRetentionClassV1 {
         /// `source_height / stride`.
         bucket: u64,
     },
-    /// Pruned after `checkpoint_prune_after_ms` (TON keeps no stride checkpoints).
+    /// Pruned after `checkpoint_prune_after_ms` (TON and Solana keep no stride checkpoints).
     Prunable,
 }
 
@@ -371,7 +367,7 @@ pub const fn retention_class(
             SccpNetworkV1::TonMainnet
                 | SccpNetworkV1::TonTestnet
                 | SccpNetworkV1::TonTestnetKusd
-                | SccpNetworkV1::SolanaMainnet
+                | SccpNetworkV1::SolanaTestnet
                 | SccpNetworkV1::SoraTaira
         )
     {
@@ -445,7 +441,6 @@ pub struct SccpLcMemoryStateV1 {
     light_clients: BTreeMap<SccpNetworkV1, SccpLightClientV1>,
     sets: BTreeMap<(SccpNetworkV1, u64), SccpLcConsensusSetV1>,
     checkpoints: BTreeMap<(SccpNetworkV1, u64), SccpLcCheckpointV1>,
-    attestors: Option<SccpLcAttestorsV1>,
 }
 
 impl SccpLcMemoryStateV1 {
@@ -524,11 +519,6 @@ impl SccpLcMemoryStateV1 {
         self.light_clients.insert(network, light_client);
     }
 
-    /// Replace the committee whose signatures count for attested networks.
-    pub fn set_attestors(&mut self, attestors: Option<SccpLcAttestorsV1>) {
-        self.attestors = attestors;
-    }
-
     /// Remove a stored checkpoint (pruning).
     pub fn remove_checkpoint(&mut self, network: SccpNetworkV1, source_height: u64) {
         self.checkpoints.remove(&(network, source_height));
@@ -564,10 +554,6 @@ impl SccpLcStateView for SccpLcMemoryStateV1 {
 
     fn checkpoint(&self, network: SccpNetworkV1, source_height: u64) -> Option<SccpLcCheckpointV1> {
         self.checkpoints.get(&(network, source_height)).copied()
-    }
-
-    fn attesting(&self) -> Option<SccpLcAttestingV1<'_>> {
-        self.attestors.as_ref().map(SccpLcAttestorsV1::as_attesting)
     }
 }
 

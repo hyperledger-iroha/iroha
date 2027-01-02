@@ -191,6 +191,13 @@ fn keepalive_k3_k5_require_standalone_ed25519_due_time_and_empty_fee() {
         "K3 must reject fee-bearing Keepalive"
     );
     payload.fee_payment = FeePaymentIntent::authority(Vec::new(), None);
+    payload
+        .metadata
+        .insert("note".parse().expect("metadata key"), "text");
+    assert!(!valid_shape(&payload));
+    assert!(admit(&view, &payload, None, 2, deadline).is_err());
+    payload.metadata = iroha_model_base::metadata::Metadata::default();
+    assert!(valid_shape(&payload));
     let pair = iroha_crypto::KeyPair::try_from_seed(vec![4; 32], Algorithm::Secp256k1).unwrap();
     payload.authority = AccountId::new(pair.public_key().clone());
     assert!(!valid_shape(&payload));
@@ -199,6 +206,42 @@ fn keepalive_k3_k5_require_standalone_ed25519_due_time_and_empty_fee() {
     assert!(admit(&view, &payload, None, 2, deadline).is_err());
     payload.creation_time_ms = deadline + view.parameters().sumeragi().max_clock_drift_ms() + 1;
     assert!(admit(&view, &payload, None, 2, deadline).is_err());
+}
+
+#[test]
+fn keepalive_k4_proposes_only_a_direct_carrier_of_the_exact_shape() {
+    use iroha_data_model::transaction::{SealedTransactionReveal, TransactionBuilder};
+
+    let key = iroha_crypto::KeyPair::try_from_seed(vec![4; 32], Algorithm::Ed25519).unwrap();
+    let signed = |metadata| {
+        TransactionBuilder::new(
+            iroha_data_model::NetworkId::from_genesis_hash(
+                iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+                    [9; 32],
+                )),
+            ),
+            AccountId::new(key.public_key().clone()),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Keepalive {}])
+        .with_metadata(metadata)
+        .sign(key.private_key())
+    };
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    let direct = TransactionEntrypoint::External(signed(metadata.clone()));
+    assert_eq!(proposable(&direct), super::payload(&direct));
+    assert!(proposable(&direct).is_some());
+    let sealed = TransactionEntrypoint::SealedReveal(SealedTransactionReveal::new(
+        iroha_crypto::Hash::prehashed([5; 32]),
+        signed(metadata.clone()),
+        [6; 32],
+    ));
+    assert!(super::payload(&sealed).is_some_and(valid_shape));
+    assert!(proposable(&sealed).is_none());
+    metadata.insert("note".parse().expect("metadata key"), "text");
+    let noted = TransactionEntrypoint::External(signed(metadata));
+    assert!(super::payload(&noted).is_some());
+    assert!(proposable(&noted).is_none());
 }
 
 #[test]

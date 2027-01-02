@@ -1765,3 +1765,72 @@ mod committed_crypto_policy_admission {
         }
     }
 }
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn application_ballots_cannot_spend_parliament_body_slots_or_burst() {
+    let config = iroha_config::parameters::actual::AnonymousBallotIngress {
+        max_concurrent_compute_jobs: 2.try_into().unwrap(),
+        submissions_per_sec: 16.try_into().unwrap(),
+        submission_burst: 4.try_into().unwrap(),
+        ..Default::default()
+    };
+    let mut shares = super::BallotIngressShares::new(config);
+    shares.applications.rate =
+        super::limits::RateLimiter::new_without_refill_for_tests(std::num::NonZeroU32::MIN);
+    let poll = shares.acquire(true).await.unwrap();
+    assert!(shares.acquire(true).await.is_none());
+    let parliament = shares.acquire(false).await.unwrap();
+    drop(poll);
+    assert!(shares.acquire(true).await.is_none());
+    drop(parliament);
+    assert!(shares.acquire(false).await.is_some());
+    let one =
+        super::BallotIngressShares::new(iroha_config::parameters::actual::AnonymousBallotIngress {
+            max_concurrent_compute_jobs: std::num::NonZeroUsize::MIN,
+            ..config
+        });
+    assert!(one.acquire(true).await.is_none());
+    assert!(one.acquire(false).await.is_some());
+}
+
+#[cfg(all(feature = "connect", feature = "app_api"))]
+#[tokio::test]
+async fn disabled_poll_endpoint_never_reads_a_body_or_spends_parliament_capacity() {
+    use tower::ServiceExt as _;
+    let (mut app, _, _, _) = lifecycle_ordinary_fixture(true);
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .anonymous_ballot_rate_limiter =
+        super::limits::RateLimiter::new_without_refill_for_tests(std::num::NonZeroU32::MIN);
+    let submit = route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_POLL_SUBMIT;
+    let router = axum::Router::new()
+        .route(
+            submit.path(),
+            axum::routing::post(super::handler_gov_application_ballot_submit),
+        )
+        .with_state(app.clone());
+    let body = Body::from_stream(futures::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("disabled endpoint read a body")
+        },
+    ));
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(submit.path())
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            crate::utils::NORITO_MIME_TYPE,
+        )
+        .body(body)
+        .unwrap();
+    assert_eq!(
+        router.oneshot(request).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        app.anonymous_ballot_rate_limiter
+            .allow(super::ANONYMOUS_BALLOT_INGRESS_RATE_KEY)
+            .await
+    );
+}

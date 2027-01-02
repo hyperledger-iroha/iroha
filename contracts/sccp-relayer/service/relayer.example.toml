@@ -1,0 +1,24 @@
+# The client file of the relayer's account on Taira. It and the key file that it names belong to the user sccp-relayer with the mode 0400.
+# Before this part come the lines of every client file: the network, the address of a node, and [account] with public_key and
+# private_key_file, the absolute path of a file that holds only the key. There is no section [basic_auth], the relayer does not start with one.
+# The servers of TON and Ethereum need no lines: without them the command uses the public ones that it knows.
+
+[sccp]
+journal_dir = "/var/lib/sccp-relayer/journal"
+
+# One of these for each bridge. Without it the relayer renews the bridge, but nobody sees how long it still lives.
+[[sccp.deployments]]
+network_id = "<hash:…#… of the Taira network>"
+network = "ethereum-sepolia"
+revision = 1
+address = "<0x and 40 hexadecimal digits>"
+runtime_code_hash = "<0x and 64 hexadecimal digits>"
+
+[[sccp.deployments]]
+network_id = "<hash:…#… of the Taira network>"
+network = "ton-testnet"
+revision = 1
+master_account = "<0x and 64 hexadecimal digits>"
+minter_code = { hash = "<0x and 64 hexadecimal digits>", depth = 0 }
+wallet_code = { hash = "<0x and 64 hexadecimal digits>", depth = 0 }
+bucket_code = { hash = "<0x and 64 hexadecimal digits>", depth = 0 }

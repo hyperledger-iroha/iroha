@@ -1,4 +1,5 @@
 import Iroha.Isi.Runtime.ObligationTypes
+import Iroha.Isi.Registry.TriggerPolicy
 
 /-! Tables of trigger registration and the checks `registration_metadata` shares between the baseline
 trigger with explicit current-binding consent and the C10 trigger. Payload-only static analyses (IVM
@@ -70,6 +71,8 @@ structure State where
   metadataBound : Nat
   /-- Valid committed execution-output policy with its two capacities. -/
   output : Option (Nat × Nat)
+  /-- The committed list of accounts that may register triggers. -/
+  registrars : Registry.TriggerPolicy.Registrars
   /-- Invocations an enacted validation-fee payout pins. -/
   pinned : List Nat
   /-- `account_owns_data_trigger_scope`, from the owner tables. -/
@@ -154,6 +157,10 @@ def scopeGuards (w : World State) (ids : List Nat) (a : AccountId) (r : Action) 
 def mayRegister (w : World State) (a : AccountId) (r : Action) : Bool :=
   w.fam.height == 1 || a == r.owner || w.authz.holds a (registerPerm r.owner)
 
+/-- The committed list admits the submitting account. Neither instruction here comes from a manifest. -/
+def admitted (s : State) (a : AccountId) : Bool :=
+  Registry.TriggerPolicy.admitted s.registrars (s.height == 1) false a
+
 def isSchedule (r : Action) : Bool := match r.time with
   | some (.schedule _) => true
   | _ => false
@@ -171,7 +178,8 @@ def timeGuards (e : Env) (s : State) (r : Action) : Guards :=
 def metadataGuards (e : Env) (ids : List Nat) (current : Bool) (a : AccountId) (r : Action) (w : World State) :
     Guards :=
   let s := w.fam
-  (if current then requireEnabled e s else []) ++ [(e.ironwood s.executing r, .policy)] ++ outputGuards s ids r ++
+  (if current then requireEnabled e s else []) ++
+  [(admitted s a, .unauthorized), (e.ironwood s.executing r, .policy)] ++ outputGuards s ids r ++
   [(r.repeats != some 0, .policy), (!e.outbound s.executing r, .policy),
    (e.programOk r s.cycles, .policy)] ++ scopeGuards w ids a r ++
   [(mayRegister w a r, .unauthorized)] ++ timeGuards e s r

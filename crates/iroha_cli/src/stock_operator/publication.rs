@@ -196,7 +196,15 @@ fn replay(
     mirror: Option<&Mirror>,
     prior: Option<Tip>,
 ) -> Result<Tip> {
-    replay_until(&source.export, source.height, policy, local, mirror, prior)
+    replay_until(
+        &source.export,
+        source.decision_export.as_deref(),
+        source.height,
+        policy,
+        local,
+        mirror,
+        prior,
+    )
 }
 
 /// Validate a later PQ witness interval before commissioning. The candidate
@@ -208,7 +216,7 @@ pub(super) fn require_handoff(export: &Path, policy: &StockDeploymentPolicyV1) -
         .first
         .checked_sub(1)
         .ok_or_else(|| eyre!("missing Stock predecessor"))?;
-    let tip = replay_until(export, height, policy, None, None, None)?;
+    let tip = replay_until(export, None, height, policy, None, None, None)?;
     let boundary = tip
         .block
         .commitment()
@@ -229,6 +237,7 @@ pub(super) fn require_handoff(export: &Path, policy: &StockDeploymentPolicyV1) -
 
 fn replay_until(
     export: &Path,
+    decision_export: Option<&Path>,
     through: u64,
     policy: &StockDeploymentPolicyV1,
     local: Option<u8>,
@@ -249,7 +258,13 @@ fn replay_until(
         "witness height outside Stock interval"
     );
     let export = OwnerDirectory::open(export)?;
-    let archive = export.open_child("archive")?;
+    let local_archive = export.open_child("archive")?;
+    // A public replica supplies availability only. It may have collected
+    // another valid quorum and can never stand in for this validator's vote.
+    let shared_archive = decision_export
+        .map(|dir| OwnerDirectory::open(dir)?.open_child("archive"))
+        .transpose()?;
+    let decisions = shared_archive.as_ref().unwrap_or(&local_archive);
     // Height one alone is not quorum-bound. Defer publication until
     // the first successor has authenticated that exact execution.
     let mut pending_genesis = None;
@@ -280,6 +295,13 @@ fn replay_until(
         .ok_or_else(|| eyre!("missing Stock genesis"))?;
     ensure!(through > previous, "cannot rewind a live Stock publisher");
     for height in previous + 1..=through {
+        // Migration-era native proofs, if any, stay with the local genesis.
+        // Never switch sources because a decision is missing or invalid.
+        let archive = if activation.is_some_and(|cut| height <= cut) {
+            &local_archive
+        } else {
+            decisions
+        };
         archive.revalidate()?;
         let decision = read_step(archive.path(), height, activation)
             .wrap_err_with(|| format!("unavailable decision at {height}"))?;
@@ -289,10 +311,12 @@ fn replay_until(
         {
             // A valid quorum may omit this validator. Require its own execution
             // vote separately in that case, over precisely the same challenge.
-            let frame = archive.read_regular(
-                format!("vote-{height:020}.norito"),
-                PqVoteCollectorV1::MAX_FRAME_BYTES,
-            )?;
+            let frame = local_archive
+                .read_regular(
+                    format!("vote-{height:020}.norito"),
+                    PqVoteCollectorV1::MAX_FRAME_BYTES,
+                )
+                .wrap_err_with(|| format!("unavailable local execution vote at {height}"))?;
             let mut collector = PqVoteCollectorV1::new_with_beacon(
                 &mut verifier,
                 &decision.proof,

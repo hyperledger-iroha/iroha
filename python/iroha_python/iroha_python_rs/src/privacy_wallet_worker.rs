@@ -1933,8 +1933,6 @@ fn retained_protocol(protocol: &str) -> Result<PrivacyRuntimeProtocolIdV1, Worke
         PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1
         | PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1
         | PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1
-        | PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
-        | PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1
         | PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1
         | PrivacyRuntimeProtocolIdV1::IrohaBootleLanternAnoncredV1
         | PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1
@@ -1942,7 +1940,10 @@ fn retained_protocol(protocol: &str) -> Result<PrivacyRuntimeProtocolIdV1, Worke
         | PrivacyRuntimeProtocolIdV1::MoneroFcmpPlusPlusV1
         | PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1
         | PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => {}
-        PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
+        // No native prover exists for these credential protocols.
+        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
+        | PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1
+        | PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
             return Err(WorkerError::UnsupportedProtocol);
         }
     }
@@ -2572,17 +2573,24 @@ mod tests {
         credential_file(directory, name, &execution_bundle(protocol_witness))
     }
     #[test]
-    fn generic_worker_registry_rejects_the_separate_zk_x509_path() {
-        assert!(matches!(
-            retained_protocol("iroha-zk-x509-stark-p256-v1"),
-            Err(WorkerError::UnsupportedProtocol)
-        ));
+    fn generic_worker_registry_rejects_protocols_without_a_native_prover() {
+        for protocol in [
+            "iroha-zk-ams-v1",
+            "vega-existing-credential-zk-v1",
+            "iroha-zk-x509-stark-p256-v1",
+        ] {
+            assert!(
+                matches!(
+                    retained_protocol(protocol),
+                    Err(WorkerError::UnsupportedProtocol)
+                ),
+                "{protocol}"
+            );
+        }
         for protocol in [
             "zk-ace-pq-authorization-v1",
             "anonymous-pgc-k-out-of-n-v1",
             "verange-transparent-range-v1",
-            "iroha-zk-ams-v1",
-            "vega-existing-credential-zk-v1",
             "iroha-jindo-polynomial-commitment-v1",
             "iroha-bootle-lantern-anoncred-v1",
             "orchard-halo2-actions-v1",

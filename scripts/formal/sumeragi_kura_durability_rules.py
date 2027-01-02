@@ -40,6 +40,7 @@ WIRING = {
     "kuraFlushPending": (KURA, "BlockStore", "fn flush_pending_fsync("),
     "kuraCommitPending": (KURA, "BlockStore", "fn commit_pending_marker("),
     "kuraSyncTarget": (KURA, "BlockStore", "fn sync_target("),
+    "kuraOrderBeforeMarker": (f"{DIRECTORY}/file_error_support.rs", None, "fn order_before_marker("),
     "kuraExpectedMarker": (KURA, "BlockStore", "fn commit_marker_for_count("),
     "kuraWriteMarker": (KURA, "BlockStore", "fn write_commit_marker_value("),
     "kuraReadMarker": (KURA, "BlockStore", "fn read_commit_marker("),

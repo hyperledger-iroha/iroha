@@ -221,7 +221,9 @@ fn release_time_lookup_borrows_the_first_preimage_even_after_a_sibling_removal()
     let mut block = parent.state.block(header(2));
     let id = parent.settleable;
     let key = (ETH, 1);
-    let permits = |source: &dyn EligibilityRead| source.permits_release(key, &id, 100, 1);
+    let route = store::routes::get(&block.world, &key.0).expect("parent route");
+    let backing = super::risk::ReleaseBacking::of(&route.revisions[&key.1]);
+    let permits = |source: &dyn EligibilityRead| source.permits_release(key, &id, backing, 1);
     assert!(permits(&Current(&block.world)));
     let mut tx = block.transaction();
     tx.world.sccp_release_at.remove(hex::encode(id)).unwrap();

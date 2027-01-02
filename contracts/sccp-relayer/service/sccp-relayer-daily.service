@@ -1,0 +1,22 @@
+[Unit]
+Description=Say that somebody watches the SCCP bridges to TON and Ethereum Sepolia, or that nobody does
+After=network-online.target
+Wants=network-online.target
+OnFailure=sccp-relayer-alarm@%N.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+DynamicUser=yes
+LoadCredential=address:/etc/sccp-relayer/alarm-address
+# When the look was last finished. Without this file the unit fails, and its alarm is sent instead.
+LoadCredential=looked:/var/lib/private/sccp-relayer-watch/looked
+ExecStart=/usr/bin/env node /opt/sccp-relayer/solana/sccp/scripts/alarm.mjs relayer-daily ${CREDENTIALS_DIRECTORY}/address ${CREDENTIALS_DIRECTORY}/looked
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=256M

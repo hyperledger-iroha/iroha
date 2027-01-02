@@ -1,11 +1,11 @@
 //! Admission and release controls for the governed SCCP risk implementation.
 //! Restrict new exposure without blocking evidence, refunds or existing redemptions.
-use super::{Error, escrow, hold, liability, light_clients, solana_limits, store};
+use super::{Error, escrow, hold, liability, light_clients, outbound_seats::OutboundSeats, store};
 use crate::{
     runtime::{catalog::additions::SCCP_RISK, release_catalog},
     smartcontracts::isi::staking::validator_tenure_contains_height,
     state::{
-        StateTransaction, WorldReadOnly, public_lane_stake_share_matches_key,
+        StateTransaction, WorldReadOnly, WorldTransaction, public_lane_stake_share_matches_key,
         public_lane_validator_record_matches_key,
     },
 };
@@ -14,7 +14,8 @@ use iroha_data_model::{
     runtime::definition::{DefinitionDescriptorV1, EntrypointV1, RootSelectionV1},
     sccp::{
         escrow::sccp_taira_xor_asset_definition_id,
-        registry::SccpRouteActivationV1,
+        inbound::SccpInboundRecordV1,
+        registry::{SccpRouteActivationV1, SccpRouteRevisionV1},
         risk::{SccpRiskV1, risk_key},
     },
 };
@@ -178,25 +179,16 @@ pub(super) fn put(
 }
 
 /// Record once, even when the initial attempt fails for reasons unrelated to rate limiting.
-/// Refunds of a network with attested events wait here too.
-pub(super) fn enroll(
-    stx: &mut StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
-    id: [u8; 32],
-) -> Result<(), Error> {
+pub(super) fn enroll(stx: &mut StateTransaction<'_, '_>, id: [u8; 32]) -> Result<(), Error> {
     let world = &*stx.world;
     require_selected(world)?;
-    let clock = *store::liability_clock::get(world);
-    let unlock = if network.is_attested() {
-        solana_limits::unlock(clock)
-    } else {
-        let grace = store::parameters::get(world)
-            .as_ref()
-            .ok_or_else(|| refuse("missing SCCP parameters"))?
-            .forgery_evidence_grace_ms;
-        clock.checked_add(grace)
-    }
-    .ok_or_else(|| refuse("SCCP release time overflow"))?;
+    let grace = store::parameters::get(world)
+        .as_ref()
+        .ok_or_else(|| refuse("missing SCCP parameters"))?
+        .forgery_evidence_grace_ms;
+    let unlock = store::liability_clock::get(world)
+        .checked_add(grace)
+        .ok_or_else(|| refuse("SCCP release time overflow"))?;
     let key = hex::encode(id);
     if world.sccp_release_at().get(&key).is_some() {
         return Err(refuse("SCCP proof is already enrolled"));
@@ -228,37 +220,59 @@ pub(crate) fn rotate(mut risk: SccpRiskV1, lc: u64) -> Option<SccpRiskV1> {
     Some(risk)
 }
 
-/// Apply the release rules of `network` ([`permits`], or [`solana_limits::permits`] for one with
-/// attested events).
-pub(super) fn permits_on(
-    network: SccpNetworkV1,
-    risk: SccpRiskV1,
-    lc: u64,
-    unlock: Option<u64>,
+/// The value release pacing is measured against (§9.11): what the revision had locked when the
+/// paced days began. A deployment's own cap still binds when it is lower.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReleaseBacking {
+    /// The deployment's immutable cap.
     cap: u128,
-    amount: u128,
-) -> bool {
-    if network.is_attested() {
-        solana_limits::permits(risk, lc, unlock, cap, amount)
-    } else {
-        permits(risk, lc, unlock, cap, amount)
+    /// Taira units still locked for the revision, this payment included.
+    liability: u128,
+}
+
+/// Pacing never measures against less than 10 000 whole units, so 1 000 can always leave at once.
+const MIN_RELEASE_BACKING: u128 = 10_000 * 1_000_000_000;
+
+impl ReleaseBacking {
+    pub(crate) fn of(revision: &SccpRouteRevisionV1) -> Self {
+        Self {
+            cap: revision.max_wrapped_supply,
+            liability: revision.liability,
+        }
+    }
+
+    /// Releases of the paced days left the escrow, so they are added back to what is locked now.
+    fn units(self, released: u128) -> u128 {
+        self.liability
+            .saturating_add(released)
+            .max(MIN_RELEASE_BACKING)
+            .min(self.cap)
     }
 }
 
-fn permits(risk: SccpRiskV1, lc: u64, unlock: Option<u64>, cap: u128, amount: u128) -> bool {
+pub(super) fn permits(
+    risk: SccpRiskV1,
+    lc: u64,
+    unlock: Option<u64>,
+    backing: ReleaseBacking,
+    amount: u128,
+) -> bool {
     let (Some(risk), Some(unlock)) = (rotate(risk, lc), unlock) else {
         return false;
     };
-    let limit = if lc >= unlock { cap } else { cap / 10 };
-    risk.released_previous
-        .checked_add(risk.released_today)
-        .and_then(|used| used.checked_add(amount))
+    let Some(released) = risk.released_previous.checked_add(risk.released_today) else {
+        return false;
+    };
+    let whole = backing.units(released);
+    let limit = if lc >= unlock { whole } else { whole / 10 };
+    released
+        .checked_add(amount)
         .is_some_and(|total| total <= limit)
 }
 
 /// Keep the canonical lowercase State key on the stack for all release reads.
 /// Only a write needs to retain an owned key beyond this lookup.
-pub(crate) fn release_time(id: &[u8; 32], lookup: impl FnOnce(&str) -> Option<u64>) -> Option<u64> {
+pub(super) fn release_time(id: &[u8; 32], lookup: impl FnOnce(&str) -> Option<u64>) -> Option<u64> {
     let mut key = [0; 64];
     hex::encode_to_slice(id, &mut key).expect("two hexadecimal digits per byte");
     lookup(std::str::from_utf8(&key).expect("hexadecimal digits are ASCII"))
@@ -266,22 +280,21 @@ pub(crate) fn release_time(id: &[u8; 32], lookup: impl FnOnce(&str) -> Option<u6
 
 pub(super) fn release_allowed(
     stx: &StateTransaction<'_, '_>,
-    (network, revision): Key,
+    record: &SccpInboundRecordV1,
     amount: u128,
     id: [u8; 32],
 ) -> Result<bool, Error> {
     let world = &*stx.world;
     require_selected(world)?;
-    let cap = store::routes::get(world, &network)
-        .and_then(|r| r.revisions.get(&revision))
-        .ok_or_else(|| refuse("missing SCCP revision"))?
-        .max_wrapped_supply;
-    Ok(permits_on(
-        network,
-        get(world, (network, revision)),
+    let backing = store::routes::get(world, &record.network)
+        .and_then(|r| r.revisions.get(&record.revision))
+        .map(ReleaseBacking::of)
+        .ok_or_else(|| refuse("missing SCCP revision"))?;
+    Ok(permits(
+        get(world, (record.network, record.revision)),
         *store::liability_clock::get(world),
         release_time(&id, |key| world.sccp_release_at().get(key).copied()),
-        cap,
+        backing,
         amount,
     ))
 }
@@ -304,10 +317,12 @@ pub(super) fn record_release(
 }
 
 /// Do not admit a lock whose normal refund horizon already exceeds compiled support.
+/// `amount` is the value this operation adds to what every route has locked.
 pub(super) fn check_new_exposure(
     stx: &mut StateTransaction<'_, '_>,
     network: SccpNetworkV1,
     revision: u32,
+    amount: u128,
 ) -> Result<(), Error> {
     let now = stx.block_unix_timestamp_ms();
     let profiles = light_clients::executing_profiles(stx)?;
@@ -343,16 +358,24 @@ pub(super) fn check_new_exposure(
     {
         return Err(refuse("SCCP destination is held"));
     }
-    check_collateral(world, (network, revision))
+    check_collateral(world, (network, revision), amount)
 }
 
-/// A single coalition can affect several destinations. Compare their combined live caps
-/// with each reachable committee independently. Caps add up in Taira units whatever the
-/// route's asset: no on-chain price converts KUSD, so one KUSD needs the bond of one XOR
-/// (§9.11). Never count delegation, pending exits or
-/// the same registration twice within a committee.
-fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Result<(), Error> {
+/// A single coalition can affect several destinations. Compare the value locked for all of them,
+/// with the value being added, with each reachable committee independently. A destination's own
+/// cap is not counted: it may be unbounded, and only locked value can leave Taira. Locked value
+/// adds up in Taira units whatever the route's asset: no on-chain price converts KUSD, so one
+/// KUSD needs the bond of one XOR (§9.11). Never count delegation, pending exits or the same
+/// registration twice within a committee.
+fn check_collateral(
+    world: &WorldTransaction<'_, '_>,
+    candidate: Key,
+    amount: u128,
+) -> Result<(), Error> {
     let unavailable = || refuse("SCCP self-bonded XOR collateral is unavailable");
+    let seats = OutboundSeats::read(world).map_err(|error| {
+        world.attempt_error_to_instruction_error(error.map_rejection(|()| unavailable()))
+    })?;
     let policy = world
         .parameters()
         .staking_policy()
@@ -363,7 +386,7 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
     let current = *store::committee_current::get(world);
     let lc = *store::liability_clock::get(world);
     let mut first = u64::MAX;
-    let mut total = 0u128;
+    let mut total = amount;
     for (network, route) in store::routes::iter(world) {
         for (id, r) in &route.revisions {
             if r.activation == SccpRouteActivationV1::Retired
@@ -372,9 +395,7 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
                 continue;
             }
             first = first.min(r.forgery_floor);
-            total = total
-                .checked_add(r.max_wrapped_supply)
-                .ok_or_else(unavailable)?;
+            total = total.checked_add(r.liability).ok_or_else(unavailable)?;
         }
     }
     if first > current || store::committee_generations::get(world, &current).is_none() {
@@ -432,13 +453,7 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
                 .public_lane_validators()
                 .get(&key)
                 .ok_or_else(unavailable)?;
-            let (algorithm, bytes) = record
-                .peer_id
-                .public_key()
-                .borrowed_parts()
-                .map_err(|_| unavailable())?;
-            if algorithm != iroha_crypto::Algorithm::BlsNormal
-                || bytes != generation.keys[i]
+            if seats.key(&record.peer_id) != Some(&generation.keys[i])
                 || !public_lane_validator_record_matches_key(&key, record)
                 || record.activation_height != member.activation_height
                 || record.stake_account != record.validator
@@ -478,7 +493,7 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
         covered = Some((generation, earliest_exit));
         if floor.cmp_quantity(&required).is_lt() {
             return Err(refuse(
-                "aggregate SCCP caps exceed the weakest reachable self-bonded coalition",
+                "aggregate SCCP locked value exceeds the weakest reachable self-bonded coalition",
             ));
         }
     }
@@ -575,7 +590,7 @@ mod tests {
         install_generation(&mut stx, 2, &next).unwrap();
         store::committee_current::set(&mut stx, 2);
         let key = (LaneId::SINGLE, authority(50));
-        check_collateral(&*stx.world, (network, 1)).expect("two tenures covered");
+        check_collateral(&*stx.world, (network, 1), 100 * ONE_XOR).expect("two tenures covered");
         for id in [50, 51] {
             let share = stx
                 .world
@@ -588,7 +603,7 @@ mod tests {
                 .unwrap();
             share.lots = [(1, iroha_primitives::numeric::Quantity::one()), (2, later)].into();
         }
-        check_collateral(&*stx.world, (network, 1))
+        check_collateral(&*stx.world, (network, 1), 100 * ONE_XOR)
             .expect_err("post-generation top-ups cannot secure a still-liable older generation");
         for id in [50, 51] {
             let share = stx
@@ -598,13 +613,14 @@ mod tests {
                 .unwrap();
             share.lots = [(1, share.bonded.clone())].into();
         }
-        check_collateral(&*stx.world, (network, 1)).expect("original collateral restored");
+        check_collateral(&*stx.world, (network, 1), 100 * ONE_XOR)
+            .expect("original collateral restored");
         stx.world
             .public_lane_validators
             .get_mut(&key)
             .unwrap()
             .deactivation_height = Some(3);
-        check_collateral(&*stx.world, (network, 1))
+        check_collateral(&*stx.world, (network, 1), 100 * ONE_XOR)
             .expect_err("heartbeat crosses a registration exit");
         stx.world
             .public_lane_validators
@@ -615,14 +631,86 @@ mod tests {
         previous.members = next.members.clone();
         previous.members[0] = None;
         install_generation(&mut stx, 1, &previous).unwrap();
-        check_collateral(&*stx.world, (network, 1))
+        check_collateral(&*stx.world, (network, 1), 100 * ONE_XOR)
             .expect_err("a fully backed current committee cannot cover missing prior custody");
         store::liability_clock::set(
             &mut stx,
             previous.liable_until_lc + previous.progress_cap_ms + 1,
         );
-        check_collateral(&*stx.world, (network, 1))
+        check_collateral(&*stx.world, (network, 1), 100 * ONE_XOR)
             .expect("expired generation is no longer liable");
+    }
+
+    #[test]
+    fn one_pass_prices_bls_voters_and_the_ml_dsa_voters_that_took_over_their_keys() {
+        use crate::smartcontracts::isi::sccp::test_support::{
+            ONE_XOR, authority, blank_state, header, initialize_route_escrows,
+            install_exposure_fixture, install_generation, install_seats, install_value_route,
+            ml_dsa_voters, sample_generation_at,
+        };
+        use iroha_model_base::peer::PeerId;
+        let state = blank_state();
+        initialize_route_escrows(&state);
+        let mut block = state.block(header(4));
+        let mut stx = block.transaction();
+        let route = (SccpNetworkV1::EthereumMainnet, 1);
+        let value = 100 * ONE_XOR;
+        install_value_route(
+            &mut stx,
+            route.0,
+            route.1,
+            SccpRouteActivationV1::Bidirectional,
+            value,
+        );
+        install_exposure_fixture(&mut stx, route.0);
+        // Generation 2 has the keys of generation 1, other voters and other owners.
+        let voters = ml_dsa_voters(4);
+        let mut next = sample_generation_at(2, 3);
+        next.members = store::committee_generations::get(&*stx.world, &1)
+            .unwrap()
+            .members
+            .clone();
+        for ((member, voter), owner) in next.members.iter_mut().zip(&voters).zip(60..) {
+            let member = member.as_mut().unwrap();
+            let owner = authority(owner);
+            let former = core::mem::replace(&mut member.validator, owner.clone());
+            let registrations = &mut stx.world.public_lane_validators;
+            let key = (LaneId::SINGLE, former.clone());
+            let mut record = registrations.get(&key).unwrap().clone();
+            record.validator = owner.clone();
+            record.stake_account = owner.clone();
+            record.peer_id = voter.clone();
+            registrations.insert((LaneId::SINGLE, owner.clone()), record);
+            let shares = &mut stx.world.public_lane_stake_shares;
+            let key = (LaneId::SINGLE, former.clone(), former);
+            let mut share = shares.get(&key).unwrap().clone();
+            share.validator = owner.clone();
+            share.staker = owner.clone();
+            shares.insert((LaneId::SINGLE, owner.clone(), owner), share);
+        }
+        install_generation(&mut stx, 2, &next).unwrap();
+        store::committee_current::set(&mut stx, 2);
+        check_collateral(&*stx.world, route, value).expect_err("the voters have no seats");
+        install_seats(&mut stx, &voters, &next.keys);
+        check_collateral(&*stx.world, route, value).expect("both generations are covered");
+
+        let vote = |stx: &mut StateTransaction<'_, '_>, voter: &PeerId| {
+            stx.world
+                .public_lane_validators
+                .get_mut(&(LaneId::SINGLE, authority(60)))
+                .unwrap()
+                .peer_id = voter.clone();
+        };
+        vote(&mut stx, &voters[1]);
+        check_collateral(&*stx.world, route, value).expect_err("the key of another seat");
+        let unseated = ml_dsa_voters(5)
+            .into_iter()
+            .find(|voter| !voters.contains(voter))
+            .unwrap();
+        vote(&mut stx, &unseated);
+        check_collateral(&*stx.world, route, value).expect_err("a voter without a seat");
+        vote(&mut stx, &voters[0]);
+        check_collateral(&*stx.world, route, value).expect("the seated voter");
     }
 
     #[test]
@@ -660,7 +748,7 @@ mod tests {
         route.revisions.get_mut(&1).unwrap().forgery_floor = 2;
         store::routes::insert(&mut stx, network, route).unwrap();
         store::liability_clock::set(&mut stx, prior.liable_until_lc + prior.progress_cap_ms + 1);
-        check_collateral(&*stx.world, candidate)
+        check_collateral(&*stx.world, candidate, 75 * ONE_XOR)
             .expect_err("the old pending penalty still encumbers the first member's bond");
 
         let key = (LaneId::SINGLE, authority(50), authority(50));
@@ -670,8 +758,8 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .lots = [(1, half.clone()), (2, half.clone())].into();
-        check_collateral(&*stx.world, candidate)
-            .expect("the later 50 and the next member's 100 cover a cap of 75");
+        check_collateral(&*stx.world, candidate, 75 * ONE_XOR)
+            .expect("the later 50 and the next member's 100 cover 75 locked");
 
         // The old penalty has now consumed half of the original 100. Price
         // the actual surviving lot, without reserving its old prefix again.
@@ -692,39 +780,83 @@ mod tests {
             .unwrap();
         record.self_stake = half.clone();
         record.total_stake = half;
-        check_collateral(&*stx.world, candidate).expect("only remaining custody is priced");
+        check_collateral(&*stx.world, candidate, 75 * ONE_XOR)
+            .expect("only remaining custody is priced");
         stx.world
             .consensus_evidence
             .try_remove_admitted(id)
             .expect("admit removal of the penalty record")
             .expect("the applied penalty exists");
-        check_collateral(&*stx.world, candidate).expect_err("missing prior penalty disposition");
-    }
-
-    #[test]
-    fn attested_events_release_nothing_early_and_a_tenth_later() {
-        let risk = SccpRiskV1::default();
-        let on = |network, lc, amount| permits_on(network, risk, lc, Some(10), 100, amount);
-        let (evm, solana) = (SccpNetworkV1::EthereumMainnet, SccpNetworkV1::SolanaMainnet);
-        assert!(on(evm, 0, 10) && !on(solana, 0, 1));
-        assert!(on(evm, 10, 100) && on(solana, 10, 10) && !on(solana, 10, 11));
+        check_collateral(&*stx.world, candidate, 75 * ONE_XOR)
+            .expect_err("missing prior penalty disposition");
     }
 
     #[test]
     fn splitting_and_day_boundaries_do_not_restore_release_capacity() {
         let mut risk = SccpRiskV1::default();
-        assert!(permits(risk, 0, Some(10), 100, 10));
-        assert!(!permits(risk, 0, Some(10), 100, 11));
+        let capped = ReleaseBacking {
+            cap: 100,
+            liability: 100,
+        };
+        assert!(permits(risk, 0, Some(10), capped, 10));
+        assert!(!permits(risk, 0, Some(10), capped, 11));
         risk.released_today = 10;
-        assert!(!permits(risk, 1, Some(10), 100, 1));
-        assert!(permits(risk, 10, Some(10), 100, 90));
+        assert!(!permits(risk, 1, Some(10), capped, 1));
+        assert!(permits(risk, 10, Some(10), capped, 90));
         risk.released_today = 100;
-        assert!(!permits(risk, DAY_MS, Some(10), 100, 1));
-        assert!(permits(risk, 2 * DAY_MS, Some(10), 100, 100));
-        assert!(!permits(risk, 2 * DAY_MS, None, 100, 1));
+        assert!(!permits(risk, DAY_MS, Some(10), capped, 1));
+        assert!(permits(risk, 2 * DAY_MS, Some(10), capped, 100));
+        assert!(!permits(risk, 2 * DAY_MS, None, capped, 1));
         risk.release_day = 1;
-        assert!(!permits(risk, 0, Some(0), 100, 1));
+        assert!(!permits(risk, 0, Some(0), capped, 1));
         risk.released_today = u128::MAX;
-        assert!(!permits(risk, DAY_MS, Some(1), u128::MAX, 1));
+        let unbounded = ReleaseBacking {
+            cap: u128::MAX,
+            liability: u128::MAX,
+        };
+        assert!(!permits(risk, DAY_MS, Some(1), unbounded, 1));
+    }
+
+    #[test]
+    fn a_destination_without_a_cap_is_paced_by_the_value_it_has_locked() {
+        const XOR: u128 = 1_000_000_000;
+        let backing = |liability| ReleaseBacking {
+            cap: (1 << 96) - 1,
+            liability,
+        };
+        let mut risk = SccpRiskV1::default();
+        // A small route can always return one full default transfer at once, and no more.
+        assert!(permits(
+            risk,
+            0,
+            Some(10),
+            backing(1_000 * XOR),
+            1_000 * XOR
+        ));
+        assert!(!permits(
+            risk,
+            0,
+            Some(10),
+            backing(5_000 * XOR),
+            1_000 * XOR + 1
+        ));
+        // A large one returns a tenth of what it held, however the payments are split.
+        assert!(permits(
+            risk,
+            0,
+            Some(10),
+            backing(50_000 * XOR),
+            5_000 * XOR
+        ));
+        risk.released_today = 5_000 * XOR;
+        assert!(!permits(risk, 0, Some(10), backing(45_000 * XOR), 1));
+        // Once the proof has aged, everything still locked can leave.
+        assert!(permits(
+            risk,
+            10,
+            Some(10),
+            backing(45_000 * XOR),
+            45_000 * XOR
+        ));
     }
 }

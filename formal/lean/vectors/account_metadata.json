@@ -11,7 +11,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-owner",
    "observed": {
     "accounts": [
@@ -264,7 +264,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-direct-grant",
    "observed": {
     "accounts": [
@@ -533,7 +533,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-role-grant",
    "observed": {
     "accounts": [
@@ -820,7 +820,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-unrelated",
    "observed": {
     "accounts": [
@@ -975,7 +975,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-wrong-object-grant",
    "observed": {
     "accounts": [
@@ -1138,7 +1138,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-unregistered-authority",
    "observed": {
     "accounts": [
@@ -1298,7 +1298,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-missing-object",
    "observed": {
     "accounts": [
@@ -1458,7 +1458,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/set-domain-owner",
    "observed": {
     "accounts": [
@@ -3197,7 +3197,7 @@
      "value": "\"new\""
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/insert",
    "observed": {
     "accounts": [
@@ -3611,7 +3611,7 @@
      "value": "\"x\""
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/exact-byte-limit",
    "observed": {
     "accounts": [
@@ -3870,7 +3870,7 @@
      "value": "\"é\""
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/over-byte-limit",
    "observed": {
     "accounts": [
@@ -4025,7 +4025,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/protected-set-contract_deploy_nonce",
    "observed": {
     "accounts": [
@@ -4335,7 +4335,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/protected-set-asset_transfer_controls",
    "observed": {
     "accounts": [
@@ -4645,7 +4645,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/protected-set-multisig/spec",
    "observed": {
     "accounts": [
@@ -4955,7 +4955,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/protected-set-iroha:multisig_home_domain",
    "observed": {
     "accounts": [
@@ -5265,7 +5265,7 @@
      "value": "1"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/protected-set-multisig/proposals/test",
    "observed": {
     "accounts": [
@@ -5575,7 +5575,7 @@
      "value": "false"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-false",
    "observed": {
     "accounts": [
@@ -5730,7 +5730,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-self",
    "observed": {
     "accounts": [
@@ -5885,7 +5885,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-grantee-no-alias",
    "observed": {
     "accounts": [
@@ -6048,7 +6048,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-grantee-missing-subject",
    "observed": {
     "accounts": [
@@ -6216,7 +6216,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-issuer-only",
    "observed": {
     "accounts": [
@@ -6379,7 +6379,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-root-label",
    "observed": {
     "accounts": [
@@ -6559,7 +6559,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-unresolved-space",
    "observed": {
     "accounts": [
@@ -6739,7 +6739,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-wrong-issuer",
    "observed": {
     "accounts": [
@@ -6919,7 +6919,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-issuer-without-fee-policy",
    "observed": {
     "accounts": [
@@ -7099,7 +7099,7 @@
      "value": "true"
     }
    },
-   "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
+   "model": "Iroha.Isi.Registry.Metadata.Poll.exec",
    "name": "account-metadata/enrollment-role-issuer-without-fee-policy",
    "observed": {
     "accounts": [

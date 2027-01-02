@@ -61,7 +61,7 @@ def storeGuards (s : State) (a : AccountId) (r : Action) : Guards :=
 def guards (w : World State) (a : AccountId) (r : Action) : Guards :=
   let s := w.fam
   let iw := ironwood s.ironwoodGroups s.consentContext.executing.installed
-  [(!r.body.items.needsIronwood || iw,.policy)] ++ outputGuards s r ++
+  [(admitted s false a,.unauthorized), (!r.body.items.needsIronwood || iw,.policy)] ++ outputGuards s r ++
     [(r.repeats != some 0,.policy), (!r.body.items.signedDebit iw 65,.policy)] ++
     r.body.policy r.metadata.toList s.cycleBound ++ scopeGuards w a r ++
     [(authority w a r.owner,.unauthorized)] ++ actionGuards s r ++
@@ -117,6 +117,14 @@ theorem register_authority_token {w w' : World State} {a r} (sound : CacheSound 
     (h : (register a r).run w = .ok ((),w')) :
     w.fam.consentContext.height = 1 ∨ a = r.owner ∨ w.authz.holds a ⟨"CanRegisterTrigger",[r.owner.id]⟩ = true := by
   simpa [summary_right w sound] using register_authority h
+
+/-- After block 1 the submitting account itself must be let through by the committed list. Owning the
+trigger or holding `CanRegisterTrigger` does not replace it. -/
+theorem register_admitted {w w' : World State} {a r} (h : (register a r).run w = .ok ((),w')) :
+    w.fam.consentContext.height = 1 ∨ w.fam.registrars = .absent ∨
+      ∃ l, w.fam.registrars = .listed l ∧ a ∈ l := by
+  have hp := ((register_ok ..).1 h).1 (admitted w.fam false a,.unauthorized) (by simp [guards])
+  simpa [admitted, TriggerPolicy.admitted_iff] using hp
 
 theorem register_data_scope {w w' : World State} {a r f} (h : (register a r).run w = .ok ((),w'))
     (hf : r.filter = .data f) :
@@ -206,6 +214,9 @@ theorem reachable_registered {w w' : World State} (h : Metadata.Reach Step w w')
 isi "iroha.register" / "Trigger" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::impl Execute for Register<Trigger>",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn registration_metadata(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::pub(super) fn ensure_admitted(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs::fn read(",
+    "crates/iroha_data_model/src/parameter/trigger_registration.rs::pub fn registrars(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn register_trigger_internal_with_consent(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn account_owns_data_trigger_scope(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_data_trigger_scope_and_capacity(",
@@ -230,7 +241,7 @@ isi "iroha.register" / "Trigger" where
   model := register
   characterization := [register_ok]
   effects := [register_within]
-  authority := [register_authority, register_authority_token, register_data_scope]
+  authority := [register_authority, register_authority_token, register_data_scope, register_admitted]
   invariant := [registered_id, registered_consent_checked, register_cache_sound]
 
 end Iroha.Isi.Registry.TriggerRegistration

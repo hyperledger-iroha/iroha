@@ -1331,11 +1331,13 @@ challenge, exact native committed floor and either authority-wide `Absent` or
 session or inventory. Present compares every field, including the original
 advance's transaction hash and height. The canonical Check frame is bounded to
 4 KiB and the original signed External envelope to 64 KiB. Floor authentication
-uses the original State execution tip and exact reverse native ancestry, with
-bounded relative source work and cumulative physical frame bytes; chain height
-alone does not make a recent Check unavailable. A malformed signed floor or a
-different authenticated context is a deterministic rejection. Missing, corrupt
-or locally over-budget original history defers execution without a committed
+uses the original State execution tip and exact reverse native ancestry. The
+floor may lie at most 256 blocks below the block that executes the Check; an
+older floor is a deterministic rejection before any history read, and the source
+allowance covers every admitted distance. Chain height alone does not make a
+recent Check unavailable. A malformed signed floor or a different authenticated
+context is a deterministic rejection. Missing, corrupt or locally over-budget
+original history defers execution without a committed
 result, fee, gas charge or published overlay, preserving an earlier local
 allocation refusal and its original wake source. A successful Check does not
 modify the high-water row.

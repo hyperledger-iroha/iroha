@@ -1203,7 +1203,7 @@ mod tests {
         assert_eq!(ZK_ACE_PRIVACY_MAX_PROOF_BYTES_V1, 2_131_222);
     }
     #[test]
-    fn zk_ams_profile_is_unavailable_until_every_mkhe_gate_closes() {
+    fn zk_ams_has_no_compiled_profile() {
         let expected = CompiledPrivacyProfileErrorV1::EngineUnavailable {
             protocol_id: PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
         };
@@ -1216,19 +1216,6 @@ mod tests {
             Err(expected),
             "the unavailable result must be deterministic"
         );
-        let readiness =
-            iroha_zkp_halo2::vega::zk_ams_mkhe_readiness_v1().expect("readiness derives");
-        assert!(readiness.parameter_gate);
-        assert!(readiness.noise_gate);
-        assert!(readiness.security_gate);
-        assert!(!readiness.resource_gate);
-        assert!(!readiness.wire_gate);
-        assert!(!readiness.malicious_party_gate);
-        assert!(!readiness.decryption_share_gate);
-        assert!(readiness.packing_gate);
-        assert!(!readiness.phase23_gate);
-        assert!(!readiness.release_kat_gate);
-        assert!(!readiness.is_ready());
     }
     #[test]
     fn structural_schema_digest_detects_reordering_and_retyping() {
@@ -1461,17 +1448,11 @@ mod tests {
         );
     }
     #[test]
-    fn vega_engine_remains_unavailable_until_exact12_qualification() {
+    fn vega_has_no_compiled_profile() {
         let protocol_id = PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1;
         assert_eq!(
             compiled_privacy_profile_v1(protocol_id),
             Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id })
-        );
-        assert_ne!(vega_mdl_canonical_relation_digest_v1(), [0; 32]);
-        assert_ne!(vega_mdl_compiled_profile_digest_v1(), [0; 32]);
-        assert_eq!(
-            vega_mdl_verifier_digest_v1().expect("canonical Vega-MC verifier digest"),
-            VEGA_MDL_CANONICAL_VERIFIER_DIGEST_V1,
         );
     }
     #[test]
@@ -1769,45 +1750,11 @@ mod tests {
         }
     }
     #[test]
-    fn zk_x509_construction_refusal_preserves_exact_immutable_profile_binding() {
+    fn zk_x509_keeps_its_exact_refusal_without_an_engine() {
         let protocol_id = PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1;
         assert_eq!(
             compiled_privacy_profile_v1(protocol_id),
             Err(CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete { protocol_id })
-        );
-        // Exercise the existing binding owner against actual current material without
-        // admitting the unresolved joint security construction to consensus.
-        let profile = zk_x509_profile_material_v1().expect("actual fixed X509 material");
-        for digest in [
-            *profile.parameter_id.as_bytes(),
-            *profile.parameter_digest.as_bytes(),
-            *profile.verifier_digest.as_bytes(),
-            *profile.statement_schema_digest.as_bytes(),
-            *profile.engine_manifest_digest.as_bytes(),
-        ] {
-            assert_ne!(digest, [0; 32]);
-        }
-        assert_eq!(
-            profile.proof_system_id,
-            PrivacyProofSystemIdV1::StarkFriSha3_384Goldilocks
-        );
-        assert_eq!(
-            profile.engine_id,
-            PrivacyEngineIdV1::NativeGoldilocksSha3_384StarkFri
-        );
-        assert_eq!(
-            profile.protocol_limits,
-            PrivacyRuntimeProtocolLimitsV1::IrohaZkX509StarkP256V1
-        );
-        let valid = profile.snapshot();
-        validate_compiled_privacy_profile_against_profile_v1(&valid, &profile)
-            .expect("exact compiled profile");
-        // Even an exact snapshot must reselect the consensus implementation.
-        assert_eq!(
-            validate_compiled_privacy_profile_v1(&valid),
-            Err(CompiledPrivacyProfileValidationErrorV1::Profile(
-                CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete { protocol_id }
-            ))
         );
         assert_eq!(
             compiled_privacy_profile_snapshot_result_v1(protocol_id),
@@ -1815,19 +1762,29 @@ mod tests {
                 PrivacyCompiledProfileUnavailableReasonV1::JointSecurityReductionIncomplete
             )
         );
+    }
+    #[test]
+    fn compiled_validation_names_each_changed_binding() {
+        let profile =
+            compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
+                .expect("compiled VeRange profile");
+        let valid = profile.snapshot();
+        validate_compiled_privacy_profile_against_profile_v1(&valid, &profile)
+            .expect("exact compiled profile");
         let mutations: [ProfileMutation; 8] = [
             (
                 CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
                 |record| {
-                    record.proof_system_id = PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1
-                        .expected_proof_system();
+                    record.proof_system_id =
+                        PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1
+                            .expected_proof_system();
                 },
             ),
             (
                 CompiledPrivacyProfileValidationErrorV1::EngineMismatch,
                 |record| {
-                    record.engine_id =
-                        PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1.expected_engine();
+                    record.engine_id = PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1
+                        .expected_engine();
                 },
             ),
             (
@@ -1856,7 +1813,7 @@ mod tests {
                     record.protocol_limits =
                         PrivacyRuntimeProtocolLimitsV1::VeRangeTransparentRangeV1(
                             VeRangeLimitsV1 {
-                                max_aggregation_count: 1,
+                                max_aggregation_count: 0,
                             },
                         );
                 },
@@ -1871,7 +1828,7 @@ mod tests {
             );
         }
         let mut wrong_protocol = valid;
-        wrong_protocol.protocol_id = PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1;
+        wrong_protocol.protocol_id = PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1;
         assert_eq!(
             validate_compiled_privacy_profile_against_profile_v1(&wrong_protocol, &profile),
             Err(CompiledPrivacyProfileValidationErrorV1::ProtocolMismatch)

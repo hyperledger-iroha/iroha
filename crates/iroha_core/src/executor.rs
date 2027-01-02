@@ -7813,6 +7813,17 @@ impl Executor {
                 true,
             );
             state_transaction.current_direct_kagemusha_load_instruction_index = Some(index);
+            // Public history can reconstruct each registration from the exact
+            // sole signed instruction. No nested calls, triggers or mixed batches.
+            state_transaction.direct_application_enrollment = matches!(
+                transaction.instructions(), Executable::Instructions(items)
+                if matches!(
+                    Self::direct_instruction_of_type::<SetKeyValueBox>(items, isi),
+                    Some(SetKeyValueBox::Account(kv))
+                        if kv.key.as_ref() == crate::governance::application_poll::ENROLL
+                            && &kv.object == authority && transaction.authority() == authority
+                )
+            );
             state_transaction.current_direct_amx_instruction_index = isi
                 .as_any()
                 .downcast_ref::<iroha_data_model::isi::sumeragi_amx::PrepareAmxV1>()
@@ -7864,6 +7875,7 @@ impl Executor {
             state_transaction.current_direct_sccp_forgery = false;
             state_transaction.clear_direct_sccp_pause();
             state_transaction.current_direct_kagemusha_load_instruction_index = None;
+            state_transaction.direct_application_enrollment = false;
             state_transaction.current_direct_amx_instruction_index = None;
             state_transaction.current_direct_stream_token_instruction_index = None;
             state_transaction.current_direct_stream_token_gateway_instruction_index = None;
@@ -8103,6 +8115,7 @@ impl Executor {
             swap_debit,
             signed_vault_deposit,
         } = resolved;
+        let vault_deposit_issued = signed_vault_deposit.is_some();
         crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
             state_transaction,
             summary.prepared_contract().profile_id(),
@@ -8293,6 +8306,13 @@ impl Executor {
         }
         let artifacts = artifacts
             .map_err(|attempt| state_transaction.attempt_error_to_validation_fail(attempt))?;
+        // A returned error keeps the transaction and drops only this contract's own effects.
+        // The paid deposit would then stay in the vault without the credit it paid for.
+        if vault_deposit_issued && returned_error {
+            return Err(ValidationFail::NotPermitted(
+                "the contract returned an error after a signed vault deposit".into(),
+            ));
+        }
         let validation_outcome = crate::validation_fee::enforce_opaque_deferred_instruction_views(
             artifacts.queued_instruction_views(),
             artifacts.queued_instruction_authority_count(),

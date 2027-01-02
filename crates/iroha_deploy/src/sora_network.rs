@@ -7,6 +7,7 @@
 //! shared with [`crate::network`], which signs genesis for validators that hold their own keys.
 
 use crate::custody;
+use crate::genesis::outbound as genesis_outbound;
 use crate::genesis::{
     generate_default,
     profile::{
@@ -212,8 +213,10 @@ const LOCALNET_CONSENSUS_INGRESS_CRITICAL_BYTES_BURST: u32 = 536_870_912; // 512
 const LOCALNET_TX_GOSSIP_PERIOD_FAST_MS: u64 = 100;
 /// Transaction gossip resend ticks for 1s localnet pipelines.
 const LOCALNET_TX_GOSSIP_RESEND_TICKS_FAST: u32 = 1;
-/// Tx gossip frame cap for localnets so large public transactions still fit.
-const LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS: usize = 1_048_576;
+/// Match the node's transaction budget plus its signed relay envelope. A smaller
+/// override here allowed transactions at Torii that peers could not gossip.
+const LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS: usize =
+    iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get();
 /// Base P2P frame cap for generated localnets.
 ///
 /// Localnets use the production cap because certified-body recovery can
@@ -287,6 +290,12 @@ const LOCALNET_MIN_PEERS: u16 = 4;
 pub(crate) const LOCALNET_BLOCK_MAX_TRANSACTIONS: u64 = 10_000;
 /// Default stake bonded per localnet validator (raised to meet `min_self_bond`).
 const LOCALNET_STAKE_AMOUNT: u64 = 10_000;
+/// Least XOR that a validator of the public Taira chain bonds of its own on each public lane, far
+/// beyond what the public faucet pays.
+const TAIRA_MIN_SELF_BOND: u64 = 5_000_000;
+/// XOR that each founding validator of the public Taira chain bonds on every public lane. It is
+/// above the minimum, so that a small slash does not take a founder out of the next election.
+const TAIRA_FOUNDER_BOND: u64 = 5_100_000;
 const LOCALNET_FAUCET_AUTHORITY_BALANCE: u64 = 1_000_000_000;
 const LOCALNET_FEE_SPONSOR_PROGRAM_NAME: &str = "default";
 const LOCALNET_FEE_SPONSOR_VAULT_BALANCE: u64 = 100_000_000;
@@ -309,7 +318,7 @@ const LOCALNET_OPERATOR_SIGNER_KEY_FILE: &str = "operator-signer.key";
 const LOCALNET_LEDGER_SIGNER_KEY_FILE: &str = "ledger-signer.key";
 const LOCALNET_ONBOARDING_SIGNER_KEY_FILE: &str = "onboarding-signer.key";
 const LOCALNET_ONBOARDING_TOKEN_FILE: &str = "onboarding.token";
-const LOCALNET_FAUCET_AMOUNT: &str = "25000";
+const LOCALNET_FAUCET_AMOUNT: &str = "2500";
 const LOCALNET_FAUCET_POW_DIFFICULTY_BITS: i64 = 8;
 const LOCALNET_FAUCET_POW_SCRYPT_LOG_N: i64 = 13;
 const LOCALNET_FAUCET_POW_SCRYPT_R: i64 = 8;
@@ -425,7 +434,7 @@ const LOCALNET_SUMERAGI_INSTALLATION_LOG: &str = "sumeragi-installation.log";
 /// localnet owns short-lived storage under its output directory, so an explicit small cap avoids
 /// applying that host-wide production policy to a throwaway network.
 const LOCALNET_NEXUS_STORAGE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
-/// Exact first-release Taira Nexus storage weights, in basis points.
+/// Exact Nexus storage weights of a new Taira network, in basis points.
 const TAIRA_NEXUS_STORAGE_WEIGHTS: [(&str, u16); 3] = [
     ("kura_blocks_bps", taira_defaults::NEXUS_KURA_BLOCKS_BPS),
     ("wsv_snapshots_bps", taira_defaults::NEXUS_WSV_SNAPSHOTS_BPS),
@@ -918,15 +927,10 @@ pub fn generate_network_with_validators<T: Write>(
         "`--mldsa-validators` requires the canonical Taira chain"
     );
     let hosts = validate_localnet_options(opts)?;
-    let runtime_foundation = if taira {
-        ensure!(
-            runtime_foundation.is_none(),
-            "Taira already selects the public Nexus runtime. Omit --runtime-foundation"
-        );
-        Some(iroha_core::runtime::catalog::taira_genesis_parameter_v1()?)
-    } else {
-        runtime_foundation
-    };
+    ensure!(
+        !taira || runtime_foundation.is_none(),
+        "`iroha taira seat-parliament` selects the Taira runtime. Omit --runtime-foundation"
+    );
     if runtime_foundation.as_ref().is_some_and(|parameter| {
         parameter.id().name().as_ref()
             == iroha_core::runtime::catalog::LOCAL_TIME_IRONWOOD_PARAMETER
@@ -1016,12 +1020,16 @@ pub fn generate_network_with_validators<T: Write>(
         .wrap_err("failed to generate localnet genesis key pair")?;
     let genesis_account_id = AccountId::new(genesis_public_key.clone());
     let gas_account_id = localnet_gas_account_id(&genesis_public_key);
+    let mut staking = localnet_staking_policy(&genesis_public_key, Some(sora_profile), taira)?;
+    if taira {
+        staking.min_validator_stake = TAIRA_MIN_SELF_BOND.into();
+    }
     let mut genesis = generate_raw_genesis(
         Some(sora_profile),
         &genesis_public_key,
         SumeragiConsensusMode::Npos,
         &chain_id,
-        localnet_staking_policy(&genesis_public_key, Some(sora_profile), taira)?,
+        staking,
     )?;
     genesis = append_private_root_admission_policy(genesis)?;
     genesis = append_localnet_service_accounts(
@@ -1065,7 +1073,10 @@ pub fn generate_network_with_validators<T: Write>(
         &client_identity.account_id,
     )?;
     genesis = append_peer_pop(genesis, &peers)?;
-    let stake_amount = localnet_npos_stake_amount(&genesis.effective_parameters()?, None)?;
+    let stake_amount = localnet_npos_stake_amount(
+        &genesis.effective_parameters()?,
+        taira.then_some(TAIRA_FOUNDER_BOND),
+    )?;
     genesis = append_localnet_npos_bootstrap(
         genesis,
         &LocalnetNposBootstrapContext {
@@ -1088,10 +1099,21 @@ pub fn generate_network_with_validators<T: Write>(
     // Reset history lives beside network directories, so replacing a network cannot
     // erase the consumed nonce or final signed identity of an earlier reset.
     let provisional = validator_algorithm == Algorithm::MlDsa;
+    let outbound_seats = peers
+        .iter()
+        .enumerate()
+        .filter(|_| provisional)
+        .map(|(index, peer)| genesis_outbound::OutboundSeat {
+            validator: peer.public_key.clone(),
+            folder: sccp_outbound_dir(&out_dir, index),
+        })
+        .collect::<Vec<_>>();
     let sccp_reset = if provisional {
-        // The intermediate block has the final epoch schedule. Initialize SCCP
-        // only once the outbound seats and reset nonce can be signed together.
+        // The intermediate block has the final epoch schedule and the BLS keys of its
+        // seats. The seating initializes SCCP over them with the reset nonce.
         genesis = crate::genesis::sccp::with_profile_timing(genesis)?.build_raw()?;
+        let rows = genesis_outbound::enroll_seats(&outbound_seats, seed_bytes)?;
+        genesis = genesis_outbound::append_seats(genesis, rows)?;
         None
     } else if taira {
         let history = out_dir
@@ -1194,6 +1216,10 @@ pub fn generate_network_with_validators<T: Write>(
     let genesis = genesis
         .with_consensus_mode(SumeragiConsensusMode::Npos)
         .with_consensus_meta()?;
+    // A validator starts even if its folder does not fit its row, so this comes before signing.
+    if provisional {
+        genesis_outbound::require_seats(&genesis, &outbound_seats)?;
+    }
     let genesis_public_key_path = out_dir.join(GENESIS_PUBLIC_KEY_FILE);
     let genesis_private_key_path = out_dir.join(GENESIS_PRIVATE_KEY_FILE);
     write_genesis_key_files(
@@ -1345,7 +1371,12 @@ pub fn generate_network_with_validators<T: Write>(
             &out_dir.join("README.md"),
             b"# Provisional Taira seats\n\nThese ML-DSA-65 validator files are inputs to seating. \
               Complete public enrollment and verify the final signed genesis before launch. \
-              The provisional network ID is never a deployment target.\n",
+              The provisional network ID is never a deployment target.\n\n\
+              Move each runtime/peer<N>/sccp-outbound folder to its lasting place and name that \
+              place in sumeragi.sccp_outbound_dir of peer<N>.toml before seating. Signed genesis \
+              binds its public key, which sccp-outbound.public.json repeats. Copy only \
+              outbound.key to a safe place. Never bring back outbound-record.norito from a copy: \
+              it keeps the validator from signing one height twice.\n",
         )?;
         crate::custody::validate_private_tree(&out_dir, &[])?;
     } else {
@@ -3095,7 +3126,12 @@ fn apply_localnet_npos_overrides(
     // A larger signed ceiling leaves the initial topology and lane quorums unchanged.
     npos.max_validators = u32::from(election_ceiling.get());
     // Use an explicit small self bond for disposable localnet allocations.
-    npos.min_self_bond = 1_u64.into();
+    npos.min_self_bond = if chain_id.as_str() == PUBLIC_TAIRA_CHAIN_ID {
+        TAIRA_MIN_SELF_BOND
+    } else {
+        1
+    }
+    .into();
     npos.epoch_seed = localnet_npos_epoch_seed(chain_id);
     parameters.set_parameter(Parameter::Custom(npos.into_custom_parameter()));
     Ok(())
@@ -7403,6 +7439,13 @@ fn write_taira_runtime_signer_keys(out_dir: &Path, peers: &[Peer]) -> Result<()>
         )?;
     }
     Ok(())
+}
+/// Private folder of the outbound SCCP key that the genesis binds to an ML-DSA-65 validator.
+fn sccp_outbound_dir(out_dir: &Path, peer_index: usize) -> PathBuf {
+    out_dir
+        .join(LOCALNET_RUNTIME_DIRECTORY)
+        .join(format!("peer{peer_index}"))
+        .join("sccp-outbound")
 }
 fn managed_node_dir(out_dir: &Path, peer_index: usize) -> PathBuf {
     out_dir.join("nodes").join(format!("peer{peer_index}"))

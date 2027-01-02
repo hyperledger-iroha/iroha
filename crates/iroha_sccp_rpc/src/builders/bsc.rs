@@ -630,10 +630,11 @@ impl SourceChainBuilder for BscBuilder {
 
     fn advance(
         &self,
-        head: &SccpLcHeadV1,
+        light_client: &dyn TairaLightClientView,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-        build_advance(self, &self.profile, head, budget)
+        let head = light_client.light_client()?.head;
+        build_advance(self, &self.profile, &head, budget)
     }
 
     fn evidence(

@@ -767,7 +767,7 @@ fn validate_committee_snapshot(
                     && record.public_key == validator.public_key
                     && record.is_live_at(height, 0, 0)
                     && record.pop.as_deref() == Some(validator.proof_of_possession.as_slice())
-                    && iroha_crypto::bls_normal_pop_verify(
+                    && iroha_crypto::consensus_pop_verify(
                         &record.public_key,
                         record.pop.as_deref().unwrap_or_default(),
                     )

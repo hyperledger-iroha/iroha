@@ -143,8 +143,7 @@ pub fn check_control_constraints(leaf: &ControlLeafV1) -> Result<(), ControlLeaf
     }
 }
 
-/// Whether `target` is a profile a revision-5 control can address: Ethereum, BSC, TON or
-/// Solana.
+/// Whether `target` is a profile a revision-5 control can address: Ethereum, BSC, TON or Solana.
 ///
 /// Taira has no lane to itself. The TRON profile was removed from the first release: its
 /// tag `0x43` is unassigned and every decoder rejects it (`specs/sccp.md` §2.1).
@@ -156,15 +155,15 @@ const fn is_control_target(target: SccpNetworkV1) -> bool {
             | SccpNetworkV1::TonMainnet
             | SccpNetworkV1::TonTestnet
             | SccpNetworkV1::TonTestnetKusd
-            | SccpNetworkV1::SolanaMainnet
+            | SccpNetworkV1::SolanaTestnet
+            | SccpNetworkV1::EthereumSepolia
     )
 }
 
 /// The 199-byte control-leaf preimage, laid out field by field with no validity check.
 ///
 /// # Errors
-/// [`ControlLeafError::TargetNotExternal`] when `target` is not Ethereum, BSC or TON: the
-/// lane does not exist.
+/// [`ControlLeafError::TargetNotExternal`] when `target` is Taira: the lane does not exist.
 pub fn control_leaf_preimage(
     taira_network_id: &[u8; 32],
     target: SccpNetworkV1,
@@ -322,6 +321,8 @@ mod tests {
             "ton-mainnet" => SccpNetworkV1::TonMainnet,
             "ton-testnet" => SccpNetworkV1::TonTestnet,
             "ton-testnet-kusd" => SccpNetworkV1::TonTestnetKusd,
+            "solana-testnet" => SccpNetworkV1::SolanaTestnet,
+            "ethereum-sepolia" => SccpNetworkV1::EthereumSepolia,
             other => panic!("unknown reference target `{other}`"),
         }
     }
@@ -672,12 +673,10 @@ mod tests {
             }
         }
         // Four spec examples, then two (revision, nonce) pairs and six pause states per target.
-        // Solana's control leaves are in `solana_v1.json`.
-        let targets = crate::v1::network::EXTERNAL_NETWORKS
-            .into_iter()
-            .filter(|network| !network.is_attested())
-            .count();
-        assert_eq!(checked, 4 + targets * 2 * 6);
+        assert_eq!(
+            checked,
+            4 + crate::v1::network::EXTERNAL_NETWORKS.len() * 2 * 6
+        );
     }
 
     /// The `rejected` rows: Taira's recording answer and, where the fields still have a

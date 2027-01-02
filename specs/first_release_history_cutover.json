@@ -366,26 +366,6 @@
   ],
   "retired_identifiers": [
     {
-      "identifier": "LEGACY_LIMBS_V2",
-      "retired": "split width in the MKHE publisher. The native40 source supplies the complete polynomial set"
-    },
-    {
-      "identifier": "RnsNativeCollectiveKeyTailBuilderV2",
-      "retired": "construction of a two-limb extension from the separate collective profile"
-    },
-    {
-      "identifier": "RnsNativeCompositeProviderIdentityV2",
-      "retired": "combined provider for a prefix and separate tail. Publication uses one source identity"
-    },
-    {
-      "identifier": "RnsNativeTailPublicationResourceLedgerV2",
-      "retired": "separate native40 tail publication. The publisher accounts for the entire manifest"
-    },
-    {
-      "identifier": "LEGACY_RNS_LIMBS_V1",
-      "retired": "unused alternate width in the native40 polynomial reader. Its malformed manifest test still requires rejection of 38 limbs"
-    },
-    {
       "identifier": "SMARTCONTRACT_INSTRUCTION_TAG_RECORD_SCCP_MESSAGE",
       "retired": "contract-originated SCCP record operation tag 2; ABI v1 instruction execution admits only SubmitBallot"
     },

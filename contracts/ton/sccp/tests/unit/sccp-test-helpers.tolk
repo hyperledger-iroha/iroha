@@ -10,7 +10,6 @@
 // leaves), so every helper here deploys the minter and then places it at that
 // address in the emulator (`deployPinned`).
 
-import "@stdlib/strings"
 import "@acton/build"
 import "@acton/io"
 import "@acton/emulation/config"
@@ -922,7 +921,7 @@ fun installPinned(storage: MinterStorage, deployer: address, value: coins): Sccp
 /// Deployed and initialized pinned `ton-mainnet` minter with a committee of
 /// the first `n` test keys.
 fun setupEnvWith(n: int, maxSupply: int): Env {
-    return setupEnvFunded(n, maxSupply, sccpMinterFloor() + grams("10"));
+    return setupEnvFunded(n, maxSupply, sccpMinterFloor(0) + grams("10"));
 }
 
 /// [setupEnvWith] deployed with `value` (below `MINTER_FLOOR` when small).
@@ -980,7 +979,7 @@ fun setupTestnetEnvWith(n: int, maxSupply: int): Env {
         TEST_REVISION,
         n,
         maxSupply,
-        sccpMinterFloor() + grams("10"),
+        sccpMinterFloor(0) + grams("10"),
     );
 }
 
@@ -995,7 +994,7 @@ fun setupKusdEnv(): Env {
         TEST_REVISION,
         4,
         TEST_MAX_SUPPLY,
-        sccpMinterFloor() + grams("10"),
+        sccpMinterFloor(0) + grams("10"),
     );
 }
 
@@ -1119,12 +1118,17 @@ fun canonicalBucket(env: Env, index: int): SccpConsumedBucket {
 /// Maximum retained graph with distinct leaves, row cells and full-size tails.
 /// Sparse operation ids are reachable after earlier operations have completed.
 fun maximumRecoveryBook(): RecoveryBook {
+    return recoveryBook(SCCP_RECOVERY_CAPACITY);
+}
+
+/// `count` open operations whose rows share no cell.
+fun recoveryBook(count: int): RecoveryBook {
     var book = RecoveryBook.empty();
     book.nextId = SCCP_MAX_U64;
-    book.count = SCCP_RECOVERY_CAPACITY;
+    book.count = count as uint10;
     book.activatedBuckets = 1 << 55;
     var i = 0;
-    repeat (SCCP_RECOVERY_CAPACITY) {
+    repeat (count) {
         val id = (i << 55) | (i * 511 + 1);
         val maximum = (1 << 255) - 1;
         val tail = ConsumeTail {
@@ -1153,9 +1157,14 @@ fun maximumRecoveryBook(): RecoveryBook {
 
 /// Maximum compact destination receipt dictionary without hash deduplication.
 fun maximumRecoveryReceipts(stage: int): RecoveryReceipts {
+    return recoveryReceipts(stage, SCCP_RECOVERY_CAPACITY);
+}
+
+/// `count` receipts whose keys and attempts share as few cells as possible.
+fun recoveryReceipts(stage: int, count: int): RecoveryReceipts {
     var book = RecoveryReceipts.empty();
     var i = 0;
-    repeat (SCCP_RECOVERY_CAPACITY) {
+    repeat (count) {
         book.record(
             (i << 55) | (i * 511 + 1),
             stage,
@@ -1172,31 +1181,6 @@ fun sendRetry(env: Env, operationId: int, value: coins): SendResultList {
     return env
         .minter
         .sendSccpRetry(env.deployer, 12, env.deployer, operationId, { value, bounce: true });
-}
-
-/// The §4.18 statement of a token on the Taira network `networkId`. The digits
-/// come from one table lookup each, unlike the minter's arithmetic.
-fun expectedDescription(token: string, networkId: uint256): string {
-    val alphabet = "0123456789ABCDEF".literalSlice();
-    var digits = beginCell();
-    var bytes = beginCell().storeUint(networkId, 256).endCell().beginParse();
-    repeat (64) {
-        var at = alphabet;
-        at.skipBits(8 * bytes.loadUint(4));
-        digits.storeUint(at.loadUint(8), 8);
-    }
-    return StringBuilder
-        .create()
-        .append(token)
-        .append("; redeemable only on Taira network ")
-        .append(digits.endCell() as unknown as string)
-        .build();
-}
-
-/// Sends `sccp_retry` with exactly the value the minter quotes for the
-/// retained operation `operationId`.
-fun sendQuotedRetry(env: Env, operationId: int): SendResultList {
-    return sendRetry(env, operationId, env.minter.retryRequiredValue(operationId));
 }
 
 // ---------------------------------------------------------------------------

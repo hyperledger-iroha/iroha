@@ -234,6 +234,7 @@ fn run_handoff() -> Result<()> {
         &Prefix {
             policy: path,
             export: export.path().to_owned(),
+            decision_export: None,
             height: 9,
         },
         mirror.path(),

@@ -35,7 +35,6 @@ MANIFEST_PATHS = (
         "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/"
         "falcon512/assets/manifest.json"
     ),
-    Path("crates/iroha_core_privacy/src/privacy_engines/zk_x509/assets/manifest.json"),
     Path("crates/ivm/src/assets/manifest.json"),
     Path("crates/ivm/src/assets/iso20022_schema_v1/manifest.json"),
     Path("crates/ivm/src/assets/text_v1/manifest.json"),

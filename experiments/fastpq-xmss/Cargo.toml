@@ -15,18 +15,19 @@ required-features = ["prover"]
 
 [features]
 default = ["prover"]
-prover = []
+prover = ["dep:keccak_gkr"]
 
 [workspace]
 
 [dependencies]
+keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
 fastpq_prover = { path = "../../crates/fastpq_prover", features = ["dev-tools"] }
 iroha_sumeragi = { path = "../../crates/iroha_sumeragi" }
 iroha_measurement = { path = "../../crates/iroha_measurement" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 primitives = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 fiat_shamir_prover = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
-keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+fastpq_xmss_gkr = { path = "gkr" }
 pcs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 verifier = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 parallel = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }

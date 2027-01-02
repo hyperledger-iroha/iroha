@@ -1,0 +1,24 @@
+[Unit]
+Description=Look for changes of Solana that would break the SCCP bridge
+After=network-online.target
+Wants=network-online.target
+OnFailure=sccp-solana-alarm@%N.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=8min
+DynamicUser=yes
+# The time of the last look, for the daily sign of life.
+StateDirectory=sccp-solana-gates
+StateDirectoryMode=0700
+# A failed unit means that a person has to look: 21 is a change, 22 much stake on unread versions, all others that nobody knows.
+# `journalctl -u sccp-solana-gates` says more.
+ExecStart=/usr/bin/env node /opt/sccp-solana-relayer/watch-gates.mjs /opt/sccp-solana-relayer/known-gates.json https://api.testnet.solana.com
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=256M

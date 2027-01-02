@@ -2,8 +2,8 @@
 
 // Gas of `contracts/evm/sccp/SccpTairaXor.sol` for every row of the cost table
 // of `specs/sccp.md` §5.4, measured on the locked EDR runtime under the Prague
-// and the Osaka rules and for both destination profiles (Ethereum, chain id 1;
-// BSC, chain id 56):
+// and the Osaka rules and for every destination profile (Ethereum, chain id 1;
+// BSC, chain id 56; Ethereum Sepolia, chain id 11155111):
 //
 // - `submitCheckpoints` with one certificate, with a fresh or cached heartbeat,
 //   a key-change rotation, 16 certificates and 16 rotations, for committees of
@@ -42,10 +42,10 @@ const h = require("./sccp_edr_harness.js");
 const r = require("./sccp_replay.js");
 
 const { ethers, ZERO32 } = m;
-const { ethereum: ETHEREUM, bsc: BSC } = m.PROFILES;
+const { ethereum: ETHEREUM, bsc: BSC, sepolia: SEPOLIA } = m.PROFILES;
 
 const HARDFORKS = Object.freeze(["prague", "osaka"]);
-const PROFILES = Object.freeze([ETHEREUM, BSC]);
+const PROFILES = Object.freeze([ETHEREUM, BSC, SEPOLIA]);
 const SIZES = Object.freeze([4, 7, 31]);
 const BASELINE_PATH = path.join(__dirname, "gas_baseline_v1.json");
 const BASELINE_SCHEMA = "sccp-evm-gas-baseline/v1";
@@ -142,7 +142,7 @@ const checkpointCalls = new Map();
 /**
  * The `submitCheckpoints` calls of a committee of `n` keys, in the order they
  * run on one destination. The headers carry no leaf, so the same calls serve
- * both profiles.
+ * every profile.
  */
 function checkpointCallsOf(n) {
   if (!checkpointCalls.has(n)) {
@@ -486,7 +486,7 @@ function withinTolerance(measured, baseline) {
 }
 
 describe("SccpTairaXor gas: the committed baseline", () => {
-  it("measured every row of §5.4 under both hardforks and for both profiles", () => {
+  it("measured every row of §5.4 under both hardforks and for every profile", () => {
     const measured = h.gasMeasurements();
     const required = requiredRows();
     assert.equal(new Set(required).size, required.length, "row names are unique");
@@ -494,7 +494,7 @@ describe("SccpTairaXor gas: the committed baseline", () => {
       assert.deepEqual(Object.keys(measured[hardfork] ?? {}), required, `rows measured under ${hardfork}`);
       for (const label of required) {
         const profiles = measured[hardfork][label];
-        assert.deepEqual(Object.keys(profiles).sort(), ["bsc", "ethereum"], `${hardfork} ${label}`);
+        assert.deepEqual(Object.keys(profiles).sort(), ["bsc", "ethereum", "sepolia"], `${hardfork} ${label}`);
         for (const { gasUsed, intrinsic, floor, execution } of Object.values(profiles)) {
           assert(execution > 0 && gasUsed === intrinsic + execution, `${hardfork} ${label}: execution gas`);
           assert(gasUsed >= floor, `${hardfork} ${label}: at or above the EIP-7623 floor`);
@@ -530,7 +530,8 @@ describe("SccpTairaXor gas: the committed baseline", () => {
           "Gas used per hardfork, row and profile on the locked EDR runtime. `rows` are whole transactions " +
           "(gasUsed = intrinsic + execution; floor is the EIP-7623 minimum of the calldata). `derived` are " +
           "(gas of 16 certificates − gas of 1) / 15 and the LOG3 of SccpCertificate from the execution trace. " +
-          "The bsc profile is the same build under chain id 56 on EDR; it is no measurement of a BSC node.",
+          "The bsc and sepolia profiles are the same build under chain ids 56 and 11155111 on EDR; they are " +
+          "no measurement of a node of those chains.",
         tolerance: {
           rule: "a measured value m passes iff below·b ≤ denominator·m ≤ above·b for its baseline b",
           above: Number(TOLERANCE.numeratorAbove),
@@ -589,12 +590,14 @@ describe("SccpTairaXor gas: the committed baseline", () => {
     const measured = h.gasMeasurements();
     for (const hardfork of HARDFORKS) {
       for (const [label, profiles] of Object.entries(measured[hardfork])) {
-        const { ethereum, bsc } = profiles;
+        const { ethereum, bsc, sepolia } = profiles;
         const detail = `calldata ${ethereum.calldataBytes} bytes, execution ${ethereum.execution}`;
-        t.diagnostic(`${hardfork} | ${label} | ETH ${ethereum.gasUsed} | BSC ${bsc.gasUsed} | ${detail}`);
+        const used = `ETH ${ethereum.gasUsed} | BSC ${bsc.gasUsed} | Sepolia ${sepolia.gasUsed}`;
+        t.diagnostic(`${hardfork} | ${label} | ${used} | ${detail}`);
       }
       for (const [label, profiles] of Object.entries(sortedDerived()[hardfork])) {
-        t.diagnostic(`${hardfork} | ${label} | ETH ${profiles.ethereum} | BSC ${profiles.bsc} | derived`);
+        const used = `ETH ${profiles.ethereum} | BSC ${profiles.bsc} | Sepolia ${profiles.sepolia}`;
+        t.diagnostic(`${hardfork} | ${label} | ${used} | derived`);
       }
     }
     h.writeGasReport();

@@ -31,6 +31,24 @@ BEACON_TEST_SIGNER = (
 )
 BEACON_LIFECYCLE = ROOT / "crates/iroha_core/src/sumeragi/epoch_beacon/producer.rs"
 BEACON_PRODUCER_TESTS = ROOT / "crates/iroha_core/src/sumeragi/epoch_beacon/producer/tests.rs"
+ECONOMIC_READ_GUARDS = (
+    "assert_eq!(head.network, network.network_id());",
+    "assert_eq!(&head.account, transaction.authority());",
+    "assert_eq!(receipt.operation, id);",
+    "observer.get_economic_order(business)?",
+    "assert!(order.status.is_none());",
+    "observer.get_economic_petition(facility, business)?",
+    "assert!(petition.docket.is_none());",
+    "observer.get_economic_participation(facility)?",
+    "assert_eq!(participation.refusal, Some(RefusalV1::Closed));",
+    "observer.get_own_economic_participation(facility)?",
+    "assert_eq!(own.account, head.account);",
+    "assert!(own.assignment.is_none());",
+    "assert_eq!(order.height, height);",
+    "assert_eq!(petition.height, height);",
+    "assert_eq!(participation.height, height);",
+    "assert_eq!(own.height, height);",
+)
 MANDATORY_NPOS_TEST_NAME = (
     "four_validator_mandatory_npos_epoch_boundary_threshold_beacon_release_gate"
 )
@@ -787,6 +805,7 @@ def validate_economic_corridors(source: str) -> None:
         "assert!(origin.summary.is_none());",
         "observer.get_economic_receipt(",
         "head.head.is_none() && receipt.receipt.is_none()",
+        *ECONOMIC_READ_GUARDS,
     ):
         require(marker in check, f"missing economic refusal guard {marker}")
     body = corridor_helper(source, "samples")
@@ -1928,6 +1947,7 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             "failure.validate_for_hash(transaction.hash())?",
             ".block_on(economic_release_before_grant())",
             "head.head.is_none() && receipt.receipt.is_none()",
+            *ECONOMIC_READ_GUARDS,
             "assert_eq!(&head.account, peer_client.client().account());",
             "assert_eq!(head.claimable, 0);",
             "draw(100, 800)",

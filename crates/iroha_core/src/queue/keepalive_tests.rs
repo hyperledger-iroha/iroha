@@ -38,6 +38,24 @@ fn sccp_keepalive_queue_refresh_releases_only_stale_own_custody() {
     let original = carrier();
     let old_hash = original.hash_as_entrypoint();
     assert!(state.view().world().accounts().get(&authority).is_none());
+    {
+        let queue = Queue::test(config_factory(), &time);
+        let sealed = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
+            TransactionEntrypoint::SealedReveal(SealedTransactionReveal::new(
+                iroha_crypto::Hash::prehashed([0x51; 32]),
+                original.external().expect("direct carrier").clone(),
+                [0x52; 32],
+            )),
+        ));
+        queue
+            .push(sealed, state.view())
+            .expect("the queue classifies the signed transaction of a reveal");
+        assert_eq!(queue.active_len(), 1);
+        assert!(
+            !queue.has_any_fresh_pending_keepalive(&state.view(), deadline),
+            "only a direct carrier counts as a pending Keepalive"
+        );
+    }
     queue
         .push(original, state.view())
         .expect("standalone unregistered Ed25519 carrier is fee-free");

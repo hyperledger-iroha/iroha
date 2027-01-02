@@ -297,6 +297,40 @@ mod tests {
         }
     }
 
+    /// Private payments move value through a pool's reserve account. None of their instructions
+    /// is a signed deposit, even if the reserve is the called contract's own account.
+    #[test]
+    fn a_private_payment_pool_gives_no_receipt() {
+        use iroha_data_model::{
+            isi::privacy::{BootstrapPrivacyIronwoodPoolV1, SchedulePrivacyIronwoodLimitsUpdateV1},
+            privacy::{OrchardLimitsV1, PrivacyIronwoodPoolBootstrapV1, PrivacyPoolIdV1},
+        };
+        let (_, payment, _) = crate::runtime::catalog::tests::privacy_resolution_instructions();
+        let pool = PrivacyIronwoodPoolBootstrapV1::new(
+            PrivacyPoolIdV1::new([0xD2; 32]),
+            asset("coin"),
+            AssetBalanceScope::Global,
+            account(2),
+        )
+        .unwrap();
+        for first in [
+            payment,
+            BootstrapPrivacyIronwoodPoolV1::new(pool).into(),
+            SchedulePrivacyIronwoodLimitsUpdateV1::new(
+                100,
+                OrchardLimitsV1 {
+                    max_action_count: 2,
+                },
+            )
+            .into(),
+        ] {
+            let tx = signed(Executable::Batch(
+                vec![Item::Instruction(first), Item::ContractCall(call())].into(),
+            ));
+            assert!(apply(&tx, 2).is_none());
+        }
+    }
+
     #[test]
     fn requires_original_call_and_complete_network_identity() {
         let transfer = payment(1, 2, 42, AssetBalanceScope::Global);

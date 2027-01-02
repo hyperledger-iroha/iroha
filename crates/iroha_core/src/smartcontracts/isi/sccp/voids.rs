@@ -199,9 +199,6 @@ pub fn apply_void(
         )?;
         store::outbound_messages::insert(state_transaction, message_id, record)?;
         settle::adjust_pending(state_transaction, (network, revision), 0, 1)?;
-        if network.is_attested() {
-            super::risk::enroll(state_transaction, network, message_id)?;
-        }
         let mut events = Vec::new();
         let outcome = settle::refund(state_transaction, message_id, &mut events, may_release)?;
         if outcome == settle::SccpRefundOutcomeV1::Refunded {

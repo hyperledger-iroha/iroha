@@ -1,0 +1,42 @@
+[Unit]
+Description=Relayer of the SCCP bridges between Taira and TON testnet and Ethereum Sepolia
+After=network-online.target
+Wants=network-online.target
+# It must come back however long an outage lasts: a bridge ends for good after 14 days without it.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# A user of its own that exists all the time: the command takes only a key file that belongs to its user, and a credential of systemd does not.
+User=sccp-relayer
+StateDirectory=sccp-relayer
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/sccp-relayer
+ExecStart=/usr/bin/env node /opt/sccp-relayer/sccp-relayer/scripts/relayer.mjs /etc/sccp-relayer/settings.json
+Restart=on-failure
+RestartSec=30s
+RestartSteps=6
+RestartMaxDelaySec=10min
+# What has been signed is in the journal of the command, so an end in the middle of a run loses nothing.
+TimeoutStopSec=180s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+MemoryMax=2G
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

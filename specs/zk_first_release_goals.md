@@ -17,18 +17,20 @@ qualification; physical-device and signing claims require their actual runs.
 
 The [September 30 continuation](../docs/history/2026-09-30/zk-completion-continuation.md)
 retains earlier native/SDK provenance and validation boundaries.
-The six unfinished outcomes remain ZK03 through ZK08; no running build, source
-review or partial test selection closes one of them.
+The five unfinished outcomes are ZK03, ZK04 and ZK06 through ZK08; no running
+build, source review or partial test selection closes one of them. ZK-AMS, Vega
+and zk-X509 have no native engine and are not outcomes of this plan: their ids,
+instructions and State rows stay on chain, and every submission is refused with a
+typed error.
 
 ## Goals and acceptance criteria
 
 | ID | Status | Owner / outcome | Completion criteria |
 | --- | --- | --- | --- |
-| ZK01 | Complete (implementation) | Vega / secret-safe proving | Every private commitment uses public work dimensions and constant-time secret arithmetic; no raw uncleared witness copies cross the MSM boundary. Differential arithmetic, zero/partial/full row, failure/cleanup and worker-bound tests pass. Report resource limits only when actually enforced. Review other reachable secret hashing scratch, including ZK-ACE. Target timing and independent qualification remain ZK06. |
+| ZK01 | Complete (implementation) | Prover owners / secret-safe proving | Every private commitment uses public work dimensions and constant-time secret arithmetic; no raw uncleared witness copies cross the MSM boundary. Differential arithmetic, zero/partial/full row, failure/cleanup and worker-bound tests pass. Report resource limits only when actually enforced. Review other reachable secret hashing scratch, including ZK-ACE. Target timing and independent qualification remain ZK06. |
 | ZK02 | Complete (implementation) | Confidential circuits / optional inputs | One owned note can be fully redeemed at maximum tree capacity. Absent inputs require no empty-leaf membership or caller-created dummy witness. Ownership, nonzero/duplicate-nullifier, range and conservation constraints remain enforced. Regenerate all changed circuit keys, digests and dependent fixtures; reject superseded keys. Positive and adversarial circuit/native/SDK tests pass. |
 | ZK03 | In progress | Core / honest proof semantics | Generic verification cannot confer a stronger guarantee than its compiled relation. Retire IVM binding-only circuits, registrations, keygen, service routes and SDK/CLI consumers. Production IvmProved admission requires the complete native execution relation and authoritative finalized State anchor; replay or caller-supplied commitments cannot substitute. Implement the complete RAM-LFE program relation before enabling proof receipts. |
 | ZK04 | In progress | FASTPQ / bounded private verification | Implement a sound source-state-bound relation with reviewed trace/composition masking and bounded verifier work; fit unchanged proof and total resource limits. Produce and verify real maximum-shape proofs, negative source/witness/statement cases, and CPU/accelerator parity. Full replay and unmasked offline compact proofs do not satisfy this goal. |
-| ZK05 | In progress | ZK-X509 / complete bounded credential proof | Redesign or compose the full certificate, CRL, disclosure and ownership relation below 9,437,184 bytes without reducing supported coverage. Account for all segments, recursion, openings and prover resources together. Regenerate fixed profiles and produce actual positive/negative proofs before activation. Arithmetic size projections alone are insufficient. |
 | ZK06 | In progress | Cryptographic qualification | Obtain independent artifact-bound soundness, zero-knowledge, Fiat–Shamir/qROM, digest/multi-target, arithmetic and side-channel evidence for the selected release protocols. Keep explicit protocol-specific blockers; do not infer qualification from implementation markers. |
 | ZK07 | In progress | SDK / simple developer workflow | One typed prepare/prove/verify workflow per actual capability, actionable errors, early availability/resource checks, secure randomness and private witness ownership by default. Callers do not construct dummy inputs, choose transcript internals, or infer guarantees from backend names. Maintain executable Rust examples and equivalent supported SDK entrypoints, with public guidance in `iroha-docs`. |
 | ZK08 | In progress | Validation / reproducible candidate | Reconcile current failing Halo2/note-STARK source contracts by preserving their substantive assertions. Run changed-function tests, real proof/adversarial suites, serialization guards, formatting and applicable SDK tests; then the workspace and four-validator qualification on a fixed candidate. Record exact passes, failures and unexecuted checks separately. |
@@ -39,7 +41,7 @@ review or partial test selection closes one of them.
 2. Make guarantees explicit at verifier/developer boundaries; migrate callers and remove stale claims.
 3. Use one allocation-free resource plan at developer preflight and actual prover
    admission. Resolve the mathematical construction before widening execution.
-4. Complete FASTPQ and X509 constructions against fixed statement and resource
+4. Complete the FASTPQ construction against fixed statement and resource
    contracts, then regenerate profiles, keys and fixtures.
 5. Qualify end-to-end SDK/native/network paths and independent cryptographic
    evidence. Close each goal only with its acceptance evidence.
@@ -235,14 +237,11 @@ Facts it records about the current tree:
   carrier a client confirms inclusion through serves at most 32 MiB, and so
   does the portable finality-proof reader.
 - One section of a ZK1 envelope is at most 8 MiB, below the 9,437,184-byte
-  proof ceiling. zk-X509 proofs do not use that envelope; a ceiling-sized proof
-  could not travel in it.
+  proof ceiling, so a ceiling-sized proof could not travel in it.
 
 These are open relations and defects with owning tasks in the contract, not
 accepted behavior. The 300-second CRL age and presentation window are consensus
-validity bounds. The 300-second zk-X509 proving time is an engineering target
-with the same value, and the 12 GiB and 32 GiB memory limits are applied by the
-prover to itself; none of the three is validity. `exec_budget_ms` and
+validity bounds. `exec_budget_ms` and
 `apply_budget_ms` are committed parameters used as local scheduling limits.
 RAM-LFE budgets cover the registered program, key registration, request,
 evaluation, receipt, verification, opening, threshold opening, validator scratch
@@ -458,7 +457,8 @@ Facts it records about the current tree:
   all twelve still require the relevant per-protocol policy/lifecycle record.
   Runtime admission no longer depends on the all-twelve release/deployment
   qualification record: completed implementations are admitted independently,
-  while X509 reports its missing joint security reduction explicitly.
+  while ZK-AMS, Vega and ZK-X509, which have no native engine, report constant
+  typed refusals.
 - The twelve protocols have thirteen typed roles (`PrivacyActionRoleV1`;
   ZK-AMS has two actions). `exact12.roles` records, for each role and as
   separate facts, whether the dispatch runs a native verifier for it, which
@@ -610,15 +610,13 @@ H.2 output. `python3 scripts/check_zk_primitive_workloads.py`
 checks it against the source and fails when a file of the proof, privacy, FHE,
 IVM and primitive-owner scope starts to name a digest, or a listed wrapper of
 one, that is not listed for it, and when a production function of the catalog,
-Kaigi, spentness, MKHE or privacy-model owners calls a digest without a
+Kaigi, spentness or privacy-model owners calls a digest without a
 recorded role. It establishes consistency, not cryptographic qualification or
 performance. What it records:
 
 - The Exact12 catalog uses the canonical native BLAKE3-256 frame and a 32-byte
-  commitment. The privacy and generic STARK frames and MKHE proof-hash context
-  carry those exact catalog bytes. The MKHE parameter, release, source and
-  receipt identity roles also use the canonical native frame. Kaigi authorization
-  identities, the confidential spentness tree and the MKHE proof-internal digest
+  commitment. The privacy and generic STARK frames carry those exact catalog
+  bytes. Kaigi authorization identities and the confidential spentness tree
   still use their recorded six-lane `GoldilocksDigest384V1` profiles, which
   [the digest boundary](fastpq_compact_digest_security.md) records as unqualified.
   Their remaining migrations and qualification are open. G.3 selects the spentness
@@ -639,19 +637,13 @@ performance. What it records:
   blocked: no analysed replacement of the six-lane digest exists.
 - Every native commitment that moves is bound into a proof, so none can be
   re-hashed on its own. The catalog commitment is the catalog field of every
-  frame of the privacy STARK substrate, of the generic native STARK verifier
-  and of the MKHE proof hash; the Kaigi identities are instance values of the
+  frame of the privacy STARK substrate and of the generic native STARK
+  verifier; the Kaigi identities are instance values of the
   authorization relation; the execution catalog identity is the catalog field
   of every frame of the execution fork. Each changes in the same cutover as the
   proof profile that consumes it. The spentness tree is provisional on G.2/G.3;
   no relation opens it today.
-- MKHE: the commitment, transcript and challenge hash of the qPCS is
-  proof-internal and follows the shared backend. Its outer parameter, release,
-  source and receipt identities use domain-tagged canonical BLAKE3-256 frames.
-  The ceremony identity implementation remains test-only Keccak-256; payload
-  BLAKE3 digests are also test-only. These distinct roles are recorded separately
-  from the proof-internal digest and do not imply complete MKHE qualification.
-  The statement identity shared by all twelve protocols is BLAKE3-256 and is
+- The statement identity shared by all twelve protocols is BLAKE3-256 and is
   absorbed by every engine.
 - Two Pasta Poseidon parameterizations are compiled: 57 partial rounds (the
   Axiom tables of the confidential relations and the PLONK gadgets) and 56
@@ -706,63 +698,6 @@ pin now matches the reviewed merged graph: all 1,154 package identities are
 unchanged, with four reviewed dependency-edge changes. Stock locked offline
 metadata resolves successfully. These checks do not replace native validation.
 
-The applied X509 terminal replay batches 35 eligible four-column families,
-reducing native source requests from 364 to 259 while retaining all 364 logical
-checks. BindingSink remains scalar. The existing mask, endpoint-check and
-failure order is preserved; peak retained native columns rises from one to
-seven, with the additional 25,165,824 bytes charged within the existing budget.
-Eight ordinary controls and the genuine comparison of all 35 production-source
-batches against 140 single-column replays pass in optimized Mac and Linux
-artifacts. The complete maximum below still fails the proving-time gate; no
-speedup is inferred from the request count. All 46 corrected Mac RFC/DER controls pass, including
-three regenerated proof fixtures and eight separate IO/projection mutation
-controls. All native source and artifact observations pass. The standalone DER
-proof is 1,527,952 bytes, below the unchanged 1.8 MB ceiling, and proves in
-261.293296 seconds. Both verification runs, all mutations and the unchanged
-timing assertions pass; verification takes 129.589 and 129.297 milliseconds.
-The reduced wire authenticates both DEEP evaluations, opens current query rows
-and checks the complete 898-residue relation at the out-of-domain point. All
-eight terminal claims, 136 queries and resource ceilings remain unchanged.
-This test-only standalone format exposes its terminal products; these component
-results do not establish the complete credential's hiding guarantee.
-
-The inactive source-root correction passes at both certificate depths, with
-degree inventory `[0,1,903,390,651]` and maximum degree four. Both genuine
-ordinary and maximum native-column RFC replays pass. The compiled constructor
-matches all 29 expected profile fields and rejects its predecessor. Complete
-ordinary and maximum credential proofs were still pending at that stage.
-Independent source review found a further completeness mismatch:
-reference admission allows a CA path-length limit above its required depth,
-while native RFC construction and its fixed byte table require the exact
-minimum. Native before-fix regression reproduces all 32 larger valid path-length
-rejections across both depths and u32 DER boundaries; the two minimum controls
-pass. A separate native diagnostic accepts removal of equality rows, embedded-copy
-rows, and both, after rebuilding all 280 auxiliary columns and checking every
-local residue and terminal. This demonstrates the erasable RFC census, not a
-complete forged credential proof. The reviewed full private-u32, forced copy
-census and authenticated extension-profile identity repair is now applied.
-Genuine signed capacity fixtures cover both depths, maximum copied Names and
-identifiers, u32 path lengths, u64 CRL numbers and all admitted leaf EKUs.
-The native signed regression now passes all 34 u32 path-length cases. Its
-maximum-capacity baseline exposed stale enterprise EKU identifiers in both
-native parsing and verifier-fixed tables; the reference profile uses canonical
-UUID OIDs. The coherent correction uses those canonical constants and adds
-all seven supported EKU combinations plus retired-identifier rejection. The
-SourceNode retention and complete node-query census tests retain their full
-replay assertions for the mandatory copy endpoints. Retained optimized Mac and
-Linux artifacts using the prior 48-byte catalog confirm all 29 fields of profile
-`fb4dc4d0b2ce277e23d3de9d4ccd6c32c9a9b0ef5b39f7c963f8b914cf15860b`,
-with an exact 2,841/73 test census. After the verified three-literal fixture
-correction, both fresh native runs pass all 218 selected controls with zero
-failures or skips. Signed path-length, capacity, omission, all source observations
-and compiler/artifact custody pass. Authentic proof hashes match across platforms.
-The standalone DER remains 1,527,952 bytes and takes 268.121060 seconds on Mac
-and 268.733106 seconds on Linux. Both verifications and every original mutation
-and timing assertion pass. Fresh ordinary and maximum credential proofs under
-the current 32-byte native BLAKE3 catalog, including the unchanged 300-second,
-proof-size, RSS and address-space
-limits, remain required. Original 215-pass/three-failure runs remain retained.
-
 The latest eighteen-target Core/Kagami build and all 262 selected native
 executions pass on their recorded unchanged source and artifacts. They cover all
 246 surviving controls from the original 247 obligations, the genuine replacement
@@ -778,7 +713,7 @@ locked, offline workspace all-target check now passes after the canonical
 shared-block, fallible-tip and original-State custody corrections. The corrected
 chronology controls pass using the actual retained genesis and strict ordering.
 The fresh locked offline workspace all-target check passes on the combined
-X509, fixture and arithmetic candidate. All 5,005 affected native tests pass:
+fixture and arithmetic candidate. All 5,005 affected native tests pass:
 35 artifact-admission, 4,633 data-model, two allocation-observer and 335 Primitives
 controls. The original harness result remains a failure because its parser missed
 17 standard `should panic` annotations; independent reconciliation checks every
@@ -903,8 +838,7 @@ native ZIP, signature, package, permission and complete 3,276-class checks. They
 contain the 20 selected local controls and no INTERNET permission. USB device
 connection has been requested; no physical-device result is claimed. The preceding
 Apple package completes all five native targets and three XCFramework slices;
-fresh packaging is held until the X509 profile and native fixture corrections
-are validated.
+fresh packaging is held until the native fixture corrections are validated.
 The original projection-wrapper environment failure remains separate from the
 successful official-environment projection and authentic Swift pin adoption. The
 initial full Swift suite records 2,357 passes and one compact metadata reader
@@ -955,8 +889,7 @@ network checks and remaining cryptographic/device/release evidence remain open.
 
 ### ZK01 — secret arithmetic
 
-Vega private commitments use fixed-window secret MSM, public dimensions and
-clearing scalar owners. ZK-ACE borrowed private preimages and reachable hashing
+ZK-ACE borrowed private preimages and reachable hashing
 scratch clear. Accelerator allocations clear only after observed completion;
 unknown completion quarantines their owners and blocks further private admission.
 Compiler-created copies, device timing and independent review remain ZK06.
@@ -1362,145 +1295,6 @@ transfer-only maximum measurements do not qualify the changed ordinary relation.
 Durable completion publication, recovery and automatic dispatch remain unfinished;
 complete finalized-source admission and network qualification remain unavailable.
 
-### ZK05 — ZK-X509
-
-The current relation retains all 49 MAIN registrations, compact CA, the full
-certificate/CRL/disclosure/ownership shape, key/digest byte joins and the original
-masked trace owners. The joint protocol removes all 320 remaining public terminal
-values through original-polynomial equations. Both auxiliary roots precede active
-composition challenges; both composition and FRI-mask roots precede the common
-DEEP point. All joint openings precede local mixing. The
-[joint relation contract](zk_x509_joint_private_relation.md) records the exact
-schedule, geometry and still-conditional algebraic ledger.
-
-A constraint-coverage read of the native reference relation is recorded in the
-[coverage ledger](zk_x509_relation_coverage.md). It found two soundness
-defects, both closed in source: the Projection inputs were not joined to the
-RFC outputs, and the CRL serial comparisons were not forced to cover every
-entry. The key plan now carries a Projection block and the entry census runs
-over the comparison slots. The changed compiled profile is `cbf1bd12`; proofs,
-pins and measurements of its predecessor `f5d2b994` are not evidence for it.
-Its ordinary and maximum diagnostic proofs verify on one macOS host with
-replay and negative controls; that host was loaded, so no time is recorded.
-A second read covered the remaining segments and found that non-minimal
-SHA-256 padding was accepted, so one certificate could publish up to 29
-different nullifiers. A minimal-padding residue closes that gap (profile
-`dd803a10`, whose ordinary and maximum diagnostic proofs verified with
-replay and negative controls in 492 s and 441 s on one loaded host). An
-address anchor on every `FixedByte` row then closes the profile-pattern
-gap and masks the BIT STRING unused-bit gap (profile `a7d5eaa2`, whose
-diagnostic proofs verified likewise in 340 s and 456 s). Four key-plan blocks
-then join each certificate's and the CRL's `r` and `s`, parsed in the RFC
-adapter from the document's strict-DER `signatureValue`, to their P-256
-binding sinks in profile `82e3b93f`, with `a7d5eaa2`,
-`dd803a10` and `cbf1bd12` as rejection fixtures, and its maximum proof is
-9,436,144 bytes; its diagnostic proofs verify likewise in 336 s and 330 s.
-Profile `694620f9` bound every verifier-derived fixed table by digest.
-The fixed-width wallet commitment changed only the Projection table digest
-in `e8688e55`. The [current profile](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
-(`bcec5f69`) ties sibling ordinals to exact DER spans, counts the actual
-CRL entry nodes against the time census and forbids an empty optional
-list. It corrects the CA descriptor to name all 36 MAIN openings.
-The ordinal and grammar-rule gates share a quartic residue on disjoint
-fixed rows. The proof and work budgets are unchanged. Full forged-proof
-controls and current platform qualification remain open.
-
-The public presentation window has one definition, recorded in the
-[interval contract](zk_x509_presentation_interval.md): it starts at or after the
-latest `notBefore` and ends at or before the earliest `notAfter` of every
-certificate in the path, and ends strictly before the CRL `nextUpdate`. State
-admission, the native relation, the DER-to-bounds helper, the in-relation
-numeric rows and the RFC 5280 AIR base constraints agree on genuinely signed
-boundary paths. Ordinary builds expose the native relation, DER-to-bounds
-helper and complete local holder prover. The holder API derives the exact wallet
-ownership challenge, accepts bounded owned witness inputs without a subject
-private key, and self-verifies the complete MAIN/CA proof. SDK statement builders,
-native bindings and paired-host enrollment/transport remain open. Release fixtures
-and process diagnostics remain test/evidence-only. Matching ordinary-build,
-full-proof and resource validation of this API remains required.
-
-The [macOS maximum diagnostics](../docs/validation/maximum_x509_macos.md)
-for `bcec5f69` on image `5d439742` each produced and independently replayed
-9,436,144 bytes on a loaded M1 Ultra. The verifier rejected wrong genesis,
-all 32 individual nonce changes and corruption. At four and sixteen workers,
-proving took 1,747.57 and 1,477.78 s, including self-verification. Composition
-alone took 753.79 and 632.21 s. Both met the RSS and unattributed-time
-limits and failed the deadline and undivided-phase bound. Linux address-space
-and named-host qualification remain open.
-
-The retained Linux CPU maximum for `f5d2b994` uses q136 and produces 9,435,984 bytes under the
-unchanged 9,437,184-byte cap. Producer self-check, independent replay,
-wrong-genesis, all 32 nonce-byte substitutions and corruption controls pass.
-Actual native lifecycle certification and final source/executable custody pass.
-Kernel and sampled RSS independently meet 12 GiB, with hard/soft 32 GiB
-`RLIMIT_AS` enforced. Proving took 1,349.733843 seconds and whole-child execution
-1,360.171020488 seconds against 300. Attribution passed at 189 ppm and the
-separate undivided-phase bound failed at 122,991 ppm against 10,000 ppm.
-This predates the current 9,436,144-byte geometry. Exact source/image, proof, resource and negative
-evidence is recorded in the [Linux maximum validation](../docs/validation/maximum_x509_intel.md).
-Earlier failed runs remain preserved; this result does not explain their native
-observation failures or qualify a signed release or named performance host.
-
-Retained-query replay reuses original masks and authenticated Merkle cuts while
-checking original roots and allocation capacities. The selected-coordinate
-transform can gather from validated read-only Metal outputs for admitted
-eight-column batches at native logs 18 and 19. Mixed DEEP checks apply to
-each newly borrowed batch before individual claim comparison. The required
-32-byte X509 instance nonce binds
-dynamic MAIN/CA/joint hash contexts and consumes a separate checked RNG prefix.
-Fixed schedule metadata stays unchanged. The earlier nonce-change candidate
-produced 9,412,944 bytes, with every nonce-byte mutation rejected. Authentic profile/proof/pre-aux values are
-regenerated and independently checked, and the four primary diagnostics pass.
-The current MAIN verifier uses 192 endpoint, 26 key/digest and public CRL,
-24 SHA-union and 108 CA-link alphas, retaining the claim-free joint wire
-and 39 RFC lookup relations. Their current profile pin and deterministic
-IO/Projection goldens bind the sole merged descriptor. Complete current-candidate
-qualification remains required; earlier descriptor passes do not qualify it.
-The RFC namespace registers 209 ordinary controls and six explicitly ignored
-release controls, including both independent 280-column comparisons, key
-output multiplicity and full matrix replay. Remaining
-accelerator coverage and a maximum proof within the time limit are required.
-
-The applied composition repair preserves public coefficient extents through
-zero values and cancellation, with full initialized-allocation erasure. Arithmetic
-fixed preprocessing now fills its already-owned public matrix once per row,
-reducing full row constructions from 44,564,480 to 2,621,440 across the five
-maximum registrations while retaining eight-column IFFT batches. This is a
-work-count reduction, not an isolated measured proof speedup. The rebuilt artifact
-passes the original FFT parity controls and completes the maximum above. The
-reviewed shared-power tables, compact P-256 retention and reuse of original
-masked RFC coefficients are applied and complete the latest Linux maximum. The
-mixed DEEP path preserves native replay for uncached sources and checks each
-original opening before updating either weighted owner. The exact public-count
-capacity repair retains the strict workspace check. Both Linux and Metal now
-complete the proof and fresh verification; the unchanged time gate still fails,
-and Darwin cannot enforce the required address-space limit. Complete ordinary
-coverage and integrated qualification remain required. No
-quiet-host full-proof speedup is inferred.
-
-Full semantic, soundness, zero-knowledge, transcript and side-channel qualification
-remain open. Conditional classical-ROM/masking derivations do not establish
-adaptive shared-transcript simulation, quantum hiding, complete relation
-correspondence or resource compliance. The [X.3 argument](zk_x509_joint_private_relation.md#round-by-round-state-function-and-fiatshamir-lift)
-tracks weighted agreement through the two explicit terminals and gives a
-conditional classical reduction. It includes DER and P-256 multiplicities,
-partial commitments and a serial hiding bound. The adaptive-statement
-extension permits changing CRL records under two additional ideal public
-digest assumptions. The [terminal correspondence](zk_x509_joint_private_relation.md#verifier-correspondence-for-both-terminal-cosets)
-accounts for the unshifted inverse FFT on both squared cosets. The
-[interleaving bound](zk_x509_joint_private_relation.md#interleaving-real-proving-calls-with-verification)
-counts real prover attempts in the classical game. Extending serial hiding
-to overlapping attempts requires invisible work and simulatable completion
-order. Completing the bus census, checking concrete hash
-paths, establishing correlated opening privacy and bounding observable
-failures remain open. X509 consensus use returns the typed
-`JointSecurityReductionIncomplete` failure. Component error arithmetic alone is insufficient.
-Reviewer signatures, soundness/resource capture pins and unrelated protocol
-qualification are not runtime validity authority. Fixed parameters, current
-State, permissions, revocation, replay checks and resource ceilings remain
-mandatory. Removing the remaining protocol activation/lifecycle machinery
-while retaining committed policy/revocation semantics remains P.5 work.
-
 ### ZK06 — cryptographic qualification
 
 Dedicated independent source reads, derivations and adversarial controls are
@@ -1512,21 +1306,9 @@ side-channel resistance or release qualification. An independent
 748,026-byte RAM-LFE identifier proof on a fixed public tape and verifies it
 using only the statement and proof. All six experimental RAM-LFE relations
 exceed the VOLE backend's reviewed hash ranges. Production RAM-LFE qualification
-and full IVM semantics remain open. X509 now has a verified joint maximum proof, but
-complete relation/transcript/hiding review and time compliance remain open.
-The current nonce-bearing maximum and conservative resource observer have actual
-fresh evidence; these controls do not establish whole-prover side-channel safety.
+and full IVM semantics remain open.
 
-An independent bounded review accepts the source15 X509 classical-ROM argument
-recorded in `epoch18-zk-dag-root3` and `epoch18-zk-dag-review-sdk3` under
-`dist/zk-remediation/2026-09-30`. Its bound is below 2^-161 for at most 2^64
-classical oracle queries, conditional on the reviewed algebraic/masking
-prerequisites, a fixed statement/authority/geometry, one atomic proof, ideal
-random oracles and independent random bytes. It does not establish adaptive or
-multiple-proof security, qROM security, concrete hash/entropy guarantees,
-side-channel resistance or failure-channel privacy. Subsequent source changes
-require a fresh applicability review. Physical hardware and authenticated final
-release artifacts require actual runs.
+Physical hardware and authenticated final release artifacts require actual runs.
 
 ### ZK07 — developer workflow
 
@@ -1654,16 +1436,12 @@ unadapted release-evidence Python suite passes 130 tests on its recorded source.
 2. Preserve the clean FASTPQ maximum ordinary/AXT production and replay evidence;
    qualify finalized-source network and hardware behavior without changing proof
    or resource limits. Rerun affected proofs after any protocol/source changes.
-3. Complete X509 relation/transcript/hiding review and repair measured CPU time,
-   preserving the conservative resource observer, with native parity, independent
-   review and another complete maximum proof under
-   unchanged coverage, byte, memory and time limits.
-4. Complete IVM G3's native execution relation and finalized authority. Validate
+3. Complete IVM G3's native execution relation and finalized authority. Validate
    rejection of retired APIs and relation-confusion attempts in current consumers.
-5. Capture one integrated source after the reviewed repair cohort; rebuild SDK artifacts,
+4. Capture one integrated source after the reviewed repair cohort; rebuild SDK artifacts,
    run applicable workspace checks and current four-validator tests. Preserve
    `3f + 1` committees, exact `n - f` certificates and no idle empty blocks.
-6. Complete dedicated independent protocol/side-channel review and run the
+5. Complete dedicated independent protocol/side-channel review and run the
    physical-device and authorized release-signing workflows. Each qualification
    claim requires its corresponding artifact-bound evidence.
 

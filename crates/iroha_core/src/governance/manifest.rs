@@ -119,8 +119,10 @@ const LANE_MANIFEST_MAX_CANONICAL_BYTES_V1: usize = 512 * 1024;
 const GOVERNANCE_OVERLAY_MAX_CANONICAL_BYTES_V1: usize = 1024 * 1024;
 /// Maximum active lane alias/module/key identifier width.
 const MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1: usize = 128;
-/// Maximum account or peer identity literal width.
+/// Maximum account literal width.
 const MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1: usize = 512;
+/// Maximum peer identity literal width. The literal of an ML-DSA-65 key has about 3,900 bytes.
+const MANIFEST_SOURCE_MAX_PEER_BYTES_V1: usize = 4 * 1024;
 /// Maximum Torii URL, module parameter, or hook string width.
 pub const MANIFEST_SOURCE_MAX_VALUE_BYTES_V1: usize = 4 * 1024;
 /// Maximum validator bindings in one lane manifest.
@@ -1496,7 +1498,7 @@ impl LaneManifestRegistry {
                 Self::validate_optional_source_string(
                     "validator peer identity",
                     binding.peer_id.as_deref(),
-                    MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1,
+                    MANIFEST_SOURCE_MAX_PEER_BYTES_V1,
                 )?;
                 Self::validate_optional_source_string(
                     "validator Torii URL",
@@ -2681,6 +2683,7 @@ mod tests {
     use iroha_config::parameters::actual::{
         GovernanceCatalog, GovernanceModule as ConfigGovernanceModule, LaneRegistry,
     };
+    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         account::AccountId,
         nexus::{
@@ -3711,7 +3714,11 @@ mod tests {
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
         let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
-        let bob_peer = PeerId::from(BOB_KEYPAIR.public_key().clone());
+        let bob_peer = PeerId::from(
+            KeyPair::from_seed(vec![7; 32], Algorithm::MlDsa)
+                .public_key()
+                .clone(),
+        );
         fs::write(
             &path,
             format!(

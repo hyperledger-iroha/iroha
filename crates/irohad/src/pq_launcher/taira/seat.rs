@@ -1,9 +1,8 @@
-//! Startup selection and one-time key generation for the original Taira seats.
+//! Deployment startup for original Taira migration seats and newly founded validators.
 //!
-//! One executable serves a seat before and after the voting change. The seat's own
-//! `pq-finality/custody` selects the role, never an argument, an environment variable
-//! or a public proof. A seat without an enrollment starts as it always did, and every
-//! other network returns before any filesystem access.
+//! The configured network selects the enrollment profile. Only the original Taira
+//! migration can register a generated successor key. A new network uses its existing
+//! validator key and the same ordinary PQ runtime as `iroha3d_pq`.
 
 use super::*;
 use iroha_config::parameters::actual::{NodeRole, Root as Config};
@@ -19,6 +18,9 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+
+#[path = "seat_pins.rs"]
+mod pins;
 
 /// The seat's next node key, in the format that `private_key_file` accepts.
 const NODE_KEY: &str = "validator.key";
@@ -121,7 +123,7 @@ enum FreshKey {
     MustAnchor,
 }
 
-pub(super) fn is_original(network: NetworkId) -> bool {
+pub(in crate::pq_launcher) fn is_original(network: NetworkId) -> bool {
     network.as_bytes() == &TAIRA_NETWORK_ID_V1
 }
 
@@ -299,13 +301,27 @@ pub(crate) fn dispatch_command_if_requested(build: CompiledBuildMetadata) -> Opt
     if command == "seat-config" {
         return Some(super::seat_config::command());
     }
-    if command != "enroll-taira" && command != "sessions" {
+    if command != "enroll"
+        && command != "enroll-taira"
+        && command != "sessions"
+        && command != "pins"
+    {
         return None;
     }
     let Ok(cwd) = std::env::current_dir() else {
         eprintln!("Cannot select the validator working directory");
         return Some(ExitCode::FAILURE);
     };
+    if command == "pins" {
+        return Some(offline(|request: pins::Request| {
+            request.install(&cwd)?;
+            println!("Verified and installed pq-finality/pins.norito");
+            Ok(())
+        }));
+    }
+    if command == "enroll" {
+        return Some(enroll_ordinary_command(&cwd));
+    }
     if command == "enroll-taira" {
         return Some(enroll_command(&cwd));
     }
@@ -387,7 +403,12 @@ fn complete_execution_key(
         .map(|slot| slot.to_string())
         .collect::<Vec<_>>();
     let slots = slots.iter().map(String::as_str).collect::<Vec<_>>();
-    if !contains_all(custody, &[SEED, NODE_KEY, INTENT])?
+    let required = if is_original(local.network_id) {
+        &[SEED, NODE_KEY, INTENT][..]
+    } else {
+        &[SEED, INTENT][..]
+    };
+    if !contains_all(custody, required)?
         || !contains_all(&export, &[ENROLLMENT, "archive", "sessions"])?
         || !contains_all(&replicas, &slots)?
     {
@@ -509,11 +530,54 @@ impl Successor {
     }
 }
 
-/// Select the supervised execution vote role of an original Taira seat.
+/// A newly founded validator already has a node key. Never run migration key
+/// admission for it. The identity comes from the configuration and signed genesis,
+/// not an untrusted replica or a public export. The publisher rechecks the full
+/// pins and roster against recovered native history before issuing any vote.
+fn ordinary(
+    node: &Node<'_>,
+    cwd: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<Option<crate::enrolled_seat::EnrolledSeat>> {
+    if !node.validator || !is_mldsa(node.key) || is_original(node.network) {
+        return Ok(None);
+    }
+    let cwd = cwd()?;
+    match std::fs::symlink_metadata(cwd.join(ROOT)) {
+        // An absent enrollment is legitimate on other beacon policies. Strict
+        // startup independently refuses a signed PQ epoch without its runtime.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        found => found?,
+    };
+    let root = OwnerDirectory::open(&cwd)?.open_private_child(ROOT)?;
+    let custody = root.open_child(CUSTODY)?;
+    let (local, predecessor) = load(&root, &custody)?;
+    if predecessor.is_some()
+        || local.network_id != node.network
+        || &local.genesis_authority != node.authority
+        || &local.validator != node.key
+    {
+        return Err(refused(
+            "the PQ enrollment belongs to another genesis or validator",
+        ));
+    }
+    let _ = complete_execution_key(&root, &custody, &local)?;
+    let (_, network, chain, _): Pins = decode(&root.read("pins.norito", PIN_LIMIT)?)?;
+    if network != node.network || chain != node.chain {
+        return Err(refused("the PQ pins belong to another network or chain"));
+    }
+    Ok(Some(crate::enrolled_seat::EnrolledSeat {
+        runtime: ordinary_runtime(cwd),
+        // Ordinary enrollment creates only the execution key. The normal
+        // Sumeragi records and original validator startup checks still apply.
+        before_start: Box::new(|_, _, _| Ok(())),
+    }))
+}
+
+/// Select the supervised execution vote role for this deployment.
 ///
 /// # Errors
 /// Refuses an incomplete or foreign enrollment, a node key that it does not name, and
-/// an ML-DSA-65 seat without its commissioned pins.
+/// an enrolled ML-DSA-65 seat without its commissioned pins.
 pub(crate) fn select(config: &Config) -> io::Result<Option<crate::enrolled_seat::EnrolledSeat>> {
     let node = Node {
         network: NetworkId::from_genesis_hash(config.genesis.expected_hash),
@@ -522,6 +586,9 @@ pub(crate) fn select(config: &Config) -> io::Result<Option<crate::enrolled_seat:
         key: config.common.key_pair.public_key(),
         validator: config.sumeragi.role == NodeRole::Validator,
     };
+    if !is_original(node.network) {
+        return ordinary(&node, std::env::current_dir);
+    }
     Ok(
         successor(&node, std::env::current_dir)?.map(|seat| crate::enrolled_seat::EnrolledSeat {
             runtime: seat.runtime(),

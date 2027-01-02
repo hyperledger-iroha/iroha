@@ -14,7 +14,6 @@ use iroha_data_model::{
         PrivacyProofBytesV1, PrivacyProofManagedPoolBootstrapV1, PrivacyRuntimeProofEnvelopeV1,
         PrivacyRuntimeProofV1, PrivacyRuntimeStatementV1, PrivacyStatementContextV1,
         PrivacyTransactionIntentDigestV1, PrivacyValueBalanceDirectionV1, PrivacyValueBalanceV1,
-        PrivacyVegaIssuerRecordV1, PrivacyVegaMdlDateV1,
     },
     transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionPayload},
 };
@@ -34,10 +33,6 @@ use crate::privacy_engines::{
         build_signed_privacy_action_with_rng_v1,
     },
     orchard::{OrchardBundleDraftV1, OrchardChangeProverInputV1, Scope},
-    vega::{
-        VegaPrivacyActionBuildErrorV1, VegaPrivacyActionTransactionContextV1,
-        VegaPrivacyActionWitnessMaterialV1, build_signed_vega_privacy_action_with_rng_v1,
-    },
 };
 pub use retained::{
     PrivacyReleaseAnonymousPgcNetworkActionV1, PrivacyReleaseBootleLanternNetworkActionV1,
@@ -85,14 +80,6 @@ pub struct PrivacyReleaseOrchardNetworkActionV1 {
 pub struct PrivacyReleaseJindoNetworkActionV1 {
     /// QueuePlan-synchronized production transaction carrying exactly one revised-Jindo proof.
     pub transaction: SignedTransaction,
-}
-/// One canonical verification-only Vega presentation and its issuer revision.
-#[derive(Debug)]
-pub struct PrivacyReleaseVegaNetworkActionV1 {
-    /// Ordinary production transaction carrying exactly one Vega proof.
-    pub transaction: SignedTransaction,
-    /// Exact active issuer record validators must register before submission.
-    pub issuer_record: PrivacyVegaIssuerRecordV1,
 }
 /// Three independently proved PQ-MASP actions consuming the same genesis note.
 ///
@@ -247,37 +234,6 @@ fn jindo_field_v1(value: u64) -> PrivacyJindoFieldElementV1 {
     encoding[..8].copy_from_slice(&value.to_le_bytes());
     PrivacyJindoFieldElementV1::new(encoding)
 }
-fn vega_utc_date_from_timestamp_ms_v1(
-    timestamp_ms: u64,
-) -> Result<PrivacyVegaMdlDateV1, PrivacyReleaseEvidenceErrorClassV1> {
-    let days = i64::try_from(timestamp_ms / 86_400_000)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let shifted = days
-        .checked_add(719_468)
-        .ok_or(PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    } / 146_097;
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    Ok(PrivacyVegaMdlDateV1 {
-        year: u16::try_from(year)
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?,
-        month: u8::try_from(month)
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?,
-        day: u8::try_from(day)
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?,
-    })
-}
 /// Build one canonical network-bound revised-Jindo action.
 ///
 /// The polynomial coefficients, evaluation point, proof randomness, and transaction signing key
@@ -328,71 +284,6 @@ pub fn build_privacy_release_jindo_network_action_v1(
     .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::NativeProverRejected)?;
     Ok(PrivacyReleaseJindoNetworkActionV1 {
         transaction: signed.into_signed_transaction(),
-    })
-}
-/// Build one canonical network-bound Vega presentation.
-///
-/// The mDL document fragments, issuer signature, holder device key, proof
-/// randomness, and transaction signing key never cross this native boundary.
-///
-/// # Errors
-///
-/// Returns an error if the compiled profile is unavailable, the credential fixture or presentation
-/// date is invalid, or the production builder rejects proof generation or signing.
-pub fn build_privacy_release_vega_network_action_v1(
-    transaction_context: PrivacyReleaseTransactionContextV1,
-    fixture_seed: [u8; 32],
-    private_key: &PrivateKey,
-) -> Result<PrivacyReleaseVegaNetworkActionV1, PrivacyReleaseEvidenceErrorClassV1> {
-    let protocol_id =
-        iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1;
-    compiled_privacy_profile_v1(protocol_id).map_err(|error| match error {
-        crate::privacy_profiles::CompiledPrivacyProfileErrorV1::EngineUnavailable {
-            protocol_id: unavailable,
-        } if unavailable == protocol_id => PrivacyReleaseEvidenceErrorClassV1::ProtocolUnavailable,
-        _ => PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed,
-    })?;
-    let mut fixture = super::vega::vega_release_fixture_v1()?;
-    let trusted_timestamp_ms = u64::try_from(transaction_context.creation_time.as_millis())
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    fixture.public_input.presentation_date =
-        vega_utc_date_from_timestamp_ms_v1(trusted_timestamp_ms)?;
-    let witness = VegaPrivacyActionWitnessMaterialV1::new(
-        fixture.issuer_authentication_sig_structure,
-        fixture.mobile_security_object_payload,
-        fixture.birth_date_issuer_signed_item,
-        &fixture.issuer_signature.to_bytes(),
-    )
-    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let context = VegaPrivacyActionTransactionContextV1 {
-        network_id: transaction_context.network_id,
-        authority: transaction_context.authority,
-        creation_time: transaction_context.creation_time,
-        time_to_live: transaction_context.time_to_live,
-        nonce: transaction_context.nonce,
-        fee_payment: transaction_context.fee_payment,
-        metadata: transaction_context.metadata,
-    };
-    let mut rng = EvidenceRng06::new(network_seed_v1(fixture_seed, b"vega-proof", 0));
-    let signed = build_signed_vega_privacy_action_with_rng_v1(
-        &context,
-        fixture.public_input,
-        witness,
-        &fixture.device_signing_key,
-        transaction_context.genesis_hash,
-        trusted_timestamp_ms,
-        private_key,
-        &mut rng,
-    )
-    .map_err(|error| match error {
-        VegaPrivacyActionBuildErrorV1::CompiledProfileUnavailable => {
-            PrivacyReleaseEvidenceErrorClassV1::ProtocolUnavailable
-        }
-        _ => PrivacyReleaseEvidenceErrorClassV1::NativeProverRejected,
-    })?;
-    Ok(PrivacyReleaseVegaNetworkActionV1 {
-        transaction: signed.into_signed_transaction(),
-        issuer_record: fixture.issuer_record,
     })
 }
 /// Build one canonical network-bound Orchard action through the production

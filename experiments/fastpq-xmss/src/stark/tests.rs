@@ -250,7 +250,7 @@ fn joint_opening_binds_both_sides_of_the_crossing_parent_row() {
     assert!(proof.verify(&statement));
 
     // One root and one OOD evaluation precede the common wiring and
-    // both reductions. No second root, extra opening or suffix is allowed.
+    // one GKR reduction. No second root, extra opening or suffix is allowed.
     for range in [0..32, 32..56, 56..80] {
         let mut missing = proof.clone();
         missing.bytes.drain(range);
@@ -278,7 +278,7 @@ fn joint_opening_binds_both_sides_of_the_crossing_parent_row() {
 #[test]
 fn joint_opening_verifies_reversed_and_aligned_windows_inside_the_head() {
     // Four validators make it inexpensive to exercise both ways of fitting
-    // a second reduction inside one block, including non-power-of-two votes.
+    // a second window inside one block, including non-power-of-two votes.
     for (qcs, head) in [(13, 4096), (25, 8192)] {
         let (batch, signatures) = generate(4, qcs);
         let statement = prepare(&batch).unwrap();

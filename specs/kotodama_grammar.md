@@ -1351,6 +1351,9 @@ returns the error value to its caller. The caller may handle that value and
 continue. A Result nested inside another returned value remains ordinary data.
 Private helper returns have no independent transaction boundary. `require`
 rejection or a VM fault instead aborts execution and propagates through callers.
+A signed mixed batch that issued a [vault deposit receipt](account_signing_keys.md#signed-vault-deposits)
+is the exception: the native payment precedes the call, so a returned error rejects the
+whole transaction and the payment with it.
 Rollback retains consumed gas and reads that selected a recoverable error; it
 never consumes a pending lifecycle transition. Local tests, debug execution,
 simulation, and deployed calls use these same rules.

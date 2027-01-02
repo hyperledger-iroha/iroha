@@ -57,32 +57,40 @@ def decideRelease (e : Env P) (s : State P) (l : Ledger) (m : InRec) (t : Route)
     | some i => .hold (if i = 0 ∧ (0 < net ∨ sink = some a) then .creditRefused else .feeSink) new
     | none => .release new q cs
 
-/-- The bounce branch: leaf capacity, quarantined fallback, or a new outbound message. -/
+/-- The bounce branch: leaf capacity, quarantined fallback, or a new outbound message. The locked
+value is already counted on the revision it leaves, so its move adds no exposure of its own. -/
 def decideBounce (e : Env P) (s : State P) (n r q : Nat) : Decision :=
   let candidate := bounceTarget s n r q
-  let t := if candidate != r && !s.exposure (n, candidate) then r else candidate
+  let t := if candidate != r && !s.exposure (n, candidate) 0 then r else candidate
   if e.maxLeaves ≤ s.leaves then .hold .leavesFull none
   else if (rev s n t).any Rev.quarantine then .strand q
   else if (rev s n t).any Rev.forged then .refuse .policy
   else .bounce t q
 
-/-- `risk::enroll`: when a message proven now is released without the early restriction. -/
-def unlockAt (s : State P) (n : Nat) : Nat := s.clock + if attested n then attestedDelay else s.grace
+/-- `MIN_RELEASE_BACKING`: ten thousand whole units. -/
+def minReleaseBacking : Nat := 10000 * 1000000000
 
-/-- `risk::permits_on`. The first tenth of the cap is available before the liability-clock grace
-expires. An attested event releases nothing before its delay and at most a tenth of the cap after
-it, because a false one cannot be proven later. -/
-def releaseAllowed (s : State P) (i n r cap q : Nat) : Bool :=
+/-- `ReleaseBacking::units`: what the revision had locked when the paced days began, never less
+than the floor and never more than the deployment's cap. -/
+def releaseBacking (liability cap released : Nat) : Nat :=
+  min (max (liability + released) minReleaseBacking) cap
+
+/-- The first tenth of the backing is available before the liability-clock grace expires. -/
+def releaseAllowed (s : State P) (i n r liability cap q : Nat) : Bool :=
   (s.unlock i).any fun unlock =>
-    if attested n then decide (unlock ≤ s.clock ∧ s.released (n, r) + q ≤ cap / 10)
-    else decide (s.released (n, r) + q ≤ if unlock ≤ s.clock then cap else cap / 10)
+    let whole := releaseBacking liability cap (s.released (n, r))
+    decide (s.released (n, r) + q ≤ if unlock ≤ s.clock then whole else whole / 10)
 
-theorem attested_release {s : State P} {i n r cap q : Nat} (hn : attested n = true)
-    (h : releaseAllowed s i n r cap q = true) :
-    ∃ unlock, s.unlock i = some unlock ∧ unlock ≤ s.clock ∧ s.released (n, r) + q ≤ cap / 10 := by
-  obtain ⟨unlock, hu, hp⟩ := (Option.any_eq_true ..).1 h
-  simp only [hn, if_true, decide_eq_true_eq] at hp
-  exact ⟨unlock, hu, hp⟩
+/-- Paced releases of the last two days never pass the deployment's cap. -/
+theorem releaseAllowed_cap {s : State P} {i n r liability cap q : Nat}
+    (h : releaseAllowed s i n r liability cap q = true) : s.released (n, r) + q ≤ cap := by
+  unfold releaseAllowed at h
+  obtain ⟨unlock, _, hle⟩ := (Option.any_eq_true ..).1 h
+  have hw : releaseBacking liability cap (s.released (n, r)) ≤ cap := Nat.min_le_right _ _
+  have := of_decide_eq_true hle
+  split at this
+  · exact Nat.le_trans this hw
+  · exact Nat.le_trans this (Nat.le_trans (Nat.div_le_self _ _) hw)
 
 /-- `settle_inbound` up to its effect. -/
 def decideInbound (e : Env P) (s : State P) (l : Ledger) (i : Nat) : Decision :=
@@ -101,7 +109,7 @@ def decideInbound (e : Env P) (s : State P) (l : Ledger) (i : Nat) : Decision :=
           let q := p.getD m.amount
           if p = some 0 then .zero
           else if x.liability < q then .hold .shortfall none
-          else if !releaseAllowed s i m.network m.revision x.cap q then .hold .held none
+          else if !releaseAllowed s i m.network m.revision x.liability x.cap q then .hold .held none
           else match e.classify s.pol l m.recipient with
             | none => .refuse .policy
             | some (.creditable a reg) => decideRelease e s l m t q a reg

@@ -57,7 +57,8 @@ pub const fn sccp_route_asset_id_text(network: SccpNetworkV1) -> Option<&'static
         | SccpNetworkV1::BscMainnet
         | SccpNetworkV1::TonMainnet
         | SccpNetworkV1::TonTestnet
-        | SccpNetworkV1::SolanaMainnet => Some(SCCP_XOR_ASSET_ID_TEXT),
+        | SccpNetworkV1::SolanaTestnet
+        | SccpNetworkV1::EthereumSepolia => Some(SCCP_XOR_ASSET_ID_TEXT),
         SccpNetworkV1::TonTestnetKusd => Some(SCCP_KUSD_ASSET_ID_TEXT),
     }
 }
@@ -72,7 +73,8 @@ pub fn sccp_route_asset_definition_id(network: SccpNetworkV1) -> Option<AssetDef
         | SccpNetworkV1::BscMainnet
         | SccpNetworkV1::TonMainnet
         | SccpNetworkV1::TonTestnet
-        | SccpNetworkV1::SolanaMainnet => Some(sccp_taira_xor_asset_definition_id()),
+        | SccpNetworkV1::SolanaTestnet
+        | SccpNetworkV1::EthereumSepolia => Some(sccp_taira_xor_asset_definition_id()),
         SccpNetworkV1::TonTestnetKusd => Some(sccp_taira_kusd_asset_definition_id()),
     }
 }
@@ -114,7 +116,8 @@ pub fn sccp_taira_kusd_asset_definition_id() -> AssetDefinitionId {
 mod tests {
     use super::*;
     use crate::sccp::registry::{
-        SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_SEPOLIA_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, SCCP_ROUTE_ID_TAIRA_SOLANA_TESTNET_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1, SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, SCCP_ROUTE_NETWORKS_V1,
     };
@@ -127,11 +130,13 @@ mod tests {
         ))
     }
 
-    const ROUTES: [&str; 4] = [
+    const ROUTES: [&str; 6] = [
         SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_SOLANA_TESTNET_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_ETH_SEPOLIA_XOR_V1,
     ];
 
     #[test]
@@ -159,7 +164,7 @@ mod tests {
                 assert!(seen.insert(escrow), "distinct per route and NetworkId");
             }
         }
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 12);
         let id = network_id(1);
         assert_ne!(
             sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, "xor"),
@@ -211,6 +216,16 @@ mod tests {
                 SccpNetworkV1::TonTestnetKusd,
                 SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1,
                 "kusd",
+            ),
+            (
+                SccpNetworkV1::SolanaTestnet,
+                SCCP_ROUTE_ID_TAIRA_SOLANA_TESTNET_XOR_V1,
+                "xor",
+            ),
+            (
+                SccpNetworkV1::EthereumSepolia,
+                SCCP_ROUTE_ID_TAIRA_ETH_SEPOLIA_XOR_V1,
+                "xor",
             ),
         ] {
             assert_eq!(

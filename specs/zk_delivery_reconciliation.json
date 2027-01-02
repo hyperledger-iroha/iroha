@@ -545,7 +545,7 @@
         "C.2",
         "C.3"
       ],
-      "rationale": "Include ZK-AMS in shared-arithmetic inventory while preserving distinct BGV/MKHE protocol semantics and independent test oracles."
+      "rationale": "Inventory shared arithmetic by owner while preserving independent test oracles. ZK-AMS has no native engine and owns no arithmetic."
     },
     {
       "id": "REQ-010",
@@ -735,16 +735,14 @@
       },
       "original_text": "| Bootle/Lantern, Vega, ZK-ACE, ZK-AMS and X509 | Typed issuance/registration/presentation/authorization operations, using canonical protocol-specific payloads; each operation has a complete one-call facade. Actual issuer and holder permissions remain explicit. |",
       "summary": "Typed issuer/holder credential and authorization operations with complete facades",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
         "P.13",
-        "P.14",
         "P.15",
-        "C.5",
-        "X.3",
-        "S.1"
+        "S.1",
+        "P.6"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "Retained for Bootle/Lantern and ZK-ACE. Vega, ZK-AMS and X509 have no native engine; P.6 verifies their on-chain identity, records and typed refusals."
     },
     {
       "id": "REQ-020",
@@ -857,8 +855,7 @@
         "R.3",
         "R.5",
         "R.12",
-        "P.1",
-        "X.5"
+        "P.1"
       ],
       "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
     },
@@ -1883,12 +1880,11 @@
       },
       "original_text": "**Owner role:** credentials. Complete joint MAIN/CA semantics, ECDSA-to-DER binding, RFC/DER differential fuzzing, correlated-opening hiding and the joint transcript reduction. Resolve holder linkability, CA-computable nullifiers and public certificate-bound leakage; remove a root self-signature check only with a relation-equivalence argument. Export a shipping prover and holder-controlled mobile/desktop/server path with mutually authenticated encrypted handoff and local verification. Keep the subject signing key in the wallet; define paired-host enrollment, exact proof-job binding, host revocation and witness erasure. Test host substitution, MITM, replay and tampering and document what a compromised holder-controlled host learns.",
       "summary": "Joint X509 relation and privacy with wallet-key-retaining mutually authenticated holder-controlled proving",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
-        "X.3",
-        "X.5"
+        "P.6"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "No native engine exists for this protocol, so nothing in this requirement is developed. P.6 verifies the on-chain identity, records and typed refusal."
     },
     {
       "id": "REQ-082",
@@ -1900,13 +1896,12 @@
       },
       "original_text": "Keep the 9,437,184-byte proof cap, 300-second CRL age, 12-GiB server RSS and literal 32-GiB address-space limits. Existing 1,437.185689-second and 1,494.890315-second runs are historical failures of the time target; they establish neither current performance nor worker scaling. Measure the current source at named worker counts, actual supported device memory limits, and a complete phase tree with at most 1% unattributed time.",
       "summary": "Fixed X509 byte/freshness/RSS/address-space targets and honest current-source phase measurements",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
         "X.2",
-        "X.3",
         "E.1"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "The 9,437,184-byte proof ceiling and 300-second CRL age stay as fixed bounds and the phase harness stays. There is no X509 prover to measure."
     },
     {
       "id": "REQ-083",
@@ -1918,13 +1913,13 @@
       },
       "original_text": "Record the precise classical-ROM versus qROM and work-normalized versus absolute error claim; P-256 authentication is not post-quantum. Retain q=136 unless an explicit joint reduction justifies changing all query-dependent masks, descriptors, byte maxima, DER quotient degrees, IO trace inequalities, compact-CA descriptor digests and fixtures together. Use structured derivation tests as well as literal searches with explicit allowlists; a broad grep match cannot establish completeness. Under r5's accounting, 110 fails and 112 is only an arithmetic threshold. Measure short-domain MAIN commitments, P-256 column density, SHA-buffer sizing, bounded reuse versus streaming, parallel scaling and W1 accelerators; do not reduce relation coverage or assume savings.",
       "summary": "Explicit X509 soundness model, q136 derivation and coherent changed-parameter artifacts",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
-        "X.3",
         "H.2",
-        "E.1"
+        "E.1",
+        "P.6"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "No X509 proof system exists, so no soundness parameter is chosen for one. Primitive and measurement rules stay with H.2 and E.1; P.6 verifies the typed refusal."
     },
     {
       "id": "REQ-084",
@@ -1954,13 +1949,12 @@
       },
       "original_text": "Use scoped publication authority, immediate revocation and deterministic on-chain timing rules. Explicitly resolve quiet-chain freshness: block time can lag wall time, and wallet TTL alone cannot stop a Byzantine proposer admitting stale wall-clock credentials. No empty blocks or unsubstantiated 300-second wall-clock guarantee. Run advancing-time and idle four-validator tests, all date boundaries, same-block ordering, restart, permission misuse, rotation livelock and at least three successful rollover cycles. Measure at least 100 rotations and maximum-proof submissions. Unsupported CA/platform combinations get accurate typed failures, not weakened caps.",
       "summary": "Scoped CA authority, idle-chain freshness, three rollover cycles and at least 100 rotations",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
         "X.6",
-        "X.4",
         "V.2"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "Publication authority, immediate revocation, on-chain timing and rollover tests are retained. There are no X509 proof submissions to measure."
     },
     {
       "id": "REQ-086",
@@ -2125,11 +2119,11 @@
       },
       "original_text": "| Vega | Governed credential keys, rotation, independent vectors and full Figure 9/age-proof behavior. |",
       "summary": "Vega credential key policy, rotation, vectors and full Figure 9/age-proof behavior",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
-        "P.14"
+        "P.6"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "No native engine exists for this protocol, so nothing in this requirement is developed. P.6 verifies the on-chain identity, records and typed refusal."
     },
     {
       "id": "REQ-096",
@@ -2141,11 +2135,11 @@
       },
       "original_text": "| ZK-AMS | Actual native40 source correspondence, full-size eight-party replay, production composite verifier, phases II/III and account provisioning; choose a PCS within unchanged resource bounds. |",
       "summary": "ZK-AMS actual native40/eight-party source, composite verifier, phases II/III and bounded PCS",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
-        "C.5"
+        "P.6"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "No native engine exists for this protocol, so nothing in this requirement is developed. P.6 verifies the on-chain identity, records and typed refusal."
     },
     {
       "id": "REQ-097",
@@ -2386,15 +2380,13 @@
       },
       "original_text": "| X509 | Baseline, CA cadence, platform and privacy experiments | Complete small/ordinary credential flows within their actual validity windows | Maximum supported shape within unchanged byte, memory and freshness limits |",
       "summary": "Usable ordinary credential slices extend to unchanged maximum-shape outcome",
-      "disposition": "retained",
+      "disposition": "corrected",
       "task_ids": [
         "X.1",
-        "X.3",
-        "X.4",
-        "X.5",
+        "X.2",
         "X.6"
       ],
-      "rationale": "Retained in full as development scope and acceptance obligations of the mapped tasks; this planning record claims no implementation, test or deployment completion."
+      "rationale": "Certificate, CRL and transport rules are retained. No X509 proof system exists, so no credential presentation flow is developed."
     },
     {
       "id": "REQ-110",
@@ -2676,7 +2668,6 @@
         "C.1",
         "C.2",
         "C.4",
-        "C.5",
         "B.3"
       ],
       "rationale": "Inventory ZK-AMS and move reusable production arithmetic to the shared owner. Preserve distinct BGV/MKHE protocol semantics and independent test-only mathematical oracles; do not call test-only collective code a complete production stack.",
@@ -2958,8 +2949,6 @@
       "disposition": "addressed_in_plan",
       "task_ids": [
         "X.2",
-        "X.3",
-        "X.4",
         "V.1"
       ],
       "rationale": "The current plan and mapped tasks carry this concrete correction and acceptance coverage; all implementation remains planned.",
@@ -3057,7 +3046,6 @@
       "task_ids": [
         "F.2",
         "X.2",
-        "X.4",
         "P.19",
         "V.2"
       ],
@@ -3655,8 +3643,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Give every implemented FASTPQ prover a shared phase tree and explicit instrumentation input, including SoraCloud, RAM-LFE well-formedness, opening, share correctness and program proofs. Record total wall time and at most 1% unattributed time as diagnostic coverage; separate instrumentation from receipt sealing and keep both out of activation/deployment authorization.",
@@ -3869,8 +3855,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "External review is advisory engineering evidence and can run as code becomes available; it neither blocks construction nor grants use. Remove the old reviewer-scope dependency rules and regenerate any remaining review references from a single list of actual reviewed artifacts.",
@@ -4049,9 +4033,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Derive the usable envelope per CA and platform: published spacing U_pub=max(U,R_min), continuity max(U_max,R_min)+d_pub,max <= min(301,NU-TU)_min, and freshness d_pub,max+P+X <= min(301,NU-TU)_min-0.001. Include the merged CRL/policy/anchor stream and CA/operator timing evidence; keep unsupported timing explicit and preserve freshness semantics without qualification gates.",
@@ -4139,9 +4120,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Use one rg -e per pattern, preserve commands byte-for-byte through rendering, and give changed-parameter searches an explicit expected allowlist. Check escaped table cells against structured source so root concatenation and length notation cannot change meaning.",
@@ -4199,9 +4177,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "State the precise Fiat-Shamir oracle model and work-normalized versus absolute error target in the X509 construction record. Derive the joint reduction under that model, report the qROM gap honestly, and do not imply post-quantum confidentiality/authentication from a P-256 certificate relation. This is a design fact, not activation authority.",
@@ -4488,9 +4463,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Apply R_min to the merged CRL/policy/anchor supersession stream for each anchor-policy pair; anchor changes inspect every affected pair, while revocation remains immediate. Test both event orders and an interleaved schedule that individually looks safe but starves proofs, plus a usable-spacing schedule.",
@@ -4634,8 +4606,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Delete the universal review/qualification sequence. Model the real X509 flow: an implemented network admission path provides latency evidence for later construction tuning; review can proceed independently and never enables or blocks incremental testnet use.",
@@ -4783,8 +4753,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Separate security defects, documentation corrections and accepted advisory recommendations. Add meaningful regression tests for changed executable security rules; do not demand implementation-mirroring tests for prose or make reviewer classification an execution prerequisite.",
@@ -4930,8 +4898,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Record source/binary digests, protocol/parameter/workload shape, hardware identity, worker/thread count, total prover and verifier wall time, proof bytes and both peak memories. Record server load/process inventory or device thermal state; FASTPQ adds phase attribution and other protocols retain honest total times. Diagnostics do not gate activation, deployment or testnet use.",
@@ -5015,8 +4981,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Measure the actual anchored-AXT prover and comparable baseline at named batch shapes on recorded hardware; report proof bytes, prover time, peak memory, verifier time and K/N throughput, including private WG witness cost. Label extrapolations and aspirational targets separately from measurements; use them to guide work, not permit execution.",
@@ -5129,8 +5093,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Use explicit hardware/workload record identifiers for W4, WG and IVM measurements and regenerate any diagnostic dependencies. State which measurements exist; remove qualification prerequisites and bare claims of a named reference machine.",
@@ -5472,7 +5434,6 @@
         "C.2",
         "C.3",
         "C.4",
-        "C.5",
         "C.8",
         "C.9",
         "E.1",
@@ -5483,7 +5444,6 @@
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -6036,9 +5996,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Tie every machine measurement to an explicit server/device record, including W4 threshold measurements and the X509 baseline. Avoid invented dependency edges where a hardware record is already a technical input; keep diagnostic provenance independent from deployment permission.",
@@ -6130,8 +6087,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Record WG state sizes, workload mixes and block sizes, private-witness batch size, randomized-run length, Race proof/mutation corpus counts and restart overhead before comparing results. Define anchor-retention and policy-change notice margins in blocks with derivations; do not turn these diagnostic thresholds into activation controls.",
@@ -6191,9 +6146,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Define skipped superseded CRLs and newest-eligible publication explicitly, with d_pub including the merged-stream R_min wait. Measure the latency of installed CRLs and do not promise every issued CRL is published.",
@@ -6251,9 +6203,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Keep the subject signing key on the wallet; name and implement the authenticated encrypted pairing/channel, enrollment, key custody, host revocation, witness erasure and replay-resistant job binding. Describe host compromise/linkability risks, locally verify the returned proof and test host substitution, MITM, replay and tampering.",
@@ -6344,8 +6293,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Remove reviewer contracting, signed scopes and owner-record chains as construction prerequisites. Assign owners directly and make the graph show only real artifact dependencies; audits run alongside implementation and do not control availability.",
@@ -6731,7 +6678,6 @@
         "B.2",
         "B.3",
         "C.2",
-        "C.5",
         "C.9",
         "F.1",
         "F.4",
@@ -6742,7 +6688,6 @@
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -6846,9 +6791,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Provide reusable instrumentation with the adapter and separate receipt/provenance packaging. Preserve X509 phase vocabulary on the shared FASTPQ path and remove the retired duplicate timer; neither evidence signing nor a release pipeline is a dependency for ordinary proving use.",
@@ -7107,9 +7049,6 @@
         "V.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Remove Exact12 all-protocol qualification, lifecycle and compiled-readiness activation checks coherently; replace them with actual per-proof relation/parameter/resource validity. Supply real current fixtures and demonstrate Rust SDK-to-ledger X509 use on an ordinary four-validator network, with malformed proofs rejected and no unavailable-as-success path.",
@@ -7248,14 +7187,12 @@
         "B.2",
         "B.3",
         "C.2",
-        "C.5",
         "C.9",
         "P.1",
         "P.10",
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -7329,7 +7266,6 @@
       "summary": "The existing catalog actually requires both Active lifecycle and Exact12 qualification.",
       "disposition": "superseded_by_user_direction",
       "task_ids": [
-        "C.5",
         "F.1",
         "F.4",
         "H.1",
@@ -7339,7 +7275,6 @@
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -7493,8 +7428,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "List shared instrumentation as an actual technical input of the SoraCloud prover and measure complete phase attribution. Regenerate graph totals from the edited graph; diagnostics remain separate from availability.",
@@ -7695,9 +7628,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Update every importer of ExecutionMode and set_execution_mode_observer during the ownership change, including daemon and X509 transforms; preserve requested/resolved/backend telemetry semantics and compile actual consumers, without adding compatibility reexports.",
@@ -7771,14 +7701,12 @@
         "B.2",
         "B.3",
         "C.2",
-        "C.5",
         "C.9",
         "P.1",
         "P.10",
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -7951,8 +7879,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Measure allocated size at cleanup time, retain required evidence with digests, and keep generated dist artifacts untracked. This plan edit performs no pruning, process termination or deletion of active build resources.",
@@ -8954,9 +8880,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Re-derive every q/mask-dependent byte maximum, DER quotient degree, IO trace inequality and compact-CA descriptor digest, including literals a grep cannot find. Run the relevant complete X509 tests at the chosen parameters and distinguish validated invariants from readiness activation pins, which are removed.",
@@ -9044,9 +8967,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Preserve native macOS/Metal evidence separately from Lima/Linux receipts with actual host/worker/time/memory-limit enforcement facts. Do not call failing or unenforced measurements successful; use comparable platform evidence to guide optimization without activation thresholds.",
@@ -9104,9 +9024,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Base domain-splitting work on a current column census: MAIN short groups include 32 and 256 rows, while compact CA already has its own domain. Measure committed cells and wall time before/after and label source-current geometry.",
@@ -9296,7 +9213,6 @@
         "A.4",
         "B.3",
         "C.2",
-        "C.5",
         "C.9",
         "F.1",
         "F.4",
@@ -9307,7 +9223,6 @@
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -9490,8 +9405,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Make cleanup a separate inventory/salvage operation covering all dist build trees and reference VM artifacts, with measured sizes and preserved evidence. Keep dist/.gitkeep tracked and generated files untracked; no cleanup dependency may delay proof implementation or testnet availability, and this task deletes nothing.",
@@ -9574,8 +9487,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Include all FASTPQ adapters, including classed Race, generic real relations, RAM-LFE well-formedness/opening/threshold/program proofs; non-FASTPQ constructions get equivalent honest timing coverage. Add actual instrumentation dependencies and report gaps explicitly, with no readiness gating.",
@@ -9659,8 +9570,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Tie each reported AXT target to a current real receipt or a labeled extrapolation at specified workload, parameter, host and worker count. Measure the completed anchored relation separately from q77 and include witness costs; performance evidence is diagnostic rather than an execution permission.",
@@ -9750,9 +9659,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Require hardware identity for machine-performance measurements, while CA issuance/distribution observations state their own vantage, period and provenance. Do not create artificial reference-machine dependencies for external issuance cadence.",
@@ -9848,8 +9754,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Record the honest/mutated proof counts, mutation classes and corpus digest for the canonical Race implementation and use them for reproducible comparisons. Do not retain a legacy fork verifier merely to satisfy a historical compatibility corpus.",
@@ -10236,8 +10140,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Remove qualification and activation node kinds. Keep implementation, integration, evidence and optional review activities distinct and accurately counted; no review node blocks testnet availability.",
@@ -10468,8 +10370,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Remove all activation/review ordering gates. Document actual cryptographic composition: RAM-LFE opening and threshold proofs require their respective constructions, while SoraCloud has its own relation; review scope follows these facts without controlling use.",
@@ -10559,8 +10459,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Delete the administrative review DAG. Review may examine work in progress; completed review claims must name the artifact examined, but code and ordinary testnet operation need only real technical inputs.",
@@ -11094,8 +10992,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Remove reviewer-contract approval from WG's construction dependencies. Build the root/predicate/witness specification with its engineering owner and actual inputs; optional external review remains nonblocking evidence.",
@@ -11384,9 +11280,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Keep executable searches literal, use one -e per alternative and an explicit allowed-match inventory for the chosen parameter change. Validate rendered cells against source and complement grep with derived-bound/digest tests; no owner-record retention branch substitutes for actual parameter validity.",
@@ -11469,8 +11362,6 @@
         "V.4",
         "V.5",
         "V.6",
-        "X.3",
-        "X.5",
         "X.6"
       ],
       "rationale": "Use the existing authenticated release-signing contract with named key holder, trusted fingerprint, verification point and rotation procedure; keep secrets runtime-only. Give diagnostic receipts explicit provenance where signed, but do not create qualification-signer authority or make receipts an activation condition.",
@@ -11594,9 +11485,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Measure target CA issuance windows, cadence, distribution and pre-signing custody early; report whether a workable end-to-end freshness interval exists. If not, engineer an appropriate issuing/revocation construction while preserving the actual freshness guarantee; do not turn feasibility evidence into an activation or audit permission gate.",
@@ -11658,12 +11546,10 @@
       "summary": "Jindo's claimed ledger use has no defined statement or effect.",
       "disposition": "carried_forward",
       "task_ids": [
-        "C.5",
         "P.10",
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -12001,9 +11887,6 @@
         "V.6",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Take worker/thread count from the actual platform record and use that configuration consistently for measurements and latency ratios; retain other worker counts only as labeled comparisons. Never infer an unmeasured configuration's performance or turn it into availability authorization.",
@@ -12239,7 +12122,6 @@
         "B.2",
         "B.3",
         "C.2",
-        "C.5",
         "C.9",
         "F.1",
         "F.4",
@@ -12250,7 +12132,6 @@
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -12410,14 +12291,12 @@
         "B.2",
         "B.3",
         "C.2",
-        "C.5",
         "C.9",
         "P.1",
         "P.10",
         "P.11",
         "P.12",
         "P.13",
-        "P.14",
         "P.15",
         "P.16",
         "P.17",
@@ -12774,9 +12653,6 @@
         "S.1",
         "X.1",
         "X.2",
-        "X.3",
-        "X.4",
-        "X.5",
         "X.6"
       ],
       "rationale": "Record the pre-signing horizon, holder/custody and withdrawal behavior per CA. Bound compromised-publisher delay by the available pre-signed horizon, not simply the age cap; retain the CA signature/freshness checks and test rotating pre-signed CRLs that omit a newly revoked certificate.",
@@ -13816,7 +13692,6 @@
       "task_ids": [
         "X.1",
         "X.6",
-        "X.5",
         "E.1"
       ],
       "rationale": "Preserve the original artifact and consumer scope through the listed current owners. Rewire only actual artifact dependencies; independent reviews and aggregate evidence do not enable runtime availability."
@@ -13840,10 +13715,9 @@
         "status": "planned"
       },
       "task_ids": [
-        "X.3",
-        "X.5"
+        "P.6"
       ],
-      "rationale": "Preserve the original artifact and consumer scope through the listed current owners. Rewire only actual artifact dependencies; independent reviews and aggregate evidence do not enable runtime availability."
+      "rationale": "No native engine exists for this protocol, so nothing in this requirement is developed. P.6 verifies the on-chain identity, records and typed refusal."
     },
     {
       "id": "X.2",
@@ -13863,9 +13737,7 @@
         "status": "planned"
       },
       "task_ids": [
-        "X.2",
-        "X.3",
-        "X.4"
+        "X.2"
       ],
       "rationale": "Preserve the original artifact and consumer scope through the listed current owners. Rewire only actual artifact dependencies; independent reviews and aggregate evidence do not enable runtime availability."
     },
@@ -13890,7 +13762,6 @@
         "developer_surface": "native_isi_and_one_call_sdk"
       },
       "task_ids": [
-        "X.5",
         "X.6",
         "S.1",
         "I.6"
@@ -14113,9 +13984,9 @@
         "developer_surface": "native_isi_and_one_call_sdk"
       },
       "task_ids": [
-        "P.14"
+        "P.6"
       ],
-      "rationale": "Preserve the original artifact and consumer scope through the listed current owners. Rewire only actual artifact dependencies; independent reviews and aggregate evidence do not enable runtime availability."
+      "rationale": "No native engine exists for this protocol, so nothing in this requirement is developed. P.6 verifies the on-chain identity, records and typed refusal."
     },
     {
       "id": "W.ZA",
@@ -14137,9 +14008,9 @@
         "developer_surface": "native_isi_and_one_call_sdk"
       },
       "task_ids": [
-        "C.5"
+        "P.6"
       ],
-      "rationale": "Preserve the original artifact and consumer scope through the listed current owners. Rewire only actual artifact dependencies; independent reviews and aggregate evidence do not enable runtime availability."
+      "rationale": "No native engine exists for this protocol, so nothing in this requirement is developed. P.6 verifies the on-chain identity, records and typed refusal."
     },
     {
       "id": "W.CV",
@@ -14370,8 +14241,6 @@
       },
       "task_ids": [
         "V.4",
-        "X.3",
-        "X.5",
         "X.6",
         "E.1"
       ],

@@ -74,7 +74,7 @@ Approved decision (2026-10-26):
 |---|---|
 | Run a local network | [`kagami localnet up`](../README.md#run-a-local-network) retains the ledger. `scripts/deploy_localnet.sh --release --smoke-transfer` creates a disposable network. |
 | Prepare Docker Compose | [`bash scripts/check_docker_compose.sh --prepare DIR IMAGE`](../README.md#run-a-local-network) generates a private project from a local image. |
-| Build and deploy Taira | [`make deploy-taira`](../docs/source/taira_release.md#deploy-taira) discovers the installation and deploys all nine programs. It preserves compatible history and generates signed genesis only on four verified vacant seats. The one exception is the [approved replacement](../docs/source/taira_release.md#replace-the-one-approved-network) of a single named network. On confirmed incompatibility it stops and leaves the validators running. Retain all four stores and the controller's `network.json`. A new genesis for any other occupied network needs the separately authorized [full-State cutover](account_id_commitment.md#92-owner-decision-and-taira), which this command cannot perform. |
+| Build and deploy Taira | [`make deploy-taira`](../docs/source/taira_release.md#deploy-taira) discovers the installation and deploys all nine programs. It preserves compatible history and generates signed genesis only on four verified vacant seats. On confirmed incompatibility it stops and leaves the validators running. Retain all four stores and the controller's `network.json`. A new genesis for an occupied network needs the separately authorized [full-State cutover](account_id_commitment.md#92-owner-decision-and-taira), which this command cannot perform. |
 | Prepare only or inspect an update | [`scripts/taira_release.py prepare`](../docs/source/taira_release.md#local-taira-release-preparation) captures the binaries. [`scripts/taira_update.py`](../docs/source/taira_release.md#updating-an-initialized-testnet) supports separate planning, staging and recovery. |
 
 ### Proposed deployment engine
@@ -164,7 +164,7 @@ Deploys never build and never run regression suites. CI produces a signed releas
   - `validator`: member of the global roster.
   - `observer`: explorer, indexer or archive node. It syncs, does not vote, and has no Inrou.
   - `lane_validator`: an owner-committee node. It runs the global protocol as an observer and signs its own lane.
-- **Profile.** A named, versioned, compiled bundle. Examples: `sora-nexus-v1` (the Taira shape), `sora-nexus-v1-qual` (differs only in genesis cadence, epoch length and snapshot interval), `iroha-dev-v1`. A profile has four parts:
+- **Profile.** A named, versioned, compiled bundle. Examples: `sora-nexus-v1` (the Taira shape), `sora-nexus-v1-qual` (differs only in genesis cadence, epoch length, snapshot interval and storage budget), `iroha-dev-v1`. A profile has four parts:
   - `static`: consensus-bound constants that do not depend on roster size;
   - `derive`: the inputs to a compiled `derive(n)`, which computes queue, byte and connection geometry, the NPoS `max_validators = n`, and lane quorums;
   - `policy`: non-consensus deployment policy such as rate limits, storage budget, Soracloud capacities, systemd limits and snapshot interval;
@@ -566,7 +566,7 @@ soracloud_runtime.production_mode = false
 
 `derive(n)` reuses the existing localnet geometry derivation, moved out of `kagami localnet.rs`. It computes `f`, the `2f + 1` commit quorum and `network.max_total_connections` (D-4), adds `fault_tolerance = f` to every baseline dataspace, and pins genesis `npos.max_validators = n`, as `localnet.rs:3759` does today. Sumeragi itself takes no roster-dependent node configuration.
 
-`sora-nexus-v1-qual` overrides only these: `epoch_length_blocks = 64`, `block_cadence_ms = 1000`, `snapshot.create_every_ms = 30000`, and a 512 MiB storage budget.
+`sora-nexus-v1-qual` overrides only these: `epoch_length_blocks = 64`, `block_cadence_ms = 1000`, `snapshot.create_every_ms = 30000`, and a 512 MiB storage budget split into 128 MiB for Kura, 64 MiB for snapshots and 320 MiB for SoraFS.
 
 **Other generated records.**
 

@@ -16,6 +16,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 import pytest
 
@@ -209,12 +211,37 @@ def test_retained_lock_contention_refuses_before_staging(native_request) -> None
     lock = os.open(directory / ".taira-native-nginx-check.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        began = time.monotonic()
         result = MODULE.remote_check(request)
         assert result["error_code"] == "check_owner_busy"
+        assert 5 <= time.monotonic() - began < 15
         assert not (directory / "native-completed").exists()
         _assert_clean(directory)
     finally:
         os.close(lock)
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_a_lock_that_becomes_free_is_taken_but_not_a_replaced_one(native_request, replaced) -> None:
+    request, directory, _ = native_request
+    path = directory / ".taira-native-nginx-check.lock"
+    lock = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def release():
+        if replaced:
+            path.unlink()
+            path.touch(0o600)
+        os.close(lock)
+    timer = threading.Timer(1, release)
+    timer.start()
+    try:
+        result = MODULE.remote_check(request)
+    finally:
+        timer.join()
+    assert (directory / "native-completed").exists() is not replaced
+    assert result.get("error_code") == ("check_lock_identity_changed" if replaced else None)
+    _assert_clean(directory)
 
 
 def test_changed_owner_digest_or_symlink_main_refuses_before_native_check(native_request) -> None:
@@ -387,7 +414,7 @@ def ovh_deployment(monkeypatch, root):
     pins = [dict(path=str(hosts), sha256=hashlib.sha256(hosts.read_bytes()).hexdigest())]
     def route(user):
         return dict(argv=[*argv, f"/usr/bin/sudo -n -H -u {user} -- /usr/bin/python3 -I -"], pins=pins)
-    return dict(schema="taira.runtime-deployment.v1", provider="ovh", public_origin="https://taira.sora.org",
+    return dict(schema="taira.runtime-deployment.v1", provider="ovh", public_origin="https://taira.sora.org:9445",
                 guest_ssh=route("root"), edge_ssh=route("taira-edge"))
 
 
@@ -396,7 +423,7 @@ def test_only_observed_ovh_edge_account_can_publish(tmp_path, monkeypatch):
     import taira_retry as retry
 
     assert MODULE.edge_route(deployment, retry) == deployment["edge_ssh"]["argv"]
-    for change in (dict(backing_ssh={}), dict(provider="macstadium-dublin"), dict(public_origin="https://example.org"),
+    for change in (dict(backing_ssh={}), dict(provider="macstadium-dublin"), dict(public_origin="https://example.org"), dict(public_origin="https://taira.sora.org"),
                    dict(edge_ssh={"argv": ["macstadium-dublin"]})):
         with pytest.raises(MODULE.CheckError):
             MODULE.edge_route(dict(deployment, **change), retry)

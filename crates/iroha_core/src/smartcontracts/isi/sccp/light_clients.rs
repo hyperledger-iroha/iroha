@@ -23,7 +23,7 @@ use super::{
     admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1},
     store,
 };
-use crate::runtime::catalog::sccp as verifier;
+use crate::runtime::catalog::{SccpRouteInventory, sccp as verifier};
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
 use iroha_data_model::{
     account::AccountId,
@@ -41,9 +41,9 @@ use iroha_data_model::{
         },
         inbound::SccpSourceProofBytesV1,
         light_client::{
-            SccpLcCheckpointOriginV1, SccpLcCheckpointV1, SccpLcFreezeReasonV1,
-            SccpLcParliamentFreezeV1, SccpLcProfileActivationV1, SccpLightClientV1,
-            sccp_lc_genesis_profile_version_v1,
+            SCCP_LC_GENESIS_PROFILE_VERSION_V1, SccpLcCheckpointOriginV1, SccpLcCheckpointV1,
+            SccpLcFreezeReasonV1, SccpLcParliamentFreezeV1, SccpLcProfileActivationV1,
+            SccpLightClientV1,
         },
     },
 };
@@ -51,10 +51,10 @@ use iroha_sccp::light_client::{
     self as lc,
     prepared::{PreparedLcFrameV1, SccpAdmittedProofV1, SccpLcAttemptErrorV1},
     profile::{
-        SCCP_LC_PROFILE_NETWORKS_V1, SccpChainProfilesV1, SccpLcActiveProfilesV1,
-        SccpLcProfileCatalogV1, SccpLcProfileRefV1, SccpLcProfileUnavailableV1,
+        SCCP_LC_BASELINE_NETWORKS_V1, SCCP_LC_PROFILE_NETWORKS_V1, SccpChainProfilesV1,
+        SccpLcActiveProfilesV1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
+        SccpLcProfileUnavailableV1,
     },
-    solana::SccpLcAttestingV1,
     state::admitted::{SccpLcAdmittedDeltaV1, SccpLcDeltaReadV1},
     state::{SccpLcConsensusSetRefV1, SccpLcPurgeV1, SccpLcStateView, state_hash},
 };
@@ -76,80 +76,6 @@ impl<W: WorldReadOnly + ?Sized> SccpLcStateView for WorldLightClientView<'_, W> 
     fn checkpoint(&self, network: SccpNetworkV1, source_height: u64) -> Option<SccpLcCheckpointV1> {
         store::light_client_checkpoints::get(self.0, &(network, source_height)).copied()
     }
-    /// Only a check of source signatures names the committee: see [`AttestedLightClientView`].
-    fn attesting(&self) -> Option<SccpLcAttestingV1<'_>> {
-        None
-    }
-}
-
-/// The same state with the committee whose signatures count for a network with attested events
-/// (§4.13.6): the current one of this network.
-pub struct AttestedLightClientView<'world, W: WorldReadOnly + ?Sized> {
-    state: WorldLightClientView<'world, W>,
-    network_id: [u8; 32],
-    instance: [u8; 32],
-}
-
-impl<'world, W: WorldReadOnly + ?Sized> AttestedLightClientView<'world, W> {
-    /// Read `world` as the network `network_id`, whose consensus instance is `instance`.
-    pub fn new(world: &'world W, network_id: [u8; 32], instance: [u8; 32]) -> Self {
-        Self {
-            state: WorldLightClientView(world),
-            network_id,
-            instance,
-        }
-    }
-}
-
-impl<W: WorldReadOnly + ?Sized> SccpLcStateView for AttestedLightClientView<'_, W> {
-    fn light_client(&self, network: SccpNetworkV1) -> Option<SccpLightClientV1> {
-        self.state.light_client(network)
-    }
-    fn consensus_set(
-        &self,
-        network: SccpNetworkV1,
-        set_id: u64,
-    ) -> Option<SccpLcConsensusSetRefV1<'_>> {
-        self.state.consensus_set(network, set_id)
-    }
-    fn checkpoint(&self, network: SccpNetworkV1, source_height: u64) -> Option<SccpLcCheckpointV1> {
-        self.state.checkpoint(network, source_height)
-    }
-    fn attesting(&self) -> Option<SccpLcAttestingV1<'_>> {
-        let world = self.state.0;
-        let current =
-            store::committee_generations::get(world, store::committee_current::get(world))?;
-        Some(SccpLcAttestingV1 {
-            network_id: self.network_id,
-            instance: self.instance,
-            committee: iroha_sccp::solana::attestation::SolanaCommitteeV1 {
-                generation: current.generation,
-                keys: &current.keys,
-            },
-        })
-    }
-}
-
-/// Return the id of the global consensus instance of the network `network_id`, which every
-/// attestation names.
-pub(super) fn consensus_instance(network_id: &[u8; 32], chain_id: &str) -> [u8; 32] {
-    iroha_sumeragi::preimage::instance_id(
-        &crate::sumeragi::crypto::BlsCrypto::new(),
-        &iroha_sumeragi::types::Hash32(*network_id),
-        chain_id.as_bytes(),
-        iroha_sumeragi::preimage::InstanceKind::Global,
-        0,
-    )
-    .0
-}
-
-/// The executing state with the committee that attests now.
-fn attested<'state>(
-    state: &'state StateTransaction<'_, '_>,
-) -> AttestedLightClientView<'state, impl WorldReadOnly> {
-    let network_id = *state.network_id().as_bytes();
-    let instance = consensus_instance(&network_id, state.chain_id().as_str());
-    AttestedLightClientView::new(&*state.world, network_id, instance)
 }
 
 fn refuse(reason: impl core::fmt::Display) -> Error {
@@ -321,9 +247,8 @@ pub fn active_profiles_at(
     active
 }
 
-/// Return the newest recorded profile version of `network` whatever its activation height, or the
-/// one from genesis when the Parliament never activated one: the bound a new activation must
-/// exceed.
+/// Return the newest recorded profile version of `network` whatever its activation height, or 1
+/// when the Parliament never activated one: the bound a new activation must exceed.
 #[must_use]
 pub fn newest_profile_version(
     world: &(impl WorldReadOnly + ?Sized),
@@ -331,10 +256,9 @@ pub fn newest_profile_version(
 ) -> u32 {
     store::light_client_profiles::range(world, (network, 0)..=(network, u32::MAX))
         .next_back()
-        .map_or_else(
-            || sccp_lc_genesis_profile_version_v1(network),
-            |((_, version), _)| *version,
-        )
+        .map_or(SCCP_LC_GENESIS_PROFILE_VERSION_V1, |((_, version), _)| {
+            *version
+        })
 }
 
 /// A profile is enacted a block before the new verifier can authenticate State.
@@ -362,9 +286,47 @@ pub(super) fn progress_revision(
     (revision != 0).then_some(revision)
 }
 
+/// Whether the runtime selection lacks the verifier that `profile` of `network` needs.
+fn verifier_missing(
+    world: &(impl WorldReadOnly + ?Sized),
+    network: SccpNetworkV1,
+    profile: SccpLcProfileRefV1,
+) -> bool {
+    verifier::requires_selection(network, profile.version)
+        && !verifier::selected(world.runtime_selection(), network, profile)
+}
+
+/// Refuse the first light client of a chain whose verifier this network never selected. A chain
+/// that a later release adds is compiled everywhere, but only a network whose genesis or
+/// governed runtime change names its verifier can run it. An activated version without its verifier
+/// is another matter: [`executing_profiles`] defers the block.
+fn require_verifier(
+    state_transaction: &StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+) -> Result<(), Error> {
+    let active = active_profiles_at(
+        &*state_transaction.world,
+        state_transaction.block_height(),
+        &SccpLcProfileCatalogV1::compiled(),
+    );
+    match active.get(network) {
+        Some(profile)
+            if profile.version == SCCP_LC_GENESIS_PROFILE_VERSION_V1
+                && verifier_missing(&*state_transaction.world, network, profile) =>
+        {
+            Err(refuse(SccpLcProfileUnavailableV1::NotSelected {
+                network,
+                version: profile.version,
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Check the exact policy and the associated selected runtime implementation together.
-/// The genesis profiles are part of the foundation. No post-genesis entry can authorize
-/// verification solely by appearing in the SCCP profile table.
+/// The genesis profiles of the baseline chains are part of the foundation. No post-genesis
+/// entry can authorize verification solely by appearing in the SCCP profile table. Version one
+/// of a later chain executes only where a light client of that chain exists.
 fn resolve_profiles(
     world: &(impl WorldReadOnly + ?Sized),
     height: u64,
@@ -374,8 +336,9 @@ fn resolve_profiles(
     let compiled = catalog.resolve(&active)?;
     for network in SCCP_LC_PROFILE_NETWORKS_V1 {
         if let Some(profile) = active.get(network)
-            && profile.version > sccp_lc_genesis_profile_version_v1(network)
-            && !verifier::selected(world.runtime_selection(), network, profile)
+            && verifier_missing(world, network, profile)
+            && (profile.version > SCCP_LC_GENESIS_PROFILE_VERSION_V1
+                || store::light_clients::contains(world, &network))
         {
             return Err(SccpLcProfileUnavailableV1::NotSelected {
                 network,
@@ -515,6 +478,79 @@ pub(super) fn usable_in_transaction(
     }
 }
 
+/// The profile version under which a testnets foundation starts `network`.
+///
+/// Every replay of a signed genesis reads these constants, so a release that appends a version
+/// leaves them as they are.
+const fn founding_version(network: SccpNetworkV1) -> u32 {
+    match network {
+        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::TonTestnet => 2,
+        SccpNetworkV1::BscMainnet
+        | SccpNetworkV1::TonMainnet
+        | SccpNetworkV1::SolanaTestnet
+        | SccpNetworkV1::EthereumSepolia
+        | SccpNetworkV1::SoraTaira
+        | SccpNetworkV1::TonTestnetKusd => SCCP_LC_GENESIS_PROFILE_VERSION_V1,
+    }
+}
+
+/// Start every source chain of a testnets foundation under its [`founding_version`]
+/// (§4.13.2, §4.14.8), from the block after genesis on.
+///
+/// Later versions that the signed genesis selects sleep: they prove nothing until an
+/// `ActivateLightClientProfile` names them. A smaller foundation starts under version 1, as the
+/// running networks that signed one did, and its Parliament activates the others.
+///
+/// # Errors
+///
+/// Fails when this release cannot compile its foundations.
+pub(super) fn activate_founding_profiles(
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Result<(), Error> {
+    if super::escrow::founding_inventory(state_transaction)? != SccpRouteInventory::Testnets {
+        return Ok(());
+    }
+    record_founding_versions(state_transaction, &SccpLcProfileCatalogV1::compiled())
+}
+
+/// Write the row of every [`founding_version`] above the first that the signed genesis selects,
+/// with the hashes of the release that compiles `catalog`.
+pub(super) fn record_founding_versions(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    catalog: &SccpLcProfileCatalogV1<'_>,
+) -> Result<(), Error> {
+    let activation_height = state_transaction
+        .block_height()
+        .checked_add(1)
+        .ok_or_else(|| refuse("the activation height overflows"))?;
+    for network in SCCP_LC_PROFILE_NETWORKS_V1 {
+        let version = founding_version(network);
+        if version == SCCP_LC_GENESIS_PROFILE_VERSION_V1 {
+            continue;
+        }
+        let Some(profile_hash) = catalog.profile_hash(network, version) else {
+            continue;
+        };
+        let profile = SccpLcProfileRefV1 {
+            version,
+            profile_hash,
+        };
+        let selection = state_transaction.world.runtime_selection();
+        if verifier::selected(selection, network, profile) {
+            store::light_client_profiles::insert(
+                state_transaction,
+                (network, profile.version),
+                SccpLcProfileActivationV1 {
+                    profile_hash: profile.profile_hash,
+                    activation_height,
+                    proposal_id: [0; 32],
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply an enacted `ActivateLightClientProfile` (§4.13.2, §4.14.3): record `version` of
 /// `network` as active from the next block, with the profile hash the Parliament voted on.
 ///
@@ -566,11 +602,6 @@ fn activate_profile_in(
         .block_height()
         .checked_add(1)
         .ok_or_else(|| refuse("the activation height overflows"))?;
-    // Neither genesis nor the founding recipe knows a network with attested events. Its first
-    // version opens the route.
-    if network.is_attested() && newest == 0 {
-        super::escrow::open_attested_route(state_transaction, network)?;
-    }
     store::light_client_profiles::insert(
         state_transaction,
         (network, action.version),
@@ -701,6 +732,7 @@ pub fn initialize(
     proposal_id: [u8; 32],
 ) -> Result<(), Error> {
     let network = action.network;
+    require_verifier(state_transaction, network)?;
     let now_ms = state_transaction.block_unix_timestamp_ms();
     let profiles = executing_profiles(state_transaction)?;
     let prepared = prepare_bootstrap(state_transaction, action)?;
@@ -929,7 +961,7 @@ pub fn execute_advance(
     let delta = prepared
         .verify_advance(
             &profiles,
-            &attested(state_transaction),
+            &WorldLightClientView(&*state_transaction.world),
             network,
             state_transaction.block_unix_timestamp_ms(),
         )
@@ -1016,7 +1048,7 @@ pub fn verify_source_proof(
     let verified = prepared
         .verify_proof(
             &profiles,
-            &attested(state_transaction),
+            &WorldLightClientView(&*state_transaction.world),
             route,
             state_transaction.block_unix_timestamp_ms(),
         )
@@ -1045,8 +1077,10 @@ pub fn keeper_advance_eligible(instruction: &AdvanceSccpLightClientV1) -> bool {
 /// admission keys (one pending exempt advance per authority and network, §4.13.4).
 ///
 /// An eligible advance must verify and move the head against committed state, verified under
-/// the light-client profiles active at `next_block_height`. One whose own contents are no
-/// newer than the head could not pass, so it is refused before any signature check.
+/// the light-client profiles active at `next_block_height`, at `carrier_time_ms`: the earliest
+/// Taira time of a block that can carry it ([`super::admission::carrier_time_ms`]) One whose own
+/// contents are no newer than the head could not pass, so it is refused before any signature
+/// check.
 ///
 /// # Errors
 ///
@@ -1061,6 +1095,7 @@ pub fn preverify_keeper_advance(
     world: &(impl WorldReadOnly + ?Sized),
     view: &(impl super::admission::SccpAdmissionView + ?Sized),
     next_block_height: u64,
+    carrier_time_ms: u64,
     instruction: &AdvanceSccpLightClientV1,
     authority: &AccountId,
 ) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
@@ -1068,6 +1103,7 @@ pub fn preverify_keeper_advance(
         world,
         view,
         next_block_height,
+        carrier_time_ms,
         instruction,
         authority,
         &mut super::admission::Unlimited,
@@ -1083,6 +1119,7 @@ pub(crate) fn preverify_keeper_advance_from(
     world: &(impl WorldReadOnly + ?Sized),
     view: &(impl super::admission::SccpAdmissionView + ?Sized),
     next_block_height: u64,
+    carrier_time_ms: u64,
     instruction: &AdvanceSccpLightClientV1,
     authority: &AccountId,
     ingress: &mut dyn super::admission::LightClientIngress,
@@ -1121,9 +1158,9 @@ pub(crate) fn preverify_keeper_advance_from(
     let delta = prepared
         .verify_advance(
             &profiles,
-            &view.attested_light_clients(world),
+            &WorldLightClientView(world),
             network,
-            view.committed_time_ms(),
+            carrier_time_ms,
         )
         .map_err(|error| super::admission::verification_refused(error, ingress))?;
     if iroha_sccp::light_client::state::admitted::SccpLcDeltaReadV1::head(&delta).is_none() {
@@ -1140,7 +1177,28 @@ fn keeper_advance_keys(authority: &AccountId, network: SccpNetworkV1) -> SccpAdm
         .with_exclusive(&(norito::core::PayloadRef(authority), network))
 }
 
-/// Visit at most `budget` authenticated sets and checkpoints across the source chains.
+/// The visits of `budget` that one table of `network` gets at `height`.
+///
+/// The eight tables of the baseline chains divide the budget, and its remainder rotates with
+/// the height. What a block prunes is part of its result, so this schedule never changes. A
+/// chain that a later release adds gets the same share on top, which costs nothing on a network
+/// without its light client.
+fn prune_share(network: SccpNetworkV1, checkpoints: bool, height: u64, budget: usize) -> usize {
+    const STREAMS: usize = 2 * SCCP_LC_BASELINE_NETWORKS_V1.len();
+    let Some(index) = SCCP_LC_BASELINE_NETWORKS_V1
+        .iter()
+        .position(|baseline| *baseline == network)
+    else {
+        return budget / STREAMS;
+    };
+    let start = (height % STREAMS as u64) as usize;
+    let slot = 2 * index + usize::from(checkpoints);
+    let offset = (slot + STREAMS - start) % STREAMS;
+    budget / STREAMS + usize::from(offset < budget % STREAMS)
+}
+
+/// Visit at most `budget` authenticated sets and checkpoints across the baseline source chains,
+/// and at most a quarter of it for each later chain (`prune_share`).
 /// Each table gets an independent share, including when another contains only permanent rows.
 /// Descending scans resume *below* the previous key even if that row was removed. New higher
 /// heights cannot keep moving the end of the current pass away. The next pass starts at the
@@ -1149,26 +1207,14 @@ fn keeper_advance_keys(authority: &AccountId, network: SccpNetworkV1) -> SccpAdm
 /// Returns the number of deletions. The caller must propagate local State admission errors.
 pub fn prune(stx: &mut StateTransaction<'_, '_>, budget: usize) -> usize {
     use iroha_sccp::light_client::state::checkpoint_prune_due;
-    // A network with attested events, which this order lists last, counts once its client is
-    // installed. Until then every network prunes exactly as before it was added.
-    let streams = 2 * SCCP_LC_PROFILE_NETWORKS_V1
-        .into_iter()
-        .filter(|network| {
-            !network.is_attested() || store::light_clients::contains(&*stx.world, network)
-        })
-        .count();
     let now_ms = stx.block_unix_timestamp_ms();
-    let start = (stx.block_height() % streams as u64) as usize;
+    let height = stx.block_height();
     let mut deleted = 0;
-    for (index, network) in SCCP_LC_PROFILE_NETWORKS_V1.into_iter().enumerate() {
+    for network in SCCP_LC_PROFILE_NETWORKS_V1 {
         let Some(client) = store::light_clients::get(&*stx.world, &network).copied() else {
             continue;
         };
-        let share = |checkpoints: bool| {
-            let slot = 2 * index + usize::from(checkpoints);
-            let offset = (slot + streams - start) % streams;
-            budget / streams + usize::from(offset < budget % streams)
-        };
+        let share = |checkpoints: bool| prune_share(network, checkpoints, height, budget);
         if client.is_frozen() {
             // An ordinary freeze retains all evidence. Only an authorized replacement may
             // spend the network's visits on destructive cleanup, one row per visit.
@@ -1265,9 +1311,6 @@ mod tests {
         SampleInstructions, authority, blank_state, header,
     };
 
-    /// Tables that [`prune`] visits while no network with attested events has a client.
-    const PRUNE_STREAMS: usize = 8;
-
     #[test]
     fn ordinary_advance_original_pool_refusal_is_a_sticky_execution_deferral() {
         let state = blank_state();
@@ -1359,6 +1402,7 @@ mod tests {
             &view,
             &state.view(),
             1,
+            0,
             &SampleInstructions::advance(),
             &authority(1),
         )
@@ -1430,65 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn every_compiled_light_client_has_eligible_keeper_advances() {
-        use iroha_sccp::{
-            light_client::{
-                bsc::BscLcAdvanceV1, ethereum::EthereumLcAdvanceV1, proof::SccpLcAdvanceV1,
-                ton::TonLcAdvanceV1,
-            },
-            solana::{attestation::SolanaAttestationV1, proof::SolanaLcAdvanceV1},
-        };
-        for profile in crate::smartcontracts::isi::sccp::read::compiled_profiles() {
-            let advance = match profile.network {
-                SccpNetworkV1::EthereumMainnet => SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 {
-                    updates: Vec::new(),
-                }),
-                SccpNetworkV1::BscMainnet => {
-                    SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 { steps: Vec::new() })
-                }
-                SccpNetworkV1::TonMainnet => {
-                    SccpLcAdvanceV1::Ton(TonLcAdvanceV1 { hops: Vec::new() })
-                }
-                SccpNetworkV1::TonTestnet => {
-                    SccpLcAdvanceV1::TonTestnet(TonLcAdvanceV1 { hops: Vec::new() })
-                }
-                SccpNetworkV1::SolanaMainnet => SccpLcAdvanceV1::Solana(SolanaLcAdvanceV1 {
-                    seconds: 600,
-                    attestation: SolanaAttestationV1 {
-                        generation: 3,
-                        signers: 7,
-                        signature: [9; 96],
-                    },
-                }),
-                other => panic!("{other:?} has a compiled light client but no advance here"),
-            };
-            let instruction = AdvanceSccpLightClientV1 {
-                network: profile.network,
-                expected_state_hash: None,
-                advance: advance.to_bytes().expect("bounded advance"),
-            };
-            assert!(
-                keeper_advance_eligible(&instruction),
-                "{:?}",
-                profile.network
-            );
-        }
-    }
-
-    #[test]
     fn eligible_keeper_advances_are_preverified_whatever_their_authority() {
-        struct NoProofWork;
-        impl crate::smartcontracts::isi::sccp::admission::LightClientIngress for NoProofWork {
-            fn claim(&mut self, _: &SccpAdmissionKeysV1) -> Result<(), SccpAdmissionRejectV1> {
-                Ok(())
-            }
-            fn verify(&mut self, _: &lc::SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1> {
-                unreachable!("a cheap refusal takes no proof allowance")
-            }
-            fn unused(&mut self) {
-                unreachable!("no proof work was charged")
-            }
-        }
         // An unregistered authority's eligible advance is pre-verified like a registered one's:
         // a stale guard, and an advance that proves nothing, are rejected at admission.
         let state = blank_state();
@@ -1501,25 +1487,12 @@ mod tests {
         for unregistered in [authority(7), authority(8)] {
             let mut stale_advance = advance.clone();
             stale_advance.expected_state_hash = Some([0xee; 32]);
-            let reject = preverify_keeper_advance_from(
-                &*stx.world,
-                &stx,
-                3,
-                &stale_advance,
-                &unregistered,
-                &mut NoProofWork,
-            )
-            .expect_err("stale guard");
+            let reject =
+                preverify_keeper_advance(&*stx.world, &stx, 3, 0, &stale_advance, &unregistered)
+                    .expect_err("stale guard");
             assert!(reject.reason.contains("stale"), "{reject}");
-            preverify_keeper_advance_from(
-                &*stx.world,
-                &stx,
-                3,
-                &advance,
-                &unregistered,
-                &mut NoProofWork,
-            )
-            .expect_err("an advance that proves nothing is rejected at admission");
+            preverify_keeper_advance(&*stx.world, &stx, 3, 0, &advance, &unregistered)
+                .expect_err("an advance that proves nothing is rejected at admission");
         }
     }
 
@@ -1703,7 +1676,7 @@ mod tests {
         let network = SccpNetworkV1::EthereumMainnet;
         let checkpoint_key = store::prune_cursor_key(network, true);
         let set_key = store::prune_cursor_key(network, false);
-        let budget = PRUNE_STREAMS;
+        let budget = SCCP_LC_BASELINE_NETWORKS_V1.len() * 2;
         {
             let mut stx = block.transaction();
             let mut client = installed(100);
@@ -1769,13 +1742,111 @@ mod tests {
         assert_eq!(store::light_client_sets::len(&*stx.world), 2);
     }
 
+    /// The shares of a network founded before the later chains. A replay has to repeat them.
+    #[test]
+    fn a_later_chain_leaves_the_pruning_shares_of_the_baseline_unchanged() {
+        for height in 0..16_u64 {
+            for budget in [0, 1, 7, 8, 13, 1_024] {
+                let mut total = 0;
+                for (index, network) in SCCP_LC_BASELINE_NETWORKS_V1.into_iter().enumerate() {
+                    for checkpoints in [false, true] {
+                        let slot = 2 * index + usize::from(checkpoints);
+                        let turn = (slot + 8 - (height % 8) as usize) % 8;
+                        let share = prune_share(network, checkpoints, height, budget);
+                        assert_eq!(share, budget / 8 + usize::from(turn < budget % 8));
+                        total += share;
+                    }
+                }
+                assert_eq!(total, budget);
+                for checkpoints in [false, true] {
+                    for later in [SccpNetworkV1::SolanaTestnet, SccpNetworkV1::EthereumSepolia] {
+                        assert_eq!(prune_share(later, checkpoints, height, budget), budget / 8);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every later chain is compiled into this release, but its verifier is an addition.
+    #[test]
+    fn a_later_chain_needs_its_selected_verifier_from_version_one() {
+        for network in [SccpNetworkV1::SolanaTestnet, SccpNetworkV1::EthereumSepolia] {
+            check_selected_verifier(network);
+        }
+    }
+
+    fn check_selected_verifier(network: SccpNetworkV1) {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let profile = SccpLcProfileCatalogV1::compiled()
+            .genesis()
+            .get(network)
+            .expect("compiled profile");
+        let catalog = SccpLcProfileCatalogV1::compiled();
+        for baseline in SCCP_LC_BASELINE_NETWORKS_V1 {
+            assert!(require_verifier(&stx, baseline).is_ok());
+        }
+        let error = require_verifier(&stx, network).expect_err("no selected verifier");
+        assert!(
+            error.to_string().contains("runtime selection lacks"),
+            "{error}"
+        );
+        // Without a light client, the missing verifier concerns nobody.
+        assert!(resolve_profiles(&*stx.world, 2, &catalog).is_ok());
+        let before = stx.world.runtime_selection().clone();
+        assert!(verifier::retains_profiles(&*stx.world, &before));
+
+        let mut client = installed(100);
+        client.params.network = network;
+        store::light_clients::insert(&mut stx, network, client).unwrap();
+        assert_eq!(
+            resolve_profiles(&*stx.world, 2, &catalog),
+            Err(SccpLcProfileUnavailableV1::NotSelected {
+                network,
+                version: 1
+            })
+        );
+        select_verifier(
+            &mut stx,
+            &SccpActivateLightClientProfileActionV1 {
+                network,
+                version: profile.version,
+                profile_hash: profile.profile_hash,
+            },
+        );
+        assert!(require_verifier(&stx, network).is_ok());
+        assert!(resolve_profiles(&*stx.world, 2, &catalog).is_ok());
+        // No runtime change may take the verifier of a live client away.
+        assert!(verifier::retains_profiles(
+            &*stx.world,
+            stx.world.runtime_selection()
+        ));
+        assert!(!verifier::retains_profiles(&*stx.world, &before));
+
+        // An activated version without its verifier is left to the deferral of the block.
+        for network in [network, SccpNetworkV1::EthereumMainnet] {
+            store::light_client_profiles::insert(
+                &mut stx,
+                (network, 2),
+                SccpLcProfileActivationV1 {
+                    profile_hash: [9; 32],
+                    activation_height: 2,
+                    proposal_id: [4; 32],
+                },
+            )
+            .unwrap();
+            assert!(require_verifier(&stx, network).is_ok());
+        }
+    }
+
     #[test]
     fn growing_tips_cannot_starve_expired_checkpoints_on_any_source() {
         let state = blank_state();
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         let networks = [SccpNetworkV1::EthereumMainnet, SccpNetworkV1::BscMainnet];
-        let budget = PRUNE_STREAMS;
+        let budget = SCCP_LC_BASELINE_NETWORKS_V1.len() * 2;
         for network in networks {
             let mut client = installed(100);
             client.params.network = network;
@@ -2248,15 +2319,15 @@ mod tests {
 
     use iroha_sccp::light_client::profile::{
         BSC_MAINNET_VERSIONS, ETHEREUM_MAINNET, ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH,
-        EthereumChainProfileV1, GENESIS_PROFILES, TON_MAINNET_VERSIONS,
+        ETHEREUM_MAINNET_V2, EthereumChainProfileV1, GENESIS_PROFILES, TON_MAINNET_VERSIONS,
     };
 
-    /// Ethereum versions of a later release: version 1 plus versions 2 and 3, each extending
-    /// `supported_until`.
+    /// Ethereum versions of a later release: the two that this release compiles, and version 3,
+    /// which extends `supported_until`.
     const LATER_ETHEREUM: [EthereumChainProfileV1; 3] = [
         ETHEREUM_MAINNET,
-        ETHEREUM_MAINNET.with_supported_until_epoch(ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH + 1),
-        ETHEREUM_MAINNET.with_supported_until_epoch(ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH + 2),
+        ETHEREUM_MAINNET_V2,
+        ETHEREUM_MAINNET_V2.with_supported_until_epoch(ETHEREUM_MAINNET_SUPPORTED_UNTIL_EPOCH + 1),
     ];
 
     /// A release that compiles the first `count` of [`LATER_ETHEREUM`].
@@ -2266,7 +2337,8 @@ mod tests {
             bsc: BSC_MAINNET_VERSIONS,
             ton: TON_MAINNET_VERSIONS,
             ton_testnet: iroha_sccp::light_client::profile::TON_TESTNET_VERSIONS,
-            solana: iroha_sccp::light_client::solana::SOLANA_MAINNET_VERSIONS,
+            solana_testnet: iroha_sccp::light_client::profile::SOLANA_TESTNET_VERSIONS,
+            ethereum_sepolia: iroha_sccp::light_client::profile::ETHEREUM_SEPOLIA_VERSIONS,
         }
     }
 
@@ -2283,19 +2355,14 @@ mod tests {
         stx: &mut StateTransaction<'_, '_>,
         action: &SccpActivateLightClientProfileActionV1,
     ) {
-        let descriptor = verifier::descriptor(
-            stx.world.runtime_selection().services_profile,
+        crate::smartcontracts::isi::sccp::test_support::select_verifier(
+            stx,
             action.network,
             SccpLcProfileRefV1 {
                 version: action.version,
                 profile_hash: action.profile_hash,
             },
         );
-        let id = descriptor.id().unwrap();
-        stx.world.runtime_definitions.insert(id, descriptor);
-        let active = &mut stx.world.runtime_selection.get_mut().active;
-        active.push(id);
-        active.sort_unstable();
     }
 
     fn deferred(stx: &StateTransaction<'_, '_>) -> bool {
@@ -2385,52 +2452,14 @@ mod tests {
     }
 
     #[test]
-    fn the_first_solana_version_opens_its_route() {
-        let state = blank_state();
-        let mut block = state.block(header(5));
-        let mut stx = block.transaction();
-        let network = SccpNetworkV1::SolanaMainnet;
-        let release = SccpLcProfileCatalogV1::compiled();
-        let first = SccpActivateLightClientProfileActionV1 {
-            network,
-            version: 1,
-            profile_hash: release.profile_hash(network, 1).expect("compiled"),
-        };
-        assert_eq!(newest_profile_version(&*stx.world, network), 0);
-        activate_profile_in(&mut stx, &first, [4; 32], &release).expect_err("not selected");
-        assert!(!store::routes::contains(&*stx.world, &network));
-        select_verifier(&mut stx, &first);
-        activate_profile_in(&mut stx, &first, [4; 32], &release).expect("version 1");
-        let route = store::routes::get(&*stx.world, &network).expect("a route");
-        assert!(route.revisions.is_empty());
-        assert!(stx.world.account(&route.escrow).is_ok());
-        let active = |height| active_profiles_at(&*stx.world, height, &release).get(network);
-        assert_eq!(active(5), None);
-        assert_eq!(active(6).map(|profile| profile.version), Some(1));
-        // Every other block commits to exactly what it did before the network was added.
-        let genesis_hash = crate::state::sccp_genesis_policy_hash_v1();
-        assert_eq!(
-            crate::state::sccp_policy_hash_v1(&*stx.world, 5),
-            genesis_hash
-        );
-        assert_ne!(
-            crate::state::sccp_policy_hash_v1(&*stx.world, 6),
-            genesis_hash
-        );
-        let error = activate_profile_in(&mut stx, &first, [5; 32], &release)
-            .expect_err("not above the newest version");
-        assert!(error.to_string().contains("does not exceed"), "{error}");
-    }
-
-    #[test]
     fn verification_switches_profiles_at_the_activation_height() {
         let state = blank_state();
         let network = SccpNetworkV1::EthereumMainnet;
-        let later = release_with(2);
+        let later = release_with(3);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
-        select_verifier(&mut stx, &activation(2));
-        activate_profile_in(&mut stx, &activation(2), [4; 32], &later).expect("version 2");
+        select_verifier(&mut stx, &activation(3));
+        activate_profile_in(&mut stx, &activation(3), [4; 32], &later).expect("version 3");
         let genesis_hash = crate::state::sccp_genesis_policy_hash_v1();
         let world = &*stx.world;
         // Before the activation height the new release resolves exactly what the old one does,
@@ -2448,19 +2477,19 @@ mod tests {
         assert_eq!(old_rules, GENESIS_PROFILES);
         assert_eq!(new_rules, old_rules);
         assert_eq!(crate::state::sccp_policy_hash_v1(world, 5), genesis_hash);
-        // From the activation height the new release verifies under version 2 and the digest
+        // From the activation height the new release verifies under version 3 and the digest
         // commits to it; the old release cannot resolve it and fails closed.
         let switched = later
             .resolve(&active_profiles_at(world, 6, &later))
-            .expect("version 2");
-        assert_eq!(switched.ethereum, LATER_ETHEREUM[1]);
+            .expect("version 3");
+        assert_eq!(switched.ethereum, LATER_ETHEREUM[2]);
         assert_ne!(switched, GENESIS_PROFILES);
         assert_ne!(crate::state::sccp_policy_hash_v1(world, 6), genesis_hash);
         assert_eq!(
             ensure_profiles_compiled(world, 6),
             Err(SccpLcProfileUnavailableV1::NotCompiled {
                 network,
-                version: 2
+                version: 3
             })
         );
         assert_eq!(ensure_profiles_compiled(world, 5), Ok(()));
@@ -2490,13 +2519,13 @@ mod tests {
         let state = blank_state();
         let network = SccpNetworkV1::EthereumMainnet;
         let mut block = state.block(header(6));
-        // Version 2, recorded by a release that compiles it, active from this block.
+        // Version 3, recorded by a release that compiles it, active from this block.
         let record = |stx: &mut StateTransaction<'_, '_>| {
             store::light_client_profiles::insert(
                 stx,
-                (network, 2),
+                (network, 3),
                 SccpLcProfileActivationV1 {
-                    profile_hash: LATER_ETHEREUM[1].profile_hash(),
+                    profile_hash: LATER_ETHEREUM[2].profile_hash(),
                     activation_height: 6,
                     proposal_id: [4; 32],
                 },
@@ -2507,21 +2536,21 @@ mod tests {
             let mut stx = block.transaction();
             record(&mut stx);
             assert_eq!(
-                resolve_profiles(&*stx.world, 6, &release_with(2)),
+                resolve_profiles(&*stx.world, 6, &release_with(3)),
                 Err(SccpLcProfileUnavailableV1::NotSelected {
                     network,
-                    version: 2
+                    version: 3
                 })
             );
-            select_verifier(&mut stx, &activation(2));
-            let profiles = executing_profiles_in(&mut stx, &release_with(2)).expect("compiled");
-            assert_eq!(profiles.ethereum, LATER_ETHEREUM[1]);
+            select_verifier(&mut stx, &activation(3));
+            let profiles = executing_profiles_in(&mut stx, &release_with(3)).expect("compiled");
+            assert_eq!(profiles.ethereum, LATER_ETHEREUM[2]);
             assert!(!deferred(&stx));
         }
         {
             let mut stx = block.transaction();
             record(&mut stx);
-            let error = executing_profiles(&mut stx).expect_err("this release lacks version 2");
+            let error = executing_profiles(&mut stx).expect_err("this release lacks version 3");
             assert!(error.to_string().contains("not applied"), "{error}");
             assert!(deferred(&stx));
         }

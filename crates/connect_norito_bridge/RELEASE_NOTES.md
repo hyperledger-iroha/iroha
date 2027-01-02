@@ -55,6 +55,10 @@ The exact-12 privacy KAT ABI is compiled through the narrow
 do not enable the data model's general `test-fixtures` feature, random-key
 feature edge, or block-tampering helpers.
 
+The X.509 ownership-signing preparation export, its JNI adapter and the four direct
+X.509 transaction-owner exports are removed; the codecs for the on-chain X.509
+statement and instruction types remain.
+
 The native privacy metadata ABI exports only the local
 `PrivacyCompiledProfileCatalogV1`. It intentionally has no committed height,
 policy, activation, lifecycle, or readiness projection. SDKs must fetch a

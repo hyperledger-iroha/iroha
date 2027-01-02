@@ -7,6 +7,7 @@
 use super::{
     generation_record::{GenerationRecordError, MemberRef, RetainedSccpGeneration},
     height::SccpHeightInputsV1,
+    outbound_seats::OutboundSeats,
     store,
 };
 use crate::{
@@ -43,6 +44,14 @@ pub(super) enum GenerationError {
     Degraded(Degraded),
     Deferred(ExecutionDeferred),
 }
+impl From<ExecutionAttemptError<()>> for GenerationError {
+    fn from(error: ExecutionAttemptError<()>) -> Self {
+        match error {
+            ExecutionAttemptError::Deferred(original) => Self::Deferred(original),
+            ExecutionAttemptError::Rejected(()) => Self::Degraded(Degraded::InvalidInputs),
+        }
+    }
+}
 impl From<GenerationRecordError> for GenerationError {
     fn from(error: GenerationRecordError) -> Self {
         match error {
@@ -69,39 +78,60 @@ struct Committee<'a> {
     keys: [[u8; 48]; 31],
     len: usize,
     root: [u8; 32],
+    /// The signed seats supply the keys, because the committee votes with ML-DSA-65.
+    seated: bool,
 }
 impl<'a> Committee<'a> {
+    #[cfg(test)]
     fn read(peers: impl IntoIterator<Item = &'a PeerId>) -> Result<Self, GenerationError> {
+        Self::with_seats(peers, &OutboundSeats::default())
+    }
+
+    /// Read the voters with the keys that destinations know. All of them vote with the same
+    /// algorithm, and a voter without a key refuses the whole committee.
+    fn with_seats(
+        peers: impl IntoIterator<Item = &'a PeerId>,
+        seats: &OutboundSeats,
+    ) -> Result<Self, GenerationError> {
+        let invalid = || GenerationError::Degraded(Degraded::InvalidInputs);
         let mut out = Self {
             peers: [None; 31],
             keys: [[0; 48]; 31],
             len: 0,
             root: [0; 32],
+            seated: false,
         };
         for peer in peers {
-            let Some(slot) = out.keys.get_mut(out.len) else {
-                return Err(GenerationError::Degraded(Degraded::InvalidInputs));
-            };
-            let (algorithm, bytes) = peer
-                .public_key()
-                .try_to_bytes()
-                .map_err(|_| GenerationError::Degraded(Degraded::InvalidInputs))?;
-            if algorithm != iroha_crypto::Algorithm::BlsNormal {
-                return Err(GenerationError::Degraded(Degraded::InvalidInputs));
+            let last = out.len;
+            if last == out.keys.len() {
+                return Err(invalid());
             }
-            *slot = bytes
-                .try_into()
-                .map_err(|_| GenerationError::Degraded(Degraded::InvalidInputs))?;
-            out.peers[out.len] = Some(peer);
+            let seated = peer.public_key().try_algorithm().map_err(|_| invalid())?
+                != iroha_crypto::Algorithm::BlsNormal;
+            if last != 0 && seated != out.seated {
+                return Err(invalid());
+            }
+            out.seated = seated;
+            let key = *seats.key(peer).ok_or_else(invalid)?;
+            // The schedule orders voters by their own keys, destinations by the BLS keys.
+            // Move the pair, so that a signer bit, its key and its member stay together.
+            let place = if seated {
+                out.keys[..last].partition_point(|other| *other < key)
+            } else {
+                last
+            };
+            out.keys[last] = key;
+            out.peers[last] = Some(peer);
+            out.keys[place..=last].rotate_right(1);
+            out.peers[place..=last].rotate_right(1);
             out.len += 1;
         }
         if !iroha_model_base::topology::is_valid_committee_size(out.len)
             || !out.keys[..out.len].is_sorted_by(|a, b| a < b)
         {
-            return Err(GenerationError::Degraded(Degraded::InvalidInputs));
+            return Err(invalid());
         }
-        out.root = committee_root(&out.keys[..out.len])
-            .ok_or(GenerationError::Degraded(Degraded::InvalidInputs))?;
+        out.root = committee_root(&out.keys[..out.len]).ok_or_else(invalid)?;
         Ok(out)
     }
 }
@@ -264,7 +294,10 @@ pub(super) fn prepare_genesis(
     {
         return Err(GenerationError::Degraded(Degraded::InvalidInputs));
     }
-    let committee = Committee::read(context.committee.iter().map(|member| &member.validator))?;
+    let committee = Committee::with_seats(
+        context.committee.iter().map(|member| &member.validator),
+        &OutboundSeats::read(&*stx.world)?,
+    )?;
     let time = timestamp_ms(&stx._curr_block);
     let draft = draft_record(
         stx,
@@ -436,8 +469,12 @@ pub(super) fn draft<'a>(
     {
         return Err(GenerationError::Degraded(Degraded::InvalidInputs));
     }
-    let committee = Committee::read(inputs.roster.iter())?;
-    let next = Committee::read(inputs.next_roster.as_ref().unwrap_or(&inputs.roster).iter())?;
+    let seats = OutboundSeats::read(&*stx.world)?;
+    let committee = Committee::with_seats(inputs.roster.iter(), &seats)?;
+    let next = Committee::with_seats(
+        inputs.next_roster.as_ref().unwrap_or(&inputs.roster).iter(),
+        &seats,
+    )?;
     let parameters = store::parameters::get(&*stx.world)
         .as_ref()
         .ok_or(GenerationError::Degraded(Degraded::InvalidGeneration))?;
@@ -520,7 +557,21 @@ pub(super) fn draft<'a>(
             >= current
                 .start_timestamp_ms
                 .saturating_add(parameters.committee_heartbeat_ms);
-    if key || beat {
+    // A seat keeps its key when its voter changes, so the root cannot show a new owner. In the
+    // middle of an epoch only a known new owner counts: a seat that lost its registration
+    // still votes until the boundary, and its recorded owner stays liable for it.
+    let owner = next.seated
+        && next.root == current.committee_root
+        && (0..next.len).any(|seat| {
+            let recorded = match &out.resync {
+                Some(record) => record.members[seat],
+                None => original.members[seat].as_ref().map(MemberRef::from),
+            };
+            let elected = next.peers[seat]
+                .and_then(|peer| member_for_peer(stx, peer, height.saturating_add(1)));
+            elected != recorded && (elected.is_some() || inputs.is_boundary())
+        });
+    if key || beat || owner {
         let id = current
             .generation
             .checked_add(1)

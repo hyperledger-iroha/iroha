@@ -75,13 +75,12 @@ rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [dev-dependencies]
 rand_chacha = "0.10.0"
-# Diagnostics only: the X509 prover observation and its tests record phase
-# trees. Production builds of this crate do not link the recorder.
+# Diagnostics only: measurement tests record phase trees and process CPU time.
+# Production builds of this crate do not link the recorder.
 iroha_measurement = { workspace = true }
 # Test builds only: structurally valid Exact12 role samples for the dispatch tests.
 iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "privacy-exact12-conformance"] }
 tempfile = { workspace = true }
-x509-parser = { version = "0.18.0", default-features = false, features = ["verify"] }
 
 [[test]]
 name = "fastpq_phase_tree_measurement"

@@ -3,12 +3,12 @@
 //! Taira XOR amounts are `Numeric` values of scale at most 9. Every destination token has 9
 //! decimals, so one token unit equals one Taira unit and no scaling happens anywhere:
 //! `taira_units(q) = mantissa(q) × 10^(9 − scale(q))`, which MUST be an exact integer with
-//! `0 < taira_units(q) < 2^128`. Amounts moving to or from TON are further bounded by `2^96`, and
-//! amounts moving to or from Solana by `2^64`, the range of an SPL token amount.
+//! `0 < taira_units(q) < 2^128`. Amounts moving to or from TON or
+//! Solana are further bounded by `2^96` and `2^64` ([`SccpNetworkV1::amount_bound`]).
 
 use iroha_data_model::{bridge::SccpNetworkV1, prelude::Numeric};
 
-use super::constants::{TON_AMOUNT_BOUND, XOR_DECIMALS};
+use super::constants::XOR_DECIMALS;
 
 unit_error! {
     /// Errors of the amount conversions and bounds.
@@ -54,8 +54,7 @@ pub fn taira_units(q: &Numeric) -> Result<u128, AmountError> {
     mantissa.checked_mul(factor).ok_or(AmountError::TooLarge)
 }
 
-/// Check the lane-specific destination bound: nonzero, `< 2^96` when TON is an endpoint and
-/// `< 2^64` when Solana is.
+/// Check the lane-specific bound: nonzero, and below the amount bound of either endpoint.
 ///
 /// # Errors
 ///
@@ -69,13 +68,14 @@ pub fn check_lane_amount(
     if units == 0 {
         return Err(AmountError::Zero);
     }
-    let ton = source.is_ton() || target.is_ton();
-    if ton && units >= TON_AMOUNT_BOUND {
-        return Err(AmountError::TonBoundExceeded);
-    }
-    let solana = [source, target].contains(&SccpNetworkV1::SolanaMainnet);
-    if solana && u64::try_from(units).is_err() {
-        return Err(AmountError::SolanaBoundExceeded);
+    for network in [source, target] {
+        if network.amount_bound().is_some_and(|bound| units >= bound) {
+            return Err(if network.is_ton() {
+                AmountError::TonBoundExceeded
+            } else {
+                AmountError::SolanaBoundExceeded
+            });
+        }
     }
     Ok(())
 }
@@ -83,6 +83,7 @@ pub fn check_lane_amount(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v1::constants::TON_AMOUNT_BOUND;
 
     fn numeric(mantissa: i128, scale: u32) -> Numeric {
         Numeric::try_new(mantissa, scale).expect("numeric")
@@ -133,7 +134,7 @@ mod tests {
             check_lane_amount(TON_AMOUNT_BOUND, ton, taira),
             Err(AmountError::TonBoundExceeded)
         );
-        let solana = SccpNetworkV1::SolanaMainnet;
+        let solana = SccpNetworkV1::SolanaTestnet;
         let most = u128::from(u64::MAX);
         for (source, target) in [(taira, solana), (solana, taira)] {
             assert_eq!(check_lane_amount(most, source, target), Ok(()));

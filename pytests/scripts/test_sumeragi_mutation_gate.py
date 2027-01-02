@@ -297,12 +297,17 @@ def test_release_notifies_the_original_reader_before_native_sync(platform, unlin
     assert "sync(" not in observed
     release = named_rust_function(
         (ROOT / "crates/iroha_core/src/sumeragi/bodies.rs").read_text(), "release")
-    assert (release.index("directory.unlink_regular(")
+    # One custody transaction holds the whole release, and its one directory sync is deferred: it
+    # flushes nothing by itself. The barrier of a later publication (`sync_file_before_rename`)
+    # persists the removals before that publication's name.
+    sync_once = "iroha_fs::defer_syncs(|| directory.sync())?"
+    assert (release.index("self.in_custody(|| {")
+            < release.index("directory.unlink_regular(")
             < release.index("self.custody.released(height, *hash, file)")
             < release.index("self.faults.before(FsStep::SyncDir")
-            < release.index("directory.sync()?")
+            < release.index(sync_once)
             < release.index("self.custody.released(height, hash, file)"))
-    assert release.count("directory.sync()?") == 1
+    assert release.count(sync_once) == release.count(".sync()") == 1
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC829"]
     assert rule.tests == (
         "sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_originals_before_retry",)
@@ -917,6 +922,8 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1064": {"sumeragi/amx/native/retained.rs"},
         "HC1063": {"smartcontracts/isi/asset.rs"},
         "HC1060": {"smartcontracts/isi/sccp/reconciliation.rs"},
+        "HC1080": {"sumeragi/records.rs"},
+        "HC1081": {"sumeragi/records.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -15361,8 +15368,6 @@ def assert_parent_relation_verdict(relation, attempt, certificate):
     receipts("prepare_producer_copy", """
         {
         if let Some(authority) = &mut self.authority { authority.set_availability_pool(workers); }
-        #[cfg(feature = "")]
-        if self.cut.is_some() { return self.prepare_producer_copy_at_cut(view, parent); }
         self.require_complete(view, parent.header().height().get())?;
         self.prove_native_relation()?;
         self.check_producer_relation(parent)?;
@@ -15373,8 +15378,6 @@ def assert_parent_relation_verdict(relation, attempt, certificate):
     lend = decoder_controls(certificate)
     lend("proposal_original", """
         {
-        #[cfg(feature = "")]
-        if self.is_at_cut() { return self.proposal_original_at_cut(view, parent); }
         self.require_producer_relation(view, parent)?;
         let original = self.native_current()?;
         self.producer_copy.get(original.block(), &view.execution_budget())

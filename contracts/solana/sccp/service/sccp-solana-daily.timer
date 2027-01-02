@@ -1,0 +1,9 @@
+[Unit]
+Description=Say once a day whether somebody watches the SCCP bridge to Solana
+
+[Timer]
+# Not made up for after an outage: a missing message is a sign as well, and the looks have to run first.
+OnCalendar=*-*-* 09:00
+
+[Install]
+WantedBy=timers.target

@@ -669,7 +669,7 @@ def inspect_owned_publication(request: dict) -> dict:
                 and result.get("owned_publication_checked") is True
                 and result.get("validation_files_removed") is True
                 and result.get("private_config_read_by_controller") is False,
-                "owned_publication_inspection_refused")
+                "owned_publication_inspection_refused_" + result.get("error_code", "receipt"))
     return dict(schema="iroha.taira.native-nginx-owned-publication-inspection.v1",
         owned_publication=dict(operation_id=result["operation_id"],
             journal=result["journal"], publication=result["publication"]),

@@ -547,12 +547,32 @@ def validate_encoding(sources: dict[str, str]) -> None:
     validate_staged_child(staged)
     validate_immutable_payload(sources)
     exact = operation(sources, CORE, "serialize_to_writer_exact")
-    binding = re.search(r"letmut(\w+)=ExactLengthWriter::new\(writer,(\w+)\);", exact.code)
-    checked = False
-    if binding:
-        writer_name, expected_name = binding.groups()
-        checked = f"letresult=serialize_to_writer(value,&mut{writer_name});" in exact.code and bool(re.search(rf"if{writer_name}\.\w+\(\)\{{returnErr\(Error::LengthMismatch\);\}}", exact.code)) and bool(re.search(rf"{writer_name}\.\w+\(\)=={expected_name}", exact.code))
-    require(checked and "result?;" in exact.code and f".{skip.name}(" not in exact.code, "encoding.public_exact_checks_output")
+    # Keep the caller-supplied bound on the writer encoder while the child emits bytes.
+    scope = owners["exact_scope"]
+    destination = role(sources, ENCODER, lambda item: item.name == "new" and "mutdynWrite" in item.signature, "encoding.public_writer_owner")
+    require(
+        destination.code == f"Self::{factory_call.group(1)}(EncoderSink::Writer(writer))"
+        and exact.code == f"Encoder::new(writer).{scope.name}(expected_len,|encoder|value.serialize(encoder))",
+        "encoding.public_exact_checks_output",
+    )
+    # Check refusal before and after serialization, the nested ceiling, error
+    # propagation and the final byte count in their execution order.
+    binding = re.search(r"let(\w+)=\w+\{encoder:self,previous_limit,\};", scope.code)
+    require(binding is not None, "encoding.public_exact_checks_output")
+    guard = binding.group(1)
+    require(
+        scope.code == (
+            "ifself.rejected_write{returnErr(Error::LengthMismatch);}"
+            "letprevious_limit=self.limit;ifprevious_limit.is_none(){self.written=0;}"
+            "letSome(expected_end)=self.written.checked_add(expected_len)else{"
+            "self.rejected_write=true;returnErr(Error::LengthMismatch);};"
+            "self.limit=Some(previous_limit.map_or(expected_end,|limit|limit.min(expected_end)));"
+            f"{binding.group(0)}letresult=serialize({guard}.encoder);"
+            f"if{guard}.encoder.rejected_write{{returnErr(Error::LengthMismatch);}}result?;"
+            f"({guard}.encoder.written==expected_end).then_some(()).ok_or_else(||Error::LengthMismatch)"
+        ),
+        "encoding.public_exact_checks_output",
+    )
     frame = operation(sources, FRAMES, "write_frame_with_prefix")
     require("encoded_frame_len(value)?" in frame.code and "prefix(writer,frame_len)?" in frame.code and f".{skip.name}(frame_len)?" in frame.code and ".ok_or_else(||Error::NonCanonicalEncoding)" in frame.code, "encoding.frame_owned_measurement")
     # An in-place frame takes its length and checksum from the bytes it actually wrote.

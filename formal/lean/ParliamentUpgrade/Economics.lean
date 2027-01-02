@@ -12,8 +12,11 @@ identities, the empirical benefits of credit, or selection of an economic regime
 The paid-cost projection takes eligibility, the allocator's map and current
 index lookups as inputs. It verifies the checked clearing fold, seal window,
 receipt availability, reimbursement ceiling and loss protection independently
-of the allocation formula and of evidence quality. The book receives the entries
-of the two BTreeMaps with distinct keys. The producer, group and amounts in each
+of the allocation formula and of evidence quality. The origin projection checks
+the same seal and mandate calendar before and after a posting. The count fold consumes the certified map in key order. Distinct
+keys, the map's provenance, complete chronological replay and the remaining
+full-row validity checks are host obligations.
+The book receives both BTreeMaps with distinct keys. The producer, group and amounts in each
 discharge are the lookups and cash legs of the submitted commitment. -/
 
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn validate_retained(
@@ -79,6 +82,28 @@ theorem origin_identity {s : OriginPosting} (ok : rustEconomicPost s) :
     s.nextOriginAdministration = 0 ∧ s.nextOriginReserved = 0 := by
   simp [rustEconomicPost, rustEconomicOriginBound] at ok
   grind
+
+/-- An unsealed paid-cost mandate cannot have a previous filing or gain
+its first filing through a posting. Confirmed orders use a different policy. -/
+theorem unsealed_origin_has_no_filings {s : OriginPosting} (ok : rustEconomicPost s)
+    (paid : s.confirmed = false) (missing : s.clearing = none) :
+    s.previousFiled = 0 ∧ s.postedFiled = 0 := by
+  simp [rustEconomicPost, rustEconomicOriginBound, rustEconomicClearingBound,
+    missing, paid] at ok
+  grind
+
+/-- A positive seal leaves room for a quote and selection by the inclusive
+review height. The last usable block cannot exceed the original mandate's end. -/
+theorem positive_origin_seal_window {s : OriginPosting} {c : OriginClearing}
+    (ok : rustEconomicPost s) (sealed : s.clearing = some c) (positive : c.positive ≠ 0) :
+    s.confirmed = false ∧ s.starts < c.sealedAt ∧ c.sealedAt + 2 ≤ s.review ∧
+      c.expiresAt ≤ s.expires + 1 := by
+  have bound : rustEconomicClearingBound s s.postedFiled := by
+    simp only [rustEconomicPost, rustEconomicOriginBound, Bool.and_eq_true] at ok
+    exact ok.2.1.2
+  simp [rustEconomicClearingBound, sealed, positive] at bound
+  obtain ⟨paid, entered, _, expiry, room⟩ := bound
+  exact ⟨paid, entered, by omega, Nat.le_trans expiry (Nat.min_le_right ..)⟩
 
 /-- Every individual column, including junior recoveries, preserves all
 other mandates' shares. In the custody column the aggregate is already
@@ -366,13 +391,12 @@ theorem i10 {b : EconomicBook} (ok : rustEconomicBook b) (kind : b.productive = 
   have h := (junior_principal ok kind).2.1
   omega
 
-private theorem fills_checked {rows : List (Nat × Nat)} {backed left : Nat}
+private theorem fills_checked {rows : List EconomicFill} {backed left : Nat}
     (ok : rustEconomicFills backed rows = some left) :
-    (rows.map Prod.snd).sum + left = backed ∧ ∀ r ∈ rows, r.2 ≤ r.1 := by
+    (rows.map EconomicFill.fill).sum + left = backed ∧ ∀ r ∈ rows, r.fill ≤ r.requested := by
   induction rows generalizing backed with
   | nil => simp [rustEconomicFills] at ok; simp [ok]
   | cons row rows ih =>
-    rcases row with ⟨requested, fill⟩
     rw [rustEconomicFills] at ok
     split at ok
     · rename_i bound
@@ -391,8 +415,8 @@ theorem paid_clearing {batch : EconomicBatch} {review height left : Nat}
     (ok : rustEconomicClear batch review height = some left) :
     batch.sameMandate ∧ batch.samePriority ∧ batch.ownIdentities ∧ batch.deadline < height ∧
     height < batch.expiresAt ∧ height ≤ batch.mandateEnd ∧
-    (batch.rows.map Prod.snd).sum + left = batch.backed ∧
-    ∀ r ∈ batch.rows, r.2 ≤ r.1 := by
+    (batch.rows.map EconomicFill.fill).sum + left = batch.backed ∧
+    ∀ r ∈ batch.rows, r.fill ≤ r.requested := by
   unfold rustEconomicClear at ok
   simp only [guard] at ok
   split at ok
@@ -407,7 +431,7 @@ theorem auditor_seal {b : EconomicBook} {action : EconomicAction} {batch : Econo
     (ok : rustEconomicSeal b action batch review height signer auditor already g = some left) :
     signer = auditor ∧ rustEconomicReady b ∧ already = false ∧
     rustEconomicClear batch review height = some left ∧
-    (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g) := by
+    (b.productive → batch.rows.any (fun r => r.fill != 0) → rustEconomicGuidance g) := by
   unfold rustEconomicSeal at ok
   split at ok <;> grind
 
@@ -416,9 +440,30 @@ close quotes and a later block to select. The review block is usable,
 while the expiry block is already too late. -/
 theorem positive_seal_window {batch : EconomicBatch} {review height left : Nat}
     (ok : rustEconomicClear batch review height = some left)
-    (positive : batch.rows.any (fun r => r.2 != 0)) :
+    (positive : batch.rows.any (fun r => r.fill != 0)) :
     height + 2 ≤ Iroha.Isi.Runtime.u64Max ∧ height + 2 ≤ review ∧
       height + 2 < batch.expiresAt := by
+  unfold rustEconomicClear at ok
+  simp only [guard] at ok
+  split at ok
+  · grind
+  · simp [failure] at ok
+
+/-- A positive plant fill admits an earliest quote close, draw deadline
+and maturity within the mandate term. The next two heights remain available
+to expire the last undrawn amount and observe that result before certifying.
+The witness covers the calendar. It does not imply that officers sign. -/
+theorem plant_seal_window {batch : EconomicBatch} {review height left : Nat}
+    (ok : rustEconomicClear batch review height = some left)
+    (plant : batch.rows.any (fun r => r.plant && r.fill != 0)) :
+    height + 2 ≤ review ∧ height + 2 < batch.expiresAt ∧
+    height + 4 ≤ (height + 1) + batch.termBlocks ∧
+    height + 4 < Iroha.Isi.Runtime.u64Max := by
+  have positive : batch.rows.any (fun r => r.fill != 0) := by
+    obtain ⟨r, hr, h⟩ := List.any_eq_true.mp plant
+    exact List.any_eq_true.mpr ⟨r, hr, (Bool.and_eq_true_iff.mp h).2⟩
+  obtain ⟨_, inReview, inBatch⟩ := positive_seal_window ok positive
+  refine ⟨inReview, inBatch, ?_⟩
   unfold rustEconomicClear at ok
   simp only [guard] at ok
   split at ok
@@ -536,7 +581,7 @@ theorem stale_close_blocks_new_reservations (b : EconomicBook) (s : EconomicRese
 theorem stale_close_blocks_positive_seals {b : EconomicBook} {action : EconomicAction}
     {batch : EconomicBatch} {review height signer auditor : Nat} {already : Bool}
     {g : EconomicGuidance} (productive : b.productive) (stale : g.superseded)
-    (positive : batch.rows.any (fun r => r.2 != 0)) :
+    (positive : batch.rows.any (fun r => r.fill != 0)) :
     rustEconomicSeal b action batch review height signer auditor already g = none := by
   unfold rustEconomicSeal
   split
@@ -621,6 +666,74 @@ theorem reimbursement {b : EconomicBook} {s : EconomicReservation}
   · simp [high] at limit
     grind
   · simp [high, failure] at limit
+
+private theorem admitted_plant_calendar {b : EconomicBook} {s : EconomicReservation}
+    (ok : rustEconomicReserve b s) (paid : s.award.confirmedOrder = false)
+    (plant : s.award.plant = true) :
+    rustEconomicCalendar s.award.deadlines s.award.due = true := by
+  simp only [rustEconomicReserve, Bool.and_eq_true] at ok
+  have award := ok.1.1.1.1.1.2
+  simp only [rustEconomicAward, paid, plant, Bool.not_true, Bool.false_or,
+    Bool.and_eq_true] at award
+  exact award.2.1.1.2
+
+/-- The translated admission guard leaves time for expiry at the first
+strictly later height and certification on a subsequently committed view.
+It cannot promise that an external reconciliation or certificate will arrive. -/
+theorem plant_calendar {b : EconomicBook} {s : EconomicReservation}
+    (ok : rustEconomicReserve b s) (paid : s.award.confirmedOrder = false)
+    (plant : s.award.plant = true) {d : Nat} (claim : d ∈ s.award.deadlines) :
+    d + 2 ≤ s.award.due := by
+  have calendar := admitted_plant_calendar ok paid plant
+  simp only [rustEconomicCalendar, Bool.and_eq_true, List.all_eq_true,
+    decide_eq_true_eq] at calendar
+  exact (calendar.2 d claim).2
+
+/-- For every admitted paid-cost plant the translated review rule gives the
+inspector a height after every draw deadline and the reviewer at least the
+maturity height. The maturity is an authenticated Rust u64. The result
+concerns eligible heights, independent of when the last draw is resolved. -/
+theorem plant_review_window {b : EconomicBook} {s : EconomicReservation}
+    (ok : rustEconomicReserve b s) (paid : s.award.confirmedOrder = false)
+    (plant : s.award.plant = true) (bounded : s.award.due ≤ Iroha.Isi.Runtime.u64Max) :
+    ∃ cutoff, rustEconomicReviewAt s.award.deadlines s.award.due = some cutoff ∧
+      (∀ d ∈ s.award.deadlines, d < cutoff) ∧ cutoff < s.award.due := by
+  cases lastRow : s.award.deadlines.max? with
+  | none =>
+    have calendar := admitted_plant_calendar ok paid plant
+    simp [rustEconomicCalendar, List.max?_eq_none_iff.mp lastRow] at calendar
+  | some last =>
+    obtain ⟨claim, greatest⟩ := List.max?_eq_some_iff.mp lastRow
+    have room := plant_calendar ok paid plant claim
+    let cutoff := last + max 1 ((s.award.due - last + 1) / 2)
+    have windows : last < cutoff ∧ cutoff < s.award.due := by
+      dsimp [cutoff]
+      omega
+    have checked : last ≤ s.award.due ∧ cutoff ≤ Iroha.Isi.Runtime.u64Max := by omega
+    refine ⟨cutoff, ?_, fun d row => Nat.lt_of_le_of_lt (greatest d row) windows.1, windows.2⟩
+    unfold rustEconomicReviewAt
+    rw [lastRow]
+    exact if_pos checked
+
+/-- Reservation and final draw use the same authenticated application. Later
+batches cannot classify an order that is already in service. -/
+theorem certified_plant_waits {b : EconomicBook} {s : EconomicReservation}
+    (ok : rustEconomicReserve b s) (paid : s.award.confirmedOrder = false)
+    (plant : s.award.plant = true) {n : Nat} (debt : 0 < n) :
+    rustEconomicPurpose s.award = some true ∧
+    rustEconomicDrawsResolved s.award.plant 0 n = .commissioning := by
+  obtain ⟨sealed, mandate, current, _, _, receipt, producer, _⟩ := reimbursement ok paid
+  simp only [rustEconomicReserve, Bool.and_eq_true] at ok
+  have award := ok.1.1.1.1.1.2
+  simp only [rustEconomicAward, paid, Bool.false_or, Bool.and_eq_true] at award
+  have found : s.award.hasApplication = true := by grind
+  simp [rustEconomicPurpose, paid, sealed, mandate, current, found, receipt, producer,
+    plant, guard, rustEconomicDrawsResolved, Nat.ne_of_gt debt]
+
+theorem unfinished_draw_stays_open (plant : Bool) (undrawn outstanding : Nat)
+    (pending : 0 < undrawn) :
+    rustEconomicDrawsResolved plant undrawn outstanding = .unchanged := by
+  simp [rustEconomicDrawsResolved, Nat.ne_of_gt pending]
 
 private theorem add_cluster_total (g n : Nat) (rows : List (Nat × Nat)) :
     ((addCluster g n rows).map Prod.snd).sum = (rows.map Prod.snd).sum + n := by

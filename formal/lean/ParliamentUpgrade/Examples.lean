@@ -42,6 +42,7 @@ def context : BallotBinding.AuthenticatedContext := {
   qualification := none
   ownerAuthorization := 51
   otherOwnerAuthorization := 52
+  operatorAuthorization := 53
   activeBootstrap := some 52
   selected := true
   hashes := {
@@ -70,6 +71,7 @@ def crypto : Crypto := {
   projects := fun _ _ _ _ => false
   certified := fun _ _ => false
   ownerDigest := 51
+  operatorRule := 53
   authorized := fun _ _ _ => false
   framed := fun _ => false
 }

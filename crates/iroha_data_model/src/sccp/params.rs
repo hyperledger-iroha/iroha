@@ -53,21 +53,9 @@ pub const SCCP_MAX_MIN_OUTBOUND_AMOUNT_V1: u128 = 1_000_000_000_000_000;
 /// Largest admitted `inbound_self_claim_fee` in Taira units (10 XOR).
 pub const SCCP_MAX_INBOUND_SELF_CLAIM_FEE_V1: u128 = 10_000_000_000;
 /// Sum of the fixed per-class exempt quotas of one block (§4.19): `Keepalive` 1,
-/// `ForgeryEvidence` 1 and `KeeperAdvance` 1 for each external chain that proves its own events.
-///
-/// The advance of a chain with attested events comes on top of the block's cap. So a running
-/// network keeps its number of self-claims when such a chain is added.
-pub const SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1: u32 = {
-    let chains = super::registry::SCCP_SOURCE_CHAINS_V1;
-    let (mut quotas, mut index) = (2, 0);
-    while index < chains.len() {
-        if !chains[index].is_attested() {
-            quotas += 1;
-        }
-        index += 1;
-    }
-    quotas
-};
+/// `ForgeryEvidence` 1 and `KeeperAdvance` 1 for each of the four baseline chains. A network
+/// that serves a later chain reserves one more for it.
+pub const SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1: u32 = 6;
 /// Smallest admitted `max_exempt_transactions_per_block`.
 pub const SCCP_MIN_EXEMPT_TRANSACTIONS_PER_BLOCK_V1: u32 = 8;
 /// Largest admitted `max_exempt_transactions_per_block`.
@@ -83,8 +71,9 @@ pub const SCCP_MAX_FAST_PAUSE_ENDORSE_WINDOW_MS_V1: u64 = 21_600_000;
 /// Margin `fast_pause_hold_ms` keeps below [`SCCP_MAX_FAST_PAUSE_MS_V1`] (1 d).
 pub const SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1: u64 = 86_400_000;
 
-// §4.1: every admitted `max_exempt_transactions_per_block` is at least the fixed per-class
-// quotas plus one, so every admitted value leaves room for self-claims.
+// §4.1: every admitted `max_exempt_transactions_per_block` is at least the fixed quotas of the
+// baseline plus one, so it leaves room for self-claims. A network that serves later chains
+// reserves more, and its execution admits only values that keep one self-claim beside them.
 const _: () =
     assert!(SCCP_MIN_EXEMPT_TRANSACTIONS_PER_BLOCK_V1 > SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1);
 
@@ -239,7 +228,20 @@ pub enum SccpParametersError {
 }
 
 impl SccpParametersV1 {
-    /// Return the Taira genesis values of the §4.1 table.
+    /// Return the values that a new Taira signs into block 1: the defaults of the §4.1 table with
+    /// the longest committee validity that the destinations accept.
+    ///
+    /// A destination freezes for good when no rotation arrives while its committee is valid. The
+    /// longer validity leaves thirty days for that, and the validators stay liable for as long,
+    /// so the signed staking policy needs an unbonding delay of at least 37 days (§4.8 L1).
+    #[must_use]
+    pub const fn taira_genesis() -> Self {
+        let mut parameters = Self::taira_default();
+        parameters.committee_validity_ms = SCCP_MAX_VALIDITY_MS_V1;
+        parameters
+    }
+
+    /// Return the default values of the §4.1 table.
     #[must_use]
     pub const fn taira_default() -> Self {
         Self {

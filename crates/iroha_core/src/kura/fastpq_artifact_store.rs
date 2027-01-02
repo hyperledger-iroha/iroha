@@ -6,9 +6,9 @@
 //! `[kura.fastpq_artifacts]` supplies immutable byte/count caps, including the
 //! one unpublished temporary; startup and every read/write enforce those caps.
 //! Defaults are 1 MiB per complete artifact, 1,024 stable records and 256 MiB
-//! aggregate file bytes. Full stores refuse new content; no unreferenced-record
-//! inference authorizes deletion. Changing the supplied Config after construction
-//! cannot change the live instance policy.
+//! aggregate file bytes. Full stores refuse new content before any disk change is
+//! registered; no unreferenced-record inference authorizes deletion. Changing the
+//! supplied Config after construction cannot change the live instance policy.
 //! Producer records share these exact aggregate count/byte limits and durability barriers.
 //! Their ordered positions form a restart cursor only after fresh source/proof verification.
 //! TODO: authority-aware retention must preserve every unresolved producer record/artifact.
@@ -146,6 +146,18 @@ impl Kura {
             .expect("new isolated test store")
             .fastpq_artifact_policy = policy;
         kura
+    }
+
+    /// Fill the live artifact directory to its record limit with one-byte objects.
+    #[cfg(all(test, unix))]
+    pub(crate) fn fill_fastpq_artifact_records_for_testing(&self) {
+        drop(self.open_fastpq_artifact_namespace(true).unwrap());
+        let directory = self.store_root.join(DIRECTORY);
+        let retained = std::fs::read_dir(&directory).unwrap().count();
+        for index in retained..self.fastpq_artifact_policy.max_artifacts.get() {
+            let reference = FastpqStoredArtifactReference::for_bytes(&index.to_le_bytes());
+            std::fs::write(directory.join(reference.file_name()), [1]).unwrap();
+        }
     }
 
     /// Persist bounded opaque FASTPQ artifact bytes without replacing any existing content.
@@ -294,30 +306,35 @@ impl Kura {
         let _sidecar_guard = self.sidecar_lock.lock();
         #[cfg(all(test, unix, not(target_os = "espidf")))]
         original_release_tests::fence_boundary(4);
-        // Recovery and publication own sequential, disjoint path snapshots.
-        // Any error leaves their common resource owner unavailable.
-        let mut usage_mutation = self
-            .begin_total_disk_usage_mutation()
-            .with_resource_children(2);
-        let namespace = self.open_fastpq_artifact_namespace(true)?;
-        let mut inventory = self.inventory_fastpq_artifacts(&namespace, limits)?;
-        if inventory.temporary {
-            let temporary_child = usage_mutation.resource_child(vec![directory.join(TEMPORARY)]);
-            self.discard_fastpq_artifact_temporary(&namespace, limits)?;
-            inventory = self.inventory_fastpq_artifacts(&namespace, limits)?;
-            temporary_child.finish();
-        } else {
-            usage_mutation.resource_batch(0).finish();
-        }
+        // Admission only reads. Discarding an interrupted temporary is a complete
+        // change of its own, so a refused object never leaves an unfinished one
+        // behind: Kura's disk totals and their generation stay as they were.
+        self.validate_fastpq_artifact_root()?;
         let path = directory.join(name);
-        let publication_child =
-            usage_mutation.resource_child(vec![path.clone(), directory.join(TEMPORARY)]);
-        let existing = self.read_bound_regular_file_bytes_locked(
-            &namespace,
-            &path,
-            limits.max_artifact_bytes.get(),
-            KIND,
-        )?;
+        let (namespace, inventory, existing) =
+            if self.canonical_sidecar_directory(&directory)?.is_some() {
+                let namespace = self.open_fastpq_artifact_namespace(false)?;
+                let mut inventory = self.inventory_fastpq_artifacts(&namespace, limits)?;
+                if inventory.temporary {
+                    let mut recovery = self
+                        .begin_total_disk_usage_mutation()
+                        .with_resource_children(1);
+                    let temporary_child = recovery.resource_child(vec![directory.join(TEMPORARY)]);
+                    self.discard_fastpq_artifact_temporary(&namespace, limits)?;
+                    inventory = self.inventory_fastpq_artifacts(&namespace, limits)?;
+                    temporary_child.finish();
+                    recovery.finish_resources_before_disk_rescan();
+                }
+                let existing = self.read_bound_regular_file_bytes_locked(
+                    &namespace,
+                    &path,
+                    limits.max_artifact_bytes.get(),
+                    KIND,
+                )?;
+                (Some(namespace), inventory, existing)
+            } else {
+                (None, Inventory::default(), None)
+            };
         if let Some(existing) = existing.as_deref() {
             if existing != bytes {
                 return Err(invalid(
@@ -366,6 +383,18 @@ impl Kura {
                 reference.byte_len,
                 &path,
             )?;
+        }
+        // The admitted publication, including a first directory, is one change.
+        let mut usage_mutation = self
+            .begin_total_disk_usage_mutation()
+            .with_resource_children(1);
+        let namespace = match namespace {
+            Some(namespace) => namespace,
+            None => self.open_fastpq_artifact_namespace(true)?,
+        };
+        let publication_child =
+            usage_mutation.resource_child(vec![path.clone(), directory.join(TEMPORARY)]);
+        if existing.is_none() {
             #[cfg(windows)]
             let install = Self::publish_bound_noclobber_file_locked;
             #[cfg(not(windows))]
@@ -1274,6 +1303,106 @@ mod tests {
         );
     }
 
+    /// Generation of Kura's disk totals, whether both are valid, and the complete total.
+    fn disk_accounting(kura: &Kura) -> (u64, bool, bool, u64) {
+        use std::sync::atomic::Ordering;
+        let accounting = kura.disk_usage_total_accounting.lock();
+        assert_eq!(accounting.mutations_in_flight, 0);
+        (
+            accounting.generation,
+            kura.disk_usage_initialized.load(Ordering::Acquire),
+            kura.disk_usage_total_initialized.load(Ordering::Acquire),
+            kura.disk_usage_total.load(Ordering::Acquire),
+        )
+    }
+
+    /// Offer one new record and one new source tape to a full store.
+    fn refuse_record_and_tape(kura: &Kura, height: u64) {
+        let carrier = iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"carrier"));
+        assert!(matches!(
+            kura.persist_fastpq_producer_record(Hash::new(height.to_le_bytes()), b"proof"),
+            Err(Error::FastpqArtifactQuota { .. })
+        ));
+        assert!(matches!(
+            kura.persist_fastpq_source_record(height, carrier, b"tape"),
+            Err(Error::FastpqArtifactQuota { .. })
+        ));
+    }
+
+    #[test]
+    fn full_store_refusals_keep_disk_totals_and_their_generation() {
+        // Full by bytes, then by number of files.
+        for policy in [limits(8, 16, 8), limits(8, 1, 64)] {
+            let kura = configured_fixture(policy);
+            let _full = kura.persist_fastpq_artifact(b"retained").unwrap();
+            kura.refresh_disk_usage_bytes().unwrap();
+            let before = disk_accounting(&kura);
+            assert!(before.1 && before.2);
+            for height in 2..5 {
+                refuse_record_and_tape(&kura, height);
+                assert_eq!(disk_accounting(&kura), before);
+            }
+            assert_eq!(kura.disk_usage_bytes().unwrap(), before.3);
+            assert_eq!(kura.refresh_total_disk_usage_bytes().unwrap(), before.3);
+        }
+    }
+
+    #[test]
+    fn full_store_refusal_counts_a_discarded_temporary_once() {
+        let kura = configured_fixture(limits(8, 1, 64));
+        let _full = kura.persist_fastpq_artifact(b"retained").unwrap();
+        let temporary = kura.store_root.join(DIRECTORY).join(TEMPORARY);
+        write_fixture(&kura, &temporary, b"part");
+        kura.refresh_disk_usage_bytes().unwrap();
+        let before = disk_accounting(&kura);
+        refuse_record_and_tape(&kura, 2);
+        assert!(!temporary.exists());
+        let discarded = disk_accounting(&kura);
+        assert_ne!(discarded.0, before.0);
+        assert!(!discarded.2, "the removed file requires a fresh total");
+        refuse_record_and_tape(&kura, 3);
+        assert_eq!(disk_accounting(&kura), discarded);
+        assert_eq!(kura.disk_usage_bytes().unwrap(), before.3 - 4);
+    }
+
+    #[test]
+    fn disk_totals_return_while_full_store_refusals_repeat() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let kura = configured_fixture(limits(8, 1, 64));
+        let _full = kura.persist_fastpq_artifact(b"retained").unwrap();
+        let total = kura.refresh_total_disk_usage_bytes().unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let (refused, first_refusal) = mpsc::channel();
+        let writer = std::thread::spawn({
+            let (kura, finished) = (Arc::clone(&kura), Arc::clone(&finished));
+            move || {
+                while !finished.load(Ordering::Acquire) {
+                    refuse_record_and_tape(&kura, 2);
+                    let _ = refused.send(());
+                }
+            }
+        });
+        let started = first_refusal.recv_timeout(crate::unit_test_support::HANG_LIMIT);
+        let (returned, all_returned) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..64 {
+                assert_eq!(kura.disk_usage_bytes().unwrap(), total);
+                assert_eq!(kura.refresh_total_disk_usage_bytes().unwrap(), total);
+            }
+            returned.send(()).unwrap();
+        });
+        let observed = all_returned.recv_timeout(crate::unit_test_support::HANG_LIMIT);
+        finished.store(true, Ordering::Release);
+        writer.join().unwrap();
+        started.expect("the full store refuses its first offer");
+        observed.expect("disk totals return beside repeated refusals");
+        reader.join().unwrap();
+    }
+
     #[test]
     fn interrupted_empty_partial_and_complete_temporaries_are_discarded_without_publication() {
         for temporary in [&b""[..], &b"part"[..], &b"complete-but-unreferenced"[..]] {
@@ -1626,7 +1755,7 @@ mod tests {
         let reference = FastpqStoredArtifactReference::for_bytes(b"abc");
         assert!(kura.persist_fastpq_artifact(b"abc").is_err());
         assert!(!path(&kura, reference).exists());
-        assert!(!kura.store_root.join(DIRECTORY).join(TEMPORARY).exists());
+        assert!(!kura.store_root.join(DIRECTORY).exists());
         assert_eq!(kura.refresh_disk_usage_bytes().unwrap(), before);
     }
 

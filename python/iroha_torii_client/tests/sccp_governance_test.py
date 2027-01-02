@@ -15,8 +15,15 @@ from iroha_torii_client.governance_proposals import GovernanceProposalKind
 from sumeragi_exact_json_test_support import RecordingSession
 
 TON_NETWORKS = ("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
-SOLANA = "solana_mainnet"
-NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", SOLANA)
+EVM_NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ethereum_sepolia")
+NETWORKS = (
+    "ethereum_mainnet",
+    "bsc_mainnet",
+    "ton_mainnet",
+    "ton_testnet",
+    "solana_testnet",
+    "ethereum_sepolia",
+)
 SAFE_MAX = (1 << 53) - 1
 # Expected subjects follow the Rust SccpGovernanceActionV1::subject inventory.
 SUBJECTS = {
@@ -38,6 +45,7 @@ SUBJECTS = {
     "quarantine_revision": "forgery_hold",
     "open_reconciliation": "forgery_hold",
     "set_fast_pause_suspended": "fast_pause_control",
+    "set_outbound_transfer_limit": "route",
 }
 
 
@@ -92,13 +100,13 @@ def action_payload(action, name="bsc_mainnet"):
                     },
                 },
             }
-        if name == SOLANA:
+        if name == "solana_testnet":
             deployment = {
                 "family": "solana",
                 "deployment": {
-                    "program": [2] * 32,
-                    "route": [1] * 32,
+                    "program": [3] * 32,
                     "program_hash": [0] * 32,
+                    "bridge": [1] * 32,
                 },
             }
         return {
@@ -120,7 +128,7 @@ def action_payload(action, name="bsc_mainnet"):
             "params": {
                 **key,
                 "ws_bound_ms": 0 if name in TON_NETWORKS else 1,
-                "checkpoint_stride": 0 if name in (*TON_NETWORKS, SOLANA) else 1,
+                "checkpoint_stride": 1 if name in EVM_NETWORKS else 0,
                 "set_retention_ms": 1,
                 "checkpoint_prune_after_ms": 1,
                 **{
@@ -176,6 +184,8 @@ def action_payload(action, name="bsc_mainnet"):
         return {**key, "revision": 1, "window_ms": 1}
     if action == "set_fast_pause_suspended":
         return {**key, "duration_ms": 0}
+    if action == "set_outbound_transfer_limit":
+        return {**key, "max_amount": "1000000000000"}
     raise AssertionError(action)
 
 
@@ -313,6 +323,7 @@ def test_draft_rejects_invalid_sccp_before_authentication_or_transport():
             ("register_route", "ton_mainnet", ("deployment", "deployment", field))
             for field in ("minter_code", "wallet_code", "bucket_code")
         ],
+        ("register_route", "solana_testnet", ("deployment", "deployment")),
         *[
             ("initialize_light_client", "bsc_mainnet", (field,))
             for field in ("expected", "params", "bootstrap")
@@ -336,6 +347,13 @@ def test_nested_records_require_exact_fields(action, name, path):
     target["unexpected"] = None
     with pytest.raises(TypeError):
         read(value)
+
+
+@pytest.mark.parametrize("limit", ("1", str((1 << 128) - 1), None))
+def test_a_transfer_limit_is_a_positive_amount_or_none_which_removes_it(limit):
+    value = fixture("set_outbound_transfer_limit")
+    value["payload"]["proposal"]["actions"][0]["payload"]["max_amount"] = limit
+    assert thaw(read(value)) == value["payload"]["proposal"]
 
 
 def test_sixteen_distinct_subjects_follow_rust_declaration_order():
@@ -397,9 +415,14 @@ def test_sixteen_distinct_subjects_follow_rust_declaration_order():
         ("open_reconciliation", ("window_ms",), 0),
         ("open_reconciliation", ("window_ms",), SAFE_MAX + 1),
         ("set_fast_pause_suspended", ("duration_ms",), 7_776_000_001),
+        *[
+            ("set_outbound_transfer_limit", ("max_amount",), v)
+            for v in ("0", "01", "-1", "1.0", 1, True, str(1 << 128))
+        ],
         ("attest_deployment_progress", ("at", "detail"), {}),
         ("attest_deployment_progress", ("at", "at"), "unknown"),
         ("install_trusted_checkpoint", ("network",), network("ton_mainnet")),
+        ("install_trusted_checkpoint", ("network",), network("solana_testnet")),
         ("install_trusted_checkpoint", ("checkpoint", "source_height"), SAFE_MAX + 1),
         ("install_trusted_checkpoint", ("checkpoint", "source_time_ms"), True),
         ("install_trusted_checkpoint", ("checkpoint", "state_root"), [1] * 31),
@@ -407,6 +430,7 @@ def test_sixteen_distinct_subjects_follow_rust_declaration_order():
         ("install_trusted_checkpoint", ("checkpoint", "receipts_or_tx_root"), "00" * 32),
         ("register_route", ("deployment", "deployment", "address"), [0] * 20),
         ("register_route", ("deployment", "family"), "ton"),
+        ("register_route", ("deployment", "family"), "solana"),
         *[
             ("register_route", ("initial_committee", f), 0)
             for f in ("generation", "start_height", "until_ms")
@@ -474,7 +498,8 @@ def test_kusd_route_has_its_own_subjects_and_no_light_client(action):
 def test_registration_and_light_client_network_boundaries(name):
     value = fixture("register_route", name)
     body = value["payload"]["proposal"]["actions"][0]["payload"]
-    cap = (1 << (96 if name in TON_NETWORKS else 64 if name == SOLANA else 128)) - 1
+    bits = 128 if name in EVM_NETWORKS else 96 if name in TON_NETWORKS else 64
+    cap = (1 << bits) - 1
     body["max_wrapped_supply"] = str(cap)
     body["revision"] = (1 << 32) - 1
     for field in ("generation", "start_height", "until_ms"):
@@ -491,45 +516,6 @@ def test_registration_and_light_client_network_boundaries(name):
     body["bootstrap"]["bytes"] = base64.b64encode(bytes(1_048_577)).decode("ascii")
     with pytest.raises(TypeError):
         read(value)
-
-
-def test_solana_follows_the_rules_of_the_attested_network():
-    value = fixture("register_route", SOLANA)
-    body = value["payload"]["proposal"]["actions"][0]["payload"]
-    read(value)
-    for field, invalid in (
-        ("program", [0] * 32),
-        ("route", [0] * 32),
-        ("route", [2] * 32),
-        ("program_hash", [0] * 31),
-    ):
-        changed = copy.deepcopy(value)
-        deployed = changed["payload"]["proposal"]["actions"][0]["payload"]["deployment"]
-        deployed["deployment"][field] = invalid
-        with pytest.raises(TypeError):
-            read(changed)
-    for other in ("bsc_mainnet", "ton_mainnet"):
-        body["deployment"] = action_payload("register_route", other)["deployment"]
-        with pytest.raises(TypeError, match="family must match"):
-            read(value)
-    # Its light client starts with a profile that Parliament activates and keeps no checkpoints.
-    value = fixture("activate_light_client_profile", SOLANA)
-    body = value["payload"]["proposal"]["actions"][0]["payload"]
-    body["version"] = 1
-    read(value)
-    body["version"] = 0
-    with pytest.raises(TypeError):
-        read(value)
-    with pytest.raises(TypeError, match="EVM network"):
-        read(fixture("install_trusted_checkpoint", SOLANA))
-    value = fixture("initialize_light_client", SOLANA)
-    params = value["payload"]["proposal"]["actions"][0]["payload"]["params"]
-    for field, invalid in (("ws_bound_ms", 0), ("checkpoint_stride", 1)):
-        saved, params[field] = params[field], invalid
-        with pytest.raises(TypeError):
-            read(value)
-        params[field] = saved
-    read(value)
 
 
 def test_ton_code_depth_and_derived_light_client_fields():
@@ -553,20 +539,46 @@ def test_ton_code_depth_and_derived_light_client_fields():
     read(value)
 
 
-@pytest.mark.parametrize("second_network", ("ethereum_mainnet", "ton_mainnet"))
+def test_solana_accounts_are_nonzero_and_only_the_checkpoint_stride_is_unused():
+    value = fixture("register_route", "solana_testnet")
+    deployment = value["payload"]["proposal"]["actions"][0]["payload"]["deployment"]["deployment"]
+    for field in ("program", "bridge"):
+        saved = deployment[field]
+        for bad in ([0] * 32, [1] * 31, [256] * 32):
+            deployment[field] = bad
+            with pytest.raises(TypeError):
+                read(value)
+        deployment[field] = saved
+    read(value)
+    value = fixture("initialize_light_client", "solana_testnet")
+    params = value["payload"]["proposal"]["actions"][0]["payload"]["params"]
+    for field, bad in (("ws_bound_ms", 0), ("checkpoint_stride", 1)):
+        params[field], saved = bad, params[field]
+        with pytest.raises(TypeError):
+            read(value)
+        params[field] = saved
+    read(value)
+
+
+@pytest.mark.parametrize(
+    "second_network", ("ethereum_mainnet", "ton_mainnet", "solana_testnet", "ethereum_sepolia")
+)
 def test_duplicate_destination_word_is_rejected_across_networks(second_network):
     value = fixture("register_route", "bsc_mainnet")
     proposal = value["payload"]["proposal"]
     other = action_payload("register_route", second_network)
-    if second_network == "ton_mainnet":
-        other["deployment"]["deployment"]["master_account"] = [0] * 12 + [1] * 20
+    word = {"ton_mainnet": "master_account", "solana_testnet": "bridge"}.get(
+        second_network, "address"
+    )
+    if word != "address":
+        other["deployment"]["deployment"][word] = [0] * 12 + [1] * 20
     proposal["actions"].append({"action": "register_route", "payload": other})
     base = {"subject": subject("route", second_network), "revision": 0}
     proposal["base_revisions"].insert(0 if second_network == "ethereum_mainnet" else 1, base)
     with pytest.raises(TypeError, match="destination"):
         read(value)
     address = other["deployment"]["deployment"]
-    address["master_account" if second_network == "ton_mainnet" else "address"][-1] = 2
+    address[word][-1] = 2
     read(value)
 
 

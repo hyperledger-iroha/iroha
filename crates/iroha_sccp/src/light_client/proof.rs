@@ -34,14 +34,13 @@ use super::{
         EthereumHeaderSegmentV1, EthereumLcAdvanceV1, EthereumLcEvidenceV1, EthereumSourceProofV1,
         EthereumSyncCommitteeSetV1,
     },
-    solana::{SolanaClusterV1, SolanaLcBootstrapV1},
+    solana::{
+        SolanaEpochV1, SolanaLcAdvanceV1, SolanaLcBootstrapV1, SolanaLcEvidenceV1,
+        SolanaSourceProofV1,
+    },
     ton::{TonEpochV1, TonLcAdvanceV1, TonLcBootstrapV1, TonLcEvidenceV1, TonSourceProofV1},
 };
-use crate::{
-    ethereum_source::EthereumNativeLightClientBootstrapV1,
-    solana::proof::{SolanaLcAdvanceV1, SolanaSourceProofV1},
-    v1::payload::PayloadAccountV1,
-};
+use crate::{ethereum_source::EthereumNativeLightClientBootstrapV1, v1::payload::PayloadAccountV1};
 
 /// Return the chain of a canonically shaped, non-Backfill keeper advance without allocating
 /// a decoded verifier graph. This confers no source validity or advancement authority.
@@ -100,8 +99,10 @@ pub enum SccpSourceProofV1 {
     Ton(TonSourceProofV1),
     /// TON testnet frame.
     TonTestnet(TonSourceProofV1),
-    /// Solana event record with the signatures of Taira's committee.
-    Solana(SolanaSourceProofV1),
+    /// Solana certificate, parent links and the transaction that spends an event's witness nonce.
+    SolanaTestnet(SolanaSourceProofV1),
+    /// Ethereum Sepolia frame.
+    EthereumSepolia(EthereumSourceProofV1),
 }
 
 /// Light-client advance (`AdvanceSccpLightClientV1.advance`).
@@ -116,9 +117,12 @@ pub enum SccpSourceProofV1 {
     norito::derive::JsonDeserialize,
 )]
 #[norito(tag = "advance", content = "detail", rename_all = "snake_case")]
-#[allow(variant_size_differences)] // Solana's advance is its 96-byte signature inline.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_sccp::light_client::proof::SccpLcAdvanceV1")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "consensus wire type: Norito encodes `Box<T>` as a length-prefixed owned payload, so boxing a variant would change the canonical frame"
+)]
 pub enum SccpLcAdvanceV1 {
     /// Ethereum finalized `LightClientUpdate`s.
     Ethereum(EthereumLcAdvanceV1),
@@ -135,8 +139,10 @@ pub enum SccpLcAdvanceV1 {
     },
     /// TON testnet key-block hops.
     TonTestnet(TonLcAdvanceV1),
-    /// Solana's finalized clock with the signatures of Taira's committee.
-    Solana(SolanaLcAdvanceV1),
+    /// A newer finalized Solana block or the next epoch's validator set.
+    SolanaTestnet(SolanaLcAdvanceV1),
+    /// Finalized `LightClientUpdate`s of Ethereum Sepolia.
+    EthereumSepolia(EthereumLcAdvanceV1),
 }
 
 /// Parent-linked header segment of a `Backfill` advance.
@@ -158,6 +164,8 @@ pub enum SccpLcSegmentV1 {
     Ethereum(EthereumHeaderSegmentV1),
     /// BSC header RLPs, ascending, the last one a stored checkpoint.
     Bsc(BscHeaderSegmentV1),
+    /// Ethereum Sepolia execution header RLPs, in the same form.
+    EthereumSepolia(EthereumHeaderSegmentV1),
 }
 
 /// One quorum-valid record of equivocation evidence
@@ -185,6 +193,10 @@ pub enum SccpLcEvidenceV1 {
     Ton(TonLcEvidenceV1),
     /// TON testnet frame.
     TonTestnet(TonLcEvidenceV1),
+    /// A finalized Solana block.
+    SolanaTestnet(SolanaLcEvidenceV1),
+    /// Ethereum Sepolia frame.
+    EthereumSepolia(EthereumLcEvidenceV1),
 }
 
 /// Weak-subjectivity bootstrap (`SccpLcBootstrapV1.bytes`).
@@ -214,8 +226,10 @@ pub enum SccpLcBootstrapDataV1 {
     Ton(TonLcBootstrapV1),
     /// TON testnet frame.
     TonTestnet(TonLcBootstrapV1),
-    /// The Solana cluster and a finalized clock to start from.
-    Solana(SolanaLcBootstrapV1),
+    /// A Solana validator set and a block that it finalized.
+    SolanaTestnet(SolanaLcBootstrapV1),
+    /// Ethereum Sepolia frame.
+    EthereumSepolia(EthereumNativeLightClientBootstrapV1),
 }
 
 /// Stored consensus set (`SccpLcConsensusSetV1.set_bytes`).
@@ -241,8 +255,10 @@ pub enum SccpLcSetDataV1 {
     Ton(TonEpochV1),
     /// TON testnet frame.
     TonTestnet(TonEpochV1),
-    /// The Solana cluster whose events count.
-    Solana(SolanaClusterV1),
+    /// Solana validators of one epoch.
+    SolanaTestnet(SolanaEpochV1),
+    /// Ethereum Sepolia frame.
+    EthereumSepolia(EthereumSyncCommitteeSetV1),
 }
 
 macro_rules! impl_frame {
@@ -290,31 +306,37 @@ impl_frame!(SccpSourceProofV1, "source proof", {
     Bsc => BscMainnet,
     Ton => TonMainnet,
     TonTestnet => TonTestnet,
-    Solana => SolanaMainnet,
+    SolanaTestnet => SolanaTestnet,
+    EthereumSepolia => EthereumSepolia,
 });
 impl_frame!(SccpLcEvidenceV1, "evidence", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
     Ton => TonMainnet,
     TonTestnet => TonTestnet,
+    SolanaTestnet => SolanaTestnet,
+    EthereumSepolia => EthereumSepolia,
 });
 impl_frame!(SccpLcBootstrapDataV1, "bootstrap", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
     Ton => TonMainnet,
     TonTestnet => TonTestnet,
-    Solana => SolanaMainnet,
+    SolanaTestnet => SolanaTestnet,
+    EthereumSepolia => EthereumSepolia,
 });
 impl_frame!(SccpLcSetDataV1, "consensus set", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
     Ton => TonMainnet,
     TonTestnet => TonTestnet,
-    Solana => SolanaMainnet,
+    SolanaTestnet => SolanaTestnet,
+    EthereumSepolia => EthereumSepolia,
 });
 impl_frame!(SccpLcSegmentV1, "segment", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
+    EthereumSepolia => EthereumSepolia,
 });
 
 impl SccpLcAdvanceV1 {
@@ -343,7 +365,8 @@ impl SccpLcAdvanceV1 {
             Self::Bsc(_) => SccpNetworkV1::BscMainnet,
             Self::Ton(_) => SccpNetworkV1::TonMainnet,
             Self::TonTestnet(_) => SccpNetworkV1::TonTestnet,
-            Self::Solana(_) => SccpNetworkV1::SolanaMainnet,
+            Self::SolanaTestnet(_) => SccpNetworkV1::SolanaTestnet,
+            Self::EthereumSepolia(_) => SccpNetworkV1::EthereumSepolia,
             Self::Backfill { segment } => segment.network(),
         }
     }
@@ -428,12 +451,12 @@ pub enum SccpSourceEmitterV1 {
     Evm([u8; 20]),
     /// TON basechain account id.
     Ton([u8; 32]),
-    /// Solana program and route account.
+    /// Solana program and the bridge account that it holds.
     Solana {
-        /// The program that owns the record.
+        /// Program that recorded the event.
         program: [u8; 32],
-        /// The route that the record names.
-        route: [u8; 32],
+        /// Bridge account.
+        bridge: [u8; 32],
     },
 }
 
@@ -448,8 +471,8 @@ impl SccpSourceEmitterV1 {
             (Self::Ton(account), SccpDeploymentV1::Ton(deployment)) => {
                 *account == deployment.master_account
             }
-            (Self::Solana { program, route }, SccpDeploymentV1::Solana(deployment)) => {
-                *program == deployment.program && *route == deployment.route
+            (Self::Solana { program, bridge }, SccpDeploymentV1::Solana(deployment)) => {
+                *program == deployment.program && *bridge == deployment.bridge
             }
             _ => false,
         }

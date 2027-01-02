@@ -9,6 +9,8 @@ struct Milestone {
     objection: Option<Id>,
     resolution: Option<ReleaseV1>,
     settlement: Option<(FinalityV1, Id)>,
+    // At most one pending receipt may precede the terminal reconciliation.
+    superseded_pending: Option<Id>,
     outside: Option<guidance::SettlementV1>,
     // Only an authenticated consent can bind a counterparty to an order.
     foreign_signer: Option<AccountId>,
@@ -44,6 +46,14 @@ pub(super) struct Loan {
     fee_waived: u64,
     loss: Option<Id>,
     workout: Option<Id>,
+    valuation: Option<Id>,
+    // The first committed step releasing a positive fee reservation on a
+    // missed long-stop. A later replay never infers it from the tip clock.
+    pub(super) fee_lapsed_at: Option<u64>,
+    // Fixed at reservation from the origin's certified batch. The journal
+    // authenticates both the classification and the subsequent certificate.
+    plant: bool,
+    commissioning: Option<Id>,
 }
 
 impl Loan {
@@ -322,6 +332,10 @@ impl Loan {
             fee_waived: 0,
             loss: None,
             workout: None,
+            valuation: None,
+            fee_lapsed_at: None,
+            plant: false,
+            commissioning: None,
         })
     }
 
@@ -334,9 +348,10 @@ impl Loan {
     }
 
     // The selected fee can still be earned until the first cancellation,
-    // write-off or discharge. Amendments cannot reprice the original quote.
+    // missed commissioning, write-off or discharge. Amendments cannot reprice the original quote.
     pub(super) fn pending_fee(&self) -> Result<u64> {
         if !self.subscribed
+            || self.fee_lapsed_at.is_some()
             || matches!(self.stage, StageV1::Closed | StageV1::Impaired)
             || self.milestones.values().any(|row| row.cancelled)
         {
@@ -390,12 +405,96 @@ impl Loan {
         ))
     }
 
+    fn fresh_certificate(&self, evidence: Id) -> bool {
+        evidence != [0; 32]
+            && evidence != self.c.title
+            && !self
+                .quotes
+                .values()
+                .any(|q| q.evidence == evidence || q.fx == Some(evidence))
+            && !self.refusals.values().any(|v| *v == evidence)
+            && !self.approvals.values().any(|v| *v == evidence)
+            && !self.milestones.values().any(|row| {
+                row.inspection
+                    .iter()
+                    .chain(&row.resolution)
+                    .any(|proof| proof.inspection == evidence)
+                    || row.objection == Some(evidence)
+                    || row.superseded_pending == Some(evidence)
+                    || row
+                        .outside
+                        .as_ref()
+                        .is_some_and(|s| s.contains_evidence(evidence))
+                    || row.settlement.is_some_and(|(_, proof)| proof == evidence)
+            })
+    }
+
+    // Releasing the last draw and cancelling the last unused draw have
+    // the same effect on service. A wholly unused order closes normally.
+    fn draws_resolved(&mut self) {
+        if self.undrawn == 0 {
+            self.stage = if self.plant && self.outstanding != 0 {
+                StageV1::Commissioning
+            } else {
+                StageV1::Current
+            };
+        }
+    }
+
+    // The authenticated cut or execution height bounds retained evidence.
+    // Reaching maturity alone does not mutate an idle order.
+    pub(super) fn validate_at(&self, m: &MandateV1, height: u64) -> Result<()> {
+        if self.fee_lapsed_at.is_some_and(|at| at > height)
+            || (self.workout.is_some() && height <= self.c.due)
+        {
+            return Err(R::Evidence);
+        }
+        self.validate(m)
+    }
+
     pub(super) fn validate(&self, m: &MandateV1) -> Result<()> {
         self.c.validate(m)?;
         if !matches!(m.funding, FundingV1::Subscribed | FundingV1::Productive) {
             return Err(R::Unauthorized);
         }
+        let waiting = self.plant && self.commissioning.is_none();
         if self.stage == StageV1::Facility
+            || (self.plant
+                && (m.rules.priority == confirmed_order_priority()
+                    || !self.subscribed
+                    || !self.c.has_commissioning_window()
+                    || matches!(self.stage, StageV1::Quoting | StageV1::Selected)))
+            || self.commissioning.is_some_and(|evidence| {
+                !self.plant
+                    || !self.fresh_certificate(evidence)
+                    || !self.has_paid()
+                    || !matches!(
+                        self.stage,
+                        StageV1::Current | StageV1::Workout | StageV1::Impaired | StageV1::Closed
+                    )
+            })
+            || (self.stage == StageV1::Commissioning && (!waiting || self.outstanding == 0))
+            || (self.stage == StageV1::Workout && self.workout.is_none())
+            || (waiting
+                && (self.stage == StageV1::Current || self.fees_paid != 0 || self.fee_waived != 0))
+            || self
+                .fee_lapsed_at
+                .is_some_and(|h| !waiting || h <= self.c.due)
+            || (self.fee_lapsed_at.is_some() && self.quote()?.fee == 0)
+            // Every workout is after maturity. Cancellation can have
+            // discharged the fee already, before the long-stop expired.
+            || (waiting
+                && self.workout.is_some()
+                && self.fee_lapsed_at.is_none()
+                && !self.milestones.values().any(|row| row.cancelled)
+                && self.quote()?.fee > 0)
+            || self
+                .workout
+                .is_some_and(|w| w == [0; 32] || self.commissioning == Some(w))
+            || self.valuation.is_some() != self.loss.is_some()
+            || self.valuation.is_some_and(|v| {
+                v == [0; 32] || self.commissioning == Some(v) || self.workout == Some(v)
+            })
             || (self.stage == StageV1::Quoting && self.selected.is_some())
             || (!matches!(self.stage, StageV1::Quoting | StageV1::Closed)
                 && self.selected.is_none())
@@ -478,6 +577,12 @@ impl Loan {
             if row.foreign_signer.as_ref().map(digest).transpose()? != foreign
                 || row.resolution.is_some() && row.objection.is_none()
                 || row.objection == Some([0; 32])
+                || row.superseded_pending.is_some_and(|prior| {
+                    prior == [0; 32]
+                        || row.settlement.is_none_or(|(state, proof)| {
+                            state == FinalityV1::Pending || prior == proof
+                        })
+                })
                 || row
                     .settlement
                     .is_some_and(|(_, evidence)| evidence == [0; 32])
@@ -493,7 +598,7 @@ impl Loan {
                     && row
                         .outside
                         .as_ref()
-                        .is_some_and(|s| !s.is_empty() && !s.cancelled()))
+                        .is_some_and(|s| !s.is_empty() && !s.cancelled() && !s.consents_only()))
             {
                 return Err(R::Evidence);
             }
@@ -534,7 +639,11 @@ impl Loan {
             || self.protection > sub(self.c.principal, self.c.junior()?)?
             || (matches!(
                 self.stage,
-                StageV1::Current | StageV1::Workout | StageV1::Impaired | StageV1::Closed
+                StageV1::Current
+                    | StageV1::Commissioning
+                    | StageV1::Workout
+                    | StageV1::Impaired
+                    | StageV1::Closed
             ) && self.undrawn != 0)
         {
             return Err(R::Evidence);
@@ -623,6 +732,8 @@ impl Loan {
             return Err(R::Closed);
         }
         let previous_fee = self.pending_fee()?;
+        let lapse_fee =
+            previous_fee != 0 && self.plant && self.commissioning.is_none() && height > self.c.due;
         match &op.action {
             Quote(q) if initial_stage == Quoting => {
                 self.accept_quote(signer, height)?;
@@ -719,6 +830,7 @@ impl Loan {
                     return Err(R::Expired);
                 }
                 book.reserve(m, &self.c, self.protection, height)?;
+                self.plant = book.requires_commissioning(&self.c)?;
                 self.undrawn = self.c.principal;
                 self.junior_undrawn = self.c.junior()?;
                 self.stage = Reserved;
@@ -772,8 +884,10 @@ impl Loan {
                 self.stage = Working;
             }
             Settlement { claim, action } if matches!(initial_stage, Reserved | Working) => {
-                // Even the first consent would create a new reconciliation
-                // obligation. Existing pledges still need the custodian's Cancel.
+                let review = action.is_cancel() && signer == &m.appeal;
+                let fresh = !review || self.fresh_certificate(action.evidence);
+                // Close intake after start lapses. A pledge still requires a
+                // signed cancellation even when consent alone could expire.
                 if initial_stage == Reserved
                     && !action.is_cancel()
                     && self.start_lapsed(book, m, height)?
@@ -795,6 +909,12 @@ impl Loan {
                     return Err(R::Closed);
                 }
                 let settlement = row.outside.as_mut().ok_or(R::Evidence)?;
+                if action.is_cancel() && settlement.cancelled() {
+                    return Err(R::Closed);
+                }
+                if !fresh {
+                    return Err(R::Evidence);
+                }
                 let actor = digest(signer)?;
                 settlement.apply(guidance::SettlementEventV1 {
                     operation: op.operation,
@@ -885,6 +1005,9 @@ impl Loan {
                     .iter()
                     .find(|item| item.id == *claim)
                     .ok_or(R::Evidence)?;
+                // A cancellation and a compensation are independent findings,
+                // even when the original reviewer signs both in the same block.
+                let fresh = *status != FinalityV1::Compensated || self.fresh_certificate(*evidence);
                 let row = self.milestones.get_mut(claim).ok_or(R::Evidence)?;
                 let pending = matches!(row.settlement, Some((FinalityV1::Pending, _)));
                 if *status == FinalityV1::Covered
@@ -896,6 +1019,9 @@ impl Loan {
                     require(signer, &m.appeal)?;
                     if !pending {
                         return Err(R::Pending);
+                    }
+                    if !fresh {
+                        return Err(R::Evidence);
                     }
                 } else {
                     require(signer, &m.custodian)?;
@@ -928,6 +1054,7 @@ impl Loan {
                 {
                     return Err(R::Closed);
                 }
+                row.superseded_pending = row.settlement.map(|(_, proof)| proof);
                 row.settlement = Some((*status, *evidence));
             }
             Release(id) if initial_stage == Working => {
@@ -999,15 +1126,47 @@ impl Loan {
                 } else {
                     cash.push(Cash::Pay(recipient.clone(), n));
                 }
-                if self.undrawn == 0 {
-                    self.stage = Current;
-                }
+                self.draws_resolved();
             }
             Expire if matches!(initial_stage, Quoting | Selected | Reserved | Working) => {
-                self.expire(book, m, height, cash)?;
+                self.expire(book, m, height, lapse_fee, cash)?;
             }
-            Repay(n) if matches!(initial_stage, Current | StageV1::Workout | Working) => {
+            // Anyone can clear an impossible fee. This does not discharge
+            // any principal, external claim, protection or unused draw.
+            Expire if initial_stage == Commissioning && lapse_fee => {}
+            Commission(evidence) if initial_stage == Commissioning => {
+                if signer == &m.appeal {
+                    if height <= self.c.review_at()? {
+                        return Err(R::Pending);
+                    }
+                } else {
+                    require(signer, &self.c.inspector)?;
+                }
+                if height > self.c.due {
+                    return Err(R::Expired);
+                }
+                if !self.fresh_certificate(*evidence) {
+                    return Err(R::Evidence);
+                }
+                self.commissioning = Some(*evidence);
+                self.stage = Current;
+            }
+            Repay(n)
+                if matches!(
+                    initial_stage,
+                    Current | StageV1::Workout | Working | Commissioning
+                ) =>
+            {
                 self.require_payer(signer)?;
+                // No ordinary service during construction. After the inclusive
+                // long-stop a payer can cure arrears without waiting for either
+                // the inspector or manager. A partial cure leaves the remainder
+                // overdue and does not create write-off authority.
+                // A pending external receipt can keep an undrawn claim open
+                // after its last release height. That claim remains reserved.
+                if self.plant && self.commissioning.is_none() && height <= self.c.due {
+                    return Err(R::Pending);
+                }
                 if *n == 0 || *n > self.outstanding {
                     return Err(R::Limit);
                 }
@@ -1057,7 +1216,9 @@ impl Loan {
                 self.fee_waived = *amount;
                 self.stage = Closed;
             }
-            ActionV1::Workout(evidence) if initial_stage == Current && self.outstanding > 0 => {
+            ActionV1::Workout(evidence)
+                if matches!(initial_stage, Current | Commissioning) && self.outstanding > 0 =>
+            {
                 // After sunset the title custodian can record arrears if the old
                 // operator disappears. Always use the original loan's officers.
                 // The independent valuation and write-off still require its auditor.
@@ -1070,7 +1231,7 @@ impl Loan {
                 if height <= self.c.due {
                     return Err(R::Pending);
                 }
-                if *evidence == [0; 32] {
+                if *evidence == [0; 32] || self.commissioning == Some(*evidence) {
                     return Err(R::Evidence);
                 }
                 self.workout = Some(*evidence);
@@ -1079,6 +1240,8 @@ impl Loan {
             WriteOff(r) if initial_stage == StageV1::Workout => {
                 require(signer, &m.auditor)?;
                 if r.valuation == [0; 32]
+                    || self.commissioning == Some(r.valuation)
+                    || self.workout == Some(r.valuation)
                     || r.outstanding != self.outstanding
                     || r.protected != self.senior_exposure()?.min(self.protection)
                 {
@@ -1102,6 +1265,7 @@ impl Loan {
                 book.totals.outstanding = sub(book.totals.outstanding, self.outstanding)?;
                 self.outstanding = 0;
                 self.loss = Some(op.operation);
+                self.valuation = Some(r.valuation);
                 self.stage = Impaired;
             }
             Recover { loss, amount } if initial_stage == Impaired => {
@@ -1128,7 +1292,10 @@ impl Loan {
         }
         if self.outstanding == 0
             && self.undrawn == 0
-            && matches!(self.stage, Current | StageV1::Workout | Impaired)
+            && matches!(
+                self.stage,
+                Current | StageV1::Workout | Impaired | Commissioning
+            )
         {
             if self.protection > 0 {
                 cash.push(Cash::Refund(self.provider()?.clone(), self.protection));
@@ -1141,20 +1308,27 @@ impl Loan {
                     self.stage = Closed;
                 }
             } else {
-                self.stage =
-                    if self.quote()?.fee == 0 || self.milestones.values().any(|v| v.cancelled) {
-                        Closed
-                    } else {
-                        Current
-                    };
+                // A principal cure after the construction long-stop
+                // cannot turn unfinished plant into fee-bearing service.
+                self.stage = if (self.plant && self.commissioning.is_none())
+                    || self.quote()?.fee == 0
+                    || self.milestones.values().any(|v| v.cancelled)
+                {
+                    Closed
+                } else {
+                    Current
+                };
             }
+        }
+        if lapse_fee {
+            self.fee_lapsed_at = Some(height);
         }
         // Reserve room for the fee atomically with subscription. Payment
         // exchanges that reservation for realized fees in the same revision.
         let pending = add(sub(book.pending_fees, previous_fee)?, self.pending_fee()?)?;
         add(book.totals.fees, pending)?;
         book.pending_fees = pending;
-        self.validate(m)?;
+        self.validate_at(m, height)?;
         book.validate()
     }
 
@@ -1188,6 +1362,7 @@ impl Loan {
         book: &mut Book,
         m: &MandateV1,
         h: u64,
+        lapse_fee: bool,
         cash: &mut Vec<Cash>,
     ) -> Result<()> {
         use StageV1::*;
@@ -1219,13 +1394,13 @@ impl Loan {
             return Ok(());
         }
         // Once Start is impossible, return untouched funds together. An
-        // unresolved external pledge still needs the custodian's cancellation.
+        // unresolved external pledge still needs an authorized cancellation.
         let missed_start = self.stage == Reserved
             && self.start_lapsed(book, m, h)?
             && self.milestones.values().all(|row| {
-                row.outside
-                    .as_ref()
-                    .is_none_or(|s| s.is_empty() || s.cancelled())
+                row.outside.as_ref().is_none_or(|s| {
+                    s.is_empty() || s.cancelled() || (h > s.terms().deadline && s.consents_only())
+                })
             });
         let mut unused = 0;
         let mut junior = 0;
@@ -1238,10 +1413,9 @@ impl Loan {
             // even after abolition. No release is possible later, so a reviewer
             // who never answers then leaves the refusal in place.
             if h <= c.deadline && row.objection.is_some() && row.resolution.is_none()
-                || row
-                    .outside
-                    .as_ref()
-                    .is_some_and(|s| !s.is_empty() && !s.cancelled())
+                || row.outside.as_ref().is_some_and(|s| {
+                    !s.is_empty() && !s.cancelled() && (h <= c.deadline || !s.consents_only())
+                })
                 || matches!(row.settlement, Some((FinalityV1::Pending, _)))
             {
                 continue;
@@ -1254,7 +1428,7 @@ impl Loan {
             }
         }
         if unused == 0 {
-            return Err(R::Pending);
+            return if lapse_fee { Ok(()) } else { Err(R::Pending) };
         }
         book.discharge(
             &self.c,
@@ -1286,7 +1460,7 @@ impl Loan {
                     }
                 }
             }
-            self.stage = Current;
+            self.draws_resolved();
         }
         Ok(())
     }

@@ -35,6 +35,7 @@ CAPITAL = "crates/iroha_data_model/src/governance/economics/guidance/capital.rs"
 PAID_COST = "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs"
 FINANCE = "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs"
 BOOK = "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs"
+ORDER = "crates/iroha_data_model/src/governance/economics/order.rs"
 LOAN = "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs"
 ORIGIN = "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs"
 AUTHORITY_MODEL = "crates/iroha_data_model/src/governance/economics/authority.rs"
@@ -78,7 +79,7 @@ MODULES = {
         advance_unopened_checked,
     };""",),
     "crates/iroha_data_model/src/governance/mod.rs": ("pub mod anonymous_ballot;", "pub mod economics;"),
-    "crates/iroha_data_model/src/governance/economics.rs": ("pub mod guidance;", "pub mod authority;", "pub mod roll;"),
+    "crates/iroha_data_model/src/governance/economics.rs": ("pub mod guidance;", "pub mod authority;", "pub mod roll;", "mod order;"),
     AUTHORITY: ("mod roll;", "mod lineage;", "mod offices;"),
     ROLL_MODEL: ("pub const ROBUST_JURY_SEATS_V1: u16 = 4;",
                  "pub const SMALLEST_ROLL_V1: u16 = 3 * 2 * ROBUST_JURY_SEATS_V1;",
@@ -210,7 +211,12 @@ ITEMS = {
     "economic_paid": (LOAN, "Loan", "pub(super) fn has_paid("),
     "economic_retained": (LOAN, "Loan", "pub(super) fn retained("),
     "economic_deadline": (LOAN, "Loan", "fn reservation_deadline("),
+    "economic_review_at": (ORDER, "CommitmentV1", "pub fn review_at("),
+    "economic_calendar": (ORDER, "CommitmentV1", "#[must_use] pub fn has_commissioning_window("),
+    "economic_resolved": (LOAN, "Loan", "fn draws_resolved("),
+    "economic_counts": (BOOK, "Book", "pub(super) fn clearing_outcomes("),
     "economic_award": (BOOK, "Book", "pub(super) fn check_award("),
+    "economic_purpose": (BOOK, "Book", "pub(super) fn requires_commissioning("),
     "economic_reserve": (BOOK, "Book", "pub(super) fn reserve("),
     "economic_discharge": (BOOK, "Book", "pub(super) fn discharge("),
     "economic_can_release": (BOOK, "Book", "pub(super) fn can_release("),
@@ -329,9 +335,10 @@ more("time_stmt", """if at.timestamp_ms < due_ms {return Err(
     "  guard (!(atPass.time < deadline))\n")
 rule("time_stmt", "Ok(())", "  pure ()")
 rule("recognized", """#[must_use] pub fn is_recognized(&self) -> bool {
-    (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32]
+    (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32]
 }""", """def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
+  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization ||
+    authorization == c.operatorAuthorization) && plan != 0
 
 """)
 rule("validate", """fn validate_with(&self, qualification: Option<Digest512>,) ->
@@ -970,8 +977,19 @@ ORIGIN_COLUMNS = (
     "junior_released", "junior_lost", "junior_recovered",
 )
 rule("economic_origin_bound", """fn bound(row: &MandateSummaryV1, m: &MandateV1, id: Id) -> Result<()> {
+    let confirmed = m.rules.priority == confirmed_order_priority();
     if row.mandate != id || row.facility != m.facility || row.sequence != m.sequence
         || row.currency != m.currency || row.funding != m.funding || row.predecessor != m.predecessor
+        || match row.clearing {
+            None => !confirmed && row.outcomes.filed != 0,
+            Some(c) => {
+                confirmed
+                    || c.sealed_at <= m.starts
+                    || c.sealed_at > m.review
+                    || c.expires_at > m.expires.saturating_add(1)
+                    || (c.positive > 0 && m.review.saturating_sub(c.sealed_at) < 2)
+            }
+        }
     {
         return Err(R::Evidence);
     }
@@ -983,9 +1001,16 @@ rule("economic_origin_bound", """fn bound(row: &MandateSummaryV1, m: &MandateV1,
 def originColumns : List OriginColumn :=
   [""" + ", ".join("." + c for c in ORIGIN_COLUMNS) + """]
 
-/-- Each identity is abstracted by equality. The two full row validations
-and outcome accounting are supplied by the host. The balances omit the
-shared reserve, for which a separate equality is checked. Before and
+/-- Immutable fields of an intake read by the mandate binding guard. -/
+structure OriginClearing where
+  sealedAt : Nat
+  expiresAt : Nat
+  positive : Nat
+
+/-- Each identity is abstracted by equality. Both bindings use the same
+mandate and seal. The host supplies each full row validation (including
+the award count limit) and the result of recording the order outcome.
+The balances omit the shared reserve, which has a separate equality. Before and
 after custody are net of reserved payouts. The two guarded subtractions
 must both succeed before a successful posting has this projection. -/
 structure OriginPosting where
@@ -1001,6 +1026,13 @@ structure OriginPosting where
   sameCurrency : Bool
   sameFunding : Bool
   samePredecessor : Bool
+  confirmed : Bool
+  starts : Nat
+  review : Nat
+  expires : Nat
+  clearing : Option OriginClearing
+  previousFiled : Nat
+  postedFiled : Nat
   previousValid : Bool
   administration : Nat
   nextAdministration : Nat
@@ -1013,9 +1045,17 @@ structure OriginPosting where
   outcomeAccepted : Bool
   resultValid : Bool
 
-def rustEconomicOriginBound (s : OriginPosting) : Bool :=
+def rustEconomicClearingBound (s : OriginPosting) (filed : Nat) : Bool :=
+  match s.clearing with
+  | none => s.confirmed || filed == 0
+  | some c =>
+    !s.confirmed && decide (s.starts < c.sealedAt ∧ c.sealedAt ≤ s.review ∧
+      c.expiresAt ≤ satAdd s.expires 1 ∧ (c.positive = 0 ∨ 2 ≤ s.review - c.sealedAt))
+
+def rustEconomicOriginBound (s : OriginPosting) (filed : Nat) (valid : Bool) : Bool :=
   s.previousId == s.opId && s.previousFacility == s.termsFacility &&
-    s.sameSequence && s.sameCurrency && s.sameFunding && s.samePredecessor && s.previousValid
+    s.sameSequence && s.sameCurrency && s.sameFunding && s.samePredecessor &&
+    rustEconomicClearingBound s filed && valid
 
 """)
 rule("economic_post", """pub(super) fn post(
@@ -1041,16 +1081,18 @@ rule("economic_post", """pub(super) fn post(
         reserved_payouts: 0,
     };
     order.record_outcome(&op.action, &mut row.outcomes)?;
-    row.validate()?;
+    bound(&row, m, op.mandate)?;
     Ok(row)
 }""", """/-- Successful posting relation, including every checked arithmetic result. -/
 def rustEconomicPost (s : OriginPosting) : Bool :=
-  rustEconomicOriginBound s && s.orderId == s.opId && s.orderBusiness == s.business &&
+  rustEconomicOriginBound s s.previousFiled s.previousValid &&
+    s.orderId == s.opId && s.orderBusiness == s.business &&
     s.opFacility == s.termsFacility && s.business != s.termsFacility &&
     s.administration == s.nextAdministration &&
     originColumns.all (fun c =>
       rustEconomicMovement (s.original c) (s.before c) (s.after c) == some (s.posted c)) &&
-    s.nextOriginAdministration == 0 && s.nextOriginReserved == 0 && s.outcomeAccepted && s.resultValid
+    s.nextOriginAdministration == 0 && s.nextOriginReserved == 0 && s.outcomeAccepted &&
+    rustEconomicOriginBound s s.postedFiled s.resultValid
 
 """)
 rule("economic_funding", """fn loan_funding(funding: FundingV1) -> Result<(), RefusalV1> {
@@ -2234,6 +2276,17 @@ rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) 
             if fill > row.requested {
                 return Err(RefusalV1::Limit);
             }
+            // At the earliest, quotes close at height + 1 and the draw
+            // deadline is height + 2. A plant also needs two more heights
+            // before maturity. Zero allocations create no such obligation.
+            if fill > 0 && row.priority == PriorityV1::Plant {
+                if mandate.limits.term_blocks < 3 {
+                    return Err(RefusalV1::InvalidTerms);
+                }
+                if height.checked_add(4).is_none_or(|due| due == u64::MAX) {
+                    return Err(RefusalV1::Expired);
+                }
+            }
             remaining = remaining.checked_sub(fill).ok_or(RefusalV1::Limit)?;
             fills.insert(row.order, fill);
         }
@@ -2241,8 +2294,14 @@ rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) 
             return Err(RefusalV1::Evidence);
         }
         Ok(fills)
-    }""", """/-- Observations of checked requests and the deterministic allocation map.
-Each pair is the requested amount and the rank's removed grant (zero when absent).
+    }""", """/-- One request and the grant removed for its rank (zero when absent).
+Plant priority is read from the very same certified application. -/
+structure EconomicFill where
+  requested : Nat
+  fill : Nat
+  plant : Bool
+
+/-- Observations of checked requests and the deterministic allocation map.
 `ownIdentities` records that every row's order commits to the facility and producer.
 The result projects the residual budget after walking every application. -/
 structure EconomicBatch where
@@ -2259,20 +2318,24 @@ structure EconomicBatch where
   grantCount : Nat
   requestCount : Nat
   backed : Nat
-  rows : List (Nat × Nat)
+  termBlocks : Nat
+  rows : List EconomicFill
   allGrantsConsumed : Bool
 
-def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
+def rustEconomicFills : Nat → List EconomicFill → Option Nat
   | left, [] => some left
-  | left, (requested, fill) :: rest =>
-    if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
+  | left, row :: rest =>
+    if row.fill ≤ row.requested ∧ row.fill ≤ left then rustEconomicFills (left - row.fill) rest
+    else none
 
 def rustEconomicClear (batch : EconomicBatch) (review height : Nat) : Option Nat := do
   guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧ batch.ownIdentities ∧
     0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
     batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
-    (batch.rows.any (fun r => r.2 != 0) →
+    (batch.rows.any (fun r => r.fill != 0) →
       height + 2 ≤ u64Max ∧ height + 2 ≤ review ∧ height + 2 < batch.expiresAt) ∧
+    (batch.rows.any (fun r => r.plant && r.fill != 0) →
+      3 ≤ batch.termBlocks ∧ height + 4 < u64Max) ∧
     batch.grantCount = batch.requestCount ∧ batch.ranksChecked)
   let left ← rustEconomicFills batch.backed batch.rows
   guard batch.allGrantsConsumed
@@ -2302,7 +2365,7 @@ rule("economic_seal", """pub(super) fn seal_clearing(
     (alreadySealed : Bool) (g : EconomicGuidance) : Option Nat :=
   if signer = auditor ∧ rustEconomicAdmits action batch.start review height ∧
       rustEconomicReady b ∧ alreadySealed = false ∧
-      (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g)
+      (b.productive → batch.rows.any (fun r => r.fill != 0) → rustEconomicGuidance g)
   then rustEconomicClear batch review height
   else none
 
@@ -2327,7 +2390,8 @@ rule("economic_availability", """pub(super) fn check_seal_availability(
         Ok(())
     }""", """/-- The row identities and the fill map are observations of the
 staged seal. Live checks read the global indexes. Replay supplies indexes
-reconstructed at this facility's own sequence number. -/
+reconstructed at this facility's own sequence number. Full restore also
+checks the authenticated inter-facility order of availability changes. -/
 structure EconomicSealRow where
   order : Nat
   receipt : Nat
@@ -2389,6 +2453,75 @@ def rustEconomicDeadline (first : Option Nat) (titleUntil : Nat)
   return deadline
 
 """)
+rule("economic_review_at", """pub fn review_at(&self) -> Result<u64, RefusalV1> {
+        let last = self
+            .schedule
+            .iter()
+            .map(|claim| claim.deadline)
+            .max()
+            .ok_or(RefusalV1::InvalidTerms)?;
+        let remaining = self.due.checked_sub(last).ok_or(RefusalV1::InvalidTerms)?;
+        last.checked_add(remaining.div_ceil(2).max(1))
+            .ok_or(RefusalV1::Overflow)
+    }""", """/-- The maximum is over every deadline, including a claim resolved early. -/
+def rustEconomicReviewAt (deadlines : List Nat) (due : Nat) : Option Nat :=
+  match deadlines.max? with
+  | none => none
+  | some last =>
+    if last ≤ due ∧ last + max 1 ((due - last + 1) / 2) ≤ u64Max then
+      some (last + max 1 ((due - last + 1) / 2))
+    else none
+
+""")
+rule("economic_calendar", """#[must_use] pub fn has_commissioning_window(&self) -> bool {
+        !self.schedule.is_empty()
+            && self.schedule.iter().all(|c| {
+                c.deadline
+                    .checked_add(2)
+                    .is_some_and(|first| first <= self.due)
+            })
+    }""", """def rustEconomicCalendar (deadlines : List Nat) (due : Nat) : Bool :=
+  !deadlines.isEmpty && deadlines.all fun d => decide (d + 2 ≤ u64Max ∧ d + 2 ≤ due)
+
+""")
+rule("economic_resolved", """fn draws_resolved(&mut self) {
+        if self.undrawn == 0 {
+            self.stage = if self.plant && self.outstanding != 0 {
+                StageV1::Commissioning
+            } else {
+                StageV1::Current
+            };
+        }
+    }""", """inductive DrawResult where
+  | unchanged | commissioning | current
+  deriving DecidableEq
+
+/-- Stage immediately after resolving a draw, before the zero-debt close. -/
+def rustEconomicDrawsResolved (plant : Bool) (undrawn outstanding : Nat) : DrawResult :=
+  if undrawn = 0 then
+    if plant && outstanding != 0 then .commissioning else .current
+  else .unchanged
+
+""")
+rule("economic_counts", """pub(super) fn clearing_outcomes(&self, height: u64) -> Result<reads::ClearingOutcomesV1> {
+        let seal = self.clearing.as_ref().ok_or(R::Evidence)?;
+        let positive = seal.fills.values().filter(|&&fill| fill > 0).count();
+        Ok(reads::ClearingOutcomesV1 {
+            sealed_at: height,
+            expires_at: seal.batch.policy.expires_at,
+            zero_fill: u64::try_from(seal.fills.len() - positive).map_err(|_| R::Overflow)?,
+            positive: u64::try_from(positive).map_err(|_| R::Overflow)?,
+        })
+    }""", """/-- The map is ordered by distinct application keys and bounded by the
+intake limit, so each count fits u64. Absent intake has no projection. -/
+def rustEconomicCounts (height expiry : Nat) (fills : Option (List Nat)) :
+    Option (OriginClearing × Nat) := do
+  let amounts ← fills
+  let positive := (amounts.filter (fun n => decide (0 < n))).length
+  guard (positive ≤ u64Max ∧ amounts.length - positive ≤ u64Max)
+  return (⟨height, expiry, positive⟩, amounts.length - positive)
+
+""")
 rule("economic_award", """pub(super) fn check_award(
         &self, c: &CommitmentV1, height: u64, locked: Option<u64>,
     ) -> Result<()> {
@@ -2413,6 +2546,9 @@ rule("economic_award", """pub(super) fn check_award(
         {
             return Err(R::Evidence);
         }
+        if application.priority == guidance::PriorityV1::Plant && !c.has_commissioning_window() {
+            return Err(R::InvalidTerms);
+        }
         let fill = seal.fills.get(&c.order).copied().ok_or(R::Evidence)?;
         let required = guidance::mul_ceil(c.principal, batch.policy.first_loss_bp, guidance::BASIS)?;
         if c.principal > fill || locked.is_some_and(|n| n < required) {
@@ -2433,6 +2569,9 @@ rule("economic_award", """pub(super) fn check_award(
   own : Nat
   deposits : Nat -- Number of signed contributor rows.
   juniorChecked : Bool
+  plant : Bool
+  deadlines : List Nat
+  due : Nat
   hasFill : Bool
   fill : Nat
   firstLossBp : Nat
@@ -2445,10 +2584,35 @@ def rustEconomicAward (b : EconomicBook) (producer group : Nat)
     (a.sealed && a.sameMandate && a.currentTerms &&
       decide (a.height < a.expiresAt ∧ a.quoteUntil + 1 ≤ u64Max ∧ a.quoteUntil + 1 < a.expiresAt) &&
       a.hasApplication && a.sameReceipt && a.sameProducer && a.own == 0 && a.deposits == 0 &&
-      a.juniorChecked && junior == 0 && a.hasFill &&
+      a.juniorChecked && junior == 0 &&
+      (!a.plant || rustEconomicCalendar a.deadlines a.due) && a.hasFill &&
       match rustEconomicCeil principal a.firstLossBp 10000 with
       | none => false
       | some n => decide (principal ≤ a.fill) && !(locked.any fun x => decide (x < n))))
+
+""")
+rule("economic_purpose", """pub(super) fn requires_commissioning(&self, c: &CommitmentV1) -> Result<bool> {
+        if self.terms.rules.priority == confirmed_order_priority() {
+            return Ok(false);
+        }
+        let batch = &self.clearing.as_ref().ok_or(R::Pending)?.batch;
+        if batch.mandate != c.mandate || c.mandate != self.terms.id()? {
+            return Err(R::Stale);
+        }
+        let producer = digest(&c.producer)?;
+        let row = batch
+            .applications
+            .iter()
+            .filter(|row| row.order == c.order)
+            .find(|row| row.receipt == c.title && row.producer == producer)
+            .ok_or(R::Evidence)?;
+        Ok(row.priority == guidance::PriorityV1::Plant)
+    }""", """/-- The lookup is in the same map as admission, with unique order IDs. -/
+def rustEconomicPurpose (a : EconomicAward) : Option Bool := do
+  if a.confirmedOrder then return false
+  guard (a.sealed && a.sameMandate && a.currentTerms)
+  guard (a.hasApplication && a.sameReceipt && a.sameProducer)
+  return a.plant
 
 """)
 rule("economic_reserve", """pub(super) fn reserve(

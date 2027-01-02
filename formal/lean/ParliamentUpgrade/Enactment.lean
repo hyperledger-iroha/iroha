@@ -90,6 +90,8 @@ structure Context where
   ownerAuthorization : Nat
   /-- Recognized by the header parser, never sufficient for the active deployment. -/
   otherOwnerAuthorization : Nat
+  /-- The rule of a later network, recognized by the header parser in the same way. -/
+  operatorAuthorization : Nat
   activeBootstrap : Option Nat
   /-- The exact selected result owner, including compiled service closure and table. -/
   selected : Bool

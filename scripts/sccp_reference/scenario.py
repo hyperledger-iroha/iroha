@@ -39,21 +39,9 @@ CALL_NAMES = {
 }
 
 
-# The instruction of a Solana step (§5.6). It has no inline entry points: a certificate is submitted first.
-SOLANA_CALL_NAMES = {
-    "submitCheckpoints": "submit",
-    "finalizeFromCheckpoint": "finalize",
-    "applyControlFromCheckpoint": "apply_control",
-    "voidExpiredFromCheckpoint": "void_expired",
-    "voidFrozen": "void_frozen",
-}
-
-
 def call_name(flavor: str, evm_name: str) -> str:
     """The name a step of `flavor` records for the entry point `evm_name`."""
-    if flavor == "evm":
-        return evm_name
-    return (SOLANA_CALL_NAMES if flavor == "solana" else CALL_NAMES)[evm_name]
+    return evm_name if flavor == "evm" else CALL_NAMES[evm_name]
 
 
 class CertificatePool:
@@ -155,8 +143,6 @@ class Scenario:
             expected["stopped"] = result["stopped"]
         if "return" in result:
             expected["return"] = result["return"]
-        if "record" in result:
-            expected["record"] = result["record"]
         submitted = list(inputs.get("certificates", [])) + ([inputs["certificate"]] if "certificate" in inputs else [])
         expected["events"] = self._events(result.get("events", []), submitted)
         step = {"call": call, "now_ms": now_ms, **inputs, "expected": expected, "state_after": self.dest.state.as_json(now_ms)}
@@ -180,7 +166,7 @@ class Scenario:
         next_keys = [None if nxt is None else nxt.keys for _, _, _, nxt in certs]
         result = self.dest.submit_checkpoints([c for c, *_ in certs], now_ms, next_keys)
         inputs = {"certificates": ids}
-        if self.dest.stores_keys:
+        if self.deployment.flavor == "ton":
             inputs["next_keys"] = [None if nxt is None else nxt.name for *_, nxt in certs]
         return self._record(self._call("submitCheckpoints"), inputs, now_ms, result, expect)
 
@@ -213,8 +199,7 @@ class Scenario:
 
     def void_frozen(self, first: int, count: int, now_ms: int, expect: str | None = None) -> dict:
         result = self.dest.void_frozen(first, count, now_ms)
-        inputs = {"nonce": first} if self.deployment.flavor == "solana" else {"firstNonce": str(first), "count": count}
-        return self._record(self._call("voidFrozen"), inputs, now_ms, result, expect)
+        return self._record(self._call("voidFrozen"), {"firstNonce": str(first), "count": count}, now_ms, result, expect)
 
     def views(self, now_ms: int) -> None:
         self._tick("views", now_ms)

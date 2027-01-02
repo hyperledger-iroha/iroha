@@ -19,6 +19,9 @@ structure Env where
   pulse : Nat → Nat → Nat → Bool
   /-- Some verified pulse exists at `(beacon, height)`. -/
   pulseAt : Nat → Nat → Bool
+  /-- `verified_pq_governance_pulse_v1`: the opening that the certified headers record for
+  `(beacon, height)` while every validator votes with a post-quantum key. -/
+  pqOpening : Nat → Nat → Option Nat
   /-- `derive_attempt_body_plan_v1`: ranked primaries and alternates of one body. -/
   draw : (pulse : Nat) → List AccountId → List Body → Body → List AccountId × List AccountId
   assignment : (election : Nat) → AccountId → Nat
@@ -29,6 +32,24 @@ structure Env where
   tleKey : Nat → Bool
   findingRoot : Nat → List Nat → Nat
   canonicalCert : Certificate → Bool
+
+/-- `parliament_sortition_seed_v1`: a recorded post-quantum opening is the only pulse of its slot.
+Without one, a draw needs the persisted threshold pulse. Timed ballots read `pulse` alone. -/
+def Env.sortitionPulse (env : Env) (beacon h id : Nat) : Bool :=
+  match env.pqOpening beacon h with
+  | some expected => expected == id
+  | none => env.pulse beacon h id
+
+theorem Env.sortitionPulse_opening {env : Env} {beacon h id expected : Nat}
+    (opened : env.pqOpening beacon h = some expected) :
+    env.sortitionPulse beacon h id = true ↔ id = expected := by
+  simp only [Env.sortitionPulse, opened]
+  exact ⟨fun h => (beq_iff_eq.mp h).symm, fun h => beq_iff_eq.mpr h.symm⟩
+
+theorem Env.sortitionPulse_threshold {env : Env} {beacon h id : Nat}
+    (absent : env.pqOpening beacon h = none) :
+    env.sortitionPulse beacon h id = env.pulse beacon h id := by
+  simp [Env.sortitionPulse, absent]
 
 def escalate (a : Attempt) (id target : Nat) : Step :=
   ([(a.isActive id, .policy), (!a.riskLocked, .policy), (target != a.risk, .policy),

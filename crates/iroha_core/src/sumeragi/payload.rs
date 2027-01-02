@@ -39,6 +39,15 @@ use iroha_model_base::topology::LaneId;
 /// Hard bound on the FIFO window and on the lease retained by one proposal.
 pub const MAX_QUEUE_SCAN: NonZeroUsize = NonZeroUsize::new(32_768).expect("non-zero");
 
+/// Encoded bytes of the private payments that may wait for a later block because this one has
+/// no room for them.
+///
+/// Only a few of them leave the queue with each block, and they share its memory with
+/// everybody. Without a bound a flood could fill it and keep ordinary transactions out. Further
+/// payments are packed at once: they fail, pay their fees and are gone. This is local packing
+/// policy, no block validity.
+const MAX_WAITING_PRIVATE_BYTES: usize = 1024 * 1024;
+
 /// Preserve the small-block lookahead for deferred or differently routed inputs.
 /// Grow only for a proposal that can actually use more slots. The scan is local
 /// packing policy and never limits validation of a received block.
@@ -499,7 +508,10 @@ pub(crate) fn recheck_progress_for_proposal(
             if keepalive::count(&payload.instructions) == 0 {
                 return true;
             }
-            let retain = !kept && due == Ok(true) && fresh && keepalive::valid_shape(payload);
+            let retain = !kept
+                && due == Ok(true)
+                && fresh
+                && keepalive::proposable(transaction.borrow().entrypoint()).is_some();
             kept |= retain;
             retain
         });
@@ -969,7 +981,11 @@ pub(super) fn select_with_input_limit(
     use crate::smartcontracts::isi::sccp::admission::{
         SccpExemptBlockBudgetV1, SccpExemptClassV1, exempt_class_of_entrypoint,
     };
-    use crate::smartcontracts::isi::sccp::{keepalive, verifier_budget::SccpVerifierBudgetV1};
+    use crate::smartcontracts::isi::sccp::{
+        keepalive,
+        verifier_budget::{SccpVerifierBudgetV1, signed_instructions},
+    };
+    use iroha_data_model::transaction::PrivacySubmissionRefV1;
     let block_parameters = view.world().parameters().block();
     // The next block executes under the FASTPQ source policy frozen at its start (the
     // committed one): proposal packing honours its Network input cap, as validation does.
@@ -1014,10 +1030,13 @@ pub(super) fn select_with_input_limit(
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;
     let mut sccp_budget = SccpExemptBlockBudgetV1::new(view.world());
-    let mut verifier_budget = SccpVerifierBudgetV1::new(&view.zk().sccp);
+    let mut verifier_budget = SccpVerifierBudgetV1::new(&view.zk().sccp, view.execution_budget());
     let mut gas_budget = GasBudget::new(crate::state::gas_limit_from_parameters(
         view.world().parameters(),
     ));
+    let privacy_limits = view.world().privacy_consensus_policy().current_limits;
+    let mut private_room = privacy_limits.max_actions_per_block as usize;
+    let mut private_waiting = 0usize;
     let mut forgery_selected = false;
     let mut future_input = false;
     let mut original_parent = None;
@@ -1025,11 +1044,9 @@ pub(super) fn select_with_input_limit(
     let newest_keepalive = pending
         .keepalive_candidates()
         .filter_map(|transaction| {
-            let payload = keepalive::payload(transaction.entrypoint())?;
-            (keepalive::valid_shape(payload)
-                && Duration::from_millis(payload.creation_time_ms)
-                    <= wall_time
-                        .saturating_add(view.world().parameters().sumeragi().max_clock_drift())
+            let payload = keepalive::proposable(transaction.entrypoint())?;
+            (Duration::from_millis(payload.creation_time_ms)
+                <= wall_time.saturating_add(view.world().parameters().sumeragi().max_clock_drift())
                 && payload.creation_time_ms.checked_add(1).is_some_and(|time| {
                     keepalive::due(view.world(), committed_time_ms, height, time) == Ok(true)
                 }))
@@ -1159,6 +1176,20 @@ pub(super) fn select_with_input_limit(
                 continue;
             }
         }
+        // A private payment or a proof beyond the limits of the block would be committed as a
+        // failure although the next block can still execute it. A transaction with more payments
+        // than one may hold fails in every block, so it takes the room of the largest valid one.
+        let payments = signed_instructions(transaction.entrypoint())
+            .filter_map(PrivacySubmissionRefV1::from_instruction)
+            .take(privacy_limits.max_actions_per_transaction as usize)
+            .count();
+        if payments > private_room {
+            let waiting = private_waiting + transaction.encoded_len();
+            if waiting <= MAX_WAITING_PRIVATE_BYTES {
+                private_waiting = waiting;
+                continue;
+            }
+        }
         // Work beyond the block's gas or verifier limits would be committed as a failure
         // although the next block can still execute it.
         let Some(gas) = queue.admitted_gas(&transaction.hash_as_entrypoint()) else {
@@ -1173,6 +1204,7 @@ pub(super) fn select_with_input_limit(
             continue;
         }
         gas_budget.take(&gas);
+        private_room = private_room.saturating_sub(payments);
         forgery_selected |= class == Some(SccpExemptClassV1::ForgeryEvidence);
         wire_reserved = next;
         bytes += transaction.encoded_len();
@@ -1187,6 +1219,15 @@ pub(super) fn select_with_input_limit(
     }
     if selected.is_empty() && merges.merges.is_empty() && future_input {
         return Err(PayloadError::ClockAhead);
+    }
+    // Inputs run in this order and a block whose Keepalive fails is invalid: the chosen
+    // Keepalive runs first and the other inputs keep their order.
+    if let Some(at) = newest_keepalive.and_then(|hash| {
+        selected
+            .iter()
+            .position(|transaction| transaction.hash_as_entrypoint() == hash)
+    }) {
+        selected[..=at].rotate_right(1);
     }
     selection.candidates = pending.candidates();
     selection.bytes = bytes;

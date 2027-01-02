@@ -12,7 +12,7 @@ use iroha_data_model::governance::economics::{
     CommitmentV1, Id, MAX_OPERATION_BYTES, MandateV1, digest,
     guidance::{SettlementKindV1, SettlementRiskV1, SettlementTermsV1},
     read_frame,
-    reads::FacilityReadV1,
+    reads::{FacilityReadV1, OrderReadV1, ReceiptReadV1},
 };
 use norito::{json, json::Value};
 
@@ -84,6 +84,88 @@ pub(super) fn load<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserializ
     read_frame(&bytes).map_err(|e| eyre!("{field} ({e:?})"))
 }
 
+/// Bind a new inspection to the exact filed application and reviewed order revision.
+/// The certificate grants no authority until signed and accepted by Core.
+#[derive(clap::Args, Debug)]
+pub struct Commissioning {
+    /// Original CommitmentV1 Norito frame from the producer.
+    #[arg(long, value_name = "FILE")]
+    order: PathBuf,
+    /// Original MandateV1 Norito frame. Required for the appeal reviewer.
+    #[arg(long, value_name = "FILE")]
+    mandate: Option<PathBuf>,
+    /// Operation ID of the producer's committed application.
+    #[arg(long, value_parser = parse_governance_proposal_id_v1)]
+    application: String,
+    /// Order revision reviewed by the certifying account.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    prior: u64,
+    /// New independent commissioning evidence digest.
+    #[arg(long, value_parser = parse_governance_proposal_id_v1)]
+    evidence: String,
+    /// Fresh operation ID for this certificate.
+    #[arg(long, value_parser = parse_governance_proposal_id_v1)]
+    operation: String,
+}
+
+impl Commissioning {
+    pub(super) fn prepare(
+        &self,
+        account: &AccountClient,
+        receipt: impl FnOnce(Id) -> Result<ReceiptReadV1>,
+        status: impl FnOnce(Id) -> Result<OrderReadV1>,
+    ) -> Result<Value> {
+        let order: CommitmentV1 = load(&self.order, "original plant order")?;
+        let mandate = self
+            .mandate
+            .as_deref()
+            .map(|path| load::<MandateV1>(path, "original plant mandate"))
+            .transpose()?;
+        let application = decode_hex32(&self.application)?;
+        let proof = receipt(application)?;
+        ensure!(
+            proof.operation == application,
+            "application receipt changed"
+        );
+        let view = status(order.order)?;
+        let draft = account.prepare_economic_commissioning(
+            &order,
+            mandate.as_ref(),
+            &proof,
+            &view,
+            self.prior,
+            decode_hex32(&self.evidence)?,
+            decode_hex32(&self.operation)?,
+        )?;
+        let position = view.status.ok_or_else(|| eyre!("missing plant order"))?;
+        let review_at = order
+            .review_at()
+            .map_err(|e| eyre!("invalid commissioning calendar: {e:?}"))?;
+        let certifier_role = if account.authority() == &order.inspector {
+            "Inspector"
+        } else {
+            "AppealReviewer"
+        };
+        Ok(json!({
+            "network":(view.network),
+            "height":(view.height.to_string()),
+            "facility":(hex::encode(position.facility)),
+            "mandate":(hex::encode(position.mandate)),
+            "order":(hex::encode(order.order)),
+            "certifier_role":(certifier_role),
+            "reviewer":(mandate.as_ref().map(|m| m.appeal.to_string())),
+            "review_at":(review_at.to_string()),
+            "due":(order.due.to_string()),
+            "outstanding":(position.outstanding.to_string()),
+            "prior":(self.prior.to_string()),
+            "application":(self.application.as_str()),
+            "evidence":(self.evidence.as_str()),
+            "operation":(self.operation.as_str()),
+            "operation_hex":(hex::encode(draft.payload))
+        }))
+    }
+}
+
 /// These are local review fields. The public order status omits role digests.
 fn commercial_terms(terms: SettlementTermsV1, lang: Language) -> Result<Value> {
     let bill = match terms.kind {
@@ -121,6 +203,7 @@ fn commercial_terms(terms: SettlementTermsV1, lang: Language) -> Result<Value> {
         "terms":(hex::encode(id)), "currency":(hex::encode(terms.currency)), "bill":(bill),
         "local":(hex::encode(terms.local)), "common":(hex::encode(terms.common)),
         "custodian":(hex::encode(terms.custodian)), "inspector":(hex::encode(terms.inspector)),
+        "reviewer":(hex::encode(terms.reviewer)), "review_at":(terms.review_at.to_string()),
         "foreign":(terms.foreign.map(hex::encode)),
         "residual_risk":(format!("{:?}", terms.residual_risk)),
         "risk_bearer":{"label":(lang.text("Residual risk bearer","残余リスクの負担者")),"value":(risk)}
@@ -199,6 +282,15 @@ impl Application {
         let draft = account
             .prepare_economic_application(&view, &m, &c, commitment, decode_hex32(&self.operation)?)
             .wrap_err(t("Application unavailable", "申請できません"))?;
+        let review_at = c.review_at().map_err(|_| {
+            eyre!(
+                "{}",
+                t(
+                    "Invalid order review height",
+                    "発注書の審査基準のブロック高が無効です"
+                )
+            )
+        })?;
         let payload = self.reviewed.as_ref().map(|_| hex::encode(draft.payload));
         let schedule = c
             .schedule
@@ -229,6 +321,11 @@ impl Application {
             "asset":(c.currency.asset.to_string()), "scale":(c.currency.scale),
             "producer":(c.producer.to_string()), "buyer":(c.buyer.to_string()),
             "supplier":(c.supplier.to_string()), "inspector":(c.inspector.to_string()),
+            "reviewer":(m.appeal.to_string()), "review_at":(review_at.to_string()),
+            "review_notice":(t(
+                "The appeal reviewer may certify plant service or attest external cancellation only after the review height.",
+                "不服申立ての審査担当者が設備の稼働を認定したり、外部決済の取消しを確認したりできるのは、審査基準のブロック高を過ぎてからです。"
+            )),
             "terms":(hex::encode(c.terms)), "rights":(hex::encode(c.rights)),
             "comparison":(hex::encode(c.comparison)), "schedule":(schedule),
             "quote_until":(c.quote_until.to_string()), "due":(c.due.to_string()),
@@ -271,6 +368,288 @@ mod tests {
         command: Command,
     }
 
+    fn actor(id: u8) -> AccountId {
+        AccountId::new(
+            KeyPair::try_from_seed(vec![id; 32], Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone(),
+        )
+    }
+
+    fn sample_order(m: &MandateV1, producer: &AccountId) -> CommitmentV1 {
+        let mut providers = vec![actor(11), actor(12)];
+        providers.sort();
+        CommitmentV1 {
+            mandate: m.id().unwrap(),
+            order: order_id(m.facility, digest(producer).unwrap(), [21; 16]),
+            title: [22; 32],
+            cluster: [23; 32],
+            producer: producer.clone(),
+            buyer: actor(7),
+            supplier: actor(8),
+            inspector: actor(9),
+            groups: [[23; 32], [24; 32], [25; 32], [26; 32]],
+            currency: m.currency.clone(),
+            purpose: m.purpose,
+            terms: [27; 32],
+            rights: [28; 32],
+            comparison: [29; 32],
+            quote_until: 15,
+            title_until: 80,
+            days: 105,
+            due: 150,
+            own: 200,
+            deposits: vec![(actor(7), 200)],
+            dealer: 600,
+            principal: 800,
+            service_provider: actor(11),
+            providers,
+            schedule: vec![ClaimV1 {
+                id: [30; 32],
+                condition: [31; 32],
+                amount: 800,
+                junior: 0,
+                earliest: 20,
+                deadline: 30,
+                settlement: None,
+            }],
+        }
+    }
+
+    fn plant_reads(
+        account: &AccountClient,
+        m: &MandateV1,
+        c: &CommitmentV1,
+        application: Id,
+    ) -> (OperationV1, ReceiptReadV1, OrderReadV1) {
+        use iroha_data_model::governance::economics::{
+            FacilityReceiptV1, StageV1, reads::OrderStatusV1,
+        };
+        let network = *account.network_id();
+        let apply = OperationV1 {
+            facility: m.facility,
+            mandate: c.mandate,
+            business: c.order,
+            operation: application,
+            prior: 0,
+            action: ActionV1::Apply(c.clone()),
+        };
+        let receipt = ReceiptReadV1::project(
+            network,
+            51,
+            application,
+            Some(FacilityReceiptV1 {
+                request: digest(&apply).unwrap(),
+                facility: m.facility,
+                mandate: c.mandate,
+                business: c.order,
+                operation: application,
+                height: 11,
+                revision: 1,
+                stage: StageV1::Quoting,
+                totals: TotalsV1::default(),
+                civic: None,
+            }),
+        )
+        .unwrap();
+        let status = OrderReadV1::project(
+            network,
+            52,
+            c.order,
+            Some(OrderStatusV1 {
+                facility: m.facility,
+                mandate: c.mandate,
+                order: c.order,
+                revision: 16,
+                stage: StageV1::Commissioning,
+                due: c.due,
+                arrears: 0,
+                outstanding: c.principal,
+                undrawn: 0,
+                lost: 0,
+                recovered: 0,
+                fees_paid: 0,
+                fee_waived: 0,
+                protection: 80,
+                junior_open: 0,
+                junior_undrawn: 0,
+                junior_lost: 0,
+                junior_recovered: 0,
+                unresolved_external_claims: 0,
+                pending_settlements: 0,
+                covered_settlements: 1,
+                expired_settlements: 0,
+                compensated_settlements: 0,
+                contested_claims: 0,
+                external: [None; 16],
+            }),
+        )
+        .unwrap();
+        (apply, receipt, status)
+    }
+
+    #[test]
+    fn g03_inspector_prepares_a_certificate_for_the_filed_order() -> Result<()> {
+        let account = Client::builder(crate::fallback_config())
+            .build()?
+            .account_client()?;
+        let mut m: MandateV1 = read_frame(include_bytes!(
+            "../../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        let network = *account.network_id();
+        m.root = *network.as_bytes();
+        m.rules.priority = [56; 32];
+        let mut c = sample_order(&m, &actor(6));
+        c.inspector = account.authority().clone();
+        c.own = 0;
+        c.deposits.clear();
+        let application = [51; 32];
+        let (apply, receipt, status) = plant_reads(&account, &m, &c, application);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("plant.nrt");
+        std::fs::write(&path, frame(&c).unwrap())?;
+        let evidence = [52; 32];
+        let operation = [53; 32];
+        let run = |prior: &str| -> Result<Value> {
+            let Command::PrepareCommissioning(cmd) = Fixture::try_parse_from([
+                "economics",
+                "prepare-commissioning",
+                "--order",
+                path.to_str().unwrap(),
+                "--application",
+                &hex::encode(application),
+                "--prior",
+                prior,
+                "--evidence",
+                &hex::encode(evidence),
+                "--operation",
+                &hex::encode(operation),
+            ])?
+            .command
+            else {
+                panic!("commissioning subcommand")
+            };
+            cmd.prepare(
+                &account,
+                |id| {
+                    assert_eq!(id, application);
+                    Ok(receipt.clone())
+                },
+                |id| {
+                    assert_eq!(id, status.order);
+                    Ok(status.clone())
+                },
+            )
+        };
+        let review = run("16")?;
+        assert_eq!(review["certifier_role"].as_str(), Some("Inspector"));
+        assert!(review["reviewer"].is_null());
+        assert_eq!(review["review_at"].as_str(), Some("90"));
+        let bytes = hex::decode(review["operation_hex"].as_str().unwrap())?;
+        let draft: OperationV1 = read_frame(&bytes).unwrap();
+        assert_eq!(
+            draft,
+            OperationV1 {
+                operation,
+                prior: 16,
+                action: ActionV1::Commission(evidence),
+                ..apply
+            }
+        );
+        assert!(run("15").is_err());
+        c.rights = [54; 32];
+        std::fs::write(&path, frame(&c).unwrap())?;
+        assert!(run("16").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn g03_reviewer_needs_the_original_mandate_and_an_open_inclusion_window() -> Result<()> {
+        let account = Client::builder(crate::fallback_config())
+            .build()?
+            .account_client()?;
+        let mut m: MandateV1 = read_frame(include_bytes!(
+            "../../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        m.root = *account.network_id().as_bytes();
+        m.rules.priority = [56; 32];
+        m.appeal = account.authority().clone();
+        let mut c = sample_order(&m, &actor(6));
+        c.own = 0;
+        c.deposits.clear();
+        c.validate(&m).unwrap();
+        let application = [51; 32];
+        let (apply, receipt, status) = plant_reads(&account, &m, &c, application);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("plant.nrt");
+        let mandate = directory.path().join("original.nrt");
+        std::fs::write(&path, frame(&c).unwrap())?;
+        std::fs::write(&mandate, frame(&m).unwrap())?;
+        let evidence = [52; 32];
+        let operation = [53; 32];
+        let run = |height, include_mandate| -> Result<Value> {
+            let id = hex::encode(application);
+            let proof = hex::encode(evidence);
+            let op = hex::encode(operation);
+            let mut args = vec![
+                "economics",
+                "prepare-commissioning",
+                "--order",
+                path.to_str().unwrap(),
+                "--application",
+                &id,
+                "--prior",
+                "16",
+                "--evidence",
+                &proof,
+                "--operation",
+                &op,
+            ];
+            if include_mandate {
+                args.extend(["--mandate", mandate.to_str().unwrap()]);
+            }
+            let Command::PrepareCommissioning(cmd) = Fixture::try_parse_from(args)?.command else {
+                panic!("commissioning subcommand")
+            };
+            cmd.prepare(
+                &account,
+                |_| Ok(receipt.clone()),
+                |_| Ok(OrderReadV1 { height, ..status }),
+            )
+        };
+        assert!(run(89, true).is_err());
+        assert!(run(90, false).is_err());
+        let expected = frame(&OperationV1 {
+            operation,
+            prior: 16,
+            action: ActionV1::Commission(evidence),
+            ..apply
+        })
+        .unwrap();
+        for height in [90, 149] {
+            let draft = run(height, true)?;
+            assert_eq!(draft["certifier_role"].as_str(), Some("AppealReviewer"));
+            assert_eq!(
+                draft["reviewer"].as_str(),
+                Some(m.appeal.to_string().as_str())
+            );
+            assert_eq!(draft["review_at"].as_str(), Some("90"));
+            assert_eq!(
+                hex::decode(draft["operation_hex"].as_str().unwrap())?,
+                expected
+            );
+        }
+        assert!(run(150, true).is_err());
+        m.predecessor = Some(m.id().unwrap());
+        m.sequence += 1;
+        std::fs::write(&mandate, frame(&m).unwrap())?;
+        assert!(run(90, true).is_err());
+        Ok(())
+    }
+
     #[test]
     fn i10_translated_form_renders_and_confirms_the_same_order_as_the_sdk_and_direct_request()
     -> Result<()> {
@@ -303,51 +682,7 @@ mod tests {
             )),
         )
         .unwrap();
-        let actor = |id: u8| {
-            AccountId::new(
-                KeyPair::try_from_seed(vec![id; 32], Algorithm::Ed25519)
-                    .unwrap()
-                    .public_key()
-                    .clone(),
-            )
-        };
-        let mut providers = vec![actor(11), actor(12)];
-        providers.sort();
-        let mut c = CommitmentV1 {
-            mandate: m.id().unwrap(),
-            order: order_id(m.facility, digest(account.authority()).unwrap(), [21; 16]),
-            title: [22; 32],
-            cluster: [23; 32],
-            producer: account.authority().clone(),
-            buyer: actor(7),
-            supplier: actor(8),
-            inspector: actor(9),
-            groups: [[23; 32], [24; 32], [25; 32], [26; 32]],
-            currency: m.currency.clone(),
-            purpose: m.purpose,
-            terms: [27; 32],
-            rights: [28; 32],
-            comparison: [29; 32],
-            quote_until: 15,
-            title_until: 80,
-            days: 105,
-            due: 150,
-            own: 200,
-            deposits: vec![(actor(7), 200)],
-            dealer: 600,
-            principal: 800,
-            service_provider: actor(11),
-            providers,
-            schedule: vec![ClaimV1 {
-                id: [30; 32],
-                condition: [31; 32],
-                amount: 800,
-                junior: 0,
-                earliest: 20,
-                deadline: 30,
-                settlement: None,
-            }],
-        };
+        let mut c = sample_order(&m, account.authority());
         let operation = [44; 32];
         let directory = tempfile::tempdir()?;
         let order = directory.path().join("order.nrt");
@@ -403,6 +738,17 @@ mod tests {
                 assert!(preview["operation_hex"].is_null());
                 assert_eq!(preview["repayment_window"]["blocks"].as_str(), Some("135"));
                 assert_eq!(preview["repayment_window"]["maximum"].as_str(), Some("240"));
+                assert_eq!(
+                    preview["reviewer"].as_str(),
+                    Some(m.appeal.to_string().as_str())
+                );
+                assert_eq!(preview["review_at"].as_str(), Some("90"));
+                let timing = if language == "ja" {
+                    "ブロック高を過ぎてから"
+                } else {
+                    "after the review height"
+                };
+                assert!(preview["review_notice"].as_str().unwrap().contains(timing));
                 let fields = &preview["fields"];
                 assert_eq!(fields["days"]["label"].as_str(), Some(label));
                 assert_eq!(fields["days"]["maximum"].as_str(), Some("180"));
@@ -448,6 +794,8 @@ mod tests {
             inspector: digest(&c.inspector).unwrap(),
             local: digest(&c.buyer).unwrap(),
             common: digest(&m.auditor).unwrap(),
+            reviewer: digest(&m.appeal).unwrap(),
+            review_at: c.review_at().unwrap(),
             foreign: Some(digest(&actor(26)).unwrap()),
             residual_risk: SettlementRiskV1::Foreign,
             kind: SettlementKindV1::Import {
@@ -473,6 +821,11 @@ mod tests {
                 bill["inspector"].as_str(),
                 Some(hex::encode(terms.inspector).as_str())
             );
+            assert_eq!(
+                bill["reviewer"].as_str(),
+                Some(hex::encode(terms.reviewer).as_str())
+            );
+            assert_eq!(bill["review_at"].as_str(), Some("90"));
             assert_eq!(bill["risk_bearer"]["value"].as_str(), Some(expected));
             assert_eq!(bill["bill"]["local_due"].as_str(), Some("12000"));
             assert_eq!(

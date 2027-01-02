@@ -11,6 +11,7 @@ const INSPECTOR: Id = [245; 32];
 const OUTSIDE: Id = [246; 32];
 const SHELL: Id = [247; 32];
 const TITLE: Id = [248; 32];
+const REVIEWER: Id = [233; 32];
 const DESIGN: SettlementKindV1 = Design {
     target: 12_000_000,
     public_cap: 3_000_000,
@@ -41,6 +42,8 @@ fn terms(kind: SettlementKindV1) -> SettlementTermsV1 {
         residual_risk: SettlementRiskV1::Local,
         inspector: INSPECTOR,
         custodian: CUSTODIAN,
+        reviewer: REVIEWER,
+        review_at: 24,
         kind,
     }
 }
@@ -73,7 +76,10 @@ fn apply(book: &mut SettlementV1, actor: Id, change: SettlementChangeV1) {
         read_frame::<SettlementEventV1>(&frame(&entry).unwrap()).unwrap(),
         entry
     );
+    let evidence = entry.action.evidence;
+    assert!(!book.contains_evidence(evidence));
     book.apply(entry).unwrap();
+    assert!(book.contains_evidence(evidence));
 }
 
 fn refused(book: &mut SettlementV1, actor: Id, change: SettlementChangeV1, reason: R) {
@@ -486,4 +492,132 @@ fn i13_three_distinct_institutions_must_accept_the_same_risk_before_pledging() {
     );
     // No foreign invoice and no foreign risk allocation imply no third signature.
     assert_eq!(approved(DESIGN).view().unwrap().foreign, None);
+}
+
+#[test]
+fn i13_consent_only_history_excludes_a_pledge_and_its_cancellation() {
+    let mut b = SettlementV1::new(terms(DOCK)).unwrap();
+    assert!(!b.consents_only());
+    let consent = b.terms().consent().unwrap();
+    for party in [LOCAL, COMMON, FOREIGN] {
+        apply(&mut b, party, consent);
+        assert!(b.consents_only());
+    }
+    apply(&mut b, CUSTODIAN, pledge(TITLE, 1, Final));
+    assert!(!b.consents_only());
+    apply(&mut b, CUSTODIAN, Cancel);
+    assert!(!b.consents_only());
+    assert!(b.cancelled());
+}
+
+#[test]
+fn i13_review_terms_bind_the_consents_and_allow_one_complete_finding() {
+    let original = terms(SILK);
+    let wire =
+        include_bytes!("../../../../../../../fixtures/governance/parliament_review_terms_v1.nrt");
+    assert_eq!(frame(&original).unwrap().as_slice(), wire);
+    assert_eq!(read_frame::<SettlementTermsV1>(wire), Ok(original));
+
+    let consent = original.consent().unwrap();
+    for changed in [
+        SettlementTermsV1 {
+            reviewer: [215; 32],
+            ..original
+        },
+        SettlementTermsV1 {
+            review_at: 25,
+            ..original
+        },
+    ] {
+        assert_ne!(changed.consent().unwrap(), consent);
+        refused(
+            &mut SettlementV1::new(changed).unwrap(),
+            LOCAL,
+            consent,
+            R::Evidence,
+        );
+    }
+    for reviewer in [LOCAL, COMMON, FOREIGN, INSPECTOR, CUSTODIAN] {
+        assert_eq!(
+            SettlementTermsV1 {
+                reviewer,
+                ..terms(DOCK)
+            }
+            .validate(),
+            Err(R::Conflict)
+        );
+    }
+    assert_eq!(
+        SettlementTermsV1 {
+            reviewer: [0; 32],
+            ..original
+        }
+        .validate(),
+        Err(R::InvalidTerms)
+    );
+    for review_at in [0, original.deadline, u64::MAX - 1, u64::MAX] {
+        assert_eq!(
+            SettlementTermsV1 {
+                review_at,
+                ..original
+            }
+            .validate(),
+            Err(R::InvalidTerms)
+        );
+    }
+    let mut book = SettlementV1::new(SettlementTermsV1 {
+        deadline: u64::MAX - 3,
+        review_at: u64::MAX - 2,
+        ..original
+    })
+    .unwrap();
+    let mut last = event(&book, REVIEWER, Cancel);
+    last.height = u64::MAX - 1;
+    last.action.available_at = last.height;
+    last.action.expires_at = u64::MAX;
+    book.apply(last).unwrap();
+    assert!(book.cancelled());
+}
+
+#[test]
+fn i13_review_only_reconciles_the_pledge_after_both_clocks_pass() {
+    let mut book = approved(SILK);
+    for change in [
+        pledge(TITLE, 1, Final),
+        Assign { title: TITLE },
+        Finalize,
+        book.terms().consent().unwrap(),
+    ] {
+        refused(&mut book, REVIEWER, change, R::Unauthorized);
+    }
+    apply(&mut book, CUSTODIAN, pledge(TITLE, 1, Final));
+    let before = book.clone();
+    let mut cancel = event(&book, REVIEWER, Cancel);
+    cancel.action.expires_at = 26;
+    cancel.height = 24;
+    cancel.action.available_at = 24;
+    assert_eq!(book.apply(cancel), Err(R::Pending));
+    cancel.height = 25;
+    assert_eq!(book.apply(cancel), Err(R::Pending));
+    assert_eq!(book, before);
+    cancel.action.available_at = 25;
+    book.apply(cancel).unwrap();
+    assert!(book.cancelled());
+    assert_eq!(book.active_titles().collect::<Vec<_>>(), vec![TITLE]);
+    let mut late = event(&book, CUSTODIAN, Cancel);
+    late.height = 25;
+    late.action.available_at = 25;
+    late.action.expires_at = 26;
+    assert_eq!(book.apply(late), Err(R::Closed));
+    let mut tampered = book.clone();
+    tampered.history.last_mut().unwrap().actor = COMMON;
+    assert_eq!(tampered.view(), Err(R::Unauthorized));
+    let mut tampered = book.clone();
+    tampered.history.last_mut().unwrap().action.available_at = 24;
+    assert_eq!(tampered.view(), Err(R::Pending));
+    let mut custodian_first = before;
+    apply(&mut custodian_first, CUSTODIAN, Cancel);
+    cancel.operation = [190; 32];
+    cancel.action.evidence = [191; 32];
+    assert_eq!(custodian_first.apply(cancel), Err(R::Closed));
 }

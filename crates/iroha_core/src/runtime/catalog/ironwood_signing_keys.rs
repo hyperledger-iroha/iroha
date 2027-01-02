@@ -1,5 +1,5 @@
-//! The signing-key handler for the combined Ironwood, Time and Parliament family.
-//! Only its dependencies change. The wire payload, code and both tables stay fixed.
+//! The signing-key handlers for Ironwood and for the combined Ironwood, Time and Parliament
+//! family. Only their dependencies change. The wire payload, code and both tables stay fixed.
 
 use super::*;
 
@@ -34,8 +34,61 @@ impl ReleaseCatalog {
             .ok_or_else(missing)?;
         let native = time.bindings.first().ok_or_else(missing)?.implementation;
         let projected = parliament.replacements.get(&native).ok_or_else(missing)?;
+        let projected = *projected;
+        let mut storage = time.installed_storage;
+        storage.extend(parliament.addition.storage.values().copied());
+        storage.sort_unstable();
+        let profile = parliament.services;
+        self.publish_signing_key_owner(projected, &mut keys)?;
+        self.signing_key_compositions
+            .insert(profile, (storage, keys));
+        Ok(())
+    }
+
+    /// Compile the standalone handler for a root on the plain Ironwood selection. It must exist
+    /// before the services additions, which project every native owner of a profile: a root
+    /// founded with both can then still adopt Parliament.
+    pub(super) fn compile_plain_ironwood_signing_keys(&mut self) -> Result<(), CatalogError> {
+        let Some((_, mut keys)) = self
+            .signing_key_compositions
+            .get(&self.baseline.services_profile)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(ironwood) = &self.ironwood else {
+            return Ok(());
+        };
+        let selection = ironwood.selection.clone();
+        let native = selection
+            .bindings
+            .first()
+            .ok_or_else(|| CatalogError::Addition {
+                module: additions::ACCOUNT_SIGNING_KEYS.module.into(),
+                reason: "missing Ironwood native bundle".into(),
+            })?
+            .implementation;
+        self.publish_signing_key_owner(native, &mut keys)?;
+        self.signing_key_compositions.insert(
+            selection.services_profile,
+            (selection.installed_storage, keys),
+        );
+        Ok(())
+    }
+
+    /// Publish the handler of `keys` with the services, events, storage and interfaces of the
+    /// native bundle `native`, and let `keys` name it.
+    fn publish_signing_key_owner(
+        &mut self,
+        native: DefinitionId,
+        keys: &mut AdditionDefinitions,
+    ) -> Result<(), CatalogError> {
+        let missing = || CatalogError::Addition {
+            module: additions::ACCOUNT_SIGNING_KEYS.module.into(),
+            reason: "missing native signing-key dependency".into(),
+        };
         let Some(DefinitionDescriptorV1::Implementation(mut owner)) =
-            self.definitions.get(projected).cloned()
+            self.definitions.get(&native).cloned()
         else {
             return Err(missing());
         };
@@ -44,10 +97,6 @@ impl ReleaseCatalog {
         else {
             return Err(missing());
         };
-        let mut storage = time.installed_storage;
-        storage.extend(parliament.addition.storage.values().copied());
-        storage.sort_unstable();
-        let profile = parliament.services;
         owner.code = original.code.clone();
         for id in keys.interfaces.values_mut() {
             let Some(DefinitionDescriptorV1::Interface(mut interface)) =
@@ -65,8 +114,6 @@ impl ReleaseCatalog {
         }
         declare(&mut owner.invokes, keys.interfaces.values().copied());
         keys.implementation = self.publish(DefinitionDescriptorV1::Implementation(owner))?;
-        self.signing_key_compositions
-            .insert(profile, (storage, keys));
         Ok(())
     }
 
@@ -140,6 +187,31 @@ impl ReleaseCatalog {
                     .values()
                     .all(|id| selection.installed_storage.binary_search(id).is_ok() == enabled)
         };
+        // The poll policies own the same wire. Authenticate the selected implementation
+        // against this exact lifecycle bundle and exclude an extra active poll owner.
+        let polls = [
+            additions::APPLICATION_POLLS,
+            additions::MLDSA_APPLICATION_POLLS,
+            additions::MLDSA_THRESHOLD_POLLS,
+        ]
+        .map(|policy| self.single_rebinds.get(&(policy.module, owners.lifecycle)));
+        let selected_poll = match owners.application_polls {
+            None => 0,
+            Some(id) => {
+                let Some(index) = polls
+                    .iter()
+                    .position(|group| group.is_some_and(|group| group.implementation == id))
+                else {
+                    return false;
+                };
+                index
+            }
+        };
+        if polls.iter().enumerate().any(|(index, group)| {
+            index != selected_poll && group.is_some_and(|group| active(&group.implementation))
+        }) {
+            return false;
+        }
         matches(
             self.restricted_read_compositions.get(&owners.lifecycle),
             owners.restricted_read,
@@ -149,23 +221,103 @@ impl ReleaseCatalog {
                 owners.lifecycle,
             )),
             owners.citizen_referenda,
-        ) && matches(
-            self.single_rebinds.get(&(
-                match owners
-                    .application_polls
-                    .and_then(|id| self.native_module(&id))
-                {
-                    Some(module) if module == additions::MLDSA_APPLICATION_POLLS.module => {
-                        additions::MLDSA_APPLICATION_POLLS.module
-                    }
-                    Some(module) if module == additions::MLDSA_THRESHOLD_POLLS.module => {
-                        additions::MLDSA_THRESHOLD_POLLS.module
-                    }
-                    _ => additions::APPLICATION_POLLS.module,
-                },
-                owners.lifecycle,
-            )),
-            owners.application_polls,
-        )
+        ) && matches(polls[selected_poll], owners.application_polls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The signing keys and the poll policy of the recipe that Taira signs, on the Ironwood
+    /// lifecycle with Parliament and without the SCCP modules: a selection with SCCP has no compact
+    /// lifecycle witness. Another poll owner is refused even while no wire names it, and so is the
+    /// selected one without its binding.
+    #[test]
+    fn signing_keys_refuse_a_second_poll_owner_beside_the_poll_policy_of_taira() {
+        let catalog = release_catalog().unwrap();
+        let marker =
+            sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1().unwrap();
+        let taira = &catalog.global_foundation(marker.id()).unwrap().selection;
+        assert!(iroha_data_model::runtime::lifecycle_binding_owners(taira).is_none());
+        assert!(!catalog.supports_signing_key_binding(taira));
+
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0; 32])),
+        );
+        let ironwood = &catalog.ironwood.as_ref().unwrap().selection;
+        let time = catalog.clone().lifecycle_successor(ironwood).unwrap();
+        let signed = &[
+            additions::PARLIAMENT_ANONYMOUS.module,
+            additions::ACCOUNT_SIGNING_KEYS.module,
+            additions::MLDSA_THRESHOLD_POLLS.module,
+        ]
+        .into_iter()
+        .fold(time, |selection, module| {
+            catalog
+                .activation(
+                    module,
+                    &selection,
+                    &catalog.definitions,
+                    network,
+                    2,
+                    [1; 32],
+                )
+                .unwrap()
+                .apply(&selection, &catalog.definitions)
+                .unwrap()
+                .selection
+        });
+        assert!(catalog.supports_signing_key_binding(signed));
+        let [wire] = additions::ACCOUNT_SIGNING_KEYS.instructions else {
+            unreachable!("one signing-key instruction");
+        };
+        // In both selections the same modules answer the two wires.
+        for (wire, module) in [
+            (*wire, additions::ACCOUNT_SIGNING_KEYS.module),
+            (
+                additions::MLDSA_THRESHOLD_POLLS.rebinds[0],
+                additions::MLDSA_THRESHOLD_POLLS.module,
+            ),
+        ] {
+            for root in [signed, taira] {
+                let found = root.bindings.iter().find(|b| b.wire_id == wire);
+                let owner = found.expect("a bound wire").implementation;
+                assert_eq!(catalog.native_module(&owner), Some(module), "{wire}");
+            }
+        }
+
+        let owners = iroha_data_model::runtime::lifecycle_binding_owners(signed).unwrap();
+        let selected = owners.application_polls.unwrap();
+        let mut others = 0;
+        for policy in [
+            additions::APPLICATION_POLLS,
+            additions::MLDSA_APPLICATION_POLLS,
+            additions::MLDSA_THRESHOLD_POLLS,
+        ] {
+            let owner = catalog.single_rebinds[&(policy.module, owners.lifecycle)].implementation;
+            assert_eq!(
+                owner == selected,
+                policy.module == additions::MLDSA_THRESHOLD_POLLS.module
+            );
+            if owner == selected {
+                continue;
+            }
+            others += 1;
+            let mut extra = signed.clone();
+            extra.active.push(owner);
+            extra.active.sort_unstable();
+            assert!(!catalog.supports_signing_key_binding(&extra));
+        }
+        assert_eq!(others, 2);
+
+        let at = signed
+            .bindings
+            .iter()
+            .position(|b| b.implementation == selected)
+            .unwrap();
+        let mut unbound = signed.clone();
+        unbound.bindings[at].implementation = owners.lifecycle;
+        assert!(!catalog.supports_signing_key_binding(&unbound));
     }
 }

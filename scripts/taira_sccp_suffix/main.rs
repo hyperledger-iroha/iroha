@@ -42,13 +42,15 @@ const TON: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
 const STREAM_SIZE: usize = 2_671_655;
 const STREAM: &str = "38d109b45c52f64b43ab1e2d299b2b2c761f73224a9023e83706f971a1020776";
-// SHA-256 of the original client value at H22411. It was matched to that height's signed
-// execution root when it was recorded; this program does not repeat that step.
+// SHA-256 of the original client value at H22411, checked by the adoption
+// importer's pinned H22411 SCCP batch and keyed execution-root witness.
 const OBSERVED: &str = "4d6567423f112362bde0dc62a1ddd9e7ec6034698b1b5e45f8d50cd5ec0dc214";
-const REGISTER: &[u8] =
-    include_bytes!("../../crates/iroha_sccp/tests/fixtures/taira_ton_v2/proposal-18071.bin");
-const INITIALIZE: &[u8] =
-    include_bytes!("../../crates/iroha_sccp/tests/fixtures/taira_ton_v2/proposal-21669.bin");
+const REGISTER: &[u8] = include_bytes!(
+    "../../crates/iroha_adoption_import/src/taira_parliament/effects/proposal-18071.bin"
+);
+const INITIALIZE: &[u8] = include_bytes!(
+    "../../crates/iroha_adoption_import/src/taira_parliament/effects/proposal-21669.bin"
+);
 
 fn require(ok: bool) -> Check<()> {
     ok.then_some(()).ok_or(())

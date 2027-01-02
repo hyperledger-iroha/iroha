@@ -34,7 +34,7 @@ def checks (v : Wire) (n r bytes proof : Nat) (w : World (State P)) : List (Bool
    (p.all (fun p => (s.inbound p.id).isNone), .alreadyExists),
    (p.all (fun p => (s.unlock p.id).isNone), .alreadyExists),
    (p.all (fun p => decide (s.pendingFace (n, r) + p.amount ≤ u128Max ∧
-     unlockAt s n ≤ u64Max)), .arithmetic),
+     s.clock + s.grace ≤ u64Max)), .arithmetic),
    (p.all (fun p => s.event n proof == some (.transfer ((x.map Rev.deployment).getD 0) p.id)), .verification),
    (decide (s.pendingIn (n, r) + 1 ≤ u64Max), .arithmetic)]
 
@@ -44,7 +44,7 @@ def proven (v : Wire) (a : AccountId) (n r proof : Nat) (p : Payload) (s : State
   let m : InRec := ⟨n, r, p.amount, p.recipient, p.sender, fee, .pending .disabled⟩
   { learn n proof s with
            inbound := put s.inbound p.id (some m)
-           unlock := put s.unlock p.id (some (unlockAt s n))
+           unlock := put s.unlock p.id (some (s.clock + s.grace))
            pendingFace := put s.pendingFace (n, r) (s.pendingFace (n, r) + p.amount)
            pendingIn := put s.pendingIn (n, r) (s.pendingIn (n, r) + 1) }
 

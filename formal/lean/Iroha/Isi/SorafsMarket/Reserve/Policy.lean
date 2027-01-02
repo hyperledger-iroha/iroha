@@ -30,6 +30,7 @@ def SetPolicy.exec (b : Block) (a : AccountId) (p : Policy) : Prog State Unit :=
   require p.valid .malformed
   let w ← view
   require (w.ledger.account p.custody) .notFound
+  require ([p.custody, p.treasury].all (w.fam.poolReserve · == some false)) .malformed
   require (w.ledger.account p.treasury) .notFound
   require (w.ledger.spec p.asset).isSome .notFound
   require (b.now != 0) .policy
@@ -42,6 +43,7 @@ def SetPolicy.exec (b : Block) (a : AccountId) (p : Policy) : Prog State Unit :=
 
 theorem SetPolicy.ok_iff (b a p w w') : (SetPolicy.exec b a p).run w = .ok ((), w') ↔
     w.authz.holds a governs = true ∧ p.valid = true ∧ w.ledger.account p.custody = true ∧
+    [p.custody, p.treasury].all (w.fam.poolReserve · == some false) = true ∧
     w.ledger.account p.treasury = true ∧ (w.ledger.spec p.asset).isSome = true ∧
     (b.now != 0) = true ∧ w.fam.readable = true ∧ w.fam.extends b p = true ∧
     b.now * 1000 ≤ u64Max ∧
@@ -60,10 +62,15 @@ theorem SetPolicy.revision {b a p w w' h} (hd : w.fam.head = some h)
     (hok : (SetPolicy.exec b a p).run w = .ok ((), w')) :
     p.revision = h.policy.policy.revision + 1 ∧ p.asset = h.policy.policy.asset ∧
     p.custody = h.policy.policy.custody ∧ p.treasury = h.policy.policy.treasury := by
-  obtain ⟨_, _, _, _, _, _, _, he, _⟩ := (SetPolicy.ok_iff ..).1 hok
+  obtain ⟨_, _, _, _, _, _, _, _, he, _⟩ := (SetPolicy.ok_iff ..).1 hok
   simp only [State.extends, hd, Bool.and_eq_true, beq_iff_eq] at he
   obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, h1⟩, _⟩, _⟩, h2⟩, h3⟩, h4⟩ := he
   exact ⟨h1, h2, h3, h4⟩
+
+/-- Neither account of an accepted policy is the reserve of a private pool, which could not pay. -/
+theorem SetPolicy.unpooled {b a p w w'} (h : (SetPolicy.exec b a p).run w = .ok ((), w')) :
+    w.fam.poolReserve p.custody = some false ∧ w.fam.poolReserve p.treasury = some false := by
+  simpa using ((SetPolicy.ok_iff ..).1 h).2.2.2.1
 
 /-- `credit_cap`. -/
 def creditCap (p : Policy) (t : Terms) : Option Nat :=

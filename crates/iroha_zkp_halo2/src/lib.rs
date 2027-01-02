@@ -53,10 +53,6 @@ pub use iroha_zkp_poseidon::poseidon;
 mod testing;
 #[cfg(feature = "full")]
 mod transcript;
-#[cfg(feature = "full")]
-pub mod vega;
-#[cfg(feature = "model-primitives")]
-pub use iroha_zkp_poseidon::vega_constants;
 // Re-exports for the default (Pallas) backend.
 #[cfg(feature = "full")]
 pub use backend::{

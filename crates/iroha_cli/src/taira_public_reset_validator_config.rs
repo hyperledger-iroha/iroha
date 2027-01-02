@@ -307,6 +307,11 @@ fn validate_staged_dependencies(table: &toml::Table, source_root: &Path) -> Resu
     Ok(())
 }
 
+/// Nonces of signed app requests that a public validator remembers. A full cache refuses every new
+/// signed request until the oldest nonce expires after five minutes, and the general default of
+/// 10,000 is reached by 34 requests a second. A full cache of this size takes about 60 MiB.
+const PUBLIC_REPLAY_CACHE_CAPACITY: i64 = 262_144;
+
 /// Replace localnet-only admission with the finite public Torii policy.
 ///
 /// Public edges set the socket-observed client in `X-Forwarded-For`. Torii
@@ -347,6 +352,10 @@ fn project_public_torii_ingress(
         let value = configured.ok_or_else(|| eyre!("public Torii `{field}` must be finite"))?;
         torii.insert(field.into(), toml::Value::Integer(i64::from(value)));
     }
+    torii.insert(
+        "app_auth_replay_cache_capacity".into(),
+        toml::Value::Integer(PUBLIC_REPLAY_CACHE_CAPACITY),
+    );
 
     torii.insert("preauth_allow_cidrs".into(), toml::Value::Array(Vec::new()));
     torii.insert(
@@ -487,7 +496,7 @@ fn project_config(
         let state_root = if let Some(layout) = staging {
             layout.validator_state_root(validator)?
         } else {
-            Path::new("/var/lib/taira").join(validator)
+            Path::new("/data/taira-kusd/var/lib/taira").join(validator)
         };
         for (field, relative, destination) in state_paths(peer) {
             let value = field_mut(&mut table, &field)?;
@@ -795,7 +804,7 @@ mod tests {
             for (fields, _, destination) in state_paths(peer) {
                 assert_eq!(
                     field_mut(&mut actual, &fields).unwrap().as_str(),
-                    Path::new("/var/lib/taira")
+                    Path::new("/data/taira-kusd/var/lib/taira")
                         .join(role)
                         .join(destination)
                         .to_str()
@@ -804,7 +813,7 @@ mod tests {
             assert_ne!(source_operator(), operator());
             assert_eq!(
                 actual["torii"]["zk_prover_keys_dir"].as_str(),
-                Path::new("/var/lib/taira")
+                Path::new("/data/taira-kusd/var/lib/taira")
                     .join(role)
                     .join("torii-data/zk_prover/keys")
                     .to_str()
@@ -828,7 +837,7 @@ mod tests {
             assert_eq!(actual["snapshot"]["mode"].as_str(), Some("read_write"));
             assert_eq!(
                 actual["snapshot"]["store_dir"].as_str(),
-                Path::new("/var/lib/taira")
+                Path::new("/data/taira-kusd/var/lib/taira")
                     .join(role)
                     .join("snapshots")
                     .to_str()
@@ -845,7 +854,7 @@ mod tests {
         <Command as clap::Parser>::try_parse_from([
             "materialize-validator-config",
             "--staging-root",
-            "/private/runtime/taira-public-reset/private-candidate",
+            "/data/taira-kusd/private/runtime/taira-public-reset/private-candidate",
             "--staging-api-base-port",
             "28080",
             "--staging-p2p-base-port",
@@ -970,7 +979,11 @@ mod tests {
                 generated["torii"]["account_onboarding"]
             );
             assert_eq!(staged["private_key"], generated["private_key"]);
-            assert!(!toml::to_string(&staged).unwrap().contains("/var/lib/taira"));
+            assert!(
+                !toml::to_string(&staged)
+                    .unwrap()
+                    .contains("/data/taira-kusd/var/lib/taira")
+            );
             assert_eq!(toml::to_string(&generated).unwrap(), original);
         }
         assert_eq!(roots.len(), 4);
@@ -1000,7 +1013,8 @@ mod tests {
         ] {
             let mut changed = generated.clone();
             *field_mut(&mut changed, fields).unwrap() =
-                "/private/runtime/taira-public-reset/serving-network/foreign.key".into();
+                "/data/taira-kusd/private/runtime/taira-public-reset/serving-network/foreign.key"
+                    .into();
             assert!(project_staged(&changed, VALIDATOR_SLUGS[0], &layout).is_err());
         }
         for (source_root, genesis, bind) in [
@@ -1010,13 +1024,17 @@ mod tests {
                 ([0, 0, 0, 0], 28080).into(),
             ),
             (
-                PathBuf::from("/private/runtime/taira-public-reset/other-candidate/network"),
+                PathBuf::from(
+                    "/data/taira-kusd/private/runtime/taira-public-reset/other-candidate/network",
+                ),
                 layout.root().join("installed/genesis.signed.nrt"),
                 ([127, 0, 0, 1], 28080).into(),
             ),
             (
                 layout.root().join("network"),
-                PathBuf::from("/var/lib/taira/taira-validator-1/genesis.signed.nrt"),
+                PathBuf::from(
+                    "/data/taira-kusd/var/lib/taira/taira-validator-1/genesis.signed.nrt",
+                ),
                 ([127, 0, 0, 1], 28080).into(),
             ),
         ] {
@@ -1097,6 +1115,10 @@ mod tests {
                 "{field}"
             );
         }
+        assert_eq!(
+            public["app_auth_replay_cache_capacity"].as_integer(),
+            Some(262_144)
+        );
         let no_bypass = toml::Value::Array(Vec::new());
         assert_eq!(public["preauth_allow_cidrs"], no_bypass);
         assert_eq!(public["api_rate_limit_bypass_cidrs"], no_bypass);
@@ -1157,8 +1179,10 @@ mod tests {
             );
             // SoraNet state moves with validator storage while P2P bindings stay unchanged.
             let mut expected_network = original["network"].clone();
-            expected_network["soranet_handshake"]["pow"]["revocation_store_path"] =
-                format!("/var/lib/taira/{role}/privacy/soranet/ticket_revocations.norito").into();
+            expected_network["soranet_handshake"]["pow"]["revocation_store_path"] = format!(
+                "/data/taira-kusd/var/lib/taira/{role}/privacy/soranet/ticket_revocations.norito"
+            )
+            .into();
             assert_eq!(projected["network"], expected_network);
             assert_eq!(projected["private_key"], original["private_key"]);
             assert_eq!(projected["torii"]["faucet"], original["torii"]["faucet"]);

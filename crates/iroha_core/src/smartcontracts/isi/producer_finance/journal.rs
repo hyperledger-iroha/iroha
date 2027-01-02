@@ -27,6 +27,53 @@ pub(super) fn entry_key(facility: Id, position: u64) -> String {
     format!("entry/{}/{position:020}", hex::encode(facility))
 }
 
+// The private merge index names an already signed request by its
+// (facility, entry) coordinates. A block height or transaction index
+// cannot distinguish several instructions in the same transaction.
+pub(super) const AVAILABILITY_COUNT: &str = "availability";
+
+pub(super) fn availability_key(position: u64) -> String {
+    format!("availability/{position:020}")
+}
+
+pub(super) fn touches_availability(action: &ActionV1) -> bool {
+    use ActionV1::*;
+    match action {
+        Apply(_) | SealClearing(_) | Subscribe | Expire => true,
+        Settlement { action, .. } => action.title().is_some(),
+        _ => false,
+    }
+}
+
+// Prepare both writes in the same transaction as the title changes and
+// facility journal. A refusal rolls back the ordinal along with the cash.
+// The shared cursor orders concurrent changes without scanning other books.
+pub(super) fn stage_availability(
+    world: &WorldTransaction<'_, '_>,
+    op: &OperationV1,
+    position: u64,
+    writes: &mut Vec<(String, Vec<u8>)>,
+) -> Result<()> {
+    if !touches_availability(&op.action) {
+        return Ok(());
+    }
+    let cursor = AVAILABILITY_COUNT.to_owned();
+    let current = world
+        .economic_records()
+        .get(&cursor)
+        .map(|raw| request_frame::<u64>(world, raw, ROW_LIMIT))
+        .transpose()?
+        .unwrap_or(0);
+    let next = add(current, 1)?;
+    let name = availability_key(next);
+    if world.economic_records.get(&name).is_some() {
+        return Err(R::Duplicate);
+    }
+    writes.push((name, encode_transaction(world, &(op.facility, position))?));
+    writes.push((cursor, encode_transaction(world, &next)?));
+    Ok(())
+}
+
 pub(super) struct Applied {
     pub(super) receipt: FacilityReceiptV1,
     pub(super) cash: Vec<Cash>,
@@ -180,7 +227,7 @@ pub(super) fn apply_with_payouts(
             Loan::open(c.clone(), m, signer, height)?
         } else {
             let mut loan = previous.ok_or(R::Pending)?;
-            loan.validate(m)?;
+            loan.validate_at(m, height)?;
             let prior_stage = loan.stage;
             loan.step(b, m, signer, op, height, &mut cash)?;
             if loan.stage == StageV1::Closed && prior_stage != loan.stage {
@@ -233,6 +280,9 @@ pub(super) struct Replay {
     // A terminal title lookup would see subscriptions made *after* a
     // successful seal. Rebuild the facility's index at each entry instead.
     titles: std::collections::BTreeSet<Id>,
+    // One Replay spans all terms of one facility. Changing the mandate
+    // digest cannot renew a policy consumed by a previous auditor.
+    sealed_priorities: std::collections::BTreeSet<Id>,
     height: u64,
 }
 
@@ -252,6 +302,7 @@ impl Replay {
                 .map(|bytes| CivicStateV1::new(read_frame(bytes)?))
                 .transpose()?,
             titles: Default::default(),
+            sealed_priorities: Default::default(),
             height: at,
         })
     }
@@ -362,12 +413,20 @@ impl Replay {
             return Err(R::Evidence);
         }
         if matches!(op.action, ActionV1::SealClearing(_)) {
-            // Other facilities have independent ordinals. The live preflight
-            // checks their indexes in the transaction's global State.
+            if self.sealed_priorities.contains(&m.rules.priority) {
+                return Err(R::Duplicate);
+            }
+            // Check local availability here. Restore also replays the
+            // authenticated merge index against all other facilities.
             next.check_seal_availability(
                 |id| self.loans.contains_key(&id),
                 |id| self.titles.contains(&id),
             )?;
+            let previous = self.origins.get(&op.mandate).ok_or(R::Evidence)?;
+            let clearing = next.clearing_outcomes(receipt.height)?;
+            let row = origin::seal(previous.clone(), m, op.mandate, clearing)?;
+            self.sealed_priorities.insert(m.rules.priority);
+            self.origins.insert(op.mandate, row);
         }
         if let Some(row) = next_civic {
             if row.escrow_balance()? != next.civic_balance {

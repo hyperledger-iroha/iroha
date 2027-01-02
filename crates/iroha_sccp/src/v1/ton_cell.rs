@@ -51,27 +51,27 @@ pub const fn locked_code_refs() -> [SccpTonCodeRefV1; 3] {
     [
         SccpTonCodeRefV1 {
             hash: [
-                0x76, 0x5e, 0x57, 0x9e, 0x82, 0x66, 0xc2, 0x34, 0x36, 0xc9, 0x69, 0x69, 0x83, 0x76,
-                0xee, 0x22, 0xa0, 0xb3, 0xd1, 0x49, 0x57, 0x44, 0x04, 0x71, 0x6f, 0x4a, 0x30, 0xef,
-                0x57, 0x05, 0x42, 0x02,
+                0x46, 0xf2, 0x90, 0x95, 0x09, 0xff, 0x57, 0x7b, 0x62, 0x45, 0x12, 0x89, 0xd2, 0x44,
+                0x6b, 0xc8, 0x2c, 0x8b, 0x34, 0x32, 0x04, 0x55, 0x84, 0xa5, 0x35, 0xd0, 0x69, 0x84,
+                0xc1, 0x91, 0xa1, 0x90,
             ],
             depth: 18,
         },
         SccpTonCodeRefV1 {
             hash: [
-                0xce, 0xec, 0x2b, 0xc4, 0x54, 0x2a, 0xb3, 0x5f, 0xe8, 0xff, 0x00, 0x31, 0xe0, 0xa0,
-                0x54, 0x96, 0xd5, 0xc3, 0x40, 0xa6, 0xa1, 0x5f, 0x89, 0xda, 0x4a, 0x87, 0x07, 0x48,
-                0x8f, 0x7f, 0xd3, 0x8d,
+                0x10, 0x89, 0x81, 0xf1, 0x60, 0x13, 0xf0, 0x53, 0xea, 0x45, 0x4b, 0xf4, 0xf5, 0xcf,
+                0xf7, 0x10, 0xab, 0x21, 0x67, 0x02, 0x87, 0xb8, 0x99, 0x15, 0xe5, 0x9f, 0x02, 0x43,
+                0x66, 0x63, 0xf0, 0xa9,
             ],
             depth: 12,
         },
         SccpTonCodeRefV1 {
             hash: [
-                0x61, 0x11, 0x7f, 0xe5, 0x88, 0x3a, 0xbf, 0xb5, 0xef, 0x55, 0x9f, 0xfc, 0x5f, 0x8d,
-                0x98, 0xe7, 0x2e, 0x77, 0xa9, 0x4a, 0x61, 0x70, 0xd8, 0xf4, 0x92, 0x95, 0x9a, 0x64,
-                0x51, 0x32, 0xab, 0x9d,
+                0x6a, 0x89, 0xe0, 0x7a, 0x31, 0xf4, 0xb0, 0x7f, 0x65, 0x12, 0xb2, 0x97, 0x69, 0x43,
+                0x16, 0x5b, 0x0b, 0xd7, 0x91, 0xff, 0x99, 0x88, 0x49, 0xf7, 0x91, 0x92, 0x31, 0x0d,
+                0x43, 0x92, 0x88, 0x51,
             ],
-            depth: 8,
+            depth: 9,
         },
     ]
 }
@@ -910,16 +910,16 @@ fn empty_recovery_receipts() -> Result<Cell, TonCellError> {
 // Storage rent (§5.3.5)
 // ---------------------------------------------------------------------------------------------
 
-/// Account-state bit allowance used for `MINTER_FLOOR` (`SCCP_MINTER_STATE_BITS`).
+/// Account-state bit allowance of a minter without open operations
+/// (`SCCP_MINTER_BASE_BITS`), the size a deployment funds.
 ///
-/// The bound includes compiled code, 31 committee members, all checkpoints,
-/// maximal supplies and counters, and all 512 admitted recovery operations with
-/// distinct immutable tails. The native maximum-state fixture checks the complete
-/// DAG and at most 5% headroom; capacity is reserved before any dispatch.
-pub const TON_MINTER_STATE_BITS: u64 = 790_000;
-/// Account-state cell allowance for the bounded maximum in [`TON_MINTER_STATE_BITS`]
-/// (`SCCP_MINTER_STATE_CELLS`).
-pub const TON_MINTER_STATE_CELLS: u64 = 2_380;
+/// The bound includes compiled code, 31 committee members, all checkpoints and
+/// maximal supplies and counters. Each operation adds its own rent to
+/// `MINTER_FLOOR`, which the call that opens it pays (specs/sccp.md §5.3.5).
+pub const TON_MINTER_BASE_BITS: u64 = 149_000;
+/// Account-state cell allowance for the bound in [`TON_MINTER_BASE_BITS`]
+/// (`SCCP_MINTER_BASE_CELLS`).
+pub const TON_MINTER_BASE_CELLS: u64 = 280;
 /// Storage period of `MINTER_FLOOR` and `BUCKET_FLOOR`: 100 years (`SCCP_FLOOR_SECONDS`).
 pub const TON_FLOOR_SECONDS: u64 = 3_153_600_000;
 
@@ -938,7 +938,8 @@ pub fn ton_storage_fee(
     (per_period * u128::from(seconds)).div_ceil(1 << 16)
 }
 
-/// `MINTER_FLOOR` at the given basechain storage prices (per bit and per cell, per 2^16
+/// `MINTER_FLOOR` of a minter without open operations, as a deployment funds it, at the given
+/// basechain storage prices (per bit and per cell, per 2^16
 /// seconds). The minter computes its floor with `GETSTORAGEFEE` from the `ConfigParam 18` entry
 /// in force (get method `minter_floor()`); a deployment client reads that entry from the TON
 /// network (`ton_open_storage_prices`) to fund the floor before the minter exists.
@@ -946,8 +947,8 @@ pub fn ton_storage_fee(
 pub fn ton_minter_floor(bit_price_ps: u64, cell_price_ps: u64) -> u128 {
     ton_storage_fee(
         TON_FLOOR_SECONDS,
-        TON_MINTER_STATE_BITS,
-        TON_MINTER_STATE_CELLS,
+        TON_MINTER_BASE_BITS,
+        TON_MINTER_BASE_CELLS,
         bit_price_ps,
         cell_price_ps,
     )
@@ -1544,20 +1545,20 @@ mod tests {
         assert_eq!(ton_storage_fee(1, 1, 0, 1, 500), 1);
         assert_eq!(ton_storage_fee(0, 1, 1, 1, 500), 0);
         assert_eq!(ton_storage_fee(65_536, 2, 3, 1, 500), 1_502);
-        // The full 512-operation recovery book: 790000 bits + 2380 cells over 100 years.
-        // At 1 per bit and 500 per cell: 1 980 000 price units per 2^16 seconds.
+        // The largest minter without open operations: 149000 bits + 280 cells over 100 years.
+        // At 1 per bit and 500 per cell: 289 000 price units per 2^16 seconds.
         assert_eq!(
             ton_minter_floor(1, 500),
-            (1_980_000_u128 * 3_153_600_000).div_ceil(65_536)
+            (289_000_u128 * 3_153_600_000).div_ceil(65_536)
         );
-        assert_eq!(ton_minter_floor(1, 500), 95_277_832_032);
+        assert_eq!(ton_minter_floor(1, 500), 13_906_713_868);
         // At 0 per bit and 135 per cell (ConfigParam 18 on both TON networks in 2026-11):
-        // 321 300 price units per 2^16 seconds, about 15.46 TON.
+        // 37 800 price units per 2^16 seconds, about 1.82 TON.
         assert_eq!(
             ton_minter_floor(0, 135),
-            (321_300_u128 * 3_153_600_000).div_ceil(65_536)
+            (37_800_u128 * 3_153_600_000).div_ceil(65_536)
         );
-        assert_eq!(ton_minter_floor(0, 135), 15_460_993_653);
+        assert_eq!(ton_minter_floor(0, 135), 1_818_940_430);
         assert_eq!(ton_minter_floor(0, 0), 0);
     }
 
@@ -1581,12 +1582,12 @@ mod tests {
             .join("../../contracts/ton/sccp/contracts/sccp-fees.tolk");
         let source = std::fs::read_to_string(path).expect("sccp-fees.tolk");
         assert_eq!(
-            tolk_const(&source, "SCCP_MINTER_STATE_BITS"),
-            TON_MINTER_STATE_BITS
+            tolk_const(&source, "SCCP_MINTER_BASE_BITS"),
+            TON_MINTER_BASE_BITS
         );
         assert_eq!(
-            tolk_const(&source, "SCCP_MINTER_STATE_CELLS"),
-            TON_MINTER_STATE_CELLS
+            tolk_const(&source, "SCCP_MINTER_BASE_CELLS"),
+            TON_MINTER_BASE_CELLS
         );
         assert_eq!(tolk_const(&source, "SCCP_FLOOR_SECONDS"), TON_FLOOR_SECONDS);
     }

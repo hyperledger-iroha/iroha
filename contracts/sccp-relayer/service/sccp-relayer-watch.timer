@@ -1,0 +1,10 @@
+[Unit]
+Description=Look every ten minutes how long the SCCP bridges to TON and Ethereum Sepolia still live
+
+[Timer]
+OnCalendar=*:8/10
+RandomizedDelaySec=1min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

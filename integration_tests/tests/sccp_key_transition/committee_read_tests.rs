@@ -174,6 +174,7 @@ fn capabilities(ballot_available: bool) -> Result<ExpectedGet> {
         chain_id: "sccp-committee-read-control".into(),
         profiles: vec![],
         profiles_policy_hash: [0; 32],
+        outbound_transfer_limits: Vec::new(),
         limits: SccpReadLimitsV1::v1(),
         path_templates: vec![],
     };
