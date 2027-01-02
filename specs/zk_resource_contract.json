@@ -17263,6 +17263,36 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/fastpq/lane.rs",
+        "reason": "The local producer must replay all 16 citizen mints and 16 bond transfers in Taira's signed genesis entry. This floor sizes the existing entry independently of the admission ceiling for new deltas.",
+        "symbols": [
+          "GENESIS_EFFECTS"
+        ],
+        "exprs": {
+          "GENESIS_EFFECTS": "16 * 2"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+        "reason": "Milliseconds per day for application poll scheduling. The registration and voting windows are recorded with their comparisons.",
+        "symbols": [
+          "DAY_MS"
+        ],
+        "exprs": {
+          "DAY_MS": "86_400_000"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator/collection.rs",
+        "reason": "The local collector reads and writes a bounded progress file for auxiliary proofs after finality. Native replay still verifies the committed history from signed genesis.",
+        "symbols": [
+          "MAX_PROGRESS"
+        ],
+        "exprs": {
+          "MAX_PROGRESS": "1024 * 1024"
+        }
+      },
+      {
         "reason": "XMSS share collection runs on committed history. The 8192-byte packet ceiling is shared by the collector, its local packet files and network admission. The outer frame allows an additional 1024 bytes for framing. These bounds affect auxiliary proof delivery only.",
         "files": [
           {
@@ -36932,12 +36962,35 @@
           ]
         },
         {
+          "reason": "Application poll registration allows a start up to 30 days ahead and a duration of up to 90 days. These time comparisons define calendar validity independently of transaction resource charges.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+              "sites": {
+                "opens - now <= 30 * DAY_MS": 1,
+                "closes - opens <= 90 * DAY_MS": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The public history reader accepts page numbers 0 through 49 and returns two receipts per page. This selector applies to an already committed application poll.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+              "sites": {
+                "page >= 50": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The local collector requests at most 64 missing validator shares per retry round. Later rounds can fetch the remaining shares. This bounds network work after a block has committed.",
           "files": [
             {
               "path": "crates/iroha_core/src/sumeragi/finality/xmss/live.rs",
               "sites": {
-                "self.collector.missing().take(64)": 1
+                "self.collector.missing().skip(self.retry_offset).take(64)": 1
               }
             }
           ]
