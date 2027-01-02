@@ -161,6 +161,7 @@ schema_roots! {
     iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1,
     iroha_data_model::isi::taira_read_scope::ScheduleTairaReadScopeV1,
     iroha_data_model::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+    iroha_data_model::isi::taira_parliament_bootstrap::ScheduleCompactTairaParliamentBootstrapV1,
     // Separate original-genesis grant and four-validator plan for test networks.
     iroha_data_model::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
     iroha_data_model::smart_contract::ContractArtifactId,

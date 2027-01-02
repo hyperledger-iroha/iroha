@@ -14,16 +14,20 @@ pub const GENESIS_IVM_BYTECODE_MAX_BYTES_V1: usize =
     iroha_config::parameters::defaults::transaction::IVM_BYTECODE_MAX_BYTES;
 /// Maximum JSON values, object keys, and containers admitted before parsing.
 pub const GENESIS_MANIFEST_JSON_MAX_TOKENS_V1: usize = 262_144;
-/// Maximum encoded byte length of one JSON string literal.
-pub const GENESIS_MANIFEST_JSON_MAX_STRING_BYTES_V1: usize = 1024 * 1024;
+/// A single base64 instruction can occupy most of the manifest. The document
+/// limit still includes its quotes, JSON structure and every other field.
+pub const GENESIS_MANIFEST_JSON_MAX_STRING_BYTES_V1: usize = GENESIS_MANIFEST_JSON_MAX_BYTES_V1;
 /// Maximum JSON object/array nesting depth admitted before parsing.
 pub const GENESIS_MANIFEST_JSON_MAX_DEPTH_V1: usize = 64;
 /// First-release encoded byte limit for one canonical signed-genesis body.
 pub const SIGNED_GENESIS_MAX_BYTES_V1: usize = 64 * 1024 * 1024;
 /// Aggregate compiled IVM bytecode retained while expanding one genesis manifest.
 pub const GENESIS_IVM_BYTECODE_MAX_TOTAL_BYTES_V1: usize = SIGNED_GENESIS_MAX_BYTES_V1;
-const SIGNED_GENESIS_MAX_SEQUENCE_ELEMENTS_V1: usize = 1_048_576;
-const SIGNED_GENESIS_MAX_TOTAL_ELEMENTS_V1: usize = 4_194_304;
+// Norito charges every byte in a byte vector. Allow a complete transaction
+// (10 MiB by default) including framing and multiple programs in one genesis.
+// Keep the aggregate allocation, wire byte and nesting limits independent.
+const SIGNED_GENESIS_MAX_SEQUENCE_ELEMENTS_V1: usize = GENESIS_MANIFEST_JSON_MAX_BYTES_V1;
+const SIGNED_GENESIS_MAX_TOTAL_ELEMENTS_V1: usize = SIGNED_GENESIS_MAX_BYTES_V1;
 const SIGNED_GENESIS_MAX_ALLOCATED_BYTES_V1: usize = 2 * SIGNED_GENESIS_MAX_BYTES_V1;
 const SIGNED_GENESIS_MAX_NESTING_DEPTH_V1: usize = 64;
 #[cfg(windows)]
@@ -664,8 +668,8 @@ mod tests {
         assert!(original.to_string().contains("unsupported version"));
         assert_eq!(wire[0], u8::MAX);
     }
-    fn signed_genesis_fixture() -> SignedBlock {
-        let manifest = crate::GenesisBuilder::new_without_executor(
+    fn manifest_fixture() -> crate::RawGenesisTransaction {
+        crate::GenesisBuilder::new_without_executor(
             "bounded-signed-genesis"
                 .parse()
                 .expect("fixture chain id is canonical"),
@@ -686,9 +690,10 @@ mod tests {
         .build_raw()
         .expect("complete bounded signed-genesis fixture")
         .with_consensus_meta()
-        .expect("valid fixture consensus parameters");
-
-        manifest
+        .expect("valid fixture consensus parameters")
+    }
+    fn signed_genesis_fixture() -> SignedBlock {
+        manifest_fixture()
             .build_and_sign(&crate::checked_genesis_fixture_keypair())
             .expect("sign bounded signed-genesis fixture")
             .0
@@ -762,6 +767,42 @@ mod tests {
             error
                 .to_string()
                 .contains(&SIGNED_GENESIS_MAX_BYTES_V1.to_string())
+        );
+    }
+    #[test]
+    fn genesis_readers_allow_a_full_program_and_its_encoded_representation() {
+        let program = vec![0xA5_u8; GENESIS_IVM_BYTECODE_MAX_BYTES_V1];
+        let wire = norito::encode_canonical(&program).expect("framed program");
+        let decoded: Vec<u8> =
+            norito::with_decode_limits_scope(signed_genesis_decode_limits_v1(), || {
+                norito::decode_canonical(&wire)
+            })
+            .expect("maximum program fits one typed vector");
+        assert_eq!(decoded, program);
+
+        let transaction = iroha_data_model::parameter::system::TransactionParameters::default();
+        let bytes = usize::try_from(transaction.max_tx_bytes().get()).unwrap();
+        assert!(signed_genesis_decode_limits_v1().max_sequence_elements() >= bytes);
+        assert!(GENESIS_MANIFEST_JSON_MAX_STRING_BYTES_V1 >= bytes.div_ceil(3) * 4);
+
+        let manifest = manifest_fixture()
+            .append_instruction_transaction(
+                iroha_data_model::isi::runtime_carrier::StageRuntimeCarrierArtifactV1 {
+                    artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
+                        iroha_model_base::topology::DataSpaceId::new(71),
+                        iroha_crypto::Hash::new(&program),
+                    ),
+                    code: program,
+                },
+            )
+            .expect("append one program");
+        let json = norito::json::to_vec(&manifest).expect("encode full manifest");
+        assert!(json.len() > 1024 * 1024);
+        let parsed =
+            crate::RawGenesisTransaction::from_json_slice(&json).expect("parse full manifest");
+        assert_eq!(
+            parsed.transactions().last().unwrap().instructions(),
+            manifest.transactions().last().unwrap().instructions(),
         );
     }
     #[test]

@@ -213,8 +213,10 @@ const LOCALNET_CONSENSUS_INGRESS_CRITICAL_BYTES_BURST: u32 = 536_870_912; // 512
 const LOCALNET_TX_GOSSIP_PERIOD_FAST_MS: u64 = 100;
 /// Transaction gossip resend ticks for 1s localnet pipelines.
 const LOCALNET_TX_GOSSIP_RESEND_TICKS_FAST: u32 = 1;
-/// Tx gossip frame cap for localnets so large public transactions still fit.
-const LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS: usize = 1_048_576;
+/// Match the node's transaction budget plus its signed relay envelope. A smaller
+/// override here allowed transactions at Torii that peers could not gossip.
+const LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS: usize =
+    iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get();
 /// Base P2P frame cap for generated localnets.
 ///
 /// Localnets use the production cap because certified-body recovery can

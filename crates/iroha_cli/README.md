@@ -1661,6 +1661,16 @@ These subcommands submit the provided IVM bytecode as an `Executable` to be exec
 
 ### Execute Multi-instruction Transactions
 
+The CLI accepts up to 64 MiB of input. A list can contain up to 100,000
+instructions. Bytes inside a base64 instruction count against separate
+limits of 16 MiB per vector and 64 MiB of aggregate elements. The typed
+reader also enforces its allocation budget. The default network limit is
+10 MiB for the complete signed transaction, including signatures.
+
+SoraFS and Parliament bootstrap commands allow up to 64 MiB for the JSON
+representation of a reviewed change set. They still check the input digest
+and enforce the 8 MiB limit on the canonical certificate.
+
 `--emit-instructions` prints a command's instructions as a JSON array instead of
 submitting them, and `--stdin-instructions` runs a JSON array read from stdin
 before the command's own instructions. Together they compose one transaction from

@@ -111,6 +111,36 @@ is accepted, even after a lapse. On a later network only a lapsed attempt can be
 height. `iroha taira parliament-bootstrap prepare|sign|assemble` builds the certificate offline from
 the drafted change-set JSON.
 
+## Indexed schedule
+
+The optional `assemble --compact` form uses the distinct wire ID
+`iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1`. Its only field is a byte
+vector containing a canonical dense Norito `IndexedCertificateV1` frame. Its size is
+limited to 1 MiB. The frame contains a V1 certificate with empty list slots and
+the Bind steps removed, an ID dictionary, a dictionary of lists of ID indexes,
+list references in traversal order and the removed bindings in ascending original
+position. Both dictionaries have zero-based 16-bit indexes assigned at first
+encounter. Positions count every transition from zero.
+
+Visit definitions in publication order. For an interface, visit events. For an
+implementation, visit the instruction entrypoint list when present, then reads,
+writes, scans, events, permissions, parameters and invokes. Intern each list's
+IDs in list order, including repeated uses of a list. After the lists, visit
+each binding's interface then implementation. Each binding also carries its
+32-bit position, a byte count and the remaining wire-ID suffix. The count
+is the longest whole UTF-8 prefix shared with the preceding binding (initially
+empty), up to 255 bytes. Expanded names together are limited to 8 MiB. Reject invalid positions, missing or
+extra references, alternate dictionaries and nonempty slots. Enforce the
+per-list bound, a total of 262144 expanded list entries, and the original
+8 MiB certificate bound. Repacking must reproduce the submitted frame exactly.
+
+The indexed form needs no external dictionary. Both forms authenticate the
+same expanded signing bytes and all four signatures, check the full activation
+against committed State and spend the same single-use authorization. Each
+requires its own transaction admission marker. The ledger retains the original
+certificate. Existing historical instructions keep their wire identity.
+Use this option only on networks that have deployed the indexed instruction.
+
 ## Authority after activation
 
 Core verifies the retained certificate and the digest and operator of its deployment on Taira’s universal root, then joins its signed change set

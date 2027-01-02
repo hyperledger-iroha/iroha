@@ -130,6 +130,7 @@ theorem bootstrap_succeeds :
     (scheduleBootstrap crypto [] ⟨1⟩ certificate).succeeds bootstrapWorld = true := by decide +kernel
 
 witness "iroha.runtime.taira_parliament_bootstrap.schedule.v1" := bootstrap_succeeds
+witness "iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1" := bootstrap_succeeds
 
 /-- A later network has no recorded decision, only the operator of its signed genesis. -/
 def operatorWorld (who : AccountId) (cert : Certificate) : World State :=

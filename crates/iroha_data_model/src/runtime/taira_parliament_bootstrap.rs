@@ -339,5 +339,7 @@ fn check_input_size(bytes: &[u8]) -> Result<(), TairaParliamentBootstrapErrorV1>
     Ok(())
 }
 
+mod compact;
+
 #[cfg(test)]
 mod tests;

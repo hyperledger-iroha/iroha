@@ -10,6 +10,10 @@ the broader network/host engine remains in the phase plan below.
 The design, file formats and phase plan are in
 [`specs/network_deployment.md`](../../specs/network_deployment.md).
 
+Generated Sora peer configurations use the node's default transaction gossip
+frame limit (17 MiB). This leaves room for a full 10 MiB transaction and its
+signed relay envelope. Existing node configurations keep their explicit limits.
+
 What exists so far:
 
 - `genesis::sccp`: canonical Taira networks initialize SCCP inside genesis with

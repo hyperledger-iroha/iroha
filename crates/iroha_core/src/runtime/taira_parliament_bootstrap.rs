@@ -28,7 +28,9 @@ use iroha_data_model::{
     },
     isi::{
         error::InstructionExecutionError,
-        taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+        taira_parliament_bootstrap::{
+            ScheduleCompactTairaParliamentBootstrapV1, ScheduleTairaParliamentBootstrapV1,
+        },
     },
     parameter::sccp_operator,
     runtime::{
@@ -378,41 +380,82 @@ impl Execute for ScheduleTairaParliamentBootstrapV1 {
         authority: &AccountId,
         state: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
-        let reject = |reason: String| {
-            InstructionExecutionError::InvariantViolation(
-                format!("Taira Parliament bootstrap schedule: {reason}").into(),
-            )
-        };
-        let plan = &self.certificate.plan;
-        let certificate_error = |error| match error {
-            TairaParliamentBootstrapErrorV1::Unavailable(original) => state
-                .world
-                .attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(
-                    original.into(),
-                )),
-            error => reject(error.to_string()),
-        };
-        let id = plan.id().map_err(&certificate_error)?;
-        if state.taira_activation_entrypoint != Some(AdmittedSchedule::ParliamentBootstrap(id)) {
-            return Err(reject("requires the exact certified transaction".into()));
-        }
-        let bytes = self.certificate.to_bytes().map_err(certificate_error)?;
-        let now = super::change_set::block_ms(state);
-        super::change_set::enact(
+        execute_admitted(
+            self.certificate,
+            authority,
             state,
-            &iroha_data_model::governance::types::RuntimeUpgradeProposal {
-                proposal_operator: authority.clone(),
-                action: RuntimeUpgradeActionV1::Schedule(plan.change_set.clone()),
-                notice: plan.notice,
-                proposed_ms: now,
-            },
-        )?;
-        state
-            .world
-            .smart_contract_state
-            .insert(certificate_path(), bytes);
-        Ok(())
+            AdmittedSchedule::ParliamentBootstrap,
+        )
     }
+}
+
+impl Execute for ScheduleCompactTairaParliamentBootstrapV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), InstructionExecutionError> {
+        if !matches!(
+            state.taira_activation_entrypoint,
+            Some(AdmittedSchedule::CompactParliamentBootstrap(_))
+        ) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "compact Parliament bootstrap requires a certified transaction".into(),
+            ));
+        }
+        let certificate = self.unpack_unverified().map_err(|err| match err {
+            TairaParliamentBootstrapErrorV1::Unavailable(local) => state
+                .world
+                .attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(local.into())),
+            err => InstructionExecutionError::InvariantViolation(err.to_string().into()),
+        })?;
+        execute_admitted(
+            certificate,
+            authority,
+            state,
+            AdmittedSchedule::CompactParliamentBootstrap,
+        )
+    }
+}
+
+fn execute_admitted(
+    certificate: TairaParliamentBootstrapCertificateV1,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+    marker: fn([u8; 32]) -> AdmittedSchedule,
+) -> Result<(), InstructionExecutionError> {
+    let reject = |reason: String| {
+        InstructionExecutionError::InvariantViolation(
+            format!("Taira Parliament bootstrap schedule: {reason}").into(),
+        )
+    };
+    let plan = &certificate.plan;
+    let certificate_error = |error| match error {
+        TairaParliamentBootstrapErrorV1::Unavailable(original) => state
+            .world
+            .attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(original.into())),
+        error => reject(error.to_string()),
+    };
+    let id = plan.id().map_err(&certificate_error)?;
+    if state.taira_activation_entrypoint != Some(marker(id)) {
+        return Err(reject("requires the exact certified transaction".into()));
+    }
+    let bytes = certificate.to_bytes().map_err(certificate_error)?;
+    let now = super::change_set::block_ms(state);
+    super::change_set::enact(
+        state,
+        &iroha_data_model::governance::types::RuntimeUpgradeProposal {
+            proposal_operator: authority.clone(),
+            action: RuntimeUpgradeActionV1::Schedule(plan.change_set.clone()),
+            notice: plan.notice,
+            proposed_ms: now,
+        },
+    )?;
+    state
+        .world
+        .smart_contract_state
+        .insert(certificate_path(), bytes);
+    Ok(())
 }
 
 /// Retain a fully signed certificate naming `proposer` for this transaction's chain and

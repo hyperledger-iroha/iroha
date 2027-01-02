@@ -162,7 +162,50 @@ theorem active_bootstrap_iff {c s cert} :
         simp [t, g, ok, ch, net, due, cs, notice, width, status]
 
 isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
-  rust := ["crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleTairaParliamentBootstrapV1",
+  rust := ["crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn execute_admitted(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleTairaParliamentBootstrapV1",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
+    "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn validate_context(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn scoped_plan(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn plan_record_matches(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn verify(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn is_deployment(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn names(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn decision(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn may_schedule(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn retained_lapsed(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_taira_2536_parliament_deployment(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_2536_decision(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn due_records(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
+  model := scheduleBootstrap
+  characterization := [bootstrap_ok]
+  effects := [bootstrap_within]
+  authority := [bootstrap_authority, bootstrap_from_signed, bootstrap_by_operator,
+    recorded_refuses_operator_rule, bootstrap_replaces_lapsed]
+  invariant := [bootstrap_records]
+
+-- Both transports reach the same semantic action only after exact certificate recovery.
+isi "iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1" where
+  rust := ["crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleCompactTairaParliamentBootstrapV1",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn execute_admitted(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::pub fn unpack_unverified(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn expand(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn common_prefix(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn pack(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn visit_lists(",
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
     "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",

@@ -316,7 +316,9 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
         },
         taira_activation::ScheduleTairaTimeIronwoodV1,
         taira_keyed_state::ScheduleTairaKeyedStateV1,
-        taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+        taira_parliament_bootstrap::{
+            ScheduleCompactTairaParliamentBootstrapV1, ScheduleTairaParliamentBootstrapV1,
+        },
         taira_read_scope::ScheduleTairaReadScopeV1,
     };
     !matches!(
@@ -331,6 +333,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             | ScheduleTairaReadScopeV1::WIRE_ID
             | ScheduleParliamentCandidateActivationV1::WIRE_ID
             | ScheduleTairaParliamentBootstrapV1::WIRE_ID
+            | ScheduleCompactTairaParliamentBootstrapV1::WIRE_ID
     )
 }
 

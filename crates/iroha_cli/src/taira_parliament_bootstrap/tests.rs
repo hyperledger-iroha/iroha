@@ -116,6 +116,26 @@ fn fixture() -> Fixture {
     }
 }
 
+#[test]
+fn expanded_change_set_json_keeps_its_pin_and_canonical_size_check() {
+    let mut fixture = fixture();
+    let expected =
+        prepare(&fixture.context, &fixture.roster, fixture.now_ms).expect("original plan");
+    let path = &fixture.context.change_set_json;
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes.resize(MAX_CERTIFICATE_BYTES + 1, b' ');
+    std::fs::write(path, &bytes).unwrap();
+    assert!(
+        prepare(&fixture.context, &fixture.roster, fixture.now_ms).is_err(),
+        "altered input must still match the reviewed pin"
+    );
+    fixture.context.change_set_blake3_hex = *blake3::hash(&bytes).as_bytes();
+    let actual = prepare(&fixture.context, &fixture.roster, fixture.now_ms)
+        .expect("expanded JSON of the same plan");
+    assert_eq!(actual, expected);
+    assert!(norito::canonical_frame_len(&actual).unwrap() <= MAX_CERTIFICATE_BYTES);
+}
+
 fn shares(
     fixture: &Fixture,
     draft: &TairaParliamentBootstrapPlanV1,

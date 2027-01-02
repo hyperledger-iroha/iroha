@@ -296,12 +296,12 @@ impl DraftChangeSetArgs {
     fn execute(self) -> Result<()> {
         let selection: RootSelectionV1 = norito::json::from_slice(&read_pinned(
             &self.selection_json,
-            MAX_CERTIFICATE_BYTES,
+            crate::MAX_CLI_STDIN_BYTES_V1,
             self.selection_blake3_hex,
         )?)?;
         let descriptors: Vec<DefinitionDescriptorV1> = norito::json::from_slice(&read_pinned(
             &self.definitions_json,
-            MAX_CERTIFICATE_BYTES * 8,
+            crate::MAX_CLI_STDIN_BYTES_V1,
             self.definitions_blake3_hex,
         )?)?;
         let mut published = BTreeMap::new();
@@ -403,7 +403,7 @@ fn prepare(
     validate_roster(roster)?;
     let change_set: ChangeSetV1 = norito::json::from_slice(&read_pinned(
         &context.change_set_json,
-        MAX_CERTIFICATE_BYTES,
+        crate::MAX_CLI_STDIN_BYTES_V1,
         context.change_set_blake3_hex,
     )?)?;
     let committee = roster

@@ -2547,15 +2547,19 @@ fn generated_sora_profile_peer_config_includes_mcp_writer_profile() {
         .get("network")
         .and_then(toml::Value::as_table)
         .expect("network table");
+    let gossip = network
+        .get("max_frame_bytes_tx_gossip")
+        .and_then(toml::Value::as_integer)
+        .and_then(|value| usize::try_from(value).ok())
+        .expect("transaction gossip frame limit");
     assert_eq!(
-        network
-            .get("max_frame_bytes_tx_gossip")
-            .and_then(toml::Value::as_integer),
-        Some(
-            i64::try_from(LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS)
-                .expect("LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS fits i64")
-        ),
-        "sora-profile localnet should raise tx gossip frame cap for large public writes"
+        gossip,
+        iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get()
+    );
+    let transaction = iroha_data_model::parameter::system::TransactionParameters::default();
+    assert!(
+        gossip > usize::try_from(transaction.max_tx_bytes().get()).unwrap(),
+        "a full transaction needs room for the signed relay envelope"
     );
     assert_eq!(
         mcp.get("expose_operator_routes")

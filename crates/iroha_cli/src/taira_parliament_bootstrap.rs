@@ -21,7 +21,12 @@ use iroha_crypto::{PrivateKey, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
     account::{AccountAddress, AccountAddressError, AccountId},
-    isi::{InstructionBox, taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1},
+    isi::{
+        InstructionBox,
+        taira_parliament_bootstrap::{
+            ScheduleCompactTairaParliamentBootstrapV1, ScheduleTairaParliamentBootstrapV1,
+        },
+    },
     runtime::{
         lifecycle::{ChangeSetV1, RuntimeNoticeV1},
         taira_parliament_bootstrap::{
@@ -172,6 +177,9 @@ pub struct SignArgs {
 /// Exactly four public signature shares and a transaction-stdin destination.
 #[derive(Debug, clap::Args)]
 pub struct AssembleArgs {
+    /// Emit the indexed instruction on deployments with compact bootstrap support.
+    #[arg(long)]
+    compact: bool,
     /// Reviewed plan and expected context.
     #[command(flatten)]
     draft: DraftArgs,
@@ -233,8 +241,13 @@ impl Command {
                     .map(|path| decode_canonical(&read_bounded(path, MAX_SHARE_BYTES)?))
                     .collect::<Result<Vec<ParliamentBootstrapSignatureShare>>>()?;
                 let certificate = assemble(draft, shares)?;
-                let instruction =
-                    InstructionBox::from(ScheduleTairaParliamentBootstrapV1 { certificate });
+                let instruction = if args.compact {
+                    InstructionBox::from(
+                        ScheduleCompactTairaParliamentBootstrapV1::from_certificate(certificate)?,
+                    )
+                } else {
+                    InstructionBox::from(ScheduleTairaParliamentBootstrapV1 { certificate })
+                };
                 let json =
                     norito::json::to_vec(&vec![STANDARD.encode(norito::to_bytes(&instruction)?)])?;
                 write_new(&args.output, &json)?;
@@ -281,7 +294,7 @@ fn prepare(
     // Plan validation checks the deployment, owner decision and proposer together.
     let change_set: ChangeSetV1 = norito::json::from_slice(&read_pinned(
         &context.change_set_json,
-        MAX_CERTIFICATE_BYTES,
+        crate::MAX_CLI_STDIN_BYTES_V1,
         context.change_set_blake3_hex,
     )?)?;
     let committee = roster
