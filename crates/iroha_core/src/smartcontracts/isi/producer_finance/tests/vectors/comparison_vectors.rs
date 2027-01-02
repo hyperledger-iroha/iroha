@@ -355,6 +355,8 @@ fn consent(quote: u64, gap: u64, units: u64) {
         order: [44; 32],
         claim: [45; 32],
         deadline: 50,
+        reviewer: digest(&m.appeal).unwrap(),
+        review_at: 75,
         currency: [60; 32],
         custodian: digest(&m.custodian).unwrap(),
         inspector: digest(&actor(9)).unwrap(),

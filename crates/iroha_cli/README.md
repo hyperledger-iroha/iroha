@@ -1236,7 +1236,26 @@ iroha app gov economics participation --id "$FACILITY_ID"
   Follow the predecessor digest through earlier mandates. Compare the same
   committed height and denomination. Administration is counted once at the
   facility level, as are unpaid credits reserved for their original recipients.
-  Each order distinguishes waived fees from fees paid.
+  Each order distinguishes waived fees from fees paid. When a paid-cost
+  batch is sealed, the report includes positive and zero allocations.
+  From the exclusive expiry height it also counts awards that went unfiled.
+- The original inspector can prepare a plant commissioning draft with
+  `iroha app gov economics prepare-commissioning --order order.nrt --application "$APPLICATION_ID" --prior 16 --evidence "$FINDING_DIGEST" --operation "$OPERATION_ID"`.
+  Supply the original commitment, the producer's filing operation ID, the
+  reviewed revision and a distinct commissioning finding. The command checks
+  the application receipt and current order against the original schedule.
+  The outstanding principal must match a possible set of whole releases.
+  The command prints unsigned bytes only. Each plant draw deadline must
+  precede maturity by at least two heights. The inspector can certify
+  through the inclusive due height.
+- As the original mandate's appeal reviewer, use the same command with
+  `--mandate original.nrt`. Supply the exact `MandateV1` under which the
+  order was filed, even after a successor takes office. Check
+  `certifier_role`, `review_at` and `due` in the draft. The next block must
+  fall strictly after `review_at` and no later than `due`. For example, if
+  the final draw deadline is 30 and maturity is 150, the reviewer can
+  prepare against committed height 90 for inclusion at 91 through 150.
+  Core checks the actual inclusion height and the independent evidence.
 - Keep the signed facility read private. Its `claimable` amount belongs to
   the signing account and may include a restricted civic payment. Review
   the current mandate digest and supply a fresh operation ID. Run
@@ -1253,9 +1272,10 @@ iroha app gov economics participation --id "$FACILITY_ID"
   omits the assignment from the campaign's erasure height onward.
 - Review a local `MandateV1` and `CommitmentV1` against the signed facility
   head. Choose `en` or `ja` for the confirmation fields. The preview shows
-  the governed term ceiling, requested principal in minor units and any
-  external bills with their risk bearer and exact consent digest. Keep
-  the output private. Repeating the command with the reviewed values emits
+  the governed term ceiling, requested principal in minor units, appeal
+  reviewer account and review height. Each external bill includes the
+  reviewer account digest, the same review height, the risk bearer and the
+  exact consent digest. Keep the output private. Repeating the command with the reviewed values emits
   unsigned `OperationV1` bytes as `operation_hex`. Neither step submits a
   transaction.
 

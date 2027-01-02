@@ -108,6 +108,40 @@ fn g03_zero_capacity_excludes_sponsored_assets_and_honors_remaining_loss_cover()
 }
 
 #[test]
+fn g03_only_positive_plant_awards_require_a_feasible_maturity() {
+    // Running costs take the first 100. A single further unit changes the
+    // calendar requirement for the entire seal, even for a partial award.
+    for term in 1..=3 {
+        for backed in [0, 100, 101] {
+            let (mut mandate, mut book) = batch(backed);
+            mandate.limits.term_blocks = term;
+            book.mandate = mandate.id().unwrap();
+            let result = book.clear(&mandate, 26);
+            if backed > 100 && term < 3 {
+                assert_eq!(result, Err(RefusalV1::InvalidTerms));
+            } else {
+                let fills = result.unwrap();
+                assert_eq!(fills[&identity(2)], backed.saturating_sub(100));
+                assert_eq!(fills.values().sum::<u64>(), backed);
+            }
+        }
+    }
+    // The award may mature after review, but never at the reserved MAX height.
+    let (mut mandate, mut book) = batch(101);
+    book.policy.deadline = u64::MAX - 6;
+    book.policy.expires_at = u64::MAX - 1;
+    mandate.review = u64::MAX - 2;
+    mandate.expires = mandate.review;
+    mandate.limits.term_blocks = 3;
+    mandate.rules.priority = digest(&book.policy).unwrap();
+    book.mandate = mandate.id().unwrap();
+    assert_eq!(book.clear(&mandate, u64::MAX - 5).unwrap()[&identity(2)], 1);
+    for late in [u64::MAX - 4, u64::MAX - 3] {
+        assert_eq!(book.clear(&mandate, late), Err(RefusalV1::Expired));
+    }
+}
+
+#[test]
 fn g03_positive_awards_leave_time_to_file_choose_and_reserve() {
     let (mut mandate, mut book) = batch(150);
     // A filing in the seal block can close quotes one height later and

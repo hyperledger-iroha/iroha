@@ -7,6 +7,7 @@ import ParliamentUpgrade.Examples
 import ParliamentUpgrade.Economics
 import ParliamentUpgrade.EconomicRoll
 import ParliamentUpgrade.EconomicParticipation
+import ParliamentUpgrade.PlantService
 import ParliamentUpgrade.ParliamentSupport
 import ParliamentUpgrade.Publication
 import ParliamentUpgrade.ReceiptCustody

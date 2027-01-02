@@ -150,7 +150,8 @@ fn replay(
     chain: &[(MandateV1, AuthorizationV1)],
     seen: &mut BTreeSet<String>,
     references: &mut References,
-) -> Result<()> {
+) -> Result<u64> {
+    let mut events = 0;
     let mut changes = chain.iter().rev().peekable();
     let (first, grant) = changes.next().ok_or(R::Evidence)?;
     let mut state = journal::Replay::new(first, grant.activated_at)?;
@@ -174,6 +175,9 @@ fn replay(
         }
         let m = mandate(world, op.mandate)?.ok_or(R::Evidence)?;
         state.verify(world, network, &m, &entry, &outcome)?;
+        if journal::touches_availability(&op.action) {
+            events = add(events, 1)?;
+        }
         if matches!(op.action, ActionV1::SealClearing(_)) {
             indexed(world, clearing_key(&m), &op.operation, seen)?;
         }
@@ -226,6 +230,112 @@ fn replay(
     }
     if !balances.is_empty() {
         return Err(R::Evidence);
+    }
+    Ok(events)
+}
+
+// Verify a complete merge of the already checked journals. Every pointer
+// must select a distinct, relevant entry in its original facility order.
+// Matching the independently counted cardinality therefore proves coverage.
+// The cursor from the cut never controls the amount of work performed here.
+pub(super) fn check_availability(
+    world: &impl WorldReadOnly,
+    grants: &BTreeMap<Id, u64>,
+    expected: u64,
+    seen: &mut BTreeSet<String>,
+) -> Result<()> {
+    use ActionV1::*;
+    let records = world.economic_records();
+    if expected > 0 {
+        indexed(
+            world,
+            journal::AVAILABILITY_COUNT.to_owned(),
+            &expected,
+            seen,
+        )?;
+    }
+    let mut positions = BTreeMap::<Id, u64>::new();
+    let mut orders = BTreeSet::<Id>::new();
+    let mut titles = BTreeMap::<Id, Id>::new();
+    let mut height = 0;
+    for n in 1..=expected {
+        let slot = journal::availability_key(n);
+        let (facility, local): (Id, u64) = decode(records.get(&slot).ok_or(R::Evidence)?)?;
+        let last = positions.entry(facility).or_default();
+        let name = entry_key(facility, local);
+        if local <= *last || !seen.contains(&name) || !seen.insert(slot) {
+            return Err(R::Evidence);
+        }
+        *last = local;
+        let entry: Entry = decode(records.get(&name).ok_or(R::Evidence)?)?;
+        let op = entry.request;
+        let r = receipt(world, op.operation)?.ok_or(R::Evidence)?;
+        if r.height < height
+            || op.facility != facility
+            || !journal::touches_availability(&op.action)
+        {
+            return Err(R::Evidence);
+        }
+        height = r.height;
+        match op.action {
+            Apply(_) => {
+                // An order is never removed. Even a subsequent grant must
+                // have refused an already filed order as its facility ID.
+                if grants.contains_key(&op.business) || !orders.insert(op.business) {
+                    return Err(R::Duplicate);
+                }
+            }
+            SealClearing(batch) => {
+                let m = mandate(world, op.mandate)?.ok_or(R::Evidence)?;
+                let fills = batch.clear(&m, height)?;
+                for row in &batch.applications {
+                    if *fills.get(&row.order).ok_or(R::Evidence)? == 0 {
+                        continue;
+                    }
+                    // Authority changes take effect before transactions at
+                    // their activation height. A later grant is immaterial.
+                    if orders.contains(&row.order)
+                        || grants.get(&row.order).is_some_and(|&at| at <= height)
+                    {
+                        return Err(R::Duplicate);
+                    }
+                    if titles.contains_key(&row.receipt) {
+                        return Err(R::Conflict);
+                    }
+                }
+            }
+            Subscribe => {
+                // Only the immutable commitment comes from the restored loan.
+                // Its final retention flag cannot answer a historical query.
+                let loan: Loan = read(world, "order", op.business)?.ok_or(R::Evidence)?;
+                for title in encumbered_titles(&loan.c) {
+                    if titles.insert(title, op.business).is_some() {
+                        return Err(R::Conflict);
+                    }
+                }
+            }
+            Settlement { action, .. } => {
+                // Pledged external receipts stay consumed after cancellation.
+                let id = action.title().ok_or(R::Evidence)?;
+                if titles.insert(id, op.business).is_some() {
+                    return Err(R::Conflict);
+                }
+            }
+            Expire if r.stage == StageV1::Closed => {
+                // Closed is terminal. Only an unused subscription can
+                // release its own titles, never another order's claim.
+                let loan: Loan = read(world, "order", op.business)?.ok_or(R::Evidence)?;
+                if !loan.has_paid() {
+                    for id in encumbered_titles(&loan.c) {
+                        if titles.get(&id) == Some(&op.business) {
+                            titles.remove(&id);
+                        }
+                    }
+                }
+            }
+            Expire => {}
+            _ => return Err(R::Evidence),
+        }
     }
     Ok(())
 }
@@ -284,12 +394,14 @@ fn reconcile_cut(
     let mut balances = BTreeMap::<Id, Reconciliation>::new();
     let mut revisions = BTreeMap::<Id, u64>::new();
     let mut history = BTreeMap::<Id, BTreeSet<u64>>::new();
+    let mut grants = BTreeMap::<Id, u64>::new();
+    let mut events = 0;
     for (k, v) in records.iter() {
         if k.starts_with("order/") {
             let loan: Loan = decode(v)?;
             let c = &loan.c;
             let m: MandateV1 = read(world, "terms", c.mandate)?.ok_or(R::Evidence)?;
-            loan.validate(&m)?;
+            loan.validate_at(&m, height)?;
             references.order(&loan, &m)?;
             if k != &key("order", c.order) || loan.revision == 0 {
                 return Err(R::Evidence);
@@ -387,7 +499,12 @@ fn reconcile_cut(
         } else if b.civic_balance != 0 {
             return Err(R::Evidence);
         }
-        replay(world, network, &b, &chain, &mut seen, &mut references)?;
+        let (_, grant) = chain.last().ok_or(R::Evidence)?;
+        grants.insert(m.facility, grant.activated_at);
+        events = add(
+            events,
+            replay(world, network, &b, &chain, &mut seen, &mut references)?,
+        )?;
         balances.remove(&m.facility).unwrap_or_default().check(&b)?;
         references.book(&b, service)?;
         if is_live(&b) || service {
@@ -410,6 +527,7 @@ fn reconcile_cut(
         }
         seen.insert(k.clone());
     }
+    check_availability(world, &grants, events, &mut seen)?;
     references.rebuild(world, &mut counters)?;
     for (name, count) in counters {
         indexed(world, name, &count, &mut seen)?;

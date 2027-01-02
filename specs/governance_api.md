@@ -751,6 +751,51 @@ backing allocation nor an invitation grants a vote. A cohort’s `paid` counts
 advances actually received and reimbursements paid or reserved for the
 person who earned them. A later collection never counts twice.
 
+A paid-cost mandate's optional `summary.clearing` records `sealed_at`,
+`expires_at`, `zero_fill` and `positive`. An absent seal differs from a
+sealed batch with zero positive allocations. Each positive award counts
+once, even for a partial allocation. The CLI reports `unfiled_at_expiry`
+as null before the exclusive expiry height. From that height it reports
+`positive` minus `outcomes.filed`, including withdrawn and closed orders
+in the filed count.
+
+An order in `Commissioning` has resolved all draws and still has outstanding
+principal, a covered draw and positive protection. The order projection checks
+a lower bound on successful operations using public observations. A cancelled
+claim cannot supply the coverage required for a release. An external claim
+with any affirmative consent remains open through its deadline unless paid.
+The Rust client checks that one set of whole releases from the original
+schedule can account for the principal, revision and settlement counts.
+It counts each inspection and release separately. One expiry can cancel more
+than one unused draw. Core requires at least two heights between every plant
+claim deadline and maturity.
+
+The signed order fixes a common review height. For the latest claim deadline
+`last`, `CommitmentV1::review_at()` returns
+`last + max(1, ceil((due - last) / 2))`. The original inspector may certify
+entry into service through the inclusive due height. The original mandate's
+appeal reviewer can also certify when `review_at < height <= due`. For example,
+with a final deadline of 30 and maturity at 32, only the inspector may certify
+at 31. Either may certify at 32. Both must supply independent evidence.
+
+`AccountClient::prepare_economic_commissioning` accepts the original order,
+an optional original mandate, the application receipt, the order observation,
+the reviewed revision, the evidence digest and a fresh operation ID. Fetch the
+receipt before the order. The inspector may pass `None`. The reviewer must
+pass `Some(&original_mandate)`, or use `--mandate original.nrt` with
+`iroha app gov economics prepare-commissioning`. The client binds the mandate
+to the original filing and checks the next possible inclusion height.
+Core checks actual inclusion and the private evidence history. The unsigned
+draft uses `Commission` for either account. The first accepted certificate
+moves the order to `Current` without changing maturity or balances.
+
+Strictly after maturity an unfinished plant can enter workout. Either original payer can cure arrears without
+waiting for an operator, including in `Working` when another draw still
+awaits reconciliation. Returning overdue principal does not settle that
+claim or release the funds reserved for it. The first accepted order step
+after a missed commissioning deadline clears any unearned fee reservation.
+Anyone can submit `Expire` to clear it. See [servicing and discharge](sora_parliament_economics.md#servicing-and-discharge).
+
 Use `Client::get_economic_mandate` or `iroha app gov economics mandate --id <mandate-digest>`
 to read a single origination ledger. Starting from the head's mandate, follow
 `predecessor` to the first grant. Compare only observations from the same network
@@ -817,6 +862,16 @@ cover, finality, open dispute and disposition. Absent foreign consent means
 there is no foreign role. A named party that has yet to sign reports false.
 The four settlement counts distinguish pending, covered, expired and compensated
 milestones. `contested_claims` counts unresolved objections independently.
+
+Each external `SettlementTermsV1` binds the original appeal reviewer's account
+digest and the order's `review_at`. External terms require
+`deadline < review_at < u64::MAX - 1` to allow a live finding after the wait.
+The custodian may attest `Cancel` after that claim's deadline. The reviewer
+may attest only `Cancel` among the settlement actions, and both the inclusion
+height and the finding's `available_at` must exceed `review_at`. Cancellation
+preserves title history. A pending finality still requires separate
+reconciliation, with distinct evidence for compensation and reviewer
+cancellation in either order. Unused funds return through `Expire`.
 `fee_waived` records a creditor's explicit surrender after sunset. It is
 excluded from `fees_paid` and from earned facility fees.
 The facility exposes open orders, prior-close guidance, carry and dispute
@@ -871,8 +926,12 @@ The producer can preview a financing application with
 The CLI reads bounded canonical `MandateV1` and `CommitmentV1` frames locally.
 For each external milestone it displays the original bills, denomination
 digests, required roles, risk bearer and the terms digest used for consent.
-It fetches only the signed facility head. English (`en`, the default) and
-Japanese (`ja`) show the same principal in minor units and term in days.
+The local form shows the original appeal reviewer account as `reviewer`.
+Each external settlement shows that account's digest as `reviewer`. Both
+show the same `review_at`. These private terms stay out of the public order
+status. The form fetches only the signed facility head. English (`en`, the
+default) and Japanese (`ja`) show the review rule, principal in minor units
+and term in days.
 `repayment_window` also shows the actual and maximum number of blocks
 between the close of quotations and the last on-time repayment.
 The ceiling comes from `limits.term_days`. Core also refuses a `due` height more

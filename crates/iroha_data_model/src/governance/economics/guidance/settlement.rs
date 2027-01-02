@@ -80,6 +80,10 @@ pub struct SettlementTermsV1 {
     pub currency: Id,
     /// Mandate custodian recording funds, title and reconciliation.
     pub custodian: Id,
+    /// Original mandate's appeal reviewer. May only cancel after the wait.
+    pub reviewer: Id,
+    /// Last height reserved to the custodian for cancellation.
+    pub review_at: u64,
     /// Independent inspector of files or deliveries.
     pub inspector: Id,
     /// Local buyer or other affected local institution.
@@ -102,7 +106,13 @@ impl SettlementTermsV1 {
     /// # Errors
     /// Rejects omitted evidence, role overlap and invalid amounts or currencies.
     pub fn validate(&self) -> Result<(), R> {
-        let roles = [self.custodian, self.inspector, self.local, self.common];
+        let roles = [
+            self.custodian,
+            self.inspector,
+            self.local,
+            self.common,
+            self.reviewer,
+        ];
         match self.foreign {
             None if matches!(self.kind, SettlementKindV1::Import { .. })
                 || self.residual_risk == SettlementRiskV1::Foreign =>
@@ -114,7 +124,9 @@ impl SettlementTermsV1 {
             _ => {}
         }
         if self.deadline == 0
-            || self.deadline >= u64::MAX - 1
+            || self.review_at <= self.deadline
+            // The first reviewer finding needs a strictly later exclusive expiry.
+            || self.review_at >= u64::MAX - 1
             || [self.mandate, self.order, self.claim, self.currency].contains(&[0; 32])
             || roles.contains(&[0; 32])
         {
@@ -238,7 +250,8 @@ pub enum SettlementChangeV1 {
     },
     /// Custodian confirms executable cover for both bills and all other conditions.
     Finalize,
-    /// Custodian reconciles an unpaid expired claim, retaining title history.
+    /// The custodian, or the reviewer after the waiting period, reconciles
+    /// an unpaid expired claim. Its title history stays reserved.
     Cancel,
 }
 
@@ -353,6 +366,25 @@ impl SettlementV1 {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.history.is_empty()
+    }
+
+    /// Only institutional consents have been filed. There is no delivery,
+    /// pledge or other performance to discharge. This excludes an empty history.
+    #[must_use]
+    pub fn consents_only(&self) -> bool {
+        !self.history.is_empty()
+            && self
+                .history
+                .iter()
+                .all(|event| matches!(event.action.change, SettlementChangeV1::Consent { .. }))
+    }
+
+    /// Whether a prior settlement observation used this evidence, even if cancelled.
+    #[must_use]
+    pub fn contains_evidence(&self, evidence: Id) -> bool {
+        self.history
+            .iter()
+            .any(|event| event.action.evidence == evidence)
     }
 
     /// All reserved title identities, including closed or reconciled ones.
@@ -491,6 +523,7 @@ impl Projection {
             Consent { .. } if actor == t.common || Some(actor) == t.foreign => actor,
             Consent { .. } | AcceptParts { .. } => t.local,
             InspectParts { .. } | Reproduce { .. } => t.inspector,
+            Cancel if actor == t.reviewer => t.reviewer,
             _ => t.custodian,
         };
         if actor != signer {
@@ -610,7 +643,12 @@ impl Projection {
                 v.finalized = true;
             }
             Cancel => {
-                if event.height <= t.deadline || event.action.available_at <= t.deadline {
+                let after = if actor == t.reviewer {
+                    t.review_at
+                } else {
+                    t.deadline
+                };
+                if event.height <= after || event.action.available_at <= after {
                     return Err(R::Pending);
                 }
                 v.cancelled = true;
