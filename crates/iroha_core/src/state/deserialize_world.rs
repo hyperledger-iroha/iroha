@@ -9069,7 +9069,9 @@ fn decode_world_fields_for_chain(
     let asset_metadata = take_required_table(&mut map, "asset_metadata")?;
     let nfts: Storage<NftId, NftValue> = take_required_table(&mut map, "nfts")?;
     let rwas: Storage<RwaId, RwaValue> = take_required_table(&mut map, "rwas")?;
-    let roles: Storage<RoleId, Role> = take_required_table(&mut map, "roles")?;
+    let roles: Storage<RoleId, Role> =
+        take_required::<snapshot_storage::SnapshotStorage>(&mut map, "roles")?
+            .decode("roles", |id: &RoleId, role: &Role| id == &role.id)?;
     let account_permissions: Storage<AccountId, Permissions> =
         take_required_table(&mut map, "account_permissions")?;
     let account_roles: Storage<RoleIdWithOwner, ()> =

@@ -4793,6 +4793,7 @@ pub struct WorldData {
     #[norito(skip)]
     pub(crate) rwas_by_frozen: Storage<(bool, RwaId), ()>,
     /// Roles. [`Role`] pairs.
+    #[norito(json = "generic_carrier_storage::role_snapshot_json")]
     pub(crate) roles: Storage<RoleId, Role>,
     /// Permission tokens of an account.
     pub(crate) account_permissions: Storage<AccountId, Permissions>,
@@ -5987,6 +5988,7 @@ pub struct WorldBlockFields<'world> {
     #[norito(skip)]
     pub(crate) rwas_by_frozen: StorageField<'world, (bool, RwaId), ()>,
     /// Roles. [`Role`] pairs.
+    #[norito(json = "generic_carrier_storage::role_snapshot_block_json")]
     pub(crate) roles: StorageField<'world, RoleId, Role>,
     /// Permission tokens of an account.
     pub(crate) account_permissions: StorageField<'world, AccountId, Permissions>,
