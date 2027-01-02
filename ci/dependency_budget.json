@@ -836,7 +836,7 @@
     "schema_version": 1
   },
   "baseline": {
-    "manifest_fingerprint": "sha256:a1c9450a0ac413a5cacb45767cb05744b6d92c4deaa4b44e1d34cbcbe0aec1d2",
+    "manifest_fingerprint": "sha256:5df940003713d1efc87fcfb5e4b3e9945ba757ab81af47c6cf44d8bc68fc5a8a",
     "refresh_command": "python3 scripts/check_dependency_budget.py --config ci/dependency_budget.json --write-baseline"
   },
   "denied_required_packages": [
@@ -863,11 +863,11 @@
     "iroha-cli-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1224,
-        "declared_external_dependency_edges": 689,
-        "declared_external_packages": 160,
-        "declared_local_packages": 107,
-        "declared_path_packages": 8,
+        "declared_dependency_edges": 1218,
+        "declared_external_dependency_edges": 685,
+        "declared_external_packages": 161,
+        "declared_local_packages": 106,
+        "declared_path_packages": 7,
         "declared_workspace_packages": 99,
         "required_dependency_edges": 1029,
         "required_external_dependency_edges": 535,
@@ -943,11 +943,11 @@
     "iroha3d-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1220,
-        "declared_external_dependency_edges": 698,
-        "declared_external_packages": 168,
-        "declared_local_packages": 104,
-        "declared_path_packages": 8,
+        "declared_dependency_edges": 1214,
+        "declared_external_dependency_edges": 694,
+        "declared_external_packages": 169,
+        "declared_local_packages": 103,
+        "declared_path_packages": 7,
         "declared_workspace_packages": 96,
         "required_dependency_edges": 991,
         "required_external_dependency_edges": 536,
@@ -963,11 +963,11 @@
     "workspace-all-targets": {
       "include_root_dev_dependencies": true,
       "limits": {
-        "declared_dependency_edges": 2427,
-        "declared_external_dependency_edges": 1257,
-        "declared_external_packages": 209,
-        "declared_local_packages": 155,
-        "declared_path_packages": 8,
+        "declared_dependency_edges": 2421,
+        "declared_external_dependency_edges": 1253,
+        "declared_external_packages": 210,
+        "declared_local_packages": 154,
+        "declared_path_packages": 7,
         "declared_workspace_packages": 147,
         "required_dependency_edges": 2202,
         "required_external_dependency_edges": 1087,

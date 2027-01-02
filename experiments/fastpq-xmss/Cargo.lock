@@ -910,11 +910,11 @@ version = "0.1.0"
 dependencies = [
  "fastpq_isi",
  "fastpq_prover",
- "fastpq_xmss_gkr",
  "fastpq_xmss_kernel",
  "fiat_shamir_prover",
  "iroha_measurement",
  "iroha_sumeragi",
+ "keccak_gkr",
  "lean_xmss",
  "parallel",
  "pcs",
@@ -957,19 +957,6 @@ dependencies = [
  "time",
  "tracing",
  "zeroize",
-]
-
-[[package]]
-name = "fastpq_xmss_gkr"
-version = "0.1.0"
-dependencies = [
- "fastpq_xmss_kernel",
- "fiat_shamir_prover",
- "keccak_gkr",
- "parallel",
- "primitives",
- "tracing",
- "verifier",
 ]
 
 [[package]]
