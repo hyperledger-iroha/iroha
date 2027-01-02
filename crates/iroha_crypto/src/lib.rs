@@ -78,6 +78,7 @@ pub mod xof;
 /// exact prover-randomness schedule from secret seed material.
 pub use rng::rng_from_seed_slice;
 mod secrecy;
+#[cfg(any(unix, windows))]
 pub mod secret_file;
 mod signature;
 pub mod sorafs;

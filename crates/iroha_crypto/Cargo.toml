@@ -87,8 +87,6 @@ pqc = [
 iroha_aigis = { path = "../iroha_aigis", default-features = false }
 shake = { version = "0.1.0", default-features = false, features = ["zeroize"] }
 iroha_allocation = { workspace = true }
-# Owner-only file custody on every host: SoraNet snapshots on Windows and `secret_file` everywhere.
-iroha_fs = { workspace = true }
 fastpq_isi = { path = "../fastpq_isi" }
 iroha_fhe = { path = "../iroha_fhe", default-features = false }
 iroha_primitives = { workspace = true }
@@ -232,6 +230,11 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 
 # PQC (ML-DSA available by default, ML-KEM available through `soranet_pq`)
 time = { workspace = true, features = ["formatting", "parsing"] }
+
+# Match the native platforms supported by iroha_fs. Browser verification
+# requires public key operations without local file custody.
+[target.'cfg(any(unix, windows))'.dependencies]
+iroha_fs = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { version = "1.1.4", features = ["fs"] }
