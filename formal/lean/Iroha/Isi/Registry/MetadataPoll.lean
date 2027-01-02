@@ -12,7 +12,7 @@ open Retail (Cell)
 
 def selector := "app_poll_register_v1"
 
-def dayMs : Nat := 86400000
+def dayMs : Nat := 86_400_000
 /-- The opening is at most this far ahead of an enrollment. -/
 def notice : Nat := 30 * dayMs
 def duration : Nat := 90 * dayMs

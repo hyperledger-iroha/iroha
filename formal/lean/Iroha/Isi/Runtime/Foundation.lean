@@ -70,7 +70,9 @@ than 2, 10 and 11. Symbol 16 is the unrestricted metadata binding for applicatio
 paid SCCP token registration and 18 the metadata binding for application polls of a network that
 votes with ML-DSA-65.
 The plain Ironwood bundle is no owner, because the local Time and Ironwood recipe
-publishes it too. The signed vault deposit is a query without a binding, and no recipe owns it. -/
+publishes it too. The private payment recipes include the vault deposit query.
+`compile_global_foundations` resolves it for the services profile. It binds no instruction
+and no recipe lists it as an owner. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,

@@ -681,6 +681,31 @@ mod tests {
     }
 
     #[test]
+    fn commissioning_checks_title_coverage_and_the_exact_claim() {
+        let (_, mut order, _, view) = plant_with_import();
+        let status = view.status.as_ref().unwrap();
+        let review_at = order.review_at().unwrap();
+        let fits = |order: &CommitmentV1| {
+            schedule_supports_position(order, status, view.height, review_at)
+        };
+        order.title_until = order
+            .schedule
+            .iter()
+            .map(|draw| draw.deadline)
+            .max()
+            .unwrap();
+        assert!(fits(&order));
+        order.title_until -= 1;
+        assert!(!fits(&order));
+        order.title_until += 1;
+        let other = order.schedule[1].id;
+        let terms = order.schedule[0].settlement.as_mut().unwrap();
+        terms.claim = other;
+        assert!(terms.validate().is_ok());
+        assert!(!fits(&order));
+    }
+
+    #[test]
     fn commissioning_binds_each_external_disposition_to_its_draw() {
         let (inspector, order, application, view) = plant_with_import();
         let bill = view.status.unwrap().external[0].unwrap();

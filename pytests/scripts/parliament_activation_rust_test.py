@@ -143,6 +143,7 @@ def test_vault_deposit_must_check_the_scheduled_transition_and_lapse_on_refusal(
     body = items["activate"]
     start = body.index("if let Err(reason) = super::vault_deposit_query::validate_transition(")
     guard = body[start:body.index("}", start) + 1]
+    assert body.index("ReleaseSupport::Supported") < start < body.index("let scoped_before")
     assert "n .vaultDeposit &&" in gate.generate(items)
     for replacement in (
         "",
@@ -152,6 +153,7 @@ def test_vault_deposit_must_check_the_scheduled_transition_and_lapse_on_refusal(
         guard.replace("&applied.selection", "&current"),
         guard.replace("return false;", "return true;"),
     ):
+        assert replacement != guard
         with pytest.raises(subprocess.CalledProcessError):
             gate.generate(mutate(items, "activate", guard, replacement))
 

@@ -70,22 +70,25 @@ theorem poll_schedule_admission :
     admits (some false) {boot with npos := false} = true := by
   decide +kernel
 
-/-- Block time 1000. Both limits hold to the last millisecond for the founding owner and for the
-ordinary ML-DSA owner: 30 days until the opening and 90 days of voting. -/
+/-- All three poll owners allow up to 30 days before opening and 90 days of voting.
+At the maximum block time, a wrapped opening time is already past. -/
 theorem poll_window_boundaries :
-    let admits := fun (threshold : Bool) (opens closes : Nat) =>
+    let admits := fun (t : Poll.Tables) (opens closes : Nat) =>
       (Poll.exec alice alice Poll.selector "seat").succeeds
-        (accountWorld {pollTables with
-          threshold := some threshold
-          codec := {pollTables.codec with request := fun _ => some ⟨7, opens, closes, 9⟩}})
+        (accountWorld {t with
+          codec := {t.codec with request := fun _ => some ⟨7, opens, closes, 9⟩}})
     let opens := 1000 + 30 * 86_400_000
     let closes := opens + 90 * 86_400_000
-    ∀ threshold : Bool,
-      admits threshold opens closes = true ∧
-      admits threshold (opens + 1) closes = false ∧
-      admits threshold opens (closes + 1) = false ∧
-      admits threshold 1000 1001 = false ∧
-      admits threshold 1001 1001 = false := by
+    let bounds := fun (t : Poll.Tables) =>
+      admits t opens closes = true ∧
+      admits t (opens + 1) closes = false ∧
+      admits t opens (closes + 1) = false ∧
+      admits t 1000 1001 = false ∧
+      admits t 1001 1001 = false ∧
+      admits {t with now := 2^64 - 1} 0 1 = false
+    bounds pollTables ∧
+    bounds {pollTables with threshold := some false} ∧
+    bounds {pollTables with strict := false, threshold := some false} := by
   decide +kernel
 
 /-- Without the mark of a direct instruction, without polls on the root, or for a value that is no
