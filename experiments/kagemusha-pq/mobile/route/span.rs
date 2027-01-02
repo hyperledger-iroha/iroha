@@ -4,14 +4,14 @@
 use super::*;
 
 const PAD: usize = shift::START + 32;
-const BELOW: usize = 72;
+pub(super) const BELOW: usize = 72;
 const FIRST: usize = (3 << 17) + 2;
 const STOP: usize = LEN / 2;
 const _: () = assert!(BITS == 20 && LEN == 1 << BITS && PAD == LEN - 96);
 
 // Occupied classes precede the two labels at STOP. After that cutoff,
 // these disjoint runs are the only positions permitted to carry data.
-const RUNS: [(usize, usize); 7] = [
+pub(super) const RUNS: [(usize, usize); 7] = [
     (STOP, STOP + 2),
     (3 * LEN / 4, 3 * LEN / 4 + 2),
     (983_434, 983_780),
@@ -134,7 +134,7 @@ impl Rule {
 // Evaluate a bounded prefix by adding one high bit at each step.
 // For the moving endpoint, selectors come from the layout itself.
 // Constant endpoints can skip the zero initial portion of the scan.
-fn prefix(b: &mut B, data: &[[Wide; 3]; BITS], end: usize, moving: bool) -> Wide {
+pub(super) fn prefix(b: &mut B, data: &[[Wide; 3]; BITS], end: usize, moving: bool) -> Wide {
     let zero = b.zero_extension();
     let mut acc = Wide(zero, zero);
     let start = if moving {

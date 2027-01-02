@@ -15,7 +15,7 @@ open Lean.Grind
 variable {K : Type} [Field K]
 
 def slope (t : K) (j : Nat) :=
-  Interval.layout t 20 (Panel.base+32) (Interval.forbidden 467147) j
+  Interval.layout t 20 (Panel.base+32) (Interval.forbidden 493727) j
 
 private theorem pow_nonzero (t : K) (ht : t ≠ 0) (j : Nat) : t^j ≠ 0 := by
   induction j with
@@ -29,17 +29,17 @@ theorem active (t : K) (ht : t ≠ 0) (j : Nat) (hj : j < 2^20) :
   have large : j < 2^(20+1) := Nat.lt_trans hj (by decide)
   have low : j < 1048576 := hj
   unfold slope Interval.layout Stack.four Stack.join
-  simp only [if_pos large,if_pos hj,Interval.physical t 467147 j (by decide) low]
+  simp only [if_pos large,if_pos hj,Interval.physical t 493727 j (by decide) low]
   have eq : Panel.base+32 = 1048480 := by decide
   rw [eq, Interval.atom, AxisFaces.mask]
   by_cases atPad : j = 1048480
   · subst j
-    have live : Interval.exclude 467147 1048480 = false := by decide
+    have live : Interval.exclude 493727 1048480 = false := by decide
     have nz := pow_nonzero t ht (2^20+1)
     simp only [live, Bool.false_eq_true, if_false, if_true, decide_true, Bool.or_true]
     exact iff_true_intro ((show ∀ x : K, x ≠ 0 → 0 + -x * 1 ≠ 0 by intro x h; grind) _ nz)
   · have nz := pow_nonzero t ht j
-    cases e : Interval.exclude 467147 j <;> simp [atPad] <;> grind
+    cases e : Interval.exclude 493727 j <;> simp [atPad] <;> grind
 
 def minor (w : Nat → K) (a b c d : Nat) := w a*w d - w b*w c
 
@@ -49,10 +49,10 @@ private theorem mul_active (x y : K) : x*y ≠ 0 ↔ x ≠ 0 ∧ y ≠ 0 := by
     constructor <;> intro eq <;> apply h <;> rw [eq] <;> grind
   · exact fun h e => h.2 (cancel_product h.1 e)
 
-theorem tilted (t : K) (ht : t ≠ 0) (i j : Nat) (hij : i < j) (hj : j < 20) :
+theorem tilted (t : K) (ht : t ≠ 0) (i j : Nat) (hij : i < j) (hj : j < 20) (ok : i ≠ 0 ∨ j ≠ 2) :
     ∃ k : Nat, k.testBit i = false ∧ k.testBit j = false ∧ k+2^i+2^j < 2^20 ∧
       minor (slope t) k (k+2^i) (k+2^j) (k+2^i+2^j) ≠ 0 := by
-  obtain ⟨k,ki,kj,bd,mask⟩ := AxisFaces.faces i j hij hj
+  obtain ⟨k,ki,kj,bd,mask⟩ := AxisFaces.faces i j hij hj ok
   refine ⟨k,ki,kj,bd,?_⟩
   have ma := mul_active (slope t k) (slope t (k+2^i+2^j))
   have mb := mul_active (slope t (k+2^i)) (slope t (k+2^j))
@@ -73,20 +73,20 @@ def determinant (w v : Nat → K) (a b c d : Nat) : Polynomial K :=
 
 theorem expansion (w : Nat → K) (t η : K) (a b c d : Nat) :
     ev (determinant w (slope t) a b c d) η =
-      minor (Scoped.amend w 467075 t η) a b c d := by
-  simp only [determinant,ev,minor,Scoped.amend,slope,show 467075+72 = 467147 by decide,
+      minor (Scoped.amend w 493655 t η) a b c d := by
+  simp only [determinant,ev,minor,Scoped.amend,slope,show 493655+72 = 493727 by decide,
     Semiring.pow_zero,Semiring.pow_succ]
   grind
 
 /-- For any choice of the original weights, at most two distinct η
-    can annul the selected determinant for this pair of physical bits. -/
+    can annul the selected determinant for this certified pair of bits. -/
 theorem exceptions (w : Nat → K) (t : K) (ht : t ≠ 0) (i j : Nat)
-    (hij : i < j) (hj : j < 20) :
+    (hij : i < j) (hj : j < 20) (ok : i ≠ 0 ∨ j ≠ 2) :
     ∃ k : Nat, k.testBit i = false ∧ k.testBit j = false ∧ k+2^i+2^j < 2^20 ∧
     ∀ xs : List K, xs.Nodup →
-      (∀ η ∈ xs, minor (Scoped.amend w 467075 t η) k (k+2^i) (k+2^j) (k+2^i+2^j) = 0) →
+      (∀ η ∈ xs, minor (Scoped.amend w 493655 t η) k (k+2^i) (k+2^j) (k+2^i+2^j) = 0) →
       xs.length ≤ 2 := by
-  obtain ⟨k,ki,kj,bd,nz⟩ := tilted t ht i j hij hj
+  obtain ⟨k,ki,kj,bd,nz⟩ := tilted t ht i j hij hj ok
   refine ⟨k,ki,kj,bd,?_⟩
   intro xs nd h
   apply roots_bound (p := determinant w (slope t) k (k+2^i) (k+2^j) (k+2^i+2^j)) (j := 2) _ _ nd

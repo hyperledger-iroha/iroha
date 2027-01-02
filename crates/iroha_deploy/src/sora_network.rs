@@ -1087,7 +1087,8 @@ pub fn generate_network_with_validators<T: Write>(
     )?;
     // Reset history lives beside network directories, so replacing a network cannot
     // erase the consumed nonce or final signed identity of an earlier reset.
-    let sccp_reset = if validator_algorithm == Algorithm::MlDsa {
+    let provisional = validator_algorithm == Algorithm::MlDsa;
+    let sccp_reset = if provisional {
         // The intermediate block has the final epoch schedule. Initialize SCCP
         // only once the outbound seats and reset nonce can be signed together.
         genesis = crate::genesis::sccp::with_profile_timing(genesis)?.build_raw()?;
@@ -1306,21 +1307,25 @@ pub fn generate_network_with_validators<T: Write>(
                 genesis_expected_hash
             ));
         }
-        let rendered = Zeroizing::new(format!(
-            "{LOCALNET_PEER_CONFIG_HEADER}{}",
-            rendered.as_str()
-        ));
+        let header = if provisional {
+            "# Provisional Taira ML-DSA-65 seat. Complete enrollment and sign genesis before launch.\n"
+        } else {
+            LOCALNET_PEER_CONFIG_HEADER
+        };
+        let rendered = Zeroizing::new(format!("{header}{}", rendered.as_str()));
         write_owner_only_localnet_file(&path, rendered.as_bytes())
             .wrap_err_with(|| format!("write validator config {}", path.display()))?;
     }
-    let fee_asset_definition_id = localnet_xor_asset_literal();
-    write_scripts(
-        &out_dir,
-        opts.peers.get(),
-        taira,
-        &client_account_literal,
-        &fee_asset_definition_id,
-    )?;
+    if !provisional {
+        let fee_asset_definition_id = localnet_xor_asset_literal();
+        write_scripts(
+            &out_dir,
+            opts.peers.get(),
+            taira,
+            &client_account_literal,
+            &fee_asset_definition_id,
+        )?;
+    }
     write_client_config(
         &out_dir,
         opts.base_api_port,
@@ -1335,28 +1340,41 @@ pub fn generate_network_with_validators<T: Write>(
     let client_config_path = out_dir.join("client.toml");
     let start_path = out_dir.join("start.sh");
     let stop_path = out_dir.join("stop.sh");
-    write_localnet_readme(
-        &out_dir,
-        &chain_id,
-        opts.seed.as_deref(),
-        opts.peers.get(),
-        &primary_torii_url,
-        &genesis_json_path,
-        &genesis_signed_path,
-        &genesis_expected_hash_path,
-        &genesis_public_key_path,
-        &genesis_private_key_path,
-        &client_config_path,
-        &start_path,
-        &stop_path,
-        &client_identity.account_literal(chain_discriminant),
-        &onboarding_identity.account_id.to_string(),
-        &runtime_bundle,
-        &alias_setup_intent_path,
-        &shell_out_dir,
-    )?;
-    crate::custody::validate_private_tree(&out_dir, &[start_path.as_path(), stop_path.as_path()])
+    if provisional {
+        write_owner_only_localnet_file(
+            &out_dir.join("README.md"),
+            b"# Provisional Taira seats\n\nThese ML-DSA-65 validator files are inputs to seating. \
+              Complete public enrollment and verify the final signed genesis before launch. \
+              The provisional network ID is never a deployment target.\n",
+        )?;
+        crate::custody::validate_private_tree(&out_dir, &[])?;
+    } else {
+        write_localnet_readme(
+            &out_dir,
+            &chain_id,
+            opts.seed.as_deref(),
+            opts.peers.get(),
+            &primary_torii_url,
+            &genesis_json_path,
+            &genesis_signed_path,
+            &genesis_expected_hash_path,
+            &genesis_public_key_path,
+            &genesis_private_key_path,
+            &client_config_path,
+            &start_path,
+            &stop_path,
+            &client_identity.account_literal(chain_discriminant),
+            &onboarding_identity.account_id.to_string(),
+            &runtime_bundle,
+            &alias_setup_intent_path,
+            &shell_out_dir,
+        )?;
+        crate::custody::validate_private_tree(
+            &out_dir,
+            &[start_path.as_path(), stop_path.as_path()],
+        )
         .wrap_err("validate fresh localnet private artifact tree")?;
+    }
     writeln!(writer, "out_dir: {}", out_dir.display())?;
     writeln!(writer, "chain_id: {chain_id}")?;
     writeln!(writer, "consensus_mode: npos")?;
@@ -1408,6 +1426,11 @@ pub fn generate_network_with_validators<T: Write>(
         "onboarding_token_file: {}",
         runtime_bundle.onboarding_token_file.display()
     )?;
+    if provisional {
+        writeln!(writer, "provisional: true")?;
+        writeln!(writer, "guide: {}", out_dir.join("README.md").display())?;
+        return Ok(());
+    }
     writeln!(writer, "start_script: {}", start_path.display())?;
     writeln!(writer, "stop_script: {}", stop_path.display())?;
     writeln!(writer, "guide: {}", out_dir.join("README.md").display())?;

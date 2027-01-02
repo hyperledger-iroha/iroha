@@ -163,7 +163,7 @@ quotients. On specialization to any Boolean choices for the other
 bits, including all earlier interpolation nodes, the two relevant
 rows must then be proportional. The model below allows all discounts
 up to k-2 unconditionally. For the full discount it requires the row
-factorization on even a single crossing pair, at all faces of that
+factorization on one crossing pair outside (0,2), at all faces of that
 pair, for three distinct values of η. No assumption about random
 challenges, actual transcripts or other encodings enters this count.
 -/
@@ -175,14 +175,14 @@ def rectangle (p : Nat → K) (a b c d : Nat) :=
   ∃ x y s u : K, p a = x*s ∧ p b = y*s ∧ p c = x*u ∧ p d = y*u
 
 def proportional (w : Nat → K) (t : K) :=
-  ∃ i j : Nat, i < j ∧ j < 20 ∧
+  ∃ i j : Nat, i < j ∧ j < 20 ∧ (i ≠ 0 ∨ j ≠ 2) ∧
     ∀ k : Nat, k.testBit i = false → k.testBit j = false → k+2^i+2^j < 2^20 →
       ∃ xs : List K, xs.Nodup ∧ 3 ≤ xs.length ∧
-        ∀ η ∈ xs, rectangle (Scoped.amend w 467075 t η) k (k+2^i) (k+2^j) (k+2^i+2^j)
+        ∀ η ∈ xs, rectangle (Scoped.amend w 493655 t η) k (k+2^i) (k+2^j) (k+2^i+2^j)
 
 theorem crossing (w : Nat → K) (t : K) (ht : t ≠ 0) : ¬ proportional w t := by
-  rintro ⟨i,j,hij,hj,faces⟩
-  obtain ⟨k,ki,kj,bd,ex⟩ := FaceRank.exceptions w t ht i j hij hj
+  rintro ⟨i,j,hij,hj,ok,faces⟩
+  obtain ⟨k,ki,kj,bd,ex⟩ := FaceRank.exceptions w t ht i j hij hj ok
   obtain ⟨xs,nd,le,cs⟩ := faces k ki kj bd
   have h := ex xs nd (by
     intro η mem

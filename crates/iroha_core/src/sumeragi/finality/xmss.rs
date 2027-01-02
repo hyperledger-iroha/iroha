@@ -32,6 +32,9 @@ pub const MAX_PROOF_BYTES: usize = 1 << 20;
 /// Only non-genesis commits have XMSS witnesses.
 pub const MAX_BATCH: usize = 256;
 const DIRECTORY: &str = "xmss-public-v1";
+const SHARES: &str = "xmss-shares-v1";
+/// Kura inventory includes auxiliary public proofs and published seat shares.
+pub(crate) const ARCHIVES: [&str; 2] = [DIRECTORY, SHARES];
 const RETIRED: &str = "retired";
 
 /// Resolve the private seat directory independently of the Kura data being replayed.

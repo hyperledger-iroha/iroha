@@ -196,7 +196,7 @@ pub(crate) fn execute_ballot_input(
         .get(&decoded.ballot.scope)
         .is_none()
     {
-        return crate::governance::application_poll::execute(tx, &decoded);
+        return crate::governance::application_poll::execute(tx, &decoded, input_index);
     }
     let header = tx._curr_block;
     let network_id = tx.network_id;

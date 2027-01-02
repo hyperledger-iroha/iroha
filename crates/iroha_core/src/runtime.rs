@@ -47,6 +47,7 @@ pub mod taira_activation;
 pub mod taira_keyed_state;
 pub mod taira_parliament_bootstrap;
 pub mod taira_read_scope;
+pub(crate) mod vault_deposit_query;
 
 use iroha_data_model::runtime::{
     definition::{DefinitionDescriptorV1, DefinitionId, RestrictionV1, RootSelectionV1},
@@ -406,6 +407,7 @@ pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
             content_publish_permission::MODULE,
             soracloud_service_permission::MODULE,
             state_scope_permission::MODULE,
+            vault_deposit_query::MODULE,
         ])
         .collect())
 }

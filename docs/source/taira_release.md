@@ -567,8 +567,11 @@ The commands enforce separate lane ownership: mutable
 development checks cannot use a captured release lane, and authenticated
 preparation cannot use the routine development lane. Preparation uses the
 release profile and six jobs for the full inventory. Cargo uses package defaults
-plus `iroha_torii/zk-proof-tags`, `irohad/telegram-alerts` and
-`irohad/profiling-endpoint`. The release explicitly selects
+plus `iroha_torii/zk-proof-tags`, `irohad/telegram-alerts`,
+`irohad/profiling-endpoint`, `irohad/xmss-finality` and
+`iroha_kagami/xmss-finality`. This includes XMSS key enrollment and proof
+production in the binaries. The signed validator roster determines which
+network can use them. The release explicitly selects
 `iroha_torii/taira-connect-bin` for the standalone Connect relay and
 `irohad/external-software-signer-bin` for the signer executable.
 Preparation selects the Rust toolchain from the captured

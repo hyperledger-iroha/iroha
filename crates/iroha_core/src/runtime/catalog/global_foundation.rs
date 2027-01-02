@@ -9,6 +9,7 @@
 //! frozen. A later composition is another recipe under its own name.
 
 use super::*;
+use crate::runtime::vault_deposit_query;
 use iroha_data_model::{
     parameter::{CustomParameter, CustomParameterId},
     runtime::axt_source_receipts,
@@ -320,6 +321,8 @@ impl ReleaseCatalog {
             let compiled = |module: &str| {
                 self.additions.iter().any(|entry| entry.module == module)
                     || self.sccp_verifiers().any(|(name, _, _)| name == module)
+                    || (module == vault_deposit_query::MODULE
+                        && !self.vault_deposit_queries.is_empty())
                     || (module == axt_source_receipts::MODULE
                         && !self.axt_receipt_compositions.is_empty())
             };
@@ -339,6 +342,16 @@ impl ReleaseCatalog {
                         .iter()
                         .find(|binding| binding.wire_id == *owner)
                         .map(|binding| binding.implementation)
+                        .or_else(|| {
+                            if *owner == vault_deposit_query::MODULE {
+                                return self
+                                    .vault_deposit_queries
+                                    .get(&selection.services_profile)
+                                    .copied()
+                                    .filter(|id| selection.active.binary_search(id).is_ok());
+                            }
+                            None
+                        })
                         .or_else(|| {
                             self.sccp_verifiers()
                                 .find(|(module, services, _)| {
@@ -566,6 +579,39 @@ pub fn commission_only_genesis_parameter() -> Result<CustomParameter, CatalogErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_deposits_and_direct_poll_registration_share_the_anonymous_services_profile() {
+        // Compile the shared prerequisites without declaring a second public recipe.
+        let catalog = release_catalog().unwrap();
+        let (selection, definitions) = catalog
+            .build_foundation(&[
+                additions::PARLIAMENT_ANONYMOUS.module,
+                additions::ACCOUNT_SIGNING_KEYS.module,
+                additions::MLDSA_THRESHOLD_POLLS.module,
+                vault_deposit_query::MODULE,
+            ])
+            .unwrap();
+        selection.check_closure(&definitions).unwrap();
+        let query = catalog.vault_deposit_queries[&selection.services_profile];
+        assert!(definitions.contains_key(&query));
+        assert!(selection.active.binary_search(&query).is_ok());
+        assert!(single_rebind::threshold_poll_owner(&selection).unwrap());
+        assert!(crate::runtime::application_polls_enabled(&selection).unwrap());
+        assert_eq!(
+            vault_deposit_query::access(&selection, 1),
+            vault_deposit_query::Access::Enabled
+        );
+        assert_eq!(
+            vault_deposit_query::access(&catalog.baseline, 1),
+            vault_deposit_query::Access::Legacy
+        );
+        assert!(!vault_deposit_query::preserves_reservation(
+            catalog,
+            &selection,
+            &catalog.baseline
+        ));
+    }
 
     /// The genesis commitments derived from the pinned foundation catalog.
     ///

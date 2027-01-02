@@ -17,7 +17,7 @@ mod sha_gates;
 #[path = "source.rs"]
 mod source;
 // Test-only prover. Keep all 53 wire polynomials, 22 queries, rate,
-// blinding policy and grinding. Route 49 wires for the byte-wide sigma
+// blinding policy and grinding. Route 49 wires for the packed sigma
 // gate. Four octary folds leave eight final coefficients at 2^15 rows.
 fn route_builder() -> B {
     let mut cfg = crate::suite::config();
@@ -25,7 +25,7 @@ fn route_builder() -> B {
     cfg.fri_config.reduction_strategy = plonky2::fri::FriReductionStrategy::ConstantArityBits(3, 3);
     let mut b = B::new(cfg);
     b.set_domain_separator(
-        b"KP/ROUTE/SCOPE/1/ZK-22-6-1-CAP0-R49-W53-FRI3333"
+        b"KP/ROUTE/CROSS/1/ZK-22-6-1-CAP0-R49-W53-FRI3333"
             .iter()
             .copied()
             .map(F::from_canonical_u8)
@@ -40,7 +40,7 @@ const SOURCE: usize = 983_704;
 const PRIVATE: usize = SOURCE - 2 * MASKS;
 const SIZE: usize = 1 << 20;
 const BASE: usize = SIZE - 512;
-const TAG: &[u8] = b"KP/ROUTE/PAIR-SCOPE/1";
+const TAG: &[u8] = b"KP/ROUTE/PAIR-CROSS/1";
 // End the common prefix on a full sponge rate. Both independent
 // suffixes start at the same compacted state.
 const _: () = assert!(

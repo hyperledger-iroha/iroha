@@ -7,7 +7,7 @@ use middle::Map;
 
 pub(in crate::recursive::whole::gap) type Cubics = [[E; 4]; 3];
 pub(in crate::recursive::whole::gap) const WIDTH: usize = 24;
-const _: () = assert!(WIDTH * 8 == 192 && 4622 + WIDTH * 8 <= 5120);
+const _: () = assert!(WIDTH * 8 == 192 && 4622 + WIDTH * 8 + 48 + 258 == 5120);
 
 fn offsets(coins: &[F; 29], seed: &[F; 28]) -> Residues {
     let mut delta = Residues([[E::ZERO; 4]; 3]);

@@ -5,6 +5,9 @@
 //! This experimental module neither admits a committee nor signs validator votes.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(feature = "prover")]
+pub mod enrollment;
+
 extern crate self as fastpq_prover;
 #[path = "../../../crates/fastpq_prover/src/backend/xmss_stark.rs"]
 mod relation;

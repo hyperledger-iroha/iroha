@@ -247,27 +247,37 @@ impl ReleaseCatalog {
                 // The verifier never receives a storage handle. Preserve that contract
                 // across services transitions, including services that otherwise widen
                 // the read or write set of their instruction implementations.
-                macro_rules! compose {
-                    ($($family:ident),+ $(,)?) => {
-                        $(for (before, change) in &mut self.$family {
-                            change.replacements.insert(ids[before], ids[&change.services]);
-                        })+
-                    };
-                }
-                compose!(
-                    deferred_consent_compositions,
-                    native_escrow_capture_compositions,
-                    native_amx_capture_compositions,
-                    axt_receipt_compositions,
-                    native_game_capture_compositions,
-                    retirement_compositions,
-                    c10_compositions,
-                    child_admin_compositions,
-                    parliament_anonymous_compositions,
-                );
+                self.carry_across_services(&ids);
             }
         }
         Ok(())
+    }
+
+    /// Let every compiled services transition replace a definition published once per services
+    /// profile with its counterpart under the new services. `ids` holds the definition of each
+    /// profile. Without this, a root that selects one could never change its services.
+    pub(in crate::runtime) fn carry_across_services(
+        &mut self,
+        ids: &BTreeMap<DefinitionId, DefinitionId>,
+    ) {
+        macro_rules! compose {
+            ($($family:ident),+ $(,)?) => {
+                $(for (before, change) in &mut self.$family {
+                    change.replacements.insert(ids[before], ids[&change.services]);
+                })+
+            };
+        }
+        compose!(
+            deferred_consent_compositions,
+            native_escrow_capture_compositions,
+            native_amx_capture_compositions,
+            axt_receipt_compositions,
+            native_game_capture_compositions,
+            retirement_compositions,
+            c10_compositions,
+            child_admin_compositions,
+            parliament_anonymous_compositions,
+        );
     }
 
     /// Active verifier hooks, independent of instruction bindings.

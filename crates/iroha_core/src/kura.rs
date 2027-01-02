@@ -6893,6 +6893,34 @@ impl Kura {
         }
         Ok(total)
     }
+    /// Charge only an actual durable archive append. Proof generation and
+    /// signing must finish before reserving a disk accounting mutation.
+    #[cfg(feature = "xmss-finality")]
+    pub(crate) fn write_xmss_entry(
+        &self,
+        directory: &iroha_fs::PrivateDirectory,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let added = bytes.len() as u64;
+        if self.max_disk_usage_bytes != 0
+            && self
+                .disk_usage_bytes()
+                .map_err(|_| std::io::ErrorKind::InvalidData)?
+                .saturating_add(added)
+                > self.max_disk_usage_bytes
+        {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        let mutation = self
+            .begin_total_disk_usage_mutation()
+            .with_resource_paths(vec![directory.path().join(name)]);
+        directory.write_atomic(name, bytes, iroha_fs::PublishMode::CreateNew)?;
+        directory.sync()?;
+        self.add_disk_usage_bytes(added);
+        mutation.finish();
+        Ok(())
+    }
     fn kura_shared_disk_usage_bytes(&self) -> Result<u64> {
         if self.store_root.as_os_str().is_empty() {
             return Ok(0);
@@ -6905,6 +6933,14 @@ impl Kura {
             &self.store_root.join(membership_storage::SEGMENT_NAME),
         )?);
         used = used.saturating_add(Self::directory_tree_file_bytes(&retired_geometry_root)?);
+        // Both flat archives survive a binary upgrade without the prover.
+        for directory in crate::sumeragi::finality::xmss::ARCHIVES {
+            let path = self.store_root.join(directory);
+            if path.is_symlink() {
+                return Err(Error::IO(std::io::ErrorKind::InvalidData.into(), path));
+            }
+            used = used.saturating_add(Self::dir_file_bytes(&path)?);
+        }
         used = used.saturating_add(Self::directory_tree_file_bytes(
             &self.store_root.join(fastpq_artifact_store::DIRECTORY),
         )?);

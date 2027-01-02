@@ -289,7 +289,7 @@ the original query on the source and private offsets. The bridge
 assumes that one source and one offset vector are used throughout.
 
 [ArityBound](ArityBound.lean) counts a specific sumcheck encoding on
-this 467,560-word input. On an axis of size a the product of two
+this 494,140-word input. On an axis of size a the product of two
 interpolants reserves slots through degree 2(a−1). Omit one slot
 using the previous claim. Since a ≤ 2^(a−1), a product of axis
 sizes above 2¹⁸ requires a sum of at least 19 for a−1. Nineteen
@@ -318,20 +318,22 @@ of the same polynomial. This gives a test on the original table. Fix
 all earlier variables at interpolation nodes. Every two-by-two face
 crossing the current and later bits then has determinant zero.
 
-[AxisFaces](AxisFaces.lean) checks all 190 pairs of physical index
-bits at the measured cutoff. For each pair a face of the early block
+[AxisFaces](AxisFaces.lean) certifies 189 of 190 pairs of physical
+index bits at the measured cutoff. The pair (0,2) is excluded. For
+each certified pair a face of the early block
 has exactly one nonzero diagonal product of the layout **slopes**
 (the coefficients of η). This uses t ≠ 0 and includes the low pad
 correction. [FaceRank](FaceRank.lean) proves that for arbitrary fixed
 original weights the determinant in η has degree two with nonzero
 leading coefficient. At most two distinct η can annul this face.
 Thus no identity valid across all η and earlier interpolation nodes
-can remove the whole public degree while an index bit remains on
-each side of the cut.
+can remove the whole public degree if a certified pair crosses
+the cut. The argument gives no such restriction for a cut whose
+only crossing pair is (0,2).
 
 [FactorCost](FactorCost.lean) formalizes that specialization requirement
-for a full discount. Every earlier index round costs at least k ≥ 2g
-elements. The last index round can save one. Even with selector-only
+for a full discount. With its certified-pair hypothesis, every
+earlier index round costs at least k ≥ 2g elements. The last index round can save one. Even with selector-only
 rounds free this costs at least 39 elements. With both selectors counted
 it costs at least 41. The eight-byte versions take 312 and 328 bytes
 before a terminal proof. The result is specific to the fixed message
@@ -426,6 +428,50 @@ nonzero residual therefore has at most 2,097,150 distinct nonzero
 roots. This conclusion requires the endpoints themselves, not just a
 single passing sample of the combined equation.
 
+## Single-point reduction
+
+[StackDiagonal](StackDiagonal.lean) proves the middle coefficient,
+degree, split and single evaluation identity in an arbitrary field.
+The three products are summed before splitting. For a fixed false
+target and two fixed n-word halves, the residual polynomial has at
+most 2n roots. Requiring Qₙ₋₁ = 0 lowers the bound to 2n−1.
+If P₀ = 0 the origin always passes and there are at most 2n−2
+nonzero roots. The implementation includes the origin in the draw.
+
+[NttDiagonal](NttDiagonal.lean) relates the recursive radix-two
+transforms to that polynomial, including the chunk reversal, inverse
+twiddle, normalization, slices and independent Horner check.
+[DiagonalProfile](DiagonalProfile.lean) checks modular powers of the
+Goldilocks generator and the scale for 2²¹ entries. Its arithmetic
+uses the numerical root 6553637399136210105. Connecting the field
+model to optimized Rust operations and parallel schedules still relies
+on the implementation.
+
+[Homogeneous](Homogeneous.lean) proves that branch weights (z^(2^i),1)
+evaluate reversed coefficients. It covers the fixed-path subtraction,
+64-word panel, three lanes, seven intervals and two endpoint adjustments.
+The reader and circuit prefix sums agree without division. The panel
+theorem assumes the specified head, tail and pad layout.
+
+[JointDiagonal](JointDiagonal.lean) connects the three live blocks to
+the earlier layout check. It assumes the base dot identity, support
+mask, fixed sources and packet, actual evaluations and public checks.
+Let q = p⁴ and d = 2n−1. After four uniform draws the prover may select
+arbitrary halves before the final uniform draw. The first test admits
+at most (n+2)q³ tuples for a bad claim. Even allowing all q final draws
+on those tuples and d elsewhere, the acceptance fraction is at most
+
+```text
+[q⁴ d + (n+2) q³ (q−d)] / q⁵ < 2⁻²³⁴.
+```
+
+With two parents either bad claim suffices. Both pairs of halves may
+depend on all eight first draws and must precede both final draws.
+The numerator and denominator each acquire a factor q⁵. The same
+strict inequality holds with d = 2n if the last coefficient of Q is
+unrestricted. The model does not establish commitment authentication,
+the law of the real transcript, Fiat–Shamir soundness or recursion.
+
 ## Masked packet
 
 [Image](Image.lean) checks multiplication by the challenge weights
@@ -495,11 +541,22 @@ bound. It does not verify them for the wallet or cover arbitrary
 private dependence across descendants, retries, quantum extraction,
 Fiat–Shamir security or opening soundness.
 
+[SixSeals](SixSeals.lean) extends the conditional packet argument
+to the source, product and split seals of both parents. Each draw can
+depend on the previous publications. The proof assumes fresh conditional
+coin laws, deterministic public images, and one common intermediate
+mass table for the seal and packet replacements. Under these premises
+the six-seal contribution to total variation is below 6 · 2⁻²²⁴.
+With both packets the bound is below 2⁻²²¹, or below 2⁻²²⁰ after a
+common acceptance event of ideal probability at least one half.
+Correspondence to the adaptive Rust transcript, retry leakage and
+the distribution of an eventual opening remain open.
+
 ## Sampling and source arithmetic
 
-The [staged sampler](../sizing.patch) uses eight calls per routed step
+The [staged sampler](../sizing.patch) uses nine calls per routed step
 for 346 round and wire words, 110 encoding words, eight cubic words,
-two groups of 41 commitment words, 29 offset words and
+three groups of 41 commitment words, 29 offset words and
 two eight-word routing salts. Each call requests 12 extra 64-bit words.
 It takes the first requested number below p and fails on exhaustion.
 [Sampling](Sampling.lean) proves that every canonical output vector
@@ -511,16 +568,18 @@ among at most 358. PairCount checks the conservative union bound
 9 · 358¹³ · ((2⁶⁴−p)/2⁶⁴)¹³ < 2⁻³⁰⁰.
 The actual randomness source remains an implementation assumption.
 
-[Source](Source.lean) checks canonical splitting, local Boolean and
-carry identities, the complement update and compression counts. It
-does not formalize the full Rust SHA implementation. The inner Y input
-needs 65,537 SHA-384 blocks and the late input needs 262,145.
-Each compressed commitment adds two blocks for its tag and three for
-the final hash. At 2,256 gates per block, directly repeating all these
-hashes for two parents would add 1,478,546,304 gates before input packing.
-That lemma counts only the vector digests and both seal constructions.
-The packed panel occupies space inside the same source digest.
-This direct replay exceeds the entire 32,768-row circuit budget.
+[Source](Source.lean) checks the reference byte schedule, Boolean
+identities, complement update and carry rules. Its 2,256 gates per
+block describe the reference calculation. [PackedSigma](PackedSigma.lean)
+checks the current phase and half selectors, input mapping, zero
+padding, bit permutation, weight equivalence and limb bounds. Neither
+module verifies the full Rust SHA-384 implementation.
+
+[DiagonalProfile](DiagonalProfile.lean) computes 65,537 blocks for Y,
+262,145 for U and V, and 524,289 for P and Q. Each compressed seal
+adds two tag blocks and three final blocks. At 1,808 gates per block,
+direct replay in both parents takes 3,080,781,376 custom gates before
+input packing and public wrappers. This is a count for these gates.
 The source wrapper itself takes three blocks. The model also counts
 the backend blinding rows at degree 2¹⁵. Four octary folds require
 4,828 rows and leave 27,940 for the circuit including finalization.

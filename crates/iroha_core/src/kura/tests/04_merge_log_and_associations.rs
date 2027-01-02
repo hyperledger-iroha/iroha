@@ -2037,3 +2037,24 @@ fn unknown_marker_resolution_selects_exact_native_append_without_publishing_stal
         }
     }
 }
+
+#[cfg(feature = "xmss-finality")]
+#[test]
+fn xmss_shares_and_proofs_are_charged_once_across_rescans() {
+    let (_dir, _config, kura) = kura_root_fixture(BLOCKS_IN_MEMORY);
+    let base = kura.refresh_disk_usage_bytes().unwrap();
+    let total = kura.disk_usage_bytes().unwrap();
+    let mut added = 0;
+    for name in crate::sumeragi::finality::xmss::ARCHIVES {
+        let directory =
+            iroha_fs::PrivateDirectory::open_or_create(kura.store_root().join(name)).unwrap();
+        let bytes = [0x73; 123];
+        kura.write_xmss_entry(&directory, "entry", &bytes).unwrap();
+        added += bytes.len() as u64;
+        assert_eq!(kura.disk_usage_bytes().unwrap(), total + added);
+        assert_eq!(kura.refresh_disk_usage_bytes().unwrap(), base + added);
+        assert!(kura.write_xmss_entry(&directory, "entry", &bytes).is_err());
+        assert_eq!(kura.refresh_disk_usage_bytes().unwrap(), base + added);
+        assert_eq!(kura.disk_usage_bytes().unwrap(), total + added);
+    }
+}
