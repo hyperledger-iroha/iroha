@@ -324,6 +324,7 @@ def test_sccp_branch_requires_exact_original_authority(original_g3, item, before
     ("economic_review_at", ".max(1)", ".max(0)"),
     ("economic_calendar", ".checked_add(2)", ".checked_add(1)"),
     ("economic_calendar", "first <= self.due", "first < self.due"),
+    ("economic_purpose", "row.order == c.order", "true"),
     ("economic_purpose", "row.receipt == c.title", "true"),
     ("economic_purpose", "row.producer == producer", "true"),
     ("economic_purpose", "row.priority == guidance::PriorityV1::Plant", "false"),

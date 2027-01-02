@@ -92,11 +92,10 @@ fn schedule_supports_position(
             return false;
         };
         principal = total;
-        if draw.amount == 0
-            || draw.earliest > draw.deadline
-            || draw.earliest <= order.quote_until
-            || draw.deadline > order.title_until
-        {
+        if draw.amount == 0 || draw.earliest > draw.deadline {
+            return false;
+        }
+        if draw.earliest <= order.quote_until || draw.deadline > order.title_until {
             return false;
         }
         match (&draw.settlement, bill) {
@@ -106,11 +105,17 @@ fn schedule_supports_position(
                     || terms.review_at != review_at
                     || terms.mandate != order.mandate
                     || terms.order != order.order
-                    || terms.claim != draw.id
-                    || terms.deadline != draw.deadline
-                    || bill.deadline != draw.deadline
-                    || bill.residual_risk != terms.residual_risk
-                    || bill.foreign_consent.is_some() != terms.foreign.is_some()
+                {
+                    return false;
+                }
+                if (terms.claim, terms.deadline) != (draw.id, draw.deadline) {
+                    return false;
+                }
+                if (
+                    bill.deadline,
+                    bill.residual_risk,
+                    bill.foreign_consent.is_some(),
+                ) != (draw.deadline, terms.residual_risk, terms.foreign.is_some())
                 {
                     return false;
                 }

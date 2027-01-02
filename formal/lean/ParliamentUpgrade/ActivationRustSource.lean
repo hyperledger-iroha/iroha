@@ -79,6 +79,7 @@ inductive NativeCheck where
   | ballotCapacity
   | sccpAccounting
   | soracloud
+  | vaultDeposit
   | scopeBefore
   | scopeAfter
   | keyed
@@ -115,6 +116,7 @@ def nativePass (n : NativeCheck → Bool) : Bool :=
   n .ballotCapacity &&
   n .sccpAccounting &&
   n .soracloud &&
+  n .vaultDeposit &&
   (!n .scopeAfter || n .keyed) &&
   (!(n .scopeBefore != n .scopeAfter || (n .scopeBefore && n .scopeAfter && n .revokeBefore && !n .revokeAfter)) || n .scopeInventory) &&
   (n .rowBefore || !n .rowAfter || n .rowInventory) &&
