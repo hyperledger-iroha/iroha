@@ -61,9 +61,10 @@ const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
 const TON_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
-const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaMainnet;
-const EXTERNAL: [SccpNetworkV1; 6] = [ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA];
-const NETWORKS: [SccpNetworkV1; 7] = [TAIRA, ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA];
+const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaTestnet;
+const SEPOLIA: SccpNetworkV1 = SccpNetworkV1::EthereumSepolia;
+const EXTERNAL: [SccpNetworkV1; 7] = [ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA, SEPOLIA];
+const NETWORKS: [SccpNetworkV1; 8] = [TAIRA, ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA, SEPOLIA];
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -104,11 +105,11 @@ fn ton(master_account: [u8; 32]) -> SccpDeploymentV1 {
     })
 }
 
-fn solana(route: [u8; 32]) -> SccpDeploymentV1 {
+fn solana(bridge: [u8; 32]) -> SccpDeploymentV1 {
     SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
-        program: [0x47; 32],
-        route,
+        program: [0xb1; 32],
         program_hash: [0xc1; 32],
+        bridge,
     })
 }
 
@@ -249,6 +250,7 @@ fn native_accountability_and_pause_actions_keep_exact_wire_tags() {
     use iroha_data_model::sccp::governance::{
         SccpAttestDeploymentProgressActionV1, SccpDeploymentProgressV1,
         SccpOpenReconciliationActionV1, SccpSetFastPauseSuspendedActionV1,
+        SccpSetOutboundTransferLimitActionV1,
     };
     for (index, tag, action) in [
         (
@@ -283,6 +285,26 @@ fn native_accountability_and_pause_actions_keep_exact_wire_tags() {
                 network: ETH,
                 duration_ms: HOUR_MS,
             }),
+        ),
+        (
+            19,
+            "set_outbound_transfer_limit",
+            SccpGovernanceActionV1::SetOutboundTransferLimit(
+                SccpSetOutboundTransferLimitActionV1 {
+                    network: ETH,
+                    max_amount: Some(u128::MAX),
+                },
+            ),
+        ),
+        (
+            19,
+            "set_outbound_transfer_limit",
+            SccpGovernanceActionV1::SetOutboundTransferLimit(
+                SccpSetOutboundTransferLimitActionV1 {
+                    network: ETH,
+                    max_amount: None,
+                },
+            ),
         ),
     ] {
         roundtrip(&action);
@@ -439,10 +461,6 @@ fn value_type_schema_names_are_stable() {
             "iroha_data_model::sccp::deployment::SccpTonDeploymentV1",
         ),
         (
-            SccpSolanaDeploymentV1::nominal_name(),
-            "iroha_data_model::sccp::deployment::SccpSolanaDeploymentV1",
-        ),
-        (
             SccpDeploymentV1::nominal_name(),
             "iroha_data_model::sccp::deployment::SccpDeploymentV1",
         ),
@@ -563,7 +581,7 @@ fn every_type_roundtrips_through_binary_frame_and_json() {
     }));
 
     roundtrip(&code(7));
-    for deployment in [evm([0x22; 20]), ton([0x24; 32]), solana([0x25; 32])] {
+    for deployment in [evm([0x22; 20]), ton([0x24; 32])] {
         roundtrip(&deployment);
         match deployment {
             SccpDeploymentV1::Evm(inner) => roundtrip(&inner),
@@ -634,6 +652,7 @@ fn every_type_roundtrips_through_binary_frame_and_json() {
             SccpGovernanceActionV1::AttestSccpDeploymentProgress(inner) => roundtrip(inner),
             SccpGovernanceActionV1::OpenSccpReconciliation(inner) => roundtrip(inner),
             SccpGovernanceActionV1::SetFastPauseSuspended(inner) => roundtrip(inner),
+            SccpGovernanceActionV1::SetOutboundTransferLimit(inner) => roundtrip(inner),
         }
     }
     roundtrip(&register(BSC, evm([0x34; 20])));
@@ -959,19 +978,19 @@ fn deployments_fit_exactly_their_networks() {
     let cases = [
         (
             evm([0x22; 20]),
-            [false, true, true, false, false, false, false],
+            [false, true, true, false, false, false, false, true],
         ),
         (
             ton([0x33; 32]),
-            [false, false, false, true, true, true, false],
+            [false, false, false, true, true, true, false, false],
         ),
         (
             solana([0x44; 32]),
-            [false, false, false, false, false, false, true],
+            [false, false, false, false, false, false, true, false],
         ),
-        (evm([0; 20]), [false; 7]),
-        (ton([0; 32]), [false; 7]),
-        (solana([0; 32]), [false; 7]),
+        (evm([0; 20]), [false; 8]),
+        (ton([0; 32]), [false; 8]),
+        (solana([0; 32]), [false; 8]),
     ];
     for (deployment, fits) in cases {
         for (network, expected) in NETWORKS.into_iter().zip(fits) {
@@ -1475,6 +1494,8 @@ fn light_client_defaults_follow_the_per_chain_table() {
         (BSC, 5 * DAY_MS, 10, 8_192),
         (TON, 0, 7, 0),
         (TON_TEST, 0, 7, 0),
+        (SOLANA, 3 * DAY_MS, 7, 0),
+        (SEPOLIA, 14 * DAY_MS, 28, 8_192),
     ];
     for (network, ws_bound_ms, retention_days, stride) in expected {
         let params = lc_params(network);
@@ -1488,12 +1509,13 @@ fn light_client_defaults_follow_the_per_chain_table() {
         );
         assert_eq!(params.checkpoint_prune_after_ms, 30 * DAY_MS, "{network:?}");
         assert_eq!(params.max_backfill_headers, 256, "{network:?}");
-        assert!(params.max_advance_bytes >= 262_144, "{network:?}");
+        assert!(params.max_advance_bytes >= 524_288, "{network:?}");
         assert!(params.max_proof_bytes > 0, "{network:?}");
         assert_eq!(params.validate(), Ok(()), "{network:?}");
     }
     assert_eq!(lc_params(ETH).max_updates_per_advance, 16);
-    for network in [ETH, BSC] {
+    assert_eq!(lc_params(SEPOLIA).max_updates_per_advance, 16);
+    for network in [ETH, BSC, SEPOLIA] {
         assert_eq!(lc_params(network).max_segment_headers, 256);
         assert_eq!(lc_params(network).max_ancestry_headers, 256);
     }
@@ -1886,7 +1908,7 @@ fn register_route_cap_bounds() {
         validate(vec![register_with(ETH, evm([0x22; 20]), 0)]),
         Err(SccpGovernanceStaticError::ZeroMaxWrappedSupply { action: 0 })
     );
-    for network in [ETH, BSC] {
+    for network in [ETH, BSC, SEPOLIA] {
         assert_eq!(
             validate(vec![register_with(network, evm([0x22; 20]), 1)]),
             Ok(())
@@ -1906,15 +1928,17 @@ fn register_route_cap_bounds() {
             Err(SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action: 0 })
         );
     }
-    let most = u128::from(u64::MAX);
-    assert_eq!(
-        validate(vec![register_with(SOLANA, solana([0x33; 32]), most)]),
-        Ok(())
-    );
-    for cap in [most + 1, u128::MAX] {
+    // A Solana mint counts in 64 bits.
+    for (cap, expected) in [
+        ((1_u128 << 64) - 1, Ok(())),
+        (
+            1 << 64,
+            Err(SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge { action: 0 }),
+        ),
+    ] {
         assert_eq!(
-            validate(vec![register_with(SOLANA, solana([0x33; 32]), cap)]),
-            Err(SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge { action: 0 })
+            validate(vec![register_with(SOLANA, solana([0x44; 32]), cap)]),
+            expected
         );
     }
     assert_eq!(
@@ -1929,10 +1953,17 @@ fn register_route_deployment_must_fit_its_network() {
         (TON, evm([0x22; 20])),
         (TON_TEST, evm([0x22; 20])),
         (TON_KUSD, evm([0x22; 20])),
+        (SOLANA, evm([0x22; 20])),
+        (SOLANA, ton([0x33; 32])),
+        (SOLANA, solana([0; 32])),
+        (TON_TEST, solana([0x44; 32])),
         (ETH, ton([0x33; 32])),
         (BSC, ton([0x33; 32])),
+        (SEPOLIA, ton([0x33; 32])),
+        (SEPOLIA, solana([0x44; 32])),
         (ETH, evm([0; 20])),
         (BSC, evm([0; 20])),
+        (SEPOLIA, evm([0; 20])),
         (TON, ton([0; 32])),
         (TON_TEST, ton([0; 32])),
         (TON_KUSD, ton([0; 32])),

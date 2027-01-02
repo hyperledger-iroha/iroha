@@ -524,7 +524,7 @@ pub struct SccpGovernanceProposalStatusV1 {
 pub struct SccpLcProfileStatusV1 {
     /// External source chain.
     pub network: SccpNetworkV1,
-    /// Active compiled profile version (1 until the Parliament activates another).
+    /// Active compiled profile version (1 until the founding or the Parliament activates another).
     pub version: u32,
     /// Profile hash of the version: the hash the activation recorded, or the compiled hash of
     /// version 1.
@@ -532,7 +532,8 @@ pub struct SccpLcProfileStatusV1 {
     /// First Taira height verifying under the version; `None` for version 1 (from genesis).
     #[norito(required)]
     pub activation_height: Option<u64>,
-    /// Parliament proposal that activated the version; `None` for version 1.
+    /// Parliament proposal that activated the version, zeros for a version that the genesis
+    /// activated; `None` for version 1.
     #[norito(required)]
     pub proposal_id: Option<[u8; 32]>,
     /// Unix time (ms) from which source evidence lies beyond the version's `supported_until`
@@ -629,6 +630,10 @@ pub struct SccpCapabilitiesV1 {
     /// network (`SccpLcActiveProfilesV1::policy_hash`, the versions `light_client_profiles`
     /// lists): the SCCP light-client input of the confidential policy digest (§4.13.2).
     pub profiles_policy_hash: [u8; 32],
+    /// The most one outbound transfer may carry on every route now, in network order, the default
+    /// limit included; a `null` amount means the Parliament removed the limit (§4.4 step 3).
+    pub outbound_transfer_limits:
+        Vec<iroha_data_model::sccp::governance::SccpSetOutboundTransferLimitActionV1>,
     /// Page limits of the read routes.
     pub limits: SccpReadLimitsV1,
     /// Path templates of the SCCP read routes this peer serves.

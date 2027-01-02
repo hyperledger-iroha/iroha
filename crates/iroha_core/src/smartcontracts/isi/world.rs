@@ -272,6 +272,7 @@ pub mod isi {
             code::{fetch_bound_contract_record, registered_manifest::RegisteredManifest},
             isi::triggers::{
                 isi::register_trigger_internal,
+                registration_policy::ManifestOrigin,
                 set::{ExecutableRef, SetReadOnly as _},
                 specialized::LoadedActionTrait as _,
                 trigger_is_enabled,
@@ -848,7 +849,7 @@ pub mod isi {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
         contract_address: &iroha_data_model::smart_contract::ContractAddress,
-        contract_subject: &AccountId,
+        origin: ManifestOrigin<'_>,
         code_bytes: &[u8],
         manifest: &ContractManifest,
     ) -> Result<(), Error> {
@@ -880,7 +881,7 @@ pub mod isi {
                 let trigger_authority = descriptor
                     .authority
                     .clone()
-                    .unwrap_or_else(|| contract_subject.clone());
+                    .unwrap_or_else(|| origin.subject.clone());
                 let action = iroha_data_model::trigger::action::Action::new(
                     executable,
                     descriptor.repeats,
@@ -899,12 +900,7 @@ pub mod isi {
                 // by this contract's exact derived subject. The subject account
                 // must already exist. Explicit unrelated authorities continue
                 // through normal CanRegisterTrigger authorization.
-                register_trigger_internal(
-                    authority,
-                    state_transaction,
-                    trigger,
-                    Some(contract_subject),
-                )?;
+                register_trigger_internal(authority, state_transaction, trigger, Some(origin))?;
             }
         }
         Ok(())
@@ -913,7 +909,7 @@ pub mod isi {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
         contract_address: &iroha_data_model::smart_contract::ContractAddress,
-        contract_subject: &AccountId,
+        origin: ManifestOrigin<'_>,
         code_bytes: &[u8],
         manifest: &iroha_data_model::ivm_c10::ContractManifestC10V1,
     ) -> Result<(), Error> {
@@ -949,7 +945,7 @@ pub mod isi {
                 let trigger_authority = descriptor
                     .authority
                     .clone()
-                    .unwrap_or_else(|| contract_subject.clone());
+                    .unwrap_or_else(|| origin.subject.clone());
                 let action = iroha_data_model::ivm_c10::ActionC10V1::new(
                     executable,
                     descriptor.repeats,
@@ -975,7 +971,7 @@ pub mod isi {
                     authority,
                     state_transaction,
                     trigger,
-                    Some(contract_subject),
+                    Some(origin),
                 )?;
             }
         }
@@ -5964,16 +5960,16 @@ pub mod isi {
         authority: &AccountId,
         tx: &mut StateTransaction<'_, '_>,
         address: &iroha_data_model::smart_contract::ContractAddress,
-        subject: &AccountId,
+        origin: ManifestOrigin<'_>,
         bytes: &[u8],
         manifest: &RegisteredManifest<'_>,
     ) -> Result<(), Error> {
         match manifest {
             RegisteredManifest::Baseline(m) => {
-                register_manifest_triggers(authority, tx, address, subject, bytes, m)
+                register_manifest_triggers(authority, tx, address, origin, bytes, m)
             }
             RegisteredManifest::C10(m) => {
-                register_c10_manifest_triggers(authority, tx, address, subject, bytes, m)
+                register_c10_manifest_triggers(authority, tx, address, origin, bytes, m)
             }
         }
     }
@@ -6062,7 +6058,10 @@ pub mod isi {
             authority,
             state_transaction,
             &contract_address,
-            &contract_subject,
+            ManifestOrigin {
+                subject: &contract_subject,
+                enacted: true,
+            },
             &code_bytes,
             &manifest,
         )?;
@@ -6213,6 +6212,7 @@ pub mod isi {
                     state_transaction,
                     payload.contract_address.clone(),
                     key,
+                    true,
                     true,
                 )
             }
@@ -7030,6 +7030,7 @@ pub mod isi {
         contract_address: iroha_data_model::smart_contract::ContractAddress,
         key: iroha_crypto::Hash,
         advance_revision: bool,
+        enacted: bool,
     ) -> Result<(), Error> {
         let (manifest, code_bytes) =
             activation_manifest(state_transaction, &contract_address, key)?;
@@ -7139,7 +7140,10 @@ pub mod isi {
             authority,
             state_transaction,
             &contract_address,
-            &contract_subject,
+            ManifestOrigin {
+                subject: &contract_subject,
+                enacted,
+            },
             &code_bytes,
             &manifest,
         )?;
@@ -7216,6 +7220,7 @@ pub mod isi {
                 contract_address,
                 *self.code_hash(),
                 true,
+                false,
             )
         }
     }
@@ -7712,6 +7717,7 @@ pub mod isi {
                 state_transaction,
                 contract_address.clone(),
                 code_hash,
+                false,
                 false,
             )?;
             iroha_data_model::isi::contract_alias::SetContractAlias::bind(
@@ -9883,6 +9889,30 @@ pub mod isi {
         Ok(())
     }
 
+    /// The original ballot release path below stays threshold-only. Sortition
+    /// also accepts the exact native PQ opening, with its network-bound pulse ID.
+    fn parliament_sortition_seed_v1(
+        session_id: iroha_data_model::governance::types::BeaconSessionId,
+        height: u64,
+        pulse_id: iroha_data_model::governance::types::BeaconPulseId,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<[u8; 32], Error> {
+        if let Some((expected, seed)) = crate::beacon::verified_pq_governance_pulse_v1(
+            &state_transaction.world,
+            &state_transaction.network_id,
+            height,
+        ) {
+            ensure_parliament_logical_beacon_v1(session_id, state_transaction)?;
+            if expected != *pulse_id.as_bytes() {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "Parliament sortition references another PQ opening".into(),
+                ));
+            }
+            return Ok(seed);
+        }
+        parliament_finalized_pulse_seed_v1(session_id, height, pulse_id, state_transaction)
+    }
+
     fn parliament_finalized_pulse_seed_v1(
         session_id: iroha_data_model::governance::types::BeaconSessionId,
         height: u64,
@@ -10162,7 +10192,7 @@ pub mod isi {
                     )?;
                 }
                 gov::ParliamentLifecycleTransitionV1::ConsumeSortitionPulseBatch(payload) => {
-                    let pulse_output = parliament_finalized_pulse_seed_v1(
+                    let pulse_output = parliament_sortition_seed_v1(
                         payload.beacon_session_id,
                         payload.pulse_height,
                         payload.pulse_id,
@@ -18604,6 +18634,7 @@ pub mod isi {
                         custom,
                     )?;
                 }
+                super::triggers::registration_policy::admit_parameter(state_transaction, custom)?;
                 if custom.id() == GovernanceClockParametersV1::parameter_id() {
                     let current = state_transaction.world.parameters.get().sumeragi();
                     crate::runtime::change_set::anonymous::policy::<GovernanceClockParametersV1>(
@@ -18870,6 +18901,11 @@ pub mod isi {
                         .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?;
                     }
                     genesis_cadence = Some(metadata.block_cadence_ms);
+                }
+                if next.id() == iroha_data_model::parameter::sccp_transfer_limits::parameter_id() {
+                    return Err(invalid_smart_contract_parameter(
+                        "SCCP transfer limits can only be changed by an enacted SCCP governance proposal",
+                    ));
                 }
                 if next.id()
                     == &iroha_data_model::isi::settlement::FxCorridorPolicyRegistry::parameter_id()
@@ -20623,6 +20659,36 @@ pub mod isi {
                 ),
                 "a malformed stored signature must classify the release pulse as unavailable",
             );
+        }
+
+        #[test]
+        fn pq_sortition_requires_the_exact_pulse_and_cannot_open_a_timed_ballot() {
+            let state = blank_test_state();
+            let mut block = state.block(first_test_block_header());
+            let mut tx = block.transaction();
+            let session = BeaconSessionId::for_network_v1(&tx.network_id);
+            let id = BeaconPulseId::new([17; 32]);
+            let slot = 41;
+            tx.world
+                .pq_governance_draws
+                .insert((session, slot), *id.as_bytes());
+            let expected =
+                crate::beacon::verified_pq_governance_pulse_v1(&tx.world, &tx.network_id, slot)
+                    .unwrap()
+                    .1;
+            assert_eq!(
+                parliament_sortition_seed_v1(session, slot, id, &tx).unwrap(),
+                expected
+            );
+            for (other, height, supplied) in [
+                (BeaconSessionId::new([1; 32]), slot, id),
+                (session, slot + 1, id),
+                (session, slot, BeaconPulseId::new([18; 32])),
+            ] {
+                assert!(parliament_sortition_seed_v1(other, height, supplied, &tx).is_err());
+            }
+            assert!(parliament_finalized_pulse_seed_v1(session, slot, id, &tx).is_err());
+            assert!(!parliament_verified_pulse_available_v1(session, slot, &tx));
         }
 
         #[test]
@@ -27622,6 +27688,109 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             assert_eq!(invocation.expected_code_hash, code_hash);
             assert_eq!(invocation.entrypoint, "run");
             assert!(invocation.arguments.is_none());
+        });
+        /// Activate the fixture whose manifest declares `governance_wake`, at height 2 under a
+        /// registrar list, directly by its owner or through an enacted Parliament deployment.
+        fn activate_manifest_trigger(
+            registrars: &[AccountId],
+            enacted: bool,
+        ) -> Result<(), String> {
+            let (artifact, manifest) = governance_lifecycle_artifact();
+            let code_hash = manifest.code_hash.expect("verified code hash");
+            let abi_hash = manifest.abi_hash.expect("verified ABI hash");
+            let state = component_state_with_crypto_policy(blank_test_state());
+            let mut block = state.block(BlockHeader::new(
+                NonZeroU64::new(1).unwrap(),
+                None,
+                None,
+                0,
+                0,
+            ));
+            let mut transaction = block.transaction();
+            let artifact_id = iroha_data_model::smart_contract::ContractArtifactId::new(
+                iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+                code_hash,
+            );
+            transaction
+                .world
+                .contract_code
+                .insert(artifact_id, artifact);
+            transaction
+                .world
+                .contract_manifests
+                .insert(artifact_id, manifest);
+            transaction
+                .world
+                .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+                    iroha_data_model::parameter::trigger_registration::custom_parameter(registrars)
+                        .expect("bounded registrar list"),
+                ))
+                .expect("install the registrar list");
+            let payload = governance_deploy_payload(&ALICE_ID, 306, code_hash, abi_hash);
+            let address = payload.contract_address.clone();
+            if enacted {
+                // Only genesis registers a contract subject as an account.
+                Register::account(Account::new(address.subject_id())).expect_execute(
+                    &ALICE_ID,
+                    &mut transaction,
+                    "register derived governance contract subject",
+                );
+            }
+            transaction
+                ._curr_block
+                .set_height(NonZeroU64::new(2).unwrap());
+            let result = if enacted {
+                super::bind_contract_instance(
+                    &ALICE_ID,
+                    &mut transaction,
+                    &payload,
+                    code_hash,
+                    [1; 32],
+                    [2; 32],
+                )
+                .map(drop)
+            } else {
+                transaction
+                    .world
+                    .bind_inactive_contract_subject_for_testing(address.clone(), ALICE_ID.clone());
+                scode::ActivateContractInstance {
+                    contract_address: address.clone(),
+                    expected_revision: 1,
+                    code_hash,
+                }
+                .execute(&ALICE_ID, &mut transaction)
+            };
+            let trigger_id: TriggerId = "governance_wake".parse().expect("trigger id");
+            let stored = transaction
+                .world
+                .triggers
+                .time_triggers()
+                .get(&trigger_id)
+                .is_some();
+            let active = transaction.world.contract_instances.get(&address).is_some();
+            assert_eq!(
+                (stored, active),
+                (result.is_ok(), result.is_ok()),
+                "a refused activation stores neither the trigger nor the instance"
+            );
+            result.map_err(|error| format!("{error:?}"))
+        }
+        world_test!(contract_manifest_triggers_need_a_listed_account_or_an_enacted_deployment {
+            let error = activate_manifest_trigger(&[], false)
+                .expect_err("an unlisted owner cannot bring a trigger in a manifest");
+            for part in [
+                "cannot activate this contract, because its manifest declares trigger `governance_wake`",
+                "network parameter `trigger_registration_policy_v1`",
+                "A contract without manifest triggers can be activated by any account",
+            ] {
+                assert!(error.contains(part), "`{part}` is missing in: {error}");
+            }
+            activate_manifest_trigger(&[BOB_ID.clone()], false)
+                .expect_err("somebody else on the list does not help");
+            activate_manifest_trigger(&[ALICE_ID.clone()], false)
+                .expect("a listed owner activates the contract with its trigger");
+            activate_manifest_trigger(&[], true)
+                .expect("a deployment enacted by Parliament is free");
         });
         world_test!(governance_binding_requires_verified_bytes_before_activation {
             let (artifact, manifest) = governance_lifecycle_artifact();

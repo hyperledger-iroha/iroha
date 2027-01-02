@@ -1,10 +1,10 @@
-//! Live mainnet checks of the light-client builders (`specs/sccp.md` §4.13).
+//! Live checks on mainnet and Sepolia of the light-client builders (`specs/sccp.md` §4.13).
 //!
 //! Each test builds a bootstrap from the compiled default public endpoints, installs it into an
 //! in-memory light client exactly as core applies `InitializeLightClient`, then builds the next
 //! advance and applies it with the compiled verifier, as the zero-touch keeper does. Where no
 //! SCCP deployment exists yet, a source proof of an ordinary mainnet transaction must pass every
-//! anchor, header and inclusion check and fail only at the SCCP event. They read public mainnet
+//! anchor, header and inclusion check and fail only at the SCCP event. They read public
 //! endpoints, so they are ignored by default. To retain the exact verifier inputs and clocks:
 //!
 //! ```text
@@ -225,7 +225,10 @@ fn bootstrap_then_advance(
     bootstrap: &SccpLcBootstrapV1,
     minimum_finalized_height: Option<u64>,
     now: impl Fn() -> u64,
-    advance: impl FnOnce(&SccpLcHeadV1, AdvanceBudgetV1) -> Result<SccpLcAdvanceBytesV1, BuildError>,
+    advance: impl FnOnce(
+        &LightClientReplayV1,
+        AdvanceBudgetV1,
+    ) -> Result<SccpLcAdvanceBytesV1, BuildError>,
 ) -> (LightClientReplayV1, CapturedRun) {
     let params = SccpLightClientParamsV1::defaults_for(network).expect("defaults");
     let profiles = SccpChainProfilesV1::latest();
@@ -249,8 +252,8 @@ fn bootstrap_then_advance(
         installed.head.latest_set_id,
         installed.head
     );
-    let budget = AdvanceBudgetV1::for_params(&params, 262_144);
-    let advance = advance(&installed.head, budget)
+    let budget = AdvanceBudgetV1::for_params(&params, 524_288);
+    let advance = advance(&replay, budget)
         .expect("the live test requires an advance; unavailable is not a pass");
     let advance_taira_now_ms = now();
     let delta = replay
@@ -322,8 +325,30 @@ fn receipt_with_log(client: &EvmClient, number: u64) -> [u8; 32] {
 #[test]
 #[ignore = "reads public Ethereum mainnet endpoints"]
 fn ethereum_bootstrap_and_advance_verify() {
-    let execution = EvmClient::new(transport(endpoints::ETHEREUM_EXECUTION));
-    let beacon = BeaconClient::new(transport(endpoints::ETHEREUM_BEACON));
+    ethereum_light_client_follows(
+        SccpNetworkV1::EthereumMainnet,
+        endpoints::ETHEREUM_EXECUTION,
+        endpoints::ETHEREUM_BEACON,
+    );
+}
+
+#[test]
+#[ignore = "reads public Ethereum Sepolia endpoints"]
+fn ethereum_sepolia_bootstrap_and_advance_verify() {
+    ethereum_light_client_follows(
+        SccpNetworkV1::EthereumSepolia,
+        endpoints::ETHEREUM_SEPOLIA_EXECUTION,
+        endpoints::ETHEREUM_SEPOLIA_BEACON,
+    );
+}
+
+fn ethereum_light_client_follows(
+    network: SccpNetworkV1,
+    execution_urls: &[&str],
+    beacon_urls: &[&str],
+) {
+    let execution = EvmClient::new(transport(execution_urls));
+    let beacon = BeaconClient::new(transport(beacon_urls));
     // The finalized state's own finalized checkpoint is earlier and has a retained
     // sync-committee branch; an arbitrary parent block need not have a bootstrap.
     let checkpoints = beacon
@@ -340,7 +365,9 @@ fn ethereum_bootstrap_and_advance_verify() {
     )
     .expect("canonical checkpoint root");
     let builder = EthereumBuilder::new(
-        iroha_sccp::light_client::profile::SccpChainProfilesV1::latest().ethereum,
+        *SccpChainProfilesV1::latest()
+            .ethereum_for(network)
+            .expect("an Ethereum chain"),
         beacon,
         execution,
     );
@@ -349,28 +376,23 @@ fn ethereum_bootstrap_and_advance_verify() {
     let bootstrap = builder
         .bootstrap_at(&earlier_root)
         .expect("earlier bootstrap");
-    let params = SccpLightClientParamsV1::defaults_for(SccpNetworkV1::EthereumMainnet).unwrap();
-    let minimum = light_client::verify_bootstrap(
-        SccpNetworkV1::EthereumMainnet,
-        &params,
-        &bootstrap,
-        now_ms(),
-    )
-    .expect("earlier bootstrap verifies")
-    .light_client
-    .head
-    .latest_finalized
-    .source_height
-    .checked_add(1)
-    .expect("next finalized execution height");
+    let params = SccpLightClientParamsV1::defaults_for(network).unwrap();
+    let minimum = light_client::verify_bootstrap(network, &params, &bootstrap, now_ms())
+        .expect("earlier bootstrap verifies")
+        .light_client
+        .head
+        .latest_finalized
+        .source_height
+        .checked_add(1)
+        .expect("next finalized execution height");
     let (replay, mut captured) = bootstrap_then_advance(
-        SccpNetworkV1::EthereumMainnet,
+        network,
         &bootstrap,
         Some(minimum),
         now_ms,
-        |head, budget| builder.advance(head, budget),
+        |light_client, budget| builder.advance(light_client, budget),
     );
-    let execution = EvmClient::new(transport(endpoints::ETHEREUM_EXECUTION));
+    let execution = EvmClient::new(transport(execution_urls));
     let finalized = execution
         .block_by_number(BlockTag::Finalized)
         .expect("finalized block")
@@ -390,7 +412,8 @@ fn ethereum_bootstrap_and_advance_verify() {
         .verify_evidence(&evidence, evidence_taira_now_ms)
         .expect_err("an ordinary log is not an SCCP event");
     println!(
-        "ethereum-mainnet: proof {} bytes, {error}",
+        "{}: proof {} bytes, {error}",
+        network.profile_key(),
         evidence.proof.len()
     );
     assert!(
@@ -431,7 +454,7 @@ fn bsc_bootstrap_and_advance_verify() {
         &bootstrap,
         Some(target),
         now_ms,
-        |head, budget| builder.advance(head, budget),
+        |light_client, budget| builder.advance(light_client, budget),
     );
     let head = replay.light_client().expect("installed").head;
     assert!(
@@ -482,15 +505,95 @@ fn ton_testnet_bootstrap_and_advance_verify() {
     verify_ton_bootstrap_and_advance(SccpNetworkV1::TonTestnet);
 }
 
-fn verify_ton_bootstrap_and_advance(network: SccpNetworkV1) {
-    let builder = TonBuilder::new(
+/// The state proof of an active v5r1 wallet, the one `fixtures/sccp/ton_testnet_wallet_state_v1.json`
+/// records, under the light client of the newest key block: a bootstrap, a signed masterchain
+/// block, its shard block and the liteserver's two-root state bag of today's testnet.
+#[test]
+#[ignore = "reads public TON testnet liteservers"]
+fn ton_testnet_wallet_state_verifies() {
+    const ACCOUNT: [u8; 32] = [
+        0xe0, 0xe9, 0x99, 0xe4, 0xa1, 0x21, 0xeb, 0x44, 0x7f, 0x28, 0x1c, 0x77, 0x4d, 0x10, 0x95,
+        0xcc, 0xc4, 0xd4, 0x38, 0x0f, 0x82, 0xd7, 0xe5, 0xbb, 0x1f, 0x6f, 0xea, 0x40, 0x0d, 0x0c,
+        0x41, 0x83,
+    ];
+    const WALLET_ID: u32 = 2_147_483_645;
+    let network = SccpNetworkV1::TonTestnet;
+    let profiles = SccpChainProfilesV1::latest();
+    let builder = ton_builder(network);
+    let bootstrap = builder
+        .bootstrap_at(builder.newest_key_block().expect("newest key block"))
+        .expect("bootstrap");
+    let bootstrap_ms = now_ms();
+    let mut state = SccpLcMemoryStateV1::new();
+    let initial = light_client::initialize_light_client_with_profiles(
+        profiles,
+        &state,
+        network,
+        SccpLcInitExpectationV1::Absent,
+        &SccpLightClientParamsV1::defaults_for(network).expect("defaults"),
+        &bootstrap,
+        bootstrap_ms,
+    )
+    .expect("the live bootstrap verifies");
+    let replay = LightClientReplayV1::installed(profiles, network, &initial);
+    state.install(network, &initial);
+    let proof = builder
+        .account_state_proof(ACCOUNT, &replay, now_ms())
+        .expect("the account proof builds");
+    let observed_ms = now_ms();
+    let wallet = light_client::ton::wallet_state::verify_wallet_state(
+        profiles.ton_for(network).expect("profile"),
+        &state,
+        &proof,
+        ACCOUNT,
+        WALLET_ID,
+        observed_ms,
+    )
+    .expect("the live wallet state verifies");
+    let cursor = iroha_sccp::ton_watch::account_cursor(network, &proof.state_proof, &ACCOUNT)
+        .expect("the account's last transaction");
+    println!(
+        "ton-testnet: wallet sequence {}, last transaction {} {}",
+        wallet.seqno(),
+        cursor.lt,
+        hex::encode(cursor.hash)
+    );
+    if let Some(directory) = std::env::var_os("SCCP_LIVE_CAPTURE_DIR") {
+        let path = Path::new(&directory).join(format!("ton-testnet-wallet-{observed_ms}.json"));
+        fs::create_dir_all(&directory).expect("create capture directory");
+        let hex0x = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
+        let captured = norito::json!({
+            "network": "ton-testnet",
+            "account": (hex0x(&ACCOUNT)),
+            "wallet_id": WALLET_ID,
+            "seqno": (wallet.seqno()),
+            "last_transaction": {
+                "lt": (cursor.lt.to_string()),
+                "hash": (hex0x(&cursor.hash)),
+            },
+            "bootstrap_ms": bootstrap_ms,
+            "bootstrap": (hex0x(&bootstrap.bytes)),
+            "observed_ms": observed_ms,
+            "proof": proof,
+        });
+        fs::write(&path, norito::json::to_json(&captured).expect("encode")).expect("write capture");
+        println!("wallet capture: {}", path.display());
+    }
+}
+
+fn ton_builder(network: SccpNetworkV1) -> TonBuilder {
+    TonBuilder::new(
         *SccpChainProfilesV1::latest().ton_for(network).unwrap(),
         LiteClient::new(
             LiteServerSet::compiled_defaults(network).unwrap(),
             LiteClientConfig::default(),
             FailoverPolicy::default(),
         ),
-    );
+    )
+}
+
+fn verify_ton_bootstrap_and_advance(network: SccpNetworkV1) {
+    let builder = ton_builder(network);
     let newest = builder.newest_key_block().expect("newest key block");
     // Replay the hop into the newest key block at a Taira time just after it, while the earlier
     // epoch was still fresh, so the hop verifier runs on real signatures and config proofs.
@@ -517,7 +620,7 @@ fn verify_ton_bootstrap_and_advance(network: SccpNetworkV1) {
         &builder.bootstrap_at(previous).expect("earlier bootstrap"),
         Some(u64::from(newest)),
         || newest_time + 60_000,
-        |head, budget| builder.advance(head, budget),
+        |light_client, budget| builder.advance(light_client, budget),
     );
     let reached = replay.light_client().expect("installed").head.latest_set_id;
     assert!(

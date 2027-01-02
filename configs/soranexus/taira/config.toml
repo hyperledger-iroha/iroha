@@ -197,7 +197,8 @@ enabled = true
 authority = "REPLACE_WITH_TAIRA_FAUCET_AUTHORITY"
 private_key_file = "REPLACE_WITH_TAIRA_FAUCET_PRIVATE_KEY_FILE"
 asset_definition_id = "xor#universal"
-amount = "25000"
+# One claim covers a bridge transfer (at most 1 000 XOR) and its fees.
+amount = "2500"
 pow_difficulty_bits = 4
 pow_scrypt_log_n = 13
 pow_scrypt_r = 8
@@ -207,9 +208,9 @@ pow_scrypt_p = 1
 # far below the lookback: a claimant pins the oldest accepted anchor, and only
 # its claims older than 6 blocks are counted. Every 2 counted claims add one bit,
 # up to 8 extra bits (12 total). An occasional claim costs 2^4 scrypt
-# evaluations; the cheapest burst of the 40 claims of one citizenship bond costs
-# 81 984 evaluations instead of 640. A solver must submit within 6 committed
-# blocks of its anchor (about 24 s while blocks come at the 4 s target, longer on
+# evaluations; the cheapest burst of 40 claims costs 81 984 evaluations
+# instead of 640, and a citizenship bond takes 400 claims. A solver must submit
+# within 6 committed blocks of its anchor (about 24 s while blocks come at the 4 s target, longer on
 # a quieter chain), or re-fetch the puzzle; see README.md "SORA Parliament
 # seating".
 # TODO(ws55): Torii (`faucet_pow_recent_claims`) should count adaptive claims up
@@ -326,18 +327,20 @@ feature_bits = 0b11
 lane_count = 8
 
 [nexus.storage]
-# First-release Taira uses one exact 4 GiB aggregate disk budget per node:
-# 1 GiB Kura, 512 MiB snapshots and 2.5 GiB SoraFS. The SoraFS share holds
+# A new Taira network uses one exact 20 GiB aggregate disk budget per node:
+# 17 GiB Kura, 512 MiB snapshots and 2.5 GiB SoraFS. Kura holds 13.5 GiB of
+# blocks beside 3.5 GiB of FASTPQ artifacts. No block is removed, so operators
+# watch the Kura share and raise it in time. The SoraFS share holds
 # the 1600 MiB guest ceiling and 512 MiB bundle ceiling with 448 MiB headroom.
-local_budget_bytes = 4294967296
+local_budget_bytes = 21474836480
 max_wsv_memory_bytes = 268435456
 
 [nexus.storage.disk_budget_weights]
-# The fixed launcher requires this exact V1 split for every validator, including
-# provider validators, which use only the larger exact provider budget.
-kura_blocks_bps = 2500
-wsv_snapshots_bps = 1250
-sorafs_bps = 6250
+# The fixed launcher requires this exact split for the budget above. Provider
+# validators use their own exact budget with 2500, 1250 and 6250 basis points.
+kura_blocks_bps = 8500
+wsv_snapshots_bps = 250
+sorafs_bps = 1250
 
 [nexus.registry]
 # Public Taira governance lanes require a manifest with explicit validator
@@ -559,7 +562,7 @@ window_span = 3600
 min_turnout = 1
 voting_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
 citizenship_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
-# 40 faucet claims of 25 000 XOR: citizenship must stay far beyond faucet reach.
+# 400 faucet claims of 2 500 XOR: citizenship must stay far beyond faucet reach.
 citizenship_bond_amount = "1000000"
 # Sample account whose test key ships in this repository. A seated network never
 # keeps it: `iroha taira seat-parliament` replaces it in every validator config

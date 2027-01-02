@@ -5,8 +5,18 @@ import XCTest
 
 #if os(macOS)
 private final class ToriiLoopbackHTTPSURLProtocol: URLProtocol {
-    private var forwardingSession: URLSession?
-    private var forwardingTask: URLSessionDataTask?
+    private let forwardingLock = NSLock()
+    private var forwarding: (session: URLSession, task: URLSessionDataTask)?
+
+    /// Delivering the reply makes the loading system call `stopLoading()` on another thread while the
+    /// reply handler is still finishing. Only one of them may take the pair and end its session: two
+    /// unsynchronized clears can release the session twice, and its task then crashes when it is freed.
+    private func takeForwarding() -> (session: URLSession, task: URLSessionDataTask)? {
+        forwardingLock.withLock {
+            defer { forwarding = nil }
+            return forwarding
+        }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.scheme == "https"
@@ -32,14 +42,9 @@ private final class ToriiLoopbackHTTPSURLProtocol: URLProtocol {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = []
         let session = URLSession(configuration: configuration)
-        forwardingSession = session
-        forwardingTask = session.dataTask(with: forwardedRequest) { [weak self] data, response, error in
+        let task = session.dataTask(with: forwardedRequest) { [weak self] data, response, error in
             guard let self else { return }
-            defer {
-                session.finishTasksAndInvalidate()
-                self.forwardingSession = nil
-                self.forwardingTask = nil
-            }
+            defer { self.takeForwarding()?.session.finishTasksAndInvalidate() }
             if let error {
                 self.client?.urlProtocol(self, didFailWithError: error)
                 return
@@ -72,14 +77,14 @@ private final class ToriiLoopbackHTTPSURLProtocol: URLProtocol {
             if let data { self.client?.urlProtocol(self, didLoad: data) }
             self.client?.urlProtocolDidFinishLoading(self)
         }
-        forwardingTask?.resume()
+        forwardingLock.withLock { forwarding = (session, task) }
+        task.resume()
     }
 
     override func stopLoading() {
-        forwardingTask?.cancel()
-        forwardingSession?.invalidateAndCancel()
-        forwardingTask = nil
-        forwardingSession = nil
+        guard let forwarding = takeForwarding() else { return }
+        forwarding.task.cancel()
+        forwarding.session.invalidateAndCancel()
     }
 }
 

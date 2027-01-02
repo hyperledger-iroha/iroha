@@ -119,7 +119,7 @@ fn selected_release(slug: &str) -> Result<(String, String)> {
         SLUGS.contains(&slug),
         "guest selector must belong to a validator",
     )?;
-    let service = format!("/srv/taira/{slug}");
+    let service = format!("/data/taira-kusd/srv/taira/{slug}");
     let selector = Path::new(&service).join("current");
     require_root_no_symlink_ancestors(&selector, "runtime selector")?;
     let metadata = fs::symlink_metadata(&selector)?;
@@ -160,21 +160,23 @@ fn daemon_in_unit(bytes: &[u8], slug: &str, selected_commit: &str) -> Result<Ins
         .ok_or_else(|| eyre!("installed unit daemon argv is malformed"))?;
     let config_name = ["config.toml", "beacon.toml"]
         .into_iter()
-        .find(|name| tail == format!("/srv/taira/{slug}/current/config/{name}', '--sora']"))
+        .find(|name| {
+            tail == format!("/data/taira-kusd/srv/taira/{slug}/current/config/{name}', '--sora']")
+        })
         .ok_or_else(|| eyre!("installed daemon argv differs"))?;
-    let stable = format!("/srv/taira/{slug}/current/bin/iroha3d_taira");
+    let stable = format!("/data/taira-kusd/srv/taira/{slug}/current/bin/iroha3d_taira");
     if daemon == stable {
         validate_lower_hex("selected daemon revision", selected_commit, 40)?;
         return Ok(InstalledDaemon {
             argv0: daemon.to_owned(),
             artifact_path: format!(
-                "/srv/taira/{slug}/releases/{selected_commit}/bin/iroha3d_taira"
+                "/data/taira-kusd/srv/taira/{slug}/releases/{selected_commit}/bin/iroha3d_taira"
             ),
             commit: selected_commit.to_owned(),
             config_name,
         });
     }
-    let prefix = "/private/runtime/taira-public-reset/release-";
+    let prefix = "/data/taira-kusd/private/runtime/taira-public-reset/release-";
     let release = daemon
         .strip_prefix(prefix)
         .ok_or_else(|| eyre!("daemon is outside the installed update namespace"))?;
@@ -233,7 +235,10 @@ fn artifact(
 #[cfg(any(target_os = "linux", test))]
 fn capture_validator(slug: &str, observed: &mut Observed) -> Result<ValidatorAdmittedReleaseV1> {
     let (release_root, commit) = selected_release(slug)?;
-    let unit = format!("iroha3d-{slug}.service");
+    let unit = format!(
+        "{}.service",
+        slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+    );
     let unit_path = format!("/etc/systemd/system/{unit}");
     require_unit(&unit, &unit_path)?;
     let unit_pin = observed.pin(Path::new(&unit_path), Some(0o644), 16 * 1024 * 1024)?;
@@ -260,7 +265,7 @@ fn capture_validator(slug: &str, observed: &mut Observed) -> Result<ValidatorAdm
         )?,
         artifact(observed, "validator_unit", unit_path, &daemon.commit)?,
     ];
-    let state = format!("/var/lib/taira/{slug}");
+    let state = format!("/data/taira-kusd/var/lib/taira/{slug}");
     require_root_directory(Path::new(&state), true, "stopped validator state")?;
     let metadata = fs::symlink_metadata(state)?;
     let prior = ValidatorAdmittedReleaseV1 {
@@ -269,7 +274,10 @@ fn capture_validator(slug: &str, observed: &mut Observed) -> Result<ValidatorAdm
         argv: vec![
             daemon.argv0,
             "--config".into(),
-            format!("/srv/taira/{slug}/current/config/{}", daemon.config_name),
+            format!(
+                "/data/taira-kusd/srv/taira/{slug}/current/config/{}",
+                daemon.config_name
+            ),
             "--sora".into(),
         ],
         artifacts,
@@ -280,7 +288,7 @@ fn capture_validator(slug: &str, observed: &mut Observed) -> Result<ValidatorAdm
             },
         ),
     };
-    occupied::validate_prior_binding(&prior, &format!("/srv/taira/{slug}"), &unit)?;
+    occupied::validate_prior_binding(&prior, &format!("/data/taira-kusd/srv/taira/{slug}"), &unit)?;
     Ok(prior)
 }
 
@@ -398,7 +406,10 @@ impl CaptureDispatcherCurrentRuntime {
                     selected == runtime.validators[index].release_root,
                     "validator selector moved during capture",
                 )?;
-                let unit = format!("iroha3d-{slug}.service");
+                let unit = format!(
+                    "{}.service",
+                    slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                );
                 require_unit(&unit, &format!("/etc/systemd/system/{unit}"))?;
             }
             let bytes = json::to_vec(&runtime)?;
@@ -481,7 +492,7 @@ mod tests {
         let slug = "taira-validator-1";
         let commit = "a".repeat(40);
         let unit = format!(
-            "[Service]\nExecStart=/usr/bin/python3 -c \"import os\\ncmd = ['/private/runtime/taira-public-reset/release-{commit}-update-{}/bin/iroha3d_taira', '--config', '/srv/taira/{slug}/current/config/config.toml', '--sora']\\nreserved_fds = (198, 199)\"\n",
+            "[Service]\nExecStart=/usr/bin/python3 -c \"import os\\ncmd = ['/data/taira-kusd/private/runtime/taira-public-reset/release-{commit}-update-{}/bin/iroha3d_taira', '--config', '/data/taira-kusd/srv/taira/{slug}/current/config/config.toml', '--sora']\\nreserved_fds = (198, 199)\"\n",
             "b".repeat(32),
         );
         assert_eq!(
@@ -513,16 +524,16 @@ mod tests {
         let slug = "taira-validator-1";
         let commit = "a".repeat(40);
         let unit = format!(
-            "[Service]\nExecStart=/usr/bin/python3 -c \"import os\\ncmd = ['/srv/taira/{slug}/current/bin/iroha3d_taira', '--config', '/srv/taira/{slug}/current/config/beacon.toml', '--sora']\\nreserved_fds = (198, 199)\"\n"
+            "[Service]\nExecStart=/usr/bin/python3 -c \"import os\\ncmd = ['/data/taira-kusd/srv/taira/{slug}/current/bin/iroha3d_taira', '--config', '/data/taira-kusd/srv/taira/{slug}/current/config/beacon.toml', '--sora']\\nreserved_fds = (198, 199)\"\n"
         );
         let parsed = daemon_in_unit(unit.as_bytes(), slug, &commit).unwrap();
         assert_eq!(
             parsed.argv0,
-            format!("/srv/taira/{slug}/current/bin/iroha3d_taira")
+            format!("/data/taira-kusd/srv/taira/{slug}/current/bin/iroha3d_taira")
         );
         assert_eq!(
             parsed.artifact_path,
-            format!("/srv/taira/{slug}/releases/{commit}/bin/iroha3d_taira")
+            format!("/data/taira-kusd/srv/taira/{slug}/releases/{commit}/bin/iroha3d_taira")
         );
         assert_eq!(parsed.commit, commit);
         assert_eq!(parsed.config_name, "beacon.toml");

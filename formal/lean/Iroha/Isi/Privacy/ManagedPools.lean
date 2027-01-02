@@ -29,6 +29,8 @@ structure State extends Roots.State where
   nullifiers : RootGroup → List Nat
   keyImages : RootGroup → List Nat
   custody : Protocol × Nat → Option Pools.Custody
+  /-- As in `Pools.State`: whether something else pays from the bucket. -/
+  inUse : AssetKey → Option Bool
 
 def outputKeys (c : Crypto) : Payload → List Nat
   | .fcmp _ _ os => os.map c.outputId
@@ -52,6 +54,7 @@ def checks (c : Crypto) (p : Payload) (w : World State) : List (Bool × Err) :=
    ((s.nullifiers g).isEmpty,.policy), ((s.keyImages g).isEmpty,.policy), ((s.history g).isEmpty,.policy),
    (digest.isSome,.malformed),
    (p.reserve.all (fun r => Pools.vacant s.custody (c.reserveDigest r)),.policy),
+   (p.reserve.all (fun r => Pools.unused s.inUse w.ledger r),.policy),
    (p.reserve.isNone || digest.getD 0 != 0,.policy), (frontier.isSome,.verification),
    (digest.getD 0 != 0,.policy), (frontier.any (fun f => f.historyRoot c != 0),.policy),
    (s.ctx.height != 0,.policy),
@@ -98,6 +101,13 @@ theorem origin (h : (exec c a p).run w = .ok ((),w')) :
     w'.ledger = w.ledger := by
   obtain ⟨_,_,rfl⟩ := (ok_iff ..).mp h
   simp [after,putRow]
+
+/-- A pool with a public reserve is founded only on an empty account that nothing else pays from. -/
+theorem unshared (h : (exec c a p).run w = .ok ((),w')) (r : AssetKey) (backed : p.reserve = some r) :
+    w.fam.inUse r = some false ∧ (w.ledger.bal r).getD 0 = 0 := by
+  have g := ((ok_iff ..).mp h).2.1 (p.reserve.all (fun r => Pools.unused w.fam.inUse w.ledger r),.policy)
+    (by simp [checks])
+  exact Pools.unused_iff.1 (by simpa [backed] using g)
 
 theorem origin_once (h : (exec c a p).run w = .ok ((),w')) (next : Payload) (same : next.group = p.group) :
     ∀ c' a' w'', (exec c' a' next).run w' ≠ .ok ((),w'') := by
@@ -177,6 +187,8 @@ theorem unfunded (h : (run c a pool program reserve notes).run w = .ok ((),w')) 
     (w'.fam.custody (.ivm,(c.reserveDigest reserve).getD 0)).map Pools.Custody.allowance = some 0 := by
   obtain ⟨_,_,rfl⟩ := (success ..).mp h
   simp [after,Payload.reserve,putRow]
+theorem unsharedReserve (h : (run c a pool program reserve notes).run w = .ok ((),w')) :
+    w.fam.inUse reserve = some false ∧ (w.ledger.bal reserve).getD 0 = 0 := unshared h reserve rfl
 
 isi "iroha.privacy.bootstrap_proof_managed_pool.v1" / "IrohaIvmPrivateNoteStarkV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for BootstrapPrivacyProofManagedPoolV1 {",
@@ -189,6 +201,9 @@ isi "iroha.privacy.bootstrap_proof_managed_pool.v1" / "IrohaIvmPrivateNoteStarkV
     "crates/iroha_core_privacy/src/privacy_engines/proof_managed_accumulator.rs::pub fn build_proof_managed_frontier_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn proof_managed_pool_bootstrap_commitment(",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn prepare_privacy_public_reserve_custody_v1(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_privacy_pool_reserve_available(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn is_policy_account(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_no_custody_owner(",
     "crates/iroha_core/src/smartcontracts/isi/asset/public_balance_scope.rs::pub(crate) fn validate_committed_public_balance_scope(",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
@@ -199,7 +214,7 @@ isi "iroha.privacy.bootstrap_proof_managed_pool.v1" / "IrohaIvmPrivateNoteStarkV
   characterization := [success]
   effects := [withinFamily]
   authority := [authorized]
-  invariant := [epochOne,unfunded]
+  invariant := [epochOne,unfunded,unsharedReserve]
 end IrohaIvmPrivateNoteStarkV1
 
 namespace PqMaspStarkV1

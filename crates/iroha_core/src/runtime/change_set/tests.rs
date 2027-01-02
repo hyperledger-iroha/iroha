@@ -687,6 +687,45 @@ fn block_start_lapses_a_change_set_without_every_validator() {
 }
 
 #[test]
+fn block_start_lapses_a_submitted_change_that_misuses_the_vault_deposit_query() {
+    use crate::runtime::vault_deposit_query as query;
+
+    for (root, change, allowed) in query::submitted_changes_for_testing(network(), 150) {
+        let id = change.id().unwrap();
+        let state = scheduled_state(&change, &validators(), 4);
+        query::install_root_for_testing(&state.world, &root);
+        {
+            let committee = keys(&validators().iter().collect::<Vec<_>>());
+            let mut block = state.try_block(header_at(149)).expect("earlier block");
+            let tx = block.transaction();
+            let reason = lapse_reason(&tx.world, id, 150, 10_000, &committee);
+            assert_eq!(reason.is_none(), allowed, "{reason:?}");
+            assert!(
+                reason.is_none_or(|reason| reason.contains("signed vault deposit")),
+                "the refusal must come from the query's own rule"
+            );
+        }
+        let block = state.try_block(header_at(150)).expect("block start");
+        assert_eq!(
+            block.world.runtime_change_sets.get(&id).unwrap().status,
+            if allowed {
+                ChangeSetStatusV1::Activated(150)
+            } else {
+                ChangeSetStatusV1::Lapsed(150)
+            }
+        );
+        assert_eq!(
+            block.world.runtime_selection.get().id().unwrap(),
+            if allowed {
+                change.successor
+            } else {
+                change.predecessor
+            }
+        );
+    }
+}
+
+#[test]
 fn lapse_reason_names_each_missing_member() {
     let pairs: Vec<KeyPair> = (1..=6)
         .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))

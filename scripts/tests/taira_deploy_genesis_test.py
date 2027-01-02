@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Exercise fresh Taira assembly using isolated executable fixtures, with no live node."""
+import contextlib
+import io
+import itertools
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -32,10 +37,27 @@ def touch(p, value="fixture", mode=0o600):
     p.chmod(mode)
 def identity(digit):
     return identities[digit]
+def parameter(name, payload):
+    return {name: dict(id=name, payload=payload)}
 assert os.umask(0o077) == 0o077
+if args[0] in ("enroll", "pins"):
+    # Each validator works in a folder of its own, and there only.
+    role, out = Path.cwd().name, Path.cwd().parents[1]
+    folder = out / "pq" / role / "pq-finality"
+    assert Path.cwd() == folder.parent and Path(sys.argv[0]).name == "iroha3d_taira" and arg("--network-id") == identity("3")
+    if args[0] == "enroll":
+        assert arg("--genesis-authority") == "public-genesis-key" and arg("--validator") == voters[int(role[-1]) - 1]
+        for part in ("", "custody", "export"):
+            (folder / part).mkdir()
+        touch(folder / "custody/execution.seed", "private-seat")
+        touch(folder / "export/enrollment.norito", role)
+    else:
+        assert path("--genesis") == out / "network/genesis.signed.nrt" and args.count("--enrollment") == 4
+        touch(folder / "pins.norito", "the four public keys")
+    sys.exit()
 assert "--seed" not in args and "--seed-hex" not in args
 alternate = Path("alternate-ports").exists()
-base, p2p = (28880, 21337) if alternate else (8080, 1337)
+base, p2p = (28880, 25337) if alternate else (8080, 1337)
 assert "prepare-runtime-clients" in args or "--staging-root" not in args
 with Path("commands").open("a") as lines:
     print(json.dumps(args), file=lines)
@@ -48,32 +70,57 @@ if args[:2] == ["taira", "inrou-workspace"]:
         touch(target / name)
 elif args[:2] == ["sora-network", "generate"]:
     network = path("--out-dir")
-    assert arg("--profile") == "nexus" and arg("--peers") == "4"
+    assert arg("--profile") == "nexus" and arg("--peers") == "4" and "--mldsa-validators" in args
+    assert arg("--block-cadence-ms") == "4000"
     assert arg("--bind-host") == arg("--public-host") == "127.0.0.1"
     assert int(arg("--base-api-port")) == base and int(arg("--base-p2p-port")) == p2p
     touch(network / "genesis.expected_hash", identity("1") + "\n")
     touch(network / "runtime/onboarding.token", "private-token")
+    touch(network / "genesis.public_key", "public-genesis-key\n")
     for i in range(4):
-        touch(network / f"peer{i}.toml", f"private-peer-{i}")
+        touch(network / f"runtime/peer{i}/sccp-fixture/private")
+        touch(network / f"runtime/peer{i}/sccp-fixture.json", json.dumps(dict(key=f"{i}" * 96, validator=voters[i])))
+        touch(network / f"peer{i}.toml", f'public_key = "{voters[i]}"\n[sumeragi]\nrole = "validator"\n'
+                                         f'[torii.da_ingest]\nmanifest_store_dir = "manifests"\n'
+                                         f'[torii]\naddress = "private-peer-{i}"\n'
+                                         '[queue]\ncapacity = 20000\ncapacity_per_user = 20000\ntransaction_time_to_live_ms = 600000\n'
+                                         '[nexus.governance.modules.parliament]\nmodule_type = "parliament_sortition_jit"\n')
 elif "seat-parliament" in args:
     assert arg("--config") == str(path("--localnet-dir") / "client.toml")
     operator = Path("bridge-operator")
     assert ("--sccp-operator-public-key" in args) == operator.exists()
     if operator.exists():
         assert arg("--sccp-operator-public-key") == operator.read_text()
-    governor = Path("fhe-governor")
-    assert ("--fhe-governor-public-key" in args) == governor.exists()
-    if governor.exists():
-        assert arg("--fhe-governor-public-key") == governor.read_text()
     touch(Path("seated"))
+    clock = dict(block_cadence_ms=4000, payload_retry_interval_ms=5000)
+    touch(path("--localnet-dir") / "genesis.json", json.dumps(dict(
+        crypto_admission_policy=dict(allowed_algorithms=algorithms),
+        transactions=[dict(parameters=dict(sumeragi=clock, custom={
+            **parameter("sumeragi_lane_policy", dict(lane_params=clock)),
+            **parameter("sumeragi_npos_parameters", dict(max_validators=4, min_self_bond="5000000")), **parameter("sccp_outbound_seats_v1", [
+                dict(key=f"{i}" * 96, proof_of_possession=f"{i}" * 192, validator=key) for i, key in enumerate(voters)])})),
+            dict(topology=[dict(peer=key) for key in voters])])))
+elif args[:2] == ["xmss", "enroll"]:
+    assert Path("seated").exists() and arg("--tree-depth") == "24"
+    seat = voters.index(arg("--validator-public-key"))
+    issuer = path("--issuer-dir")
+    assert issuer == Path.cwd() / f"xmss/taira-validator-{seat+1}/xmss-issuer-v1" and not issuer.exists()
+    issuer.mkdir()
+    (issuer / "issuer.seed").write_text("private-one-time-seed")
+    print("private-enrollment-detail", file=sys.stderr)
+    print(json.dumps(dict(validator=voters[seat], xmss_key_hex=f"{seat}" * 80)))
 elif args[:2] == ["genesis", "sign"]:
     assert Path("seated").exists()
     assert arg("--replace-expected-hash") == identity("1")
     assert "--fresh-sccp-reset-nonce" in args
     assert path("--sccp-reset-history") == Path.cwd() / "sccp-reset-history"
     assert path("--bound-manifest-out") == Path(args[2])
-    for flag in ("--out-file", "--bound-manifest-out", "--nexus-context-output"):
+    for flag in ("--out-file", "--nexus-context-output"):
         touch(path(flag))
+    document = json.loads(path("--bound-manifest-out").read_text())
+    document["transactions"][0]["parameters"]["custom"].update(parameter("sumeragi_xmss_v1", "".join(
+        row["xmss_key_hex"] for row in sorted(json.loads(arg("--xmss-roster")), key=lambda row: row["validator"]))))
+    touch(path("--bound-manifest-out"), json.dumps(document))
     if not Path("stale").exists():
         touch(path("--expected-hash-out"), identity("3") + "\n")
 elif args[0] == "keys":
@@ -128,17 +175,32 @@ elif "operator-keygen" in args:
                       "path":arg("--private-key-file"), "public_key":"public-operator"}))
 elif "materialize-validator-config" in args:
     index = int(arg("--validator")[-1]) - 1
-    assert os.read(int(arg("--config-fd")), 128) == f"private-peer-{index}".encode()
+    config = os.read(int(arg("--config-fd")), 8192).decode()
+    assert f'address = "private-peer-{index}"\n' in config
     assert arg("--network-id") == identity("3")
     assert arg("--torii-bind-address") == f"127.0.0.1:{base + index}"
     assert arg("--operator-public-key") == "public-operator"
-    assert arg("--genesis-file") == f"/srv/taira/taira-validator-{index+1}/releases/{'a'*40}/genesis/genesis.json"
-    touch(path("--output"))
+    assert arg("--genesis-file") == f"/data/taira-kusd/srv/taira/taira-validator-{index+1}/releases/{'a'*40}/genesis/genesis.json"
+    if Path("lost-setting").exists() and index == 3:
+        config = config.replace("2560000000", "512000000")
+    if Path("lost-disk-limit").exists() and index == 3:
+        config = config.replace("source_storage_budget_bytes = 3221225472\n", "")
+    if Path("lost-one-time-keys").exists() and index == 3:
+        config = config.replace("taira-validator-4/xmss-issuer-v1", "taira-validator-3/xmss-issuer-v1")
+    if Path("open-sccp-folder").exists():
+        Path("outbound/taira-validator-4").chmod(0o750)
+    if Path("lost-sccp-key").exists() and index == 3:
+        config = config.replace("outbound/taira-validator-4", "outbound/taira-validator-3")
+    if Path("lost-queue").exists() and index == 3:
+        config = config.replace("capacity_per_user = 256", "capacity_per_user = 20000")
+    if Path("lost-governance").exists() and index == 3:
+        config = config.replace('default_module = "parliament"\n', "")
+    touch(path("--output"), config)
 elif "inrou-stage" in args:
     assert arg("--mode") == "deploy" and "--json" in args
     expected = "public-clients" if alternate else "clients"
     assert path("--config") == Path.cwd() / expected / "runtime-client.toml"
-    assert path("--config").read_text() == "private-client-https://reset.sorafs.taira.sora.org/"
+    assert path("--config").read_text() == "private-client-" + ("https://taira.sora.org:9445/" if alternate else "https://reset.sorafs.taira.sora.org/")
     assert [args[i+1] for i, a in enumerate(args) if a == "--placement-target"] == [
         f"validator{i},peer{i}" for i in range(1,5)]
     assert sorted(p.name for p in path("--bind-validator-config-dir").iterdir()) == [
@@ -146,22 +208,21 @@ elif "inrou-stage" in args:
     if Path("fail-stage").exists():
         sys.exit("private-staging-detail")
     touch(path("--stage-dir") / "receipt.json")
-elif "prepare-beacon-inputs" in args:
-    assert path("--intent").is_file() and path("--public-inputs").is_dir()
-    touch(path("--output"))
 elif "prepare-validator-units" in args:
     assert path("--source-manifest") == Path.cwd() / "source-manifest.json"
     assert path("--network-dir") == Path.cwd() / "network"
     assert path("--import-root") == Path(sys.argv[0]).parents[2]
-    if "--beacon-inputs" in args:
-        assert path("--beacon-inputs").is_file() and path("--output-dir").name == "units-beacon"
-    else:
-        assert path("--output-dir").name == "units-initial"
+    assert path("--output-dir").name == "units-initial"
     for i in range(1,5):
-        touch(path("--output-dir") / f"iroha3d-taira-validator-{i}.service", mode=0o644)
+        touch(path("--output-dir") / f"taira-kusd-validator-{i}.service", mode=0o644)
 else:
     sys.exit("unrecognized command")
 '''
+
+
+OPERATOR = "ed0120" + "A" * 64
+# The seats do not follow the order of the keys, as in a real network.
+VOTERS = ["ee01a00f" + digit * 3904 for digit in "3142"]
 
 
 class FreshGenesisTests(unittest.TestCase):
@@ -187,18 +248,33 @@ class FreshGenesisTests(unittest.TestCase):
         self.bins = imported / "artifacts/bin"
         self.bins.mkdir(parents=True)
         ids = {digit: constants.network_id_from_genesis_hash(digit * 64) for digit in "13"}
-        for name in ("kagami", "iroha"):
+        for name in ("kagami", "iroha", "iroha3d_taira"):
             tool = self.bins / name
-            tool.write_text(f"#!{sys.executable}\nidentities = {ids!r}\n{NATIVE}")
+            tool.write_text(f"#!{sys.executable}\nidentities = {ids!r}\nalgorithms = {genesis.SIGNING_ALGORITHMS!r}\n"
+                            f"voters = {VOTERS!r}\n{NATIVE}")
             tool.chmod(0o755)
         self.enterContext(patch.multiple(genesis, RUNTIME_ROOT=runtime, INROU_CANARY=self.workspace,
-                                         INROU_ASSETS=self.assets))
+                                         INROU_ASSETS=self.assets,
+                                         # `taira_kusd/test_founding.py` tests what these do.
+                                         BRIDGE_FOUNDATION=("runtime_sccp_fixture_foundation_v1", ("--sccp-fixture",)),
+                                         BRIDGE_SELECTION="5" * 64,
+                                         OUTBOUND_KEYS=("runtime/peer{index}/sccp-fixture", "sccp_fixture_dir",
+                                                        "runtime/peer{index}/sccp-fixture.json"),
+                                         _give_first_permissions=lambda *args: None,
+                                         _require_first_permissions=lambda *args: None,
+                                         _require_money=lambda manifest: None,
+                                         CLOCK_KEY="ed0120" + "7B" * 32,
+                                         clock_account=lambda iroha: "clock", _race_steps=lambda: [], _plan_races=lambda *args: {},
+                                         _check_race_fees=lambda *args: None, _require_races=lambda *args: None,
+                                         _require_bridges=lambda manifest: None))
+        (self.out / "bridge-operator").write_text(OPERATOR)
+        self.progress = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
     def prepare(self, **options):
         return genesis.prepare_genesis(self.out, self.bins, self.commit, self.workspace, self.manifest,
-                                       **options)
+                                       **{"sccp_operator": OPERATOR, **options})
 
-    def test_signed_native_flow_and_beacon_handoff(self):
+    def test_signed_native_flow_and_the_four_seats(self):
         bundle = self.prepare()
         self.assertEqual(bundle["qualification_scope"], "full_inrou")
         self.assertEqual(len(bundle["validator_clients"]), 4)
@@ -206,15 +282,15 @@ class FreshGenesisTests(unittest.TestCase):
         self.assertEqual(Path(bundle["onboarding_token"]).read_text(), "private-token")
         self.assertNotIn("private-token", json.dumps(bundle))
         self.assertNotIn("private-operator", json.dumps(bundle))
-        intent = self.out / "topology-intent.json"
-        intent.write_text("{}")
-        intent.chmod(0o600)
-        beacon = genesis.prepare_beacon(self.out, self.bins, intent)
-        for units in (bundle["initial_units"], beacon["beacon_units"]):
-            self.assertEqual([Path(unit).name for unit in units],
-                             [f"iroha3d-{role}.service" for role in constants.SLUGS])
-            self.assertTrue(all(stat.S_IMODE(Path(unit).stat().st_mode) == 0o644 for unit in units))
-        self.assertEqual(Path(beacon["beacon_inputs"]), self.out / "beacon-inputs.json")
+        self.assertNotIn("private-seat", json.dumps(bundle))
+        units = bundle["initial_units"]
+        self.assertEqual([Path(unit).name for unit in units],
+                         [f"{role.replace("taira-validator-", "taira-kusd-validator-")}.service" for role in constants.SLUGS])
+        self.assertTrue(all(stat.S_IMODE(Path(unit).stat().st_mode) == 0o644 for unit in units))
+        # The exact places where the installer looks for the keys of the validators.
+        self.assertEqual([(row["validator"], row["source_path"]) for row in bundle["seats"]],
+                         [(role, str(self.out / f"pq/{role}/pq-finality")) for role in constants.SLUGS])
+        self.assertEqual(bundle["seats"], genesis.seat_rows(self.out))
         calls = [json.loads(line) for line in (self.out / "commands").read_text().splitlines()]
         self.assertFalse(any("client-config-rebase" in call for call in calls))
         self.assertFalse((self.out / "public-clients").exists())
@@ -223,17 +299,95 @@ class FreshGenesisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new runtime directory"):
             self.prepare()
 
-    def test_bridge_operator_is_seated_only_when_selected(self):
-        key = "ed0120" + "A" * 64
-        (self.out / "bridge-operator").write_text(key)
-        self.assertEqual(self.prepare(sccp_operator=key)["qualification_scope"], "full_inrou")
+    def test_every_finished_config_has_the_settings(self):
+        configs = self.prepare()["validator_configs"]
+        self.assertEqual([Path(path).relative_to(self.out).as_posix() for path in configs],
+                         [f"configs/peer{index}.toml" for index in range(4)])
+        for index, path in enumerate(configs):
+            self.assertEqual(tomllib.loads(Path(path).read_text())["torii"], dict(
+                query_fanout_max_retained_bytes=2_560_000_000, attachments_global_max_bytes=2**28,
+                zk_prover_reports_max_bytes=2**26, address=f"private-peer-{index}", da_ingest=dict(
+                    source_storage_budget_bytes=3 * 2**30, stream_storage_budget_bytes=3 * 2**29, manifest_store_dir="manifests")))
+            self.assertEqual(tomllib.loads(Path(path).read_text())["sumeragi"], dict(
+                role="validator", xmss_issuer_dir=str(self.out / f"xmss/taira-validator-{index+1}/xmss-issuer-v1"),
+                sccp_fixture_dir=str(self.out / f"outbound/taira-validator-{index+1}")))
+            self.assertEqual(tomllib.loads(Path(path).read_text())["nexus"], dict(governance=dict(
+                default_module="parliament", modules=dict(parliament=dict(module_type="parliament_sortition_jit")))))
+            self.assertEqual(tomllib.loads(Path(path).read_text())["queue"], dict(
+                capacity=1024, capacity_per_user=256, transaction_time_to_live_ms=600000))
+            self.assertEqual(tomllib.loads(Path(path).read_text())["zk"], dict(fastpq=dict(producer=dict(worker_threads=1))))
+            self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o600)
 
-    def test_fhe_governor_is_seated_beside_the_bridge_operator(self):
-        operator, governor = "ed0120" + "A" * 64, "ed0120" + "B" * 64
-        (self.out / "bridge-operator").write_text(operator)
-        (self.out / "fhe-governor").write_text(governor)
-        self.assertEqual(self.prepare(sccp_operator=operator, fhe_governor=governor)["qualification_scope"],
-                         "full_inrou")
+    def test_the_programs_are_asked_for_exactly_the_commands_that_a_founding_runs(self):
+        """Otherwise the early question could pass, and a later step stop the founding all the same."""
+        def shape(words):
+            words = [str(word) for word in words]
+            start = {"--config": 2, "--machine": 1}.get(words[0], 0)
+            name = tuple(itertools.takewhile(re.compile("[a-z][a-z-]*").fullmatch, words[start:]))
+            return name, {word for word in words if word.startswith("--")}
+        ran = {}
+        for alternate in (False, True):
+            self.setUp()
+            if alternate:
+                (self.out / "alternate-ports").touch()
+            self.prepare(public_origins=OVH_ORIGINS, **(dict(base_port=28880) if alternate else {}))
+            for line in (self.out / "commands").read_text().splitlines():
+                name, options = shape(json.loads(line))
+                ran.setdefault(name, set()).update(options)
+        listed = dict(shape(command[1:]) for command in genesis.native_commands(self.bins, "network"))
+        # `taira_kusd/test_founding.py` runs these five.
+        for name in (("tools", "address", "convert"), ("enroll",), ("pins",), *(words[1:] for words in genesis.COMMANDS.values())):
+            self.assertNotIn(name, ran)
+            listed.pop(name)
+        self.assertEqual(ran, listed)
+
+    def test_a_finished_config_that_lost_a_setting_stops_the_founding(self):
+        """The last check before anything leaves for the validators. Each setting belongs to one validator or to all."""
+        for planted, name in (("lost-setting", "torii.query_fanout_max_retained_bytes = 2560000000"),
+                              ("lost-disk-limit", "torii.da_ingest.source_storage_budget_bytes = 3221225472"),
+                              ("lost-one-time-keys", "sumeragi.xmss_issuer_dir = .*/taira-validator-4/"),
+                              ("lost-sccp-key", "sumeragi.sccp_fixture_dir = .*/taira-validator-4"),
+                              ("lost-queue", "queue.capacity_per_user = 256"),
+                              ("lost-governance", 'nexus.governance.default_module = "parliament"')):
+            with self.subTest(planted):
+                self.setUp()
+                (self.out / planted).touch()
+                with self.assertRaisesRegex(ValueError, "^peer3.toml must have " + name):
+                    self.prepare()
+                self.assertTrue((self.out / "configs").exists())
+                self.assertFalse((self.out / "units-initial").exists())
+
+    def test_an_sccp_key_that_others_could_read_stops_the_founding(self):
+        (self.out / "open-sccp-folder").touch()
+        with self.assertRaisesRegex(ValueError, "expected a direct owner-only directory at .*/outbound/taira-validator-4$"):
+            self.prepare()
+        self.assertFalse((self.out / "units-initial").exists())
+
+    def test_the_private_keys_of_the_validators_go_nowhere(self):
+        bundle = self.prepare()
+        calls = [json.loads(line) for line in (self.out / "commands").read_text().splitlines()]
+        for call in calls:
+            if call[:2] != ["xmss", "enroll"]:
+                self.assertNotIn(str(self.out / "xmss"), " ".join(call))
+                self.assertNotIn(str(self.out / "outbound"), " ".join(call))
+        for private in ("xmss", "outbound", "private-one-time-seed", "private-enrollment-detail"):
+            self.assertNotIn(private, json.dumps(bundle))
+        kept = [path.relative_to(self.out) for path in self.out.rglob("*")
+                if path.is_file() and b"private-one-time-seed" in path.read_bytes()]
+        self.assertEqual(sorted(map(str, kept)), [f"xmss/{role}/xmss-issuer-v1/issuer.seed" for role in constants.SLUGS])
+
+    def test_the_folders_of_a_broken_attempt_are_never_used_again(self):
+        for name in ("xmss", "outbound"):
+            (self.out / name).mkdir()
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "new runtime directory"):
+                self.prepare()
+            (self.out / name).rmdir()
+        self.assertFalse((self.out / "commands").exists())
+
+    def test_nothing_is_founded_without_the_bridge_operator(self):
+        with self.assertRaisesRegex(ValueError, "needs the public key of the SCCP operator"):
+            self.prepare(sccp_operator=None)
+        self.assertFalse((self.out / "network").exists())
 
     def test_ovh_slots_rebase_public_clients_without_mutating_native_bundle(self):
         (self.out / "alternate-ports").touch()
@@ -278,7 +432,7 @@ class FreshGenesisTests(unittest.TestCase):
         self.assertEqual(tuple(row["torii_origin"] for row in rows), genesis.DEFAULT_ORIGINS)
 
     def test_invalid_slots_or_public_origins_fail_before_generation(self):
-        for port in (0, True, 65533, 1334, 8081, 8085, 21337):
+        for port in (0, True, 65533, 1334, 8081, 8085, 25337):
             with self.subTest(port=port), self.assertRaisesRegex(ValueError, "Torii ports"):
                 self.prepare(base_port=port)
         for origins in (OVH_ORIGINS[:3], OVH_ORIGINS[:2] * 2,

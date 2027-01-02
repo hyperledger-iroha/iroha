@@ -256,7 +256,7 @@ mod tests {
                 fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-        assert!(require_reconcilable_fresh_state_entries(&state).is_err());
+        assert!(require_reconcilable_fresh_state_entries(&state, false).is_err());
         finish_interrupted_layout(&state, &admitted, || {
             panic!("must not repair populated state")
         })
@@ -289,7 +289,7 @@ mod tests {
         fs::write(&partial, b"partial marker").unwrap();
         let published = state.join(".public-reset-generated-v1.json");
         finish_interrupted_layout(&state, &admitted, || {
-            require_reconcilable_fresh_state_entries(&state)?;
+            require_reconcilable_fresh_state_entries(&state, false)?;
             fs::rename(&partial, &published)?;
             Ok(())
         })

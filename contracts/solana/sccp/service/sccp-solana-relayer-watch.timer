@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for a relayer that stands still every ten minutes
+
+[Timer]
+OnCalendar=*:5/10
+RandomizedDelaySec=1min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

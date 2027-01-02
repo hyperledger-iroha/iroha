@@ -33,7 +33,12 @@ function capabilities() {
     committed_height: U64_MAX,
     light_client_profiles: [{ network: NETWORK, version: 1, profile_hash: HASH, activation_height: null, proposal_id: null, supported_until_ms: null }],
     chain_id: "test-chain", profiles: [{ network: NETWORK, supported_until_ms: null }],
-    profiles_policy_hash: HASH, limits: { recent_messages: 50, outbound_page: 256, controls_page: 64, rotations_page: 16 },
+    profiles_policy_hash: HASH,
+    outbound_transfer_limits: [
+      { network: NETWORK, max_amount: "1000000000000" },
+      { network: { network: "ton_testnet_kusd", profile: null }, max_amount: null },
+    ],
+    limits: { recent_messages: 50, outbound_page: 256, controls_page: 64, rotations_page: 16 },
     path_templates: ["/v1/sccp/capabilities", "/v1/sccp/registry", "/v1/sccp/messages/recent"],
   };
 }
@@ -95,9 +100,11 @@ test("browser exposes credential-free capabilities without native account reads"
   }).getSccpCapabilitiesV1());
 });
 
-test("browser reads the compiled profiles and their light-client activations", async () => {
+test("browser reads the six compiled profiles and their light-client activations", async () => {
   const fixture = capabilities();
-  const names = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_mainnet"];
+  const names = [
+    "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_testnet", "ethereum_sepolia",
+  ];
   fixture.profiles = names.map(network => ({ ...fixture.profiles[0], network: { network, profile: null } }));
   fixture.light_client_profiles = names.map(network => ({
     ...fixture.light_client_profiles[0], network: { network, profile: null },
@@ -143,11 +150,12 @@ for (const Client of [ToriiClient]) {
     assert.deepEqual(result[0].network, Object.assign(Object.create(null), NETWORK));
     assert.equal(result[0].revisions["1"].activation.activation, "paused");
   });
-  test(`${name} accepts a full registry and keeps the TON profiles distinct`, async () => {
+  test(`${name} accepts a full seven-route registry and keeps its profiles distinct`, async () => {
     const profiles = [
       ["ethereum_mainnet", "taira_eth_xor"], ["bsc_mainnet", "taira_bsc_xor"],
       ["ton_mainnet", "taira_ton_xor"], ["ton_testnet", "taira_ton_testnet_xor"],
-      ["ton_testnet_kusd", "taira_ton_testnet_kusd"], ["solana_mainnet", "taira_sol_xor"],
+      ["ton_testnet_kusd", "taira_ton_testnet_kusd"],
+      ["solana_testnet", "taira_solana_testnet_xor"], ["ethereum_sepolia", "taira_eth_sepolia_xor"],
     ];
     const rows = profiles.map(([network, route_id]) => {
       const [row] = registry();
@@ -156,21 +164,20 @@ for (const Client of [ToriiClient]) {
         row.revisions["1"].deployment = {
           family: "ton", deployment: { master_account: HASH, minter_code: code, wallet_code: code, bucket_code: code },
         };
-      } else if (network === "solana_mainnet") {
+      }
+      if (network === "solana_testnet") {
         row.revisions["1"].deployment = {
-          family: "solana", deployment: { program: HASH, route: HASH, program_hash: HASH },
+          family: "solana", deployment: { program: HASH, program_hash: HASH, bridge: HASH },
         };
       }
       return { ...row, network: { network, profile: null }, route_id };
     });
     const result = await client(async () => response(rows)).getSccpRegistryV1();
     assert.deepEqual(result.map((row) => row.route_id), profiles.map(([, route]) => route));
-    for (const [wrong, other] of [[3, 2], [4, 3]]) {
+    for (const [wrong, other] of [[3, 2], [4, 3], [5, 0], [6, 0]]) {
       const changed = rows.map((row, index) => (index === wrong ? { ...row, route_id: rows[other].route_id } : row));
       await assert.rejects(() => client(async () => response(changed)).getSccpRegistryV1());
     }
-    rows[5].revisions["1"].deployment = rows[0].revisions["1"].deployment;
-    await assert.rejects(() => client(async () => response(rows)).getSccpRegistryV1());
   });
   for (const direction of ["inbound", "outbound"]) {
     test(`${name} bounds and encodes ${direction} cursor pages and preserves integers`, async () => {
@@ -230,6 +237,12 @@ for (const Client of [ToriiClient]) {
       (value) => { value.parameters.enabled = 1; },
       (value) => { value.profiles[0].network = "ethereum-mainnet"; },
       (value) => { value.coalition_slashable_floor = "01.0"; },
+      (value) => { delete value.outbound_transfer_limits; },
+      (value) => { delete value.outbound_transfer_limits[1].max_amount; },
+      (value) => { value.outbound_transfer_limits[0].max_amount = "0"; },
+      (value) => { value.outbound_transfer_limits[0].max_amount = 1000; },
+      (value) => { value.outbound_transfer_limits[0].max_amount = (U128_MAX + 1n).toString(); },
+      (value) => { value.outbound_transfer_limits[1].network = NETWORK; },
     ]) {
       const fixture = structuredClone(capabilities()); mutate(fixture);
       await assert.rejects(() => client(async () => response(fixture)).getSccpCapabilitiesV1());

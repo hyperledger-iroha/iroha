@@ -20,7 +20,7 @@ pub fn at_boundary<E: std::fmt::Debug>(
     {
         return Ok(());
     }
-    let Some(pulse) = state.sumeragi_schedule.original_native_pulse() else {
+    let Some(pulse) = parliament_iface::original_pause_pulse(state) else {
         return Ok(());
     };
     let sequence = store::pause_panel::get(&state.world)
@@ -169,6 +169,7 @@ mod tests {
                 panel
             };
             assert!(block.sumeragi_schedule.original_native_pulse().is_none());
+            assert!(parliament_iface::original_pause_pulse(&block).is_none());
             at_boundary::<()>(&mut block).unwrap();
             assert_eq!(store::pause_panel::get(&block.world), &original);
         }

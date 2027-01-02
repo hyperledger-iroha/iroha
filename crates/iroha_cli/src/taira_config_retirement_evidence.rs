@@ -74,7 +74,7 @@ pub fn config_paths(plan: &json::Value, role: &str) -> Result<(String, String, S
     let release = text(deployment, "config_release")?;
     let filename = text(deployment, "config_filename")?;
     ensure!(
-        text(deployment, "config_root")? == "/srv/taira"
+        text(deployment, "config_root")? == "/data/taira-kusd/srv/taira"
             && release.len() == 40
             && release.bytes().all(|b| b.is_ascii_hexdigit())
             && matches!(filename, "config.toml" | "beacon.toml")
@@ -86,7 +86,7 @@ pub fn config_paths(plan: &json::Value, role: &str) -> Result<(String, String, S
     );
     // These are paths on the Linux validator host, even when evidence is verified on
     // Windows. Native PathBuf operations would change their canonical separators.
-    let parent = format!("/srv/taira/{role}/releases/{release}/config");
+    let parent = format!("/data/taira-kusd/srv/taira/{role}/releases/{release}/config");
     let path = format!("{parent}/{filename}");
     let next = format!("{parent}/.{filename}.{operation}.retirement-next");
     let original = format!("{parent}/.{filename}.{operation}.retirement-original");

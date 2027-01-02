@@ -44,6 +44,13 @@ use sha2::{Digest as _, Sha256, Sha512};
 const TON_BOC_MAGIC: [u8; 4] = [0xb5, 0xee, 0x9c, 0x72];
 const TON_BLOCK_CONSTRUCTOR: u32 = 0x11ef_55aa;
 const TON_BLOCK_INFO_CONSTRUCTOR: u32 = 0x9bc7_a987;
+/// `BlockInfo.flags` bit 0: `gen_software` follows the header fields.
+const TON_BLOCK_FLAG_GEN_SOFTWARE: u8 = 1;
+/// `BlockInfo.flags` bit 1, set since TON global version 19: the block is serialized in mode 23,
+/// so its state update is a `compact_merkle_update#04`. The bit adds no header field.
+const TON_BLOCK_FLAG_COMPACT_UPDATE: u8 = 2;
+/// First byte of a state update, native (`!merkle_update`) and compact alike.
+const TON_STATE_UPDATE_TAG: u8 = 4;
 const TON_BLOCK_EXTRA_CONSTRUCTOR: u32 = 0x4a33_f6fd;
 const TON_GLOBAL_VERSION_CONSTRUCTOR: u8 = 0xc4;
 const TON_SHARD_STATE_CONSTRUCTOR: u32 = 0x9023_afe2;
@@ -732,29 +739,22 @@ fn verify_block_signatures_with(
             .ok_or(invalid)?;
     }
     by_node.sort_unstable_by_key(|row| row.0);
-    let by_node: &[_] = &by_node;
-    let signer = |signature: &TonValidatorSignatureV1| {
-        by_node
-            .binary_search_by_key(&signature.node_id_short, |row| row.0)
-            .ok()
-            .map(|index| &validators[by_node[index].1])
-    };
-    // Who signs, and with what weight, is known before any signature is checked.
     let mut signed_weight = 0_u64;
     for signature in entries {
-        let validator = signer(signature).ok_or(invalid)?;
+        let index = by_node
+            .binary_search_by_key(&signature.node_id_short, |row| row.0)
+            .map_err(|_| invalid)?;
+        let validator = &validators[by_node[index].1];
         signed_weight = signed_weight.checked_add(validator.weight).ok_or(invalid)?;
+        let bytes = <&[u8; 64]>::try_from(signature.signature.as_slice()).map_err(|_| invalid)?;
+        iroha_crypto::verify_ed25519_signature_borrowed(
+            &validator.public_key,
+            bytes,
+            &transcript[..used],
+        )
+        .map_err(|_| invalid)?;
     }
     if u128::from(signed_weight) * 3 <= u128::from(total_weight) * 2 {
-        return Err(invalid);
-    }
-    let signature = |index: usize| {
-        let entry = &entries[index];
-        let bytes = <&[u8; 64]>::try_from(entry.signature.as_slice()).ok()?;
-        Some((&signer(entry)?.public_key, bytes))
-    };
-    let transcript = &transcript[..used];
-    if !iroha_crypto::verify_ed25519_signatures_borrowed(transcript, entries.len(), signature) {
         return Err(invalid);
     }
     Ok(())
@@ -1067,8 +1067,9 @@ fn parse_ton_boc_with(bytes: &[u8], memory: &Memory<'_>) -> Option<TonBoc> {
     parse_ton_boc_with_root_slots(bytes, memory, &mut [0; 1])
 }
 
-// Only discovery reads liteserver pages with multiple roots. The caller's fixed
-// scratch space bounds the root list before allocating any part of the graph.
+// Liteserver answers with multiple roots: account proofs (the shard block proof and the
+// shard-state proof) and discovery pages. The caller's fixed scratch space bounds the root
+// list before allocating any part of the graph.
 fn parse_ton_boc_with_root_slots(
     bytes: &[u8],
     memory: &Memory<'_>,
@@ -1430,6 +1431,49 @@ fn encode_ton_boc_in_order_with(
     Some(out)
 }
 
+/// The cell proving the new state in the compact state update of the block at `root`, if `root`
+/// (or the cell its Merkle-proof wrapper opens) is a block that says it carries one.
+fn ton_compact_update_proof_index(boc: &TonBoc, root: usize) -> Option<usize> {
+    let block = boc.cells.get(ton_virtual_root_index(boc, root)?)?;
+    let mut reader = TonBitReader::new(block)?;
+    if reader.read_u64(32)? != u64::from(TON_BLOCK_CONSTRUCTOR) {
+        return None;
+    }
+    let info = ton_parse_block_info(boc, reader.read_ref()?)?;
+    reader.read_ref()?; // value_flow
+    let update = boc.cells.get(reader.read_ref()?)?;
+    let proof = *update.refs.get(1)?;
+    (info.compact_state_update
+        && ton_cell_type(update)? == TonCellType::Ordinary
+        && ton_cell_type(boc.cells.get(proof)?)? == TonCellType::MerkleProof)
+        .then_some(proof)
+}
+
+/// The new state hash of a `compact_merkle_update#04` (TON global version 19): an ordinary cell
+/// with both state hashes and depths, a compressed path through the old state, and a Merkle proof
+/// of the new state. Cell hashing does not compare an ordinary cell's data with its references,
+/// so the proof is checked against the update here.
+fn ton_compact_update_new_state_hash(boc: &TonBoc, update: &TonBocCell) -> Option<H256> {
+    let mut reader = TonBitReader::new(update)?;
+    if reader.read_u64(8)? != u64::from(TON_STATE_UPDATE_TAG) {
+        return None;
+    }
+    reader.read_h256()?; // old state hash
+    let new_hash = reader.read_h256()?;
+    let old_depth = u16::try_from(reader.read_u64(16)?).ok()?;
+    let new_depth = u16::try_from(reader.read_u64(16)?).ok()?;
+    reader.read_ref()?; // compressed old state
+    let proof = boc.cells.get(reader.read_ref()?)?;
+    if !reader.exhausted() || old_depth > TON_MAX_CELL_DEPTH || new_depth > TON_MAX_CELL_DEPTH {
+        return None;
+    }
+    // Hashing already bound the proof cell to the state cell it opens.
+    (ton_cell_type(proof)? == TonCellType::MerkleProof
+        && proof.data.get(1..33)? == new_hash
+        && proof.data.get(33..35)? == new_depth.to_be_bytes())
+    .then_some(new_hash)
+}
+
 fn parse_canonical_single_root_boc(bytes: &[u8]) -> Option<(TonBoc, Vec<TonComputedCell>, usize)> {
     let (boc, computed, root) = parse_canonical_single_root_boc_with(bytes, &Memory::detached())?;
     Some((boc, computed.into_detached()?, root))
@@ -1454,12 +1498,27 @@ fn parse_canonical_single_root_boc_with(
         }
         TonCellType::PrunedBranch | TonCellType::MerkleUpdate => return None,
     }
+    // A proof envelope has one root wrapper at most. The state update of a block is typed block
+    // content: a native MerkleUpdate cell, or since TON global version 19 an ordinary cell whose
+    // second reference proves the new state. No other cell may hold a Merkle proof.
+    let state_proof = ton_compact_update_proof_index(&boc, root);
+    let mut state_proof_references = 0_usize;
     for (index, cell) in boc.cells.iter().enumerate() {
-        if index != root && ton_cell_type(cell)? == TonCellType::MerkleProof {
-            // A proof envelope has one root wrapper at most. Native block
-            // MerkleUpdate cells remain valid typed block content.
+        if index != root
+            && Some(index) != state_proof
+            && ton_cell_type(cell)? == TonCellType::MerkleProof
+        {
             return None;
         }
+        state_proof_references = state_proof_references.checked_add(
+            cell.refs
+                .iter()
+                .filter(|reference| Some(**reference) == state_proof)
+                .count(),
+        )?;
+    }
+    if state_proof_references > 1 {
+        return None;
     }
     // Validate descriptors, exotic payloads, and the 1,024-cell depth bound
     // iteratively before canonicalization, retaining the authenticated hashes for the
@@ -2016,6 +2075,8 @@ struct TonParsedBlockInfo {
     catchain_seqno: u32,
     min_ref_mc_seqno: u32,
     prev_key_block_seqno: u32,
+    /// The state update is a `compact_merkle_update#04` (TON global version 19).
+    compact_state_update: bool,
     previous: Option<TonBlockIdExtV1>,
     /// Both predecessors of a block after a merge (left child shard, right child shard).
     merged_previous: Option<(TonBlockIdExtV1, TonBlockIdExtV1)>,
@@ -2090,7 +2151,9 @@ fn ton_parse_block_info(boc: &TonBoc, cell_index: usize) -> Option<TonParsedBloc
     let key_block = reader.read_bit()?;
     let vert_seqno_incr = reader.read_bit()?;
     let flags = u8::try_from(reader.read_u64(8)?).ok()?;
-    if flags > 1 || (key_block && not_master) {
+    if flags & !(TON_BLOCK_FLAG_GEN_SOFTWARE | TON_BLOCK_FLAG_COMPACT_UPDATE) != 0
+        || (key_block && not_master)
+    {
         return None;
     }
     let seqno = u32::try_from(reader.read_u64(32)?).ok()?;
@@ -2109,7 +2172,7 @@ fn ton_parse_block_info(boc: &TonBoc, cell_index: usize) -> Option<TonParsedBloc
     let catchain_seqno = u32::try_from(reader.read_u64(32)?).ok()?;
     let min_ref_mc_seqno = u32::try_from(reader.read_u64(32)?).ok()?;
     let prev_key_block_seqno = u32::try_from(reader.read_u64(32)?).ok()?;
-    if flags & 1 != 0 {
+    if flags & TON_BLOCK_FLAG_GEN_SOFTWARE != 0 {
         if reader.read_u64(8)? != u64::from(TON_GLOBAL_VERSION_CONSTRUCTOR) {
             return None;
         }
@@ -2159,6 +2222,7 @@ fn ton_parse_block_info(boc: &TonBoc, cell_index: usize) -> Option<TonParsedBloc
         catchain_seqno,
         min_ref_mc_seqno,
         prev_key_block_seqno,
+        compact_state_update: flags & TON_BLOCK_FLAG_COMPACT_UPDATE != 0,
         previous,
         merged_previous,
         master_ref,
@@ -2195,15 +2259,20 @@ fn ton_parse_block(
     if !reader.exhausted() {
         return None;
     }
+    let info = ton_parse_block_info(boc, info_index)?;
     let state_update = boc.cells.get(state_update_index)?;
-    let new_state_hash = match ton_cell_type(state_update)? {
+    // The block's own flag names the format of its state update.
+    let new_state_hash = match (ton_cell_type(state_update)?, info.compact_state_update) {
         // Liteservers prune the update when the proof only opens the header or the account
         // blocks; the pruned cell still commits to it through the root hash.
-        TonCellType::PrunedBranch => None,
-        TonCellType::MerkleUpdate
+        (TonCellType::PrunedBranch, _) => None,
+        (TonCellType::Ordinary, true) => {
+            Some(ton_compact_update_new_state_hash(boc, state_update)?)
+        }
+        (TonCellType::MerkleUpdate, false)
             if state_update.data.len() == 69
                 && state_update.refs.len() == 2
-                && state_update.data.first().copied()? == 4 =>
+                && state_update.data.first().copied()? == TON_STATE_UPDATE_TAG =>
         {
             // Cell-hash evaluation already checked both embedded hashes/depths against
             // the referenced old/new state cells.
@@ -2214,7 +2283,7 @@ fn ton_parse_block(
     };
     Some(TonParsedBlock {
         global_id,
-        info: ton_parse_block_info(boc, info_index)?,
+        info,
         new_state_hash,
         extra_index,
     })
@@ -3105,6 +3174,10 @@ impl TonMcHeaderV1 {
 
 /// Read the generation time of the exact selected masterchain block from its rooted header.
 ///
+/// `header_proof` is a liteserver `getBlockHeader` proof of any mode. It is canonicalized
+/// first, so the raw liteserver bytes are accepted: liteservers serve indexed `BoC`s with a
+/// checksum, which the canonical opener refuses as an invalid `BoC`.
+///
 /// This authenticates the time against `block_id.root_hash`, not the network's choice of
 /// root. Callers must independently select the destination-chain observation; a valid
 /// header proof alone does not establish native TON finality.
@@ -3116,7 +3189,12 @@ pub fn ton_masterchain_generation_time_seconds(
     block_id: TonBlockIdExtV1,
     header_proof: &[u8],
 ) -> Result<u32, TonNativeSourceError> {
-    ton_open_masterchain_block(network, block_id, header_proof, None)
+    if header_proof.is_empty() || header_proof.len() > TON_MAX_BOC_BYTES {
+        return Err(TonNativeSourceError::ResourceLimit);
+    }
+    let header_proof =
+        ton_canonical_boc_v1(header_proof).ok_or(TonNativeSourceError::InvalidBoc)?;
+    ton_open_masterchain_block(network, block_id, &header_proof, None)
         .map(|(header, _)| header.generation_time_seconds())
 }
 
@@ -4985,6 +5063,178 @@ mod tests {
         });
         assert!(parse_single_root_boc(&nested).is_some());
         assert_eq!(ton_canonical_boc_single_root_hash_v1(&nested), None);
+    }
+
+    /// What a [`state_update_block`] puts in its state-update reference.
+    #[derive(Clone, Copy)]
+    enum StateUpdateCell {
+        /// Exotic `!merkle_update`, the form before TON global version 19.
+        Native,
+        /// `compact_merkle_update#04` with the given tag, the bits `flip` changes in one byte of
+        /// its data and its second reference.
+        Compact {
+            tag: u8,
+            flip: Option<(usize, u8)>,
+            proof: StateProofCell,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    enum StateProofCell {
+        /// A Merkle proof of the new state.
+        New,
+        /// A Merkle proof of another state.
+        Other,
+        /// The new state itself, without a proof.
+        Bare,
+    }
+
+    const COMPACT: StateUpdateCell = StateUpdateCell::Compact {
+        tag: 4,
+        flip: None,
+        proof: StateProofCell::New,
+    };
+
+    /// A canonical masterchain block with the given `BlockInfo.flags` and state update, and the
+    /// hash of its new state. `value_flow` puts a Merkle proof into the block's second reference:
+    /// the one of the state update (`Some(true)`) or another one (`Some(false)`).
+    fn state_update_block(
+        flags: u8,
+        update: StateUpdateCell,
+        value_flow: Option<bool>,
+    ) -> (Vec<u8>, H256) {
+        use crate::test_support::ton::{BitsV1, CellArenaV1};
+
+        let mut arena = CellArenaV1::new();
+        let mut leaf = |value: u128| {
+            let mut bits = BitsV1::new();
+            bits.uint(value, 8);
+            arena.cell(&bits, &[])
+        };
+        let (old, new, other, empty) = (leaf(0xa1), leaf(0xa2), leaf(0xa3), leaf(0));
+        let update = match update {
+            StateUpdateCell::Native => arena.merkle_update(old, new),
+            StateUpdateCell::Compact { tag, flip, proof } => {
+                let mut data = vec![tag];
+                data.extend_from_slice(&arena.hash(old));
+                data.extend_from_slice(&arena.hash(new));
+                data.extend_from_slice(&[0; 4]); // depths of the two states
+                if let Some((byte, mask)) = flip {
+                    data[byte] ^= mask;
+                }
+                let mut bits = BitsV1::new();
+                bits.bytes(&data);
+                let proof = match proof {
+                    StateProofCell::New => arena.merkle_proof(new),
+                    StateProofCell::Other => arena.merkle_proof(other),
+                    StateProofCell::Bare => new,
+                };
+                arena.cell(&bits, &[empty, proof])
+            }
+        };
+        let value_flow = match value_flow {
+            None => empty,
+            Some(true) => arena.merkle_proof(new),
+            Some(false) => arena.merkle_proof(other),
+        };
+        let mut previous = BitsV1::new();
+        previous.uint(1, 64).uint(7, 32).uint(0, 256).uint(0, 256);
+        let previous = arena.cell(&previous, &[]);
+        let mut info = BitsV1::new();
+        info.uint(u128::from(TON_BLOCK_INFO_CONSTRUCTOR), 32)
+            .uint(0, 32)
+            .uint(0, 8)
+            .uint(u128::from(flags), 8)
+            .uint(8, 32)
+            .uint(0, 32)
+            .shard_ident(-1)
+            .uint(1, 32)
+            .uint(1, 64)
+            .uint(2, 64)
+            .uint(0, 128);
+        if flags & TON_BLOCK_FLAG_GEN_SOFTWARE != 0 {
+            info.uint(u128::from(TON_GLOBAL_VERSION_CONSTRUCTOR), 8)
+                .uint(19, 32)
+                .uint(1_006, 64);
+        }
+        let info = arena.cell(&info, &[previous]);
+        let mut block = BitsV1::new();
+        block
+            .uint(u128::from(TON_BLOCK_CONSTRUCTOR), 32)
+            .int(i64::from(TON_MAINNET_GLOBAL_ID), 32);
+        let block = arena.cell(&block, &[info, value_flow, update, empty]);
+        (arena.boc(block), arena.hash(new))
+    }
+
+    fn opened_state_hash(block: &[u8]) -> Option<Option<H256>> {
+        let (boc, computed, root) = parse_canonical_single_root_boc(block)?;
+        Some(ton_parse_block(&boc, &computed, root)?.new_state_hash)
+    }
+
+    #[test]
+    fn blocks_open_the_state_update_their_own_flag_names() {
+        for (flags, update) in [
+            (0, StateUpdateCell::Native),
+            (1, StateUpdateCell::Native),
+            (2, COMPACT),
+            (3, COMPACT),
+        ] {
+            let (block, new_state) = state_update_block(flags, update, None);
+            assert_eq!(opened_state_hash(&block), Some(Some(new_state)), "{flags}");
+            assert_eq!(ton_header_key_block_v1(&block), Some((8, false, 0)));
+        }
+        for (flags, update) in [
+            (0, COMPACT),
+            (1, COMPACT),
+            (2, StateUpdateCell::Native),
+            (3, StateUpdateCell::Native),
+            (4, StateUpdateCell::Native),
+            (7, COMPACT),
+            (0x83, COMPACT),
+        ] {
+            let (block, _) = state_update_block(flags, update, None);
+            assert_eq!(opened_state_hash(&block), None, "{flags}");
+        }
+    }
+
+    #[test]
+    fn compact_state_updates_bind_their_proof_of_the_new_state() {
+        let compact = |tag, flip, proof| StateUpdateCell::Compact { tag, flip, proof };
+        // The old state's hash is carried, not opened.
+        let (block, new_state) =
+            state_update_block(3, compact(4, Some((1, 1)), StateProofCell::New), None);
+        assert_eq!(opened_state_hash(&block), Some(Some(new_state)));
+        for (name, update) in [
+            ("tag", compact(2, None, StateProofCell::New)),
+            ("new hash", compact(4, Some((33, 1)), StateProofCell::New)),
+            (
+                "new hash end",
+                compact(4, Some((64, 1)), StateProofCell::New),
+            ),
+            ("old depth", compact(4, Some((65, 8)), StateProofCell::New)),
+            ("new depth", compact(4, Some((68, 1)), StateProofCell::New)),
+            ("other state", compact(4, None, StateProofCell::Other)),
+            ("bare state", compact(4, None, StateProofCell::Bare)),
+        ] {
+            let (block, _) = state_update_block(3, update, None);
+            assert_eq!(opened_state_hash(&block), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_block_holds_no_merkle_proof_beside_its_compact_state_update() {
+        let (block, _) = state_update_block(3, COMPACT, None);
+        assert!(ton_canonical_boc_single_root_hash_v1(&block).is_some());
+        // The same proof referenced again, another proof, and a proof in a native block.
+        for (flags, update, shared) in [
+            (3, COMPACT, true),
+            (3, COMPACT, false),
+            (1, StateUpdateCell::Native, false),
+        ] {
+            let (block, _) = state_update_block(flags, update, Some(shared));
+            assert!(parse_single_root_boc(&block).is_some());
+            assert_eq!(ton_canonical_boc_single_root_hash_v1(&block), None);
+        }
     }
 
     #[test]

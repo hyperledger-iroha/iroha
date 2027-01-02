@@ -1,6 +1,7 @@
 //! Shared genesis policy, default generation, and authentic core staging.
 pub mod amx;
 mod defaults;
+pub mod outbound;
 pub mod profile;
 pub mod sccp;
 pub mod staging;

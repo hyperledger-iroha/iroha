@@ -36,19 +36,28 @@ pub struct RefundArgs {
     /// Original outbound message identity.
     #[arg(long)]
     message_id: String,
-    /// Destination transaction hash; TON uses lt:hash. Solana: the address of the void's record,
-    /// which `void` prints.
+    /// Destination transaction hash; TON uses lt:hash.
     #[arg(long)]
     tx_hash: Option<String>,
     /// Event position within the transaction (receipt log or TON external message).
     #[arg(long, default_value_t = 0)]
     event_index: u16,
-    /// EVM or Solana JSON-RPC endpoints, or TON liteserver list.
+    /// EVM JSON-RPC endpoint or TON liteserver list.
     #[arg(long, default_value = "")]
     rpc_url: String,
     /// Ethereum beacon API for the original active profile.
     #[arg(long)]
     beacon_url: Option<String>,
+    /// Solana: file of the relayer with the keys of validators that changed them just before they
+    /// were recorded. It is needed only if no certificate verifies without it.
+    #[arg(long, value_name = "FILE")]
+    solana_noted_keys: Option<std::path::PathBuf>,
+    /// Send nothing if the void lies in an epoch that Taira's light client does not store yet.
+    /// Otherwise a refund from TON or Ethereum first sends at most one advance of the light
+    /// client, in its own transaction, and says what it costs. An advance that an earlier run has
+    /// signed is still finished. Without --tx-hash nothing is proven and no advance is needed.
+    #[arg(long)]
+    pub(super) no_advance: bool,
     /// Original signed custody and exact-byte recovery policy.
     #[command(flatten)]
     flow: flows::FlowArgs,
@@ -59,7 +68,7 @@ pub struct RefundArgs {
 pub struct BurnArgs {
     /// Original authority and route snapshot.
     #[command(flatten)]
-    origin: origin::OriginArgs,
+    origin: origin::CurrentOriginArgs,
     /// Source destination network.
     #[arg(long)]
     network: String,
@@ -173,24 +182,35 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
                 message_index: args.event_index,
             }
         }
-        iroha::data_model::sccp::deployment::SccpDeploymentV1::Solana(deployment) => {
+        // The locator of the void's witness.
+        iroha::data_model::sccp::deployment::SccpDeploymentV1::Solana(_) => {
             SourceEventRefV1::Solana {
-                program: deployment.program,
-                route: deployment.route,
-                record: solana::parse_address(&tx_hash)?,
+                locator: solana::parse_key(&tx_hash)?,
             }
         }
     };
     let profiles = original.light_client_profiles(&client)?;
-    let builder = evidence_builder(
-        &context.sccp_config()?,
-        &client,
-        &profiles,
-        record.network,
-        &args.rpc_url,
-        args.beacon_url.as_deref(),
-    )?;
-    let (evidence, verified, trust) = prove(
+    let config = context.sccp_config()?;
+    let builder: Box<dyn SourceChainBuilder> = if record.network.is_solana() {
+        let notes = solana::read_noted_keys(args.solana_noted_keys.as_deref())?;
+        Box::new(
+            solana::builder(&config, &profiles, record.network, &args.rpc_url)?
+                .with_noted_keys(notes),
+        )
+    } else {
+        ensure!(
+            args.solana_noted_keys.is_none(),
+            "--solana-noted-keys is for a Solana network"
+        );
+        source_builder(
+            &config,
+            &profiles,
+            record.network,
+            &args.rpc_url,
+            args.beacon_url.as_deref(),
+        )?
+    };
+    let evidence = recipient_claim::prove_void(
         &profiles,
         &client,
         &original,
@@ -198,15 +218,17 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
         builder.as_ref(),
         &event,
     )?;
-    require_void_binding(&verified.event, &deployment, &id, record.nonce)?;
-    let retained = vec![
-        trust,
-        SccpEvidenceItemV1 {
-            label: "source.verified_void".to_owned(),
-            bytes: evidence.proof.as_bytes().to_vec(),
-        },
-    ];
-    for advance in evidence.backfills {
+    require_void_binding(&evidence.event, &deployment, &id, record.nonce)?;
+    let mut retained = evidence.trust;
+    retained.push(SccpEvidenceItemV1 {
+        label: "source.verified_void".to_owned(),
+        bytes: evidence.source.proof.as_bytes().to_vec(),
+    });
+    let (purpose, network) = (catch_up::Purpose::Refund, record.network);
+    if let Some(advance) = catch_up::before(purpose, network, evidence.advances, args.no_advance)? {
+        return catch_up::send(context, &original, &flow, purpose, advance, retained);
+    }
+    for advance in evidence.source.backfills {
         let outcome = flows::taira(
             context,
             &original,
@@ -235,7 +257,7 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
             SubmitSccpOutboundVoidV1 {
                 network: record.network,
                 revision: record.revision,
-                proof: evidence.proof,
+                proof: evidence.source.proof,
             }
             .into(),
         ],
@@ -278,6 +300,15 @@ fn finish_refund(
 }
 
 pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()> {
+    args.origin
+        .with_cut(context, |context, cut| burn_with_cut(context, args, cut))
+}
+
+fn burn_with_cut(
+    context: &mut impl RunContext,
+    args: &BurnArgs,
+    cut: &origin::OriginArgs,
+) -> Result<()> {
     #[derive(norito::derive::JsonSerialize)]
     struct BurnIntent {
         network: SccpNetworkV1,
@@ -287,6 +318,7 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
         owner: String,
     }
     let network = parse_network(&args.network)?;
+    ensure!(!network.is_solana(), solana::no_transactions(network));
     let recipient = args
         .recipient
         .as_deref()
@@ -302,8 +334,6 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
                 .as_deref()
                 .ok_or_else(|| eyre!("TON burns require --ton-wallet"))?,
         )?)
-    } else if network == SccpNetworkV1::SolanaMainnet {
-        solana::commands::owner(&args.key_file)?
     } else {
         hex::encode(evm::load_key(&args.key_file)?.address())
     };
@@ -321,24 +351,16 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
         flows::intent(&norito::json::to_vec(&identity)?),
     )?;
     let client = blocking(context)?;
-    let original = origin::authenticate_origin(context, &client, &args.origin)?;
-    if network == SccpNetworkV1::SolanaMainnet {
-        return solana::commands::Session::open(
-            context,
-            (&client, &original),
-            &flow,
-            args.revision,
-            &args.rpc_url,
-            &args.key_file,
-        )?
-        .burn(
-            context,
-            amount,
-            &recipient,
-            flows::evidence("verified.burn_intent", &identity)?,
-            || burn_guard::preflight(&client, &original, network, args.revision, &recipient),
-        );
-    }
+    let original = origin::authenticate_origin(context, &client, cut)?;
+    // Before a burn is signed, and before one that an earlier run has signed is sent.
+    let preflight = || {
+        args.origin.require_other_source(
+            original.height(),
+            original.cut_time_ms(),
+            wall_clock_ms(),
+        )?;
+        burn_guard::preflight(&client, &original, network, args.revision, &recipient)
+    };
     if network.is_ton() {
         let (iroha::data_model::sccp::deployment::SccpDeploymentV1::Ton(deployment), _) =
             route_deployment(&client, &original, network, Some(args.revision))?
@@ -366,13 +388,7 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
             destination.lite(),
             vec![flows::evidence("verified.burn_intent", &identity)?],
             |items| {
-                items.extend(burn_guard::preflight(
-                    &client,
-                    &original,
-                    network,
-                    args.revision,
-                    &recipient,
-                )?);
+                items.extend(preflight()?);
                 destination.prepare_burn(
                     &wallet,
                     deployment.wallet_code,
@@ -397,10 +413,7 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
                     },
                 )
             },
-            || {
-                burn_guard::preflight(&client, &original, network, args.revision, &recipient)
-                    .map(drop)
-            },
+            || preflight().map(drop),
         )?;
         return Ok(());
     }
@@ -420,12 +433,11 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
         &flow,
         Action::Burn,
         &destination,
-        || burn_guard::preflight(&client, &original, network, args.revision, &recipient).map(drop),
+        || preflight().map(drop),
     )? {
         return Ok(());
     }
-    let mut evidence =
-        burn_guard::preflight(&client, &original, network, args.revision, &recipient)?;
+    let mut evidence = preflight()?;
     evidence.push(flows::evidence("verified.burn_intent", &identity)?);
     let key = evm::load_key(&args.key_file)?;
     let call = destination.burn_call(
@@ -482,17 +494,6 @@ pub(super) fn void(context: &mut impl RunContext, args: &VoidArgs) -> Result<()>
         .outbound()
         .ok_or_else(|| eyre!("the message is not outbound"))?
         .record;
-    if record.network == SccpNetworkV1::SolanaMainnet {
-        return solana::commands::Session::open(
-            context,
-            (&client, &original),
-            &flow,
-            record.revision,
-            &args_transfer.rpc_url,
-            key_file,
-        )?
-        .void(context, record, id, &args_transfer.at, args.frozen);
-    }
     if record.network.is_ton() {
         let (destination, wallet) = ton_destination(
             &context.sccp_config()?,

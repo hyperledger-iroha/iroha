@@ -226,7 +226,7 @@ fn refusal<T: std::fmt::Debug>(result: io::Result<T>) -> String {
 }
 
 #[test]
-fn another_network_never_asks_for_a_directory() {
+fn migration_never_asks_for_another_network_directory() {
     let seat = Seat::new();
     let bls = seat.predecessor.clone();
     let mldsa = public(19, Algorithm::MlDsa);
@@ -241,6 +241,220 @@ fn another_network_never_asks_for_a_directory() {
         let chosen = successor(&node, || panic!("the working directory was read"));
         assert!(chosen.unwrap().is_none());
     }
+}
+
+#[test]
+fn original_or_nonvalidator_nodes_cannot_select_ordinary_custody() {
+    let key = public(16, Algorithm::MlDsa);
+    let authority = public(17, Algorithm::MlDsa);
+    assert!(
+        validate_local(&Enrollment {
+            network_id: original(),
+            genesis_authority: authority.clone(),
+            validator: key.clone(),
+            replicas: 3,
+            retain_public_stock: true,
+        })
+        .is_err()
+    );
+    for (network, validator) in [(original(), true), (foreign(), false)] {
+        let node = Node {
+            network,
+            chain: "seat",
+            authority: &authority,
+            key: &key,
+            validator,
+        };
+        assert!(
+            ordinary(&node, || panic!("unexpected custody access"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn taira_launcher_requires_the_enrolled_pq_opening_source_before_replay() -> io::Result<()> {
+    use crate::startup_preparation::attach_signed_pq_beacon;
+    use iroha_core::{
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::{State, World},
+    };
+    use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+    use iroha_model_base::peer::PeerId;
+
+    let fixture = NativeFinalityFixture::start_pq_beacon("taira-launch");
+    let threshold = NativeFinalityFixture::start_mldsa_npos("other-schedule");
+    let genesis = fixture.genesis();
+    let state = State::new_for_testing(
+        World::new(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    attach_signed_pq_beacon(threshold.genesis(), &state, None).unwrap();
+    assert!(attach_signed_pq_beacon(genesis, &state, None).is_err());
+    let inert = PqFinalityArchiveV1::deferred(|_, _| panic!("premature commissioning"));
+    assert!(attach_signed_pq_beacon(genesis, &state, Some(inert.as_ref())).is_err());
+    assert!(!state.pq_beacon_custody_attached());
+
+    let home = tempfile::tempdir()?;
+    let cwd = || Ok(home.path().to_path_buf());
+    let validator = &fixture.genesis_proof().committee[0].public_key;
+    let authority = genesis
+        .external_transactions()
+        .next()
+        .unwrap()
+        .bound_authority_witness()
+        .unwrap()
+        .view()
+        .single_public_key()
+        .unwrap();
+    let node = Node {
+        network: fixture.network_id(),
+        chain: fixture.chain_id(),
+        authority: &authority,
+        key: validator,
+        validator: true,
+    };
+    assert!(ordinary(&node, cwd)?.is_none());
+    crate::pq_launcher::enroll(
+        home.path(),
+        Enrollment {
+            network_id: node.network,
+            genesis_authority: authority.clone(),
+            validator: validator.clone(),
+            replicas: 3,
+            retain_public_stock: true,
+        },
+        false,
+    )?;
+    // Enrollment precedes the operator's exchange of public pins.
+    assert!(ordinary(&node, cwd).is_err());
+    let root = OwnerDirectory::open(home.path())?.open_private_child(ROOT)?;
+    let (_, execution): (PublicKey, PublicKey) =
+        decode(&root.open_child(EXPORT)?.read(ENROLLMENT, 8192)?)?;
+    let keys = vec![
+        execution,
+        public(85, Algorithm::MlDsa),
+        public(86, Algorithm::MlDsa),
+        public(87, Algorithm::MlDsa),
+    ];
+    // Publish the public roster in reverse file order. Authentication selects
+    // the native order; the local custody folder never leaves this seat.
+    use sha2::{Digest as _, Sha256};
+    let wire = genesis.encode_wire().unwrap();
+    let path = home.path().join("genesis.signed.nrt");
+    std::fs::write(&path, &wire)?;
+    let mut args = vec![
+        "pins".to_owned(),
+        "--genesis".into(),
+        path.to_str().unwrap().to_owned(),
+        "--genesis-sha256".into(),
+        hex::encode(Sha256::digest(&wire)),
+        "--network-id".into(),
+        node.network.to_string(),
+        "--chain".into(),
+        node.chain.to_owned(),
+    ];
+    let enrollment = |index: usize, key: &PublicKey| -> io::Result<String> {
+        let path = home.path().join(format!("seat-{index}.norito"));
+        let validator = fixture.genesis_proof().committee[index].public_key.clone();
+        std::fs::write(&path, encode(&(validator, key.clone()), 8192)?)?;
+        Ok(path.to_str().unwrap().to_owned())
+    };
+    for (index, key) in keys.iter().enumerate().rev() {
+        args.extend(["--enrollment".into(), enrollment(index, key)?]);
+    }
+    let install = |values: &[String]| {
+        pins::Request::try_parse_from(values)
+            .unwrap()
+            .install(home.path())
+    };
+    assert!(install(&args[..args.len() - 2]).is_err());
+    let mut wrong_hash = args.clone();
+    wrong_hash[4] = "ff".repeat(32);
+    assert!(install(&wrong_hash).is_err());
+    let mut wrong_chain = args.clone();
+    wrong_chain[8] = "untrimmed ".into();
+    assert!(install(&wrong_chain).is_err());
+    let mut repeated = args.clone();
+    repeated[10] = args[12].clone();
+    assert!(install(&repeated).is_err());
+    for invalid in [
+        &keys[2],
+        validator,
+        &authority,
+        &public(80, Algorithm::Ed25519),
+    ] {
+        enrollment(1, invalid)?;
+        assert!(install(&args).is_err());
+    }
+    enrollment(1, &keys[1])?;
+    enrollment(0, &public(76, Algorithm::MlDsa))?;
+    assert!(install(&args).is_err());
+    enrollment(0, &keys[0])?;
+    assert!(root.read_optional("pins.norito", PIN_LIMIT)?.is_none());
+    install(&args)?;
+    install(&args)?;
+    let pins: Pins = (wire, node.network, node.chain.to_owned(), keys);
+    let expected = encode(&pins, PIN_LIMIT)?;
+    assert_eq!(
+        root.read("pins.norito", PIN_LIMIT)?.as_slice(),
+        expected.as_slice()
+    );
+    enrollment(3, &public(77, Algorithm::MlDsa))?;
+    assert!(install(&args).is_err());
+    assert_eq!(
+        root.read("pins.norito", PIN_LIMIT)?.as_slice(),
+        expected.as_slice()
+    );
+    assert!(
+        ordinary(
+            &Node {
+                network: foreign(),
+                ..node
+            },
+            cwd
+        )
+        .is_err()
+    );
+    assert!(
+        ordinary(
+            &Node {
+                chain: "another",
+                ..node
+            },
+            cwd
+        )
+        .is_err()
+    );
+    assert!(
+        ordinary(
+            &Node {
+                key: &fixture.genesis_proof().committee[1].public_key,
+                ..node
+            },
+            cwd
+        )
+        .is_err()
+    );
+    let seat = ordinary(&node, cwd)?.expect("complete ordinary seat");
+    attach_signed_pq_beacon(genesis, &state, Some(seat.runtime.as_ref())).unwrap();
+    assert!(state.pq_beacon_custody_attached());
+    let source = RecoveredGenesisV1 {
+        network: node.network,
+        chain: node.chain.to_owned(),
+        proof: fixture.genesis_proof().clone(),
+    };
+    let identity = NodeIdentity {
+        node_id: PeerId::new(validator.clone()),
+        config_fingerprint: Hash::new(b"Taira launcher test"),
+    };
+    let publisher = seat.runtime.open(&source, &identity)?;
+    assert_eq!(publisher.next_height(), Some(2));
+    assert!(seat.runtime.game_session_retention().is_some());
+    Ok(())
 }
 
 #[test]
@@ -318,7 +532,7 @@ fn profiles_cannot_be_mixed_in_one_directory() -> io::Result<()> {
         (key, Some(seat.predecessor.clone()))
     );
     assert!(load_enrollment(&root, &custody)?.1);
-    assert!(super::super::super::enroll(seat.home.path(), local.clone()).is_err());
+    assert!(super::super::super::enroll(seat.home.path(), local.clone(), false).is_err());
     assert!(history(seat.home.path()).is_err());
     let staged = root.create_child("taira-history")?;
     assert_eq!(

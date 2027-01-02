@@ -760,7 +760,7 @@ def test_committee_renderer_rejects_stateinit_keys_from_another_committee() -> N
 def test_complete_fixture_replay_counts_and_rendered_ledger() -> None:
     counts = builder.fixture_coverage_counts()
     assert counts == {
-        "payload_directions": 6, "payload_rejections": 35,
+        "payload_directions": 6, "payload_rejections": 38,
         "tree_roots": 18, "tree_paths": 665, "tree_negatives": 6,
         "history_roots": 40, "history_paths": 820, "history_leaves": 40,
         "native_transfers": 3, "bls_verifications": 187,

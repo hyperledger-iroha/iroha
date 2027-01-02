@@ -57,6 +57,14 @@ theorem upgrade_keeps_sccp_operator {e pre a raw} {w w' : World State} (h : (upg
   have member : fixedNames.contains "sccp_test_network_operator" = true := by decide
   simp only [owned, member, Bool.true_or]
 
+/-- A migration neither installs, replaces nor removes the trigger registration list. -/
+theorem upgrade_keeps_trigger_registrars {e pre a raw} {w w' : World State}
+    (h : (upgrade e pre a raw).run w = .ok ((), w')) :
+    w'.fam.custom "trigger_registration_policy_v1" = w.fam.custom "trigger_registration_policy_v1" := by
+  apply upgrade_keeps_owned h
+  have member : fixedNames.contains "trigger_registration_policy_v1" = true := by decide
+  simp only [owned, member, Bool.true_or]
+
 /-- No live obligation is stranded by a replacement. -/
 theorem upgrade_idle {e pre a raw} {w w' : World State} (h : (upgrade e pre a raw).run w = .ok ((), w')) :
     live w.fam = false := by
@@ -131,12 +139,15 @@ isi "iroha.upgrade" where
     "crates/iroha_core/src/state.rs::pub(crate) fn is_consensus_owned_custom_parameter(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const PRIVATE_SWAP: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP: Recipe",
-    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_SOLANA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_TESTNETS: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SORAFS_RELIABILITY: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
-    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_SOLANA_CITIZEN_REFERENDA: Recipe",
-    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const TAIRA_PUBLIC: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_TESTNETS_CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_TESTNETS_PRIVATE_PAYMENTS: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_TESTNETS_PRIVATE_PAYMENTS_POLLS_TOKENS: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_TESTNETS_PRIVATE_PAYMENTS_MLDSA_POLLS_TOKENS: Recipe",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const SCCP_TOKEN_REGISTRATION: Addition",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
@@ -159,7 +170,8 @@ isi "iroha.upgrade" where
   characterization := [upgrade_ok]
   effects := [upgrade_within]
   authority := [upgrade_authority]
-  invariant := [upgrade_no_escalation, upgrade_keeps_owned, upgrade_keeps_sccp_operator, upgrade_idle]
+  invariant := [upgrade_no_escalation, upgrade_keeps_owned, upgrade_keeps_sccp_operator,
+    upgrade_keeps_trigger_registrars, upgrade_idle]
   property := [upgrade_parameter_counterexample, upgrade_blocked_counterexample]
 
 end Iroha.Isi.Runtime.Upgrade

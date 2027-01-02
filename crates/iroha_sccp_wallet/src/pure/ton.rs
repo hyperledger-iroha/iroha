@@ -483,7 +483,8 @@ pub struct MinterDeployValueV1 {
 /// block it deploys against) plus 25% and [`DEPLOY_INIT_HEADROOM`]. The minter computes the
 /// same floor with `GETSTORAGEFEE` from the live configuration. The value stays in the minter,
 /// so it starts above its floor; should storage prices rise later, the first finalize, void or
-/// control pays the remaining deficit (burns never do).
+/// control pays the remaining deficit (burns never do). A call that opens operations also pays
+/// their rent where the balance does not cover it.
 #[must_use]
 pub fn minter_deploy_value(bit_price_ps: u64, cell_price_ps: u64) -> MinterDeployValueV1 {
     let floor = ton_minter_floor(bit_price_ps, cell_price_ps);
@@ -922,6 +923,24 @@ pub enum TvmStackValueV1 {
     Integer(TvmIntV1),
     /// An ordinary cell, referenced by the stack node.
     Cell(Cell),
+    /// The part of a cell that a TVM slice covers, as get methods return an address.
+    Slice {
+        /// The whole cell.
+        cell: Cell,
+        /// Bits of the cell in the slice.
+        bits: core::ops::Range<usize>,
+        /// References of the cell in the slice.
+        refs: core::ops::Range<usize>,
+    },
+}
+
+/// The cell that a stack node references after the rest of the stack.
+fn referenced_cell(node: &Cell) -> Result<Cell, TonError> {
+    node.refs()
+        .get(1)
+        .and_then(|reference| reference.cell())
+        .cloned()
+        .ok_or(TonError::BadStack)
 }
 
 fn read_value(bits: &mut Bits<'_>) -> Result<TvmStackValueV1, TonError> {
@@ -948,17 +967,33 @@ fn read_value(bits: &mut Bits<'_>) -> Result<TvmStackValueV1, TonError> {
             out[17..].copy_from_slice(&low.to_be_bytes());
             TvmStackValueV1::Integer(TvmIntV1(out))
         }
-        0x03 => TvmStackValueV1::Cell(
-            bits.cell
-                .refs()
-                .get(1)
-                .and_then(|reference| reference.cell())
-                .ok_or(TonError::BadStack)?
-                .clone(),
-        ),
+        0x03 => TvmStackValueV1::Cell(referenced_cell(bits.cell)?),
+        0x04 => {
+            // `vm_stk_slice#04`: a cell, then the ends of its bits (10 each) and references (3 each).
+            let mut end =
+                |width| usize::try_from(bits.read(width)?).map_err(|_| TonError::BadStack);
+            let covered = end(10)?..end(10)?;
+            let refs = end(3)?..end(3)?;
+            let cell = referenced_cell(bits.cell)?;
+            if covered.start > covered.end
+                || covered.end > cell.bit_len()
+                || refs.start > refs.end
+                || refs.end > cell.refs().len()
+            {
+                return Err(TonError::BadStack);
+            }
+            TvmStackValueV1::Slice {
+                cell,
+                bits: covered,
+                refs,
+            }
+        }
         _ => return Err(TonError::BadStack),
     };
-    let refs = if matches!(value, TvmStackValueV1::Cell(_)) {
+    let refs = if matches!(
+        value,
+        TvmStackValueV1::Cell(_) | TvmStackValueV1::Slice { .. }
+    ) {
         2
     } else {
         1
@@ -969,7 +1004,7 @@ fn read_value(bits: &mut Bits<'_>) -> Result<TvmStackValueV1, TonError> {
     Ok(value)
 }
 
-/// Decode integer, null and cell get-method results in their return order.
+/// Decode integer, null, cell and slice get-method results in their return order.
 /// The advertised depth cannot exceed the original `BoC` byte count: every stack node
 /// consumes at least its tag byte. Each node and the final empty list are consumed exactly.
 ///
@@ -1010,14 +1045,14 @@ pub fn parse_stack(boc: &[u8]) -> Result<Vec<TvmStackValueV1>, TonError> {
 /// Integer-only get-method results, with `None` for null.
 ///
 /// # Errors
-/// Rejects malformed stacks and every cell or unsupported value.
+/// Rejects malformed stacks and every cell, slice or unsupported value.
 pub fn parse_int_stack(boc: &[u8]) -> Result<Vec<Option<TvmIntV1>>, TonError> {
     parse_stack(boc)?
         .into_iter()
         .map(|value| match value {
             TvmStackValueV1::Null => Ok(None),
             TvmStackValueV1::Integer(value) => Ok(Some(value)),
-            TvmStackValueV1::Cell(_) => Err(TonError::BadStack),
+            TvmStackValueV1::Cell(_) | TvmStackValueV1::Slice { .. } => Err(TonError::BadStack),
         })
         .collect()
 }
@@ -1107,15 +1142,15 @@ mod tests {
         assert_eq!(quote_with_margin(2_000_000_000), 2_200_000_000);
         assert_eq!(quote_with_margin(u128::MAX), u128::MAX);
         // At 0 per bit and 135 per cell (ConfigParam 18 on both TON networks in 2026-11) the
-        // maximum recovery book funds a 15.46 TON floor, plus 25% and initialization headroom.
+        // empty recovery book funds a 1.82 TON floor, plus 25% and initialization headroom.
         let current = minter_deploy_value(0, 135);
         assert_eq!(
             current,
             MinterDeployValueV1 {
-                floor: 15_460_993_653,
-                margin: 3_865_248_413,
+                floor: 1_818_940_430,
+                margin: 454_735_107,
                 headroom: DEPLOY_INIT_HEADROOM,
-                total: 15_460_993_653 + 3_865_248_413 + DEPLOY_INIT_HEADROOM,
+                total: 1_818_940_430 + 454_735_107 + DEPLOY_INIT_HEADROOM,
             }
         );
         assert_eq!(current.floor, ton_minter_floor(0, 135));
@@ -1123,7 +1158,7 @@ mod tests {
         // The value follows the prices it is given: the earlier 1 per bit and 500 per cell.
         assert_eq!(
             minter_deploy_value(1, 500).total,
-            95_277_832_032 + 23_819_458_008 + 100_000_000
+            13_906_713_868 + 3_476_678_467 + 100_000_000
         );
         assert_eq!(minter_deploy_value(0, 0).total, DEPLOY_INIT_HEADROOM);
         assert_eq!(

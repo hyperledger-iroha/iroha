@@ -16,9 +16,12 @@ use std::{
 };
 
 use iroha_core::{
-    IrohaNetwork, NetworkMessage, gossiper::TransactionGossiperHandle,
-    peers_gossiper::PeersGossiperHandle, retained_gossip::RetainedGossip,
-    streaming::StreamingHandle, sumeragi::pq_beacon::live,
+    IrohaNetwork, NetworkMessage,
+    gossiper::TransactionGossiperHandle,
+    peers_gossiper::PeersGossiperHandle,
+    retained_gossip::RetainedGossip,
+    streaming::StreamingHandle,
+    sumeragi::{finality::outbound::service as outbound, pq_beacon::live},
 };
 use iroha_futures::supervisor::ShutdownSignal;
 use iroha_model_base::peer::{Peer, PeerId};
@@ -39,6 +42,7 @@ pub struct NetworkRelay {
     pub(crate) state: Arc<iroha_core::state::State>,
     pub(crate) pq_beacon: Option<live::Sender>,
     pub(crate) xmss: Option<iroha_core::sumeragi::finality::xmss::Sender>,
+    pub(crate) sccp_shares: Option<outbound::Sender>,
     pub(crate) local_peer: PeerId,
     pub(crate) da_relay_period: Duration,
     pub(crate) tx_gossiper: TransactionGossiperHandle,
@@ -56,6 +60,7 @@ struct Shared {
     da_inbox: Option<mpsc::Sender<IncomingDa>>,
     pq_beacon: Option<live::Sender>,
     xmss: Option<iroha_core::sumeragi::finality::xmss::Sender>,
+    sccp_shares: Option<outbound::Sender>,
     managed_launch: bool,
     tx_gossiper: TransactionGossiperHandle,
     peers_gossiper: PeersGossiperHandle,
@@ -91,6 +96,7 @@ impl NetworkRelay {
             da_inbox,
             pq_beacon: self.pq_beacon,
             xmss: self.xmss,
+            sccp_shares: self.sccp_shares,
             managed_launch,
             tx_gossiper: self.tx_gossiper,
             peers_gossiper: self.peers_gossiper,
@@ -285,6 +291,20 @@ fn relay_beacon(
     }
 }
 
+fn relay_share(
+    inbox: &outbound::Sender,
+    origin: &PeerId,
+    bytes: Arc<Vec<u8>>,
+    retention: PeerMessageRetentionGuard,
+) {
+    // The worker answers and mutes the sender itself, so nobody may speak for another peer.
+    if origin == retention.authenticated_via()
+        && (1..=outbound::MAX_PACKET_BYTES).contains(&bytes.len())
+    {
+        let _ = inbox.push(origin, (bytes, retention));
+    }
+}
+
 impl Shared {
     fn handle(&self, message: PeerMessage<NetworkMessage>) {
         let (peer, authenticated_via, payload, size_bytes, retention) = message.into_parts();
@@ -344,6 +364,11 @@ impl Shared {
                     relay_beacon(inbox, peer.id(), bytes, retention);
                 }
             }
+            SccpShare(bytes) => {
+                if let Some(inbox) = &self.sccp_shares {
+                    relay_share(inbox, peer.id(), bytes, retention);
+                }
+            }
             TransactionGossiper(data) => {
                 if !self.emergency_fast {
                     self.tx_gossiper.gossip(
@@ -364,7 +389,8 @@ impl Shared {
                 iroha_core::time::handle_message(&(peer), TimePong(pong), &self.network);
             }
             // The consensus driver's own route carries Sumeragi frames.
-            Sumeragi(_) | ToriiProxyRequest(_) | ToriiProxyResponse(_) | Health | Connect(_) => {} // Dedicated subscribers (Torii, health) handle these.
+            // Dedicated subscribers (Torii, health) handle these.
+            Sumeragi(_) | ToriiProxyRequest(_) | ToriiProxyResponse(_) | Health | Connect(_) => {}
         }
     }
 

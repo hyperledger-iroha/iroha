@@ -24,6 +24,15 @@ const MAX_CODEC_OUTPUT_BYTES_V1: usize = iroha_genesis::SIGNED_GENESIS_MAX_BYTES
 const MAX_CODEC_JSON_BODY_BYTES_V1: usize = MAX_CODEC_OUTPUT_BYTES_V1 - 1;
 const CODEC_DECODE_LIMITS_V1: norito::DecodeLimits =
     iroha_genesis::signed_genesis_decode_limits_v1();
+// The counts of literal JSON entries are independent of the bytes inside
+// one embedded instruction. Preserve the lexical limits before allocating.
+const CODEC_JSON_LIMITS_V1: norito::DecodeLimits = norito::DecodeLimits::new(
+    1_048_576,
+    CODEC_DECODE_LIMITS_V1.max_field_bytes(),
+    4_194_304,
+    CODEC_DECODE_LIMITS_V1.max_total_allocated_bytes(),
+    CODEC_DECODE_LIMITS_V1.max_nesting_depth(),
+);
 /// Generate map with types and converter trait object
 fn generate_map() -> ConverterMap {
     fn insert_converter<T>(map: &mut ConverterMap)
@@ -183,7 +192,7 @@ where
             input.as_bytes(),
             norito::json::JsonPreflightLimits::from_decode_limits(
                 MAX_CODEC_INPUT_BYTES_V1,
-                CODEC_DECODE_LIMITS_V1,
+                CODEC_JSON_LIMITS_V1,
             ),
         )?;
         let object: T = norito::with_decode_limits_scope(CODEC_DECODE_LIMITS_V1, || {
@@ -616,6 +625,21 @@ mod tests {
         if matches!(map.get("domain"), Some(norito::json::Value::Null)) {
             map.remove("domain");
         }
+    }
+    #[test]
+    fn codec_distinguishes_a_binary_program_from_json_entries() {
+        let bytes = vec![0xA5_u8; iroha_genesis::GENESIS_IVM_BYTECODE_MAX_BYTES_V1];
+        let wire = norito::encode_canonical(&bytes).unwrap();
+        norito::with_decode_limits_scope(super::CODEC_DECODE_LIMITS_V1, || {
+            assert_eq!(norito::decode_canonical::<Vec<u8>>(&wire).unwrap(), bytes);
+        });
+        let count = super::CODEC_JSON_LIMITS_V1.max_sequence_elements();
+        let too_many = format!("[{}0]", "0,".repeat(count));
+        let limits = norito::json::JsonPreflightLimits::from_decode_limits(
+            super::MAX_CODEC_INPUT_BYTES_V1,
+            super::CODEC_JSON_LIMITS_V1,
+        );
+        assert!(norito::json::preflight_slice(too_many.as_bytes(), limits).is_err());
     }
     #[test]
     fn bounded_codec_reader_accepts_exact_limit() {

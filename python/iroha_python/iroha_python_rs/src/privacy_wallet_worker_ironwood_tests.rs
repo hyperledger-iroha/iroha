@@ -784,7 +784,10 @@ mod ironwood {
             verify_checkpoint_page(chain.network_id(), checkpoint, &proofs, 64, 16 << 20).unwrap();
         let fetch = |rows: Vec<StateKeyV1>| {
             let keys: Vec<_> = rows.into_iter().map(|row| (row.table, row.key)).collect();
-            chain.state().keyed_state_rows(&tip, &keys, budget).unwrap()
+            let state = chain.state();
+            state
+                .keyed_state_rows(state.view(), &tip, &keys, budget)
+                .unwrap()
         };
         let pool = PrivacyPoolIdV1::new(POOL);
         let first = fetch(ironwood_pool_rows(pool).unwrap());
@@ -901,7 +904,12 @@ mod ironwood {
         let fetch = |keys: &[(String, Vec<u8>)]| {
             let proof = chain
                 .state()
-                .keyed_state_rows(&chain.committed(height), keys, &budget)
+                .keyed_state_rows(
+                    chain.state().view(),
+                    &chain.committed(height),
+                    keys,
+                    &budget,
+                )
                 .unwrap();
             norito::encode_canonical(&*proof).unwrap()
         };

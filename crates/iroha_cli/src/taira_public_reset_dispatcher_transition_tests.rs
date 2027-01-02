@@ -670,11 +670,12 @@ fn dispatcher_transition_accepts_the_restored_release_of_a_running_predecessor()
     let state = |inode| ValidatorStateIdentityV1 { device: 7, inode };
     let signed = ValidatorAdmittedReleaseV1 {
         commit: "4".repeat(40),
-        release_root: "/srv/taira/taira-validator-1/releases/4".into(),
+        release_root: "/data/taira-kusd/srv/taira/taira-validator-1/releases/4".into(),
         argv: vec!["--sora".into()],
         artifacts: vec![OccupiedArtifactV1 {
             role: "iroha3d".into(),
-            path: "/srv/taira/taira-validator-1/releases/4/bin/iroha3d_taira".into(),
+            path: "/data/taira-kusd/srv/taira/taira-validator-1/releases/4/bin/iroha3d_taira"
+                .into(),
             sha256: "a".repeat(64),
             size: 9,
             mode: 0o555,
@@ -739,12 +740,14 @@ fn dispatcher_transition_derives_guards_without_changing_existing_trust_or_roles
         let old = HostGuardV1 {
             schema: HOST_GUARD_SCHEMA_V1.into(),
             host_slug: (*slug).into(),
-            service_root: format!("/srv/taira/{directory}"),
-            state_root: format!("/var/lib/taira/{directory}"),
+            service_root: format!("/data/taira-kusd/srv/taira/{directory}"),
+            state_root: format!("/data/taira-kusd/var/lib/taira/{directory}"),
             trusted_key_sha256: f.plan.trusted_public_key.sha256.clone(),
             dispatcher_path: FIXED_DISPATCHER.into(),
             dispatcher_sha256: f.plan.predecessor.dispatcher.sha256.clone(),
-            upload_parent: format!("/srv/taira/{directory}/.public-reset-upload-v1"),
+            upload_parent: format!(
+                "/data/taira-kusd/srv/taira/{directory}/.public-reset-upload-v1"
+            ),
         };
         let raw = json::to_vec(&old).unwrap();
         f.plan.predecessor.guards[i].sha256 = sha256_hex(&raw);
@@ -1316,7 +1319,7 @@ fn dispatcher_transition_prepare_reuses_current_typed_split_source_bindings() {
     );
     let mut validators = Vec::new();
     for slug in &SLUGS[..4] {
-        let service = format!("/srv/taira/{slug}");
+        let service = format!("/data/taira-kusd/srv/taira/{slug}");
         let release = format!("{service}/releases/{config_commit}");
         let daemon = format!("{RUNTIME}/release-{daemon_commit}-update-one/bin/iroha3d_taira");
         let mut artifacts = Vec::new();
@@ -1342,7 +1345,10 @@ fn dispatcher_transition_prepare_reuses_current_typed_split_source_bindings() {
             ),
             (
                 "validator_unit",
-                format!("/etc/systemd/system/iroha3d-{slug}.service"),
+                format!(
+                    "/etc/systemd/system/{}.service",
+                    slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+                ),
                 0o644,
                 daemon_commit.clone(),
             ),

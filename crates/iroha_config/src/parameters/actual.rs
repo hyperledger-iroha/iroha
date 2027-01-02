@@ -90,7 +90,7 @@ pub use sccp::{
     SCCP_MAX_SECRET_HEADER_NAME_BYTES, SCCP_RESERVED_SECRET_HEADER_NAMES, SccpEndpointError,
     SccpKeeper, SccpLightClientKeeper, SccpLightClientKeeperEndpoints, SccpNode, SccpSecretHeader,
     SccpTonLiteserver, compiled_http_endpoints, compiled_ton_liteservers, derived_keeper_key_dir,
-    parse_sccp_http_endpoint, parse_sccp_secret_header_name,
+    is_loopback_host, parse_sccp_http_endpoint, parse_sccp_secret_header_name,
 };
 pub use sorafs_reputation::{
     SorafsReputationFinalizedArchiveRetentionAuthority, SorafsReputationRuntime,
@@ -6599,6 +6599,10 @@ mod sumeragi_core_config_tests {
             Some(PathBuf::from("/data/peer1-sumeragi-installation.log"))
         );
         assert_eq!(
+            Sumeragi::default_sccp_outbound_dir(Path::new("/data/peer1")),
+            Some(PathBuf::from("/data/peer1-sccp-outbound"))
+        );
+        assert_eq!(
             Sumeragi::default_records_dir(Path::new("storage/peer0/")),
             Some(PathBuf::from("storage/peer0-sumeragi-records"))
         );
@@ -6649,6 +6653,9 @@ pub struct Sumeragi {
     pub xmss_issuer_dir: Option<PathBuf>,
     /// Resolved path of the key installation log (§7.4); outside `records_dir`.
     pub installation_log: PathBuf,
+    /// Resolved folder of the outbound SCCP key, signing record and certificates
+    /// (`specs/sccp.md` §3.8); outside the Kura store and `records_dir`.
+    pub sccp_outbound_dir: PathBuf,
     /// Retired consensus keys: restored like the others, never used to sign (§7.4 Keys).
     pub retired_keys: Vec<PublicKey>,
 }
@@ -6666,6 +6673,8 @@ impl_default!(Sumeragi => {
                 .expect("the default Kura store directory has a final component"),
             installation_log: Sumeragi::default_installation_log(&store_dir)
                 .expect("the default Kura store directory has a final component"),
+            sccp_outbound_dir: Sumeragi::default_sccp_outbound_dir(&store_dir)
+                .expect("the default Kura store directory has a final component"),
             retired_keys: Vec::new(),
         }
 });
@@ -6682,6 +6691,12 @@ impl Sumeragi {
     #[must_use]
     pub fn default_installation_log(store_dir: &std::path::Path) -> Option<PathBuf> {
         Self::store_sibling(store_dir, defaults::sumeragi::INSTALLATION_LOG_SUFFIX)
+    }
+    /// Default folder of outbound SCCP certificates for a Kura store directory: its sibling
+    /// `<store dir name>-sccp-outbound`. `None` when `store_dir` has no final component.
+    #[must_use]
+    pub fn default_sccp_outbound_dir(store_dir: &std::path::Path) -> Option<PathBuf> {
+        Self::store_sibling(store_dir, defaults::sumeragi::SCCP_OUTBOUND_DIR_SUFFIX)
     }
     fn store_sibling(store_dir: &std::path::Path, suffix: &str) -> Option<PathBuf> {
         let name = store_dir.file_name()?;

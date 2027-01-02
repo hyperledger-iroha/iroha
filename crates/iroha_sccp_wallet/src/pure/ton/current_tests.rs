@@ -262,6 +262,83 @@ fn control_ops_preserve_complete_cause_and_checkpoint_source() {
     }
 }
 
+/// The reply of a deployed bridge wallet to `get_wallet_data`, as TON's own code serialized it.
+#[test]
+fn wallet_data_reply_keeps_its_two_addresses() {
+    let hex: String = include_str!("get_wallet_data_reply.hex")
+        .split_whitespace()
+        .collect();
+    let boc = hex::decode(hex).unwrap();
+    let values = parse_stack(&boc).unwrap();
+    let [
+        TvmStackValueV1::Integer(balance),
+        owner,
+        minter,
+        TvmStackValueV1::Cell(_),
+    ] = values.as_slice()
+    else {
+        panic!("balance, owner, minter and wallet code: {values:?}");
+    };
+    assert_eq!(balance.to_u64(), Some(12_500_000_000));
+    for address in [owner, minter] {
+        let TvmStackValueV1::Slice { cell, bits, refs } = address else {
+            panic!("an address is a slice: {address:?}");
+        };
+        assert_eq!(bits.len(), 267);
+        assert!(bits.end <= cell.bit_len());
+        assert!(refs.is_empty());
+    }
+    assert_ne!(owner, minter);
+    assert_eq!(parse_int_stack(&boc), Err(TonError::BadStack));
+}
+
+#[test]
+fn a_slice_stays_inside_its_cell() {
+    let empty = CellBuilder::new().build();
+    let mut value = CellBuilder::new();
+    value.store_uint(0xabcd, 16).unwrap();
+    value.store_ref(empty.clone()).unwrap();
+    let value = value.build();
+    let slice = |bits: (u128, u128), refs: (u128, u128), with_cell: bool| {
+        let mut root = CellBuilder::new();
+        root.store_uint(1, 24)
+            .unwrap()
+            .store_uint(4, 8)
+            .unwrap()
+            .store_uint(bits.0, 10)
+            .unwrap()
+            .store_uint(bits.1, 10)
+            .unwrap()
+            .store_uint(refs.0, 3)
+            .unwrap()
+            .store_uint(refs.1, 3)
+            .unwrap()
+            .store_ref(empty.clone())
+            .unwrap();
+        if with_cell {
+            root.store_ref(value.clone()).unwrap();
+        }
+        parse_stack(&root.build().to_boc().unwrap())
+    };
+    assert_eq!(
+        slice((4, 16), (0, 1), true),
+        Ok(vec![TvmStackValueV1::Slice {
+            cell: value.clone(),
+            bits: 4..16,
+            refs: 0..1,
+        }])
+    );
+    for (bits, refs, with_cell) in [
+        ((5, 4), (0, 0), true),
+        ((0, 17), (0, 0), true),
+        ((0, 0), (1, 0), true),
+        ((0, 0), (0, 2), true),
+        ((0, 0), (0, 0), false),
+    ] {
+        assert_eq!(slice(bits, refs, with_cell), Err(TonError::BadStack));
+    }
+}
+
 #[test]
 fn typed_stack_preserves_cell_and_integer_order_and_rejects_noncanonical_nodes() {
     let keys = key_chunks(&Fixture::new().keys).unwrap();

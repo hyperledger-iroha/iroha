@@ -159,6 +159,24 @@ impl LanePayloadRead {
         }
     }
 
+    /// Pin archive bytes that were read again for a carrier which an earlier walk of this
+    /// process authenticated. They pass the same complete write-root checks as the first read.
+    pub(crate) fn from_carrier(
+        bytes: ChargedBuffer<u8>,
+        budget: AllocationBudget,
+        verified: &crate::sumeragi::runtime_availability::history::LaneCarrier,
+    ) -> Self {
+        let (network, height, carrier, ordinary_root) = verified.inputs();
+        Self {
+            bytes,
+            budget,
+            network,
+            height,
+            carrier,
+            ordinary_root,
+        }
+    }
+
     fn authenticate_range(&self) -> Result<(Range<usize>, Range<usize>), LanePayloadError> {
         let projection = decode_projection(&self.bytes, &self.budget)?;
         if projection.carrier_height != self.height || projection.carrier_hash != self.carrier {

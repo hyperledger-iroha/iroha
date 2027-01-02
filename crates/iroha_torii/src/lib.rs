@@ -80,7 +80,6 @@ mod resource_names_state;
 mod response_memory_custody;
 /// SCCP v1 public read API.
 mod sccp;
-pub use sccp::solana::{SolanaAttestor, committee_state as solana_committee_state};
 mod sns_lease;
 mod staking_preparation;
 #[cfg(all(feature = "app_api", feature = "bench"))]
@@ -918,27 +917,48 @@ where
         config.write_timeout,
         permit,
     ));
+    #[cfg(feature = "app_api")]
+    let poll_expired = Arc::new(tokio::sync::Notify::new());
+    #[cfg(feature = "app_api")]
+    let poll_socket = PollSocket(Arc::clone(&poll_expired));
     let service = hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
         request
             .extensions_mut()
             .insert(axum::extract::ConnectInfo(remote));
         request.extensions_mut().insert(peer.clone());
+        #[cfg(feature = "app_api")]
+        request.extensions_mut().insert(poll_socket.clone());
         // Axum's Router accepts Incoming directly and boxes the body once.
         router.clone().oneshot(request)
     });
     let mut http = hyper::server::conn::http1::Builder::new();
+    // Keep the response byte owner through socket backpressure, even on
+    // transports that would otherwise copy a body into a flat write buffer.
+    #[cfg(feature = "app_api")]
+    http.writev(true);
     http.timer(ToriiTokioTimer::default())
         .header_read_timeout(config.header_read_timeout)
         .max_headers(config.max_headers.get())
         .max_buf_size(max_header_bytes);
     let connection = http.serve_connection(io, service).with_upgrades();
     tokio::pin!(connection);
+    // The absolute deadline applies even during graceful drain, and even
+    // if a slow reader keeps making enough progress to reset write_timeout.
+    #[cfg(feature = "app_api")]
+    let expired = poll_expired.notified();
+    #[cfg(not(feature = "app_api"))]
+    let expired = std::future::pending::<()>();
     tokio::select! {
-        result = connection.as_mut() => result,
-        () = shutdown_signal.receive() => {
-            connection.as_mut().graceful_shutdown();
-            connection.await
-        }
+        () = expired => Ok(()),
+        result = async {
+            tokio::select! {
+                result = connection.as_mut() => result,
+                () = shutdown_signal.receive() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            }
+        } => result,
     }
 }
 /// One accepted socket owner for both transports. Admission is already held while
@@ -2747,10 +2767,18 @@ struct AppState {
     /// Immutable app-local ordinary-query geometry and configuration identity.
     ordinary_query_policy: OrdinaryQueryServerPolicy,
     transaction_ingress_compute_inflight: Arc<tokio::sync::Semaphore>,
+    /// A full poll projection can be large. Never borrow a ballot submission permit for reads.
+    #[cfg(feature = "app_api")]
+    application_poll_read_inflight: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "app_api")]
+    application_poll_page_inflight: Arc<tokio::sync::Semaphore>,
     /// Permits of the anonymous-ballot ingress alone; ordinary transactions never take one.
     anonymous_ballot_ingress_inflight: Arc<tokio::sync::Semaphore>,
     /// The one global submission rate of the anonymous-ballot ingress.
     anonymous_ballot_rate_limiter: limits::RateLimiter,
+    /// Disjoint shares when both services are installed, inside the global ceilings.
+    #[cfg(feature = "app_api")]
+    ballot_ingress_shares: BallotIngressShares,
     /// Largest anonymous-ballot submission body in bytes.
     anonymous_ballot_max_body_bytes: usize,
     #[cfg(feature = "app_api")]
@@ -2992,7 +3020,6 @@ struct AppState {
     vpn_receipts: Arc<DashMap<AccountId, Vec<vpn::VpnReceiptRecord>>>,
     vpn_state_lock: Arc<std::sync::Mutex<vpn::VpnRuntimeState>>,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
-    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
     #[cfg(feature = "connect")]
     torii_proxy_pending: PendingToriiProxyRequests,
     #[cfg(feature = "connect")]
@@ -5177,9 +5204,10 @@ fn is_anonymous_ballot_submission_route(request: &axum::http::Request<Body>) -> 
 }
 
 fn is_anonymous_ballot_submission_metadata(route: &MatchedRouteMetadata) -> bool {
-    let id = route.stable_route_id();
-    id == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()
-        || id == route_catalog::runtime_governance::GOV_APPLICATION_POLL_SUBMIT.stable_route_id()
+    route.stable_route_id()
+        == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()
+        || route.stable_route_id()
+            == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_POLL_SUBMIT.stable_route_id()
 }
 
 fn is_public_sorafs_gateway_metadata(route: &MatchedRouteMetadata) -> bool {
@@ -13596,16 +13624,13 @@ async fn handler_internal_torii_proxy_request(
             "internal Torii proxy requests require an authenticated operator-signature identity",
         );
     };
-    if matches!(
-        &request.request,
-        ToriiProxyRequestKindV1::HostedHttp(_) | ToriiProxyRequestKindV1::SolanaShare(_)
-    ) {
-        // Tenants and the endpoints of Solana decide how long these run. They have their own lanes
-        // on the peer transport and must not occupy this bridge's memory reservation.
+    if matches!(&request.request, ToriiProxyRequestKindV1::HostedHttp(_)) {
+        // Tenants decide how long these run. They have their own lane on the peer transport and
+        // must not occupy this bridge's memory reservation.
         return torii_proxy_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_proxy_request",
-            "hosted HTTP and Solana share requests use the peer transport",
+            "hosted HTTP requests use the peer transport",
         );
     }
     let immediate_sender_peer_id = Some(PeerId::new(authenticated_operator.0));
@@ -16271,8 +16296,7 @@ fn should_execute_incoming_torii_proxy_request_locally(
         ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::SignedQueryFanout { .. }
         | ToriiProxyRequestKindV1::Read(_)
-        | ToriiProxyRequestKindV1::ReadFanout(_)
-        | ToriiProxyRequestKindV1::SolanaShare(_) => true,
+        | ToriiProxyRequestKindV1::ReadFanout(_) => true,
         ToriiProxyRequestKindV1::SubmitTransaction { .. }
         | ToriiProxyRequestKindV1::SignedQuery { .. }
         | ToriiProxyRequestKindV1::HostedHttp(_) => {
@@ -20275,7 +20299,6 @@ fn torii_proxy_request_kind_name(request: &ToriiProxyRequestKindV1) -> &'static 
         ToriiProxyRequestKindV1::Read(_) => "read",
         ToriiProxyRequestKindV1::ReadFanout(_) => "read_fanout",
         ToriiProxyRequestKindV1::HostedHttp(_) => "hosted_http",
-        ToriiProxyRequestKindV1::SolanaShare(_) => "solana_share",
     }
 }
 #[cfg(feature = "connect")]
@@ -20294,8 +20317,7 @@ fn torii_proxy_attempt_timeout(request: &ToriiProxyRequestKindV1) -> Duration {
         | ToriiProxyRequestKindV1::SignedQuery { .. }
         | ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::Read(_)
-        | ToriiProxyRequestKindV1::HostedHttp(_)
-        | ToriiProxyRequestKindV1::SolanaShare(_) => DEFAULT_ROUTE_TIMEOUT,
+        | ToriiProxyRequestKindV1::HostedHttp(_) => DEFAULT_ROUTE_TIMEOUT,
         ToriiProxyRequestKindV1::SignedQueryFanout { .. }
         | ToriiProxyRequestKindV1::ReadFanout(_) => DEFAULT_ROUTE_TIMEOUT + Duration::from_secs(5),
     }
@@ -23136,20 +23158,6 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         let (status, code, message) = IncomingProxyRefusal::UntrustedIngress.answer();
         return torii_proxy_error_response(status, code, message);
     }
-    // A share comes from this node's own key, so the request is never forwarded.
-    if let ToriiProxyRequestKindV1::SolanaShare(asked) = &proxy_request.request {
-        let Some(peer) = immediate_sender_peer_id
-            .as_ref()
-            .filter(|peer| torii_proxy_authenticated_peer_is_trusted(app.as_ref(), peer))
-        else {
-            return torii_proxy_error_response(
-                StatusCode::FORBIDDEN,
-                "torii_proxy_peer_not_trusted",
-                "a Solana share is only for a registered peer",
-            );
-        };
-        return sccp::solana::answer_peer(app, peer, *asked).await;
-    }
     // Fanout request variants carry the potentially large signed-query byte
     // vector. Dispatch them by ownership before the legacy proxy context clone
     // below so ingress never duplicates that vector merely to select a route.
@@ -23371,9 +23379,6 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         ToriiProxyRequestKindV1::SignedQueryRouteScan { .. }
         | ToriiProxyRequestKindV1::SignedQueryFanout { .. } => {
             unreachable!("signed fanout variants dispatch before proxy context cloning")
-        }
-        ToriiProxyRequestKindV1::SolanaShare(_) => {
-            unreachable!("a Solana share is answered before routing")
         }
         #[cfg(feature = "app_api")]
         ToriiProxyRequestKindV1::Read(read_request) => {
@@ -30740,42 +30745,88 @@ fn anonymous_family_projection_response(bytes: Vec<u8>) -> Response {
     response
 }
 
-/// Return a complete, height-bound poll. There is no lookup by voter or nullifier.
+// A capability installed by the HTTP/1 server, never a request header.
+// Dropping the last byte owner cancels this response's timer, so reusing a
+// keep-alive connection cannot inherit an earlier poll's deadline.
+#[cfg(feature = "app_api")]
+#[derive(Clone)]
+struct PollSocket(Arc<tokio::sync::Notify>);
+
+#[cfg(feature = "app_api")]
+impl PollSocket {
+    fn arm(&self, until: tokio::time::Instant) -> tokio::sync::oneshot::Sender<()> {
+        let expired = Arc::clone(&self.0);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled => {},
+                () = tokio::time::sleep_until(until) => expired.notify_one(),
+            }
+        });
+        cancel
+    }
+}
+
+// The permit follows the bytes even if the response outlives its handler.
+#[cfg(feature = "app_api")]
+struct PollResponse {
+    data: Vec<u8>,
+    _deadline: tokio::sync::oneshot::Sender<()>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+#[cfg(feature = "app_api")]
+impl AsRef<[u8]> for PollResponse {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Return a compact, height-bound poll. There is no lookup by voter or nullifier.
 #[cfg(feature = "app_api")]
 async fn handler_gov_application_poll_read(
     State(app): State<SharedAppState>,
+    axum::Extension(socket): axum::Extension<PollSocket>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(session): AxPath<String>,
 ) -> Result<Response, Error> {
-    application_poll_evidence(app, headers, remote, session, None).await
+    read_poll(app, headers, remote, socket, session, None).await
 }
 
 #[cfg(feature = "app_api")]
-async fn handler_gov_application_poll_page(
+async fn handler_gov_application_poll_page_read(
     State(app): State<SharedAppState>,
+    axum::Extension(socket): axum::Extension<PollSocket>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath((session, page)): AxPath<(String, u8)>,
 ) -> Result<Response, Error> {
-    application_poll_evidence(app, headers, remote, session, Some(page)).await
+    read_poll(app, headers, remote, socket, session, Some(page)).await
 }
 
 #[cfg(feature = "app_api")]
-async fn application_poll_evidence(
+async fn read_poll(
     app: SharedAppState,
     headers: axum::http::HeaderMap,
     remote: std::net::SocketAddr,
+    socket: PollSocket,
     session: String,
     page: Option<u8>,
 ) -> Result<Response, Error> {
+    use iroha_core::governance::application_poll::{self, ReadError};
     use iroha_core::state::StateReadOnly as _;
-    let endpoint = if page.is_some() {
-        "v1/gov/anonymous-ballots/polls/{session}/pages/{page}"
-    } else {
-        "v1/gov/anonymous-ballots/polls/{session}"
-    };
-    check_access(&app, &headers, Some(remote.ip()), endpoint).await?;
+    check_access(
+        &app,
+        &headers,
+        Some(remote.ip()),
+        if page.is_some() {
+            "v1/gov/anonymous-ballots/polls/{session}/pages/{page}"
+        } else {
+            "v1/gov/anonymous-ballots/polls/{session}"
+        },
+    )
+    .await?;
     let mut id = [0; 32];
     if session.len() != 64
         || session.bytes().any(|b| b.is_ascii_uppercase())
@@ -30790,35 +30841,65 @@ async fn application_poll_evidence(
             "application poll state unavailable".into(),
         ))
     };
-    let permit = Arc::clone(&app.anonymous_ballot_ingress_inflight)
+    let (pool, seconds) = if page.is_some() {
+        (Arc::clone(&app.application_poll_page_inflight), 60)
+    } else {
+        (Arc::clone(&app.application_poll_read_inflight), 20)
+    };
+    let permit = pool
         .try_acquire_owned()
         .map_err(|_| Error::ProofRateLimited {
             endpoint: "gov/anonymous-ballots/polls",
             retry_after_secs: 1,
         })?;
+    let deadline = socket.arm(tokio::time::Instant::now() + Duration::from_secs(seconds));
+    // A panic in this public read is an answer to its caller, never a node shutdown.
     let worker = panic_recovery::spawn_blocking_recoverable(move || {
-        let _permit = permit;
         let view = app.state.query_view();
         let now = view
             .authenticated_query_ledger_time_ms()
             .ok_or_else(unavailable)?;
-        let height = view.height() as u64;
-        let value = if let Some(page) = page {
-            let history = view
-                .canonical_history()
-                .with_frame_pool(app.endpoint_execution.budget());
-            iroha_core::governance::application_poll::project_page(
-                view.world(),
-                &history,
-                id,
-                height,
-                page,
-            )
+        let value = if let Some(number) = page {
+            match application_poll::page(&view, id, usize::from(number)) {
+                Ok(value) => value,
+                Err(ReadError::History(at)) => {
+                    let mut response = utils::respond_with_status_and_format(
+                        axum::http::StatusCode::GONE,
+                        &ErrorEnvelope::new(
+                            "application_poll_history_unavailable",
+                            format!("Authenticated history unavailable at block {at}"),
+                        ),
+                        ResponseFormat::Json,
+                    );
+                    response.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    );
+                    return Ok(response);
+                }
+                Err(ReadError::Missing) => {
+                    return Ok((
+                        axum::http::StatusCode::NOT_FOUND,
+                        [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    )
+                        .into_response());
+                }
+                Err(ReadError::State) => return Err(unavailable()),
+            }
         } else {
-            iroha_core::governance::application_poll::project(view.world(), id, now, height)
-        }
-        .map_err(|_| unavailable())?;
-        let mut response = JsonBody(value).into_response();
+            application_poll::project(view.world(), id, now, view.height() as u64)
+                .map_err(|_| unavailable())?
+        };
+        let data = norito::json::to_vec(&value).map_err(|_| unavailable())?;
+        let mut response = Response::new(Body::from(Bytes::from_owner(PollResponse {
+            data,
+            _deadline: deadline,
+            _permit: permit,
+        })));
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -30876,6 +30957,56 @@ const ANONYMOUS_BALLOT_INGRESS_ENDPOINT: &str = "gov/anonymous-ballots";
 /// The one key of the global anonymous-ballot submission rate: no caller attribute keys it.
 #[cfg(feature = "app_api")]
 const ANONYMOUS_BALLOT_INGRESS_RATE_KEY: &str = "anonymous-ballot-ingress";
+
+/// Fixed class buckets. No per-caller, per-poll or per-scope keys.
+#[cfg(feature = "app_api")]
+struct BallotIngressShare {
+    inflight: Arc<tokio::sync::Semaphore>,
+    rate: limits::RateLimiter,
+}
+
+#[cfg(feature = "app_api")]
+struct BallotIngressShares {
+    parliament: BallotIngressShare,
+    applications: BallotIngressShare,
+}
+
+#[cfg(feature = "app_api")]
+impl BallotIngressShares {
+    fn new(config: iroha_config::parameters::actual::AnonymousBallotIngress) -> Self {
+        let jobs = config.max_concurrent_compute_jobs.get();
+        let rate = config.submissions_per_sec.get();
+        let burst = config.submission_burst.get();
+        let share = |jobs: usize, rate: u32, burst: u32| BallotIngressShare {
+            // A one-unit global budget is entirely Parliament's on mixed roots.
+            // A zero rate must disable the class, never become unlimited.
+            inflight: Arc::new(tokio::sync::Semaphore::new(if rate == 0 || burst == 0 {
+                0
+            } else {
+                jobs
+            })),
+            rate: limits::RateLimiter::new(Some(rate.max(1)), Some(burst.max(1))),
+        };
+        Self {
+            parliament: share(jobs.div_ceil(2), rate.div_ceil(2), burst.div_ceil(2)),
+            applications: share(jobs / 2, rate / 2, burst / 2),
+        }
+    }
+
+    async fn acquire(&self, application: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let share = if application {
+            &self.applications
+        } else {
+            &self.parliament
+        };
+        let permit = share.inflight.clone().try_acquire_owned().ok()?;
+        share
+            .rate
+            .allow(ANONYMOUS_BALLOT_INGRESS_RATE_KEY)
+            .await
+            .then_some(permit)
+    }
+}
 
 /// The stable public code of a ballot the admission checks or the proof rejected. Only these
 /// codes leave the node: the queue's reason text is never echoed to a submitter.
@@ -30953,27 +31084,47 @@ async fn handler_gov_anonymous_ballot_submit(
     State(app): State<SharedAppState>,
     request: axum::http::Request<Body>,
 ) -> Result<Response, Error> {
-    submit_ballot(app, request, false).await
+    submit_anonymous_ballot(app, request, false).await
 }
 
+/// Application poll POST. The scope is checked before the queue can start a proof.
 #[cfg(feature = "app_api")]
-async fn handler_gov_application_poll_submit(
+async fn handler_gov_application_ballot_submit(
     State(app): State<SharedAppState>,
     request: axum::http::Request<Body>,
 ) -> Result<Response, Error> {
-    submit_ballot(app, request, true).await
+    submit_anonymous_ballot(app, request, true).await
 }
 
 #[cfg(feature = "app_api")]
-async fn submit_ballot(
+async fn submit_anonymous_ballot(
     app: SharedAppState,
     request: axum::http::Request<Body>,
     application: bool,
 ) -> Result<Response, Error> {
+    use queue::BallotAdmission;
     let format = early_rejection_response_format(request.headers());
     let throttled = || Error::ProofRateLimited {
         endpoint: ANONYMOUS_BALLOT_INGRESS_ENDPOINT,
         retry_after_secs: 1,
+    };
+    let mode = BallotAdmission::for_ingress(&app.state.world);
+    let class_permit = match (mode, application) {
+        (BallotAdmission::Mixed, _) => Some(
+            app.ballot_ingress_shares
+                .acquire(application)
+                .await
+                .ok_or_else(throttled)?,
+        ),
+        (BallotAdmission::Parliament, false) | (BallotAdmission::Applications, true) => None,
+        _ => {
+            return Ok(anonymous_ballot_refusal(
+                format,
+                StatusCode::NOT_FOUND,
+                "anonymous_ballot_not_admitted",
+                "the requested ballot service is not installed",
+            ));
+        }
     };
     if !app
         .anonymous_ballot_rate_limiter
@@ -31043,6 +31194,8 @@ async fn submit_ballot(
         permit,
         "anonymous_ballot_admission_worker_failed",
         move || {
+            // Cancellation of the HTTP future cannot free a running worker's class slot.
+            let _class_permit = class_permit;
             use iroha_data_model::governance::anonymous_ballot::{
                 AnonymousBallotCodecErrorV1, CanonicalAnonymousBallotEnvelopeV1,
             };
@@ -31054,30 +31207,27 @@ async fn submit_ballot(
                     }
                     Err(_) => return Ok(AnonymousBallotIngressOutcome::Malformed),
                 };
-            if application {
-                let decoded = match envelope.envelope() {
-                    Ok(value) => value,
-                    Err(AnonymousBallotCodecErrorV1::DecodeUnavailable(_)) => {
-                        return Ok(AnonymousBallotIngressOutcome::Unavailable);
-                    }
-                    Err(_) => return Ok(AnonymousBallotIngressOutcome::Malformed),
-                };
-                if !iroha_core::governance::application_poll::is_threshold_ballot(
-                    worker_app.state.query_view().world(),
-                    &decoded.ballot.scope,
-                ) {
-                    return Ok(AnonymousBallotIngressOutcome::Malformed);
-                }
-            }
+            let Ok(decoded) = envelope.envelope() else {
+                return Ok(AnonymousBallotIngressOutcome::Unavailable);
+            };
+            let scope = decoded.ballot.scope;
+            drop(decoded);
             let accepted = routing::accept_transaction_for_ingress(
                 &worker_app.state,
                 TransactionEntrypoint::AnonymousBallot(envelope),
                 &worker_app.telemetry,
             )?;
+            let view = worker_app.state.view();
+            if BallotAdmission::of(view.world()) != mode {
+                return Ok(AnonymousBallotIngressOutcome::Unavailable);
+            }
+            if BallotAdmission::is_application_scope(view.world(), &scope) != application {
+                return Ok(AnonymousBallotIngressOutcome::Malformed);
+            }
             Ok(
                 match worker_app
                     .queue
-                    .push(accepted, worker_app.state.view())
+                    .push(accepted, view)
                     .map_err(|failure| failure.err)
                 {
                     Ok(()) | Err(queue::Error::InBlockchain | queue::Error::IsInQueue) => {
@@ -37719,7 +37869,6 @@ pub struct Torii {
     account_onboarding: Option<AccountOnboardingSigner>,
     vpn_relay_trust: Option<Arc<VpnRelayTrust>>,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
-    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
 }
 /// Optional runtime-owned Torii dependencies that are not present in all embeddings.
 ///
@@ -37744,7 +37893,6 @@ pub struct ToriiRuntimeDeps {
         Arc<dyn privacy_issuance_api::BootleLanternIssuanceRuntimeProviderRegistryV1>,
     >,
     soracloud_runtime: Option<SharedSoracloudRuntime>,
-    solana_attestor: Option<Arc<sccp::solana::SolanaAttestor>>,
     sorafs_node: Option<sorafs_node::NodeHandle>,
     sorafs_provider_attestation_inventory: Option<Arc<dyn sorafs_node::MusubiProviderAttestationInventoryReaderV1>>,
     #[cfg(feature = "app_api")]
@@ -37874,7 +38022,6 @@ impl ToriiRuntimeDeps {
             private_settlement_phase_signer: None,
             bootle_lantern_issuance_provider_registry: None,
             soracloud_runtime: None,
-            solana_attestor: None,
             sorafs_node: None,
             sorafs_provider_attestation_inventory: None,
             #[cfg(feature = "app_api")]
@@ -38012,12 +38159,6 @@ impl ToriiRuntimeDeps {
     #[must_use]
     pub fn with_soracloud_runtime(mut self, runtime: SharedSoracloudRuntime) -> Self {
         self.soracloud_runtime = Some(runtime);
-        self
-    }
-    /// Attach the node's Solana attestor. Torii connects it to the other validators.
-    #[must_use]
-    pub fn with_solana_attestor(mut self, attestor: Arc<sccp::solana::SolanaAttestor>) -> Self {
-        self.solana_attestor = Some(attestor);
         self
     }
     /// Attach a prebuilt embedded `SoraFS` node handle.
@@ -40134,7 +40275,6 @@ impl Torii {
             LIGHT_CLIENT_CHECKPOINTS => public_get(sccp::handler_light_client_checkpoints);
             REGISTRY => public_get(sccp::handler_registry);
             TOKEN => public_get(sccp::handler_token);
-            SOLANA_ATTESTATIONS => limited_public_post(sccp::solana::handler_attestations, sccp::solana::MAX_REQUEST_BYTES);
             FORGERY_HOLD => public_get(sccp::handler_forgery_hold);
             FAST_PAUSE => public_get(sccp::handler_fast_pause);
             EVIDENCE_ANCHOR => public_get(sccp::handler_evidence_anchor);
@@ -41296,9 +41436,9 @@ impl Torii {
                 GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(gov::anonymous_drafts::transition, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT => canonical_account_post(gov::anonymous_drafts::credential, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_BALLOT_SUBMIT => limited_unauthenticated_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);
+                GOV_ANONYMOUS_BALLOT_POLL_SUBMIT => limited_unauthenticated_post(handler_gov_application_ballot_submit, anonymous_ballot_body_limit);
                 GOV_ANONYMOUS_BALLOT_POLL_READ => public_get(handler_gov_application_poll_read);
-                GOV_APPLICATION_POLL_PAGE => public_get(handler_gov_application_poll_page);
-                GOV_APPLICATION_POLL_SUBMIT => limited_unauthenticated_post(handler_gov_application_poll_submit, anonymous_ballot_body_limit);
+                GOV_ANONYMOUS_BALLOT_POLL_PAGE_READ => public_get(handler_gov_application_poll_page_read);
                 GOV_ANONYMOUS_BALLOT_BOARD_READ => public_get(handler_gov_anonymous_ballot_board_read);
                 GOV_ANONYMOUS_BALLOT_ATTEMPT_READ => public_get(handler_gov_anonymous_parliament_attempt_read);
                 VALIDATION_FEE_CURRENT_POLICY_PROOF => canonical_account_post(validation_fee_api::handler_current_policy_proof, app_state, runtime_governance_body_limit);
@@ -41620,7 +41760,6 @@ impl Torii {
             PIPELINE_STATUS_CACHE_TTL,
         ));
         let soracloud_runtime = runtime_deps.soracloud_runtime.clone();
-        let solana_attestor = runtime_deps.solana_attestor.clone();
         let shared_sorafs_node = runtime_deps.sorafs_node.clone();
         #[cfg(feature = "app_api")]
         let shared_sorafs_stream_token_signer_client =
@@ -43234,7 +43373,6 @@ ingress,
             account_onboarding,
             vpn_relay_trust,
             soracloud_runtime,
-            solana_attestor,
         };
 
         torii.validate_startup_configuration()?;
@@ -44086,8 +44224,14 @@ ingress,
             app_api_routed_read_body_read_timeout: self.app_api_routed_read_body_read_timeout,
             ordinary_query_policy,
             transaction_ingress_compute_inflight,
+            #[cfg(feature = "app_api")]
+            application_poll_read_inflight: Arc::new(tokio::sync::Semaphore::new(16)),
+            #[cfg(feature = "app_api")]
+            application_poll_page_inflight: Arc::new(tokio::sync::Semaphore::new(4)),
             anonymous_ballot_ingress_inflight,
             anonymous_ballot_rate_limiter,
+            #[cfg(feature = "app_api")]
+            ballot_ingress_shares: BallotIngressShares::new(self.anonymous_ballot_ingress),
             anonymous_ballot_max_body_bytes,
             #[cfg(feature = "app_api")]
             verified_source_compile_inflight,
@@ -44333,7 +44477,6 @@ ingress,
             vpn_receipts: Arc::new(DashMap::new()),
             vpn_state_lock: Arc::new(std::sync::Mutex::new(vpn::VpnRuntimeState::default())),
             soracloud_runtime: self.soracloud_runtime.clone(),
-            solana_attestor: self.solana_attestor.clone(),
             #[cfg(feature = "connect")]
             torii_proxy_pending: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             #[cfg(feature = "connect")]
@@ -44403,8 +44546,6 @@ ingress,
                 )
             });
         }
-        #[cfg(feature = "connect")]
-        sccp::solana::connect(&app_state);
         let router = self.compose_api_router(&(app_state), cors_layer)?;
         if let Some(spooler) = app_state.da_spooler.as_ref() {
             spooler

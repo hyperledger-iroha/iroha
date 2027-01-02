@@ -100,10 +100,24 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
+        // A route revision and a registration can name a Solana bridge.
+        name: "iroha_data_model::sccp::deployment::SccpDeploymentV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::sccp::deployment::SccpDeploymentV1,
+        >,
+    },
+    ChangedSincePin {
         // The shared proposal enum also describes the anonymous economic mandate.
         name: "iroha_data_model::governance::types::ProposalKind",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::governance::types::ProposalKind,
+        >,
+    },
+    ChangedSincePin {
+        // Outbound limits add a Parliament action to the governed proposal payload.
+        name: "iroha_data_model::sccp::governance::SccpGovernanceActionV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::sccp::governance::SccpGovernanceActionV1,
         >,
     },
     ChangedSincePin {
@@ -476,6 +490,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
             structure.contains_key::<iroha_data_model::governance::types::ProposalKind>(),
             (namespace, position) == ("world.governance_proposals", "value"),
             "only governance proposal values store the proposal kind"
+        );
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::sccp::governance::SccpGovernanceActionV1>(),
+            (namespace, position) == ("world.governance_proposals", "value"),
+            "only governance proposals store an SCCP governance action"
         );
         let changes = changed_types(&structure);
         if changes.is_empty() {

@@ -75,7 +75,7 @@ fn canonical_profile_is_the_recommended_taira_profile() {
         .faucet
         .as_ref()
         .expect("canonical faucet is enabled");
-    assert_eq!(faucet.amount, Quantity::from(25_000_u32));
+    assert_eq!(faucet.amount, Quantity::from(2_500_u32));
     assert!(
         faucet.lookback_blocks > 0 && faucet.claims_per_extra_bit > 0 && faucet.max_extra_bits > 0
     );
@@ -558,6 +558,153 @@ fn every_keyless_account_is_new() {
 }
 
 #[test]
+fn a_founding_selection_covers_exactly_what_the_network_needs() {
+    use iroha_core::runtime::catalog;
+    for (operator, testnets, referenda, expected) in [
+        (false, false, false, None),
+        (
+            true,
+            false,
+            false,
+            Some(catalog::sccp_genesis_parameter_v1()),
+        ),
+        (
+            false,
+            false,
+            true,
+            Some(catalog::citizen_referenda_genesis_parameter_v1()),
+        ),
+        (
+            true,
+            false,
+            true,
+            Some(catalog::sccp_citizen_referenda_genesis_parameter_v1()),
+        ),
+        (
+            true,
+            true,
+            false,
+            Some(catalog::sccp_testnets_genesis_parameter_v1()),
+        ),
+        (
+            true,
+            true,
+            true,
+            Some(catalog::sccp_testnets_citizen_referenda_genesis_parameter_v1()),
+        ),
+    ] {
+        assert_eq!(
+            founding_selection(
+                operator,
+                FoundingNeeds {
+                    testnets,
+                    referenda,
+                    ..FoundingNeeds::default()
+                }
+            )
+            .unwrap(),
+            expected.transpose().unwrap(),
+            "operator {operator}, testnets {testnets}, referenda {referenda}"
+        );
+    }
+    for (referenda, payments) in [(false, false), (true, false), (false, true)] {
+        let needs = FoundingNeeds {
+            testnets: true,
+            referenda,
+            payments,
+            ..FoundingNeeds::default()
+        };
+        let error = founding_selection(false, needs).unwrap_err();
+        assert!(error.to_string().contains("--sccp-operator-public-key"));
+    }
+    assert_eq!(
+        founding_selection(
+            true,
+            FoundingNeeds {
+                testnets: true,
+                payments: true,
+                ..FoundingNeeds::default()
+            }
+        )
+        .unwrap(),
+        Some(catalog::sccp_testnets_private_payments_genesis_parameter_v1().unwrap())
+    );
+    // Exactly one option set may request the poll-bearing foundation. The token registration has
+    // its own recipe and comes only with the polls, and the strict polls come only with it.
+    for (polls, tokens, expected) in [
+        (
+            ApplicationPolls::Standard,
+            false,
+            Some(catalog::sccp_testnets_private_payments_polls_genesis_parameter_v1().unwrap()),
+        ),
+        (
+            ApplicationPolls::Standard,
+            true,
+            Some(
+                catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+                    .unwrap(),
+            ),
+        ),
+        (ApplicationPolls::MlDsa65, false, None),
+        (
+            ApplicationPolls::MlDsa65,
+            true,
+            Some(
+                catalog::sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1()
+                    .unwrap(),
+            ),
+        ),
+    ] {
+        for mask in 0..16 {
+            let select = |polls| {
+                founding_selection(
+                    mask & 1 != 0,
+                    FoundingNeeds {
+                        testnets: mask & 2 != 0,
+                        referenda: mask & 4 != 0,
+                        payments: mask & 8 != 0,
+                        polls,
+                        tokens,
+                    },
+                )
+            };
+            let selected = select(Some(polls));
+            match &expected {
+                Some(expected) if mask == 0b1011 => {
+                    assert_eq!(selected.unwrap().as_ref(), Some(expected));
+                }
+                _ => assert!(selected.is_err(), "poll combination {mask} for {polls:?}"),
+            }
+            if tokens {
+                let error = select(None).unwrap_err().to_string();
+                assert!(error.contains("needs --application-polls"), "{error}");
+            }
+        }
+    }
+    for (operator, testnets, referenda) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let needs = FoundingNeeds {
+            testnets,
+            referenda,
+            payments: true,
+            ..FoundingNeeds::default()
+        };
+        let error = founding_selection(operator, needs).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("--private-payments needs --sccp-testnets"),
+            "operator {operator}, testnets {testnets}, referenda {referenda}: {error}"
+        );
+    }
+}
+
+#[test]
 fn a_second_founding_recipe_is_found_whichever_it_is() {
     use iroha_core::runtime::catalog;
     let recipes = [
@@ -566,16 +713,16 @@ fn a_second_founding_recipe_is_found_whichever_it_is() {
         catalog::sccp_genesis_parameter_v1().unwrap(),
         catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
         catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
-        catalog::sccp_solana_genesis_parameter_v1().unwrap(),
-        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap(),
         catalog::npos_election_genesis_parameter_v1().unwrap(),
-        catalog::taira_genesis_parameter_v1().unwrap(),
+        catalog::sccp_testnets_genesis_parameter_v1().unwrap(),
+        catalog::sccp_testnets_citizen_referenda_genesis_parameter_v1().unwrap(),
+        catalog::sccp_testnets_private_payments_genesis_parameter_v1().unwrap(),
+        catalog::sccp_testnets_private_payments_polls_genesis_parameter_v1().unwrap(),
+        catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1().unwrap(),
+        catalog::sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1().unwrap(),
         catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
+        catalog::commission_only_genesis_parameter().unwrap(),
         catalog::local_time_ironwood_genesis_v1().unwrap().0,
-        CustomParameter::new(
-            "runtime_unknown_foundation_v7".parse().unwrap(),
-            iroha_primitives::json::Json::new("unknown selection"),
-        ),
     ];
     for selected in &recipes {
         assert_eq!(
@@ -589,6 +736,16 @@ fn a_second_founding_recipe_is_found_whichever_it_is() {
                 other_founding_recipe(&parameters, selected),
                 (present != selected).then_some(present)
             );
+        }
+        for reserved in [
+            iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
+                .clone(),
+            "runtime_future_foundation_v9".parse().unwrap(),
+        ] {
+            let other = CustomParameter::new(reserved, iroha_primitives::json::Json::new("test"));
+            let mut parameters = Parameters::default();
+            parameters.set_parameter(Parameter::Custom(other.clone()));
+            assert_eq!(other_founding_recipe(&parameters, selected), Some(&other));
         }
     }
 }
@@ -850,7 +1007,12 @@ fn generated_genesis(instructions: Vec<InstructionBox>) -> iroha_genesis::RawGen
     let mut builder = iroha_genesis::GenesisBuilder::new_without_executor(
         TAIRA_CHAIN_ID.into(),
         ".",
-        iroha_deploy::sora_network::public_nexus_crypto_policy(),
+        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+            iroha_crypto::Algorithm::Ed25519,
+            iroha_crypto::Algorithm::Secp256k1,
+            iroha_crypto::Algorithm::BlsNormal,
+        ])
+        .expect("explicit canonical genesis producer policy"),
     )
     .with_staking_policy(staking)
     .expect("explicit fixture staking policy")
@@ -945,6 +1107,11 @@ fn seat_parliament_seats_a_generated_network_once() {
         fee_float: DEFAULT_FEE_FLOAT_XOR.parse().unwrap(),
         sccp_proposer_public_key: Some(proposer_key.public_key().clone()),
         sccp_operator_public_key: Some(proposer_key.public_key().clone()),
+        sccp_testnets: false,
+        private_payments: false,
+        application_polls: None,
+        sccp_token_registration: false,
+        citizen_referenda: false,
         escrow_court_public_key: None,
         fhe_governor_public_key: None,
         citizen_dir: None,
@@ -974,11 +1141,8 @@ fn seat_parliament_seats_a_generated_network_once() {
     assert_eq!(
         report.as_object().unwrap().keys().collect::<BTreeSet<_>>(),
         [
-            "bond_escrow_account",
             "citizen_dir",
             "citizens",
-            "founding_recipe",
-            "slash_receiver_account",
             "citizenship_bond_amount",
             "citizenship_escrow_account",
             "fee_float",
@@ -1079,21 +1243,8 @@ fn seat_parliament_seats_a_generated_network_once() {
     );
     assert_eq!(sccp.instructions().len(), 1);
     assert!(sccp.instructions()[0].as_any().is::<InitializeSccpV1>());
-    let first_instructions = first.instructions();
-    for (instruction, key) in first_instructions[first_instructions.len() - 2..]
-        .iter()
-        .zip([BALLOT_ESCROW_KEY, SLASH_RECEIVER_KEY])
-    {
-        assert_eq!(
-            registered_account(instruction),
-            Some(parse_account(report[key].as_str().unwrap(), key).unwrap())
-        );
-    }
     for (instructions, citizens) in [
-        (
-            &first_instructions[1..first_instructions.len() - 2],
-            &manifest.citizens[..8],
-        ),
+        (&first.instructions()[1..], &manifest.citizens[..8]),
         (
             &second.instructions()[..second.instructions().len() - 1],
             &manifest.citizens[8..],
@@ -1142,7 +1293,7 @@ fn seat_parliament_seats_a_generated_network_once() {
     expected.set_parameter(Parameter::Custom(
         sccp_operator::custom_parameter(&proposer).unwrap(),
     ));
-    expected.set_parameter(Parameter::Custom(public_foundation()));
+    expected.set_parameter(Parameter::Custom(sccp_foundation()));
     assert_eq!(seated.effective_parameters().unwrap(), expected);
     assert_eq!(
         seated
@@ -1162,7 +1313,7 @@ fn seat_parliament_seats_a_generated_network_once() {
             peer["gov"]["citizenship_escrow_account"].as_str(),
             Some(manifest.citizenship_escrow_account.as_str())
         );
-        // Every validator receives identical voting rules and custody.
+        // The voting rules and the ballot custody stay as Kagami rendered them.
         assert_eq!(
             peer["gov"]
                 .as_table()
@@ -1172,12 +1323,7 @@ fn seat_parliament_seats_a_generated_network_once() {
                 .collect::<BTreeSet<_>>(),
             GOV_SEATING_KEYS
                 .into_iter()
-                .chain(REFERENDUM_SEATING_KEYS)
-                .chain([
-                    CITIZENSHIP_ESCROW_KEY,
-                    BALLOT_ESCROW_KEY,
-                    SLASH_RECEIVER_KEY
-                ])
+                .chain([CITIZENSHIP_ESCROW_KEY])
                 .collect::<BTreeSet<_>>()
         );
         assert_eq!(
@@ -1224,11 +1370,18 @@ fn seat_parliament_seats_a_generated_network_once() {
 /// Generate the network that a TAIRA reset seats, with four validators.
 #[cfg(unix)]
 fn canonical_network(directory: &Path) -> PathBuf {
-    use iroha_deploy::sora_network::{NetworkOptions, SoraProfile, generate_network_with_chain};
+    canonical_network_voting_with(directory, Algorithm::BlsNormal)
+}
+
+#[cfg(unix)]
+fn canonical_network_voting_with(directory: &Path, algorithm: Algorithm) -> PathBuf {
+    use iroha_deploy::sora_network::{
+        FaucetSigner, NetworkOptions, SoraProfile, generate_network_with_validators,
+    };
 
     let root = iroha_fs::PrivateDirectory::open_or_create(directory.join("private")).unwrap();
     let network = root.path().join("network");
-    generate_network_with_chain(
+    generate_network_with_validators(
         &NetworkOptions {
             sora_profile: SoraProfile::Nexus,
             peers: std::num::NonZeroU16::new(4).unwrap(),
@@ -1243,9 +1396,142 @@ fn canonical_network(directory: &Path) -> PathBuf {
         &mut std::io::BufWriter::new(Vec::new()),
         Some(TAIRA_CHAIN_ID),
         None,
+        FaucetSigner::NetworkDefault,
+        None,
+        None,
+        algorithm,
     )
     .unwrap();
     network
+}
+
+/// The founding of Taira with ML-DSA-65 votes, from the generator to the executed genesis.
+#[cfg(unix)]
+#[test]
+fn ml_dsa_validators_are_seated_with_the_sccp_keys_of_their_own_folders() {
+    use iroha_config::{base::toml::TomlSource, parameters::actual};
+    use iroha_data_model::{
+        parameter::sccp_outbound_seats,
+        sumeragi_finality::{authenticated_genesis, xmss_parameter_v1},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let network = canonical_network_voting_with(temp.path(), Algorithm::MlDsa);
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+    let genesis = network.join("genesis.json");
+    let original = fs::read(&genesis).unwrap();
+    let operator = KeyPair::try_from_seed(vec![93; 32], Algorithm::MlDsa).unwrap();
+    let seat = || {
+        SeatParliament {
+            localnet_dir: network.clone(),
+            citizens: DEFAULT_GENESIS_CITIZENS,
+            fee_float: DEFAULT_FEE_FLOAT_XOR.parse().unwrap(),
+            sccp_proposer_public_key: None,
+            sccp_operator_public_key: Some(operator.public_key().clone()),
+            sccp_testnets: true,
+            private_payments: true,
+            application_polls: Some(ApplicationPolls::MlDsa65),
+            sccp_token_registration: true,
+            citizen_referenda: false,
+            escrow_court_public_key: None,
+            fhe_governor_public_key: None,
+            citizen_dir: None,
+        }
+        .run_with_writer(&mut Vec::new())
+    };
+    let refused = |reason: &str| {
+        let error = format!("{:#}", seat().unwrap_err());
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(fs::read(&genesis).unwrap(), original);
+        assert!(!network.join(CITIZEN_DIRECTORY).exists());
+    };
+    refused("peer0.toml` names no sumeragi.sccp_outbound_dir");
+
+    // The founding moves each folder to its lasting place and names it there.
+    let lasting = network.parent().unwrap().join("outbound");
+    iroha_fs::PrivateDirectory::open_or_create(&lasting).unwrap();
+    let folder = |index: u8| lasting.join(format!("validator-{index}"));
+    for index in 0..4 {
+        fs::rename(
+            network.join(format!("runtime/peer{index}/sccp-outbound")),
+            folder(index),
+        )
+        .unwrap();
+        let config = network.join(format!("peer{index}.toml"));
+        let text = fs::read_to_string(&config).unwrap();
+        let setting = format!("[sumeragi]\nsccp_outbound_dir = {:?}\n", folder(index));
+        assert_eq!(text.matches("[sumeragi]\n").count(), 1);
+        fs::write(&config, text.replace("[sumeragi]\n", &setting)).unwrap();
+    }
+    // Two folders in each other's place: refused before any file changes.
+    let swap = || {
+        let spare = lasting.join("spare");
+        fs::rename(folder(0), &spare).unwrap();
+        fs::rename(folder(1), folder(0)).unwrap();
+        fs::rename(&spare, folder(1)).unwrap();
+    };
+    swap();
+    refused("of validator 0");
+    swap();
+    seat().unwrap();
+
+    let seated = iroha_genesis::RawGenesisTransaction::from_path(&genesis).unwrap();
+    let source = TomlSource::from_file(network.join("peer0.toml")).unwrap();
+    let config = actual::Root::from_toml_source(source).unwrap();
+    let key = fs::read_to_string(network.join("genesis.private_key")).unwrap();
+    let key = KeyPair::from_private_key(key.trim().parse().unwrap()).unwrap();
+    let sign = |genesis| {
+        iroha_deploy::genesis::staging::bind_and_sign_staged_sumeragi_context(
+            genesis,
+            &key,
+            Some(&config),
+            Some(iroha_core::da::proof_policy_bundle(
+                &config.nexus.lane_config,
+            )),
+            iroha_core::state::default_genesis_confidential_policy_hash(),
+            None,
+        )
+    };
+    // Strict polls need the one-time keys of the four validators in the same genesis.
+    let error = format!("{:#}", sign(seated.clone()).err().unwrap());
+    assert!(error.contains("the signed XMSS roster"), "{error}");
+    // `kagami genesis sign --xmss-roster` adds the enrolled public keys in this way.
+    let keys = [[1; 40], [2; 40], [3; 40], [4; 40]];
+    let (discriminant, mode) = (seated.chain_discriminant(), seated.consensus_mode());
+    let enrolled = seated
+        .into_builder()
+        .append_parameter(Parameter::Custom(xmss_parameter_v1(&keys).unwrap()))
+        .build_raw()
+        .unwrap()
+        .with_chain_discriminant(discriminant)
+        .with_consensus_mode(mode)
+        .with_consensus_meta()
+        .unwrap();
+    let (_, block) = sign(enrolled).expect("core executes the seated genesis");
+    let authenticated = authenticated_genesis(&block.0).unwrap();
+    let roster = authenticated.xmss_roster().unwrap().clone();
+    let (epoch, _) = authenticated.into_parts();
+    assert_eq!(roster.for_epoch(&epoch), Some(keys.as_slice()));
+    // The signed order: the seats, then SCCP, each once.
+    let signed = block
+        .0
+        .external_transactions()
+        .filter_map(|transaction| match transaction.instructions() {
+            iroha_data_model::transaction::Executable::Instructions(batch) => Some(batch),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|instruction| {
+            let isi = instruction.as_any();
+            if isi.is::<InitializeSccpV1>() {
+                return Some("initialization");
+            }
+            let set = isi.downcast_ref::<iroha_data_model::isi::SetParameter>()?;
+            matches!(set.inner(), Parameter::Custom(custom) if custom.id() == sccp_outbound_seats::parameter_id())
+                .then_some("seats")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(signed, ["seats", "initialization"]);
 }
 
 #[cfg(unix)]
@@ -1268,6 +1554,11 @@ fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publicatio
             fee_float: DEFAULT_FEE_FLOAT_XOR.parse().unwrap(),
             sccp_proposer_public_key: None,
             sccp_operator_public_key: Some(operator_key.public_key().clone()),
+            sccp_testnets: false,
+            private_payments: false,
+            application_polls: None,
+            sccp_token_registration: false,
+            citizen_referenda: false,
             escrow_court_public_key: None,
             fhe_governor_public_key: None,
             citizen_dir: None,
@@ -1327,7 +1618,7 @@ fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publicatio
     let parameters = after.effective_parameters().unwrap();
     let selected = &parameters.custom()[sccp_operator::parameter_id()];
     assert_eq!(sccp_operator::account_id(selected).unwrap(), operator);
-    let foundation = public_foundation();
+    let foundation = sccp_foundation();
     assert_eq!(parameters.custom()[foundation.id()], foundation);
 }
 
@@ -1374,7 +1665,7 @@ fn one_account_can_hold_the_court_and_the_fhe_policy() {
 /// allow eleven signed transactions, so nothing here may add one.
 #[cfg(unix)]
 #[test]
-fn seat_parliament_founds_every_civic_office_within_the_canonical_genesis() {
+fn seat_parliament_founds_referenda_and_a_court_within_the_canonical_genesis() {
     use iroha_data_model::parameter::FastpqSourcePolicyV1;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1390,6 +1681,11 @@ fn seat_parliament_founds_every_civic_office_within_the_canonical_genesis() {
         fee_float: DEFAULT_FEE_FLOAT_XOR.parse().unwrap(),
         sccp_proposer_public_key: None,
         sccp_operator_public_key: Some(key(93).public_key().clone()),
+        sccp_testnets: false,
+        private_payments: false,
+        application_polls: None,
+        sccp_token_registration: false,
+        citizen_referenda: true,
         escrow_court_public_key: Some(key(94).public_key().clone()),
         fhe_governor_public_key: Some(key(95).public_key().clone()),
         citizen_dir: None,
@@ -1413,7 +1709,7 @@ fn seat_parliament_founds_every_civic_office_within_the_canonical_genesis() {
     }
     for parameter in [
         sccp_operator::custom_parameter(&account(93)).unwrap(),
-        public_foundation(),
+        combined_foundation(),
     ] {
         expected.set_parameter(Parameter::Custom(parameter));
     }
@@ -1490,7 +1786,7 @@ fn seat_parliament_founds_every_civic_office_within_the_canonical_genesis() {
     assert_eq!(fhe_governance_grants(&after), [governor]);
     assert_eq!(
         report["founding_recipe"].as_str(),
-        Some("runtime_taira_public_foundation_v1")
+        Some("runtime_sccp_citizen_referenda_foundation_v1")
     );
 
     // Other tools read the citizen manifest, so it has no new field.
@@ -1528,12 +1824,12 @@ fn taira_windows_and_capacity_follow_the_generated_genesis_cadence() {
 }
 
 #[test]
-fn operatorless_seating_commits_timing_and_public_taira_without_granting_route_authority() {
+fn plain_seating_commits_timing_without_selecting_a_founding_recipe() {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
     let manifest = generated_genesis(Vec::new());
     let mut doc = json::to_value(&manifest).unwrap();
     assert_eq!(
-        seat_genesis_parameters(&manifest, &mut doc, None).unwrap(),
+        seat_genesis_parameters(&manifest, &mut doc, None, FoundingNeeds::default()).unwrap(),
         None
     );
     let seated: iroha_genesis::RawGenesisTransaction =
@@ -1542,34 +1838,134 @@ fn operatorless_seating_commits_timing_and_public_taira_without_granting_route_a
     for parameter in parliament_parameters(expected.sumeragi().block_cadence_ms().get()).unwrap() {
         expected.set_parameter(Parameter::Custom(parameter));
     }
-    expected.set_parameter(Parameter::Custom(public_foundation()));
     assert_eq!(seated.effective_parameters().unwrap(), expected);
     let unchanged = doc.clone();
-    seat_genesis_parameters(&seated, &mut doc, None).unwrap();
+    seat_genesis_parameters(&seated, &mut doc, None, FoundingNeeds::default()).unwrap();
     assert_eq!(doc, unchanged);
 }
 
 #[test]
-fn operator_appointment_never_selects_a_different_public_runtime() {
+fn a_seating_selects_one_founding_recipe_for_what_the_network_needs() {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
-    let manifest = generated_genesis(Vec::new());
-    let recipe = public_foundation();
-    for operator in [None, Some(account(91))] {
-        let mut doc = json::to_value(&manifest).unwrap();
-        seat_genesis_parameters(&manifest, &mut doc, operator.clone()).unwrap();
-        let seated: iroha_genesis::RawGenesisTransaction =
-            json::value::from_value(doc.clone()).unwrap();
-        let parameters = seated.effective_parameters().unwrap();
-        assert_eq!(parameters.custom().get(recipe.id()), Some(&recipe));
-        assert_eq!(
-            parameters
-                .custom()
-                .contains_key(sccp_operator::parameter_id()),
-            operator.is_some()
+    let generated = json::to_value(&generated_genesis(Vec::new())).unwrap();
+    let parse = |document: &Value| -> iroha_genesis::RawGenesisTransaction {
+        json::value::from_value(document.clone()).unwrap()
+    };
+    // The later testnet routes, citizen referenda, private payments, polls and the token
+    // registration.
+    type Needs = (bool, bool, bool, Option<ApplicationPolls>, bool);
+    const STANDARD: Option<ApplicationPolls> = Some(ApplicationPolls::Standard);
+    const STRICT: Option<ApplicationPolls> = Some(ApplicationPolls::MlDsa65);
+    let seat = |document: &Value, operator: Option<AccountId>, needs: Needs| {
+        let mut seated = document.clone();
+        seat_genesis_parameters(
+            &parse(document),
+            &mut seated,
+            operator,
+            FoundingNeeds {
+                testnets: needs.0,
+                referenda: needs.1,
+                payments: needs.2,
+                polls: needs.3,
+                tokens: needs.4,
+            },
+        )
+        .map(|_| seated)
+    };
+    let recipes = [
+        sccp_foundation(),
+        iroha_core::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
+        combined_foundation(),
+        iroha_core::runtime::catalog::sccp_testnets_genesis_parameter_v1().unwrap(),
+        iroha_core::runtime::catalog::sccp_testnets_citizen_referenda_genesis_parameter_v1()
+            .unwrap(),
+        iroha_core::runtime::catalog::sccp_testnets_private_payments_genesis_parameter_v1()
+            .unwrap(),
+        iroha_core::runtime::catalog::sccp_testnets_private_payments_polls_genesis_parameter_v1()
+            .unwrap(),
+        iroha_core::runtime::catalog::sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1()
+            .unwrap(),
+        iroha_core::runtime::catalog::sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1()
+            .unwrap(),
+    ];
+    let operator = account(91);
+    // The last value is a need that the same genesis cannot serve as well.
+    for (requested, needs, selected, other_need) in [
+        (
+            Some(&operator),
+            (false, false, false, None, false),
+            0,
+            (false, true, false, None, false),
+        ),
+        (
+            None,
+            (false, true, false, None, false),
+            1,
+            (false, true, false, None, false),
+        ),
+        (
+            Some(&operator),
+            (false, true, false, None, false),
+            2,
+            (false, false, false, None, false),
+        ),
+        (
+            Some(&operator),
+            (true, false, false, None, false),
+            3,
+            (true, false, true, None, false),
+        ),
+        (
+            Some(&operator),
+            (true, true, false, None, false),
+            4,
+            (true, false, false, None, false),
+        ),
+        (
+            Some(&operator),
+            (true, false, true, None, false),
+            5,
+            (true, false, false, None, false),
+        ),
+        (
+            Some(&operator),
+            (true, false, true, STANDARD, false),
+            6,
+            (true, false, true, STANDARD, true),
+        ),
+        (
+            Some(&operator),
+            (true, false, true, STANDARD, true),
+            7,
+            (true, false, true, STANDARD, false),
+        ),
+        (
+            Some(&operator),
+            (true, false, true, STRICT, true),
+            8,
+            (true, false, true, STANDARD, true),
+        ),
+    ] {
+        let seated = seat(&generated, requested.cloned(), needs).unwrap();
+        let parameters = parse(&seated).effective_parameters().unwrap();
+        for (index, recipe) in recipes.iter().enumerate() {
+            assert_eq!(
+                parameters.custom().get(recipe.id()),
+                (index == selected).then_some(recipe)
+            );
+        }
+        assert_eq!(founds_citizen_referenda(&parameters).unwrap(), needs.1);
+        let again = seat(&seated, requested.cloned(), needs).unwrap();
+        assert_eq!(again, seated);
+        let error = seat(&seated, Some(operator.clone()), other_need)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only one founding recipe"), "{error}");
+        let present = recipes[selected].id().to_string();
+        assert!(
+            error.contains(&format!("already selects {present},")),
+            "{error}"
         );
-        let unchanged = doc.clone();
-        seat_genesis_parameters(&seated, &mut doc, operator).unwrap();
-        assert_eq!(doc, unchanged);
     }
 }
 
@@ -1605,7 +2001,8 @@ fn seat_parliament_refuses_an_office_or_a_voting_asset_that_cannot_work() {
         )
         .unwrap();
     };
-    let refusal = |court: Option<iroha_crypto::PublicKey>,
+    let refusal = |citizen_referenda,
+                   court: Option<iroha_crypto::PublicKey>,
                    fhe_governor: Option<iroha_crypto::PublicKey>| {
         let genesis = fs::read(localnet.join("genesis.json")).unwrap();
         let error = SeatParliament {
@@ -1614,6 +2011,11 @@ fn seat_parliament_refuses_an_office_or_a_voting_asset_that_cannot_work() {
             fee_float: Quantity::from(1_000_u32),
             sccp_proposer_public_key: None,
             sccp_operator_public_key: None,
+            sccp_testnets: false,
+            private_payments: false,
+            application_polls: None,
+            sccp_token_registration: false,
+            citizen_referenda,
             escrow_court_public_key: court,
             fhe_governor_public_key: fhe_governor,
             citizen_dir: None,
@@ -1628,72 +2030,16 @@ fn seat_parliament_refuses_an_office_or_a_voting_asset_that_cannot_work() {
 
     // Conviction counts whole units of a fixed scale, so creation would always fail.
     write_genesis(NumericSpec::unconstrained());
-    let error = refusal(None, None);
+    let error = refusal(true, None, None);
     assert!(error.contains("no fixed decimal scale"), "{error}");
     write_genesis(NumericSpec::fractional(9));
     let published: iroha_crypto::PublicKey = PUBLISHED_SAMPLE_PUBLIC_KEYS[0].parse().unwrap();
-    let error = refusal(Some(published.clone()), None);
+    let error = refusal(false, Some(published.clone()), None);
     assert!(error.contains("anyone could rule on disputes"), "{error}");
-    let error = refusal(None, Some(published));
+    let error = refusal(false, None, Some(published));
     assert!(
         error.contains("replace or revoke the FHE policy"),
         "{error}"
-    );
-}
-
-#[test]
-fn fresh_taira_refuses_missing_selection_disabled_sccp_and_incomplete_crypto_policy() {
-    let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
-    let prepared = SeatingProfile::from_toml(&referendum_seating_config_toml()).unwrap();
-    let unselected = generated_genesis(Vec::new());
-    assert!(
-        require_public_founding(&prepared, &unselected)
-            .unwrap_err()
-            .to_string()
-            .contains("runtime_taira_public_foundation_v1")
-    );
-    let mut disabled = SccpParametersV1::taira_default();
-    disabled.enabled = false;
-    let init = || sccp_genesis_instruction([43; 32]).unwrap();
-    for instructions in [
-        vec![],
-        vec![
-            InitializeSccpV1 {
-                parameters: disabled,
-                reset_nonce: [43; 32],
-            }
-            .into(),
-        ],
-        vec![init(), init()],
-    ] {
-        let manifest = generated_genesis(instructions);
-        let mut document = json::to_value(&manifest).unwrap();
-        seat_genesis_parameters(&manifest, &mut document, None).unwrap();
-        let signed = json::value::from_value(document).unwrap();
-        assert!(
-            require_public_founding(&prepared, &signed)
-                .unwrap_err()
-                .to_string()
-                .contains("enabled SCCP initializer")
-        );
-    }
-
-    let manifest = generated_genesis(vec![init()]);
-    let mut document = json::to_value(&manifest).unwrap();
-    seat_genesis_parameters(&manifest, &mut document, None).unwrap();
-    let narrow = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
-        Algorithm::Ed25519,
-        Algorithm::Secp256k1,
-        Algorithm::BlsNormal,
-    ])
-    .unwrap();
-    *document.get_mut("crypto_admission_policy").unwrap() = json::to_value(&narrow).unwrap();
-    let restricted = json::value::from_value(document).unwrap();
-    assert!(
-        require_public_founding(&prepared, &restricted)
-            .unwrap_err()
-            .to_string()
-            .contains("public Nexus crypto admission policy")
     );
 }
 
@@ -1702,11 +2048,19 @@ fn fresh_taira_refuses_missing_selection_disabled_sccp_and_incomplete_crypto_pol
 fn a_genesis_with_referenda_needs_custody_that_no_published_key_controls() {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
     let xor = AssetDefinitionId::parse_address_literal(CANONICAL_XOR).unwrap();
-    let with_referenda = |mut instructions: Vec<InstructionBox>| {
-        instructions.push(sccp_genesis_instruction([42; 32]).unwrap());
+    let with_referenda = |instructions: Vec<InstructionBox>| {
         let manifest = generated_genesis(instructions);
         let mut document = json::to_value(&manifest).unwrap();
-        seat_genesis_parameters(&manifest, &mut document, None).unwrap();
+        seat_genesis_parameters(
+            &manifest,
+            &mut document,
+            None,
+            FoundingNeeds {
+                referenda: true,
+                ..FoundingNeeds::default()
+            },
+        )
+        .unwrap();
         json::value::from_value::<iroha_genesis::RawGenesisTransaction>(document).unwrap()
     };
     let asset: InstructionBox = Register::asset_definition(AssetDefinition::new(
@@ -1727,9 +2081,12 @@ fn a_genesis_with_referenda_needs_custody_that_no_published_key_controls() {
     ));
     let prepared = SeatingProfile::from_toml(&referendum_seating_config_toml()).unwrap();
     let default = SeatingProfile::from_toml(&canonical_seating_config_toml()).unwrap();
-    require_public_founding(&prepared, &with_referenda(complete.clone())).unwrap();
+    require_referendum_founding(&prepared, &with_referenda(complete.clone())).unwrap();
+    // A network without referenda keeps its profile.
+    require_referendum_founding(&default, &generated_genesis(vec![asset.clone()])).unwrap();
+
     let refusal = |profile: &SeatingProfile, instructions| {
-        require_public_founding(profile, &with_referenda(instructions))
+        require_referendum_founding(profile, &with_referenda(instructions))
             .unwrap_err()
             .to_string()
     };
@@ -1811,6 +2168,11 @@ fn seat_parliament_refuses_unseatable_requests() {
         fee_float: Quantity::from(1_000_u32),
         sccp_proposer_public_key: None,
         sccp_operator_public_key: None,
+        sccp_testnets: false,
+        private_payments: false,
+        application_polls: None,
+        sccp_token_registration: false,
+        citizen_referenda: false,
         escrow_court_public_key: None,
         fhe_governor_public_key: None,
         citizen_dir: None,
@@ -1860,16 +2222,10 @@ fn seat_parliament_and_doctor_flags_parse() {
         seat.sccp_operator_public_key.is_none(),
         "no SCCP test-network operator by default"
     );
-    assert!(
-        TairaCli::try_parse_from([
-            "taira",
-            "seat-parliament",
-            "--localnet-dir",
-            "/n",
-            "--citizen-referenda"
-        ])
-        .is_err()
-    );
+    assert!(!seat.citizen_referenda, "no citizen referenda by default");
+    assert!(!seat.private_payments, "no private payments by default");
+    assert!(seat.application_polls.is_none());
+    assert!(!seat.sccp_token_registration);
     assert!(
         seat.escrow_court_public_key.is_none(),
         "no escrow court by default"
@@ -1915,6 +2271,7 @@ fn seat_parliament_and_doctor_flags_parse() {
         "seat-parliament",
         "--localnet-dir",
         "/n",
+        "--citizen-referenda",
         "--escrow-court-public-key",
         &key.public_key().to_string(),
         "--fhe-governor-public-key",
@@ -1924,6 +2281,7 @@ fn seat_parliament_and_doctor_flags_parse() {
     let crate::taira::Command::SeatParliament(seat) = parsed.command else {
         panic!("seat-parliament parses");
     };
+    assert!(seat.citizen_referenda);
     assert_eq!(
         seat.escrow_court_public_key.as_ref(),
         Some(key.public_key())
@@ -1932,6 +2290,39 @@ fn seat_parliament_and_doctor_flags_parse() {
         seat.fhe_governor_public_key.as_ref(),
         Some(key.public_key())
     );
+    let with_polls = |polls| {
+        TairaCli::try_parse_from([
+            "taira",
+            "seat-parliament",
+            "--localnet-dir",
+            "/n",
+            "--sccp-operator-public-key",
+            &key.public_key().to_string(),
+            "--sccp-testnets",
+            "--private-payments",
+            polls,
+            "--sccp-token-registration",
+        ])
+    };
+    for (option, expected) in [
+        ("--application-polls", ApplicationPolls::Standard),
+        ("--application-polls=standard", ApplicationPolls::Standard),
+        ("--application-polls=ml-dsa-65", ApplicationPolls::MlDsa65),
+    ] {
+        let crate::taira::Command::SeatParliament(seat) = with_polls(option).unwrap().command
+        else {
+            panic!("seat-parliament parses");
+        };
+        assert!(seat.sccp_testnets && seat.private_payments && seat.sccp_token_registration);
+        assert_eq!(seat.application_polls, Some(expected));
+    }
+    assert!(with_polls("--application-polls=other").is_err());
+    for alone in ["--application-polls", "--sccp-token-registration"] {
+        assert!(
+            TairaCli::try_parse_from(["taira", "seat-parliament", "--localnet-dir", "/n", alone])
+                .is_err()
+        );
+    }
     assert!(parse_public_key("not-a-key").is_err());
     // Citizens act through `iroha gov parliament`; the Taira group has no second copy.
     assert!(
@@ -1946,7 +2337,7 @@ fn seat_parliament_and_doctor_flags_parse() {
 }
 
 #[test]
-fn sccp_genesis_instruction_uses_taira_defaults_and_a_fresh_nonce() {
+fn sccp_genesis_instruction_uses_the_taira_genesis_values_and_a_fresh_nonce() {
     use iroha::data_model::{isi::sccp::InitializeSccpV1, sccp::params::SccpParametersV1};
     assert!(sccp_genesis_instruction([0; 32]).is_err());
     let first = fresh_sccp_reset_nonce().expect("nonce");
@@ -1958,11 +2349,17 @@ fn sccp_genesis_instruction_uses_taira_defaults_and_a_fresh_nonce() {
         .downcast_ref::<InitializeSccpV1>()
         .expect("InitializeSccpV1");
     assert_eq!(initialize.reset_nonce, first);
-    assert_eq!(initialize.parameters, SccpParametersV1::taira_default());
+    assert_eq!(initialize.parameters, SccpParametersV1::taira_genesis());
 }
 
-fn public_foundation() -> CustomParameter {
-    iroha_core::runtime::catalog::taira_genesis_parameter_v1().unwrap()
+/// The founding selection that lets an operator activate the routes it registers.
+fn sccp_foundation() -> iroha_data_model::parameter::CustomParameter {
+    iroha_core::runtime::catalog::sccp_genesis_parameter_v1().unwrap()
+}
+
+/// The founding selection of an operator's network whose citizens also hold referenda.
+fn combined_foundation() -> iroha_data_model::parameter::CustomParameter {
+    iroha_core::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()
 }
 
 #[test]
@@ -1973,25 +2370,39 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     let original = doc.clone();
     let operator = account(91);
     assert_eq!(
-        seat_genesis_parameters(&manifest, &mut doc, Some(operator.clone())).unwrap(),
+        seat_genesis_parameters(
+            &manifest,
+            &mut doc,
+            Some(operator.clone()),
+            FoundingNeeds::default()
+        )
+        .unwrap(),
         Some(operator.clone())
     );
     let seated: iroha_genesis::RawGenesisTransaction =
         json::value::from_value(doc.clone()).unwrap();
     let selected = seated.effective_parameters().unwrap();
-    let foundation = public_foundation();
+    let foundation = sccp_foundation();
     assert_eq!(selected.custom()[foundation.id()], foundation);
     let with_operator = doc.clone();
     for request in [None, Some(operator.clone())] {
         assert_eq!(
-            seat_genesis_parameters(&seated, &mut doc, request).unwrap(),
+            seat_genesis_parameters(&seated, &mut doc, request, FoundingNeeds::default()).unwrap(),
             Some(operator.clone())
         );
     }
-    assert!(seat_genesis_parameters(&seated, &mut doc, Some(account(92))).is_err());
+    assert!(
+        seat_genesis_parameters(
+            &seated,
+            &mut doc,
+            Some(account(92)),
+            FoundingNeeds::default()
+        )
+        .is_err()
+    );
     assert_eq!(doc, with_operator);
 
-    // A new network with a preselected operator gains the same public runtime.
+    // An operator without the founding selection gains it. Another selection is refused.
     let manifest_with = |custom: iroha_data_model::parameter::CustomParameter| {
         let mut parameters = manifest.effective_parameters().unwrap();
         parameters.set_parameter(Parameter::Custom(custom));
@@ -2010,28 +2421,20 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     };
     let (genesis, mut doc) = manifest_with(sccp_operator::custom_parameter(&operator).unwrap());
     assert_eq!(
-        seat_genesis_parameters(&genesis, &mut doc, None).unwrap(),
+        seat_genesis_parameters(&genesis, &mut doc, None, FoundingNeeds::default()).unwrap(),
         Some(operator.clone())
     );
     assert_eq!(doc, with_operator);
-    let (genesis, mut doc) = manifest_with(
-        iroha_core::runtime::catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap(),
-    );
-    let unchanged = doc.clone();
-    assert!(
-        seat_genesis_parameters(&genesis, &mut doc, None)
-            .unwrap_err()
-            .to_string()
-            .contains("only one founding recipe")
-    );
-    assert_eq!(doc, unchanged);
     let other = iroha_data_model::parameter::CustomParameter::new(
         foundation.id().clone(),
         iroha_primitives::json::Json::new("another selection"),
     );
     let (genesis, mut doc) = manifest_with(other);
     let unchanged = doc.clone();
-    assert!(seat_genesis_parameters(&genesis, &mut doc, Some(operator)).is_err());
+    assert!(
+        seat_genesis_parameters(&genesis, &mut doc, Some(operator), FoundingNeeds::default())
+            .is_err()
+    );
     assert_eq!(doc, unchanged);
 
     let (genesis, mut doc) = manifest_with(
@@ -2040,7 +2443,8 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
             .unwrap(),
     );
     let unchanged = doc.clone();
-    let error = seat_genesis_parameters(&genesis, &mut doc, None).unwrap_err();
+    let error =
+        seat_genesis_parameters(&genesis, &mut doc, None, FoundingNeeds::default()).unwrap_err();
     assert!(error.to_string().contains("runtime_upgrade_policy_v1"));
     assert_eq!(doc, unchanged);
 }

@@ -3,7 +3,7 @@
 //! RPC observations are discovery data. Only a verified original-generation signature and
 //! an E1–E4 mismatch become an evidence candidate; suggested Parliament actions are unsigned.
 
-use super::{blocking, evidence, origin, solana::SolanaCursor};
+use super::{blocking, evidence, node_reads, origin};
 use crate::{Run, RunContext};
 use eyre::{Result, ensure, eyre};
 use iroha::data_model::{
@@ -45,9 +45,6 @@ pub struct Args {
     /// Next older TON transaction cursor LT:HASH; requires one exact revision.
     #[arg(long, requires = "revision", conflicts_with = "evm_cursor")]
     ton_cursor: Option<String>,
-    /// Last Solana transaction of the previous pass (`next_solana`); requires one exact revision.
-    #[arg(long, requires = "revision", conflicts_with_all = ["evm_cursor", "ton_cursor"])]
-    solana_cursor: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,8 +128,6 @@ pub struct Discovery {
     pub next_evm: Option<EvmResume>,
     pub next_ton: Option<TonCursor>,
     pub ton_history_complete: bool,
-    pub next_solana: Option<SolanaCursor>,
-    pub solana_history_complete: bool,
 }
 
 #[derive(norito::json::JsonSerialize)]
@@ -149,13 +144,11 @@ struct Report {
     page_inspection_complete: bool,
     next_evm: Option<String>,
     next_ton: Option<String>,
-    next_solana: Option<String>,
     // RPC observations compared to original native results, never source proofs.
     observed_rotation_pairs_matching_native_history: Option<usize>,
     // Reaching the oldest transaction from a supplied cursor says nothing about
     // omitted newer history or the completeness of Parliament's review.
     ton_history_end_reached: bool,
-    solana_history_end_reached: bool,
 }
 
 impl Report {
@@ -180,8 +173,6 @@ impl Report {
             next_ton: after_ton.map(TonCursor::argument),
             observed_rotation_pairs_matching_native_history: None,
             ton_history_end_reached: false,
-            next_solana: None,
-            solana_history_end_reached: false,
         }
     }
 
@@ -216,8 +207,6 @@ impl Report {
                 self.next_evm = discovery.next_evm.map(EvmResume::argument);
                 self.next_ton = discovery.next_ton.map(TonCursor::argument);
                 self.ton_history_end_reached = discovery.ton_history_complete;
-                self.next_solana = discovery.next_solana.map(|cursor| cursor.to_string());
-                self.solana_history_end_reached = discovery.solana_history_complete;
             }
             Ok(None) => {}
             Err(error) => self
@@ -493,19 +482,13 @@ impl Run for Args {
             .transpose()?;
         let after_evm = self.evm_cursor.as_deref().map(evm_cursor).transpose()?;
         let after_ton = self.ton_cursor.as_deref().map(ton_cursor).transpose()?;
-        let after_solana: Option<SolanaCursor> =
-            self.solana_cursor.as_deref().map(str::parse).transpose()?;
         ensure!(
-            after_evm.is_none() || selected_network.is_some_and(SccpNetworkV1::is_evm),
-            "EVM cursor requires an explicit EVM network"
+            after_evm.is_none() || !selected_network.is_some_and(SccpNetworkV1::is_ton),
+            "EVM cursor cannot select TON"
         );
         ensure!(
             after_ton.is_none() || selected_network.is_some_and(SccpNetworkV1::is_ton),
             "TON cursor requires an explicit TON network"
-        );
-        ensure!(
-            after_solana.is_none() || selected_network == Some(SccpNetworkV1::SolanaMainnet),
-            "Solana cursor requires an explicit Solana network"
         );
         let pins = config
             .deployments
@@ -534,7 +517,6 @@ impl Run for Args {
             // Keep a missing or changed pin local to its deployment. Otherwise
             // one unavailable route would discard earlier verified evidence.
             let mut report = Report::new(network, number, original.height(), after_evm, after_ton);
-            report.next_solana = after_solana.map(|cursor| cursor.to_string());
             let result = (|| -> Result<Option<Discovery>> {
                 let route = registry
                     .iter()
@@ -582,17 +564,10 @@ impl Run for Args {
                             reader.monitor_certificates(after_ton, &mut discovery),
                         )
                     }
-                    SccpDeploymentV1::Solana(deployment) => {
-                        let reader = super::solana::SolanaDestination::connect(
-                            &config,
-                            "",
-                            &deployment,
-                            destination,
-                        )?;
-                        (
-                            reader.monitor_observe(Some(revision.initial_committee.generation))?,
-                            reader.monitor_certificates(after_solana, &mut discovery),
-                        )
+                    SccpDeploymentV1::Solana(_) => {
+                        return Err(eyre!(
+                            "only the keeper of a Nexus node watches Solana bridges"
+                        ));
                     }
                 };
                 ensure!(
@@ -661,7 +636,8 @@ impl Run for Args {
                         height <= original.height(),
                         "checkpoint newer than the selected cut"
                     );
-                    let proof = client.client().get_sumeragi_finality_proof(
+                    let proof = node_reads::certificate(
+                        client.client(),
                         NonZeroU64::new(height).ok_or_else(|| eyre!("zero checkpoint"))?,
                         iroha::data_model::block::consensus::SumeragiRootScope::Global,
                     )?;

@@ -26,9 +26,14 @@ pub(crate) fn installation_lapse(
     height: u64,
 ) -> Result<Option<&'static str>, StateStorageAdmissionError> {
     let unsupported = |reason| StateStorageAdmissionError::UnsupportedRuntime { height, reason };
-    if crate::runtime::parliament_anonymous_installed(current).map_err(unsupported)?
-        || !crate::runtime::parliament_anonymous_installed(successor).map_err(unsupported)?
-    {
+    let installs_parliament = !crate::runtime::parliament_anonymous_installed(current)
+        .map_err(unsupported)?
+        && crate::runtime::parliament_anonymous_installed(successor).map_err(unsupported)?;
+    let enables_polls = |root| {
+        crate::runtime::application_polls_enabled(root)
+            .map_err(|error| unsupported(error.to_string()))
+    };
+    if !installs_parliament && (enables_polls(current)? || !enables_polls(successor)?) {
         return Ok(None);
     }
     match validated_parameters(world) {

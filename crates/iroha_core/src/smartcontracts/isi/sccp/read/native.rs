@@ -24,7 +24,7 @@ use iroha_data_model::{
         SumeragiCommitCertificateV1,
         certified_result::{
             CertifiedResultError, CertifiedResultScope, CertifiedResultV1, MAX_HISTORY_SIZE,
-            SccpFinalityHeaderV1, X_LEN, body_digest,
+            SccpFinalityHeaderV1, X_LEN, body_digest, result_of_preimage,
         },
     },
 };
@@ -36,8 +36,7 @@ use iroha_sccp::{
     v1::{
         control::{ControlLeafV1, control_leaf},
         finality::{
-            CertificateError, MAX_RESULT_PREIMAGE_BYTES, QcFixedV1, check_signers,
-            result_of_preimage, rotation_cause, signers_from_bitmap,
+            CertificateError, QcFixedV1, check_signers, rotation_cause, signers_from_bitmap,
             verify_certificate_with_scratch,
         },
         hashes::{history_leaf, message_id, node, payload_hash, transfer_leaf},
@@ -51,12 +50,12 @@ use iroha_sumeragi::{
 
 use super::super::{generation_record::RetainedSccpGeneration, store};
 use crate::{
-    state::{State, StateReadOnly, StateView, StateViewError, WorldReadOnly},
+    state::{State, StateReadOnly, StateView, StateViewError, StateViewWaiter, WorldReadOnly},
     sumeragi::{
         crypto::BlsCrypto,
         finality::{
             NativeCommitCertificateDataV1, NativeCommitCertificateReadErrorV1,
-            read_commit_certificate,
+            outbound::OutboundAggregateV1, read_commit_certificate,
         },
     },
 };
@@ -157,18 +156,38 @@ pub struct SccpNativeReadControl<'a> {
     pub stop: &'a AtomicBool,
 }
 
-/// Attempt exactly one committed-view acquisition in the admitted worker.
+/// Run `work` on one committed view in the admitted worker.
+///
+/// Readers and a publishing block briefly hold the State while they register. The worker
+/// waits for exactly that release and then acquires every owner again, so simultaneous
+/// requests never refuse each other. The wait ends at the original deadline or stop flag,
+/// extends neither, and holds nothing of the refused attempt; whoever sets the stop flag
+/// must also unpark this worker.
 ///
 /// # Errors
-/// Preserves `StateViewError::Busy` and runtime/storage failures; checks the original
-/// stop/deadline before acquisition, before `work`, and before returning its response.
+/// Returns `StateViewError::Busy`, with its original release observation, only once the
+/// deadline has passed. Preserves runtime/storage failures; checks the original
+/// stop/deadline before every acquisition, before `work`, and before returning its response.
 pub fn with_state_view<T>(
     state: &State,
     control: SccpNativeReadControl<'_>,
+    waiter: &mut StateViewWaiter,
     work: impl FnOnce(&StateView<'_>) -> Result<T>,
 ) -> Result<T> {
-    deadline_check(control)?;
-    let view = state.try_view_once()?;
+    let view = loop {
+        deadline_check(control)?;
+        match state.try_view_once() {
+            Err(StateViewError::Busy(release)) => {
+                if !waiter.wait(&release, control.deadline, control.stop) {
+                    if control.stop.load(Ordering::Acquire) {
+                        return Err(SccpNativeReadError::Cancelled);
+                    }
+                    return Err(StateViewError::Busy(release).into());
+                }
+            }
+            acquired => break acquired?,
+        }
+    };
     deadline_check(control)?;
     let value = work(&view)?;
     deadline_check(control)?;
@@ -196,7 +215,8 @@ impl<T> SccpNativeDataV1<T> {
 pub enum SccpNativeProofAt {
     /// The record's own committed block.
     Record,
-    /// The captured committed tip (never a search for a more convenient active header).
+    /// The captured committed tip, or while validators vote with ML-DSA-65 the newest height
+    /// that has its outbound certificate. Never a search for a more convenient active header.
     Latest,
     /// One explicitly selected committed height.
     Height(NonZeroU64),
@@ -283,9 +303,23 @@ fn signing_generation<'a>(
     height: u64,
     control: SccpNativeReadControl<'_>,
 ) -> Result<&'a RetainedSccpGeneration> {
+    governing_generation(world, height, || deadline_check(control))
+}
+
+/// The retained generation whose executed range covers `height`. `check` runs once per
+/// visited record, so that a bounded request can stop the scan.
+///
+/// # Errors
+/// Unavailable when a record is malformed, ranges overlap or none covers `height`; else the
+/// error of `check`.
+pub(crate) fn governing_generation<'a>(
+    world: &'a (impl WorldReadOnly + ?Sized),
+    height: u64,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<&'a RetainedSccpGeneration> {
     let mut selected = None;
     for (number, record) in store::committee_generations::iter(world) {
-        deadline_check(control)?;
+        check()?;
         if !store::committee_generations::valid_entry(number, record) {
             return Err(SccpNativeReadError::Unavailable(
                 "malformed executed generation",
@@ -397,7 +431,7 @@ fn certificate(
     let original = read_commit_certificate(view, height, budget, control.deadline)?;
     deadline_check(control)?;
     project_original(
-        view.world(),
+        view,
         height,
         source,
         original.certificate(),
@@ -412,7 +446,7 @@ fn certificate(
 // this function verifies the original executed generation's certificate relation and
 // exact executed-frame binding without creating a destination trust capability.
 fn project_original(
-    world: &(impl WorldReadOnly + ?Sized),
+    view: &impl StateReadOnly,
     height: NonZeroU64,
     source: SourceIdentity,
     raw: &SumeragiCommitCertificateV1,
@@ -421,13 +455,8 @@ fn project_original(
     control: SccpNativeReadControl<'_>,
 ) -> Result<SccpCertificateV1> {
     deadline_check(control)?;
-    // Native consensus can carry a larger epoch transition. Enforce the external
-    // V1 limit before deriving the SCCP projection's scratch admission from it.
-    if raw.result_preimage.len() > MAX_RESULT_PREIMAGE_BYTES {
-        return Err(SccpNativeReadError::Invalid(
-            "original result exceeds the SCCP V1 preimage bound",
-        ));
-    }
+    // The native extent limits also bound the scratch admission. Destinations see the digest of
+    // the result body, never its length: rosters of ML-DSA-65 keys make the body a large one.
     raw.validate_shape()
         .map_err(|_| SccpNativeReadError::Invalid("original certificate component extent"))?;
     let decode_bytes = raw
@@ -478,7 +507,7 @@ fn project_original(
         if !x.is_active() {
             return Err(SccpNativeReadError::Inactive);
         }
-        let generation = signing_generation(world, height.get(), control)?;
+        let generation = signing_generation(view.world(), height.get(), control)?;
         if header.height != height.get()
             || qc.height != height.get()
             || x.height() != height.get()
@@ -496,30 +525,38 @@ fn project_original(
                 "original certificate, result and selected generation disagree",
             ));
         }
-        let signers = signers_from_bitmap(qc.signers.as_bytes(), generation.keys.len())
-            .ok_or(SccpNativeReadError::Invalid("native signer bitmap shape"))?;
+        let (signed_view, signers, aggregate_signature) = match qc.agg_sig.bls() {
+            Some(signature) => (
+                qc.view,
+                signers_from_bitmap(qc.signers.as_bytes(), generation.keys.len())
+                    .ok_or(SccpNativeReadError::Invalid("native signer bitmap shape"))?,
+                *signature,
+            ),
+            // The committee voted with ML-DSA-65: its shares made the outbound certificate.
+            None => {
+                let aggregate = outbound_aggregate(view, height.get())?;
+                (header.origin_view, aggregate.signers, aggregate.signature)
+            }
+        };
         check_signers(signers, generation.keys.len()).map_err(|_| {
             SccpNativeReadError::Invalid("native signer set is not an exact quorum")
         })?;
         let fixed = QcFixedV1 {
             epoch: qc.epoch.epoch,
             epoch_context: qc.epoch.context.0,
-            view: qc.view,
+            view: signed_view,
             block_hash: qc.block_hash.0,
             result_body: body_digest(&raw.result_preimage[X_LEN..]),
             signers,
         };
         deadline_check(control)?;
-        let data =
-            SccpCertificateV1 {
-                height: height.get(),
-                qc: fixed.encode(),
-                aggregate_signature: qc.agg_sig.bls().copied().ok_or(
-                    SccpNativeReadError::Invalid("SCCP V1 requires a BLS commit certificate"),
-                )?,
-                header: *x.as_bytes(),
-                committee: copy_slice(&generation.keys)?,
-            };
+        let data = SccpCertificateV1 {
+            height: height.get(),
+            qc: fixed.encode(),
+            aggregate_signature,
+            header: *x.as_bytes(),
+            committee: copy_slice(&generation.keys)?,
+        };
         data.check_shape()
             .map_err(|_| SccpNativeReadError::Invalid("native certificate shape"))?;
         deadline_check(control)?;
@@ -531,6 +568,57 @@ fn project_original(
             ));
         }
         Ok(data)
+    })
+}
+
+// The stored certificate of a block whose committee voted with ML-DSA-65. It is offered data:
+// the caller verifies it against the original block like any other certificate.
+fn outbound_aggregate(view: &impl StateReadOnly, height: u64) -> Result<OutboundAggregateV1> {
+    view.kura()
+        .outbound_certificates()
+        .ok_or(SccpNativeReadError::Unavailable(
+            "this node keeps no outbound certificates",
+        ))?
+        .aggregate(height)
+        .map_err(|_| SccpNativeReadError::Unavailable("outbound certificate storage"))?
+        .ok_or(SccpNativeReadError::Unavailable(
+            "the outbound certificate is not complete yet",
+        ))
+}
+
+// The height that "latest" names. Without outbound certificates, and when the tip needs none,
+// it is the tip itself.
+fn latest_height(view: &impl StateReadOnly, source: SourceIdentity) -> Result<u64> {
+    let Some(certificates) = view.kura().outbound_certificates() else {
+        return Ok(source.height);
+    };
+    certificates
+        .latest(source.height)
+        .map(|latest| latest.unwrap_or(source.height))
+        .map_err(|_| SccpNativeReadError::Unavailable("outbound certificate storage"))
+}
+
+// The height of the certificate for a record of `recorded`. An explicit lower height is an
+// invalid request; a latest certificate below the record is one that is still on its way.
+fn selected_height(
+    view: &impl StateReadOnly,
+    at: SccpNativeProofAt,
+    recorded: u64,
+    source: SourceIdentity,
+    refusal: &'static str,
+) -> Result<u64> {
+    let selected = match at {
+        SccpNativeProofAt::Record => recorded,
+        SccpNativeProofAt::Latest => latest_height(view, source)?,
+        SccpNativeProofAt::Height(height) => height.get(),
+    };
+    if selected >= recorded {
+        return Ok(selected);
+    }
+    Err(if at == SccpNativeProofAt::Latest {
+        SccpNativeReadError::Unavailable("the outbound certificate is not complete yet")
+    } else {
+        SccpNativeReadError::Request(refusal)
     })
 }
 
@@ -588,7 +676,8 @@ fn verify_original_relation(
     Ok(Hash32(verified.result))
 }
 
-/// Read an original active native certificate at `height`, or the captured tip for `None`.
+/// Read an original active native certificate at `height`, or the latest one for `None`
+/// ([`SccpNativeProofAt::Latest`]).
 /// A genesis-only tip has no Commit certificate: latest is unavailable, not an invalid selector.
 ///
 /// # Errors
@@ -607,7 +696,11 @@ pub fn finality(
             "the original tip has no Commit certificate yet",
         ));
     }
-    let height = checked_height(height.map_or(source.height, NonZeroU64::get), source)?;
+    let height = match height {
+        Some(height) => height.get(),
+        None => latest_height(view, source)?,
+    };
+    let height = checked_height(height, source)?;
     let charge =
         budget.try_reserve_bytes(size_of::<SccpCertificateV1>() + CERTIFICATE_HEAP_BYTES)?;
     let data = certificate(view, height, source, budget, control)?;
@@ -765,16 +858,8 @@ pub fn message_proof(
             "message payload, identity and recorded leaf disagree",
         ));
     }
-    let selected = match at {
-        SccpNativeProofAt::Record => record.height,
-        SccpNativeProofAt::Latest => source.height,
-        SccpNativeProofAt::Height(height) => height.get(),
-    };
-    if selected < record.height {
-        return Err(SccpNativeReadError::Request(
-            "certificate precedes the record",
-        ));
-    }
+    let refusal = "certificate precedes the record";
+    let selected = selected_height(view, at, record.height, source, refusal)?;
     let charge = budget.try_reserve_bytes(
         size_of::<SccpMessageProofBundleV1>()
             + CERTIFICATE_HEAP_BYTES
@@ -871,16 +956,8 @@ pub fn control_proof(
             "native control fields and stored leaf disagree",
         ));
     }
-    let selected = match at {
-        SccpNativeProofAt::Record => record.height,
-        SccpNativeProofAt::Latest => source.height,
-        SccpNativeProofAt::Height(height) => height.get(),
-    };
-    if selected < record.height {
-        return Err(SccpNativeReadError::Request(
-            "certificate precedes the control",
-        ));
-    }
+    let refusal = "certificate precedes the control";
+    let selected = selected_height(view, at, record.height, source, refusal)?;
     let charge = budget.try_reserve_bytes(
         size_of::<SccpControlProofBundleV1>() + CERTIFICATE_HEAP_BYTES + PATH_HEAP_BYTES,
     )?;

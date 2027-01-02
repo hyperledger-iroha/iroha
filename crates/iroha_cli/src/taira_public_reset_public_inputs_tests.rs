@@ -533,7 +533,7 @@ fn beacon_public_preparation_derives_native_network_bound_seats_and_rejects_subs
             Some("beacon.toml")
         );
         let expected = format!(
-            "/var/lib/taira/.public-reset-control-v1/beacon/{network_root}/ceremony/attempt-{attempt}-seat-{seat}/iroha-global-beacon-partial-signer-v1.norito"
+            "/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon/{network_root}/ceremony/attempt-{attempt}-seat-{seat}/iroha-global-beacon-partial-signer-v1.norito"
         );
         assert_eq!(
             unit.get("credential_path").unwrap().as_str(),

@@ -6,12 +6,17 @@
 
 use super::*;
 use iroha_crypto::MerkleProof;
-use iroha_data_model::block::execution_output::ExecutionOutputV1;
+use iroha_data_model::{
+    block::execution_output::ExecutionOutputV1, sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES,
+};
 use norito::json::{BoundedJsonError, FastJsonWrite, JsonWriteSink};
 
 const ENDPOINT: &str = "/v1/explorer/transactions/{hash}/proof";
 /// Public JSON carrier ceiling, additionally restricted by the admitted query budget.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+// The bounds of `SumeragiCommitCertificateV1::validate_shape`; a test holds them equal.
+const MAX_COMMIT_HEADER_BYTES: usize = 64 * 1024;
+const MAX_COMMIT_QC_BYTES: usize = 128 * 1024;
 
 #[derive(crate::json_macros::JsonSerialize)]
 struct TransactionProof<'a> {
@@ -159,14 +164,12 @@ fn projection<'a>(
     let entrypoint_proof = block.network_input_proof(input_index).ok_or_else(invalid)?;
     let output_proof = block.output_proof(output_index).ok_or_else(invalid)?;
     let certificate = block.commit_certificate().ok_or_else(invalid)?;
-    for (bytes, limit) in [
-        (certificate.consensus_header(), 64 * 1024),
-        (certificate.commit_qc(), 4 * 1024),
-        (certificate.result_preimage(), 64 * 1024),
-    ] {
-        if bytes.is_empty() || bytes.len() > limit {
-            return Err(invalid());
-        }
+    if !certificate_fits(
+        certificate.consensus_header(),
+        certificate.commit_qc(),
+        certificate.result_preimage(),
+    ) {
+        return Err(invalid());
     }
     Ok(TransactionProof {
         version: 1,
@@ -190,9 +193,51 @@ fn projection<'a>(
     })
 }
 
+/// Whether every component is present and within its bound in the native certificate.
+fn certificate_fits(consensus_header: &[u8], commit_qc: &[u8], result_preimage: &[u8]) -> bool {
+    [
+        (consensus_header, MAX_COMMIT_HEADER_BYTES),
+        (commit_qc, MAX_COMMIT_QC_BYTES),
+        (result_preimage, MAX_RESULT_PREIMAGE_BYTES),
+    ]
+    .iter()
+    .all(|(bytes, limit)| !bytes.is_empty() && bytes.len() <= *limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_transaction_proof_accepts_exactly_the_native_certificate_sizes() {
+        let limits = [
+            MAX_COMMIT_HEADER_BYTES,
+            MAX_COMMIT_QC_BYTES,
+            MAX_RESULT_PREIMAGE_BYTES,
+        ];
+        let mut cases = vec![([1_024, 10_157, 30_742], true), (limits, true)];
+        for index in 0..limits.len() {
+            for size in [0, limits[index] + 1] {
+                let mut sizes = limits;
+                sizes[index] = size;
+                cases.push((sizes, false));
+            }
+        }
+        for (sizes, fits) in cases {
+            let [consensus_header, commit_qc, result_preimage] = sizes.map(|size| vec![0xA5; size]);
+            assert_eq!(
+                certificate_fits(&consensus_header, &commit_qc, &result_preimage),
+                fits,
+                "{sizes:?}",
+            );
+            let native = iroha_data_model::sumeragi_finality::SumeragiCommitCertificateV1 {
+                consensus_header,
+                commit_qc,
+                result_preimage,
+            };
+            assert_eq!(native.validate_shape().is_ok(), fits, "{sizes:?}");
+        }
+    }
 
     #[test]
     fn explorer_transaction_proof_base64_preserves_padding_and_exact_sink_bounds() {

@@ -131,6 +131,69 @@ fn explorer_transaction_proof_signs_exact_read_with_fresh_native_auth_and_cap() 
 }
 
 #[test]
+fn explorer_transaction_proof_accepts_large_instructions_and_full_native_certificates() {
+    use iroha_data_model::{
+        isi::runtime_carrier::StageRuntimeCarrierArtifactV1, smart_contract::ContractArtifactId,
+    };
+    use iroha_model_base::topology::DataSpaceId;
+    let client = client_with_base_url(base_url());
+    let mut proof = evidence(&client);
+    let instruction = StageRuntimeCarrierArtifactV1 {
+        artifact_id: ContractArtifactId::new(DataSpaceId::new(71), Hash::new(b"full artifact")),
+        code: vec![0xA5; 450_794],
+    };
+    let signed = TransactionBuilder::new(
+        client.network_id,
+        client.account.clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([instruction])
+    .try_sign(client.key_pair.private_key())
+    .expect("large signed instruction");
+    proof.transaction.entrypoint = TransactionEntrypoint::External(signed);
+    let hash = proof.transaction.entrypoint.hash();
+    proof.transaction.entrypoint_hash = hash;
+    let encoded = |length| base64::engine::general_purpose::STANDARD.encode(vec![0xA5; length]);
+    proof.certificate.consensus_header = encoded(MAX_COMMIT_HEADER_BYTES);
+    proof.certificate.commit_qc = encoded(MAX_COMMIT_QC_BYTES);
+    proof.certificate.result_preimage = encoded(MAX_RESULT_PREIMAGE_BYTES);
+    let actual = read(&client, hash, &norito::json::to_json(&proof).unwrap())
+        .expect("one large instruction and a full-size certificate fit the response budget");
+    assert_eq!(actual.transaction, proof.transaction);
+    assert_eq!(actual.certificate.commit_qc, proof.certificate.commit_qc);
+    proof.certificate.result_preimage = encoded(MAX_RESULT_PREIMAGE_BYTES + 1);
+    assert!(proof.validate_bindings(&client.network_id, hash).is_err());
+    proof.certificate.result_preimage = encoded(MAX_RESULT_PREIMAGE_BYTES);
+    proof.certificate.consensus_header = encoded(MAX_COMMIT_HEADER_BYTES + 1);
+    assert!(proof.validate_bindings(&client.network_id, hash).is_err());
+}
+
+#[test]
+fn explorer_transaction_proof_bounds_are_those_of_the_native_certificate() {
+    let limits = [
+        MAX_COMMIT_HEADER_BYTES,
+        MAX_COMMIT_QC_BYTES,
+        MAX_RESULT_PREIMAGE_BYTES,
+    ];
+    let fits = |sizes: [usize; 3]| {
+        let [consensus_header, commit_qc, result_preimage] = sizes.map(|size| vec![0xA5; size]);
+        iroha_data_model::sumeragi_finality::SumeragiCommitCertificateV1 {
+            consensus_header,
+            commit_qc,
+            result_preimage,
+        }
+        .validate_shape()
+        .is_ok()
+    };
+    assert!(fits(limits));
+    for index in 0..limits.len() {
+        let mut sizes = limits;
+        sizes[index] += 1;
+        assert!(!fits(sizes), "{sizes:?}");
+    }
+}
+
+#[test]
 fn explorer_transaction_proof_preserves_a_visible_sealed_reveal() {
     let client = client_with_base_url(base_url());
     let mut proof = evidence(&client);
@@ -216,8 +279,8 @@ fn explorer_transaction_proof_rejects_binding_substitution_and_malformed_carrier
             7 => proof.transaction.output_proof = MerkleProof::from_audit_path(1, vec![None; 33]),
             8 => proof.certificate.commit_qc = "BAU".to_owned(),
             9 => {
-                proof.certificate.commit_qc =
-                    base64::engine::general_purpose::STANDARD.encode(vec![0; 4097])
+                proof.certificate.commit_qc = base64::engine::general_purpose::STANDARD
+                    .encode(vec![0; MAX_COMMIT_QC_BYTES + 1])
             }
             10 => proof.transaction.output_proof = MerkleProof::from_audit_path(1, Vec::new()),
             _ => unreachable!(),

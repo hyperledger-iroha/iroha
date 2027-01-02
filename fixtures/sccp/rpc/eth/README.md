@@ -47,7 +47,7 @@ SCCP events run over EDR-shaped blocks finalized by the synthetic beacon chain
 ## Recapture
 
 ```text
-python3 fixtures/sccp/rpc/eth/capture.py fixtures/sccp/rpc/eth
+python3 fixtures/sccp/rpc/eth/capture.py mainnet fixtures/sccp/rpc/eth
 ```
 
 The script captures everything within a few minutes so that `E` is still
@@ -73,7 +73,7 @@ curl -s -X POST -H 'content-type: application/json' \
   https://eth.drpc.org
 ```
 
-After a recapture, update the block numbers (`EVENT_BLOCK`, `FINALIZED_BLOCK`)
-and period numbers in `crates/iroha_sccp/tests/ethereum_light_client.rs`, and
+After a recapture, update `MAINNET_CAPTURE` in
+`crates/iroha_sccp/tests/ethereum_light_client.rs`, and
 `MAINNET_EVENT`, `MAINNET_FINALIZED` and the periods in
 `crates/iroha_sccp_rpc/src/builders/ethereum/evidence_tests.rs`.

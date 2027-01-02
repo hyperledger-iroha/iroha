@@ -4647,7 +4647,20 @@ mod run {
     ) -> Result<(), Error> {
         receive_credit_encode_with_prefix(message, output, &[])
     }
-    pub(super) fn receive_credit_decode<T: Pload + ClassifyTopic>(
+    /// Report a frame that this node refuses before decoding it. The refusal ends the connection
+    /// and the peer may repeat the frame on the next one, so this warns at most once a minute.
+    fn refuse_frame(topic: Topic, framed_len: usize, reason: &ncore::Error) -> Error {
+        use crate::sampler::LogSampler;
+        static SAMPLER: std::sync::OnceLock<Mutex<LogSampler>> = std::sync::OnceLock::new();
+        let sampler = SAMPLER.get_or_init(|| Mutex::new(LogSampler::new()));
+        if let Ok(mut sampler) = sampler.lock()
+            && let Some(suppressed) = sampler.should_log(Duration::from_mins(1))
+        {
+            iroha_logger::warn!(?topic, framed_len, %reason, suppressed, "Refused a peer's frame before decoding it");
+        }
+        Error::Format
+    }
+    pub(crate) fn receive_credit_decode<T: Pload + ClassifyTopic>(
         frame: &[u8],
         admitted: crate::TransportAdmissionClass,
         caps: crate::network::TopicFrameCaps,
@@ -4685,14 +4698,15 @@ mod run {
         // it would walk every enclosing length-delimited field again.
         let cap = caps.for_topic(raw_topic);
         if frame.len() > cap {
-            iroha_logger::debug!(topic = ?raw_topic, framed_len = frame.len(), cap, "Rejected grant-framed peer payload above its topic cap");
-            return Err(Error::Format);
+            let reason = ncore::Error::ArchiveLengthExceeded {
+                length: u64::try_from(frame.len()).unwrap_or(u64::MAX),
+                limit: u64::try_from(cap).unwrap_or(u64::MAX),
+            };
+            return Err(refuse_frame(raw_topic, frame.len(), &reason));
         }
         let limits = if T::HAS_INBOUND_DECODE_LIMITS {
-            T::inbound_decode_limits(payload, frame.len(), flags).map_err(|error| {
-                iroha_logger::debug!(%error, "Rejected grant-framed peer payload");
-                Error::Format
-            })?
+            T::inbound_decode_limits(payload, frame.len(), flags)
+                .map_err(|reason| refuse_frame(raw_topic, frame.len(), &reason))?
         } else {
             None
         };
@@ -7784,7 +7798,9 @@ mod handshake_flow {
 pub(crate) use run::data_message_wire_len;
 pub(crate) use run::{checked_data_message_wire_len, data_message_wire_len_from_payload_len};
 #[cfg(any(test, feature = "test-fixtures"))]
-pub(crate) use run::{materialized_data_message_wire_len, receive_credit_encode};
+pub(crate) use run::{
+    materialized_data_message_wire_len, receive_credit_decode, receive_credit_encode,
+};
 pub mod message {
     //! Module for peer messages
     use super::*;

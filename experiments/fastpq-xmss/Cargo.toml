@@ -15,7 +15,7 @@ required-features = ["prover"]
 
 [features]
 default = ["prover"]
-prover = []
+prover = ["dep:keccak_gkr"]
 
 [workspace]
 members = ["gkr"]
@@ -29,7 +29,7 @@ iroha_measurement = { path = "../../crates/iroha_measurement" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 primitives = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 fiat_shamir_prover = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
-keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898", optional = true }
 pcs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 verifier = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
 parallel = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }

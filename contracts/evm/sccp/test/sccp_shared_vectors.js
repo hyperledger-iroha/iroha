@@ -11,7 +11,7 @@ const m = require("./sccp_v1_model.js");
 const h = require("./sccp_edr_harness.js");
 const r = require("./sccp_replay.js");
 const { ethers, REPO } = m;
-const profiles = [m.PROFILES.ethereum, m.PROFILES.bsc];
+const profiles = Object.values(m.PROFILES);
 const load = (name) => JSON.parse(fs.readFileSync(path.join(REPO, "fixtures/sccp", name), "utf8"));
 const payload = load("payload_v1.json");
 const tree = load("commitment_tree_v1.json");
@@ -60,9 +60,9 @@ function pinRows() {
     transfers: native.transfers.length, evmTransfers: native.transfers.filter((row) => row.log).length,
     voids: native.voids.length, voidLogs: native.voids.reduce((sum, row) => sum + row.logs.length, 0),
   }, {
-    directions: 12, evmDirections: 4, refusals: 35, treeLeaves: 512, treeRoots: 18,
+    directions: 14, evmDirections: 6, refusals: 38, treeLeaves: 512, treeRoots: 18,
     treePaths: 665, negatives: 6, examples: 3, historyLeaves: 40, historyRoots: 40,
-    historyPaths: 820, transfers: 5, evmTransfers: 2, voids: 2, voidLogs: 4,
+    historyPaths: 820, transfers: 7, evmTransfers: 3, voids: 2, voidLogs: 4,
   });
   for (const row of tree.trees) assert.equal(row.paths.length, row.count, `all ${row.count} tree positions`);
   for (const row of history.sizes) assert.equal(row.paths.length, row.size, `all ${row.size} history positions`);
@@ -200,7 +200,7 @@ async function replayHistory(hardfork, ledger, modelDestination) {
 const receiptLogs = (receipt, topic) => receipt.logs.filter((log) => log.topics[0] === topic)
   .map((log) => ({ address: log.address.toLowerCase(), topics: [...log.topics], data: log.data }));
 
-/** Actual ETH/BSC burns and voids, compared byte-for-byte with the native-event goldens. */
+/** Actual burns and voids of every EVM profile, compared byte-for-byte with the native-event goldens. */
 async function replayNativeEvents(hardfork, ledger, modelDestination) {
   for (const profile of profiles) {
     for (const row of native.transfers.filter((entry) => entry.source_profile === profile.network)) {

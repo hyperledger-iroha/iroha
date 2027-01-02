@@ -888,6 +888,16 @@ async fn anchor_admission_funds_a_complete_scan_without_replacing_inherited_limi
             fanout_memory: None,
         }
     }
+    // Every admission below finds its credit free, so it never has to wait.
+    fn admit(
+        app: &SharedAppState,
+        selection: Selection,
+        admission: crate::QueryAdmissionPermit,
+    ) -> Result<Result<crate::QueryAdmissionPermit, Response>, Error> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        futures::FutureExt::now_or_never(admit_memory(app, selection, admission, deadline))
+            .expect("free credit is granted at once")
+    }
 
     // Reuse one genuine successor frame to exercise the original Kura reader and
     // header decoder 4096 times. This isolates the cumulative admission defect;
@@ -929,20 +939,17 @@ async fn anchor_admission_funds_a_complete_scan_without_replacing_inherited_limi
     };
     let anchor = Selection::Anchor(NonZeroU64::new(1).unwrap());
     {
-        let mut ordinary = admission();
-        assert!(
-            admit_memory(&app, Selection::FastPause, &mut ordinary)
-                .unwrap()
-                .is_none()
-        );
+        let ordinary = admit(&app, Selection::FastPause, admission())
+            .unwrap()
+            .unwrap();
         let inherited = HistoryProducerOwner::from_admission(&ordinary).unwrap();
         let limit = inherited.allocation_limit_for_test();
         inherited.physical_scope(|| {
-            assert!(admit_memory(&app, anchor, &mut ordinary).unwrap().is_none());
+            let ordinary = admit(&app, anchor, ordinary).unwrap().unwrap();
             let preserved = HistoryProducerOwner::from_admission(&ordinary).unwrap();
             assert!(preserved.cold_frames().same_pool(inherited.cold_frames()));
             assert_eq!(preserved.allocation_limit_for_test(), limit);
-            assert!(admit_memory(&app, anchor, &mut admission()).is_err());
+            assert!(admit(&app, anchor, admission()).is_err());
         });
         let (completed, result) = scan(&inherited);
         assert!(completed > 0 && completed < 4096);
@@ -952,8 +959,7 @@ async fn anchor_admission_funds_a_complete_scan_without_replacing_inherited_limi
         );
     }
     {
-        let mut original = admission();
-        assert!(admit_memory(&app, anchor, &mut original).unwrap().is_none());
+        let original = admit(&app, anchor, admission()).unwrap().unwrap();
         let owner = HistoryProducerOwner::from_admission(&original).unwrap();
         let (completed, result) = scan(&owner);
         result.expect("configured original native-finality admission funds the chunk scan");
@@ -967,149 +973,179 @@ async fn anchor_admission_funds_a_complete_scan_without_replacing_inherited_limi
     // An operator's smaller configured ceiling must refuse rather than silently
     // adopting the default, retrying under a new owner or clearing decoder scopes.
     Arc::get_mut(&mut app).unwrap().finality_working_set_bytes = 48_000_000;
-    let mut constrained = admission();
-    let refusal = admit_memory(&app, anchor, &mut constrained)
+    let refusal = admit(&app, anchor, admission())
         .unwrap()
+        .err()
         .expect("native profile floor exceeds the explicitly reduced ceiling");
     assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(constrained.fanout_memory.is_none());
 }
 
-async fn response_code(response: Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    let error: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    error
-        .get("code")
-        .and_then(norito::json::Value::as_str)
-        .unwrap()
-        .to_owned()
+/// One reader of the page at the credit of a single working set.
+async fn capabilities_status(app: &SharedAppState, deadline: Instant) -> StatusCode {
+    let remote = "127.0.0.1:1234".parse().unwrap();
+    serve(
+        app.clone(),
+        Selection::Capabilities,
+        deadline,
+        HeaderMap::new(),
+        remote,
+    )
+    .await
+    .unwrap()
+    .status()
 }
 
-/// The smallest routed-read grant is below the fixed scratch of the certificate reader. The
-/// middleware must see that refusal, or no message or control proof is ever served.
+/// An app whose query memory serves exactly one ordinary reader at a time.
+fn one_reader_app() -> (
+    SharedAppState,
+    Box<iroha_core::sumeragi::test_chain::CertifiedTestChain>,
+) {
+    let (mut app, chain) = genesis_finality_app();
+    let fixture = std::sync::Arc::get_mut(&mut app).unwrap();
+    let bytes = fixture.query_fanout_working_set_bytes;
+    fixture.query_fanout_inflight = crate::ByteWeightedMemoryPool::new(bytes).unwrap();
+    (app, chain)
+}
+
+/// More people open the bridge page together than the query memory serves at one moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readers_beyond_the_query_memory_wait_for_one_another() {
+    let (app, _chain) = one_reader_app();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let alone = capabilities_status(&app, deadline).await;
+    assert_ne!(alone, StatusCode::TOO_MANY_REQUESTS);
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let together =
+        futures::future::join_all((0..20).map(|_| capabilities_status(&app, deadline))).await;
+    assert_eq!(together, [alone; 20]);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+    let pool = &app.query_fanout_inflight;
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+}
+
 #[tokio::test]
-async fn a_routed_proof_refused_by_the_smallest_grant_is_read_again_with_a_larger_one() {
-    use std::sync::{Arc, Mutex};
+async fn a_memory_wait_holds_no_worker_and_ends_at_the_first_deadline() {
+    let (mut app, _chain) = one_reader_app();
+    // A clock that stood still while the chain was built would put the deadlines in the past.
+    tokio::time::pause();
+    for (queue_ms, route_ms, status) in [
+        (0, 60_000, StatusCode::TOO_MANY_REQUESTS),
+        (30_000, 60_000, StatusCode::TOO_MANY_REQUESTS),
+        (60_000, 30_000, StatusCode::REQUEST_TIMEOUT),
+    ] {
+        std::sync::Arc::get_mut(&mut app)
+            .unwrap()
+            .query_queue_timeout = Duration::from_millis(queue_ms);
+        let occupied = crate::try_acquire_new_query_fanout_memory(&app).unwrap();
+        let query = app.query_inflight.available_permits();
+        let heavy = app.query_heavy_inflight.available_permits();
+        let waiters = app.app_routed_read_waiters.available_permits();
+        let started = tokio::time::Instant::now();
+        let end = started + Duration::from_millis(route_ms);
+        if queue_ms > 0 {
+            let mut read = Box::pin(capabilities_status(&app, end.into_std()));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(app.query_inflight.available_permits(), query);
+            assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+            assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
+        }
+        assert_eq!(capabilities_status(&app, end.into_std()).await, status);
+        let budget = Duration::from_millis(queue_ms.min(route_ms));
+        assert!(started.elapsed() >= budget);
+        assert!(started.elapsed() <= budget + Duration::from_millis(1));
+        assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+        drop(occupied);
+    }
+}
+
+/// The smallest owner cannot hold the parser allowance of one certificate. Without the mark that
+/// its own limit refused the read, every proof request ended there with `sccp_capacity`.
+#[tokio::test]
+async fn a_proof_read_moves_on_to_an_owner_that_can_hold_its_certificate() {
+    use axum::{Router, body::Body, http::Request, response::IntoResponse as _};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use tower::ServiceExt as _;
 
     let (app, mut chain) = genesis_finality_app();
     chain.commit(Vec::new());
-    let available = app.query_fanout_inflight.available_permits();
-    let remote: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-    for descriptor in [sccp::MESSAGE_PROOF, sccp::CONTROL_PROOF] {
-        let grants = Arc::new(Mutex::new(Vec::new()));
-        let (seen, state) = (Arc::clone(&grants), app.clone());
-        let router = axum::Router::new()
-            .route(
-                descriptor.path(),
-                axum::routing::get(move || {
-                    let (seen, state) = (Arc::clone(&seen), state.clone());
-                    async move {
-                        let owner = HistoryProducerOwner::current().unwrap();
-                        seen.lock()
-                            .unwrap()
-                            .push(owner.cold_frames().limit_bytes());
-                        drop(owner);
-                        // The same certificate read as in a proof, without a stored message.
-                        serve(
-                            state,
-                            Selection::Finality(NonZeroU64::new(2)),
-                            Instant::now() + Duration::from_secs(30),
-                            HeaderMap::new(),
-                            remote,
-                        )
-                        .await
-                    }
-                }),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                app.clone(),
-                crate::enforce_app_routed_read_http_admission,
-            ))
-            .layer(axum::middleware::from_fn(
-                move |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
-                    request
-                        .extensions_mut()
-                        .insert(crate::MatchedRouteMetadata::from_descriptor(descriptor));
-                    next.run(request).await
-                },
-            ));
-        let path = descriptor
-            .path()
-            .replace("{message_id}", &"01".repeat(32))
-            .replace("{network}", "ethereum")
-            .replace("{revision}", "1")
-            .replace("{control_nonce}", "1");
-        let request = axum::http::Request::builder()
-            .uri(path)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let response = router.oneshot(request).await.unwrap();
-        // The chain has no active bridge, so a complete read ends in that refusal.
-        assert_eq!(response_code(response).await, "sccp_unavailable");
-        let grants = grants.lock().unwrap().clone();
-        assert_eq!(grants.len(), 2, "{grants:?}");
-        assert!(grants[0] < 1024 * 1024 && grants[1] > 1024 * 1024);
-        assert_eq!(app.query_fanout_inflight.available_permits(), available);
-    }
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let handler = {
+        let (app, attempts) = (app.clone(), Arc::clone(&attempts));
+        move || {
+            let app = app.clone();
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                serve(
+                    app,
+                    Selection::Finality(NonZeroU64::new(2)),
+                    Instant::now() + Duration::from_secs(30),
+                    HeaderMap::new(),
+                    "127.0.0.1:1234".parse().unwrap(),
+                )
+                .await
+                .unwrap_or_else(axum::response::IntoResponse::into_response)
+            }
+        }
+    };
+    let response = Router::new()
+        .route(sccp::MESSAGE_PROOF.path(), axum::routing::get(handler))
+        .layer(axum::middleware::from_fn_with_state(
+            app,
+            crate::enforce_app_routed_read_http_admission,
+        ))
+        .layer(axum::middleware::from_fn(
+            |mut request: Request<Body>, next: axum::middleware::Next| async move {
+                request
+                    .extensions_mut()
+                    .insert(crate::MatchedRouteMetadata::from_descriptor(
+                        sccp::MESSAGE_PROOF,
+                    ));
+                next.run(request).await.into_response()
+            },
+        ))
+        .oneshot(
+            Request::builder()
+                .uri(sccp::MESSAGE_PROOF.path().replace("{message_id}", "00"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    // The certificate was read: this chain has no SCCP, which only its result tells.
+    assert_eq!(
+        json.get("message").and_then(norito::json::Value::as_str),
+        Some(SccpNativeReadError::Inactive.to_string().as_str())
+    );
+    assert!(
+        attempts.load(Ordering::SeqCst) > 1,
+        "a larger owner is tried"
+    );
 }
 
-/// A handoff is proven only by the last block of its generation, so a certificate too large
-/// for the ordinary grant is read under the grant of the native finality routes.
-#[tokio::test]
-async fn a_certificate_beyond_the_ordinary_grant_is_read_with_the_finality_grant() {
-    let (mut app, mut chain) = genesis_finality_app();
-    chain.commit(Vec::new());
-    let ordinary = 20_000_000;
-    let finality = {
-        let fixture = std::sync::Arc::get_mut(&mut app).unwrap();
-        fixture.query_fanout_working_set_bytes = ordinary;
-        fixture.finality_working_set_bytes
+#[test]
+fn only_limits_of_the_request_owner_ask_for_a_larger_one() {
+    use iroha_core::sumeragi::finality::NativeCommitCertificateReadErrorV1 as Read;
+    let refusal = || {
+        iroha_allocation::AllocationBudget::new(0)
+            .try_reserve_bytes(1)
+            .unwrap_err()
     };
-    let read = |app: SharedAppState| async move {
-        let response = handler_finality(
-            State(app),
-            Path("2".into()),
-            Extension(RouteExecutionDeadline(
-                Instant::now() + Duration::from_secs(30),
-            )),
-            HeaderMap::new(),
-            ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-        );
-        // A capacity refusal is encoded in the format negotiated for the request.
-        let response = crate::utils::with_current_response_format(ResponseFormat::Json, response)
-            .await
-            .unwrap();
-        (response.status(), response_code(response).await)
-    };
-    let available = app.query_fanout_inflight.available_permits();
-    assert_eq!(
-        read(app.clone()).await,
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sccp_unavailable".to_owned()
-        )
-    );
-    assert_eq!(app.query_fanout_inflight.available_permits(), available);
-
-    // An operator's smaller finality ceiling still refuses.
-    assert!(finality > ordinary);
-    std::sync::Arc::get_mut(&mut app)
-        .unwrap()
-        .finality_working_set_bytes = ordinary;
-    let (status, code) = read(app.clone()).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{code}");
-    assert_eq!(app.query_fanout_inflight.available_permits(), available);
-
-    for (selection, exact) in [
-        (Selection::Finality(None), true),
-        (Selection::Rotations { after: 1, limit: 1 }, true),
-        (Selection::Committee(None), false),
-        (Selection::Capabilities, false),
+    for (error, owner) in [
+        (SccpNativeReadError::Allocation(refusal()), true),
+        (SccpNativeReadError::Source(Read::Allocation), true),
+        (SccpNativeReadError::Source(Read::Height), false),
+        (SccpNativeReadError::PhysicalAllocation, false),
+        (SccpNativeReadError::NotFound("record"), false),
+        (SccpNativeReadError::Deadline, false),
     ] {
-        assert_eq!(selection.needs_exact_block(), exact, "{selection:?}");
+        assert_eq!(refused_by_owner_limit(&error), owner, "{error}");
     }
 }
 
@@ -1342,11 +1378,6 @@ async fn permanent_state_and_source_refusals_retain_their_original_mapping() {
             "sccp_capacity",
         ),
     ] {
-        // Only the request's own limit is worth another read with a larger grant.
-        assert_eq!(
-            refused_by_grant(&error),
-            matches!(error, SccpNativeReadError::Source(_))
-        );
         let actual = source_error(&error);
         let expected =
             super::super::error(StatusCode::SERVICE_UNAVAILABLE, code, error.to_string());

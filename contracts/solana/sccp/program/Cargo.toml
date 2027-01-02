@@ -1,0 +1,53 @@
+[package]
+name = "sccp-solana"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "SCCP v1 destination for Taira XOR on Solana (specs/sccp_solana.md)"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "sccp-hint"
+required-features = ["host"]
+
+[features]
+no-entrypoint = []
+# Named by the entrypoint macro.
+custom-heap = []
+custom-panic = []
+# Host implementation of the BLS12-381 syscalls and the relayer hint generator. Never for SBF.
+host = ["dep:agave-bls12-381", "no-entrypoint"]
+
+[dependencies]
+solana-program = { version = "=4.0.0", default-features = false }
+solana-define-syscall = "=5.1.0"
+solana-keccak-hasher = { version = "=3.1.0", features = ["sha3"] }
+solana-sha256-hasher = { version = "=3.1.0", features = ["sha2"] }
+solana-sdk-ids = "=3.1.0"
+solana-system-interface = { version = "=3.1.0", features = ["bincode"] }
+spl-token = { version = "=9.0.0", features = ["no-entrypoint"] }
+
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+agave-bls12-381 = { version = "=4.0.0-rc.0", features = ["agave-unstable-api"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+# Tests hash to the curve in software, so they need optimized field arithmetic.
+[profile.dev]
+opt-level = 2
+debug = 1
+
+[profile.release]
+overflow-checks = true
+codegen-units = 1
+lto = true
+opt-level = 3
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

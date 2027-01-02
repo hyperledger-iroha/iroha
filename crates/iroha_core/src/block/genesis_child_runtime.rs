@@ -139,14 +139,21 @@ fn require_poll_roster(block: &SignedBlock) -> Result<(), BlockValidationError> 
     })?;
     // The authenticated reader has already checked one authority across the
     // complete block and bound each XMSS key to its ML-DSA committee seat.
-    if signed.metadata().sumeragi_context.root_scope != SumeragiRootScope::Global
-        || signed.xmss_roster().is_none()
+    let global = signed.metadata().sumeragi_context.root_scope == SumeragiRootScope::Global;
+    let has_xmss = signed.xmss_roster().is_some();
+    let epoch = signed.into_parts().0;
+    if !global
+        || !has_xmss
         || !block.external_transactions().next().is_some_and(|tx| {
             tx.authority().single_key_algorithm() == Ok(iroha_crypto::Algorithm::MlDsa)
         })
+        || !crate::governance::application_poll::mldsa::eligible_strict_poll_epoch(
+            &epoch,
+            &NetworkId::from_genesis_hash(block.hash()),
+        )
     {
         return Err(invalid(
-            "threshold polls require global ML-DSA genesis and the signed XMSS roster",
+            "strict polls require global ML-DSA genesis, NPoS and the signed XMSS roster for its beacon",
         ));
     }
     Ok(())

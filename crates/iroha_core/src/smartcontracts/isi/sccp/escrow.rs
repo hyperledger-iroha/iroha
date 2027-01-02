@@ -2,8 +2,7 @@
 //! implemented the escrow identity and recognition.
 //!
 //! One core-created escrow account per route, derived from the live `NetworkId` without the
-//! revision and created at genesis, or with the first profile of a network whose events the
-//! validators attest. Core rejects every non-SCCP debit, credit, registration or
+//! revision and created at genesis. Core rejects every non-SCCP debit, credit, registration or
 //! unregistration of it (the guards live in `asset.rs` and `domain.rs` and call
 //! [`is_escrow`]), and `balance(escrow(route)) = Σ_r liability(r) + stranded(route)`.
 //!
@@ -17,6 +16,7 @@
 
 use super::{Error, store};
 use crate::{
+    runtime::catalog::SccpRouteInventory,
     smartcontracts::{
         Execute,
         isi::{asset::isi as asset_isi, helpers::ensure_custody_account},
@@ -74,9 +74,8 @@ pub(super) const BASELINE_ROUTES: [SccpNetworkV1; 4] = [
     SccpNetworkV1::TonTestnet,
 ];
 
-/// The signed SCCP foundation also provisions the separate TON testnet KUSD escrow.
-/// A network with attested events is in no founding list: the activation of its first profile
-/// opens its route. Extending this list requires reviewing the founding inventory.
+/// The published SCCP foundations also provision the separate TON testnet KUSD escrow. A
+/// network that signed one creates these five at every replay of its genesis.
 pub(super) const FOUNDATION_ROUTES: [SccpNetworkV1; 5] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
@@ -84,6 +83,29 @@ pub(super) const FOUNDATION_ROUTES: [SccpNetworkV1; 5] = [
     SccpNetworkV1::TonTestnet,
     SccpNetworkV1::TonTestnetKusd,
 ];
+
+/// The testnets foundations also provision the escrows of Solana testnet and Ethereum Sepolia.
+/// They carry every route of this release. Extending the registry requires another recipe and
+/// another list.
+pub(super) const TESTNETS_FOUNDATION_ROUTES: [SccpNetworkV1; 7] = SCCP_ROUTE_NETWORKS_V1;
+
+/// What the signed genesis of this network founds.
+///
+/// The original signed foundation is installed before the first transaction. Neither a copied
+/// custom parameter nor the operator account selects a recipe.
+///
+/// # Errors
+///
+/// Fails when this release cannot compile its foundations.
+pub(super) fn founding_inventory(
+    state_transaction: &StateTransaction<'_, '_>,
+) -> Result<SccpRouteInventory, Error> {
+    crate::runtime::release_catalog()
+        .and_then(|catalog| {
+            catalog.sccp_route_inventory(state_transaction.world.runtime_selection())
+        })
+        .map_err(|error| Error::InvariantViolation(format!("SCCP foundation: {error}").into()))
+}
 
 /// Create the route escrow accounts and empty routes (genesis, §4.1).
 ///
@@ -95,15 +117,10 @@ pub(super) const FOUNDATION_ROUTES: [SccpNetworkV1; 5] = [
 ///
 /// Fails when a route or escrow account already exists.
 pub fn create_route_escrows(state_transaction: &mut StateTransaction<'_, '_>) -> Result<(), Error> {
-    // The original signed foundation is installed before the first transaction.
-    // Neither a copied custom parameter nor the operator account selects a recipe.
-    let founded = crate::runtime::release_catalog()
-        .and_then(|catalog| catalog.is_sccp_foundation(state_transaction.world.runtime_selection()))
-        .map_err(|error| Error::InvariantViolation(format!("SCCP foundation: {error}").into()))?;
-    let routes: &[SccpNetworkV1] = if founded {
-        &FOUNDATION_ROUTES
-    } else {
-        &BASELINE_ROUTES
+    let routes: &[SccpNetworkV1] = match founding_inventory(state_transaction)? {
+        SccpRouteInventory::Baseline => &BASELINE_ROUTES,
+        SccpRouteInventory::TonTestnetKusd => &FOUNDATION_ROUTES,
+        SccpRouteInventory::Testnets => &TESTNETS_FOUNDATION_ROUTES,
     };
     create_escrows_for(state_transaction, routes)
 }
@@ -136,28 +153,8 @@ pub(super) fn create_escrows_for(
     Ok(())
 }
 
-/// Open the route of a network with attested events, when its first profile is enacted
-/// (§4.13.6). Such a network is in no founding list, and `Register<Account>` refuses its escrow
-/// after genesis, so the escrow is created like every other protocol custody.
-///
-/// # Errors
-///
-/// Fails for any other network, and when the route or its escrow account already exists.
-pub(super) fn open_attested_route(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
-) -> Result<(), Error> {
-    let refuse = |reason: &str| {
-        Error::InvariantViolation(format!("SCCP: {} {reason}", network.profile_key()).into())
-    };
-    if !network.is_attested() {
-        return Err(refuse("is not an attested network"));
-    }
-    open_empty_route(state_transaction, network)
-}
-
 /// Create protocol custody and the empty revision history for a verified profile.
-/// Only the profile owner or a matching paid token registration can call this.
+/// Only a matching paid token registration calls this, on a network founded without the route.
 pub(super) fn open_empty_route(
     state_transaction: &mut StateTransaction<'_, '_>,
     network: SccpNetworkV1,
@@ -420,6 +417,10 @@ mod tests {
 
     /// State with the Taira XOR definition and `holder` funded with `balance` Taira units.
     fn funded_state(holder: &AccountId, balance: u128) -> State {
+        state_of(funded_world(holder, balance))
+    }
+
+    fn funded_world(holder: &AccountId, balance: u128) -> World {
         let xor = sccp_taira_xor_asset_definition_id();
         let definition = AssetDefinition::numeric(
             xor.clone(),
@@ -428,7 +429,7 @@ mod tests {
             None,
         )
         .build(holder);
-        let world = World::with_assets(
+        World::with_assets(
             [],
             [Account::new(holder.clone()).build(holder)],
             [definition],
@@ -437,7 +438,10 @@ mod tests {
                 unit_quantity(balance).expect("quantity"),
             )],
             [],
-        );
+        )
+    }
+
+    fn state_of(world: World) -> State {
         // Component registrations use an explicit policy authored before the block snapshot.
         let mut parameters = crate::state::parameter_cell_block_for_testing(&world)
             .expect("funded component parameter fixture");
@@ -487,6 +491,122 @@ mod tests {
         assert!(unit_quantity(0).expect("zero").is_zero());
     }
 
+    /// The custody of a pool admits its own withdrawals only, and nothing ends it. A pool backed
+    /// by an escrow would stop the payouts of that route for good, and one backed by the stake
+    /// escrow would stop every block with a slash.
+    #[test]
+    fn only_an_unused_account_backs_a_private_payment_pool() {
+        use crate::smartcontracts::isi::{
+            asset::isi::backs_privacy_pool,
+            domain::monetary_test_support,
+            sccp::recipients::{SccpRecipientClassV1, classify_account},
+        };
+        use iroha_data_model::{
+            asset::AssetBalanceScope,
+            block::consensus::SumeragiRootScope,
+            isi::privacy::BootstrapPrivacyIronwoodPoolV1,
+            parameter::Parameter,
+            privacy::{PrivacyIronwoodPoolBootstrapV1, PrivacyPoolIdV1},
+            sccp::events::SccpBounceReasonV1,
+            smart_contract::ContractAddress,
+        };
+        use iroha_model_base::topology::DataSpaceId;
+        use iroha_test_samples::ALICE_ID;
+
+        let holder = authority(1);
+        let reserve = authority(2);
+        let mut world = funded_world(&holder, 5_000_000_000);
+        crate::runtime::ironwood::install_private_payments_foundation_for_test(&mut world);
+        // Names ALICE as the account of fees and staking.
+        monetary_test_support::install(&mut world);
+        let state = state_of(world);
+        let mut block = state.block(header(1));
+        let mut stx = block.transaction();
+        create_escrows_for(&mut stx, &TESTNETS_FOUNDATION_ROUTES).expect("escrows");
+        let network_id = *stx.network_id();
+        let contract = ContractAddress::derive(&network_id, &holder, 7, DataSpaceId::UNIVERSAL)
+            .expect("contract address");
+        stx.world
+            .bind_inactive_contract_subject_for_testing(contract.clone(), holder.clone());
+        for account in [ALICE_ID.clone(), reserve.clone()] {
+            if stx.world.accounts.get(&account).is_none() {
+                Register::account(Account::new(account))
+                    .execute(&holder, &mut stx)
+                    .expect("register");
+            }
+        }
+        let open = |reserve: AccountId| {
+            BootstrapPrivacyIronwoodPoolV1::new(
+                PrivacyIronwoodPoolBootstrapV1::new(
+                    PrivacyPoolIdV1::new([0xD2; 32]),
+                    sccp_taira_xor_asset_definition_id(),
+                    AssetBalanceScope::Global,
+                    reserve,
+                )
+                .expect("pool"),
+            )
+        };
+        let mut refused: Vec<_> = SCCP_ROUTE_NETWORKS_V1
+            .into_iter()
+            .map(|network| {
+                let escrow = escrow_account(&network_id, network).expect("route");
+                (escrow, "SCCP route escrow")
+            })
+            .collect();
+        refused.extend([
+            (ALICE_ID.clone(), "account of a committed policy"),
+            (contract.subject_id(), "account of a contract"),
+            (holder.clone(), "already holds the asset"),
+        ]);
+        for (account, reason) in refused {
+            let error = open(account)
+                .execute(&holder, &mut stx)
+                .expect_err("an account in use became the reserve of a pool");
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+        }
+        assert_eq!(stx.world.privacy_commitments.iter().count(), 0);
+
+        open(reserve.clone())
+            .execute(&holder, &mut stx)
+            .expect("an unused account");
+        // No policy may name the reserve afterwards, and the bridge sends its arrivals back.
+        assert!(backs_privacy_pool(&stx, &reserve).unwrap());
+        assert!(!backs_privacy_pool(&stx, &holder).unwrap());
+        for role in 0..2 {
+            let mut staking = monetary_test_support::staking();
+            *[
+                &mut staking.stake_escrow_account_id,
+                &mut staking.slash_sink_account_id,
+            ][role] = reserve.clone();
+            let mut fees = monetary_test_support::fees();
+            *[
+                &mut fees.fee_sink_account_id,
+                &mut fees.sponsor_vault_custody_account_id,
+            ][role] = reserve.clone();
+            for policy in [
+                staking.into_custom_parameter().expect("staking policy"),
+                fees.into_custom_parameter().expect("fee policy"),
+            ] {
+                let error = stx
+                    .prepare_parameter_change(
+                        &Parameter::Custom(policy),
+                        None,
+                        Some(SumeragiRootScope::Global),
+                    )
+                    .err()
+                    .expect("a reserve became an account of a policy");
+                assert!(error.to_string().contains("private pool"), "{error}");
+            }
+        }
+        assert_eq!(
+            classify_account(&stx, reserve.clone()).expect("classified"),
+            SccpRecipientClassV1::Uncreditable {
+                account: reserve,
+                reason: SccpBounceReasonV1::EscrowRecipient
+            }
+        );
+    }
+
     #[test]
     fn genesis_creates_one_registered_escrow_per_route_once() {
         let state = blank_state();
@@ -494,7 +614,7 @@ mod tests {
         let mut stx = block.transaction();
         let future = escrow_account(stx.network_id(), SCCP_ROUTE_NETWORKS_V1[0]).expect("route");
         assert!(!is_escrow(&*stx.world, &future));
-        create_escrows_for(&mut stx, &FOUNDATION_ROUTES).expect("escrows");
+        create_escrows_for(&mut stx, &TESTNETS_FOUNDATION_ROUTES).expect("escrows");
         assert!(is_escrow(&*stx.world, &future));
         assert_eq!(
             store::routes::iter(&*stx.world)
@@ -505,12 +625,14 @@ mod tests {
                 SccpNetworkV1::BscMainnet,
                 SccpNetworkV1::TonMainnet,
                 SccpNetworkV1::TonTestnet,
-                SccpNetworkV1::TonTestnetKusd
+                SccpNetworkV1::TonTestnetKusd,
+                SccpNetworkV1::SolanaTestnet,
+                SccpNetworkV1::EthereumSepolia
             ],
             "one escrow per route network"
         );
         let network_id = *stx.network_id();
-        for network in FOUNDATION_ROUTES {
+        for network in SCCP_ROUTE_NETWORKS_V1 {
             let escrow = escrow_account(&network_id, network).expect("route");
             assert!(
                 stx.world.account(&escrow).is_ok(),
@@ -555,32 +677,63 @@ mod tests {
         }
     }
 
+    const KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
+
     #[test]
-    fn attested_profile_activation_cannot_open_a_non_attested_route() {
-        let state = blank_state();
-        let mut block = state.block(header(2));
-        let mut stx = block.transaction();
-        for network in FOUNDATION_ROUTES {
-            let error = open_attested_route(&mut stx, network).expect_err("a founding route");
-            assert!(
-                error.to_string().contains("is not an attested network"),
-                "{error}"
-            );
+    fn a_route_asset_must_exist_with_global_balances_and_nine_decimals() {
+        use iroha_data_model::domain::Domain;
+        use iroha_model_base::domain::DomainId;
+        use iroha_primitives::numeric::NumericSpec;
+
+        let holder = authority(1);
+        let state = funded_state(&holder, 5);
+        let domain = DomainId::try_new("kusd", "universal").expect("domain id");
+        let asset = route_asset(SccpNetworkV1::TonTestnetKusd).expect("asset");
+        let mut block = state.block(header(1));
+        let mut checked = |definition: Option<(NumericSpec, AssetBalancePolicy)>| {
+            let mut stx = block.transaction();
+            if let Some((spec, policy)) = definition {
+                // Restricted balances need a definition that a domain owns.
+                Register::domain(Domain::new(domain.clone()))
+                    .execute(&holder, &mut stx)
+                    .expect("the domain of the asset");
+                Register::asset_definition(AssetDefinition::new(
+                    asset.clone(),
+                    "KUSD".to_owned(),
+                    spec,
+                    policy,
+                    Some(domain.clone()),
+                ))
+                .execute(&holder, &mut stx)
+                .expect("asset definition");
+            }
+            ensure_route_asset(&*stx.world, SccpNetworkV1::TonTestnet)
+                .expect("the XOR route of the same chain is judged by XOR");
+            ensure_route_asset(&*stx.world, SccpNetworkV1::TonTestnetKusd)
+                .map_err(|error| error.to_string())
+        };
+        let nine = NumericSpec::fractional(SCCP_ASSET_SCALE);
+        for spec in [
+            nine,
+            NumericSpec::fractional(18),
+            NumericSpec::unconstrained(),
+        ] {
+            assert_eq!(checked(Some((spec, AssetBalancePolicy::Global))), Ok(()));
         }
-        let network = SccpNetworkV1::SolanaMainnet;
-        let escrow = escrow_account(stx.network_id(), network).expect("route");
-        open_attested_route(&mut stx, network).expect("the first profile opens the route");
-        let route = store::routes::get(&*stx.world, &network).expect("a route");
-        assert_eq!(route.escrow, escrow);
-        assert!(route.revisions.is_empty());
-        assert!(stx.world.account(&escrow).is_ok());
-        assert!(stx.world.account_controller(&escrow).is_none());
-        assert!(is_escrow(&*stx.world, &escrow));
-        let error = open_attested_route(&mut stx, network).expect_err("open already");
-        assert!(error.to_string().contains("already has"), "{error}");
-        Unregister::account(escrow)
-            .execute(&authority(1), &mut stx)
-            .expect_err("the escrow stays");
+        checked(None).expect_err("the asset is not defined");
+        for (definition, reason) in [
+            (
+                (NumericSpec::fractional(8), AssetBalancePolicy::Global),
+                "SCCP: the asset of route ton-testnet-kusd keeps fewer than 9 decimals",
+            ),
+            (
+                (nine, AssetBalancePolicy::DataspaceRestricted),
+                "SCCP: the asset of route ton-testnet-kusd does not keep global balances",
+            ),
+        ] {
+            let error = checked(Some(definition)).expect_err("the escrow cannot use it");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -588,8 +741,8 @@ mod tests {
         let state = blank_state();
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
-        create_escrows_for(&mut stx, &FOUNDATION_ROUTES).expect("escrows");
-        for network in FOUNDATION_ROUTES {
+        create_escrows_for(&mut stx, &TESTNETS_FOUNDATION_ROUTES).expect("escrows");
+        for network in SCCP_ROUTE_NETWORKS_V1 {
             let escrow = escrow_account(stx.network_id(), network).expect("route");
             assert!(
                 Register::account(Account::new(escrow.clone()))
@@ -761,64 +914,6 @@ mod tests {
         let route = store::routes::get(&*stx.world, &SccpNetworkV1::TonMainnet).expect("route");
         assert_eq!(route.stranded, 10);
         strand(&mut stx, SccpNetworkV1::TonMainnet, u128::MAX).expect_err("overflow");
-    }
-
-    const KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
-
-    #[test]
-    fn a_route_asset_must_exist_with_global_balances_and_nine_decimals() {
-        use iroha_data_model::domain::Domain;
-        use iroha_model_base::domain::DomainId;
-        use iroha_primitives::numeric::NumericSpec;
-
-        let holder = authority(1);
-        let state = funded_state(&holder, 5);
-        let domain = DomainId::try_new("kusd", "universal").expect("domain id");
-        let asset = route_asset(KUSD).expect("asset");
-        let mut block = state.block(header(1));
-        let mut checked = |definition: Option<(NumericSpec, AssetBalancePolicy)>| {
-            let mut stx = block.transaction();
-            if let Some((spec, policy)) = definition {
-                // Restricted balances need a definition that a domain owns.
-                Register::domain(Domain::new(domain.clone()))
-                    .execute(&holder, &mut stx)
-                    .expect("the domain of the asset");
-                Register::asset_definition(AssetDefinition::new(
-                    asset.clone(),
-                    "KUSD".to_owned(),
-                    spec,
-                    policy,
-                    Some(domain.clone()),
-                ))
-                .execute(&holder, &mut stx)
-                .expect("asset definition");
-            }
-            ensure_route_asset(&*stx.world, SccpNetworkV1::TonTestnet)
-                .expect("the XOR route of the same chain is judged by XOR");
-            ensure_route_asset(&*stx.world, KUSD).map_err(|error| error.to_string())
-        };
-        let nine = NumericSpec::fractional(SCCP_ASSET_SCALE);
-        for spec in [
-            nine,
-            NumericSpec::fractional(18),
-            NumericSpec::unconstrained(),
-        ] {
-            assert_eq!(checked(Some((spec, AssetBalancePolicy::Global))), Ok(()));
-        }
-        checked(None).expect_err("the asset is not defined");
-        for (definition, reason) in [
-            (
-                (NumericSpec::fractional(8), AssetBalancePolicy::Global),
-                "SCCP: the asset of route ton-testnet-kusd keeps fewer than 9 decimals",
-            ),
-            (
-                (nine, AssetBalancePolicy::DataspaceRestricted),
-                "SCCP: the asset of route ton-testnet-kusd does not keep global balances",
-            ),
-        ] {
-            let error = checked(Some(definition)).expect_err("the escrow cannot use it");
-            assert!(error.contains(reason), "{error}");
-        }
     }
 
     #[test]

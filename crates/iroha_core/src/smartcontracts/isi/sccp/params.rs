@@ -59,6 +59,16 @@ pub enum SccpPolicyError {
         /// Signed-genesis block cadence.
         cadence_ms: u64,
     },
+    /// The cap leaves no self-claim beside the fixed quotas of the served chains (§4.19).
+    #[error(
+        "SCCP requires max_exempt_transactions_per_block {cap} > {quotas}, the fixed quotas of this network"
+    )]
+    ExemptCapTooSmall {
+        /// Proposed `max_exempt_transactions_per_block`.
+        cap: u32,
+        /// Fixed quotas of the source chains whose routes the genesis provisioned.
+        quotas: u32,
+    },
     /// Epoch duration arithmetic cannot be represented by the protocol clock.
     #[error("SCCP epoch duration overflows: {blocks} * {cadence_ms}")]
     EpochOverflow {

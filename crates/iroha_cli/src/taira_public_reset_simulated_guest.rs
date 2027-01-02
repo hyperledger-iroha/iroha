@@ -141,8 +141,8 @@ impl SimulatedGuest {
         for directory in [
             "/etc/systemd/system",
             "/proc/sys/kernel/random",
-            "/srv/taira",
-            "/var/lib/taira",
+            "/data/taira-kusd/srv/taira",
+            "/data/taira-kusd/var/lib/taira",
         ] {
             fs::create_dir_all(guest.path(directory))?;
         }
@@ -332,6 +332,8 @@ impl Guest {
         {
             let value = if let Some(service) = manager.services.get(unit) {
                 self.service_property(unit, service, name)?
+            } else if name == "ExecStart" && !manager.operations.contains_key(unit) {
+                continue; // systemd prints no such line for a unit that does not exist.
             } else {
                 operation_property(manager.operations.get(unit), name)?
             };
@@ -376,7 +378,7 @@ fn operation_property(command: Option<&String>, name: &str) -> Result<String> {
         ("ActiveState", None) => "inactive".to_owned(),
         ("SubState", None) => "dead".to_owned(),
         ("ExecMainCode" | "ExecMainStatus", None) | ("ExecMainStatus", Some(_)) => "0".to_owned(),
-        ("InvocationID" | "ExecStart", None) | ("Job", _) => String::new(),
+        ("InvocationID", None) | ("Job", _) => String::new(),
         ("Result", _) => "success".to_owned(),
         ("LoadState", Some(_)) => "loaded".to_owned(),
         ("ActiveState", Some(_)) => "active".to_owned(),

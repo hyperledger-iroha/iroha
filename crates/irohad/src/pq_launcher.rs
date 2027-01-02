@@ -37,6 +37,7 @@ mod taira;
 const ROOT: &str = "pq-finality";
 const SESSIONS: &str = "sessions.norito";
 const LOCAL: &str = "local.norito";
+const OMIT_DECISIONS: &str = "omit-decision-export.norito";
 const ENROLLMENT: &str = "enrollment.norito";
 const PROOF: &str = "genesis-proof.norito";
 const SEED: &str = "execution.seed";
@@ -46,12 +47,23 @@ const ROSTER_LIMIT: usize = 128 * 1024;
 type Pins = (Vec<u8>, NetworkId, String, Vec<PublicKey>);
 type Plan = BTreeMap<u64, Vec<PublicKey>>;
 
-#[derive(Clone, Parser, norito::Encode, norito::Decode, norito::NoritoSchema)]
-#[norito_schema(name = "irohad::pq_launcher::EnrollmentV1")]
+#[derive(Parser)]
 #[command(
-    name = "iroha3d_pq enroll",
+    name = "enroll",
     about = "Create fresh execution custody under ./pq-finality once. Supply only public keys."
 )]
+struct EnrollCommand {
+    #[command(flatten)]
+    local: Enrollment,
+    /// Keep votes, quorums and beacon evidence here. Requires another seat
+    /// to export the full public decision history for proof consumers.
+    #[arg(long)]
+    omit_decision_export: bool,
+}
+
+// The export choice is local and does not alter the enrollment wire format.
+#[derive(Clone, clap::Args, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "irohad::pq_launcher::EnrollmentV1")]
 struct Enrollment {
     /// Original Global network ID derived from the signed genesis.
     #[arg(long)]
@@ -99,6 +111,9 @@ fn is_mldsa(key: &PublicKey) -> bool {
 }
 
 fn validate_local(local: &Enrollment) -> io::Result<()> {
+    if seat::is_original(local.network_id) {
+        return Err(refused("the original Taira network requires enroll-taira"));
+    }
     let Enrollment {
         genesis_authority: authority,
         validator,
@@ -128,10 +143,32 @@ fn signing_key(custody: &PrivateDirectory) -> io::Result<KeyPair> {
 
 // Create every private object before publishing the public enrollment.
 // An interruption leaves no implicit path to a newly initialized signer.
-fn enroll(cwd: &Path, local: Enrollment) -> io::Result<()> {
+fn enroll(cwd: &Path, local: Enrollment, omit_decision_export: bool) -> io::Result<()> {
     validate_local(&local)?;
     let encoded = encode(&local, 8192)?;
-    initialize(cwd, &local, LOCAL, &encoded, &[])
+    // Publish the local choice atomically alongside the original enrollment.
+    // Its contents bind the choice to this network, seat and public settings.
+    let marker = [(OMIT_DECISIONS, encoded.as_slice())];
+    let files = if omit_decision_export {
+        &marker[..]
+    } else {
+        &[]
+    };
+    initialize(cwd, &local, LOCAL, &encoded, files)
+}
+
+fn omit_decisions(
+    custody: &PrivateDirectory,
+    local: &Enrollment,
+    migration: bool,
+) -> io::Result<bool> {
+    match custody.read_optional(OMIT_DECISIONS, 8192)? {
+        None => Ok(false),
+        Some(bytes) if !migration && bytes.as_slice() == encode(local, 8192)?.as_slice() => {
+            Ok(true)
+        }
+        Some(_) => Err(refused("conflicting PQ decision export policy")),
+    }
 }
 
 fn initialize(
@@ -275,6 +312,7 @@ fn commission(
     let root = OwnerDirectory::open(cwd)?.open_private_child(ROOT)?;
     let custody = root.open_child("custody")?;
     let (local, migration) = taira::load_enrollment(&root, &custody)?;
+    let omit_export = omit_decisions(&custody, &local, migration)?;
     let export = root.open_child("export")?;
     let (validator, execution): (PublicKey, PublicKey) = decode(&export.read(ENROLLMENT, 8192)?)?;
     if local.validator != validator || identity.node_id.public_key() != &validator {
@@ -359,7 +397,10 @@ fn commission(
             .with_live_transitions(root.retain()?, reserved, mirrors.len())
             .map_err(|_| refused("invalid local execution handoff source"))?
     };
-    let archive = PqFinalityArchiveV1::new(publisher, output.path(), &mirrors)?;
+    let mut archive = PqFinalityArchiveV1::new(publisher, output.path(), &mirrors)?;
+    if omit_export {
+        archive = archive.without_decision_export();
+    }
     let proof = encode(&recovered.proof, PqArchivedDecisionV1::MAX_NATIVE_BYTES)?;
     for directory in [&intent, &custody, &output, &inputs, &root] {
         directory.revalidate()?;
@@ -427,9 +468,7 @@ fn offline<C: Parser>(operation: impl FnOnce(C) -> io::Result<()>) -> ExitCode {
         }
         Err(_) => {
             // Do not echo unrecognized command-line material.
-            eprintln!(
-                "Invalid public inputs. See iroha3d_pq enroll, enroll-taira or sessions --help"
-            );
+            eprintln!("Invalid public inputs. See the requested command with --help");
             return ExitCode::FAILURE;
         }
     };
@@ -442,40 +481,26 @@ fn offline<C: Parser>(operation: impl FnOnce(C) -> io::Result<()>) -> ExitCode {
     }
 }
 
-/// Seats of the original Taira network: offline commands and startup selection.
+/// Run the shared offline enrollment for an original ML-DSA-65 network.
+fn enroll_ordinary_command(cwd: &Path) -> ExitCode {
+    offline(|request: EnrollCommand| {
+        enroll(cwd, request.local, request.omit_decision_export)?;
+        println!("Created pq-finality/export/enrollment.norito");
+        Ok(())
+    })
+}
+
+/// Taira deployment commands and validator startup selection.
 pub(crate) use taira::seat;
 
-/// Dispatch explicit offline commissioning or the native validator CLI.
-pub fn main_entry(build: CompiledBuildMetadata) -> ExitCode {
-    let Ok(cwd) = std::env::current_dir() else {
-        eprintln!("Cannot select the validator working directory");
-        return ExitCode::FAILURE;
-    };
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(std::ffi::OsStr::to_str)
-    {
-        Some("enroll-taira") => return seat::enroll_command(&cwd),
-        Some("enroll") => {
-            return offline(|request: Enrollment| {
-                enroll(&cwd, request)?;
-                println!("Created pq-finality/export/enrollment.norito");
-                Ok(())
-            });
-        }
-        Some("sessions") => {
-            return offline(|request: Sessions| {
-                select_sessions(&cwd, request)?;
-                println!("Published pq-finality/sessions.norito for live export");
-                Ok(())
-            });
-        }
-        _ => {}
-    }
+/// Select the same ceremony sources and deferred publisher in both validator launchers.
+/// Startup binds custody only after authenticating the network's signed beacon policy.
+fn ordinary_runtime(
+    cwd: std::path::PathBuf,
+) -> std::sync::Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1> {
     let inbox_root = cwd.clone();
     let history_root = cwd.clone();
-    let runtime = PqFinalityArchiveV1::deferred_with_public_sources(
+    PqFinalityArchiveV1::deferred_with_public_sources(
         move |state| {
             // Replay can commit evidence before the first publisher has
             // bound its empty export archive. Keep both sources separate.
@@ -491,7 +516,32 @@ pub fn main_entry(build: CompiledBuildMetadata) -> ExitCode {
                 eprintln!("PQ publication refused ({error})");
             })
         },
-    );
+    )
+}
+
+/// Dispatch explicit offline commissioning or the native validator CLI.
+pub fn main_entry(build: CompiledBuildMetadata) -> ExitCode {
+    let Ok(cwd) = std::env::current_dir() else {
+        eprintln!("Cannot select the validator working directory");
+        return ExitCode::FAILURE;
+    };
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some("enroll-taira") => return seat::enroll_command(&cwd),
+        Some("enroll") => return enroll_ordinary_command(&cwd),
+        Some("sessions") => {
+            return offline(|request: Sessions| {
+                select_sessions(&cwd, request)?;
+                println!("Published pq-finality/sessions.norito for live export");
+                Ok(())
+            });
+        }
+        _ => {}
+    }
+    let runtime = ordinary_runtime(cwd);
     if let Err(report) = crate::run_with_sumeragi_pq_finality(build, None, runtime) {
         // Emit the fixed failure category only. Nested reports may contain
         // deployment-specific credential paths or configuration values.

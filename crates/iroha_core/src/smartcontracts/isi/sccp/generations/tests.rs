@@ -4,9 +4,15 @@
 //! tests qualify source execution. No fixture creates a production verifier shortcut.
 
 use super::*;
-use crate::smartcontracts::isi::sccp::test_support::{authority, blank_state, header};
+use crate::smartcontracts::isi::sccp::test_support::{
+    authority, blank_state, generation_fixture_data, header, install_seats, ml_dsa_voters,
+};
 use iroha_crypto::{Algorithm, KeyPair};
-use iroha_data_model::nexus::{PublicLaneValidatorRecord, PublicLaneValidatorStatus};
+use iroha_data_model::{
+    account::AccountId,
+    nexus::{PublicLaneValidatorRecord, PublicLaneValidatorStatus},
+    sccp::generation::SccpGenerationMemberV1,
+};
 use iroha_model_base::{metadata::Metadata, topology::LaneId};
 use std::num::NonZeroU64;
 
@@ -43,7 +49,8 @@ fn inputs<'a>(
 }
 fn seed(stx: &mut StateTransaction<'_, '_>, peers: &[PeerId]) {
     let parameters = SccpParametersV1::taira_default();
-    let committee = Committee::read(peers).unwrap();
+    let seats = OutboundSeats::read(&*stx.world).unwrap();
+    let committee = Committee::with_seats(peers, &seats).unwrap();
     let generation = prepare_record(
         stx,
         &committee,
@@ -796,4 +803,330 @@ fn current_generation_planning_rejects_before_start_and_after_recorded_end() {
         generation_fixture_data(store::committee_generations::get(&*stx.world, &2).unwrap()),
         ended
     );
+}
+
+/// The keys of BLS voters in their order.
+fn bls_keys(peers: &[PeerId]) -> Vec<[u8; 48]> {
+    peers
+        .iter()
+        .map(|peer| {
+            let (algorithm, key) = peer.public_key().try_to_bytes().unwrap();
+            assert_eq!(algorithm, Algorithm::BlsNormal);
+            key.try_into().unwrap()
+        })
+        .collect()
+}
+
+/// The keys and the root of a committee that votes with BLS, by its own keys alone.
+fn bls_committee(peers: &[PeerId]) -> Option<(Vec<[u8; 48]>, [u8; 32])> {
+    let mut keys = Vec::new();
+    for peer in peers {
+        let (algorithm, key) = peer.public_key().try_to_bytes().ok()?;
+        if keys.len() == 31 || algorithm != Algorithm::BlsNormal {
+            return None;
+        }
+        keys.push(key.try_into().ok()?);
+    }
+    if !iroha_model_base::topology::is_valid_committee_size(keys.len())
+        || !keys.is_sorted_by(|left, right| left < right)
+    {
+        return None;
+    }
+    let root = committee_root(&keys)?;
+    Some((keys, root))
+}
+
+fn register(stx: &mut StateTransaction<'_, '_>, peer: &PeerId, owner: u8) {
+    let record = registration(peer.clone(), owner, LaneId::SINGLE);
+    stx.world
+        .public_lane_validators
+        .insert((LaneId::SINGLE, record.validator.clone()), record);
+}
+fn unregister(stx: &mut StateTransaction<'_, '_>, owner: u8) {
+    stx.world
+        .public_lane_validators
+        .remove((LaneId::SINGLE, authority(owner)));
+}
+fn owners(record: &RetainedSccpGeneration) -> Vec<Option<AccountId>> {
+    let owner = |member: &SccpGenerationMemberV1| member.validator.clone();
+    record
+        .members
+        .iter()
+        .map(|member| member.as_ref().map(owner))
+        .collect()
+}
+/// Every value that a plan publishes or puts into the finality header.
+fn outcome(plan: &GenerationPlan) -> impl PartialEq + core::fmt::Debug + use<> {
+    let record = |value: Option<&RetainedSccpGeneration>| value.map(generation_fixture_data);
+    (
+        record(plan.old_end.as_ref()),
+        record(plan.resync.as_ref()),
+        record(plan.rotation.as_ref()),
+        plan.generation,
+        plan.committee_root,
+        plan.next_committee_root,
+        plan.validity_ms,
+    )
+}
+
+#[test]
+fn bls_committees_are_read_by_their_own_keys_with_and_without_seats() {
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut stx = block.transaction();
+    let four = peers(1, 4);
+    let bare = OutboundSeats::read(&*stx.world).unwrap();
+    install_seats(&mut stx, &ml_dsa_voters(4), &bls_keys(&four));
+    let seated = OutboundSeats::read(&*stx.world).unwrap();
+    let mut unsorted = four.clone();
+    unsorted.swap(0, 1);
+    let mut duplicate = four.clone();
+    duplicate[1] = duplicate[0].clone();
+    let mut foreign = four.clone();
+    let ed25519 = KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
+    foreign[3] = PeerId::new(ed25519.public_key().clone());
+    let cases = [
+        (four, true),
+        (peers(10, 7), true),
+        (peers(1, 31), true),
+        (Vec::new(), false),
+        (peers(1, 3), false),
+        (peers(1, 32), false),
+        (unsorted, false),
+        (duplicate, false),
+        (foreign, false),
+    ];
+    for (index, (voters, valid)) in cases.iter().enumerate() {
+        let expected = bls_committee(voters);
+        assert_eq!(expected.is_some(), *valid, "case {index}");
+        for seats in [&bare, &seated] {
+            match (Committee::with_seats(voters, seats), &expected) {
+                (Ok(committee), Some((keys, root))) => {
+                    assert_eq!(&committee.keys[..committee.len], keys);
+                    assert_eq!(committee.root, *root);
+                    let order = committee.peers[..committee.len].iter().copied().flatten();
+                    assert!(order.eq(voters));
+                    assert!(!committee.seated);
+                }
+                (Err(GenerationError::Degraded(Degraded::InvalidInputs)), None) => {}
+                (other, _) => panic!("case {index}: accepted {}", other.is_ok()),
+            }
+        }
+    }
+}
+
+#[test]
+fn bls_plans_are_the_same_with_seats_and_ignore_a_new_owner_behind_an_unchanged_key() {
+    let state = blank_state();
+    let heartbeat = 1_000 + SccpParametersV1::taira_default().committee_heartbeat_ms;
+    let mut block = state.block(at(2, heartbeat));
+    let mut stx = block.transaction();
+    let original = peers(1, 4);
+    let successor = peers(10, 7);
+    for (owner, peer) in (1..).zip(&original) {
+        register(&mut stx, peer, owner);
+    }
+    seed(&mut stx, &original);
+    unregister(&mut stx, 1);
+    register(&mut stx, &original[0], 9);
+    let plans = |stx: &StateTransaction<'_, '_>| {
+        [
+            (2_000, None, None),
+            (2_000, Some(&original), None),
+            (heartbeat, None, Some(SccpGenerationCauseV1::Heartbeat)),
+            (
+                2_000,
+                Some(&successor),
+                Some(SccpGenerationCauseV1::KeyChange),
+            ),
+        ]
+        .map(|(time, next, cause)| {
+            let source = inputs(2, &original, next.map(Vec::as_slice));
+            let prepared = plan(stx, &at(2, time), Some(&source)).unwrap();
+            assert_eq!(prepared.rotation.as_ref().map(|record| record.cause), cause);
+            outcome(&prepared)
+        })
+    };
+    let bare = plans(&stx);
+    install_seats(&mut stx, &ml_dsa_voters(4), &bls_keys(&original));
+    assert_eq!(plans(&stx), bare);
+}
+
+#[test]
+fn ml_dsa_voters_behind_unchanged_keys_start_one_generation_with_their_owners() {
+    let state = blank_state();
+    let candidate = at(2, 2_000);
+    let mut block = state.block(candidate);
+    let mut stx = block.transaction();
+    let outgoing = peers(1, 4);
+    let keys = bls_keys(&outgoing);
+    let voters = ml_dsa_voters(4);
+    for (owner, peer) in (1..).zip(&outgoing) {
+        register(&mut stx, peer, owner);
+    }
+    for (owner, peer) in (21..).zip(&voters) {
+        register(&mut stx, peer, owner);
+    }
+    seed(&mut stx, &outgoing);
+    install_seats(&mut stx, &voters, &keys);
+    // The schedule orders voters by their own identities.
+    let mut roster = voters.clone();
+    roster.sort();
+    assert!(roster.iter().eq(voters.iter().rev()));
+    let source = inputs(2, &outgoing, Some(&roster));
+    let prepared = plan(&stx, &candidate, Some(&source)).unwrap();
+    assert!(prepared.resync.is_none());
+    assert_eq!(prepared.committee_root, committee_root(&keys).unwrap());
+    assert_eq!(prepared.next_committee_root, prepared.committee_root);
+    let rotation = prepared.rotation.as_ref().expect("the new owners answer");
+    assert_eq!(rotation.cause, SccpGenerationCauseV1::Heartbeat);
+    assert_eq!(
+        rotation.cause,
+        iroha_sccp::v1::finality::rotation_cause(
+            prepared.committee_root,
+            prepared.next_committee_root
+        ),
+        "a destination derives the recorded cause from the two roots"
+    );
+    assert_eq!(rotation.keys, keys);
+    assert_eq!(
+        owners(rotation),
+        (21..25)
+            .map(|owner| Some(authority(owner)))
+            .collect::<Vec<_>>(),
+        "signer bit, key and owner belong to one seat"
+    );
+    prepared.publish(&mut stx).unwrap();
+
+    // Nothing changes again in the middle of an epoch or at a boundary that keeps the voters.
+    for next in [None, Some(roster.as_slice())] {
+        let candidate = at(3, 3_000);
+        let source = inputs(3, &roster, next);
+        let prepared = plan(&stx, &candidate, Some(&source)).unwrap();
+        assert!(prepared.resync.is_none() && prepared.rotation.is_none());
+        assert_eq!(prepared.generation, 2);
+        assert_eq!(prepared.committee_root, committee_root(&keys).unwrap());
+    }
+}
+
+#[test]
+fn a_changed_ml_dsa_committee_rotates_to_the_sorted_keys_of_its_seats() {
+    let state = blank_state();
+    let candidate = at(2, 2_000);
+    let mut block = state.block(candidate);
+    let mut stx = block.transaction();
+    let keys = bls_keys(&peers(1, 10));
+    let voters = ml_dsa_voters(10);
+    install_seats(&mut stx, &voters, &keys);
+    for (owner, peer) in (21..).zip(&voters) {
+        register(&mut stx, peer, owner);
+    }
+    let roster = |seats: core::ops::Range<usize>| {
+        let mut roster = voters[seats].to_vec();
+        roster.sort();
+        roster
+    };
+    let (outgoing, next) = (roster(0..4), roster(3..10));
+    seed(&mut stx, &outgoing);
+    let source = inputs(2, &outgoing, Some(&next));
+    let prepared = plan(&stx, &candidate, Some(&source)).unwrap();
+    assert_eq!(prepared.committee_root, committee_root(&keys[..4]).unwrap());
+    assert_eq!(
+        prepared.next_committee_root,
+        committee_root(&keys[3..]).unwrap()
+    );
+    let rotation = prepared.rotation.as_ref().unwrap();
+    assert_eq!(rotation.cause, SccpGenerationCauseV1::KeyChange);
+    assert_eq!(rotation.keys, keys[3..]);
+    assert_eq!(
+        owners(rotation),
+        (24..31)
+            .map(|owner| Some(authority(owner)))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn ml_dsa_rosters_without_one_seat_for_each_voter_leave_the_generation_unchanged() {
+    let state = blank_state();
+    let candidate = at(2, 2_000);
+    let mut block = state.block(candidate);
+    let mut stx = block.transaction();
+    let bls = peers(1, 4);
+    let voters = ml_dsa_voters(5);
+    seed(&mut stx, &bls);
+    let refused = |stx: &StateTransaction<'_, '_>, roster: &[PeerId], next: &[PeerId]| {
+        let source = inputs(2, roster, Some(next));
+        assert!(matches!(
+            plan(stx, &candidate, Some(&source)),
+            Err(GenerationError::Degraded(Degraded::InvalidInputs))
+        ));
+    };
+    refused(&stx, &bls, &voters[..4]);
+    install_seats(&mut stx, &voters[..4], &bls_keys(&bls));
+    plan(&stx, &candidate, Some(&inputs(2, &bls, Some(&voters[..4])))).unwrap();
+    // A voter without a seat, and each place of a BLS voter among seated ones. Every key of the
+    // mixed rosters is known and distinct.
+    let unknown = [&voters[..3], &voters[4..]].concat();
+    refused(&stx, &bls, &unknown);
+    refused(&stx, &unknown, &bls);
+    for seat in 0..4 {
+        let mut mixed = voters[..4].to_vec();
+        mixed[seat] = bls[seat].clone();
+        refused(&stx, &bls, &mixed);
+        refused(&stx, &mixed, &bls);
+    }
+    assert_eq!(*store::committee_current::get(&*stx.world), 1);
+    assert_eq!(store::committee_generations::len(&*stx.world), 1);
+}
+
+#[test]
+fn a_new_owner_of_an_ml_dsa_seat_starts_a_generation_and_a_lost_one_waits_for_the_boundary() {
+    let changed = |boundary: bool, change: fn(&mut StateTransaction<'_, '_>, &PeerId)| {
+        let state = blank_state();
+        let candidate = at(2, 2_000);
+        let mut block = state.block(candidate);
+        let mut stx = block.transaction();
+        let keys = bls_keys(&peers(1, 4));
+        let voters = ml_dsa_voters(4);
+        install_seats(&mut stx, &voters, &keys);
+        for (owner, peer) in (21..).zip(&voters) {
+            register(&mut stx, peer, owner);
+        }
+        let mut roster = voters.clone();
+        roster.sort();
+        seed(&mut stx, &roster);
+        change(&mut stx, &voters[0]);
+        let next = boundary.then_some(roster.as_slice());
+        let prepared = plan(&stx, &candidate, Some(&inputs(2, &roster, next))).unwrap();
+        prepared.rotation.as_ref().map(|rotation| {
+            assert_eq!(rotation.cause, SccpGenerationCauseV1::Heartbeat);
+            assert_eq!(rotation.keys, keys);
+            assert_eq!(rotation.start_height, 3);
+            owners(rotation)
+        })
+    };
+    let others = |first: Option<u8>| {
+        let rest = (22..25).map(|owner| Some(authority(owner)));
+        Some(
+            core::iter::once(first.map(authority))
+                .chain(rest)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for boundary in [false, true] {
+        assert_eq!(changed(boundary, |_, _| {}), None);
+        let replaced = changed(boundary, |stx, peer| {
+            unregister(stx, 21);
+            register(stx, peer, 9);
+        });
+        assert_eq!(replaced, others(Some(9)));
+    }
+    let lost: fn(&mut StateTransaction<'_, '_>, &PeerId) = |stx, _| unregister(stx, 21);
+    assert_eq!(
+        changed(false, lost),
+        None,
+        "the recorded owner answers for a seat that still votes"
+    );
+    assert_eq!(changed(true, lost), others(None));
 }

@@ -6,7 +6,10 @@ compares both returned worlds and local refusals, including failure of the activ
 installers before the caller may commit the block transaction. -/
 
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::fn selected(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::pub(super) fn preserves_reservation(
 -- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::pub(super) fn validate_transition(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::pub(super) fn validate_installation(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::fn apply_with_identities(
 
 namespace ParliamentUpgrade.ActivationRust

@@ -52,13 +52,13 @@ theorem stop_ok (who old w t) : (stopPrevious who old).run w = .ok ((),t) ↔ St
     isi_ok [stopPrevious,Stopped,hd]
 
 def launch (e : Environment) (who : AccountId) (i : Input) : Prog State Unit :=
-  (Activation.authorized e.callbacks who i.addr i.hash false).lift activationLens
+  (Activation.authorized e.callbacks who i.addr i.hash false false).lift activationLens
 
 def Launched (e : Environment) (who : AccountId) (i : Input) :=
-  Along activationLens (Activation.Admitted e.callbacks who i.addr i.hash false)
+  Along activationLens (Activation.Admitted e.callbacks who i.addr i.hash false false)
 
 theorem launch_ok (e who i w t) : (launch e who i).run w = .ok ((),t) ↔ Launched e who i w t :=
-  lift_iff _ _ _ (Activation.authorized_ok e.callbacks who i.addr i.hash false) w t
+  lift_iff _ _ _ (Activation.authorized_ok e.callbacks who i.addr i.hash false false) w t
 
 def rotate (e : Environment) (who : AccountId) (i : Input) (p : Prepared) : Prog State Unit := do
   clearRaw who p.raw
@@ -94,7 +94,7 @@ theorem stop_within (who old) : (stopPrevious who old).Within bounds := by
     effects [hd]
 
 theorem launch_within (e who i) : (launch e who i).Within bounds :=
-  fits ((Activation.authorized_within e.callbacks who i.addr i.hash false).lift activationLens) rfl rfl rfl
+  fits ((Activation.authorized_within e.callbacks who i.addr i.hash false false).lift activationLens) rfl rfl rfl
 
 theorem rotate_within (e who i p) : (rotate e who i p).Within bounds := by
   unfold rotate

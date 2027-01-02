@@ -8,6 +8,10 @@ use iroha::data_model::sccp::{
     registry::SccpRouteRevisionV1,
     risk::{SccpRiskV1, risk_key},
 };
+use iroha::data_model::{
+    parameter::sccp_outbound_seats::{parameter_id, seats},
+    sumeragi::epoch::ValidatorEpochContextV1,
+};
 
 impl AuthenticatedOrigin {
     /// Only authenticated omission permits treating an uninitialized risk row as empty.
@@ -135,7 +139,8 @@ impl AuthenticatedOrigin {
             "light client names a different network"
         );
         self.world
-            .verify_table_value("world.sccp_light_clients", &network, client)?;
+            .verify_table_value("world.sccp_light_clients", &network, client)
+            .wrap_err(CutPassed)?;
         Ok(())
     }
 
@@ -165,7 +170,8 @@ impl AuthenticatedOrigin {
             "burn light client and signing set name different original identities"
         );
         self.world
-            .verify_table_value("world.sccp_light_clients", &network, client)?;
+            .verify_table_value("world.sccp_light_clients", &network, client)
+            .wrap_err(CutPassed)?;
         self.world.verify_table_value(
             "world.sccp_light_client_sets",
             &(network, newest_set.set_id),
@@ -186,12 +192,14 @@ impl AuthenticatedOrigin {
     /// be slashable (§4.11). The exact revision is already authenticated by `verify_route`.
     /// Only its initial key bytes are needed here. Take them from the signed genesis or the
     /// authenticated native schedule at the pin's first height. Current destination keys
-    /// never stand in for that committee.
+    /// never stand in for that committee. `parameters` reads the endpoint's complete
+    /// `world.parameters`, which only voters without BLS keys of their own need.
     pub(crate) fn verify_registered_ton_minter(
         &self,
         network: SccpNetworkV1,
         revision: &SccpRouteRevisionV1,
         fetch: impl FnOnce(NonZeroU64) -> Result<SumeragiFinalityProof>,
+        parameters: impl FnOnce() -> Result<Parameters>,
     ) -> Result<()> {
         use iroha::data_model::sccp::deployment::SccpDeploymentV1;
         use iroha_sccp::v1::ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id};
@@ -226,15 +234,7 @@ impl AuthenticatedOrigin {
             );
             &block.commitment().schedule.current
         };
-        let mut keys = Vec::with_capacity(epoch.committee.len());
-        for member in &epoch.committee {
-            let (algorithm, key) = member.validator.public_key().try_to_bytes()?;
-            ensure!(
-                algorithm == iroha_crypto::Algorithm::BlsNormal,
-                "non-BLS TON pin key"
-            );
-            keys.push(<[u8; 48]>::try_from(key)?);
-        }
+        let keys = self.destination_keys(epoch, parameters)?;
         ensure!(
             iroha_sccp::v1::committee::successor_keys_match(&keys, &pin.committee_root),
             "TON pin root differs from its original native committee"
@@ -255,6 +255,56 @@ impl AuthenticatedOrigin {
             "registered minter differs from its canonical StateInit"
         );
         Ok(())
+    }
+
+    /// The keys under which destinations know the voters of `epoch`, in ascending order
+    /// (§4.2.2 G0).
+    ///
+    /// A voter with BLS is its own answer. A voter with ML-DSA-65 has the key that signed genesis
+    /// binds to it in `sccp_outbound_seats_v1`. Nothing else writes that parameter, and genesis
+    /// writes it once, so the value of this cut also holds for every earlier epoch. A voter that
+    /// joined later has no key in it. Taira starts no generation with such a voter, and this
+    /// refuses it.
+    fn destination_keys(
+        &self,
+        epoch: &ValidatorEpochContextV1,
+        parameters: impl FnOnce() -> Result<Parameters>,
+    ) -> Result<Vec<[u8; 48]>> {
+        let mut own = Vec::with_capacity(epoch.committee.len());
+        for member in &epoch.committee {
+            let (algorithm, key) = member.validator.public_key().try_to_bytes()?;
+            if algorithm == iroha_crypto::Algorithm::BlsNormal {
+                own.push(<[u8; 48]>::try_from(key)?);
+            }
+        }
+        if own.len() == epoch.committee.len() {
+            return Ok(own);
+        }
+        let parameters = parameters()?;
+        self.world
+            .verify_cell_value("world.parameters", &parameters)
+            .wrap_err(CutPassed)?;
+        let bound = parameters
+            .custom()
+            .get(parameter_id())
+            .ok_or_else(|| eyre!("signed genesis binds no SCCP keys to its validators"))?;
+        let bound = seats(bound)?;
+        let mut keys = Vec::with_capacity(epoch.committee.len());
+        for member in &epoch.committee {
+            let seat = bound
+                .iter()
+                .find(|seat| seat.validator == member.validator)
+                .ok_or_else(|| {
+                    eyre!(
+                        "signed genesis binds no SCCP key to the validator {}",
+                        member.validator
+                    )
+                })?;
+            keys.push(seat.key);
+        }
+        // The schedule orders voters by their own keys, destinations by these ones.
+        keys.sort_unstable();
+        Ok(keys)
     }
 
     pub(crate) fn record_interval(&self, from: u64, current: u64) -> Result<()> {
@@ -366,6 +416,7 @@ mod tests {
                 world: snapshot.authenticate(&tip).unwrap(),
                 element_count: snapshot.entries.len(),
                 verifier: native.verifier(),
+                earlier: None,
             }
         };
         let current = SccpGovernanceBaseRevisionV1 {
@@ -477,6 +528,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: snapshot.entries.len(),
             verifier: native.verifier(),
+            earlier: None,
         };
         assert_eq!(original.verify_risk(network, 3, Some(risk)).unwrap(), risk);
         assert!(original.verify_risk(network, 3, None).is_err());
@@ -511,22 +563,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn registered_ton_minter_survives_initial_generation_pruning() {
+    /// A certified prefix whose third block has a synthetic World after pruning: it holds the
+    /// registered route and the parameters, but no generation row for an original committee.
+    struct TonCut {
+        original: AuthenticatedOrigin,
+        route: SccpRouteV1,
+        /// Certificates of the blocks 2 and 3.
+        first: SumeragiFinalityProof,
+        tip: SumeragiFinalityProof,
+    }
+
+    /// Register a minter for a pin at genesis and another one for a pin at block 2, both over
+    /// `keys`.
+    fn ton_cut(
+        mut native: NativeFinalityFixture,
+        keys: &[[u8; 48]],
+        parameters: &Parameters,
+    ) -> TonCut {
         use iroha::data_model::sccp::{
             deployment::SccpTonDeploymentV1, registry::SccpRouteActivationV1,
         };
         use iroha_sccp::v1::ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id};
 
-        // A real certified prefix with a synthetic post-pruning World. It holds the
-        // registered revision but no generation row for its original committee.
-        let mut native = NativeFinalityFixture::new();
-        let first = native.latest().clone();
-        let keys = first
-            .committee
-            .iter()
-            .map(|member| <[u8; 48]>::try_from(member.public_key.to_bytes().1).unwrap())
-            .collect::<Vec<_>>();
+        let first = native.certify(native.block_with_submitted_work(native.next_header()));
         let network = SccpNetworkV1::TonTestnet;
         let [minter_code, wallet_code, bucket_code] = locked_code_refs();
         let mut route = SccpRouteV1::empty(
@@ -537,7 +596,7 @@ mod tests {
         for generation in [1, 2] {
             let pin = SccpCommitteePinV1 {
                 generation,
-                committee_root: committee_root(&keys).unwrap(),
+                committee_root: committee_root(keys).unwrap(),
                 start_height: generation,
                 until_ms: 1_234_567,
             };
@@ -548,7 +607,7 @@ mod tests {
                 route_revision: u32::try_from(generation).unwrap(),
                 max_supply: 500,
                 pin,
-                keys: keys.clone(),
+                keys: keys.to_vec(),
                 wallet_code,
                 bucket_code,
             };
@@ -574,62 +633,188 @@ mod tests {
         }
         let snapshot = WorldStateSnapshotV1 {
             schema_hash: Hash::new(b"post-pruning TON deployment"),
-            entries: vec![WorldStateSnapshotEntryV1 {
-                field_id: "world.sccp_routes".into(),
-                kind: WorldStateElementKindV1::Table,
-                key_hash: Some(world_state_value_hash_v1(&network).unwrap()),
-                value_hash: world_state_value_hash_v1(&route).unwrap(),
-            }],
+            entries: vec![
+                WorldStateSnapshotEntryV1 {
+                    field_id: "world.parameters".into(),
+                    kind: WorldStateElementKindV1::Cell,
+                    key_hash: None,
+                    value_hash: world_state_value_hash_v1(parameters).unwrap(),
+                },
+                WorldStateSnapshotEntryV1 {
+                    field_id: "world.sccp_routes".into(),
+                    kind: WorldStateElementKindV1::Table,
+                    key_hash: Some(world_state_value_hash_v1(&network).unwrap()),
+                    value_hash: world_state_value_hash_v1(&route).unwrap(),
+                },
+            ],
         };
         let block = native.block_with_submitted_work(native.next_header());
         let tip = native.certify_with_world_root(block, snapshot.root().unwrap());
-        let verifier = native.verifier();
-        let verified = verifier.verify_retained_decision(&tip).unwrap();
-        let original = AuthenticatedOrigin {
-            network: *native.network_id().as_bytes(),
-            instance: verifier.instance().0,
-            world: snapshot.authenticate(&verified).unwrap(),
-            element_count: 1,
-            verifier,
-        };
+        let original = test_cut(&native, &snapshot, &tip);
         original.verify_route(network, &route).unwrap();
-        original
-            .verify_registered_ton_minter(network, &route.revisions[&1], |_| {
-                panic!("genesis keys must come from the original signed epoch")
-            })
-            .unwrap();
-        let revision = route.live_revision().unwrap();
-        original
-            .verify_registered_ton_minter(network, revision, |height| {
-                assert_eq!(height.get(), 2);
-                Ok(first.clone())
-            })
-            .unwrap();
-        assert!(
-            original
-                .verify_registered_ton_minter(network, revision, |_| Ok(tip.clone()))
-                .is_err()
-        );
-        let mut foreign = first.clone();
-        foreign.committee.swap(0, 1);
-        assert!(
-            original
-                .verify_registered_ton_minter(network, revision, |_| Ok(foreign))
-                .is_err()
-        );
-        for field in 0..4 {
-            let mut changed = *revision;
-            match field {
-                0 => changed.initial_committee.committee_root[0] ^= 1,
-                1 => changed.initial_committee.until_ms += 1,
-                2 => changed.max_wrapped_supply += 1,
-                _ => changed.destination_word[0] ^= 1,
+        TonCut {
+            original,
+            route,
+            first,
+            tip,
+        }
+    }
+
+    impl TonCut {
+        /// Check the minter of the pin at genesis, and the one of the pin at block 2.
+        fn check(&self, parameters: impl Fn() -> Result<Parameters>) -> [Result<()>; 2] {
+            let network = SccpNetworkV1::TonTestnet;
+            [
+                self.original.verify_registered_ton_minter(
+                    network,
+                    &self.route.revisions[&1],
+                    |_| panic!("genesis keys must come from the original signed epoch"),
+                    &parameters,
+                ),
+                self.original.verify_registered_ton_minter(
+                    network,
+                    self.route.live_revision().unwrap(),
+                    |height| {
+                        assert_eq!(height.get(), 2);
+                        Ok(self.first.clone())
+                    },
+                    &parameters,
+                ),
+            ]
+        }
+
+        /// Everything else than the registered original is refused.
+        fn refuse_changes(&self, parameters: impl Fn() -> Result<Parameters>) {
+            let network = SccpNetworkV1::TonTestnet;
+            let revision = self.route.live_revision().unwrap();
+            let mut foreign = self.first.clone();
+            foreign.committee.swap(0, 1);
+            for other in [&self.tip, &foreign] {
+                assert!(
+                    self.original
+                        .verify_registered_ton_minter(
+                            network,
+                            revision,
+                            |_| Ok(other.clone()),
+                            &parameters,
+                        )
+                        .is_err()
+                );
             }
-            assert!(
-                original
-                    .verify_registered_ton_minter(network, &changed, |_| Ok(first.clone()))
-                    .is_err()
-            );
+            for field in 0..4 {
+                let mut changed = *revision;
+                match field {
+                    0 => changed.initial_committee.committee_root[0] ^= 1,
+                    1 => changed.initial_committee.until_ms += 1,
+                    2 => changed.max_wrapped_supply += 1,
+                    _ => changed.destination_word[0] ^= 1,
+                }
+                assert!(
+                    self.original
+                        .verify_registered_ton_minter(
+                            network,
+                            &changed,
+                            |_| Ok(self.first.clone()),
+                            &parameters,
+                        )
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registered_ton_minter_survives_initial_generation_pruning() {
+        let native = NativeFinalityFixture::start("sccp-ton-minter");
+        let keys = native
+            .genesis_proof()
+            .committee
+            .iter()
+            .map(|member| <[u8; 48]>::try_from(member.public_key.to_bytes().1).unwrap())
+            .collect::<Vec<_>>();
+        let cut = ton_cut(native, &keys, &Parameters::default());
+        let unread = || panic!("voters with BLS are their own keys");
+        for checked in cut.check(unread) {
+            checked.unwrap();
+        }
+        cut.refuse_changes(unread);
+    }
+
+    #[test]
+    fn registered_ton_minter_has_the_keys_that_genesis_binds_to_ml_dsa_voters() {
+        use iroha::data_model::parameter::sccp_outbound_seats::{
+            SccpOutboundSeatV1, custom_parameter,
+        };
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_model_base::peer::PeerId;
+
+        let native = || NativeFinalityFixture::start_pq("sccp-ton-minter-ml-dsa");
+        let voters = native()
+            .genesis_proof()
+            .committee
+            .iter()
+            .map(|member| PeerId::new(member.public_key.clone()))
+            .collect::<Vec<_>>();
+        // The last voter has the smallest key, so the two orders differ.
+        let mut pairs = (1..=5_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
+            .collect::<Vec<_>>();
+        pairs.sort_by_key(|pair| std::cmp::Reverse(pair.public_key().to_bytes().1.to_vec()));
+        let key = |pair: &KeyPair| <[u8; 48]>::try_from(pair.public_key().to_bytes().1).unwrap();
+        let ascending = |pairs: &[KeyPair]| pairs.iter().rev().map(key).collect::<Vec<_>>();
+        let bind = |voters: &[PeerId]| {
+            let seats = voters
+                .iter()
+                .zip(&pairs)
+                .map(|(voter, pair)| SccpOutboundSeatV1::new(voter.clone(), pair).unwrap())
+                .collect();
+            let mut parameters = Parameters::default();
+            parameters.custom.insert(custom_parameter(seats).unwrap());
+            parameters
+        };
+        let parameters = bind(&voters);
+        let keys = ascending(&pairs[..4]);
+        let cut = ton_cut(native(), &keys, &parameters);
+        for checked in cut.check(|| Ok(parameters.clone())) {
+            checked.unwrap();
+        }
+        cut.refuse_changes(|| Ok(parameters.clone()));
+        let refused = |cut: &TonCut, parameters: &Parameters, why: &str| {
+            for checked in cut.check(|| Ok(parameters.clone())) {
+                let error = format!("{:#}", checked.unwrap_err());
+                assert!(error.contains(why), "{error}");
+            }
+        };
+        // An endpoint cannot name other keys than the cut.
+        let mut exchanged = voters.clone();
+        exchanged.swap(0, 1);
+        for other in [bind(&exchanged), Parameters::default()] {
+            refused(&cut, &other, "differs from the selected cut");
+        }
+        // A minter over another committee, and one over the keys with which the voters vote.
+        let votes = voters
+            .iter()
+            .map(|voter| <[u8; 48]>::try_from(&voter.public_key().to_bytes().1[..48]).unwrap())
+            .collect::<Vec<_>>();
+        for other in [ascending(&pairs[1..]), votes] {
+            let cut = ton_cut(native(), &other, &parameters);
+            refused(&cut, &parameters, "TON pin root differs");
+        }
+        // A voter without a key, as one that joined after genesis, and a genesis without any.
+        let mut later = voters;
+        later[3] = PeerId::new(
+            KeyPair::from_seed(vec![9; 32], Algorithm::MlDsa)
+                .public_key()
+                .clone(),
+        );
+        for (parameters, why) in [
+            (bind(&later), "binds no SCCP key to the validator"),
+            (
+                Parameters::default(),
+                "binds no SCCP keys to its validators",
+            ),
+        ] {
+            refused(&ton_cut(native(), &keys, &parameters), &parameters, why);
         }
     }
 
@@ -710,6 +895,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: 3,
             verifier: fixture.verifier(),
+            earlier: None,
         };
         let authority = original.receipt_authority_evidence().unwrap();
         assert_eq!(authority.label, "taira.evm_receipt_authority");
@@ -854,6 +1040,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: 3,
             verifier: fixture.verifier(),
+            earlier: None,
         };
         assert_eq!(AuthenticatedOrigin::record_margin(60_000).unwrap(), 180_000);
         assert!(AuthenticatedOrigin::record_margin(u64::MAX).is_err());
@@ -960,6 +1147,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: 2,
             verifier,
+            earlier: None,
         };
         original.verify_retained_block(&proof).unwrap();
         let evidence = original.receipt_authority_evidence().unwrap();

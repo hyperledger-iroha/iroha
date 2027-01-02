@@ -283,6 +283,20 @@ impl AppReadHttpRoute {
         }
         configured_timeout
     }
+
+    /// Largest owner that may serve this read. A proof checks a whole Commit certificate, which
+    /// the ordinary working set cannot fund once validators vote with ML-DSA-65.
+    fn owner_ceiling(self, app: &AppState) -> usize {
+        let ordinary = app.query_fanout_working_set_bytes;
+        if matches!(
+            self.endpoint,
+            AppReadHttpIdentity::Sccp(SccpHttpRead::MessageProof | SccpHttpRead::ControlProof)
+        ) {
+            ordinary.max(app.finality_working_set_bytes)
+        } else {
+            ordinary
+        }
+    }
 }
 #[cfg(feature = "app_api")]
 const APP_LOCAL_COLLECTION_HTTP_ROUTES_V1: [AppReadHttpRoute; 50] = [
@@ -695,7 +709,8 @@ async fn serve_app_routed_read_with_admission(
     // body; a body without a declared length starts with the configured working set.
     // A read moves to the next owner only when a limit derived from its current
     // owner refuses it, so every attempt is bounded by the owner it actually holds.
-    let mut working_sets = routed_read_owner_working_sets(&app)
+    let ceiling = endpoint.owner_ceiling(&app);
+    let mut working_sets = routed_read_owner_working_sets_to(ceiling)
         .filter(|&working_set| {
             app_routed_read_owner_admits(
                 &app,
@@ -747,7 +762,7 @@ async fn serve_app_routed_read_with_admission(
     loop {
         let working_set = working_sets
             .next()
-            .unwrap_or(app.query_fanout_working_set_bytes);
+            .unwrap_or(ceiling);
         // Axum has already installed its decoded URL-parameter Arcs before an
         // endpoint middleware runs. That pre-route allocation is covered by the
         // listener's bounded HTTP-head envelope. Reject an over-P target before a

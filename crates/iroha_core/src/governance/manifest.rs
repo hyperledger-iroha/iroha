@@ -119,12 +119,10 @@ const LANE_MANIFEST_MAX_CANONICAL_BYTES_V1: usize = 512 * 1024;
 const GOVERNANCE_OVERLAY_MAX_CANONICAL_BYTES_V1: usize = 1024 * 1024;
 /// Maximum active lane alias/module/key identifier width.
 const MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1: usize = 128;
-/// Maximum account or privacy commitment root literal width.
+/// Maximum account literal width.
 const MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1: usize = 512;
-/// A peer ID carries the consensus public key. ML-DSA-65 uses two bytes each
-/// for the multicodec and length varints, then the key, all in hexadecimal.
-const MANIFEST_SOURCE_MAX_PEER_ID_BYTES_V1: usize =
-    2 * (2 + 2 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES);
+/// Maximum peer identity literal width. The literal of an ML-DSA-65 key has about 3,900 bytes.
+const MANIFEST_SOURCE_MAX_PEER_BYTES_V1: usize = 4 * 1024;
 /// Maximum Torii URL, module parameter, or hook string width.
 pub const MANIFEST_SOURCE_MAX_VALUE_BYTES_V1: usize = 4 * 1024;
 /// Maximum validator bindings in one lane manifest.
@@ -1500,7 +1498,7 @@ impl LaneManifestRegistry {
                 Self::validate_optional_source_string(
                     "validator peer identity",
                     binding.peer_id.as_deref(),
-                    MANIFEST_SOURCE_MAX_PEER_ID_BYTES_V1,
+                    MANIFEST_SOURCE_MAX_PEER_BYTES_V1,
                 )?;
                 Self::validate_optional_source_string(
                     "validator Torii URL",
@@ -2685,6 +2683,7 @@ mod tests {
     use iroha_config::parameters::actual::{
         GovernanceCatalog, GovernanceModule as ConfigGovernanceModule, LaneRegistry,
     };
+    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         account::AccountId,
         nexus::{
@@ -2930,7 +2929,10 @@ mod tests {
     fn manifest_bounds_admit_mldsa_peer_ids_without_widening_account_literals() {
         let keys = iroha_crypto::KeyPair::from_seed(vec![7; 32], iroha_crypto::Algorithm::MlDsa);
         let peer = PeerId::from(keys.public_key().clone()).to_string();
-        assert_eq!(peer.len(), MANIFEST_SOURCE_MAX_PEER_ID_BYTES_V1);
+        assert_eq!(
+            peer.len(),
+            2 * (2 + 2 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+        );
         let validate = |validator: String, peer_id: String| {
             LaneManifestRegistry::validate_manifest_source_bounds(&NativeLaneManifestV1 {
                 validators: Some(vec![NativeLaneValidatorBindingV1 {
@@ -2943,7 +2945,7 @@ mod tests {
         };
         let alice = account_id_literal(&ALICE_ID);
         validate(alice.clone(), peer.clone()).expect("a full ML-DSA-65 consensus peer fits");
-        assert!(validate(alice, format!("{peer}0")).is_err());
+        assert!(validate(alice, "0".repeat(MANIFEST_SOURCE_MAX_PEER_BYTES_V1 + 1)).is_err());
         assert!(validate("x".repeat(MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1 + 1), peer).is_err());
     }
     #[test]
@@ -3735,7 +3737,11 @@ mod tests {
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
         let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
-        let bob_peer = PeerId::from(BOB_KEYPAIR.public_key().clone());
+        let bob_peer = PeerId::from(
+            KeyPair::from_seed(vec![7; 32], Algorithm::MlDsa)
+                .public_key()
+                .clone(),
+        );
         fs::write(
             &path,
             format!(

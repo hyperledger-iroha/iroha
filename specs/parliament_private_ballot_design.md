@@ -1491,6 +1491,26 @@ Neither PQ control supplies a threshold pulse to Parliament. No Parliament
 state can require, veto or invalidate a pulse or a block. Daemon startup
 checks global beacon custody independently of Parliament.
 
+A verified `PqV1` opening supplies a sortition result for B−1. The original
+execution checks the opening against the certified freeze and checks its
+112-byte control before exposing the first 48 bytes (the pulse). The freeze,
+leader seed and election seed cannot serve as governance entropy. Compute
+the 32-byte identifier with Iroha Hash over the concatenation of
+`iroha:pq-governance:pulse:v1`, a NUL byte, the raw network identifier,
+B−1 as a little-endian u64 and the pulse. Derive the seed using the same
+construction with `iroha:pq-governance:sortition:v1` and the 32-byte
+identifier in place of the pulse.
+
+The derived World index `pq_governance_draws` stores that identifier under
+the network's logical beacon session and opening height. The original
+block-start overlay owns the row, including its rollback. A restart rebuilds
+the current and previous cuts from the same checked certificate walk as
+the committee graph. Snapshots supply no rows. The threshold pulse and key
+tables remain empty on this route. Only an exact slot match may drive
+sortition, economic draws and the SCCP pause panel. An opening confers no
+time-lock decryption, ballot qualification or governance authority.
+
+
 There are two separate paths:
 
 - **Consensus beacon.** Consensus-native epoch and NPoS beacon obligations keep

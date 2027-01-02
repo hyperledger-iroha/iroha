@@ -351,7 +351,8 @@ impl From<u64> for BlockId {
 ///
 /// Optional fields exist from the fork that introduced them: `base_fee_per_gas`
 /// (London), `withdrawals_root` (Shanghai), `blob_gas_used`, `excess_blob_gas`
-/// and `parent_beacon_block_root` (Cancun), `requests_hash` (Prague).
+/// and `parent_beacon_block_root` (Cancun), `requests_hash` (Prague),
+/// `block_access_list_hash` and `slot_number` (Amsterdam).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvmHeader {
     /// Block hash reported by the endpoint.
@@ -398,9 +399,13 @@ pub struct EvmHeader {
     pub parent_beacon_block_root: Option<[u8; 32]>,
     /// `requestsHash` (Prague).
     pub requests_hash: Option<[u8; 32]>,
+    /// `blockAccessListHash` (Amsterdam).
+    pub block_access_list_hash: Option<[u8; 32]>,
+    /// `slotNumber` (Amsterdam).
+    pub slot_number: Option<u64>,
 }
 
-/// A block returned by `eth_getBlockByNumber`.
+/// A block returned by `eth_getBlockByNumber` or `eth_getBlockByHash`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvmBlock {
     /// Header fields.
@@ -796,6 +801,18 @@ impl EvmClient {
         self.transport.json_rpc_then(
             "eth_getBlockByNumber",
             vec![Value::from(block.to_param()), Value::from(false)],
+            parse_block,
+        )
+    }
+
+    /// `eth_getBlockByHash`; `None` if the endpoint does not know the block.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn block_by_hash(&self, hash: &[u8; 32]) -> Result<Option<EvmBlock>, RpcError> {
+        self.transport.json_rpc_then(
+            "eth_getBlockByHash",
+            vec![Value::from(format_data(hash)), Value::from(false)],
             parse_block,
         )
     }
@@ -1238,6 +1255,13 @@ fn parse_header(map: &Map) -> Result<EvmHeader, RpcError> {
             parse_data_array::<32>,
         )?,
         requests_hash: optional_hex_field(map, "requestsHash", what, parse_data_array::<32>)?,
+        block_access_list_hash: optional_hex_field(
+            map,
+            "blockAccessListHash",
+            what,
+            parse_data_array::<32>,
+        )?,
+        slot_number: optional_hex_field(map, "slotNumber", what, parse_quantity_u64)?,
     })
 }
 

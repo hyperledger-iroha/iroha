@@ -9,11 +9,13 @@ use crate::privacy_engines::orchard::{
 use incrementalmerkletree::{Hashable as _, Level};
 use iroha_data_model::{
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetId},
+    bridge::SccpNetworkV1,
     isi::{Mint, privacy::BootstrapPrivacyIronwoodPoolV1},
     privacy::{
         OrchardHalo2ActionsStatementV1, PrivacyIronwoodPoolBootstrapV1,
         PrivacyNativeConsensusBindingV1, PrivacyOrchardActionV1, PrivacyValueBalanceV1,
     },
+    sccp::escrow::sccp_taira_xor_asset_definition_id,
 };
 use iroha_test_samples::BOB_ID;
 use orchard::{
@@ -29,17 +31,32 @@ use orchard::{
 fn bootstrap() -> PrivacyIronwoodPoolBootstrapV1 {
     PrivacyIronwoodPoolBootstrapV1::new(
         PrivacyPoolIdV1::new([0xD2; 32]),
-        AssetDefinitionId::derive_from_components(
-            DomainId::try_new("privacy", "universal").unwrap(),
-            "ironwood_core".parse().unwrap(),
-        ),
+        // The asset that the bridge moves.
+        sccp_taira_xor_asset_definition_id(),
         AssetBalanceScope::Global,
         BOB_ID.clone(),
     )
     .unwrap()
 }
 
+/// The selection of the fixture's World.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Root {
+    Baseline,
+    Ironwood,
+    /// The founding recipe with a bridge, signing keys and signed deposits.
+    PrivatePaymentsFoundation,
+}
+
 fn state(activated: bool) -> State {
+    state_on(if activated {
+        Root::Ironwood
+    } else {
+        Root::Baseline
+    })
+}
+
+fn state_on(root: Root) -> State {
     let bootstrap = bootstrap();
     let domain = Domain::new(DomainId::try_new("privacy", "universal").unwrap()).build(&ALICE_ID);
     let definition = AssetDefinition::numeric(
@@ -57,8 +74,31 @@ fn state(activated: bool) -> State {
         ],
         [definition],
     );
-    if activated {
-        crate::runtime::ironwood::install_for_test(&mut world);
+    match root {
+        Root::Baseline => {}
+        Root::Ironwood => crate::runtime::ironwood::install_for_test(&mut world),
+        Root::PrivatePaymentsFoundation => {
+            crate::runtime::ironwood::install_private_payments_foundation_for_test(&mut world);
+            let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+            for parameter in [
+                crate::sumeragi::test_chain::crypto_fixture_policy()
+                    .into_parameter()
+                    .unwrap(),
+                // A network of this recipe names its bridge operator at genesis.
+                iroha_data_model::parameter::Parameter::Custom(
+                    iroha_data_model::parameter::sccp_operator::custom_parameter(&ALICE_ID)
+                        .unwrap(),
+                ),
+            ] {
+                crate::state::set_parameter_cell_for_testing(
+                    &mut parameters,
+                    parameter,
+                    world.sccp_committee_generations.allocation_budget(),
+                )
+                .unwrap();
+            }
+            parameters.commit();
+        }
     }
     let mut state = State::new_with_chain_and_network_id_for_testing(
         world,
@@ -70,14 +110,19 @@ fn state(activated: bool) -> State {
     // World::with supplies a genesis asset definition. Finalize that original empty-parent
     // boundary before installing the synthetic privacy genesis hash, so later fixture commits
     // retain the canonical incarnation instead of presenting an unregistered post-genesis asset.
-    state
-        .block(BlockHeader::new(
-            NonZeroU64::new(1).unwrap(),
-            None,
-            None,
-            0,
-            0,
-        ))
+    let mut genesis = state.block(BlockHeader::new(
+        NonZeroU64::new(1).unwrap(),
+        None,
+        None,
+        0,
+        0,
+    ));
+    if root == Root::PrivatePaymentsFoundation {
+        let mut transaction = genesis.transaction();
+        crate::smartcontracts::isi::sccp::test_support::create_empty_routes(&mut transaction);
+        transaction.apply();
+    }
+    genesis
         .commit_world_overlay_for_testing()
         .expect("finalize the fixture genesis asset incarnation");
     install_synthetic_privacy_genesis_hash(&mut state, TEST_GENESIS_HASH);
@@ -319,7 +364,9 @@ fn canonical_intent(envelope: PrivacyRuntimeProofEnvelopeV1) -> PrivacyTransacti
         .unwrap()
 }
 
-fn signed_submission_hash(instruction: &SubmitPrivacyIronwoodProofV1) -> iroha_crypto::Hash {
+fn signed_submission_hash(
+    instruction: &(impl Clone + Into<iroha_data_model::isi::InstructionBox>),
+) -> iroha_crypto::Hash {
     // Match the exact source retained by bind_submit_privacy_instruction. The finite component
     // producer owns this signed invocation before the disposable transaction is opened; setting
     // tx_call_hash alone intentionally cannot authorize a FASTPQ-visible reserve transfer.
@@ -363,7 +410,11 @@ fn initialize(block: &mut crate::state::StateBlock<'_>, funded: bool) {
 }
 
 fn funded_state() -> State {
-    let state = state(true);
+    funded_state_on(Root::Ironwood)
+}
+
+fn funded_state_on(root: Root) -> State {
+    let state = state_on(root);
     let mut block = state.block(test_header());
     initialize(&mut block, true);
     // Bootstrap and funding consume the predecessor-sized block budget. Publish only this
@@ -372,6 +423,19 @@ fn funded_state() -> State {
         .commit_world_overlay_for_testing()
         .expect("commit the funded Ironwood fixture World");
     state
+}
+
+/// Submit `instruction` as the only one of its transaction.
+fn submit(
+    block: &mut crate::state::StateBlock<'_>,
+    instruction: SubmitPrivacyIronwoodProofV1,
+) -> Result<(), Error> {
+    let source = signed_submission_hash(&instruction);
+    let mut transaction = block.transaction_for_fastpq_testing(source);
+    bind_submit_privacy_instruction(&mut transaction, &instruction);
+    instruction.execute(&ALICE_ID, &mut transaction)?;
+    transaction.apply();
+    Ok(())
 }
 
 fn balance(transaction: &StateTransaction<'_, '_>, account: &AccountId) -> Quantity {
@@ -432,7 +496,17 @@ fn ironwood_real_recipient_deposit_applies_and_rolls_back_all_effects() {
 
 #[test]
 fn ironwood_real_foreign_recipient_payment_advances_pool_and_rejects_replay() {
-    let state = funded_state();
+    foreign_recipient_payment_advances_pool_and_rejects_replay(Root::Ironwood);
+}
+
+/// The founding recipe with a bridge selects the same handlers of private payments.
+#[test]
+fn ironwood_real_payment_runs_on_the_private_payments_foundation() {
+    foreign_recipient_payment_advances_pool_and_rejects_replay(Root::PrivatePaymentsFoundation);
+}
+
+fn foreign_recipient_payment_advances_pool_and_rejects_replay(root: Root) {
+    let state = funded_state_on(root);
     let mut block = state.block(test_header_at(TEST_BLOCK_HEIGHT + 1));
     let instruction = proof(true);
     let merchant_notes = decrypt_notes(&instruction, 0x62);
@@ -481,6 +555,121 @@ fn ironwood_real_foreign_recipient_payment_advances_pool_and_rejects_replay() {
         .unwrap_err();
     assert!(smart_contract_parameter_message(&error).contains("nullifier was already consumed"));
     assert_eq!(proof_managed_state_snapshot(&transaction, key), before);
+}
+
+/// An honest payment with a damaged proof, and one whose statement claims public XOR that its
+/// proof does not release, less and more than the pool holds.
+#[test]
+fn ironwood_false_payments_change_nothing() {
+    let state = funded_state_on(Root::PrivatePaymentsFoundation);
+    let mut block = state.block(test_header_at(TEST_BLOCK_HEIGHT + 1));
+    let key = PrivacyCommitmentKeyV1::orchard_pool_state(bootstrap().namespace()).unwrap();
+    let honest = proof(true);
+    let mut damaged = honest.envelope.proof.as_bytes().to_vec();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    let forge = |claimed: u128, proof: Vec<u8>| {
+        let mut statement = PrivacyRuntimeProofEnvelopeV1::from(honest.envelope.clone()).statement;
+        let PrivacyRuntimeStatementV1::IronwoodHalo2ActionsV1(actions) = &mut statement else {
+            unreachable!()
+        };
+        if claimed > 0 {
+            actions.value_balance = PrivacyValueBalanceV1 {
+                direction: PrivacyValueBalanceDirectionV1::OutOfPool,
+                amount: claimed,
+            };
+        }
+        let envelope = |statement| {
+            PrivacyRuntimeProofEnvelopeV1::bind_v1(
+                statement,
+                PrivacyRuntimeProofV1::IronwoodHalo2ActionsV1(PrivacyProofBytesV1::new(
+                    proof.clone(),
+                )),
+            )
+            .unwrap()
+        };
+        let intent = canonical_intent(envelope(statement.clone()));
+        statement.context_mut().transaction_intent_digest = intent;
+        SubmitPrivacyIronwoodProofV1::new(envelope(statement).try_into().unwrap())
+    };
+    let honest_proof = honest.envelope.proof.as_bytes().to_vec();
+    let before = proof_managed_state_snapshot(&block.transaction(), key);
+    // The signatures cover the claimed amount. The library's own test shows that a false amount
+    // is refused as well when the payer signs it.
+    for (false_payment, reason) in [
+        (forge(0, damaged), "Halo2 action proof is invalid"),
+        (forge(1, honest_proof.clone()), "signature is invalid"),
+        (forge(47, honest_proof), "signature is invalid"),
+    ] {
+        let error = submit(&mut block, false_payment).expect_err("a false payment was accepted");
+        assert!(
+            smart_contract_parameter_message(&error).contains(reason),
+            "{error:?}"
+        );
+        let transaction = block.transaction();
+        assert_eq!(proof_managed_state_snapshot(&transaction, key), before);
+        assert_eq!(balance(&transaction, &ALICE_ID), Quantity::from(54_u32));
+        assert_eq!(balance(&transaction, &BOB_ID), Quantity::from(46_u32));
+    }
+    submit(&mut block, honest).expect("the honest payment still applies");
+}
+
+/// A bridge departure and a private payment move the same asset in one block, in either order.
+#[test]
+fn ironwood_payment_and_bridge_departure_share_a_block() {
+    use crate::smartcontracts::isi::sccp::{
+        store,
+        test_support::{
+            ONE_XOR, assert_escrow_invariant, exposure_client, install_outbound_route,
+            outbound_record, route_balance,
+        },
+    };
+    use iroha_sccp::light_client::profile::ETHEREUM_MAINNET;
+    let route = SccpNetworkV1::EthereumMainnet;
+    for payment_first in [true, false] {
+        let state = funded_state_on(Root::PrivatePaymentsFoundation);
+        let mut block = state.block(test_header_at(TEST_BLOCK_HEIGHT + 1));
+        if payment_first {
+            submit(&mut block, proof(true)).expect("payment before the departure");
+        }
+        let departure = outbound_record(2, [0x22; 20]);
+        let mut transaction =
+            block.transaction_for_fastpq_testing(signed_submission_hash(&departure));
+        install_outbound_route(&mut transaction, 100 * ONE_XOR);
+        // The fixture's light client knows the sync committee of December 2020, and a client is
+        // usable until two weeks after its newest committee. These blocks are of 2027.
+        let now = transaction.block_unix_timestamp_ms();
+        let mut client = exposure_client(route);
+        client.head.latest_set_id = (1..)
+            .find(|period| ETHEREUM_MAINNET.period_end_ms(*period).unwrap() > now)
+            .unwrap();
+        store::light_clients::insert(&mut transaction, route, client).expect("fresh light client");
+        departure
+            .execute(&ALICE_ID, &mut transaction)
+            .expect("departure");
+        transaction.apply();
+        if !payment_first {
+            submit(&mut block, proof(true)).expect("payment after the departure");
+        }
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit both");
+        let mut block = state.block(test_header_at(TEST_BLOCK_HEIGHT + 2));
+        let transaction = block.transaction();
+        assert_eq!(balance(&transaction, &ALICE_ID), Quantity::from(52_u32));
+        assert_eq!(balance(&transaction, &BOB_ID), Quantity::from(46_u32));
+        let escrow = crate::smartcontracts::isi::sccp::escrow::escrow_account(
+            transaction.network_id(),
+            route,
+        )
+        .expect("route");
+        assert_eq!(
+            route_balance(&*transaction.world, route, &escrow),
+            2 * ONE_XOR
+        );
+        assert_escrow_invariant(&*transaction.world, "beside a private payment");
+        assert_eq!(transaction.world.privacy_nullifiers.iter().count(), 3);
+    }
 }
 
 #[test]

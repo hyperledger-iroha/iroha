@@ -19,8 +19,9 @@ use iroha_data_model::runtime::{
     },
     lifecycle::{
         ChangeSetId, ChangeSetRecordV1, ChangeSetStatusV1, LifecycleSignatureError,
-        SignedSupportAttestationV1, SupportAttestationV1,
+        SelectionTransitionV1, SignedSupportAttestationV1, SupportAttestationV1,
     },
+    obligation::MigrationStatusV1,
 };
 use iroha_torii_shared::status::BuildStatus;
 use mv::storage::StorageReadOnly;
@@ -79,6 +80,19 @@ pub enum NodeAttestationError {
     /// The change set no longer applies to the selection it will meet.
     #[error("{0}")]
     NoLongerApplies(String),
+    /// An earlier scheduled selection would have to activate first.
+    #[error("migration_predecessor_mismatch migration={0}")]
+    MigrationPredecessorMismatch(DefinitionId),
+    /// The block-start progress rule would currently refuse this migration.
+    #[error("migration_not_ready migration={migration} status={status} height={height}")]
+    MigrationNotReady {
+        /// First migration blocked in transition order.
+        migration: DefinitionId,
+        /// Exact committed status, or Absent if no record exists.
+        status: &'static str,
+        /// Height recorded with that status, or a dash for Absent and Running.
+        height: String,
+    },
     /// This release cannot execute the successor selection.
     #[error(
         "this release cannot execute successor selection {selection}: it does not implement definition {definition}"
@@ -109,6 +123,65 @@ pub enum NodeAttestationError {
     /// The attestation cannot be encoded, or the key cannot sign.
     #[error(transparent)]
     Signature(#[from] LifecycleSignatureError),
+}
+
+fn migration_not_ready(
+    migration: DefinitionId,
+    current: Option<MigrationStatusV1>,
+) -> NodeAttestationError {
+    use MigrationStatusV1::*;
+    let (status, height) = match current {
+        None => ("Absent", None),
+        Some(Running) => ("Running", None),
+        Some(Complete(h)) => ("Complete", Some(h)),
+        Some(CutOver(h)) => ("CutOver", Some(h)),
+        Some(Drained(h)) => ("Drained", Some(h)),
+        Some(Faulted(h)) => ("Faulted", Some(h)),
+        Some(StaleWrite(h)) => ("StaleWrite", Some(h)),
+        Some(Replaced(h)) => ("Replaced", Some(h)),
+    };
+    NodeAttestationError::MigrationNotReady {
+        migration,
+        status,
+        height: height.map_or_else(|| "-".into(), |h| h.to_string()),
+    }
+}
+
+/// Projecting an earlier scheduled migration never proves it has actually
+/// run or drained. Apply this extra check only when issuing a signature.
+fn check_migration_support(
+    world: &impl WorldReadOnly,
+    record: &ChangeSetRecordV1,
+    projection: &SuccessorProjection,
+) -> Result<(), NodeAttestationError> {
+    let published = PublishedDefinitions(world.runtime_definitions());
+    let lookup = projection.definitions(&published);
+    let change = &record.change_set;
+    let committed = world.runtime_selection();
+    if committed != &projection.previous {
+        for transition in &change.transitions {
+            let id = match transition {
+                SelectionTransitionV1::Activate(id)
+                | SelectionTransitionV1::Deactivate(id)
+                | SelectionTransitionV1::Restrict { definition: id, .. }
+                | SelectionTransitionV1::Lift(id) => id,
+                _ => continue,
+            };
+            if matches!(
+                lookup.definition(id),
+                Some(DefinitionDescriptorV1::Migration(_))
+            ) {
+                return Err(NodeAttestationError::MigrationPredecessorMismatch(*id));
+            }
+        }
+        return Ok(());
+    }
+    let status = |id: &DefinitionId| world.runtime_migrations().get(id).map(|row| row.status);
+    if let Some((id, _)) = super::migration::blocking_migration(change, committed, &lookup, status)
+    {
+        return Err(migration_not_ready(id, status(&id)));
+    }
+    Ok(())
 }
 
 /// Whether this release executes one selection.
@@ -316,7 +389,8 @@ fn schedule_attempt_error(
 ///
 /// # Errors
 /// The change set is not scheduled or no longer applies, this node is not in the committee,
-/// no usable carrier remains, this release cannot execute the successor, or the
+/// a migration lacks its committed predecessor or required progress, no usable
+/// carrier remains, this release cannot execute the successor, or the
 /// attestation cannot be signed or would regress previously admitted support.
 pub fn sign_support(
     world: &impl WorldReadOnly,
@@ -331,6 +405,7 @@ pub fn sign_support(
     if !committee.contains(&validator) {
         return Err(NodeAttestationError::NotInCommittee.into());
     }
+    check_migration_support(world, &record, &projection)?;
     let change_set = &record.change_set;
     let support = projected_release_support(world, &projection)?;
     if let ReleaseSupport::Missing(definition) = support {

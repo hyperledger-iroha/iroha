@@ -5681,6 +5681,7 @@ name = "iroha_sccp"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "blstrs",
+ "curve25519-dalek",
  "group 0.13.0",
  "halo2curves",
  "iroha_allocation",
@@ -5723,7 +5724,6 @@ name = "iroha_sccp_wallet"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "ed25519-dalek",
- "halo2curves",
  "hex",
  "iroha",
  "iroha_config",
@@ -5736,7 +5736,6 @@ dependencies = [
  "iroha_sccp_rpc",
  "norito",
  "rustix 1.1.6",
- "sha2 0.11.1",
  "tempfile",
  "zeroize",
 ]

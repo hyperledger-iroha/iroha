@@ -335,9 +335,10 @@ more("time_stmt", """if at.timestamp_ms < due_ms {return Err(
     "  guard (!(atPass.time < deadline))\n")
 rule("time_stmt", "Ok(())", "  pure ()")
 rule("recognized", """#[must_use] pub fn is_recognized(&self) -> bool {
-    (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32]
+    (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32]
 }""", """def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
+  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization ||
+    authorization == c.operatorAuthorization) && plan != 0
 
 """)
 rule("validate", """fn validate_with(&self, qualification: Option<Digest512>,) ->

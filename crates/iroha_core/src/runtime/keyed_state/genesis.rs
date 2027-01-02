@@ -1,5 +1,6 @@
 //! Canonical, network-independent intent for the keyed State changes at founding: the two
 //! keyed State steps, optionally followed by the three that select the Stock race profile.
+//! The Taira foundation also schedules retirement of the drained session migration.
 //! Only the authenticated genesis input owner can schedule them. A parameter read from
 //! World, a snapshot or a later transaction carries no authority.
 
@@ -20,7 +21,7 @@ use super::{next_change_set, schema_digest};
 use crate::{
     execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
     runtime::{
-        catalog::{MigrationStep, additions::RUNTIME_LIFECYCLE},
+        catalog::{self, GlobalFoundation, MigrationStep, additions::RUNTIME_LIFECYCLE},
         stock_replay,
     },
 };
@@ -28,20 +29,73 @@ use crate::{
 pub(crate) const PARAMETER: &str = "runtime_upgrade_to_keyed_v1";
 pub(crate) const MAX_BYTES: usize = 2_048;
 
-/// Restrict the immutable catalog to founded rows plus the first publication.
+/// Select only from original signed instructions, never from the recipe's baseline field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FoundingRoot {
+    Baseline,
+    TairaCars,
+}
+
+/// The sole non-baseline root eligible for a founding Stock plan. Its signed marker
+/// authenticates both the initial selection and the exact publication history.
+pub(crate) fn taira_foundation() -> Result<&'static GlobalFoundation, String> {
+    crate::runtime::release_catalog()
+        .map_err(|error| error.to_string())?
+        .global_foundations()
+        .iter()
+        .find(|found| found.taira_cars())
+        .ok_or_else(|| "release lacks the Taira Cars foundation".into())
+}
+
+/// Restrict the immutable catalog to founded rows plus prior steps' publications.
 /// No future definitions leak into the predecessor or need cloning for projection.
 struct ProjectedDefinitions<'a> {
     catalog: &'a crate::runtime::ReleaseCatalog,
+    foundation: Option<&'a GlobalFoundation>,
     added: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
 }
 
 impl DefinitionLookup for ProjectedDefinitions<'_> {
     fn definition(&self, id: &DefinitionId) -> Option<&DefinitionDescriptorV1> {
-        if self.catalog.baseline_definitions.binary_search(id).is_ok() {
-            self.catalog.definitions.get(id)
-        } else {
-            self.added.get(id)
+        let original = match self.foundation {
+            Some(foundation) => foundation.definitions.get(id),
+            None if self.catalog.baseline_definitions.binary_search(id).is_ok() => {
+                self.catalog.definitions.get(id)
+            }
+            None => None,
+        };
+        original.or_else(|| self.added.get(id))
+    }
+}
+
+impl ProjectedDefinitions<'_> {
+    /// Project a step over the exact published rows. The Taira plan must retain
+    /// its original ML-DSA ballot policy across the Stock storage rebindings.
+    fn project(
+        &mut self,
+        predecessor: &RootSelectionV1,
+        change: &ChangeSetV1,
+    ) -> Result<RootSelectionV1, String> {
+        let applied = change
+            .apply(predecessor, self)
+            .map_err(|error| error.to_string())?;
+        let next = applied.selection;
+        if self.foundation.is_some() {
+            if let Some(id) = self.catalog.unsupported(&next) {
+                return Err(format!("unsupported Taira Stock successor definition {id}"));
+            }
+            if !catalog::single_rebind::preserves_poll_foundation(predecessor, &next)
+                .map_err(|error| error.to_string())?
+                || !catalog::single_rebind::mldsa_poll_owner(&next)
+                    .map_err(|error| error.to_string())?
+                || !crate::runtime::application_polls_enabled(&next)
+                    .map_err(|error| error.to_string())?
+            {
+                return Err("Taira Stock successor changes the signed poll policy".into());
+            }
         }
+        self.added.extend(applied.published);
+        Ok(next)
     }
 }
 
@@ -75,6 +129,18 @@ struct StockRecipe {
     cutover_height: u64,
     cutover_qualification: String,
     cutover_selection: String,
+    /// Mandatory only on the signed Taira foundation. A baseline plan has no such grant.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    retire: Option<RetirementRecipe>,
+}
+
+#[derive(Debug, PartialEq, Eq, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct RetirementRecipe {
+    height: u64,
+    qualification: String,
+    selection: String,
 }
 
 /// Heights and qualification digests of the Stock steps of a founding plan: the runtime
@@ -114,13 +180,52 @@ pub fn genesis_recipe_with(
     qualifications: [[u8; 32]; 2],
     stock: Option<StockFounding>,
 ) -> Result<(CustomParameter, [u8; 32]), String> {
+    recipe_for(FoundingRoot::Baseline, heights, qualifications, stock, None)
+}
+
+/// Derive all six Stock steps from the signed Taira Cars foundation and return
+/// the final schema digest. Include that exact foundation and the runtime notice
+/// before the returned parameter in a Global ML-DSA NPoS genesis with the PQ beacon.
+/// Each step still needs ordinary notice and unanimous effective committee support.
+/// Allow at least one intervening block to drain old session storage after cutover.
+/// The normal migration guard independently requires a completed drain at activation.
+///
+/// # Errors
+/// Rejects a missing foundation, invalid heights or qualifications, or a release
+/// unable to derive every step from this foundation's published definitions.
+pub fn taira_stock_genesis_recipe(
+    heights: [u64; 2],
+    qualifications: [[u8; 32]; 2],
+    stock: StockFounding,
+    retire_height: u64,
+    retire_qualification: [u8; 32],
+) -> Result<(CustomParameter, [u8; 32]), String> {
+    recipe_for(
+        FoundingRoot::TairaCars,
+        heights,
+        qualifications,
+        Some(stock),
+        Some((retire_height, retire_qualification)),
+    )
+}
+
+fn recipe_for(
+    root: FoundingRoot,
+    heights: [u64; 2],
+    qualifications: [[u8; 32]; 2],
+    stock: Option<StockFounding>,
+    retire: Option<(u64, [u8; 32])>,
+) -> Result<(CustomParameter, [u8; 32]), String> {
     // The eventual network id hashes this very recipe. Derive only network-independent
-    // fields here and discard both drafts. Execution reconstructs them on the real root.
+    // fields here and discard the drafts. Execution reconstructs them on the real root.
     let draft = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
         b"iroha:keyed-state:genesis-draft:v1",
     )));
-    let (recipe, _, schema) = derive(draft, heights, qualifications, stock)?;
+    let (recipe, _, schema) = derive(draft, root, heights, qualifications, stock, retire)?;
     let payload = Json::try_new(&recipe).map_err(|error| error.to_string())?;
+    if payload.get().len() > MAX_BYTES {
+        return Err("keyed State founding recipe exceeds the signed payload limit".into());
+    }
     let id = PARAMETER
         .parse()
         .map_err(|_| "invalid keyed State recipe id")?;
@@ -129,9 +234,11 @@ pub fn genesis_recipe_with(
 
 fn derive(
     network: NetworkId,
+    root: FoundingRoot,
     heights: [u64; 2],
     qualifications: [[u8; 32]; 2],
     stock: Option<StockFounding>,
+    retire: Option<(u64, [u8; 32])>,
 ) -> Result<(Recipe, Vec<ChangeSetV1>, [u8; 32]), String> {
     // The earliest support transaction can commit at height two. Activation runs
     // at block start, before that block's Network transactions.
@@ -142,35 +249,38 @@ fn derive(
         return Err("keyed State requires two distinct nonzero qualifications".into());
     }
     let catalog = crate::runtime::release_catalog().map_err(|error| error.to_string())?;
+    let foundation = match (root, retire) {
+        (FoundingRoot::Baseline, None) => None,
+        (FoundingRoot::Baseline, Some(_)) => {
+            return Err("Stock retirement requires the Taira foundation".into());
+        }
+        (FoundingRoot::TairaCars, Some(_)) if stock.is_some() => Some(taira_foundation()?),
+        (FoundingRoot::TairaCars, _) => return Err("Taira requires all six Stock steps".into()),
+    };
+    let predecessor = foundation.map_or(&catalog.baseline, |found| &found.selection);
     let mut definitions = ProjectedDefinitions {
         catalog,
+        foundation,
         added: BTreeMap::new(),
     };
     let first = next_change_set(
         network,
-        &catalog.baseline,
+        predecessor,
         &definitions,
         heights[0],
         qualifications[0],
     )?;
-    let adopted = first
-        .apply(&catalog.baseline, &definitions)
-        .map_err(|error| error.to_string())?;
-    definitions.added = adopted.published;
+    let adopted = definitions.project(predecessor, &first)?;
     let second = next_change_set(
         network,
-        &adopted.selection,
+        &adopted,
         &definitions,
         heights[1],
         qualifications[1],
     )?;
-    let keyed = second
-        .apply(&adopted.selection, &definitions)
-        .map_err(|error| error.to_string())?;
-    definitions.added.extend(keyed.published);
-    let mut selection = keyed.selection;
+    let mut selection = definitions.project(&adopted, &second)?;
     let mut changes = vec![first, second];
-    let stock = stock
+    let mut stock = stock
         .map(|plan| {
             derive_stock(
                 network,
@@ -183,6 +293,42 @@ fn derive(
             )
         })
         .transpose()?;
+    if let Some((height, qualification)) = retire {
+        let plan = stock.as_mut().ok_or("missing Stock cutover")?;
+        // The cutover block records CutOver. Only a subsequent block can record
+        // Drained, even with no old sessions. Retirement checks it at block start.
+        if height.saturating_sub(plan.cutover_height) < 2 || height == u64::MAX {
+            return Err("Stock retirement needs a drain block after cutover".into());
+        }
+        if qualification == [0; 32]
+            || changes
+                .iter()
+                .any(|step| step.qualification == qualification)
+        {
+            return Err("Stock retirement requires a sixth distinct nonzero qualification".into());
+        }
+        let change = catalog
+            .migration_step(
+                stock_replay::MIGRATION,
+                MigrationStep::Retire,
+                &selection,
+                &definitions,
+                network,
+                height,
+                qualification,
+            )
+            .map_err(|error| error.to_string())?;
+        selection = definitions.project(&selection, &change)?;
+        plan.retire = Some(RetirementRecipe {
+            height,
+            qualification: hex::encode(qualification),
+            selection: hex::encode(change.successor.0),
+        });
+        changes.push(change);
+    }
+    if root == FoundingRoot::TairaCars && !stock_replay::selected(&selection) {
+        return Err("Taira founding steps did not select Stock replay".into());
+    }
     let schema = schema_digest(&selection)?;
     let [first, second] = [&changes[0], &changes[1]];
     let recipe = Recipe {
@@ -254,11 +400,7 @@ fn derive_stock(
             ),
         }
         .map_err(|error| error.to_string())?;
-        let applied = change
-            .apply(selection, definitions)
-            .map_err(|error| error.to_string())?;
-        definitions.added.extend(applied.published);
-        *selection = applied.selection;
+        *selection = definitions.project(selection, &change)?;
         selections.push(hex::encode(change.successor.0));
         changes.push(change);
     }
@@ -279,6 +421,7 @@ fn derive_stock(
         cutover_height: cutover,
         cutover_qualification,
         cutover_selection,
+        retire: None,
     })
 }
 
@@ -286,6 +429,7 @@ fn derive_stock(
 /// a definition, transition, selection, target network override or support signature.
 pub(crate) fn reconstruct(
     network: NetworkId,
+    root: FoundingRoot,
     original: &CustomParameter,
 ) -> Result<Vec<ChangeSetV1>, ExecutionAttemptError<String>> {
     let payload = original.payload();
@@ -322,11 +466,17 @@ pub(crate) fn reconstruct(
         }),
         None => None,
     };
+    let retire = match recipe.stock.as_ref().and_then(|plan| plan.retire.as_ref()) {
+        Some(step) => Some((step.height, digest(&step.qualification)?)),
+        None => None,
+    };
     let (expected, changes, _) = derive(
         network,
+        root,
         [recipe.kernel_height, recipe.cutover_height],
         qualifications,
         stock,
+        retire,
     )?;
     let canonical =
         norito::core::classify_decode_attempt(|| Json::try_new(&expected)).map_err(decoding)?;

@@ -21,21 +21,32 @@
 //! `--world-snapshot` and its independently selected `--world-schema-hash`. Contiguous native
 //! certificates authenticate that cut; exact World preimages authenticate the deployment pin.
 //! `export-cut` saves such a cut from a peer for an account with `CanReadCertifiedOriginals`.
+//! `send`, `burn`, `reconcile fund` and `reconcile prove-rotation` refuse an old cut, so they read
+//! the newest one themselves unless a saved one is selected, and read it again when the chain has
+//! passed it before they sent anything.
 //! This does not bypass Parliament registration or the separately enforced launch gates.
 //!
-//! `claim`, `light-client advance` and `light-client bootstrap build` build Ethereum, BSC and TON light-client evidence
-//! from the source chain's public RPC (for Ethereum also a beacon light-client API, for TON ADNL
-//! liteservers) through the shared
+//! Solana routes have the read-only commands in `solana`; no command sends a Solana transaction.
+//!
+//! `claim`, `light-client advance` and `light-client bootstrap build` build Ethereum, BSC, TON and
+//! Solana light-client evidence from the source chain's public RPC (for Ethereum also a beacon
+//! light-client API, for TON ADNL liteservers, for Solana also the repair ports of its
+//! validators) through the shared
 //! `iroha_sccp_rpc::builders::SourceChainBuilder` entry points. `claim` lets the builder pick the
 //! proof's anchor from Taira's light client (§4.13.5), verifies the evidence locally against it
-//! and submits any `Backfill` advances the anchor needs first. `--self-claim` retains one
+//! and submits any `Backfill` advances the anchor needs first. If a TON or Ethereum burn lies in
+//! an epoch that the light client does not store yet, a run sends one advance instead and the
+//! next run goes on, unless `--no-advance` is given. `--self-claim` retains one
 //! recipient transaction with optional bare registration and bounded, locally verified
-//! catch-up/backfill prerequisites; paid relayers submit backfills separately.
+//! catch-up/backfill prerequisites; paid relayers submit backfills separately. `refund` proves the
+//! void of an outbound transfer in the same way, with the same advance before it.
 //! `light-client advance` steps a light client that is far behind; run it until it has caught up.
 //!
 //! Native validator keys follow the consensus key lifecycle; SCCP has no separate bridge keys.
 
 mod administration;
+mod catch_up;
+mod checked_blocks;
 mod deployment;
 mod evidence;
 mod evm;
@@ -46,6 +57,7 @@ mod governance;
 mod light_client;
 mod monitor;
 mod native_receipt;
+mod node_reads;
 mod origin;
 mod recipient_claim;
 mod reconcile;
@@ -69,8 +81,6 @@ use iroha::{
             InstructionBox,
             sccp::{RecordSccpMessage, RegisterSccpTokenV1},
         },
-        parameter::Parameters,
-        prelude::FindParameters,
         sccp::{
             light_client::{SccpLcCheckpointV1, SccpLcConsensusSetV1, SccpLightClientV1},
             params::SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1,
@@ -165,11 +175,15 @@ pub enum Command {
     /// Deploy an EVM or TON destination pinned to a Taira generation and print its
     /// `RegisterRoute`.
     Deploy(DeployArgs),
-    /// Prove an Ethereum or BSC (`transferToTaira`) or TON (`sccp_burn_to_taira`) burn on
-    /// Taira and settle it, submitting the `Backfill` advances an aged burn needs first.
+    /// Validator sets and bridges of Solana routes.
+    #[command(subcommand)]
+    Solana(solana::Command),
+    /// Prove an Ethereum or BSC (`transferToTaira`), TON (`sccp_burn_to_taira`) or Solana
+    /// (`TransferToTaira`) burn on Taira and settle it, submitting first the `Backfill` advances
+    /// of an aged burn, or on TON and Ethereum one advance to an epoch that Taira lacks.
     Claim(ClaimArgs),
-    /// Advance Taira's Ethereum, BSC or TON light client toward the latest finality, one
-    /// bounded step per run.
+    /// Advance Taira's Ethereum, BSC, TON or Solana light client toward the latest finality,
+    /// one bounded step per run.
     #[command(subcommand)]
     LightClient(light_client::Command),
     /// Build the Parliament `ActivateLightClientProfile` action of a profile version compiled
@@ -203,19 +217,19 @@ pub struct ClaimArgs {
     #[command(flatten)]
     origin: origin::OriginArgs,
     /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `solana-mainnet`).
+    /// `solana-testnet`, `ethereum-sepolia`).
     #[arg(long)]
     pub network: String,
-    /// Burn transaction: EVM `transferToTaira` tx hash, or TON `<lt>:<hash>` of the minter
-    /// transaction that emitted `sccp_transfer_to_taira`. Solana: the address of the burn's
-    /// record, which `burn` prints.
+    /// Burn: EVM `transferToTaira` tx hash, TON `<lt>:<hash>` of the minter transaction that
+    /// emitted `sccp_transfer_to_taira`, or the Solana address of the locator of the burn's witness.
     #[arg(long)]
     pub tx_hash: String,
     /// Position of the burn's `SccpTransferToTaira` log among the logs of an EVM transaction
     /// that has more than one.
     #[arg(long)]
     pub log_index: Option<u32>,
-    /// Comma-separated source endpoints (EVM) or liteservers (TON); omit for the configured list.
+    /// Comma-separated source endpoints (EVM, Solana) or liteservers (TON); omit for the
+    /// configured list.
     #[arg(long, default_value = "")]
     pub rpc_url: String,
     /// Comma-separated Beacon API endpoints (Ethereum); omit for the configured list.
@@ -227,39 +241,62 @@ pub struct ClaimArgs {
     /// Include bare registration of the configured recipient before its first claim.
     #[arg(long, requires = "self_claim")]
     pub register_self: bool,
+    /// Send nothing if the burn lies in an epoch that Taira's light client does not store yet.
+    /// Otherwise a claim on TON or Ethereum first sends at most one advance of the light client,
+    /// in its own transaction, and says what it costs. An advance that an earlier run has signed
+    /// is still finished.
+    #[arg(long, conflicts_with = "self_claim")]
+    pub no_advance: bool,
     /// Maximum catch-up and backfill instructions in one self-claim; larger catch-up needs a keeper.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=64))]
     pub max_advances: u16,
+    /// Solana: file of the relayer with the keys of validators that changed them just before they
+    /// were recorded. It is needed only if no certificate verifies without it.
+    #[arg(long, value_name = "FILE")]
+    pub solana_noted_keys: Option<std::path::PathBuf>,
 }
 
 /// Arguments of `iroha sccp light-client advance`.
 #[derive(clap::Args, Debug)]
 pub struct LcAdvanceArgs {
     /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `solana-mainnet`).
+    /// `solana-testnet`, `ethereum-sepolia`).
     #[arg(long)]
     pub network: String,
-    /// Comma-separated source endpoints (EVM) or liteservers (TON); omit for the configured list.
+    /// Comma-separated source endpoints (EVM, Solana) or liteservers (TON); omit for the
+    /// configured list.
     #[arg(long, default_value = "")]
     pub rpc_url: String,
     /// Comma-separated Beacon API endpoints (Ethereum); omit for the configured list.
     #[arg(long)]
     pub beacon_url: Option<String>,
+    /// Solana address of the locator of a witness of the next epoch's validators (Solana). It is
+    /// needed only if whoever recorded the validators has not spent a witness.
+    #[arg(long)]
+    pub solana_locator: Option<String>,
+    /// Solana: file of the relayer with the keys of validators that changed them just before they
+    /// were recorded. It is needed only if no certificate verifies without it.
+    #[arg(long, value_name = "FILE")]
+    pub solana_noted_keys: Option<std::path::PathBuf>,
 }
 
 /// Arguments of `iroha sccp light-client bootstrap build`.
 #[derive(clap::Args, Debug)]
 pub struct LcBootstrapArgs {
     /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `solana-mainnet`).
+    /// `solana-testnet`, `ethereum-sepolia`).
     #[arg(long)]
     pub network: String,
-    /// Comma-separated source endpoints (EVM) or liteservers (TON); omit for the configured list.
+    /// Comma-separated source endpoints (EVM, Solana) or liteservers (TON); omit for the
+    /// configured list.
     #[arg(long, default_value = "")]
     pub rpc_url: String,
     /// Comma-separated Beacon API endpoints (Ethereum); omit for the configured list.
     #[arg(long)]
     pub beacon_url: Option<String>,
+    /// Solana: the validators of the current epoch, which `iroha sccp solana save-set` wrote.
+    #[arg(long)]
+    pub solana_set: Option<std::path::PathBuf>,
     /// Re-initialize a frozen or aged light client instead of installing a first one.
     #[arg(long)]
     pub reinitialize: bool,
@@ -269,7 +306,7 @@ pub struct LcBootstrapArgs {
 #[derive(clap::Args, Debug)]
 pub struct LcProfileArgs {
     /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `solana-mainnet`).
+    /// `solana-testnet`, `ethereum-sepolia`).
     #[arg(long)]
     pub network: String,
     /// Compiled profile version to activate (default: the newest compiled version).
@@ -286,8 +323,8 @@ pub struct DeployArgs {
     /// Original authority and complete certified World snapshot for the deployment pin.
     #[command(flatten)]
     origin: origin::OriginArgs,
-    /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `solana-mainnet`).
+    /// Destination network (`ethereum-mainnet`, `ethereum-sepolia`, `bsc-mainnet`, `ton-mainnet`,
+    /// `ton-testnet`, `ton-testnet-kusd`).
     #[arg(long)]
     pub network: String,
     /// Route revision the deployment serves (the route's next revision).
@@ -307,20 +344,21 @@ pub struct DeployArgs {
     /// `SccpTairaXorWallet.json` and `SccpConsumedBucket.json`.
     #[arg(long)]
     pub ton_build_dir: Option<std::path::PathBuf>,
-    /// Solana: address of the final program that serves the route.
-    #[arg(long)]
-    pub solana_program: Option<String>,
-    /// Solana: your own build of `contracts/solana/sccp`. The program must run exactly this code.
-    #[arg(long)]
-    pub solana_program_file: Option<std::path::PathBuf>,
     /// JSON-RPC endpoint (EVM), or comma-separated `<ip>:<port>:<base64 key>` liteservers (TON;
     /// empty for the compiled list).
     #[arg(long, default_value = "")]
     pub rpc_url: String,
     /// Owner-only key file of the deploying account (secp256k1; TON: the Ed25519 seed of the
     /// wallet).
-    #[arg(long)]
-    pub key_file: std::path::PathBuf,
+    #[arg(long, required_unless_present = "emit", conflicts_with = "emit")]
+    pub key_file: Option<std::path::PathBuf>,
+    /// EVM: export the unsigned deployment for an external signer, without signing, sending or
+    /// journaling anything. Once the contract exists, print its `RegisterRoute` instead.
+    #[arg(long, conflicts_with_all = ["rebroadcast", "retry"])]
+    pub emit: bool,
+    /// EVM: address of the account that will sign and pay for the exported deployment.
+    #[arg(long, requires = "emit")]
+    pub payer: Option<String>,
     /// TON: the raw `0:<hex>` address of the deployed `v5r1` wallet the key file controls. It
     /// funds the minter with `MINTER_FLOOR` at the selected network's current `ConfigParam 18`
     /// storage prices plus 25% and initialization headroom.
@@ -373,18 +411,18 @@ pub struct FinalizeArgs {
     /// Message id (32-byte hex).
     #[arg(long)]
     pub message_id: String,
-    /// JSON-RPC endpoint (EVM), or comma-separated liteservers (TON) or JSON-RPC endpoints
-    /// (Solana); empty for the configured list.
+    /// JSON-RPC endpoint (EVM), or comma-separated liteservers (TON; empty for the compiled
+    /// list).
     #[arg(long, default_value = "")]
     pub rpc_url: String,
-    /// Owner-only key file of the account that pays for the call (secp256k1; TON and Solana: the
-    /// Ed25519 seed of the wallet).
+    /// Owner-only key file of the account that pays for the call (secp256k1; TON: the Ed25519
+    /// seed of the wallet).
     #[arg(long, required_unless_present = "emit", conflicts_with = "emit")]
     pub key_file: Option<std::path::PathBuf>,
     /// Export an unsigned request for an external signer without signing or broadcasting.
     #[arg(long, conflicts_with_all = ["rebroadcast", "retry"])]
     pub emit: bool,
-    /// EVM or Solana external fee payer address, required for unsigned export.
+    /// EVM external fee payer address, required for unsigned export.
     #[arg(long, requires = "emit")]
     pub payer: Option<String>,
     /// TON: the raw `0:<hex>` address of the deployed `v5r1` wallet the key file controls.
@@ -411,8 +449,8 @@ pub struct CommitteeSyncArgs {
     /// Route revision of the deployment; defaults to the route's live revision.
     #[arg(long)]
     pub revision: Option<u32>,
-    /// JSON-RPC endpoint (EVM), or comma-separated liteservers (TON) or JSON-RPC endpoints
-    /// (Solana); empty for the configured list.
+    /// JSON-RPC endpoint (EVM), or comma-separated liteservers (TON; empty for the compiled
+    /// list).
     #[arg(long, default_value = "")]
     pub rpc_url: String,
     /// Owner-only key file of the account that pays for the calls (secp256k1; TON: the Ed25519
@@ -429,8 +467,8 @@ pub struct CommitteeSyncArgs {
 pub struct SendArgs {
     /// Original signed genesis and complete certified source World cut.
     #[command(flatten)]
-    origin: origin::OriginArgs,
-    /// EVM JSON-RPC endpoint or TON liteserver list for the registered destination.
+    origin: origin::CurrentOriginArgs,
+    /// EVM or Solana JSON-RPC endpoint or TON liteserver list for the registered destination.
     #[arg(long, default_value = "")]
     rpc_url: String,
     /// Expected inclusion latency, added to twice the protocol maximum clock-drift bound.
@@ -440,14 +478,16 @@ pub struct SendArgs {
     #[command(flatten)]
     flow: flows::FlowArgs,
     /// External target network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `ton-testnet-kusd`). The network selects the asset: KUSD on the last, XOR on the others.
+    /// `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`). The network selects the asset:
+    /// KUSD on `ton-testnet-kusd`, XOR on the others.
     #[arg(long)]
     pub network: String,
     /// Amount of the route's asset, for example `1.5`.
     #[arg(long)]
     pub amount: String,
     /// Recipient on the target: `0x`-hex (EVM, 20 bytes; mixed case must pass EIP-55), or a TON
-    /// raw `0:<64 hex>` or user-friendly address (checksum, profile-appropriate flags and workchain 0 checked).
+    /// raw `0:<64 hex>` or user-friendly address (checksum, profile-appropriate flags and workchain 0 checked),
+    /// or the Solana address of the wallet, not of a token account.
     #[arg(long)]
     pub recipient: String,
     /// Route revision to record on; defaults to the route's `Bidirectional` revision.
@@ -560,21 +600,15 @@ pub fn parse_proof_height(text: &str) -> Result<SccpProofHeightV1> {
 
 /// Encode `text` as the target network's recipient bytes (§3.1).
 pub fn parse_recipient(network: SccpNetworkV1, text: &str) -> Result<Vec<u8>> {
-    let bytes = if network == SccpNetworkV1::SolanaMainnet {
-        // Without a checksum in the address, this finds only some mistakes. A program's address
-        // is no wallet: the program would credit an account that nobody can sign for.
-        let address = solana::parse_address(text)?;
-        eyre::ensure!(
-            iroha_sccp::solana::address::can_sign(&address),
-            "no key can sign for the recipient; give the address of a wallet, not of a token account"
-        );
-        address.to_vec()
-    } else if network.is_ton() {
+    let bytes = if network.is_ton() {
         // A user-friendly address must carry a valid checksum, profile-appropriate flags and workchain 0.
         let id = iroha_sccp_wallet::pure::ton_address::parse_ton_account(network, text)?;
         let mut bytes = vec![0_u8; 4];
         bytes.extend(id);
         bytes
+    } else if network.is_solana() {
+        // The owner of the token account, not the account itself.
+        solana::parse_key(text)?.to_vec()
     } else {
         let digits = text.strip_prefix("0x").unwrap_or(text);
         let bytes = hex::decode(digits).wrap_err("recipient is not hex")?;
@@ -716,6 +750,7 @@ impl Run for Command {
             Self::CommitteeSync(args) => committee_sync(context, &args),
             Self::Governance(command) => command.run(context),
             Self::Deploy(args) => deploy(context, &args),
+            Self::Solana(command) => command.run(context),
             Self::Claim(args) => claim(context, &args),
             Self::LightClient(command) => command.run(context),
             Self::LcProfile(args) => {
@@ -836,9 +871,7 @@ fn evm_destination(
         (SccpDeploymentV1::Ton(_), _) => {
             Err(eyre!("{} is a TON destination", network.profile_key()))
         }
-        (SccpDeploymentV1::Solana(_), _) => {
-            Err(eyre!("{} is a Solana destination", network.profile_key()))
-        }
+        (SccpDeploymentV1::Solana(_), _) => Err(solana::no_transactions(network)),
     }
 }
 
@@ -884,7 +917,7 @@ fn deploy<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<()> {
     deployment::run(context, args)
 }
 
-/// The Ethereum evidence builder over `rpc_url` and `beacon_url`.
+/// The evidence builder of `profile`'s Ethereum chain over `rpc_url` and `beacon_url`.
 fn ethereum_builder(
     config: &iroha_sccp_wallet::config::SccpClientConfig,
     profile: iroha_sccp::light_client::profile::EthereumChainProfileV1,
@@ -894,11 +927,14 @@ fn ethereum_builder(
     use iroha_sccp_rpc::{
         BeaconClient, EndpointSet, FailoverPolicy, HttpEndpointKind, HttpTransport,
     };
-    let execution = evm::connect_chain_config(config, rpc_url, SccpNetworkV1::EthereumMainnet)?;
+    let network = profile.network();
+    let execution = evm::connect_chain_config(config, rpc_url, network)?;
+    let beacon = HttpEndpointKind::beacon(network)
+        .ok_or_else(|| eyre!("{} has no beacon API", network.profile_key()))?;
     let endpoints = beacon_url
         .filter(|value| !value.trim().is_empty())
         .map_or_else(
-            || config.endpoint_set(HttpEndpointKind::EthereumBeacon),
+            || config.endpoint_set(beacon),
             |urls| {
                 EndpointSet::parse(
                     &urls.split(',').map(str::trim).collect::<Vec<_>>(),
@@ -916,27 +952,8 @@ fn ethereum_builder(
     ))
 }
 
-/// The evidence builder of `network`'s source chain, also when Taira's committee attests its
-/// events: `client` then collects the signatures.
-fn evidence_builder<'a>(
-    config: &iroha_sccp_wallet::config::SccpClientConfig,
-    client: &'a BlockingClient,
-    profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
-    network: SccpNetworkV1,
-    rpc_url: &str,
-    beacon_url: Option<&str>,
-) -> Result<Box<dyn SourceChainBuilder + 'a>> {
-    if network.is_attested() {
-        return Ok(Box::new(solana::source::SolanaSource::new(
-            solana::connect_client(config, rpc_url)?,
-            client,
-        )));
-    }
-    source_builder(config, profiles, network, rpc_url, beacon_url)
-}
-
-/// The evidence builder of a source chain whose own signatures prove its events, over `rpc_url`
-/// (for Ethereum also `beacon_url`).
+/// The evidence builder of `network`'s source chain over `rpc_url` (for Ethereum also
+/// `beacon_url`).
 fn source_builder(
     config: &iroha_sccp_wallet::config::SccpClientConfig,
     profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
@@ -946,12 +963,16 @@ fn source_builder(
 ) -> Result<Box<dyn SourceChainBuilder>> {
     use iroha_sccp_rpc::builders::{bsc::BscBuilder, ton::TonBuilder};
     let builder: Box<dyn SourceChainBuilder> = match network.source_chain() {
-        SccpNetworkV1::EthereumMainnet => Box::new(ethereum_builder(
-            config,
-            profiles.ethereum,
-            rpc_url,
-            beacon_url,
-        )?),
+        chain @ (SccpNetworkV1::EthereumMainnet | SccpNetworkV1::EthereumSepolia) => {
+            Box::new(ethereum_builder(
+                config,
+                *profiles
+                    .ethereum_for(chain)
+                    .ok_or_else(|| eyre!("missing Ethereum profile"))?,
+                rpc_url,
+                beacon_url,
+            )?)
+        }
         SccpNetworkV1::BscMainnet => Box::new(BscBuilder::new(
             profiles.bsc,
             evm::connect_chain_config(config, rpc_url, network)?,
@@ -962,71 +983,14 @@ fn source_builder(
                 .ok_or_else(|| eyre!("missing TON profile"))?,
             ton::connect_config(network, config, rpc_url)?,
         )),
+        SccpNetworkV1::SolanaTestnet => {
+            Box::new(solana::builder(config, profiles, network, rpc_url)?)
+        }
         SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
             return Err(eyre!("{} is not a source chain", network.profile_key()));
         }
-        SccpNetworkV1::SolanaMainnet => {
-            return Err(eyre!("Taira's committee attests Solana's events"));
-        }
     };
     Ok(builder)
-}
-
-/// The committee that attests the events of some networks, with the identity that it signs for.
-#[derive(
-    Clone, Debug, PartialEq, Eq, norito::derive::JsonSerialize, norito::derive::JsonDeserialize,
-)]
-#[norito(deny_unknown_fields)]
-struct SccpAttestors {
-    network_id: [u8; 32],
-    instance: [u8; 32],
-    generation: u64,
-    keys: Vec<Vec<u8>>,
-}
-
-impl SccpAttestors {
-    /// The current committee as Torii reports it, checked against `original` if there is one.
-    fn read(
-        client: &BlockingClient,
-        original: Option<&origin::AuthenticatedOrigin>,
-    ) -> Result<Self> {
-        let capabilities = client.sccp().capabilities()?;
-        let generation = match original {
-            Some(original) => original.current_generation(&capabilities)?,
-            None => {
-                capabilities
-                    .current_generation
-                    .as_ref()
-                    .ok_or_else(|| eyre!("SCCP is not initialized"))?
-                    .generation
-            }
-        };
-        let committee = client.sccp().committee(generation)?;
-        let keys = match original {
-            Some(original) => original.verify_generation(generation, committee)?.keys,
-            None => committee.keys,
-        };
-        Ok(Self {
-            network_id: capabilities.network_id,
-            instance: capabilities.consensus_instance,
-            generation,
-            keys: keys.iter().map(|key| key.to_vec()).collect(),
-        })
-    }
-
-    fn view(&self) -> Result<iroha_sccp::light_client::solana::SccpLcAttestorsV1> {
-        Ok(iroha_sccp::light_client::solana::SccpLcAttestorsV1 {
-            network_id: self.network_id,
-            instance: self.instance,
-            generation: self.generation,
-            keys: self
-                .keys
-                .iter()
-                .map(|key| key.as_slice().try_into())
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|_| eyre!("a committee key has another length"))?,
-        })
-    }
 }
 
 /// Taira's light client of one route's source chain as Torii serves it (§6), read once. The
@@ -1041,8 +1005,6 @@ struct ToriiLightClient<'a> {
     light_client: SccpLightClientV1,
     sets: Vec<SccpLcConsensusSetV1>,
     checkpoints: std::cell::RefCell<Vec<SccpLcCheckpointV1>>,
-    /// Taira's current committee, for a network whose events it attests.
-    attestors: Option<SccpAttestors>,
 }
 
 impl<'a> ToriiLightClient<'a> {
@@ -1052,21 +1014,8 @@ impl<'a> ToriiLightClient<'a> {
         network: SccpNetworkV1,
         profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
     ) -> Result<Self> {
-        Self::read_with(client, None, network, profiles)
-    }
-
-    fn read_with(
-        client: &'a BlockingClient,
-        original: Option<&'a origin::AuthenticatedOrigin>,
-        network: SccpNetworkV1,
-        profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
-    ) -> Result<Self> {
         Ok(Self {
-            original,
-            attestors: network
-                .is_attested()
-                .then(|| SccpAttestors::read(client, original))
-                .transpose()?,
+            original: None,
             profiles: *profiles,
             client,
             network,
@@ -1085,25 +1034,24 @@ impl<'a> ToriiLightClient<'a> {
         network: SccpNetworkV1,
         profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
     ) -> Result<Self> {
-        let view = Self::read_with(client, Some(original), network, profiles)?;
+        let mut view = Self::read(client, network, profiles)?;
         original.verify_light_client(network, &view.light_client)?;
         for set in &view.sets {
             original.verify_light_client_set(network, set)?;
         }
+        view.original = Some(original);
         Ok(view)
     }
 
     /// A local replay of what was read.
-    fn replay(&self) -> Result<LightClientReplayV1> {
-        let replay = LightClientReplayV1::new(
+    fn replay(&self) -> LightClientReplayV1 {
+        LightClientReplayV1::new(
             &self.profiles,
             self.network,
             self.light_client,
             self.sets.clone(),
             self.checkpoints.borrow().clone(),
-        );
-        let attestors = self.attestors.as_ref().map(SccpAttestors::view);
-        Ok(replay.with_attestors(attestors.transpose()?))
+        )
     }
 
     /// What the replay of `advances` and `source` needs, for the journal. Only the sets they
@@ -1123,8 +1071,7 @@ impl<'a> ToriiLightClient<'a> {
             original_cut: original.receipt_cut(),
             verification_time_ms: now,
             light_client: self.light_client,
-            sets: self.replay()?.sets_read_by(advances, source, now)?,
-            attestors: self.attestors.clone(),
+            sets: self.replay().sets_read_by(advances, source, now)?,
             checkpoints: self.checkpoints.borrow().clone(),
         })
     }
@@ -1140,7 +1087,6 @@ struct SourceTrust {
     light_client: SccpLightClientV1,
     sets: Vec<SccpLcConsensusSetV1>,
     checkpoints: Vec<SccpLcCheckpointV1>,
-    attestors: Option<SccpAttestors>,
 }
 
 fn retain_source_trust(mut trust: SourceTrust) -> Result<SccpEvidenceItemV1> {
@@ -1215,20 +1161,12 @@ fn prove(
 )> {
     let view = ToriiLightClient::authenticated(client, original, network, profiles)?;
     let now = original.source_verification_time_ms(wall_clock_ms());
-    // Building looks up checkpoints, so each check starts from what is known then. The committee
-    // was converted once here, so that a malformed one is an error of its own.
-    view.replay()?;
     let evidence = iroha_sccp_rpc::builders::build_verified(
         builder,
         || builder.evidence(event, &view, now),
-        |evidence| {
-            view.replay()
-                .map_err(|_| iroha_sccp::light_client::SccpLcError::MalformedFrame("committee"))?
-                .verify_evidence(evidence, now)
-                .map(|_| ())
-        },
+        |evidence| view.replay().verify_evidence(evidence, now).map(|_| ()),
     )?;
-    let verified = view.replay()?.verify_evidence(&evidence, now)?;
+    let verified = view.replay().verify_evidence(&evidence, now)?;
     require_ton_reference(event, &evidence)?;
     let trust = view.retained_trust(&[], &evidence, now)?;
     Ok((evidence, verified, trust))
@@ -1325,76 +1263,9 @@ fn ton_claim(
         network,
         &builder,
         (&event, &payload),
-        if args.self_claim {
-            args.max_advances
-        } else {
-            0
-        },
+        catch_up::CatchUp::of(args, network),
     )?;
     Ok((revision, payload, evidence))
-}
-
-/// `iroha sccp claim` for Solana: `--tx-hash` is the address of the burn's record. Its payload is
-/// read from the account, and Taira's committee attests the whole record.
-fn solana_claim(
-    config: &iroha_sccp_wallet::config::SccpClientConfig,
-    client: &BlockingClient,
-    original: &origin::AuthenticatedOrigin,
-    network: SccpNetworkV1,
-    args: &ClaimArgs,
-) -> Result<(u32, Vec<u8>, recipient_claim::Evidence)> {
-    use iroha::data_model::sccp::deployment::SccpDeploymentV1;
-    use iroha_sccp::v1::payload::SccpTransferPayloadV1;
-    eyre::ensure!(
-        args.log_index.is_none(),
-        "--log-index selects an EVM log; a Solana burn is named by its record"
-    );
-    let record = solana::parse_address(&args.tx_hash)?;
-    let registered = authenticated_route(client, original, network)?;
-    let routes: Vec<_> = claimable_revisions(&registered)
-        .filter_map(|revision| match revision.deployment {
-            SccpDeploymentV1::Solana(deployment) => {
-                Some((deployment, revision_destination(network, revision)))
-            }
-            SccpDeploymentV1::Evm(_) | SccpDeploymentV1::Ton(_) => None,
-        })
-        .collect();
-    let rpc = solana::connect_client(config, &args.rpc_url)?;
-    // Revisions can share the program. The record names the route that wrote it.
-    let ((deployment, destination), payload) = find_burn(routes, |(deployment, destination)| {
-        let (route, payload) =
-            solana::source::burned_payload(&rpc, &deployment.program, &record)
-                .map_err(|error| eyre!("revision {}: {error}", destination.route_revision))?;
-        eyre::ensure!(
-            route == deployment.route,
-            "revision {}: the burn belongs to another route of the program",
-            destination.route_revision
-        );
-        Ok(payload)
-    })?;
-    let decoded = SccpTransferPayloadV1::decode(&payload)
-        .map_err(|error| eyre!("the burned payload does not decode: {error}"))?;
-    require_claim_route(&decoded, destination)?;
-    let event = SourceEventRefV1::Solana {
-        program: deployment.program,
-        route: deployment.route,
-        record,
-    };
-    let profiles = original.light_client_profiles(client)?;
-    let evidence = recipient_claim::prove_claim(
-        &profiles,
-        client,
-        original,
-        network,
-        &solana::source::SolanaSource::new(rpc, client),
-        (&event, &payload),
-        if args.self_claim {
-            args.max_advances
-        } else {
-            0
-        },
-    )?;
-    Ok((decoded.route_revision, payload, evidence))
 }
 
 /// One burn that a transaction reports.
@@ -1509,11 +1380,7 @@ fn evm_claim(
         network,
         builder.as_ref(),
         (&event, &raw),
-        if args.self_claim {
-            args.max_advances
-        } else {
-            0
-        },
+        catch_up::CatchUp::of(args, network),
     )?;
     Ok((payload.route_revision, raw, evidence))
 }
@@ -1555,7 +1422,8 @@ fn claim_intent(
 }
 
 /// `iroha sccp claim`: prove a source-chain burn and submit `SubmitSccpInboundMessageV1`,
-/// using one recipient bundle with `--self-claim`, or separate paid backfills otherwise.
+/// using one recipient bundle with `--self-claim`, or otherwise separate transactions for the
+/// backfills and for the one advance that a run may send.
 fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
     use iroha::data_model::isi::sccp::{AdvanceSccpLightClientV1, SubmitSccpInboundMessageV1};
     use iroha_sccp_wallet::{flow::SccpFlowActionV1 as Action, journal::SccpFlowKindV1};
@@ -1579,10 +1447,10 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
         return Ok(());
     }
     let config = context.sccp_config()?;
-    let (revision, payload, evidence) = if network == SccpNetworkV1::SolanaMainnet {
-        solana_claim(&config, &client, &original, network, args)?
-    } else if network.is_ton() {
+    let (revision, payload, evidence) = if network.is_ton() {
         ton_claim(network, &config, &client, &original, args)?
+    } else if network.is_solana() {
+        solana::claim(network, &config, &client, &original, args)?
     } else {
         evm_claim(&config, &client, &original, network, args)?
     };
@@ -1606,8 +1474,6 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
             payload,
             evidence,
         )?;
-        let limits: Parameters = client.client().query_single(FindParameters)?;
-        recipient_claim::require_block_room(&instructions, &limits)?;
         flows::taira(
             context,
             &original,
@@ -1617,6 +1483,10 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
             raw_evidence,
         )?;
         return Ok(());
+    }
+    let purpose = catch_up::Purpose::Claim;
+    if let Some(advance) = catch_up::before(purpose, network, evidence.advances, args.no_advance)? {
+        return catch_up::send(context, &original, &flow, purpose, advance, raw_evidence);
     }
     for advance in evidence.source.backfills {
         let outcome = flows::taira(
@@ -1665,15 +1535,28 @@ fn lc_advance<C: RunContext>(context: &mut C, args: &LcAdvanceArgs) -> Result<()
     let client = blocking(context)?;
     let profiles = light_client::active_profiles(&client, *context.config().network_id.as_bytes())?;
     let view = ToriiLightClient::read(&client, network, &profiles)?;
-    let builder = evidence_builder(
-        config,
-        &client,
-        &profiles,
-        network,
-        &args.rpc_url,
-        args.beacon_url.as_deref(),
-    )?;
-    let advance = recipient_claim::verified_advance(&*builder, &view.replay()?, wall_clock_ms())?;
+    let builder: Box<dyn SourceChainBuilder> = if network.is_solana() {
+        let locator = args.solana_locator.as_deref().map(solana::parse_key);
+        let notes = args.solana_noted_keys.as_deref();
+        Box::new(
+            solana::builder(config, &profiles, network, &args.rpc_url)?
+                .with_set_locator(locator.transpose()?)
+                .with_noted_keys(solana::read_noted_keys(notes)?),
+        )
+    } else {
+        eyre::ensure!(
+            args.solana_locator.is_none() && args.solana_noted_keys.is_none(),
+            "--solana-locator and --solana-noted-keys are for a Solana network"
+        );
+        source_builder(
+            config,
+            &profiles,
+            network,
+            &args.rpc_url,
+            args.beacon_url.as_deref(),
+        )?
+    };
+    let advance = recipient_claim::verified_advance(&*builder, &view.replay(), wall_clock_ms())?;
     context.finish(vec![InstructionBox::from(AdvanceSccpLightClientV1 {
         network,
         expected_state_hash: Some(view.light_client.state_hash),
@@ -1693,14 +1576,22 @@ fn lc_bootstrap<C: RunContext>(context: &mut C, args: &LcBootstrapArgs) -> Resul
     let network = parse_source_chain(&args.network)?;
     let client = blocking(context)?;
     let profiles = light_client::active_profiles(&client, *context.config().network_id.as_bytes())?;
-    let builder = evidence_builder(
-        config,
-        &client,
-        &profiles,
-        network,
-        &args.rpc_url,
-        args.beacon_url.as_deref(),
-    )?;
+    let builder: Box<dyn SourceChainBuilder> = match &args.solana_set {
+        Some(path) => {
+            eyre::ensure!(network.is_solana(), "--solana-set is for a Solana network");
+            Box::new(
+                solana::builder(config, &profiles, network, &args.rpc_url)?
+                    .with_bootstrap_set(solana::read_set(path)?),
+            )
+        }
+        None => source_builder(
+            config,
+            &profiles,
+            network,
+            &args.rpc_url,
+            args.beacon_url.as_deref(),
+        )?,
+    };
     let params = SccpLightClientParamsV1::defaults_for(network)
         .ok_or_else(|| eyre!("{} has no light-client defaults", network.profile_key()))?;
     let now = wall_clock_ms();
@@ -1739,7 +1630,7 @@ fn lc_profile_action(
     use iroha::data_model::sccp::governance::{
         SccpActivateLightClientProfileActionV1, SccpGovernanceActionV1,
     };
-    use iroha::data_model::sccp::light_client::sccp_lc_genesis_profile_version_v1;
+    use iroha_sccp::light_client::profile::GENESIS_PROFILE_VERSION;
     let version = version.unwrap_or_else(|| catalog.latest_version(network));
     let profile_hash = catalog.profile_hash(network, version).ok_or_else(|| {
         eyre!(
@@ -1747,7 +1638,7 @@ fn lc_profile_action(
             network.profile_key()
         )
     })?;
-    if version == sccp_lc_genesis_profile_version_v1(network) {
+    if version == GENESIS_PROFILE_VERSION {
         return Err(eyre!(
             "{} light-client profile v1 is active from genesis and requires no activation",
             network.profile_key()
@@ -1779,7 +1670,8 @@ fn committee_sync<C: RunContext>(context: &mut C, args: &CommitteeSyncArgs) -> R
 
 /// `iroha sccp send`: check the route (§7.1 steps 1–2) and record the transfer.
 fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()> {
-    record::send(context, args)
+    args.origin
+        .with_cut(context, |context, cut| record::send(context, args, cut))
 }
 
 /// The transfer `send` submitted, as its committed record must show it.
@@ -1846,7 +1738,9 @@ mod tests {
     #[test]
     fn token_commands_bind_the_canonical_definition_and_use_root_fee_options() {
         use clap::Parser as _;
-        use iroha::data_model::sccp::escrow::sccp_taira_kusd_asset_definition_id;
+        use iroha::data_model::{
+            sccp::escrow::sccp_taira_kusd_asset_definition_id, transaction::FeePaymentIntent,
+        };
 
         let asset = sccp_taira_kusd_asset_definition_id();
         let id = asset.to_string();
@@ -1857,7 +1751,10 @@ mod tests {
                 .chain(register),
         )
         .expect("account-funded registration");
-        assert!(paid.fee_payment.sponsor_literal().unwrap().is_none());
+        assert_eq!(
+            paid.fee_payment.selection().unwrap(),
+            FeePaymentIntent::authority(Vec::new(), None)
+        );
         let crate::Command::Sccp(Command::RegisterToken(args)) = paid.command else {
             panic!("expected a token registration");
         };
@@ -2137,10 +2034,15 @@ mod tests {
     #[test]
     fn profile_activations_name_only_compiled_later_versions() {
         let catalog = SccpLcProfileCatalogV1::compiled();
-        let error = lc_profile_action(&catalog, SccpNetworkV1::EthereumMainnet, None)
-            .expect_err("this release compiles only version 1");
-        assert!(error.to_string().contains("active from genesis"), "{error}");
-        for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
+        // The newest version is the default.
+        let ethereum = SccpNetworkV1::EthereumMainnet;
+        assert!(catalog.latest_version(ethereum) > 1);
+        assert!(lc_profile_action(&catalog, ethereum, None).is_ok());
+        for network in [
+            ethereum,
+            SccpNetworkV1::TonMainnet,
+            SccpNetworkV1::TonTestnet,
+        ] {
             let error = lc_profile_action(&catalog, network, Some(1)).expect_err("genesis");
             assert!(error.to_string().contains("active from genesis"), "{error}");
         }
@@ -2200,16 +2102,22 @@ mod tests {
             checksummed.to_ascii_lowercase(),
             format!("0x{}", checksummed[2..].to_ascii_uppercase()),
         ] {
-            assert_eq!(
-                parse_recipient(SccpNetworkV1::BscMainnet, &spelling).expect("one case"),
-                expected
-            );
+            for network in [SccpNetworkV1::BscMainnet, SccpNetworkV1::EthereumSepolia] {
+                assert_eq!(
+                    parse_recipient(network, &spelling).expect("one case"),
+                    expected
+                );
+            }
         }
         let mistyped = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD";
         let error = parse_recipient(SccpNetworkV1::EthereumMainnet, mistyped)
             .expect_err("a flipped case bit fails the checksum");
         assert!(error.to_string().contains("EIP-55"), "{error}");
-        for network in [SccpNetworkV1::EthereumMainnet, SccpNetworkV1::BscMainnet] {
+        for network in [
+            SccpNetworkV1::EthereumMainnet,
+            SccpNetworkV1::BscMainnet,
+            SccpNetworkV1::EthereumSepolia,
+        ] {
             assert!(
                 parse_recipient(network, &format!("41{}", "22".repeat(20))).is_err(),
                 "a 21-byte address of the retired TRON codec is no EVM recipient"
@@ -2251,43 +2159,20 @@ mod tests {
         assert!(
             parse_recipient(SccpNetworkV1::TonMainnet, &format!("0:{}", "00".repeat(32))).is_err()
         );
-    }
-
-    #[test]
-    fn a_solana_recipient_is_a_wallet() {
-        let network = SccpNetworkV1::SolanaMainnet;
-        // The Ed25519 base point: some key signs for it.
-        let mut wallet = [0x66_u8; 32];
-        wallet[0] = 0x58;
-        let text = iroha_sccp::solana::address::encode(&wallet);
-        assert_eq!(parse_recipient(network, &text).unwrap(), wallet);
-        assert!(parse_recipient(network, &hex::encode(wallet)).is_err());
-        assert!(parse_recipient(network, &text[1..]).is_err());
-        let program = iroha_sccp_rpc::solana::addresses::TOKEN_PROGRAM;
-        let account = iroha_sccp_rpc::solana::addresses::token_account(&wallet, &program).unwrap();
-        let account = iroha_sccp::solana::address::encode(&account);
-        let error = parse_recipient(network, &account).unwrap_err();
-        assert!(error.to_string().contains("no key can sign"), "{error}");
-    }
-
-    #[test]
-    fn retained_attestors_give_back_the_same_committee() {
-        let attestors = SccpAttestors {
-            network_id: [1; 32],
-            instance: [2; 32],
-            generation: 3,
-            keys: vec![vec![4; 48], vec![5; 48]],
-        };
-        let kept = norito::json::to_vec(&attestors).unwrap();
-        let kept: SccpAttestors = norito::json::from_slice(&kept).unwrap();
-        assert_eq!(kept, attestors);
-        let view = kept.view().unwrap();
-        assert_eq!((view.generation, view.keys.len()), (3, 2));
-        let short = SccpAttestors {
-            keys: vec![vec![4; 47]],
-            ..attestors
-        };
-        assert!(short.view().is_err());
+        let on_solana = |text: &str| parse_recipient(SccpNetworkV1::SolanaTestnet, text);
+        let owner = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+        assert_eq!(
+            on_solana(owner).expect("solana"),
+            solana::parse_key(owner).expect("address")
+        );
+        for invalid in [
+            "11111111111111111111111111111111",
+            &owner[2..],
+            &format!("{owner}1"),
+            raw,
+        ] {
+            assert!(on_solana(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -2304,6 +2189,24 @@ mod tests {
             parse_network("ton-testnet-kusd").expect("ton testnet KUSD"),
             SccpNetworkV1::TonTestnetKusd
         );
+        assert_eq!(
+            parse_source_chain("solana-testnet").expect("solana testnet"),
+            SccpNetworkV1::SolanaTestnet
+        );
+        for parse in [parse_network, parse_source_chain] {
+            assert_eq!(
+                parse("ethereum-sepolia").expect("ethereum sepolia"),
+                SccpNetworkV1::EthereumSepolia
+            );
+            for unknown in [
+                "ethereum-testnet",
+                "sepolia",
+                "ethereum-holesky",
+                "bsc-testnet",
+            ] {
+                assert!(parse(unknown).is_err(), "SCCP v1 has no {unknown} profile");
+            }
+        }
         assert_eq!(
             parse_source_chain("ton-testnet").expect("ton testnet"),
             SccpNetworkV1::TonTestnet
@@ -2574,6 +2477,24 @@ mod tests {
                 &hash,
             ]);
             Cli::try_parse_from(&args).expect("complete independent origin flags");
+            // A command that needs a current cut can read it itself, but half a cut is none.
+            let (height, cut) = (
+                args.len() - 6..args.len() - 4,
+                args.len() - 4..args.len() - 2,
+            );
+            assert_eq!(
+                (args[height.start], args[cut.start]),
+                ("--at-height", "--world-snapshot")
+            );
+            for (left_out, accepted) in [
+                (height.start..cut.end, ["send", "burn"].contains(&command)),
+                (height, false),
+                (cut, false),
+            ] {
+                let mut args = args.clone();
+                args.drain(left_out);
+                assert_eq!(Cli::try_parse_from(&args).is_ok(), accepted, "{args:?}");
+            }
             if command == "deployment" {
                 args[1] = "control";
                 args[2] = "status";

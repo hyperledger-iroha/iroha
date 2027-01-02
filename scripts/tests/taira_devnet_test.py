@@ -2264,10 +2264,10 @@ class TairaDevnetTests(unittest.TestCase):
             (REPO_ROOT / "configs/soranexus/taira/config.toml").read_text(encoding="utf-8")
         )
         mib = 1024 * 1024
-        self.assertEqual(module.TAIRA_NEXUS_STORAGE_AGGREGATE_BYTES, 4096 * mib)
+        self.assertEqual(module.TAIRA_NEXUS_STORAGE_AGGREGATE_BYTES, 20_480 * mib)
         self.assertEqual(
             dict(module.TAIRA_NEXUS_STORAGE_WEIGHTS),
-            {"kura_blocks_bps": 2500, "wsv_snapshots_bps": 1250, "sorafs_bps": 6250},
+            {"kura_blocks_bps": 8500, "wsv_snapshots_bps": 250, "sorafs_bps": 1250},
         )
         self.assertEqual(sum(dict(module.TAIRA_NEXUS_STORAGE_WEIGHTS).values()), 10_000)
         self.assertEqual(module.TAIRA_SORAFS_MAX_CAPACITY_BYTES, 2560 * mib)
@@ -2294,12 +2294,12 @@ class TairaDevnetTests(unittest.TestCase):
                 text = config.read_text(encoding="utf-8")
                 for old, new in (
                     (
-                        f"local_budget_bytes = {4096 * 1024 * 1024}",
+                        f"local_budget_bytes = {20_480 * 1024 * 1024}",
                         f"local_budget_bytes = {1024 * 1024 * 1024}",
                     ),
-                    ("kura_blocks_bps = 2500", "kura_blocks_bps = 6000"),
-                    ("wsv_snapshots_bps = 1250", "wsv_snapshots_bps = 2000"),
-                    ("sorafs_bps = 6250", "sorafs_bps = 2000"),
+                    ("kura_blocks_bps = 8500", "kura_blocks_bps = 6000"),
+                    ("wsv_snapshots_bps = 250", "wsv_snapshots_bps = 2000"),
+                    ("sorafs_bps = 1250", "sorafs_bps = 2000"),
                     (
                         f"max_capacity_bytes = {2560 * 1024 * 1024}",
                         f"max_capacity_bytes = {1024 * 1024 * 1024 // 5}",
@@ -7152,8 +7152,20 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_deploy_reset.py",
                 "taira_devnet.py",
                 "taira_disk_capacity.py",
+                # Founding of a second network beside the running one.
+                "taira_kusd_capacity.py",
+                "taira_kusd_commission.py",
+                "taira_kusd_custody.py",
+                "taira_kusd_incumbents.py",
+                "taira_kusd_mounts.py",
+                "taira_kusd_original.py",
+                "taira_kusd_paired_inputs.py",
+                "taira_kusd_public_routes.py",
                 "taira_local_rehearsal.py",  # Disposable loopback validators only.
                 "taira_nginx_logrotate.py",
+                "taira_parliament_opening.py",  # One vote that opens Parliament on the founded network.
+                "taira_price.py",  # Shows or changes the stored price. Sends nothing without its switch.
+                "taira_race_steps.py",  # Runtime steps that block 1 planned.
                 "taira_native_edge_completion.py",
                 "taira_native_nginx_apply.py",
                 "taira_native_nginx_check.py",

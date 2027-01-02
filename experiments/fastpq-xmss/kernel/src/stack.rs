@@ -181,10 +181,10 @@ impl StackLayout {
         Ok(vec![(point, slices), (tail_point, tail)])
     }
 
-    /// Place the tail into the joint stack and reflect shared spare slots into the tail.
+    /// Place the prover's dense tail into the compact stack and fill shared spares.
     ///
     /// # Panics
-    /// Panics for a one-domain layout or when either buffer differs from its layout size.
+    /// Panics for a single-domain layout or mismatched stack and tail lengths.
     pub fn place_tail<T: Copy>(&self, stack: &mut [T], tail: &mut [T]) {
         let t = self.tail_log.expect("two Keccak domains");
         assert_eq!(tail.len(), 1 << t);

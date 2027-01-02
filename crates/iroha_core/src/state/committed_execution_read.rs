@@ -5,15 +5,17 @@ use iroha_data_model::query::error::QueryExecutionFail;
 
 impl StateTransaction<'_, '_> {
     /// Authenticate a signed floor from this transaction's original execution anchor.
+    /// A floor more than `max_distance` blocks below this block is rejected before any source
+    /// read. Only signed and committed heights decide, so every node returns the same result,
+    /// and the source allowance covers the whole admitted distance.
     /// Local source failures abandon the attempt; they cannot reject or charge its signer.
-    /// The limits bound relative ancestry and actual frame bytes, never absolute chain height.
     pub(crate) fn authenticate_musubi_pin_outbox_floor(
         &mut self,
         floor: iroha_data_model::musubi::MusubiPinOutboxCheckFloorV1,
-        max_work: u64,
-        max_bytes: u64,
+        max_distance: u64,
     ) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError> {
         use crate::execution_attempt::ExecutionAttemptError;
+        use iroha_data_model::block::consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES;
         use iroha_data_model::isi::error::InstructionExecutionError as Error;
         use ivm::error::ExecutionDeferral;
         let invalid = || Error::InvariantViolation("Musubi pin-outbox Check floor differs".into());
@@ -23,6 +25,13 @@ impl StateTransaction<'_, '_> {
             .and_then(NonZeroUsize::new)
             .filter(|_| floor.height < self._curr_block.height().get())
             .ok_or_else(invalid)?;
+        // The walk reads one frame for each block from the parent down to the floor.
+        let distance = self._curr_block.height().get() - floor.height;
+        if distance > max_distance {
+            return Err(Error::InvariantViolation(
+                "Musubi pin-outbox Check floor is too old".into(),
+            ));
+        }
         if self
             .block_hashes
             .get(height.get() - 1)
@@ -33,8 +42,9 @@ impl StateTransaction<'_, '_> {
         }
         // This owner retains the inherited allocation scope. No per-frame reset can replenish
         // a caller's narrower budget, and the callback charges before source I/O or decode.
-        let mut work_left = max_work;
-        let mut bytes_left = max_bytes;
+        // A valid history cannot exhaust these totals: each frame is a canonical block.
+        let mut work_left = distance;
+        let mut bytes_left = distance.saturating_mul(MAX_EXECUTED_BLOCK_WIRE_BYTES);
         let result = self
             .canonical_history()
             .executed_receipt(height, |work, bytes| {
@@ -175,7 +185,6 @@ mod tests {
 
     #[test]
     fn native_pin_floor_relative_work_and_wire_budget_are_prepaid_exactly() {
-        use ivm::error::ExecutionDeferral;
         let mut chain =
             CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
         for _ in 0..7 {
@@ -183,35 +192,33 @@ mod tests {
         }
         let floor = pin_floor(&chain, 8);
         let bytes = chain.committed(8).block().encode_wire().unwrap().len() as u64;
+        let older = pin_floor(&chain, 6);
+        let older_bytes = (6..=8)
+            .map(|height| chain.committed(height).block().encode_wire().unwrap().len() as u64)
+            .sum::<u64>();
         let proposal = chain.proposal(None, Vec::new());
         let mut block = chain.state().block(proposal.header());
-        for (work, max_bytes, succeeds) in
-            [(1, bytes, true), (0, bytes, false), (1, bytes - 1, false)]
-        {
+        for (floor, max_distance, reads) in [
+            (floor, 1, Some((1, bytes))),
+            (floor, 0, None),
+            (older, 3, Some((3, older_bytes))),
+            (older, 2, None),
+        ] {
             chain.kura().reset_canonical_query_reads_for_test();
             let mut tx = block.transaction();
-            let result = tx.authenticate_musubi_pin_outbox_floor(floor, work, max_bytes);
-            assert_eq!(result.is_ok(), succeeds);
-            if succeeds {
-                assert!(!tx.is_execution_deferred());
-                assert_eq!(chain.kura().canonical_query_reads_for_test(), (1, bytes));
+            let result = tx.authenticate_musubi_pin_outbox_floor(floor, max_distance);
+            assert!(!tx.is_execution_deferred());
+            if reads.is_none() {
+                let error = result.expect_err("a floor beyond the distance is rejected");
+                assert!(error.to_string().contains("floor is too old"), "{error}");
             } else {
-                let refusal = tx.borrow_execution_deferral().unwrap();
-                assert_eq!(
-                    refusal.reason(),
-                    ExecutionDeferral::CanonicalHistoryCapacity
-                );
-                assert!(refusal.allocation_refusal().is_none());
-                assert_eq!(chain.kura().canonical_query_reads_for_test(), (0, 0));
+                result.unwrap();
             }
+            assert_eq!(
+                chain.kura().canonical_query_reads_for_test(),
+                reads.unwrap_or((0, 0))
+            );
         }
-        let floor = pin_floor(&chain, 6);
-        let bytes = (6..=8)
-            .map(|height| chain.committed(height).block().encode_wire().unwrap().len() as u64)
-            .sum();
-        let mut tx = block.transaction();
-        tx.authenticate_musubi_pin_outbox_floor(floor, 3, bytes)
-            .unwrap();
     }
 
     #[test]
@@ -235,7 +242,7 @@ mod tests {
             let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
             assert!(
                 norito::with_decode_limits_scope(limits, || tx
-                    .authenticate_musubi_pin_outbox_floor(floor, 1, u64::MAX))
+                    .authenticate_musubi_pin_outbox_floor(floor, 1))
                 .is_err()
             );
             let refusal = tx.borrow_execution_deferral().unwrap();
@@ -246,10 +253,7 @@ mod tests {
         tx.attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(
             original.clone().into(),
         ));
-        assert!(
-            tx.authenticate_musubi_pin_outbox_floor(floor, 0, 0)
-                .is_err()
-        );
+        assert!(tx.authenticate_musubi_pin_outbox_floor(floor, 0).is_err());
         assert_eq!(
             tx.borrow_execution_deferral().unwrap().allocation_refusal(),
             Some(&original)
@@ -257,7 +261,7 @@ mod tests {
         drop(tx);
         let mut retry = block.transaction();
         retry
-            .authenticate_musubi_pin_outbox_floor(floor, 1, u64::MAX)
+            .authenticate_musubi_pin_outbox_floor(floor, 1)
             .unwrap();
         drop(occupied);
     }

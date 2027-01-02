@@ -209,7 +209,7 @@ fn abandonment_admits_original_signed_revision_without_relaxing_current_dispatch
     );
     let mut wrong_dispatcher = inventory;
     wrong_dispatcher.validators[0].endpoint.remote_cli =
-        format!("/srv/taira/taira-validator-1/releases/{compiled}/bin/iroha");
+        format!("/data/taira-kusd/srv/taira/taira-validator-1/releases/{compiled}/bin/iroha");
     assert!(
         validate_inventory_for_controller(
             &wrong_dispatcher,

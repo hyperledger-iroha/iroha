@@ -24,15 +24,18 @@ use iroha_data_model::{
         deployment::{SccpDeploymentV1, SccpEvmDeploymentV1},
         inbound::SccpSourceProofBytesV1,
         light_client::{
-            SccpLcBootstrapV1, SccpLcCheckpointOriginV1, SccpLcFreezeReasonV1,
-            SccpLcInitExpectationV1, SccpLightClientParamsV1,
+            SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcCheckpointOriginV1,
+            SccpLcFreezeReasonV1, SccpLcInitExpectationV1, SccpLightClientParamsV1,
         },
         outbound::SccpVoidKindV1,
     },
 };
 use iroha_sccp::{
-    EthereumLightClientError,
-    ethereum_source::{EthereumLogV1, EthereumMptRoleV1, mpt_root, verify_mpt_inclusion},
+    EthereumFork, EthereumLightClientError,
+    ethereum_source::{
+        EthereumLogV1, EthereumMptRoleV1, EthereumNativeLightClientHeaderV1, mpt_root,
+        verify_mpt_inclusion,
+    },
     light_client::{
         self, SccpLcConflictV1, SccpLcError,
         bsc::{BscProofAnchorV1, BscSourceProofV1},
@@ -43,8 +46,9 @@ use iroha_sccp::{
             EthereumSourceProofV1, EthereumStoredCheckpointRefV1,
         },
         profile::{
-            ETHEREUM_MAINNET, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
-            SccpLcProfileUnavailableV1,
+            ETHEREUM_MAINNET, ETHEREUM_MAINNET_GLOAS, ETHEREUM_MAINNET_V2, ETHEREUM_SEPOLIA,
+            EthereumChainProfileV1, SccpChainProfilesV1, SccpLcProfileCatalogV1,
+            SccpLcProfileRefV1, SccpLcProfileUnavailableV1,
         },
         proof::{
             SccpLcAdvanceV1, SccpLcBootstrapDataV1, SccpLcEvidenceV1, SccpLcSegmentV1,
@@ -64,6 +68,7 @@ use iroha_sccp::{
             mpt_proof_from_rpc_json, receipt_from_rpc_json, receipt_root_and_proof,
             successful_receipt, transfer_log, update_from_beacon_json, voided_log,
         },
+        solana::SyntheticSolanaClusterV1,
         taira_account,
         ton::{BitsV1, CellArenaV1, SyntheticTonChainV1, SyntheticTonEventV1},
     },
@@ -85,6 +90,9 @@ const SLOTS_PER_PERIOD: u64 = 8_192;
 const TAIRA: [u8; 32] = [0x11; 32];
 /// Deployment address of the EVM vectors (`word(0x22…22)` is the fixture destination word).
 const EMITTER: [u8; 20] = [0x22; 20];
+const SEPOLIA: SccpNetworkV1 = SccpNetworkV1::EthereumSepolia;
+/// A period after the Gloas upgrade of Sepolia.
+const SEPOLIA_PERIOD: u64 = 1_452;
 const GENERATOR: &str = "crates/iroha_sccp/tests/ethereum_light_client.rs";
 
 fn slot(offset: u64) -> u64 {
@@ -97,11 +105,18 @@ fn params() -> SccpLightClientParamsV1 {
 
 /// A light client bootstrapped at `slot(64)` of the synthetic chain.
 fn installed(chain: &SyntheticBeaconChainV1, now: u64) -> SccpLcMemoryStateV1 {
-    let bootstrap = chain.bootstrap_with_execution(slot(64), &chain.synthetic_execution(slot(64)));
+    installed_at(chain, slot(64), now)
+}
+
+/// A light client of the chain's network bootstrapped at `slot`.
+fn installed_at(chain: &SyntheticBeaconChainV1, slot: u64, now: u64) -> SccpLcMemoryStateV1 {
+    let network = chain.profile().network();
+    let params = SccpLightClientParamsV1::defaults_for(network).expect("external network");
+    let bootstrap = chain.bootstrap_with_execution(slot, &chain.synthetic_execution(slot));
     let initial =
-        light_client::verify_bootstrap(ETH, &params(), &bootstrap, now).expect("fresh bootstrap");
+        light_client::verify_bootstrap(network, &params, &bootstrap, now).expect("fresh bootstrap");
     let mut memory = SccpLcMemoryStateV1::new();
-    memory.install(ETH, &initial);
+    memory.install(network, &initial);
     memory
 }
 
@@ -167,9 +182,17 @@ fn block_with_logs(
 }
 
 fn proof_bytes(proof: EthereumSourceProofV1) -> SccpSourceProofBytesV1 {
-    SccpSourceProofV1::Ethereum(proof)
-        .to_bytes()
-        .expect("bounded proof")
+    proof_bytes_of(ETH, proof)
+}
+
+fn proof_bytes_of(network: SccpNetworkV1, proof: EthereumSourceProofV1) -> SccpSourceProofBytesV1 {
+    match network {
+        SccpNetworkV1::EthereumMainnet => SccpSourceProofV1::Ethereum(proof),
+        SccpNetworkV1::EthereumSepolia => SccpSourceProofV1::EthereumSepolia(proof),
+        _ => panic!("not an Ethereum network"),
+    }
+    .to_bytes()
+    .expect("bounded proof")
 }
 
 fn same_block_proof(
@@ -179,16 +202,18 @@ fn same_block_proof(
     event: EthereumEventSelectorV1,
     signature_slot: u64,
 ) -> SccpSourceProofBytesV1 {
-    proof_bytes(EthereumSourceProofV1 {
-        anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(
-            chain.finality_update_for(execution_of(header), signature_slot),
-        )),
-        ancestry: EthereumAncestryV1::SameBlock,
-        event_header: header.to_vec(),
-        transaction_index: 1,
-        receipt_proof,
-        event,
-    })
+    let update = chain.finality_update_for(chain.register_header(header), signature_slot);
+    proof_bytes_of(
+        chain.profile().network(),
+        EthereumSourceProofV1 {
+            anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(update)),
+            ancestry: EthereumAncestryV1::SameBlock,
+            event_header: header.to_vec(),
+            transaction_index: 1,
+            receipt_proof,
+            event,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -389,14 +414,11 @@ fn wrong_fork_version_is_rejected() {
     let chain = SyntheticBeaconChainV1::mainnet();
     let now = chain.slot_unix_ms(slot(300));
     let memory = installed(&chain, now);
-    let mut forks = ETHEREUM_MAINNET.forks;
-    forks[5] = iroha_sccp::ForkActivation::new(forks[5].epoch(), [0x06, 0, 0, 1]);
+    let mut other = ETHEREUM_MAINNET;
+    other.forks[5] = iroha_sccp::ForkActivation::new(other.forks[5].epoch(), [0x06, 0, 0, 1]);
     let foreign = SyntheticBeaconChainV1::with_profile(
         iroha_sccp::test_support::ethereum::SYNTHETIC_BEACON_SEED_V1,
-        iroha_sccp::light_client::profile::EthereumChainProfileV1 {
-            forks,
-            ..ETHEREUM_MAINNET
-        },
+        other,
     );
     let update = foreign.update(&update_spec(&foreign, slot(200)));
     assert_eq!(
@@ -529,6 +551,124 @@ fn fork_bound_fails_closed_until_an_extending_version_is_activated() {
             version: 2,
         })
     );
+}
+
+/// Mainnet leaves Fulu for Gloas on 26 January 2027. A light client under version 1 follows the
+/// chain up to that slot and refuses the first Gloas header for its fork; version 2, activated on
+/// the same stored state, goes on.
+#[test]
+fn mainnet_version_1_stops_at_gloas_and_version_2_follows_it() {
+    let chain = SyntheticBeaconChainV1::with_profile(
+        iroha_sccp::test_support::ethereum::SYNTHETIC_BEACON_SEED_V1,
+        ETHEREUM_MAINNET_V2,
+    );
+    let first_gloas_slot = ETHEREUM_MAINNET_GLOAS.epoch() * 32;
+    let gloas_period = first_gloas_slot / SLOTS_PER_PERIOD;
+    assert_eq!(gloas_period * SLOTS_PER_PERIOD, first_gloas_slot);
+    let before = first_gloas_slot - SLOTS_PER_PERIOD;
+    let now = chain.slot_unix_ms(first_gloas_slot + 400);
+    let mut memory = installed_at(&chain, before + 64, now);
+    let version_1 = SccpChainProfilesV1::genesis();
+    let version_2 = version_1.with_ethereum(ETHEREUM_MAINNET_V2);
+    // The last Fulu period teaches the first Gloas committee, under either version.
+    let fulu = advance_bytes(&advance(&chain, &[update_spec(&chain, before + 200)]));
+    let delta = light_client::apply_advance_with_profiles(&version_1, &memory, ETH, &fulu, now)
+        .expect("version 1 follows Fulu");
+    assert_eq!(delta.new_sets[0].set_id, gloas_period);
+    memory.apply(ETH, &delta);
+
+    let gloas = advance_bytes(&advance(
+        &chain,
+        &[update_spec(&chain, first_gloas_slot + 200)],
+    ));
+    assert_eq!(
+        light_client::apply_advance_with_profiles(&version_1, &memory, ETH, &gloas, now),
+        Err(consensus(EthereumLightClientError::HeaderForkMismatch {
+            expected: EthereumFork::Fulu,
+            actual: EthereumFork::Gloas,
+        }))
+    );
+    let delta = light_client::apply_advance_with_profiles(&version_2, &memory, ETH, &gloas, now)
+        .expect("version 2 follows Gloas");
+    assert_eq!(delta.new_sets[0].set_id, gloas_period + 1);
+    let finalized = delta.head.as_ref().expect("a new head").latest_finalized;
+    let execution = chain.synthetic_execution(first_gloas_slot + 160);
+    assert_eq!(
+        (finalized.source_height, finalized.block_hash),
+        (execution.number, execution.block_hash)
+    );
+    memory.apply(ETH, &delta);
+
+    // An update signed in Gloas over a finalized Fulu header has no header of its own fork. The
+    // next finalized epoch has one, so the verifier takes none of the mixed kind.
+    let mixed = advance_bytes(&advance(
+        &chain,
+        &[update_spec(&chain, first_gloas_slot + 20)],
+    ));
+    assert!(
+        light_client::apply_advance_with_profiles(&version_2, &memory, ETH, &mixed, now).is_err()
+    );
+}
+
+/// A Gloas header names its block, and the finalized one has to open it.
+#[test]
+fn sepolia_burn_is_proven_by_a_gloas_finality_update() {
+    let chain = SyntheticBeaconChainV1::sepolia();
+    let start = SEPOLIA_PERIOD * SLOTS_PER_PERIOD;
+    let now = chain.slot_unix_ms(start + 300);
+    let memory = installed_at(&chain, start + 64, now);
+    let payload =
+        SccpTransferPayloadV1::inbound(SEPOLIA, 7, 1, 1_000, vec![0x5e; 20], taira_account(1))
+            .expect("valid inbound payload");
+    let (header, receipt_proof) = block_with_logs(
+        42,
+        now / 1_000,
+        vec![transfer_log(EMITTER, &transfer_of(&payload))],
+    );
+    let update = chain.finality_update_for(chain.register_header(&header), start + 300);
+    let proof = |update| EthereumSourceProofV1 {
+        anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(update)),
+        ancestry: EthereumAncestryV1::SameBlock,
+        event_header: header.clone(),
+        transaction_index: 1,
+        receipt_proof: receipt_proof.clone(),
+        event: EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index: 0 }),
+    };
+    let verify = |bytes: &SccpSourceProofBytesV1| {
+        light_client::verify_proof(&memory, SEPOLIA, bytes, now).map(|verified| verified.event)
+    };
+    let SccpNormalizedEventV1::TransferToTaira {
+        message_id,
+        locator,
+        ..
+    } = verify(&proof_bytes_of(SEPOLIA, proof(update.clone()))).expect("valid proof")
+    else {
+        panic!("a transfer event");
+    };
+    assert_eq!(message_id, payload.message_id(&TAIRA).expect("id"));
+    assert_eq!(locator.block_hash, execution_of(&header).block_hash);
+
+    // The same proof under the frame of the other Ethereum network.
+    assert!(verify(&proof_bytes(proof(update.clone()))).is_err());
+    // A finalized header that names its block without opening it.
+    let mut named = update.clone();
+    named.finalized_header = EthereumNativeLightClientHeaderV1::from_native(
+        &named.finalized_header.to_native().expect("native header"),
+    );
+    assert_eq!(
+        verify(&proof_bytes_of(SEPOLIA, proof(named.clone()))),
+        Err(SccpLcError::Ethereum(
+            EthereumLcError::MissingExecutionPayload
+        ))
+    );
+    // Another block cannot be opened under that name.
+    let (other, _) = block_with_logs(43, now / 1_000, Vec::new());
+    assert!(named.finalized_header.open_execution_block(other).is_err());
+    assert_eq!(
+        named.finalized_header.open_execution_block(header.clone()),
+        Ok(())
+    );
+    assert_eq!(named, update);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1173,15 +1313,15 @@ fn checkpoints_follow_stride_retention() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Captured mainnet data
+// Captured mainnet and Sepolia data
 // ---------------------------------------------------------------------------------------------
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sccp")
 }
 
-fn rpc_json(name: &str) -> Value {
-    let path = fixture_dir().join("rpc/eth").join(name);
+fn rpc_json(directory: &str, name: &str) -> Value {
+    let path = fixture_dir().join("rpc").join(directory).join(name);
     let text = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     norito::json::from_str(&text).expect("captured JSON parses")
@@ -1191,57 +1331,134 @@ fn result(value: &Value) -> &Value {
     value.get("result").expect("JSON-RPC result")
 }
 
-struct Mainnet {
+/// One recording of `fixtures/sccp/rpc/eth/capture.py`.
+struct Capture {
+    directory: &'static str,
+    profile: EthereumChainProfileV1,
+    /// Sync-committee period of the bootstrap; the updates teach the next two committees.
+    period: u64,
+    event_block: u64,
+    finalized_block: u64,
+}
+
+const MAINNET_CAPTURE: Capture = Capture {
+    directory: "eth",
+    profile: ETHEREUM_MAINNET,
+    period: 1_867,
+    event_block: 26_069_527,
+    finalized_block: 26_069_545,
+};
+
+/// Sepolia after its Gloas upgrade.
+const SEPOLIA_CAPTURE: Capture = Capture {
+    directory: "eth_sepolia",
+    profile: ETHEREUM_SEPOLIA,
+    period: 1_453,
+    event_block: 12_446_245,
+    finalized_block: 12_446_285,
+};
+
+/// A light client that followed a capture up to its finality update.
+struct Captured {
+    capture: &'static Capture,
     finality: iroha_sccp::ethereum_source::EthereumNativeLightClientUpdateV1,
     now: u64,
     memory: SccpLcMemoryStateV1,
 }
 
-/// Bootstrap in period 1867, then advance across the 1867 → 1868 → 1869 period changes.
-fn mainnet_light_client() -> Mainnet {
-    let schedule = ETHEREUM_MAINNET.schedule().expect("mainnet");
-    let finality = update_from_beacon_json(&rpc_json("finality_update.json"), &schedule);
-    let now = ETHEREUM_MAINNET
-        .slot_start_ms(finality.signature_slot)
-        .expect("time")
-        + 60_000;
-    let bootstrap =
-        SccpLcBootstrapDataV1::Ethereum(bootstrap_from_beacon_json(&rpc_json("bootstrap.json")))
-            .to_bootstrap()
-            .expect("bootstrap frame");
-    let initial = light_client::verify_bootstrap(ETH, &params(), &bootstrap, now)
-        .expect("captured bootstrap verifies");
-    assert_eq!(initial.light_client.head.latest_set_id, 1_867);
-    let mut memory = SccpLcMemoryStateV1::new();
-    memory.install(ETH, &initial);
-    let updates = rpc_json("updates.json")
-        .as_array()
-        .expect("update list")
-        .iter()
-        .map(|update| update_from_beacon_json(update, &schedule))
-        .collect::<Vec<_>>();
-    assert_eq!(updates.len(), 2);
-    let bytes = advance_bytes(&SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 { updates }));
-    let delta =
-        light_client::apply_advance(&memory, ETH, &bytes, now).expect("captured updates verify");
-    let learned: Vec<u64> = delta.new_sets.iter().map(|set| set.set_id).collect();
-    assert_eq!(learned, vec![1_868, 1_869]);
-    memory.apply(ETH, &delta);
-    Mainnet {
-        finality,
-        now,
-        memory,
+impl Capture {
+    fn network(&self) -> SccpNetworkV1 {
+        self.profile.network()
+    }
+
+    fn json(&self, name: &str) -> Value {
+        rpc_json(self.directory, name)
+    }
+
+    /// Open a Gloas header with the recorded execution header of the block it names.
+    fn open(&self, header: &mut EthereumNativeLightClientHeaderV1, name: &str) {
+        if self.profile.gloas.is_some() {
+            header
+                .open_execution_block(recorded_header(&self.json(name)))
+                .expect("the recorded block has the named hash");
+        }
+    }
+
+    fn bootstrap(&self) -> SccpLcBootstrapV1 {
+        let mut wire = bootstrap_from_beacon_json(&self.json("bootstrap.json"));
+        self.open(&mut wire.header, "bootstrap_block.json");
+        match self.network() {
+            SccpNetworkV1::EthereumSepolia => SccpLcBootstrapDataV1::EthereumSepolia(wire),
+            _ => SccpLcBootstrapDataV1::Ethereum(wire),
+        }
+        .to_bootstrap()
+        .expect("bootstrap frame")
+    }
+
+    fn updates(&self) -> SccpLcAdvanceBytesV1 {
+        let schedule = self.profile.schedule().expect("compiled schedule");
+        let updates = self
+            .json("updates.json")
+            .as_array()
+            .expect("update list")
+            .iter()
+            .enumerate()
+            .map(|(index, update)| {
+                let mut wire = update_from_beacon_json(update, &schedule);
+                self.open(
+                    &mut wire.finalized_header,
+                    &format!("update_block_{index}.json"),
+                );
+                wire
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(updates.len(), 2);
+        let advance = EthereumLcAdvanceV1 { updates };
+        advance_bytes(&match self.network() {
+            SccpNetworkV1::EthereumSepolia => SccpLcAdvanceV1::EthereumSepolia(advance),
+            _ => SccpLcAdvanceV1::Ethereum(advance),
+        })
+    }
+
+    /// Bootstrap, then advance across the two period changes that the updates teach.
+    fn light_client(&'static self) -> Captured {
+        let network = self.network();
+        let params = SccpLightClientParamsV1::defaults_for(network).expect("external network");
+        let schedule = self.profile.schedule().expect("compiled schedule");
+        let mut finality = update_from_beacon_json(&self.json("finality_update.json"), &schedule);
+        self.open(
+            &mut finality.finalized_header,
+            &format!("block_{}.json", self.finalized_block),
+        );
+        let now = self
+            .profile
+            .slot_start_ms(finality.signature_slot)
+            .expect("time")
+            + 60_000;
+        let initial = light_client::verify_bootstrap(network, &params, &self.bootstrap(), now)
+            .expect("captured bootstrap verifies");
+        assert_eq!(initial.light_client.head.latest_set_id, self.period);
+        let mut memory = SccpLcMemoryStateV1::new();
+        memory.install(network, &initial);
+        let delta = light_client::apply_advance(&memory, network, &self.updates(), now)
+            .expect("captured updates verify");
+        let learned: Vec<u64> = delta.new_sets.iter().map(|set| set.set_id).collect();
+        assert_eq!(learned, vec![self.period + 1, self.period + 2]);
+        memory.apply(network, &delta);
+        Captured {
+            capture: self,
+            finality,
+            now,
+            memory,
+        }
     }
 }
 
-const EVENT_BLOCK: u64 = 26_069_527;
-const FINALIZED_BLOCK: u64 = 26_069_545;
-
-fn block_header(number: u64) -> Vec<u8> {
-    let block = rpc_json(&format!("block_{number}.json"));
-    let header = header_rlp_from_rpc_json(result(&block));
+/// The header RLP of a captured block, which hashes to the block's `hash`.
+fn recorded_header(block: &Value) -> Vec<u8> {
+    let header = header_rlp_from_rpc_json(result(block));
     let hash = hex_bytes(
-        result(&block)
+        result(block)
             .get("hash")
             .and_then(Value::as_str)
             .expect("hash"),
@@ -1249,19 +1466,27 @@ fn block_header(number: u64) -> Vec<u8> {
     assert_eq!(
         keccak256(&[&header]).to_vec(),
         hash,
-        "block {number} re-encodes"
+        "a captured block re-encodes"
     );
     header
 }
 
+impl Capture {
+    fn block_header(&self, number: u64) -> Vec<u8> {
+        recorded_header(&self.json(&format!("block_{number}.json")))
+    }
+}
+
 /// The captured receipts of the event block and the proof of the first receipt with a
 /// three-topic log.
-fn mainnet_receipt() -> (
+fn captured_receipt(
+    capture: &Capture,
+) -> (
     u32,
     u32,
     iroha_sccp::ethereum_source::EthereumNativeMptProofV1,
 ) {
-    let receipts = rpc_json(&format!("receipts_{EVENT_BLOCK}.json"));
+    let receipts = capture.json(&format!("receipts_{}.json", capture.event_block));
     let entries: Vec<(Vec<u8>, Vec<u8>)> = result(&receipts)
         .as_array()
         .expect("receipts")
@@ -1274,8 +1499,10 @@ fn mainnet_receipt() -> (
             )
         })
         .collect();
-    let header = iroha_sccp::ethereum_source::decode_execution_header(&block_header(EVENT_BLOCK))
-        .expect("header");
+    let header = iroha_sccp::ethereum_source::decode_execution_header(
+        &capture.block_header(capture.event_block),
+    )
+    .expect("header");
     assert_eq!(mpt_root(&entries), Some(header.receipts_root));
     let (index, log_index) = result(&receipts)
         .as_array()
@@ -1313,74 +1540,134 @@ fn mainnet_receipt() -> (
     )
 }
 
-fn mainnet_proof(mainnet: &Mainnet, ancestry: EthereumAncestryV1) -> SccpSourceProofBytesV1 {
-    let (transaction_index, log_index, receipt_proof) = mainnet_receipt();
-    proof_bytes(EthereumSourceProofV1 {
-        anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(mainnet.finality.clone())),
-        ancestry,
-        event_header: block_header(EVENT_BLOCK),
-        transaction_index,
-        receipt_proof,
-        event: EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index }),
-    })
+fn captured_proof(captured: &Captured, ancestry: EthereumAncestryV1) -> SccpSourceProofBytesV1 {
+    let capture = captured.capture;
+    let (transaction_index, log_index, receipt_proof) = captured_receipt(capture);
+    proof_bytes_of(
+        capture.network(),
+        EthereumSourceProofV1 {
+            anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(captured.finality.clone())),
+            ancestry,
+            event_header: capture.block_header(capture.event_block),
+            transaction_index,
+            receipt_proof,
+            event: EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index }),
+        },
+    )
 }
 
 #[test]
-fn mainnet_bootstrap_advances_across_a_period_change() {
-    let mainnet = mainnet_light_client();
-    let head = mainnet.memory.light_client(ETH).expect("installed").head;
-    assert_eq!(head.latest_set_id, 1_869);
-    assert_eq!(
-        mainnet
+fn captured_bootstrap_advances_across_a_period_change() {
+    for capture in [&MAINNET_CAPTURE, &SEPOLIA_CAPTURE] {
+        let captured = capture.light_client();
+        let network = capture.network();
+        let head = captured
             .memory
-            .consensus_set(ETH, 1_867)
-            .and_then(|set| set.superseded_at_source_ms),
-        ETHEREUM_MAINNET.period_start_ms(1_868)
+            .light_client(network)
+            .expect("installed")
+            .head;
+        assert_eq!(head.latest_set_id, capture.period + 2);
+        assert_eq!(
+            captured
+                .memory
+                .consensus_set(network, capture.period)
+                .and_then(|set| set.superseded_at_source_ms),
+            capture.profile.period_start_ms(capture.period + 1)
+        );
+        // A period is not an SCCP stride bucket: the head is an execution block number.
+        let height = head.latest_finalized.source_height;
+        assert!(height > capture.event_block - 100_000 && height <= capture.finalized_block);
+    }
+}
+
+/// The recorded Sepolia headers are Gloas headers. A profile without that fork refuses them for
+/// the fork, not for a branch or a signature that it cannot read.
+#[test]
+fn a_profile_without_gloas_refuses_the_recorded_gloas_headers() {
+    let capture = &SEPOLIA_CAPTURE;
+    let captured = capture.light_client();
+    let mut before_gloas = *SccpChainProfilesV1::genesis();
+    before_gloas.ethereum_sepolia.gloas = None;
+    let mismatch = consensus(EthereumLightClientError::HeaderForkMismatch {
+        expected: EthereumFork::Fulu,
+        actual: EthereumFork::Gloas,
+    });
+    let params = SccpLightClientParamsV1::defaults_for(SEPOLIA).expect("external network");
+    assert_eq!(
+        light_client::verify_bootstrap_with_profiles(
+            &before_gloas,
+            SEPOLIA,
+            &params,
+            &capture.bootstrap(),
+            captured.now
+        ),
+        Err(mismatch.clone())
     );
-    // A mainnet period is not an SCCP stride bucket: the head is an execution block number.
-    assert!(head.latest_finalized.source_height > 26_000_000);
+    let proof = captured_proof(&captured, EthereumAncestryV1::SameBlock);
+    assert_eq!(
+        light_client::verify_proof_with_profiles(
+            &before_gloas,
+            &captured.memory,
+            SEPOLIA,
+            &proof,
+            captured.now
+        ),
+        Err(mismatch)
+    );
 }
 
 #[test]
-fn mainnet_finality_ancestry_and_receipt_reach_the_event_check() {
-    let mainnet = mainnet_light_client();
-    // Mainnet has no SCCP deployment, so a verified proof stops exactly at the event decoding:
-    // finality, ancestry and receipt inclusion all passed.
+fn captured_finality_ancestry_and_receipt_reach_the_event_check() {
+    for capture in [&MAINNET_CAPTURE, &SEPOLIA_CAPTURE] {
+        check_captured_proofs(&capture.light_client());
+    }
+}
+
+fn check_captured_proofs(captured: &Captured) {
+    let capture = captured.capture;
+    let network = capture.network();
+    // Neither recording has an SCCP deployment, so a verified proof stops exactly at the event
+    // decoding: finality, ancestry and receipt inclusion all passed.
     let not_sccp = Err(SccpLcError::Ethereum(EthereumLcError::Event(
         AbiError::WrongTopic,
     )));
-    let chain: Vec<Vec<u8>> = (EVENT_BLOCK + 1..=FINALIZED_BLOCK)
-        .map(block_header)
+    let chain: Vec<Vec<u8>> = (capture.event_block + 1..=capture.finalized_block)
+        .map(|number| capture.block_header(number))
         .collect();
-    let header_chain_proof = mainnet_proof(
-        &mainnet,
+    let header_chain_proof = captured_proof(
+        captured,
         EthereumAncestryV1::HeaderChain(EthereumHeaderSegmentV1 { headers: chain }),
     );
     assert_eq!(
-        light_client::verify_proof(&mainnet.memory, ETH, &header_chain_proof, mainnet.now),
+        light_client::verify_proof(&captured.memory, network, &header_chain_proof, captured.now),
         not_sccp
     );
-    let history = rpc_json("history_proof.json");
+    let history = capture.json("history_proof.json");
     let history = result(&history);
     let storage = history
         .get("storageProof")
         .and_then(Value::as_array)
         .and_then(|proofs| proofs.first())
         .expect("one storage proof");
-    let history_contract_proof = mainnet_proof(
-        &mainnet,
+    let history_contract_proof = captured_proof(
+        captured,
         EthereumAncestryV1::HistoryContract(EthereumHistoryProofV1 {
             account_proof: mpt_proof_from_rpc_json(history, "accountProof"),
             storage_proof: mpt_proof_from_rpc_json(storage, "proof"),
         }),
     );
     assert_eq!(
-        light_client::verify_proof(&mainnet.memory, ETH, &history_contract_proof, mainnet.now),
+        light_client::verify_proof(
+            &captured.memory,
+            network,
+            &history_contract_proof,
+            captured.now
+        ),
         not_sccp
     );
-    let same_block = mainnet_proof(&mainnet, EthereumAncestryV1::SameBlock);
+    let same_block = captured_proof(captured, EthereumAncestryV1::SameBlock);
     assert_eq!(
-        light_client::verify_proof(&mainnet.memory, ETH, &same_block, mainnet.now),
+        light_client::verify_proof(&captured.memory, network, &same_block, captured.now),
         Err(SccpLcError::Ethereum(
             EthereumLcError::AncestryAnchorMismatch
         ))
@@ -1389,17 +1676,19 @@ fn mainnet_finality_ancestry_and_receipt_reach_the_event_check() {
     // of the signature period is stale.
     assert_eq!(
         light_client::verify_proof(
-            &mainnet.memory,
-            ETH,
+            &captured.memory,
+            network,
             &header_chain_proof,
-            mainnet.now + 3_600_000
+            captured.now + 3_600_000
         ),
         not_sccp
     );
-    let stale = ETHEREUM_MAINNET.period_end_ms(1_868).expect("time") + params().ws_bound_ms;
+    let signing = capture.period + 1;
+    let params = SccpLightClientParamsV1::defaults_for(network).expect("external network");
+    let stale = capture.profile.period_end_ms(signing).expect("time") + params.ws_bound_ms;
     assert!(matches!(
-        light_client::verify_proof(&mainnet.memory, ETH, &header_chain_proof, stale),
-        Err(SccpLcError::StaleSigningSet { set_id: 1_868, .. })
+        light_client::verify_proof(&captured.memory, network, &header_chain_proof, stale),
+        Err(SccpLcError::StaleSigningSet { set_id, .. }) if set_id == signing
     ));
 }
 
@@ -1447,6 +1736,7 @@ fn external_sender(network: SccpNetworkV1) -> Vec<u8> {
             bytes.extend_from_slice(&body);
             bytes
         }
+        SccpNetworkV1::SolanaTestnet => body.to_vec(),
         _ => body[12..].to_vec(),
     }
 }
@@ -1486,7 +1776,10 @@ fn void_normalized(kind: &str, first_nonce: u64, count: u64, message_id: &[u8; 3
 
 fn transfer_vector(network: SccpNetworkV1) -> Value {
     let sender = external_sender(network);
-    let recipient = if network.source_chain() == SccpNetworkV1::TonTestnet {
+    let recipient = if network.source_chain() == SccpNetworkV1::TonTestnet
+        || network.is_solana()
+        || network == SEPOLIA
+    {
         // These rows also pass through Core settlement, which opens the recipient's controller.
         taira_account(20)
     } else {
@@ -1508,7 +1801,9 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
         ("message_id", hex(&payload.message_id(&TAIRA).expect("id"))),
     ];
     match network {
-        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => {
+        SccpNetworkV1::EthereumMainnet
+        | SccpNetworkV1::BscMainnet
+        | SccpNetworkV1::EthereumSepolia => {
             assert_eq!(account_codec(network), CODEC_EVM_ADDRESS20);
             let log = transfer_log(
                 EMITTER,
@@ -1535,14 +1830,19 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
             entries.push(("ext_out_body", hex(&body)));
             entries.push(("normalized", transfer_normalized(&TON_MINTER, &payload)));
         }
-        SccpNetworkV1::SolanaMainnet => {
-            unreachable!("a Solana record is no log; see `solana_v1.json`")
+        SccpNetworkV1::SolanaTestnet => {
+            let id = payload.message_id(&TAIRA).expect("id");
+            entries.push(("bridge", hex(&SOLANA_BRIDGE)));
+            entries.push(("event", hex(&[&[1], &id[..], &encoded].concat())));
+            entries.push(("normalized", transfer_normalized(&SOLANA_BRIDGE, &payload)));
         }
         SccpNetworkV1::SoraTaira => unreachable!("Taira is no inbound source"),
     }
     obj(entries)
 }
 
+/// Bridge account of the Solana vector.
+const SOLANA_BRIDGE: [u8; 32] = [0x47; 32];
 /// Minter account of the TON vector.
 const TON_MINTER: [u8; 32] = [0x44; 32];
 
@@ -1597,14 +1897,7 @@ fn native_transfer_event_fixture() -> Value {
         ),
         (
             "transfers",
-            Value::Array(
-                EXTERNAL_NETWORKS
-                    .into_iter()
-                    // The records of an attested network are in `solana_v1.json`.
-                    .filter(|network| !network.is_attested())
-                    .map(transfer_vector)
-                    .collect(),
-            ),
+            Value::Array(EXTERNAL_NETWORKS.into_iter().map(transfer_vector).collect()),
         ),
         (
             "voids",
@@ -1638,13 +1931,24 @@ fn native_fixture_path() -> PathBuf {
 }
 
 /// The Ethereum verifier yields exactly the normalized events the fixture records.
-fn verifier_normalized(logs: Vec<EthereumLogV1>, selector: EthereumEventSelectorV1) -> Value {
-    let chain = SyntheticBeaconChainV1::mainnet();
-    let now = chain.slot_unix_ms(slot(300));
-    let memory = installed(&chain, now);
+fn verifier_normalized(
+    network: SccpNetworkV1,
+    logs: Vec<EthereumLogV1>,
+    selector: EthereumEventSelectorV1,
+) -> Value {
+    let (chain, start) = if network == SEPOLIA {
+        (
+            SyntheticBeaconChainV1::sepolia(),
+            SEPOLIA_PERIOD * SLOTS_PER_PERIOD,
+        )
+    } else {
+        (SyntheticBeaconChainV1::mainnet(), slot(0))
+    };
+    let now = chain.slot_unix_ms(start + 300);
+    let memory = installed_at(&chain, start + 64, now);
     let (header, receipt_proof) = block_with_logs(100, now / 1_000, logs);
-    let proof = same_block_proof(&chain, &header, receipt_proof, selector, slot(300));
-    match light_client::verify_proof(&memory, ETH, &proof, now)
+    let proof = same_block_proof(&chain, &header, receipt_proof, selector, start + 300);
+    match light_client::verify_proof(&memory, network, &proof, now)
         .expect("fixture vectors verify")
         .event
     {
@@ -1767,6 +2071,42 @@ fn ton_verifier_normalized(vector: &Value) -> Value {
     transfer_event_json(&minter, &event)
 }
 
+/// The Solana verifier's normalized event of the Solana transfer vector, whose event bytes a
+/// synthetic cluster's program records.
+fn solana_verifier_normalized(vector: &Value) -> Value {
+    let network = SccpNetworkV1::SolanaTestnet;
+    let cluster = SyntheticSolanaClusterV1::new(&[40, 30, 20, 10]);
+    let (first, now) = (482_639_825, 1_798_700_000_000);
+    let (bootstrap, params) = cluster.bootstrap(first, now);
+    let mut memory = SccpLcMemoryStateV1::new();
+    let initial = light_client::initialize_light_client(
+        &memory,
+        network,
+        SccpLcInitExpectationV1::Absent,
+        &params,
+        &bootstrap,
+        now,
+    )
+    .expect("bootstrap");
+    memory.install(network, &initial);
+    let bridge: [u8; 32] = field_bytes(vector, "bridge").try_into().expect("32 bytes");
+    let witness = cluster.witness(bridge, field_bytes(vector, "event"));
+    let proof = SccpSourceProofV1::SolanaTestnet(cluster.event_proof(first + 9, now, &witness))
+        .to_bytes()
+        .expect("proof frame");
+    let event = light_client::verify_proof(&memory, network, &proof, now)
+        .expect("the Solana vector verifies")
+        .event;
+    assert_eq!(
+        event.emitter(),
+        &SccpSourceEmitterV1::Solana {
+            program: cluster.program,
+            bridge
+        }
+    );
+    transfer_event_json(&bridge, &event)
+}
+
 /// Prove the BSC fixture receipt under a genuine synthetic Parlia finality proof.
 fn bsc_verifier_normalized(vector: &Value) -> Value {
     let network = SccpNetworkV1::BscMainnet;
@@ -1868,14 +2208,16 @@ fn native_transfer_event_fixture_matches_the_verifier() {
         .get("transfers")
         .and_then(Value::as_array)
         .expect("transfers");
-    let eth = &transfers[0];
-    assert_eq!(
-        verifier_normalized(
-            logs_of(eth),
-            EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index: 0 })
-        ),
-        eth.get("normalized").cloned().expect("normalized")
-    );
+    for (network, vector) in [(ETH, &transfers[0]), (SEPOLIA, &transfers[6])] {
+        assert_eq!(
+            verifier_normalized(
+                network,
+                logs_of(vector),
+                EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index: 0 })
+            ),
+            vector.get("normalized").cloned().expect("normalized")
+        );
+    }
     assert_eq!(
         bsc_verifier_normalized(&transfers[1]),
         transfers[1].get("normalized").cloned().expect("normalized")
@@ -1887,6 +2229,7 @@ fn native_transfer_event_fixture_matches_the_verifier() {
     for (vector, count) in [(&voids[0], 1), (&voids[1], 3)] {
         assert_eq!(
             verifier_normalized(
+                ETH,
                 logs_of(vector),
                 EthereumEventSelectorV1::Void(EthereumLogRangeV1 {
                     first_log_index: 0,
@@ -1897,9 +2240,13 @@ fn native_transfer_event_fixture_matches_the_verifier() {
         );
     }
     // TON transfers are proven from the minter's external-out body.
-    for vector in &transfers[2..] {
+    for vector in &transfers[2..5] {
         assert_eq!(ton_verifier_normalized(vector), vector["normalized"]);
     }
+    assert_eq!(
+        solana_verifier_normalized(&transfers[5]),
+        transfers[5]["normalized"]
+    );
     assert_eq!(
         transfers
             .iter()
@@ -1910,7 +2257,9 @@ fn native_transfer_event_fixture_matches_the_verifier() {
             Some("bsc-mainnet"),
             Some("ton-mainnet"),
             Some("ton-testnet"),
-            Some("ton-testnet-kusd")
+            Some("ton-testnet-kusd"),
+            Some("solana-testnet"),
+            Some("ethereum-sepolia")
         ],
         "one transfer vector per route"
     );
@@ -1942,7 +2291,12 @@ fn unsupported_networks_and_mismatched_frames_fail_closed() {
         light_client::apply_advance(&memory, SccpNetworkV1::SoraTaira, &bytes, now),
         Err(SccpLcError::UnsupportedNetwork(SccpNetworkV1::SoraTaira))
     );
-    for network in [SccpNetworkV1::BscMainnet, SccpNetworkV1::TonMainnet] {
+    for network in [
+        SccpNetworkV1::BscMainnet,
+        SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::SolanaTestnet,
+        SEPOLIA,
+    ] {
         assert_eq!(
             light_client::apply_advance(&memory, network, &bytes, now),
             Err(SccpLcError::NotInstalled(network))

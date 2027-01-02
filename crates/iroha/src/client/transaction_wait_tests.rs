@@ -179,6 +179,29 @@ fn wait_with_options(
     }
 }
 
+/// Scripts compare the written keys with this exact list, `final` without Rust's raw prefix.
+#[test]
+fn transaction_wait_outcome_is_written_with_the_exact_keys() {
+    let (client, _) = scripted_client(vec![status("Applied", "state")]);
+    let outcome = wait(&client, false, Duration::from_secs(1)).expect("state finality");
+    let written = norito::json::to_value(&outcome).expect("outcome JSON");
+    let written = written.as_object().expect("outcome object");
+    assert_eq!(
+        written.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "attempts",
+            "block_height",
+            "elapsed_ms",
+            "final",
+            "hash",
+            "resolved_from",
+            "scope",
+            "terminal_kind",
+        ]
+    );
+    assert_eq!(written["final"]["hash"].as_str(), Some(&*outcome.hash));
+}
+
 fn assert_only_exact_status_reads(snapshots: &[RequestSnapshot]) {
     assert_exact_scoped_reads(snapshots, "global");
 }

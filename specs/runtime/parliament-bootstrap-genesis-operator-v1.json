@@ -1,0 +1,21 @@
+{
+  "scope": "Single Parliament bootstrap on a later network of the public Taira chain",
+  "kind": "rule",
+  "decision": "This file is a rule and no owner decision. The decision is the transaction that the genesis operator signs and sends.",
+  "chain_id": "fc56984b-2be7-431d-840e-21514d1883f0",
+  "excluded_genesis_hashes": [
+    "4978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91",
+    "2536f59628ad89451c8b54a43ad37d59c7a002381d38041a682624624ffaee5b"
+  ],
+  "operator_parameter": "sccp_test_network_operator",
+  "root": "Universal",
+  "module": "iroha.governance.parliament.anonymous.v1",
+  "requirements": [
+    "The signed genesis of the network fixed the operator account. No later transaction can set or change it.",
+    "The operator is the sender of the only transaction that carries the certificate, and the plan names the operator as its runtime proposer.",
+    "Only the exact release catalog activation of the named module and its mandatory dependencies.",
+    "All four scheduled validators must sign one plan including network, predecessor, notice, expiry, qualification, source closure and release digests.",
+    "Consume the authority on the first committed schedule. Only an attempt that lapsed may be replaced, with a new certificate of the operator and all four scheduled validators.",
+    "The two excluded networks keep their own owner decisions."
+  ]
+}

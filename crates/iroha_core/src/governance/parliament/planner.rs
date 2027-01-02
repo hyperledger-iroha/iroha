@@ -29,8 +29,16 @@ use super::*;
 
 /// World inputs of a driver plan.
 pub trait ParliamentPlanWorldV1 {
-    /// The verified finalized pulse of `session` at `height`, as its id and governance seed.
+    /// The verified sortition pulse of the native beacon at the exact network slot.
     fn verified_pulse(
+        &self,
+        session: BeaconSessionId,
+        height: u64,
+    ) -> Option<(BeaconPulseId, [u8; 32])>;
+
+    /// A timed-OVN release requires a threshold signature. A PQ opening only
+    /// supplies randomness for a draw, even if the release slot coincides.
+    fn verified_release_pulse(
         &self,
         session: BeaconSessionId,
         height: u64,
@@ -310,7 +318,9 @@ impl ParliamentAttemptStateV1 {
             let release = ballot.release_beacon_session_id.zip(ballot.release_height);
             let release_pulse = release
                 .filter(|(_, release_height)| *release_height <= committed_height)
-                .map(|(session, release_height)| world.verified_pulse(session, release_height));
+                .map(|(session, release_height)| {
+                    world.verified_release_pulse(session, release_height)
+                });
             // A release height that is not committed yet cannot prove the pulse absent.
             // The release slot creates no consensus obligation; a committed release height
             // without a native pulse ends the ballot `ReleasePulseUnavailable`.
@@ -366,7 +376,7 @@ impl ParliamentAttemptStateV1 {
             }
         }
         for ((session, release_height), mut ballot_ids) in openings {
-            let Some((pulse_id, _)) = world.verified_pulse(session, release_height) else {
+            let Some((pulse_id, _)) = world.verified_release_pulse(session, release_height) else {
                 continue;
             };
             ballot_ids.sort_unstable();
@@ -502,6 +512,22 @@ pub struct WorldPlanInputsV1<'world, W> {
 
 impl<W: crate::state::WorldReadOnly> ParliamentPlanWorldV1 for WorldPlanInputsV1<'_, W> {
     fn verified_pulse(
+        &self,
+        session: BeaconSessionId,
+        height: u64,
+    ) -> Option<(BeaconPulseId, [u8; 32])> {
+        if session != BeaconSessionId::for_network_v1(self.network_id) {
+            return None;
+        }
+        if let Some((id, seed)) =
+            crate::beacon::verified_pq_governance_pulse_v1(self.world, self.network_id, height)
+        {
+            return Some((BeaconPulseId::new(id), seed));
+        }
+        self.verified_release_pulse(session, height)
+    }
+
+    fn verified_release_pulse(
         &self,
         session: BeaconSessionId,
         height: u64,

@@ -1,0 +1,131 @@
+{
+ "id": 1,
+ "jsonrpc": "2.0",
+ "result": {
+  "baseFeePerGas": "0x18e1b7",
+  "blobGasUsed": "0x260000",
+  "blockAccessListHash": "0x51645c3d2dc4a5bf34571e31692c0a723abc80e308b1389ca5e79e3566b66631",
+  "difficulty": "0x0",
+  "excessBlobGas": "0x846882f",
+  "extraData": "0x6275696c6465722e6e666c6169672e657468",
+  "gasLimit": "0xbebc200",
+  "gasUsed": "0x4c2ebad",
+  "hash": "0xa385604d91071efa0f63ba3595df1dea8e7894ed7d8fff69372406dd84167719",
+  "logsBloom": "0x906fb5863ff73ca22a1d1e6bb61cdc386ba87180578fe4efc0a1177ec4de8fc7e5c856a747b8a0df6f3486abcba87819ffb9ffa07fb63189d921d76435fe2afff7f9bce56f39034a3dc364fd9f2dbd3cf47cfb52b9ed41fd66a3db97fcb47208595266203bfcb141bb934686b492beda8231b0f03966ffa15982ed5c454f441ead4909377dfeffc877cbfe4d348c6d5d46ad5ffbb5e5fe6dafb51b77d4e7df199b4a76dafab0fa3cb77a5280072a729b7e47fe9b43cc82e626a502a9d6f310516f18195edc92b7e1145f03266f883e8e7ddbf4f2e462347c0e415342f5b463e5bbd0aba1a5922c3b8d767ff9e17aed8bfc8c7656cc3eb0c6a797e5b315aac23b",
+  "miner": "0x8f614cdb61e37b6f18d9705942c93fa86b04d711",
+  "mixHash": "0xf11a5900c362dc8625c68327ac559ed0bd532f6e2456ddf2b78c30d684574edb",
+  "nonce": "0x0000000000000000",
+  "number": "0xbdea2e",
+  "parentBeaconBlockRoot": "0xa482c1b2746cecbf8824b403135bf6062c016e5c5d7c21d53de8da72bb41144e",
+  "parentHash": "0xa8b6f0e0d5e6968ac0c9159b138b00b03494cdf95c52d102c9853495a9c66a33",
+  "receiptsRoot": "0xf4353983380c55d2c1af78242368f0aeb56388cb254f532c8664fe8c77472746",
+  "requestsHash": "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+  "size": "0x11ad4",
+  "slotNumber": "0xb5c47b",
+  "stateRoot": "0x534871724221bb4097ffbf628864e77e55509a3f4c5ad6145bafa8c0006a3e24",
+  "timestamp": "0x6b35b324",
+  "transactions": [],
+  "transactionsRoot": "0xe0773cf34f3779baf12710ce65c18debe08a18da1446396517ee86ee981afcac",
+  "uncles": [],
+  "withdrawals": [
+   {
+    "address": "0x9b7e335088762ad8061c04d08c37902abc8acb87",
+    "amount": "0x2774715",
+    "index": "0x9042248",
+    "validatorIndex": "0x1000000000e"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x2abd4",
+    "index": "0x9042249",
+    "validatorIndex": "0x615"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x2fdba",
+    "index": "0x904224a",
+    "validatorIndex": "0x616"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x26bd2",
+    "index": "0x904224b",
+    "validatorIndex": "0x617"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x2abd4",
+    "index": "0x904224c",
+    "validatorIndex": "0x618"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x219ec",
+    "index": "0x904224d",
+    "validatorIndex": "0x619"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x2fdba",
+    "index": "0x904224e",
+    "validatorIndex": "0x61a"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x4e2d",
+    "index": "0x904224f",
+    "validatorIndex": "0x61b"
+   },
+   {
+    "address": "0x4fdf12fce113458b66d9a4fe72445ece9f35923b",
+    "amount": "0x4e2d",
+    "index": "0x9042250",
+    "validatorIndex": "0x827"
+   },
+   {
+    "address": "0xf97e180c050e5ab072211ad2c213eb5aee4df134",
+    "amount": "0x4e2d",
+    "index": "0x9042251",
+    "validatorIndex": "0x62"
+   },
+   {
+    "address": "0x25c4a76e7d118705e7ea2e9b7d8c59930d8acd3b",
+    "amount": "0x4e2d",
+    "index": "0x9042252",
+    "validatorIndex": "0x194"
+   },
+   {
+    "address": "0x25c4a76e7d118705e7ea2e9b7d8c59930d8acd3b",
+    "amount": "0x4a74",
+    "index": "0x9042253",
+    "validatorIndex": "0x195"
+   },
+   {
+    "address": "0x25c4a76e7d118705e7ea2e9b7d8c59930d8acd3b",
+    "amount": "0x4a74",
+    "index": "0x9042254",
+    "validatorIndex": "0x197"
+   },
+   {
+    "address": "0x25c4a76e7d118705e7ea2e9b7d8c59930d8acd3b",
+    "amount": "0x4a74",
+    "index": "0x9042255",
+    "validatorIndex": "0x19b"
+   },
+   {
+    "address": "0x25c4a76e7d118705e7ea2e9b7d8c59930d8acd3b",
+    "amount": "0x4a74",
+    "index": "0x9042256",
+    "validatorIndex": "0x19e"
+   },
+   {
+    "address": "0x25c4a76e7d118705e7ea2e9b7d8c59930d8acd3b",
+    "amount": "0x4a74",
+    "index": "0x9042257",
+    "validatorIndex": "0x19f"
+   }
+  ],
+  "withdrawalsRoot": "0xbbfb42e36172e8971d5627147e9f3dd49baa073ebaf1903ff0c05238b7c901a1"
+ }
+}

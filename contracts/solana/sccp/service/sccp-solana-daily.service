@@ -1,0 +1,23 @@
+[Unit]
+Description=Say that somebody watches the SCCP bridge to Solana, or that nobody does
+After=network-online.target
+Wants=network-online.target
+OnFailure=sccp-solana-alarm@%N.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+DynamicUser=yes
+LoadCredential=address:/etc/sccp-solana-relayer/alarm-address
+# When both looks were last finished. Without these files the unit fails, and its alarm is sent instead.
+LoadCredential=gates:/var/lib/private/sccp-solana-gates/looked
+LoadCredential=relayer:/var/lib/private/sccp-solana-relayer-watch/looked
+ExecStart=/usr/bin/env node /opt/sccp-solana-relayer/alarm.mjs daily ${CREDENTIALS_DIRECTORY}/address ${CREDENTIALS_DIRECTORY}/gates ${CREDENTIALS_DIRECTORY}/relayer
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=256M

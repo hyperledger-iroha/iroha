@@ -449,6 +449,106 @@ fn lane_chain() -> (CertifiedTestChain, KeyPair, KeyPair) {
 }
 
 #[test]
+fn proposer_selection_puts_the_chosen_keepalive_first_and_keeps_the_other_inputs_in_order() {
+    use iroha_data_model::{
+        events::time::{ExecutionTime, Schedule, TimeEventFilter},
+        isi::chain::Keepalive,
+        transaction::{FeePaymentIntent, TransactionBuilder},
+        trigger::{
+            Trigger,
+            action::{Action, Repeats},
+        },
+    };
+    use iroha_model_base::metadata::Metadata;
+    use iroha_primitives::json::Json;
+
+    let mut config = bounded_config(INCLUDABLE);
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        crate::smartcontracts::isi::triggers::progress::DECLARATION_KEY
+            .parse()
+            .unwrap(),
+        Json::new(1_u32),
+    );
+    let action = Action::new(
+        vec![InstructionBox::from(Log::new(
+            Level::INFO,
+            "tick".to_owned(),
+        ))],
+        Repeats::Exactly(1),
+        AccountId::new(config.genesis_key.public_key().clone()),
+        TimeEventFilter::new(ExecutionTime::Schedule(Schedule::starting_at(
+            Duration::from_millis(2_000),
+        ))),
+    )
+    .unwrap()
+    .with_metadata(metadata);
+    config
+        .genesis_instructions
+        .push(Register::trigger(Trigger::new("tick".parse().unwrap(), action)).into());
+    let prepared = CertifiedTestChain::prepare(config).unwrap();
+    let signer = prepared.clock.clone();
+    let chain = CertifiedTestChain::from_prepared(prepared).unwrap();
+    let (clock, time) = TimeSource::new_mock(Duration::from_millis(2_000));
+    let queue = Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    ));
+    let mut submitted = Vec::new();
+    for place in 0..3 {
+        let signed = if place == 2 {
+            let keeper = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).unwrap();
+            TransactionBuilder::new_with_time_source(
+                chain.network_id(),
+                AccountId::new(keeper.public_key().clone()),
+                &time,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Keepalive {}])
+            .sign(keeper.private_key())
+        } else {
+            sized(&chain, &signer, 4_096, 2_000 + place)
+        };
+        let accepted = AcceptedTransaction::accept_with_time_source(
+            signed,
+            &chain.network_id(),
+            Duration::from_secs(1),
+            chain.state().view().world().parameters().transaction(),
+            &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Ed25519,
+                Algorithm::Secp256k1,
+            ])
+            .expect("explicit current admission fixture policy"),
+            &time,
+        )
+        .unwrap();
+        submitted.push(accepted.hash_as_entrypoint());
+        queue.push(accepted, chain.state().view()).unwrap();
+        clock.advance(Duration::from_millis(1));
+    }
+    let view = chain.state().view();
+    let arrived: Vec<_> = queue
+        .pending_input_window(&view, MAX_QUEUE_SCAN, 1)
+        .unwrap()
+        .keepalive_candidates()
+        .map(|input| input.hash_as_entrypoint())
+        .collect();
+    assert_eq!(arrived, submitted, "the Keepalive arrived last");
+    let selected: Vec<_> = select(
+        &view,
+        &queue,
+        INCLUDABLE as usize,
+        &MergeProposal::default(),
+        time.now(),
+    )
+    .unwrap()
+    .iter()
+    .map(AcceptedTransaction::hash_as_entrypoint)
+    .collect();
+    assert_eq!(selected, [submitted[2], submitted[0], submitted[1]]);
+}
+
+#[test]
 fn proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time() {
     let (chain, signer) = chain();
     let (clock, time) = TimeSource::new_mock(Duration::from_millis(3_000));
@@ -770,6 +870,125 @@ fn lane_routed_transaction_is_admitted_and_selected_within_its_lane_budget() {
         .unwrap()
         .is_empty()
     );
+}
+
+/// A queue that admitted `transactions` in this order.
+fn queue_of(chain: &CertifiedTestChain, transactions: &[SignedTransaction]) -> Arc<Queue> {
+    let (_, time) = TimeSource::new_mock(Duration::from_millis(3_000));
+    let queue = Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    ));
+    let view = chain.state().view();
+    for original in transactions {
+        let accepted = AcceptedTransaction::accept_with_time_source(
+            original.clone(),
+            &chain.network_id(),
+            Duration::from_secs(1),
+            view.world().parameters().transaction(),
+            &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                iroha_crypto::Algorithm::Ed25519,
+                iroha_crypto::Algorithm::Secp256k1,
+            ])
+            .expect("explicit current admission fixture policy"),
+            &time,
+        )
+        .unwrap();
+        queue.push(accepted, chain.state().view()).unwrap();
+    }
+    queue
+}
+
+/// Which of the queued `transactions` the next proposal selects, in its order.
+fn selected_from(
+    chain: &CertifiedTestChain,
+    queue: &Arc<Queue>,
+    transactions: &[SignedTransaction],
+) -> Vec<usize> {
+    let view = chain.state().view();
+    assert_eq!(
+        view.world()
+            .privacy_consensus_policy()
+            .current_limits
+            .max_actions_per_block,
+        2
+    );
+    select(
+        &view,
+        queue,
+        INCLUDABLE as usize,
+        &MergeProposal::default(),
+        Duration::from_millis(3_000),
+    )
+    .unwrap()
+    .iter()
+    .map(|input| {
+        transactions
+            .iter()
+            .position(|original| original.hash_as_entrypoint() == input.hash_as_entrypoint())
+            .expect("selected from the queue")
+    })
+    .collect()
+}
+
+/// A third private payment would fail in the block and still pay its fees.
+#[test]
+fn a_private_payment_beyond_the_block_limit_waits_for_the_next_block() {
+    let (mut chain, signer) = chain();
+    // This chain is founded without Ironwood and its queue refuses the newer payment. The
+    // proposer counts both with one function.
+    let (payment, _, _) = crate::runtime::catalog::tests::privacy_resolution_instructions();
+    let ordinary = || InstructionBox::from(Log::new(Level::DEBUG, "ordinary".to_owned()));
+    let mut batch = iroha_data_model::transaction::TransactionBuilder::new(
+        chain.network_id(),
+        iroha_data_model::account::AccountId::new(signer.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_executable_batch([payment.clone()]);
+    batch.set_creation_time(Duration::from_millis(2_003));
+    let transactions = [
+        chain.sign(&signer, [payment.clone()], 2_001),
+        // More payments than a transaction may hold. It fails in every block, so it must not
+        // wait for ever.
+        chain.sign(&signer, vec![payment.clone(); 3], 2_002),
+        batch.sign(signer.private_key()),
+        chain.sign(&signer, [ordinary()], 2_004),
+        chain.sign(&signer, [ordinary(), payment], 2_005),
+    ];
+    let queue = queue_of(&chain, &transactions);
+    let first = selected_from(&chain, &queue, &transactions);
+    assert_eq!(first, [0, 1, 3]);
+    let committed = chain.commit(
+        first
+            .into_iter()
+            .map(|index| transactions[index].clone())
+            .collect(),
+    );
+    assert!(committed[2], "the ordinary transaction");
+    assert_eq!(selected_from(&chain, &queue, &transactions), [2, 4]);
+}
+
+/// Waiting payments share the queue with everybody, so only a bounded amount of them may wait.
+#[test]
+fn a_flood_of_private_payments_neither_stays_queued_nor_hides_ordinary_work() {
+    let (chain, signer) = chain();
+    let (payment, _, _) = crate::runtime::catalog::tests::privacy_resolution_instructions();
+    let log = |bytes: usize| InstructionBox::from(Log::new(Level::DEBUG, "x".repeat(bytes)));
+    let mut transactions: Vec<_> = (2_001..2_017)
+        .map(|created_ms| chain.sign(&signer, [payment.clone(), log(100_000)], created_ms))
+        .collect();
+    let payments = transactions.len();
+    transactions.push(chain.sign(&signer, [log(1)], 2_017));
+    let queue = queue_of(&chain, &transactions);
+    let selected = selected_from(&chain, &queue, &transactions);
+    let waiting = transactions.len() - selected.len();
+    let bytes = framed_len(&transactions[0]);
+    assert!(waiting * bytes <= MAX_WAITING_PRIVATE_BYTES);
+    assert!((waiting + 2) * bytes > MAX_WAITING_PRIVATE_BYTES);
+    // The block has room for two, the oldest others wait, and the rest goes in to fail and pay.
+    assert!(2 + waiting < payments, "the flood exceeds the bound");
+    let expected: Vec<_> = (0..2).chain(2 + waiting..=payments).collect();
+    assert_eq!(selected, expected);
 }
 
 #[test]

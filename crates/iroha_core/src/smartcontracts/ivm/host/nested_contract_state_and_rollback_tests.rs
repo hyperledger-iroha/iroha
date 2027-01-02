@@ -138,7 +138,7 @@ fn installed_contract_artifact(state: &State, address: &ContractAddress) -> Vec<
     let key = ContractArtifactId::for_address(address, hash).unwrap();
     view.world().contract_code().get(&key).unwrap().clone()
 }
-fn compile_bound_contract_import(
+pub(super) fn compile_bound_contract_import(
     state: &State,
     imported: &ContractAddress,
     path: &str,

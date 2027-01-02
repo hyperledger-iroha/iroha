@@ -120,6 +120,7 @@ fn prepare_privacy_public_reserve_custody_v1(
             "public-reserve asset {reserve_asset_id} already backs a governed privacy pool"
         )));
     }
+    super::asset::isi::ensure_privacy_pool_reserve_available(state_transaction, &reserve_asset_id)?;
     let key =
         PrivacyCommitmentKeyV1::public_reserve_custody(owner.protocol_id(), &reserve_asset_id)
             .map_err(|message| Error::InvariantViolation(message.into()))?;

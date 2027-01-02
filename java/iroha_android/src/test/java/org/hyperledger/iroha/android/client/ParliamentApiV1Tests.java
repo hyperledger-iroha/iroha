@@ -314,7 +314,7 @@ public final class ParliamentApiV1Tests {
         "set_destination_paused", "initialize_light_client", "install_trusted_checkpoint",
         "freeze_light_client", "set_parameters", "activate_light_client_profile",
         "attest_deployment_progress", "quarantine_revision", "open_reconciliation",
-        "set_fast_pause_suspended")) {
+        "set_fast_pause_suspended", "set_outbound_transfer_limit")) {
       for (final Object payload : Arrays.asList(map(), null, List.of(), "object", true, 0)) {
         assertThrows(
             "accepted " + action + " with payload " + payload,

@@ -355,7 +355,10 @@ impl LaneHistory {
 
 /// The merged frontier of one incarnation in a certified lane State: its live record, or its
 /// custody row after retirement.
-fn frontier_of(lanes: &SumeragiLaneState, incarnation: &[u8; 32]) -> Option<SumeragiLaneFrontier> {
+pub(super) fn frontier_of(
+    lanes: &SumeragiLaneState,
+    incarnation: &[u8; 32],
+) -> Option<SumeragiLaneFrontier> {
     lanes
         .lanes
         .iter()
@@ -409,7 +412,14 @@ impl HistoryScan {
             (candidate, source, block.lane_merge())
         };
         candidate.require_cut(&source.source, self.original_tip, self.evidence_cut)?;
+        let carrier = LaneCarrier::taira(&source.source);
         let (source, (creation, frontier)) = source.validate(|lanes| {
+            if let Some(followed) = self.followed.as_mut() {
+                followed.observe(carrier, lanes, &self.selected);
+                if archived {
+                    followed.bind_cut_tips(lanes);
+                }
+            }
             let mut incarnation = Some(self.incarnation);
             let creation = if let Some(lookup) = lookup {
                 let creation =
@@ -430,7 +440,9 @@ impl HistoryScan {
             .current_bytes
             .take()
             .expect("authenticated original context");
+        self.last = Some(carrier);
         if creation {
+            self.created = Some(carrier);
             self.authority = Some(AuthorityRead::Payload(LanePayloadRead::from_taira(
                 bytes,
                 self.budget.clone(),

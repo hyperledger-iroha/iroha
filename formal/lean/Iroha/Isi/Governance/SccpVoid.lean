@@ -18,20 +18,16 @@ structure Limits where
 def nonces (first count : Nat) : List Nat :=
   ((List.range count).map (first + ·)).filter (fun k => decide (k < min (first + count) u64Max))
 
-/-- The record is voided with a pending refund before its refund attempt. The refund of an
-attested network is enrolled like a claim: a false void would return a minted transfer. -/
+/-- The record is voided with a pending refund before its refund attempt. -/
 def mark (i : Nat) (o : OutRec) (s : State P) : State P :=
   let k := (o.network, o.revision)
   let t := setOut s i o (.voided (some .refundDeferred))
   { t with refunds := put t.refunds k (t.refunds k + o.amount)
-           pendingOut := put t.pendingOut k (t.pendingOut k + 1)
-           unlock := if attested o.network then put s.unlock i (some (unlockAt s o.network)) else s.unlock }
+           pendingOut := put t.pendingOut k (t.pendingOut k + 1) }
 
-def markChecks (i : Nat) (o : OutRec) (s : State P) : List (Bool × Err) :=
+def markChecks (o : OutRec) (s : State P) : List (Bool × Err) :=
   [(decide (s.refunds (o.network, o.revision) + o.amount ≤ u128Max), .arithmetic),
-   (decide (s.pendingOut (o.network, o.revision) + 1 ≤ u64Max), .arithmetic),
-   (!attested o.network || decide (unlockAt s o.network ≤ u64Max), .arithmetic),
-   (!attested o.network || (s.unlock i).isNone, .alreadyExists)]
+   (decide (s.pendingOut (o.network, o.revision) + 1 ≤ u64Max), .arithmetic)]
 
 /-- The range loop of `apply_void`; returns whether a record was voided. -/
 def loop (e : Env P) (c : Limits) (n r : Nat) (msg : Option Nat) : List Nat → Nat → Prog (State P) Bool
@@ -44,7 +40,7 @@ def loop (e : Env P) (c : Limits) (n r : Nat) (msg : Option Nat) : List Nat → 
       let o ← expect (w.fam.outbound i) .notFound
       if o.status ≠ .recorded then loop e c n r msg ks b else do
         require (msg.all (· == i)) .policy
-        checkAll (markChecks i o w.fam)
+        checkAll (markChecks o w.fam)
         modifyFam (mark i o)
         let x ← refund e i (decide (0 < b) && c.inline o.sender)
         let _ ← loop e c n r msg ks (if x.1 then b - 1 else b)
@@ -110,7 +106,7 @@ inductive Voided (e : Env P) (c : Limits) (n r : Nat) (msg : Option Nat) :
   | skip : w.fam.byNonce (n, r, k) = some i → w.fam.outbound i = some o → o.status ≠ .recorded →
       Voided e c n r msg ks b w w' x → Voided e c n r msg (k :: ks) b w w' x
   | void : w.fam.byNonce (n, r, k) = some i → w.fam.outbound i = some o → o.status = .recorded →
-      msg.all (· == i) = true → (∀ g ∈ markChecks i o w.fam, g.1 = true) →
+      msg.all (· == i) = true → (∀ g ∈ markChecks o w.fam, g.1 = true) →
       Refunded e i (decide (0 < b) && c.inline o.sender) { w with fam := mark i o w.fam } m y →
       Voided e c n r msg ks (if y.1 then b - 1 else b) m w' x →
       Voided e c n r msg (k :: ks) b w w' true
@@ -174,18 +170,13 @@ theorem voided_progress {e : Env P} {c n r msg ks b w w' x} (h : Voided e c n r 
     · split <;> rfl
   have strand_same (s : State P) (a q : Nat) : progress n r (strand s a q) = progress n r s := by
     unfold strand; split <;> rfl
-  have discharge_same (s : State P) (i : Nat) (o : OutRec) (b : Bool) :
-      progress n r (dischargeRefund s i o b) = progress n r s := by
-    unfold dischargeRefund; split <;> rfl
   have refund_same (s : State P) (i : Nat) (o : OutRec) (d : RDecision) :
       progress n r (refundAfter i o d s) = progress n r s := by
     cases d with
     | refuse | hold => rfl
-    | release _ _ q =>
-      exact (discharge_same (closeRefund s o q) i o true).trans (debit_same s o.network o.revision q)
+    | release _ _ q => exact debit_same s o.network o.revision q
     | strand q =>
-      exact (discharge_same (closeRefund (strand s o.network q) o q) i o false).trans
-        ((debit_same (strand s o.network q) o.network o.revision q).trans (strand_same s o.network q))
+      exact (debit_same (strand s o.network q) o.network o.revision q).trans (strand_same s o.network q)
   induction h with
   | done => rfl
   | unknown _ _ ih => exact ih

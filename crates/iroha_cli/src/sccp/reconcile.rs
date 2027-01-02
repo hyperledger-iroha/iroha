@@ -63,7 +63,7 @@ pub struct StatusArgs {
 #[derive(Debug, clap::Args)]
 pub struct ProveMintArgs {
     /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
-    /// `ton-testnet-kusd`, `solana-mainnet`).
+    /// `ton-testnet-kusd`, `solana-testnet`, `ethereum-sepolia`).
     #[arg(long)]
     network: String,
     /// Quarantined destination revision with an open reconciliation window.

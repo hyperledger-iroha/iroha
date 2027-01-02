@@ -506,6 +506,9 @@ impl_direct_instruction_box!(
     crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1
 );
 impl_direct_instruction_box!(
+    crate::isi::taira_parliament_bootstrap::ScheduleCompactTairaParliamentBootstrapV1
+);
+impl_direct_instruction_box!(
     crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1
 );
 impl_direct_instruction_box!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1);

@@ -32,6 +32,7 @@ use norito::codec::{DecodeAll as _, Encode as _};
 use sha2::{Digest as _, Sha256};
 
 mod commissioning;
+pub(crate) use commissioning::{GenesisPlan, check_taira_fees};
 mod publication;
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,12 @@ struct Options {
 enum Command {
     /// Prepare the unsigned keyed State parameter and schema for a new Global genesis.
     GenesisPlan(commissioning::GenesisPlan),
+    /// Check Taira's proposed network-wide fees and wallet bounds without changing the policy.
+    CheckTairaFees {
+        /// Exact custom parameters JSON object containing the proposed root_fees_v1.
+        #[arg(long)]
+        custom: PathBuf,
+    },
     /// Provision a separate witness key once in a new child directory.
     WitnessInit {
         /// Existing owner directory. Creates stock-witness beneath it.
@@ -114,6 +121,10 @@ struct Prefix {
     /// Validator export directory with genesis-proof.norito and archive/.
     #[arg(long)]
     export: PathBuf,
+    /// Read PQ decisions from this export's archive/ instead. Genesis, local
+    /// votes and retained session rows still come from --export.
+    #[arg(long, value_name = "DIR")]
+    decision_export: Option<PathBuf>,
     #[arg(long)]
     height: u64,
 }
@@ -176,6 +187,7 @@ fn immutable(dir: &PrivateDirectory, name: &str, bytes: &[u8]) -> Result<()> {
 fn run(command: Command) -> Result<()> {
     match command {
         Command::GenesisPlan(options) => options.create(),
+        Command::CheckTairaFees { custom } => commissioning::check_taira_fees(&custom),
         Command::WitnessInit {
             home,
             network_id,

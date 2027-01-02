@@ -36,7 +36,7 @@ use iroha_data_model::{
         inbound::SccpSourceProofBytesV1,
         light_client::{
             SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcCheckpointV1, SccpLcConsensusSetV1,
-            SccpLcHeadV1, SccpLightClientParamsV1, SccpLightClientV1,
+            SccpLightClientParamsV1, SccpLightClientV1,
         },
     },
 };
@@ -44,7 +44,6 @@ use iroha_sccp::light_client::{
     self, SccpLcError,
     profile::SccpChainProfilesV1,
     proof::{SccpLcAdvanceV1, SccpLcSegmentV1, SccpVerifiedProofV1},
-    solana::SccpLcAttestorsV1,
     state::{
         SccpLcConsensusSetRefV1, SccpLcDeltaV1, SccpLcInitialStateV1, SccpLcMemoryStateV1,
         SccpLcStateView, is_set_fresh,
@@ -55,6 +54,7 @@ use crate::{RpcError, endpoints::SourceSelection, ton::LiteClientError};
 
 pub mod bsc;
 pub mod ethereum;
+pub mod solana;
 pub mod ton;
 mod verified;
 pub use verified::{VerifiedBuildError, build_verified};
@@ -174,7 +174,7 @@ impl From<LiteClientError> for BuildError {
 /// Bounds of one advance: the item count Taira accepts and the submitter's byte budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdvanceBudgetV1 {
-    /// Most items: Ethereum updates, BSC steps or TON hops.
+    /// Most items: Ethereum updates, BSC steps or TON hops. A Solana advance has one.
     pub max_items: usize,
     /// Most canonical bytes of the advance frame.
     pub max_bytes: usize,
@@ -370,14 +370,10 @@ pub enum SourceEventRefV1 {
         /// Index of the external-out message.
         message_index: u16,
     },
-    /// A burn or void that Solana's program recorded in an account.
+    /// An event that the SCCP program recorded on Solana.
     Solana {
-        /// The registered program, which owns the account.
-        program: [u8; 32],
-        /// Its route account.
-        route: [u8; 32],
-        /// Address of the record's account.
-        record: [u8; 32],
+        /// The locator of the event's witness account.
+        locator: [u8; 32],
     },
 }
 
@@ -403,16 +399,16 @@ pub trait SourceChainBuilder: SourceSelection {
     /// Any endpoint failure or inconsistent response.
     fn bootstrap(&self) -> Result<SccpLcBootstrapV1, BuildError>;
 
-    /// Build the next advance of a light client at `head`, stepped to `budget`.
+    /// Build the next advance of `light_client`, stepped to `budget`.
     ///
     /// # Errors
     ///
     /// Any endpoint failure, an inconsistent response, or [`BuildError::UpToDate`] when the
-    /// source has nothing beyond `head`. A stale endpoint keeps serving data that verifies, so
+    /// source has nothing beyond its head. A stale endpoint keeps serving data that verifies, so
     /// only this comparison tells a caller to move on.
     fn advance(
         &self,
-        head: &SccpLcHeadV1,
+        light_client: &dyn TairaLightClientView,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError>;
 
@@ -466,14 +462,6 @@ impl LightClientReplayV1 {
             ..SccpLcDeltaV1::default()
         });
         replay
-    }
-
-    /// The same replay with the committee whose signatures count for Solana (§4.13.6). Without
-    /// one, every proof and advance of an attested network is refused.
-    #[must_use]
-    pub fn with_attestors(mut self, attestors: Option<SccpLcAttestorsV1>) -> Self {
-        self.state.set_attestors(attestors);
-        self
     }
 
     /// A replay of `route`'s light client installed from `initial`.
@@ -668,10 +656,6 @@ impl SccpLcStateView for SetReads<'_> {
 
     fn checkpoint(&self, network: SccpNetworkV1, source_height: u64) -> Option<SccpLcCheckpointV1> {
         self.state.checkpoint(network, source_height)
-    }
-
-    fn attesting(&self) -> Option<iroha_sccp::light_client::solana::SccpLcAttestingV1<'_>> {
-        self.state.attesting()
     }
 }
 

@@ -253,11 +253,13 @@ mod tests {
 
     #[test]
     fn signed_heartbeat_and_beacon_finality_prove_installation_once_without_releasing() {
-        let chain = iroha_sccp::test_support::ethereum::SyntheticBeaconChainV1::mainnet();
-        prove_installation(
+        for network in [
             SccpNetworkV1::EthereumMainnet,
-            chain.slot_unix_ms(ETH_PERIOD_START + 300),
-        );
+            SccpNetworkV1::EthereumSepolia,
+        ] {
+            let (chain, start) = beacon(network);
+            prove_installation(network, chain.slot_unix_ms(start + 300));
+        }
     }
 
     #[test]
@@ -272,9 +274,33 @@ mod tests {
         }
     }
 
-    // Use one period in the compiled beacon profile and the native TON validator fixture epoch.
-    const ETH_PERIOD_START: u64 = 1_868 * 8_192;
+    #[test]
+    fn signed_heartbeat_and_solana_witness_prove_installation_once_without_releasing() {
+        prove_installation(SccpNetworkV1::SolanaTestnet, SOLANA_START_MS + 60_000);
+    }
+
+    /// A slot of testnet epoch 1130 and the time of its block.
+    const SOLANA_SLOT: u64 = 482_639_825;
+    const SOLANA_START_MS: u64 = 1_798_700_000_000;
+
+    // The native TON validator fixture epoch.
     const TON_START: u32 = 1_790_000_000;
+
+    /// The synthetic beacon chain of `network` and the first slot of one of its periods. The
+    /// period of Sepolia lies after its Gloas upgrade.
+    fn beacon(
+        network: SccpNetworkV1,
+    ) -> (
+        iroha_sccp::test_support::ethereum::SyntheticBeaconChainV1,
+        u64,
+    ) {
+        use iroha_sccp::test_support::ethereum::SyntheticBeaconChainV1;
+        match network {
+            SccpNetworkV1::EthereumMainnet => (SyntheticBeaconChainV1::mainnet(), 1_868 * 8_192),
+            SccpNetworkV1::EthereumSepolia => (SyntheticBeaconChainV1::sepolia(), 1_452 * 8_192),
+            _ => unreachable!("not an Ethereum network"),
+        }
+    }
 
     /// A cached installation supplies only the checkpoint and rotation, with no second
     /// publication of the certificate used by the earlier inline call.
@@ -299,13 +325,39 @@ mod tests {
             test_support::{
                 bsc::SyntheticParliaChainV1,
                 ethereum::{
-                    SyntheticBeaconChainV1, SyntheticBlockFieldsV1, execution_header_rlp,
-                    execution_of, receipt_root_and_proof, rotation_logs, successful_receipt,
+                    SyntheticBlockFieldsV1, execution_header_rlp, receipt_root_and_proof,
+                    rotation_logs, successful_receipt,
                 },
+                solana::SyntheticSolanaClusterV1,
                 ton::{SyntheticTonChainV1, SyntheticTonEventV1},
             },
         };
         let emitter = match deployment {
+            SccpDeploymentV1::Solana(solana) => {
+                let cluster = SyntheticSolanaClusterV1::new(&[40, 30, 20, 10]);
+                let now = SOLANA_START_MS + 30_000;
+                let words = |values: &[u64]| -> Vec<u8> {
+                    values
+                        .iter()
+                        .flat_map(|value| value.to_be_bytes())
+                        .collect()
+                };
+                let event = [
+                    &[4][..],
+                    &words(&[pin.start_height - 1]),
+                    &id,
+                    &words(&[pin.generation]),
+                    &pin.committee_root,
+                    &words(&[pin.start_height, pin.until_ms, now]),
+                ]
+                .concat();
+                let witness = cluster.witness(solana.bridge, event);
+                let proof = cluster.event_proof(SOLANA_SLOT + 9, now, &witness);
+                return (
+                    cluster.bootstrap(SOLANA_SLOT, SOLANA_START_MS).0,
+                    SccpSourceProofV1::SolanaTestnet(proof).to_bytes().unwrap(),
+                );
+            }
             SccpDeploymentV1::Ton(ton) => {
                 let chain = match network.source_chain() {
                     SccpNetworkV1::TonMainnet => SyntheticTonChainV1::new([0x54; 32]),
@@ -326,22 +378,19 @@ mod tests {
                 );
             }
             SccpDeploymentV1::Evm(evm) => evm.address,
-            SccpDeploymentV1::Solana(_) => {
-                unreachable!("attested rotations are tested with their committee")
-            }
         };
         let logs = rotation_logs(emitter, &pin, id);
         let (receipts_root, receipt_proof) = receipt_root_and_proof(&[successful_receipt(logs)], 0);
         let event = EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 1 });
         let (bootstrap, proof) = match network {
-            SccpNetworkV1::EthereumMainnet => {
-                let chain = SyntheticBeaconChainV1::mainnet();
-                let slot = ETH_PERIOD_START + 64;
+            SccpNetworkV1::EthereumMainnet | SccpNetworkV1::EthereumSepolia => {
+                let (chain, start) = beacon(network);
+                let slot = start + 64;
                 let bootstrap =
                     chain.bootstrap_with_execution(slot, &chain.synthetic_execution(slot));
                 // The synthetic update finalizes the block 64 slots before attestation,
                 // with its signature in the next slot.
-                let event_slot = ETH_PERIOD_START + 135;
+                let event_slot = start + 135;
                 let execution = chain.synthetic_execution(event_slot);
                 let event_header = execution_header_rlp(&SyntheticBlockFieldsV1 {
                     parent_hash: [0x11; 32],
@@ -350,18 +399,23 @@ mod tests {
                     receipts_root,
                     timestamp: execution.timestamp,
                 });
-                let update =
-                    chain.finality_update_for(execution_of(&event_header), event_slot + 65);
+                let update = chain
+                    .finality_update_for(chain.register_header(&event_header), event_slot + 65);
+                let proof = EthereumSourceProofV1 {
+                    anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(update)),
+                    ancestry: EthereumAncestryV1::SameBlock,
+                    event_header,
+                    transaction_index: 0,
+                    receipt_proof,
+                    event,
+                };
                 (
                     bootstrap,
-                    SccpSourceProofV1::Ethereum(EthereumSourceProofV1 {
-                        anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(update)),
-                        ancestry: EthereumAncestryV1::SameBlock,
-                        event_header,
-                        transaction_index: 0,
-                        receipt_proof,
-                        event,
-                    }),
+                    if network == SccpNetworkV1::EthereumSepolia {
+                        SccpSourceProofV1::EthereumSepolia(proof)
+                    } else {
+                        SccpSourceProofV1::Ethereum(proof)
+                    },
                 )
             }
             SccpNetworkV1::BscMainnet => {
@@ -388,7 +442,7 @@ mod tests {
         use iroha_data_model::{
             block::BlockHeader,
             sccp::{
-                deployment::{SccpEvmDeploymentV1, SccpTonDeploymentV1},
+                deployment::{SccpEvmDeploymentV1, SccpSolanaDeploymentV1, SccpTonDeploymentV1},
                 escrow::sccp_network_escrow_account_id_v1,
                 governance::SccpInitializeLightClientActionV1,
                 light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1},
@@ -399,6 +453,7 @@ mod tests {
         use iroha_sccp::v1::{
             evm_abi::ConstructorArgsV1,
             finality::QcFixedV1,
+            solana_bridge::SolanaBridgeArgsV1,
             ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id},
         };
         use std::num::NonZeroU64;
@@ -463,6 +518,21 @@ mod tests {
                 minter_code,
                 wallet_code,
                 bucket_code,
+            })
+        } else if network.is_solana() {
+            let args = SolanaBridgeArgsV1 {
+                taira_network_id,
+                consensus_instance,
+                network,
+                route_revision: 1,
+                max_wrapped_supply: u64::try_from(cap).unwrap(),
+                pin: initial,
+            };
+            let program = [0x91; 32]; // The synthetic cluster's program.
+            SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+                program,
+                program_hash: [0x34; 32],
+                bridge: args.address(&program).unwrap(),
             })
         } else {
             let address = ConstructorArgsV1 {
@@ -531,6 +601,7 @@ mod tests {
         let mut block = taira.state().block(header);
         let mut stx = block.transaction();
         store::routes::insert(&mut stx, network, route).unwrap();
+        super::super::test_support::select_first_verifier(&mut stx, network.source_chain());
         light_clients::initialize(
             &mut stx,
             &SccpInitializeLightClientActionV1 {

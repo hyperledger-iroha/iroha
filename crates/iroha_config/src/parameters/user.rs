@@ -5862,6 +5862,11 @@ pub struct Sumeragi {
     /// `records_dir`. Default: a sibling of `kura.store_dir` named
     /// `<store dir name>-sumeragi-installation.log`.
     pub installation_log: Option<WithOrigin<PathBuf>>,
+    /// Folder of the BLS key of an ML-DSA-65 seat, its signing record and the certificates of
+    /// final blocks for other chains (`specs/sccp.md` §3.8). It must be outside the Kura store
+    /// and `records_dir`. Default: a sibling of `kura.store_dir` named
+    /// `<store dir name>-sccp-outbound`.
+    pub sccp_outbound_dir: Option<WithOrigin<PathBuf>>,
     /// Consensus keys that no longer sign but keep their safety records (§7.4 Keys, §10.3):
     /// after a key rotation the old key is listed here and never removed.
     #[config(default)]
@@ -6061,6 +6066,38 @@ impl Sumeragi {
         Ok((records_dir, installation_log))
     }
 
+    /// Resolve the folder of outbound SCCP certificates. Its signing record must not go back in
+    /// time with a restored block store, and consensus owns every file in `records_dir`.
+    fn parse_sccp_outbound_dir(
+        explicit: Option<WithOrigin<PathBuf>>,
+        kura_store_dir: &WithOrigin<PathBuf>,
+        records_dir: &std::path::Path,
+    ) -> core::result::Result<PathBuf, String> {
+        let store_dir = kura_store_dir.resolve_relative_path();
+        let folder = match explicit {
+            Some(path) => path.resolve_relative_path(),
+            None => actual::Sumeragi::default_sccp_outbound_dir(&store_dir).ok_or_else(|| {
+                format!(
+                    "sumeragi.sccp_outbound_dir has no default for kura.store_dir `{}` (no final path component); set it explicitly",
+                    store_dir.display()
+                )
+            })?,
+        };
+        for (name, owner) in [
+            ("kura.store_dir", store_dir.as_path()),
+            ("sumeragi.records_dir", records_dir),
+        ] {
+            if actual::path_is_within(&folder, owner) || actual::path_is_within(owner, &folder) {
+                return Err(format!(
+                    "sumeragi.sccp_outbound_dir `{}` and {name} `{}` must not contain each other",
+                    folder.display(),
+                    owner.display()
+                ));
+            }
+        }
+        Ok(folder)
+    }
+
     fn parse(
         self,
         emitter: &mut Emitter<ParseError>,
@@ -6087,6 +6124,7 @@ impl Sumeragi {
             records_dir,
             xmss_issuer_dir,
             installation_log,
+            sccp_outbound_dir,
             retired_keys,
         } = self;
         let mut valid = true;
@@ -6120,6 +6158,14 @@ impl Sumeragi {
                     None
                 }
             };
+        let sccp_outbound_dir = record_paths.as_ref().and_then(|(records_dir, _)| {
+            Self::parse_sccp_outbound_dir(sccp_outbound_dir, kura_store_dir, records_dir)
+                .map_err(|message| {
+                    emitter.emit(Report::new(ParseError::InvalidSumeragiConfig).attach(message));
+                    valid = false;
+                })
+                .ok()
+        });
         let mut unique_retired = BTreeSet::new();
         for key in &retired_keys {
             if !unique_retired.insert(key) {
@@ -6185,11 +6231,13 @@ impl Sumeragi {
                 return None;
             }
         }
+        let sccp_outbound_dir = sccp_outbound_dir?;
         Some(actual::Sumeragi {
             local,
             records_dir,
             xmss_issuer_dir,
             installation_log,
+            sccp_outbound_dir,
             retired_keys,
             role: match role {
                 NodeRole::Validator => actual::NodeRole::Validator,
@@ -6272,6 +6320,36 @@ mod sumeragi_core_parse_tests {
         assert_eq!(
             error,
             "sumeragi local-parameter overrides must be non-zero: view_timeout_base_ms, build_timeout_ms, sync_batch"
+        );
+    }
+
+    #[test]
+    fn the_outbound_folder_is_a_store_sibling_and_never_nested() {
+        let store = WithOrigin::inline(PathBuf::from("/data/kura"));
+        let records = PathBuf::from("/data/kura-sumeragi-records");
+        let parse = |explicit: Option<&str>| {
+            Sumeragi::parse_sccp_outbound_dir(
+                explicit.map(|path| WithOrigin::inline(PathBuf::from(path))),
+                &store,
+                &records,
+            )
+        };
+        assert_eq!(parse(None), Ok(PathBuf::from("/data/kura-sccp-outbound")));
+        assert_eq!(parse(Some("/srv/sccp")), Ok(PathBuf::from("/srv/sccp")));
+        for (nested, owner) in [
+            ("/data/kura/sccp", "kura.store_dir"),
+            ("/data/kura-sumeragi-records/sccp", "sumeragi.records_dir"),
+            ("/data", "kura.store_dir"),
+        ] {
+            let error = parse(Some(nested)).expect_err("nested folders");
+            assert!(error.contains(owner), "{error}");
+        }
+        let rootless = WithOrigin::inline(PathBuf::from("/"));
+        let error = Sumeragi::parse_sccp_outbound_dir(None, &rootless, &records)
+            .expect_err("no default for a store without a final component");
+        assert!(
+            error.contains("sumeragi.sccp_outbound_dir has no default"),
+            "{error}"
         );
     }
 

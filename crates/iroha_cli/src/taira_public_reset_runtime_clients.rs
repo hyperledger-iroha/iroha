@@ -12,7 +12,7 @@ use iroha::{config::HttpTransportPolicy, data_model::NetworkId};
 use iroha_crypto::{ExposedPrivateKey, KeyPair};
 use zeroize::Zeroizing;
 
-const RUNTIME_ROOT: &str = "/private/runtime/taira-public-reset";
+const RUNTIME_ROOT: &str = "/data/taira-kusd/private/runtime/taira-public-reset";
 const MAX_CLIENT_INPUT_BYTES: u64 = 1024 * 1024;
 const MAX_KEY_BYTES: u64 = 128;
 
@@ -138,7 +138,7 @@ impl StagedRuntimeLayout {
         Ok(format!("http://127.0.0.1:{}/", self.api_port(index)?))
     }
 
-    /// Private validator state location separated from the serving `/var/lib/taira` tree.
+    /// Private validator state location separated from the serving `/data/taira-kusd/var/lib/taira` tree.
     pub(super) fn validator_state_root(&self, validator: &str) -> Result<PathBuf> {
         if !VALIDATOR_SLUGS.contains(&validator) {
             return Err(eyre!("unknown canonical staging validator role"));
@@ -992,13 +992,13 @@ mod tests {
         let arguments = [
             "iroha",
             "--localnet-dir",
-            "/private/runtime/taira-public-reset/run/network",
+            "/data/taira-kusd/private/runtime/taira-public-reset/run/network",
             "--public-inputs-dir",
-            "/private/runtime/taira-public-reset/run/public-inputs",
+            "/data/taira-kusd/private/runtime/taira-public-reset/run/public-inputs",
             "--canary-key-dir",
-            "/private/runtime/taira-public-reset/run/canary-key",
+            "/data/taira-kusd/private/runtime/taira-public-reset/run/canary-key",
             "--output-dir",
-            "/private/runtime/taira-public-reset/run/clients",
+            "/data/taira-kusd/private/runtime/taira-public-reset/run/clients",
         ];
         let parsed = Command::try_parse_from(arguments).unwrap();
         assert_eq!(parsed.clients.output_dir, PathBuf::from(arguments[8]));
@@ -1009,15 +1009,15 @@ mod tests {
     fn runtime_paths_are_normalized_and_beneath_private_root() {
         assert!(
             runtime_path(
-                Path::new("/private/runtime/taira-public-reset/run/clients"),
+                Path::new("/data/taira-kusd/private/runtime/taira-public-reset/run/clients"),
                 "output"
             )
             .is_ok()
         );
         for path in [
-            "/private/runtime/taira-public-reset",
-            "/private/runtime/taira-public-reset-foreign/run",
-            "/private/runtime/taira-public-reset/run/../clients",
+            "/data/taira-kusd/private/runtime/taira-public-reset",
+            "/data/taira-kusd/private/runtime/taira-public-reset-foreign/run",
+            "/data/taira-kusd/private/runtime/taira-public-reset/run/../clients",
             "relative/clients",
         ] {
             assert!(runtime_path(Path::new(path), "output").is_err(), "{path}");
@@ -1253,7 +1253,7 @@ password = "fixture-password"
     fn staged_selection(api: u16, p2p: u16) -> StagedRuntimeArgs {
         StagedRuntimeArgs {
             staging_root: Some(PathBuf::from(
-                "/private/runtime/taira-public-reset/private-candidate",
+                "/data/taira-kusd/private/runtime/taira-public-reset/private-candidate",
             )),
             staging_api_base_port: Some(api),
             staging_p2p_base_port: Some(p2p),
@@ -1279,7 +1279,7 @@ password = "fixture-password"
         let arguments = [
             "iroha",
             "--staging-root",
-            "/private/runtime/taira-public-reset/private-candidate",
+            "/data/taira-kusd/private/runtime/taira-public-reset/private-candidate",
             "--staging-api-base-port",
             "28080",
             "--staging-p2p-base-port",
@@ -1338,10 +1338,14 @@ password = "fixture-password"
         validate_separate_directories(&[&network, &clients]).unwrap();
         for other in [
             selected.root().to_path_buf(),
-            PathBuf::from("/var/lib/taira/taira-validator-1"),
-            PathBuf::from("/private/runtime/taira-public-reset/other-candidate/clients"),
+            PathBuf::from("/data/taira-kusd/var/lib/taira/taira-validator-1"),
+            PathBuf::from(
+                "/data/taira-kusd/private/runtime/taira-public-reset/other-candidate/clients",
+            ),
             selected.root().join("network/../clients"),
-            PathBuf::from("/private/runtime/taira-public-reset/private-candidate//clients"),
+            PathBuf::from(
+                "/data/taira-kusd/private/runtime/taira-public-reset/private-candidate//clients",
+            ),
         ] {
             assert!(
                 selected.validate_path(&other, "selected input").is_err(),
@@ -1352,10 +1356,10 @@ password = "fixture-password"
         assert!(validate_separate_directories(&[&network, &network]).is_err());
         assert!(validate_separate_directories(&[&network, &network.join("clients")]).is_err());
         for root in [
-            "/private/runtime/taira-public-reset/private-candidate/nested",
-            "/private/runtime/taira-public-reset-foreign/candidate",
-            "/private/runtime/taira-public-reset//candidate",
-            "/private/runtime/taira-public-reset/candidate/",
+            "/data/taira-kusd/private/runtime/taira-public-reset/private-candidate/nested",
+            "/data/taira-kusd/private/runtime/taira-public-reset-foreign/candidate",
+            "/data/taira-kusd/private/runtime/taira-public-reset//candidate",
+            "/data/taira-kusd/private/runtime/taira-public-reset/candidate/",
         ] {
             let mut selection = staged_selection(28080, 21337);
             selection.staging_root = Some(root.into());

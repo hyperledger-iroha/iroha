@@ -381,6 +381,41 @@ behaviour too, so `CanPublishContentBundle`
   rebinding of either instruction, a kernel or profile change and an executor
   replacement proceed.
 
+### Implemented: trigger registration
+
+A trigger runs without a new transaction. A network can limit who registers one:
+if its genesis installs `trigger_registration_policy_v1`
+(`iroha_data_model::parameter::trigger_registration`), a JSON array of at most 16
+different canonical I105 account addresses, only the listed accounts may register
+triggers, add repeats or write trigger metadata.
+
+- **Absent.** Nothing changes. After genesis `SetParameter` refuses to install
+  the identifier, as it does for `sccp_test_network_operator`, so an existing
+  network never acquires the rule by accident.
+- **Present.** After genesis only a listed account may register a trigger, add
+  repeats or write trigger metadata. The submitting account counts, whichever way
+  the registration takes: an instruction, a contract call, a trigger body, a
+  multisig proposal, the C10 and current-binding registrations or the manifest of
+  a contract that an account activates. Ownership, `CanRegisterTrigger` consent
+  and `CanModifyTrigger` are still required. Removing the `__enabled` flag counts
+  as writing metadata, because a missing flag enables the trigger. Burning
+  repeats, removing other metadata, unregistering and executing stay open.
+- **Free.** Genesis, and a contract that an enacted Parliament proposal deploys
+  or activates. Only the triggers in its manifest are free: a trigger that its
+  code registers in a later call follows the list.
+- **Changing it.** Only a `CanSetParameters` holder, with a readable value. A
+  committed value that no reader understands admits nobody until the holder
+  repairs it. Executor migration cannot declare, replace or retire it.
+- **Consequences.** Taking an account off the list does not stop the triggers it
+  already has; they have to be unregistered. A multisig contract call registers a
+  one-time trigger and Torii's subscription transactions register billing
+  triggers, so the multisig or subscribing account must be listed. A listed
+  account that changes its key must be listed again under its new address.
+
+Core enforces the list in
+`crates/iroha_core/src/smartcontracts/isi/triggers/registration_policy.rs`, for
+every executor.
+
 ## Alternatives not proposed
 
 - Publish execution-policy and Nexus-policy preimages and invert them into

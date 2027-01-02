@@ -24,3 +24,24 @@ impl ScheduleTairaParliamentBootstrapV1 {
     /// boundary, and every other envelope stays an ordinary unbound rejection.
     pub const WIRE_ID: &'static str = "iroha.runtime.taira_parliament_bootstrap.schedule.v1";
 }
+
+isi! {
+    /// Schedule the same certified activation from a self-contained indexed certificate.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
+    #[norito(deny_unknown_fields)]
+    #[norito_schema(
+        name = "iroha_data_model::isi::taira_parliament_bootstrap::ScheduleCompactTairaParliamentBootstrapV1"
+    )]
+    pub struct ScheduleCompactTairaParliamentBootstrapV1 {
+        /// Canonical dense IndexedCertificateV1 frame. The signed object remains the V1 plan.
+        pub payload: Vec<u8>,
+    }
+}
+
+impl crate::seal::Instruction for ScheduleCompactTairaParliamentBootstrapV1 {}
+
+impl ScheduleCompactTairaParliamentBootstrapV1 {
+    /// Distinct identity to preserve the bytes of previously certified schedules.
+    pub const WIRE_ID: &'static str =
+        "iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1";
+}

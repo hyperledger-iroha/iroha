@@ -55,12 +55,28 @@ path = "tests/sora_parliament_lifecycle_smoke.rs"
 required-features = ["parliament-test-signers"]
 
 [[test]]
-name = "sccp_operator"
-path = "tests/sccp_operator.rs"
+name = "sccp_all_routes"
+path = "tests/sccp_all_routes/main.rs"
 
 [[test]]
 name = "sccp_lanes"
 path = "tests/sccp_lanes/main.rs"
+
+[[test]]
+name = "sccp_solana"
+path = "tests/sccp_solana.rs"
+
+[[test]]
+name = "sccp_sepolia"
+path = "tests/sccp_sepolia/main.rs"
+
+[[test]]
+name = "sccp_ton"
+path = "tests/sccp_ton.rs"
+
+[[test]]
+name = "signed_deposits"
+path = "tests/signed_deposits.rs"
 
 [[test]]
 name = "consensus_and_da"

@@ -165,8 +165,7 @@ fn held_keys_refuse_a_submission_before_its_verification() {
     ] {
         let refused = classify(&queue, &view, origin, &advance_from(&fixture, 1));
         assert!(
-            matches!(&refused, Err(Error::NexusFeeAdmissionRejected { reason, .. })
-                if reason.contains("pending limit is held")),
+            matches!(&refused, Err(Error::MaximumTransactionsPerUser)),
             "{origin:?}: {refused:?}"
         );
     }

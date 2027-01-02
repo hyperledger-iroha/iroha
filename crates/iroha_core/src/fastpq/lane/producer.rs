@@ -88,9 +88,10 @@ fn buffer_retryable(error: &ChargedBufferError) -> bool {
         ChargedBufferError::Allocator { .. } => true,
     }
 }
+// A full store is terminal for this process: its records are never removed, so no later
+// turn of the same instance can differ. The next start reads the store and tries again.
 fn storage_retryable(error: &crate::kura::Error) -> bool {
-    matches!(error, crate::kura::Error::FastpqArtifactQuota { .. })
-        || matches!(error, crate::kura::Error::IO(error, _) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::NotFound))
+    matches!(error, crate::kura::Error::IO(error, _) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::NotFound))
 }
 fn backend_retryable(error: &fastpq_prover::Error) -> bool {
     match error {
@@ -375,6 +376,8 @@ struct PendingProducer {
 pub(super) struct WorkerProducer {
     pending: Option<PendingProducer>,
     retained: Option<ChargedBuffer<Producer>>,
+    #[cfg(test)]
+    turns: Arc<std::sync::atomic::AtomicUsize>,
     poll_interval: std::time::Duration,
     admission: Option<ChargedBufferError>,
     stopped: bool,
@@ -393,6 +396,8 @@ impl WorkerProducer {
                 replay_seed,
             }),
             retained: None,
+            #[cfg(test)]
+            turns: Arc::default(),
             admission: None,
             stopped: false,
         }
@@ -400,6 +405,15 @@ impl WorkerProducer {
 
     pub(super) fn poll_interval(&self) -> std::time::Duration {
         self.poll_interval
+    }
+
+    /// Whether no later turn of this process can make progress.
+    pub(super) fn stopped(&self) -> bool {
+        self.stopped
+            || self
+                .retained
+                .as_ref()
+                .is_some_and(|retained| retained.as_slice()[0].stopped)
     }
 
     // Keep construction's by-value temporaries off the subsequent decode stack.
@@ -435,6 +449,8 @@ impl WorkerProducer {
         shutdown: &ShutdownSignal,
         external_shutdown: Option<&ShutdownSignal>,
     ) {
+        #[cfg(test)]
+        self.turns.fetch_add(1, Ordering::SeqCst);
         if self.stopped || shutdown_requested(shutdown, external_shutdown) {
             return;
         }
@@ -514,7 +530,20 @@ impl Producer {
         let result = self.step(engine, generation, shutdown, external_shutdown, deadline);
         if let Err(error) = result {
             let retryable = error.retryable();
-            warn!(height = self.height, retryable, %error, "FASTPQ producer retains unresolved exact source");
+            if matches!(
+                &error,
+                ProducerError::Durable(durable::DurableError::Storage(
+                    crate::kura::Error::FastpqArtifactQuota { .. }
+                ))
+            ) {
+                warn!(height = self.height, %error, "FASTPQ artifact store is full; the producer is idle until the next start");
+                #[cfg(feature = "telemetry")]
+                if let Some(metrics) = iroha_telemetry::metrics::global() {
+                    metrics.inc_fastpq_proof_sidecar_event("producer_store_full");
+                }
+            } else {
+                warn!(height = self.height, retryable, %error, "FASTPQ producer retains unresolved exact source");
+            }
             self.stopped = !retryable;
             self.cause = Some(error);
         } else {
@@ -968,6 +997,24 @@ mod tests {
             !ProducerError::Work(FastpqWorkRefusal::Prove(ProvingError::Prove(
                 fastpq_prover::Error::CommitmentMismatch
             )))
+            .retryable()
+        );
+        let storage = |error| ProducerError::Durable(durable::DurableError::Storage(error));
+        assert!(
+            !storage(crate::kura::Error::FastpqArtifactQuota {
+                stable_count: 1,
+                retained_bytes: 8,
+                incoming_bytes: 1,
+                maximum_records: 1,
+                maximum_bytes: 8,
+            })
+            .retryable()
+        );
+        assert!(
+            storage(crate::kura::Error::IO(
+                ErrorKind::WouldBlock.into(),
+                "original-record".into(),
+            ))
             .retryable()
         );
         assert!(!ProducerError::View(StateViewError::Changed).retryable());

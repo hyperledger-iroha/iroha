@@ -192,6 +192,7 @@ def remote_check(request: dict, operation=None, *, existing_publication=False) -
     """Retain native ownership through both bounded child processes and cleanup."""
     import fcntl
     import stat
+    import time
     import uuid
 
     receipt = {"schema": "iroha.taira.native-nginx-check.receipt.v1", "activated": False,
@@ -300,10 +301,17 @@ def remote_check(request: dict, operation=None, *, existing_publication=False) -
         lock_identity = identity(lock_info)
         need(identity(os.stat(".taira-native-nginx-check.lock", dir_fd=directory, follow_symlinks=False))
              == identity(os.fstat(lock)) == lock_identity, "check_lock_identity_changed")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("check_owner_busy") from None
+        # A child of the last owner can keep the lock for a moment. Wait briefly, never without it.
+        patience = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                need(time.monotonic() < patience, "check_owner_busy")
+                time.sleep(0.1)
+        need(identity(os.stat(".taira-native-nginx-check.lock", dir_fd=directory, follow_symlinks=False))
+             == identity(os.fstat(lock)) == lock_identity, "check_lock_identity_changed")
         bound = {name: open_bound(native[name]) for name in ("nginx", "awk", "main")}
         need(int(native["main"]["identity"]["size"]) <= 4194304, "main_size_bound")
         for name in ("nginx", "awk"):
@@ -438,7 +446,7 @@ def edge_route(deployment: dict, retry) -> list[str]:
     """Select the fixed edge sudo launcher on the same pinned OVH SSH connection."""
     require(isinstance(deployment, dict) and deployment.get("provider") == "ovh"
             and deployment.get("schema") in {"taira.runtime-deployment.v1", "taira.runtime-deployment.v2"}
-            and deployment.get("public_origin") == "https://taira.sora.org"
+            and deployment.get("public_origin") == "https://taira.sora.org:9445"
             and {"guest_ssh", "edge_ssh"} <= deployment.keys()
             and not {"backing_ssh", "backing_path"} & deployment.keys(), "approved_host_required")
     routes = deployment["guest_ssh"], deployment["edge_ssh"]

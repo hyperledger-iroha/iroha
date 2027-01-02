@@ -873,6 +873,7 @@ mod tests {
         assert!(
             restored
                 .keyed_state_rows(
+                    restored.view(),
                     &chain.committed(4),
                     &[("state.network_id".to_owned(), Vec::new())],
                     &restored.ivm_execution_budget(),

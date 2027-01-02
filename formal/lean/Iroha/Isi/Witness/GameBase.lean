@@ -96,6 +96,7 @@ def fam0 : State Unit where
   nft := ⟨fun n => if n = ⟨5, 5⟩ then some ⟨alice, 7⟩ else none, fun _ _ => false, fun _ => none,
     fun _ => none, fun _ => 0, fun _ => 0⟩
   globalScoped _ := true
+  poolReserve _ := some false
   asset := ()
 
 def w0 : World (State Unit) := ⟨ledger, authz, fam0⟩

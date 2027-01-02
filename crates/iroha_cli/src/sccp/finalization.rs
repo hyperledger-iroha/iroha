@@ -3,15 +3,45 @@
 use super::*;
 use eyre::ensure;
 
+/// A transaction for an external signer.
 #[derive(norito::derive::JsonSerialize)]
-struct UnsignedRequest {
+pub(super) struct UnsignedRequest {
     format: &'static str,
     action: &'static str,
     network: SccpNetworkV1,
     payer: String,
     unsigned_hex: String,
-    /// Hash to sign. A Solana key signs the unsigned bytes themselves.
-    signing_hash: Option<String>,
+    signing_hash: String,
+}
+
+impl UnsignedRequest {
+    /// `transaction`, which the EVM account `payer` signs and pays for.
+    pub(super) fn evm(
+        action: &'static str,
+        network: SccpNetworkV1,
+        payer: [u8; 20],
+        transaction: &iroha_sccp_wallet::pure::evm::Eip1559TransactionV1,
+    ) -> Self {
+        let unsigned = transaction.export_unsigned();
+        Self {
+            action,
+            format: "eip1559-unsigned-transaction",
+            network,
+            payer: format!("0x{}", hex::encode(payer)),
+            unsigned_hex: unsigned.hex(),
+            signing_hash: hex::encode(unsigned.signing_hash),
+        }
+    }
+}
+
+/// The EVM account that `--payer` names for an unsigned export.
+pub(super) fn evm_payer(network: SccpNetworkV1, payer: Option<&str>) -> Result<[u8; 20]> {
+    parse_recipient(
+        network,
+        payer.ok_or_else(|| eyre!("EVM unsigned export requires --payer"))?,
+    )?
+    .try_into()
+    .map_err(|_| eyre!("invalid EVM payer length"))
 }
 
 fn emit(
@@ -22,39 +52,6 @@ fn emit(
     record: &iroha::data_model::sccp::outbound::SccpOutboundMessageRecordV1,
     message_id: [u8; 32],
 ) -> Result<()> {
-    if record.network == SccpNetworkV1::SolanaMainnet {
-        ensure!(
-            args.ton_wallet.is_none(),
-            "Solana export selects the payer with --payer"
-        );
-        let payer = args
-            .payer
-            .as_deref()
-            .ok_or_else(|| eyre!("Solana unsigned export requires --payer"))?;
-        let destination = solana::commands::destination(
-            &context.sccp_config()?,
-            client,
-            original,
-            Some(record.revision),
-            &args.rpc_url,
-        )?;
-        let (action, unsigned) = solana::commands::unsigned_finalize(
-            (client, original),
-            &destination,
-            record,
-            message_id,
-            solana::parse_address(payer)?,
-            args,
-        )?;
-        return context.print_data(&UnsignedRequest {
-            action,
-            format: "solana-legacy-message",
-            network: record.network,
-            payer: payer.to_owned(),
-            unsigned_hex: hex::encode(unsigned),
-            signing_hash: None,
-        });
-    }
     let bundle = client
         .sccp()
         .message_proof(&message_id, parse_proof_height(&args.at)?)?;
@@ -144,21 +141,14 @@ fn emit(
             network: record.network,
             payer: format!("0:{}", hex::encode(wallet)),
             unsigned_hex: hex::encode(unsigned.to_boc()?),
-            signing_hash: Some(hex::encode(unsigned.hash())),
+            signing_hash: hex::encode(unsigned.hash()),
         }
     } else {
         ensure!(
             args.ton_wallet.is_none(),
             "EVM export selects the payer with --payer"
         );
-        let payer: [u8; 20] = parse_recipient(
-            record.network,
-            args.payer
-                .as_deref()
-                .ok_or_else(|| eyre!("EVM unsigned export requires --payer"))?,
-        )?
-        .try_into()
-        .map_err(|_| eyre!("invalid EVM payer length"))?;
+        let payer = evm_payer(record.network, args.payer.as_deref())?;
         let destination = evm_destination(
             &context.sccp_config()?,
             client,
@@ -207,18 +197,8 @@ fn emit(
                 )?,
             ),
         };
-        let unsigned = destination
-            .transport()
-            .unsigned(payer, call)?
-            .export_unsigned();
-        UnsignedRequest {
-            action,
-            format: "eip1559-unsigned-transaction",
-            network: record.network,
-            payer: format!("0x{}", hex::encode(payer)),
-            unsigned_hex: unsigned.hex(),
-            signing_hash: Some(hex::encode(unsigned.signing_hash)),
-        }
+        let transaction = destination.transport().unsigned(payer, call)?;
+        UnsignedRequest::evm(action, record.network, payer, &transaction)
     };
     context.print_data(&request)
 }
@@ -246,17 +226,6 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &FinalizeArgs) -> Result
         &args.flow,
         message_id,
     )?;
-    if record.network == SccpNetworkV1::SolanaMainnet {
-        return solana::commands::Session::open(
-            context,
-            (&client, &original),
-            &flow,
-            record.revision,
-            &args.rpc_url,
-            key_file,
-        )?
-        .finalize(context, &record, message_id, &args.at);
-    }
     if record.network.is_ton() {
         use iroha_sccp_wallet::flow::SccpFlowActionV1 as Action;
         let (destination, wallet) = ton_destination(
@@ -403,7 +372,7 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &FinalizeArgs) -> Result
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Next {
+enum Next {
     Checkpoint { from: u64, target: u64 },
     Control(u64),
     Finalize,
@@ -430,8 +399,7 @@ fn next(generation: u64, current: u64, applied: u64, newest: u64, paused: bool) 
     Ok(Next::Finalize)
 }
 
-/// What must happen on the destination before the next mint.
-pub(super) fn observe_next(
+fn observe_next(
     client: &BlockingClient,
     original: &origin::AuthenticatedOrigin,
     route: (SccpNetworkV1, u32),
@@ -708,17 +676,7 @@ pub(super) fn maintain(context: &mut impl RunContext, args: &CommitteeSyncArgs) 
             format!("destination-upkeep:{}:{revision}", network.profile_key()).as_bytes(),
         ),
     )?;
-    let ready = if network == SccpNetworkV1::SolanaMainnet {
-        solana::commands::Session::open(
-            context,
-            (&client, &original),
-            &flow,
-            revision,
-            &args.rpc_url,
-            &args.key_file,
-        )?
-        .ready(context, false)?
-    } else if network.is_ton() {
+    let ready = if network.is_ton() {
         let (destination, wallet) = ton_destination(
             &config,
             &client,
@@ -960,5 +918,65 @@ mod tests {
             args.extend(origin);
             Cli::try_parse_from(args).unwrap();
         }
+        // A deployment has one signer: this command's key file, or the exported transaction's.
+        let deploy = |signer: &[&str]| {
+            let mut args = vec!["sccp", "deploy", "--network", "ethereum-sepolia"];
+            args.extend(["--revision", "1", "--max-supply", "100"]);
+            args.extend(signer);
+            args.extend(origin);
+            Cli::try_parse_from(args).map(|cli| cli.command)
+        };
+        let payer = "0x1111111111111111111111111111111111111111";
+        assert!(matches!(
+            deploy(&["--emit", "--payer", payer]).unwrap(),
+            Command::Deploy(DeployArgs {
+                emit: true,
+                key_file: None,
+                ..
+            })
+        ));
+        for refused in [
+            &[][..],
+            &["--payer", payer],
+            &["--emit", "--key-file", "key"],
+            &["--emit", "--retry"],
+            &["--emit", "--rebroadcast"],
+        ] {
+            assert!(deploy(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsigned_export_names_an_evm_payer_and_the_transaction_it_signs() {
+        use iroha_sccp_wallet::pure::evm::Eip1559TransactionV1;
+        let network = SccpNetworkV1::EthereumSepolia;
+        assert!(evm_payer(network, None).is_err());
+        assert!(evm_payer(network, Some("0x11")).is_err());
+        let payer = evm_payer(network, Some(&"11".repeat(20))).unwrap();
+        assert_eq!(payer, [0x11; 20]);
+        let transaction = Eip1559TransactionV1 {
+            chain_id: 11_155_111,
+            nonce: 3,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 2,
+            gas_limit: 21_000,
+            to: Some([0x22; 20]),
+            value: 0,
+            data: vec![0x33],
+        };
+        let request = UnsignedRequest::evm("deploy", network, payer, &transaction);
+        let unsigned = transaction.export_unsigned();
+        assert_eq!(request.action, "deploy");
+        assert_eq!(request.payer, format!("0x{}", "11".repeat(20)));
+        assert_eq!(request.unsigned_hex, unsigned.hex());
+        assert_eq!(request.signing_hash, hex::encode(unsigned.signing_hash));
+        // The type-2 envelope begins with Sepolia's chain id.
+        assert!(
+            request
+                .unsigned_hex
+                .trim_start_matches("0x")
+                .starts_with("02")
+        );
+        assert!(request.unsigned_hex.contains("83aa36a7"));
     }
 }

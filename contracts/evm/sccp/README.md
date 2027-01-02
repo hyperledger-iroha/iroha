@@ -1,8 +1,8 @@
-# SCCP v1 destination contract for Ethereum and BSC
+# SCCP v1 destination contract for Ethereum, Sepolia and BSC
 
-`SccpTairaXor.sol` is the SCCP v1 destination for the two EVM profiles of
+`SccpTairaXor.sol` is the SCCP v1 destination for the three EVM profiles of
 [`specs/sccp.md`](../../../specs/sccp.md) (§5.1, §5.2, revision 5). It is the
-ERC-20/BEP-20 token **Taira XOR** (`tXOR`, 9 decimals, one token unit = one
+ERC-20/BEP-20 token **Taira XOR** (`XOR`, 9 decimals, one token unit = one
 Taira unit) with the bridge built in. It verifies Taira's Sumeragi CommitQC
 directly: one BLS12-381 min-pk aggregate signature of exactly `q = n − f`
 validators (`4 ≤ n ≤ 31`) over the commit preimage, checked through the
@@ -15,8 +15,9 @@ certified Taira block.
 |---|---|---|---|---|
 | `ethereum-mainnet` | `0x41` | 1 | 1 | `taira_eth_xor` |
 | `bsc-mainnet` | `0x42` | 56 | 2 | `taira_bsc_xor` |
+| `ethereum-sepolia` | `0x48` | 11155111 | 9 | `taira_eth_sepolia_xor` |
 
-Both profiles use the same creation code, built by solc
+Every profile uses the same creation code, built by solc
 `0.8.38+commit.1835d247`; the runtime code differs only in immutables.
 
 ## Files
@@ -34,6 +35,7 @@ Both profiles use the same creation code, built by solc
 | `test/sccp_bls.test.js` | Library suite |
 | `test/sccp_v1_fixtures.test.js` | Fixture replay suite |
 | `test/sccp_live_fourpeer.js` | Replays the authentic public four-peer export through the locked chain-1 CREATE2 destination |
+| `test/sccp_sepolia_trial.js` | Drives the released commands between four Taira validators and this contract under Sepolia's chain id (`integration_tests/tests/sccp_sepolia`) |
 | `test/sccp_taira_xor.test.js` | Behaviour and revert-path suite |
 | `test/sccp_gas.test.js`, `test/gas_baseline_v1.json` | Gas suite and its committed baseline (§5.4) |
 
@@ -51,7 +53,7 @@ constructor(bytes32 tairaNetworkId, bytes32 consensusInstance, uint8 networkTag,
 
 The constructor pins one committee generation (its root, first height and
 trust deadline) and Taira's network and consensus instance ids. A tag other
-than `0x41`/`0x42`, or a `block.chainid` that differs from the tag's identity
+than `0x41`, `0x42` or `0x48`, or a `block.chainid` that differs from the tag's identity
 word, reverts `WrongChain()`; this is checked first. Every other violated
 bound reverts `BadConfig()`: a zero `tairaNetworkId`, `consensusInstance`,
 `routeRevision`, `initialGeneration`, `initialCommitteeRoot` or
@@ -73,8 +75,15 @@ The contract is created only through `SCCP_EVM_DEPLOYER` (the keyless
 deterministic-deployment proxy, §5.2.1) with salt `0^32` and init code
 `SCCP_EVM_CREATION_CODE ‖ abi.encode(arguments)`. The address depends on both
 the creation code and the constructor arguments. The artifact lock pins
-18,830 bytes of creation code. The nine constructor words bring the init code
-to 19,118 bytes. The deployed runtime is 17,611 bytes.
+18,496 bytes of creation code. The nine constructor words bring the init code
+to 18,784 bytes. The deployed runtime is 17,244 bytes.
+
+`iroha sccp deploy --network <profile>` builds this transaction from the locked
+creation code and a certified committee pin, and signs it with `--key-file`. With
+`--emit --payer <address>` it prints the unsigned transaction, the address of the
+contract and the highest price for a wallet that signs elsewhere, and sends
+nothing. Repeated after that transaction is mined, it prints the `RegisterRoute`
+action.
 
 ## Entry points
 
@@ -94,9 +103,7 @@ Views: `committeeState`, `checkpointHeader`, `pauseState`, `mintingPaused`
 (the effective pause at `block.timestamp`), `consensusInstance`,
 `initialCommittee`, `equivocated`, `maxValidityMs`, `isConsumed`,
 `controlNonce`, `opCount`, `transferNonces`, `tairaNetworkId`, `routeRevision`,
-`maxWrappedSupply` and `contractURI` (ERC-7572 token metadata, which names the
-one Taira network that redeems the token, §4.18), plus the ERC-20 surface with
-ERC-6093 errors. `opCount`
+`maxWrappedSupply`, plus the ERC-20 surface with ERC-6093 errors. `opCount`
 counts finalizations, voids, burns and applied controls, never checkpoints or
 rotations, and saturates at `2^64 − 1` (§5.1.1). Two ABI JSON details change
 no selector and no encoding (§5.2.2): the third output of `pauseState()` is
@@ -234,7 +241,7 @@ corridor enforces both. After any change to either source, regenerate the lock
 with `python3 scripts/contract_artifact_corridor.py lock` and review the diff.
 
 Every suite runs on the locked native EDR runtime under both the Prague and
-the Osaka rules, and under chain ids 1 and 56 where a row binds a network.
+the Osaka rules, and under chain ids 1, 56 and 11155111 where a row binds a network.
 EDR runs the L1 chain type under each chain id, so the BSC profile is
 execution evidence for the contract, not a measurement of a BSC node.
 
@@ -253,9 +260,9 @@ execution evidence for the contract, not a measurement of a BSC node.
   `control_v1.json` row by row: outcome or exact error with its arguments,
   logs as raw topics and data, return value, and the full state after every
   step. Every certificate and scenario also runs through
-  `SccpDirtyMemoryHarness.sol`. It also rebuilds all 25 selectors and eight
+  `SccpDirtyMemoryHarness.sol`. It also rebuilds all 24 selectors and eight
   event topics of the Rust `evm_calldata_v1.json`, executes its 13 golden
-  calls and 16 views, compares its four logs and recorded view returns,
+  calls and 15 views, compares its four logs and recorded view returns,
   and deploys its P4 sample at the CREATE2 address derived from the locked
   creation code and all nine constructor words. The P4 sender and return
   recipient use the 50-byte Ed25519 commitments in the BSC and TON mainnet
@@ -296,35 +303,42 @@ for work on an unlocked source) and `SCCP_CORRIDOR_PYTHON_BIN`.
 The table gives whole-transaction gas for the Ethereum profile on the locked
 EDR `0.25.0` runtime. The gas suite checks each row against
 `test/gas_baseline_v1.json` with a tolerance of 0.9..1.1 ×.
-The BSC profile differs by at most 150 gas. A full-path certificate costs
-exactly 1,200 gas more under Osaka because EIP-7883 reprices the four
-`MODEXP` field reductions of hash-to-G2. All other costs agree across
+The BSC and Sepolia profiles differ by at most 191 and 306 gas. A full-path
+certificate costs exactly 1,200 gas more under Osaka because EIP-7883 reprices
+the four `MODEXP` field reductions of hash-to-G2. All other costs agree across
 hardforks. `n` is the committee size and `X` the finality header.
+
+The locked runtime ends at Osaka. The upgrade after it, active on Sepolia since
+2026-10-06 and on Ethereum mainnet from 2027-01-26, prices new state by the
+byte, so whatever writes new state costs more there than in this table. Sepolia's
+nodes estimated 27.3 million gas on 2026-12-31 for a deployment that creates as
+much code from as much init code. `iroha sccp deploy --emit` asks the endpoint
+and prints the limit and the highest price.
 
 | Operation | Prague | Osaka |
 |---|---|---|
-| `submitCheckpoints`, 1 certificate, n = 4 / 7 / 31 | 253,265 / 260,396 / 316,706 | 254,465 / 261,596 / 317,906 |
-| … with rotation, heartbeat (slot B), n = 4 / 7 / 31 | 256,928 / 264,047 / 320,357 | 258,128 / 265,247 / 321,557 |
-| … with rotation, cached heartbeat (slot B), n = 4 / 7 / 31 | 65,780 / 71,293 / 145,770 | 65,780 / 71,293 / 145,770 |
-| … with rotation, key change (root and slot B), n = 4 / 7 / 31 | 259,680 / 266,859 / 323,169 | 260,880 / 268,059 / 324,369 |
+| `submitCheckpoints`, 1 certificate, n = 4 / 7 / 31 | 253,260 / 260,391 / 316,701 | 254,460 / 261,591 / 317,901 |
+| … with rotation, heartbeat (slot B), n = 4 / 7 / 31 | 256,923 / 264,042 / 320,352 | 258,123 / 265,242 / 321,552 |
+| … with rotation, cached heartbeat (slot B), n = 4 / 7 / 31 | 65,787 / 71,288 / 145,740 | 65,787 / 71,288 / 145,740 |
+| … with rotation, key change (root and slot B), n = 4 / 7 / 31 | 259,675 / 266,854 / 323,164 | 260,875 / 268,054 / 324,364 |
 | … each extra certificate, n = 4 / 7 / 31 | 221,999 / 229,169 / 285,735 | 223,199 / 230,369 / 286,935 |
-| `submitCheckpoints`, 16 certificates, n = 4 / 7 / 31 | 3,583,256 / 3,697,934 / 4,602,731 | 3,602,456 / 3,717,134 / 4,621,931 |
-| `submitCheckpoints`, 16 rotations (key changes), n = 4 / 7 / 31 | 3,641,552 / 3,756,230 / 4,661,015 | 3,660,752 / 3,775,430 / 4,680,215 |
-| `finalizeFromCheckpoint`, 1-leaf block, existing balance, used bitmap word | 71,421 | 71,421 |
-| `finalizeFromCheckpoint`, 1-leaf block, first operation | 139,809 | 139,809 |
-| `finalizeFromCheckpoint`, 512-leaf block, 32-sibling history path | 148,888 | 148,888 |
-| `voidExpiredFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 58,395 / 118,687 | 58,395 / 118,687 |
-| `applyControlFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 51,217 / 94,410 | 51,217 / 94,410 |
-| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 288,887 / 296,017 / 352,293 | 290,087 / 297,217 / 353,493 |
-| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,213 / 363,343 / 419,667 | 357,413 / 364,543 / 420,867 |
-| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 92,599 / 98,113 / 155,020 | 92,599 / 98,113 / 155,020 |
-| `applyControl` inline, n = 4 / 7 / 31 | 267,553 / 274,695 / 331,007 | 268,753 / 275,895 / 332,207 |
-| `voidExpired` inline, n = 4 / 7 / 31 | 274,717 / 281,847 / 338,159 | 275,917 / 283,047 / 339,359 |
-| `voidFrozen`, 1 nonce | 54,479 | 54,479 |
-| `voidFrozen`, 256 nonces in one / two bitmap words | 450,227 / 472,857 | 450,227 / 472,857 |
-| `transferToTaira`, 34-byte recipient, first / later burn of the sender | 68,608 / 51,520 | 68,608 / 51,520 |
-| `transferToTaira`, 1024-byte recipient, later burn | 75,791 | 75,791 |
-| deployment through `SCCP_EVM_DEPLOYER` | 3,927,431 | 3,927,431 |
+| `submitCheckpoints`, 16 certificates, n = 4 / 7 / 31 | 3,583,251 / 3,697,929 / 4,602,726 | 3,602,451 / 3,717,129 / 4,621,926 |
+| `submitCheckpoints`, 16 rotations (key changes), n = 4 / 7 / 31 | 3,641,547 / 3,756,225 / 4,661,010 | 3,660,747 / 3,775,425 / 4,680,210 |
+| `finalizeFromCheckpoint`, 1-leaf block, existing balance, used bitmap word | 71,406 | 71,406 |
+| `finalizeFromCheckpoint`, 1-leaf block, first operation | 139,794 | 139,794 |
+| `finalizeFromCheckpoint`, 512-leaf block, 32-sibling history path | 148,849 | 148,849 |
+| `voidExpiredFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 58,380 / 118,636 | 58,380 / 118,636 |
+| `applyControlFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 51,207 / 94,376 | 51,207 / 94,376 |
+| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 288,860 / 295,990 / 352,326 | 290,060 / 297,190 / 353,526 |
+| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,198 / 363,304 / 419,652 | 357,398 / 364,504 / 420,852 |
+| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 92,572 / 98,086 / 155,140 | 92,572 / 98,086 / 155,140 |
+| `applyControl` inline, n = 4 / 7 / 31 | 267,531 / 274,673 / 330,997 | 268,731 / 275,873 / 332,197 |
+| `voidExpired` inline, n = 4 / 7 / 31 | 274,700 / 281,854 / 338,142 | 275,900 / 283,054 / 339,342 |
+| `voidFrozen`, 1 nonce | 54,474 | 54,474 |
+| `voidFrozen`, 256 nonces in one / two bitmap words | 450,222 / 472,852 | 450,222 / 472,852 |
+| `transferToTaira`, 34-byte recipient, first / later burn of the sender | 68,593 / 51,505 | 68,593 / 51,505 |
+| `transferToTaira`, 1024-byte recipient, later burn | 75,776 | 75,776 |
+| deployment through `SCCP_EVM_DEPLOYER` | 3,848,806 | 3,848,806 |
 
 "First operation" also initializes the recipient's balance, the bitmap word
 and slot C. At n = 31, the EIP-7623 calldata floor sets the gas cost of both

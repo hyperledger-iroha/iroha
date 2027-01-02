@@ -35,7 +35,8 @@ def base : State Unit where
   pinned := fun _ => some ⟨50, 13, 100⟩
   sourceHead := fun _ _ => some ⟨51, 14, 101⟩
   checkpoint := fun _ _ _ => some ⟨50, 13, 100⟩
-  exposure := fun _ => true
+  exposure := fun _ _ => true
+  transferLimit := fun _ => some 1000
   latestDeadline := fun _ => 0
   clock := 1000
   grace := 60
@@ -61,20 +62,33 @@ asset pair has a distinct fixture account in this network. -/
 def origin : EscrowContext where
   network := 100
   selection := 0
-  foundations := [some 2, some 5, some 10, some 11, some 12]
+  sccp := some 2
+  combined := some 5
+  testnets := some 10
+  testnetsCombined := some 11
+  testnetsPayments := some 12
+  testnetsPolls := some 13
+  testnetsTokens := some 14
+  testnetsMldsa := some 15
+  starts := fun chain => if chain = 1 ∨ chain = 6 then some 2 else none
   deriveAccount := fun root route asset =>
     ⟨root + (if route = "taira_eth_xor" ∧ asset = "xor" then 1
       else if route = "taira_bsc_xor" ∧ asset = "xor" then 2
       else if route = "taira_ton_xor" ∧ asset = "xor" then 4
       else if route = "taira_ton_testnet_xor" ∧ asset = "xor" then 6
       else if route = "taira_ton_testnet_kusd" ∧ asset = "kusd" then 7
+      else if route = "taira_solana_testnet_xor" ∧ asset = "xor" then 8
+      else if route = "taira_eth_sepolia_xor" ∧ asset = "xor" then 9
       else 0)⟩
 
-def genesisWorld (c : EscrowContext) : World (GState Unit) :=
-  ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true, none, none, c⟩⟩
+/-- The smallest cap of exempt transactions with which every recipe can be founded. -/
+def genesisWorld (c : EscrowContext) (cap : Nat := 9) : World (GState Unit) :=
+  ⟨emptyLedger, noAuthz,
+    ⟨base, true, some 4, fun _ => true, fun _ => cap, true, fun _ => true, none, none, [], c⟩⟩
 
 def xorRoutes : List (Nat × AccountId) := [(1, ⟨101⟩), (2, ⟨102⟩), (4, ⟨104⟩), (6, ⟨106⟩)]
-def allRoutes : List (Nat × AccountId) := xorRoutes ++ [(7, ⟨107⟩)]
+def kusdRoutes : List (Nat × AccountId) := xorRoutes ++ [(7, ⟨107⟩)]
+def allRoutes : List (Nat × AccountId) := kusdRoutes ++ [(8, ⟨108⟩), (9, ⟨109⟩)]
 
 /-- The baseline signed genesis installs exactly the four original XOR registrations. -/
 theorem initialize_succeeds :
@@ -95,32 +109,66 @@ def initializes (c : EscrowContext) (nets : List (Nat × AccountId)) : Bool :=
     nets.all fun n => (w'.fam.base.routes.get n.1).any fun r =>
       r.escrow == n.2 && r.stranded == 0 && r.revs.isEmpty
 
-/-- Exactly the release recipes containing the SCCP risk implementation (symbol 2)
-select the extended inventory. -/
+/-- Exactly the release recipes containing an SCCP risk implementation (symbol 2, or 12 beside
+Ironwood) add KUSD, and exactly those containing the Solana and Sepolia verifiers (symbols 10 and
+11, or 13 and 14) also add their routes. -/
 theorem release_inventory :
     ∀ r ∈ Iroha.Isi.Runtime.Foundation.recipes,
-      Initialize.founded { origin with selection := r.identity } = some (r.impls.contains 2) := by
+      Initialize.founded { origin with selection := r.identity } =
+        some (if (r.impls.contains 10 && r.impls.contains 11)
+            || (r.impls.contains 13 && r.impls.contains 14) then .testnets
+          else if r.impls.contains 2 || r.impls.contains 12 then .kusd else .baseline) := by
   decide
 
-/-- Every SCCP selection includes KUSD. The first match skips the later lookups. -/
+/-- Every SCCP selection includes KUSD, and those with the later testnets their routes. The first
+match skips the later lookups. -/
 theorem sccp_foundations_initialize :
-    initializes { origin with selection := 2 } allRoutes = true ∧
-    initializes { origin with selection := 5 } allRoutes = true ∧
+    initializes { origin with selection := 2 } kusdRoutes = true ∧
+    initializes { origin with selection := 5 } kusdRoutes = true ∧
     initializes { origin with selection := 10 } allRoutes = true ∧
     initializes { origin with selection := 11 } allRoutes = true ∧
     initializes { origin with selection := 12 } allRoutes = true ∧
-    initializes { origin with selection := 2, foundations := [some 2, none] } allRoutes = true := by
+    initializes { origin with selection := 13 } allRoutes = true ∧
+    initializes { origin with selection := 14 } allRoutes = true ∧
+    initializes { origin with selection := 15 } allRoutes = true ∧
+    initializes { origin with selection := 2, combined := none } kusdRoutes = true ∧
+    initializes { origin with selection := 10, testnetsCombined := none } allRoutes = true := by
   decide +kernel
+
+/-- Only the recipes with both later testnets start Ethereum mainnet and TON testnet under their
+second profile version. The selection of the smaller SCCP recipes names it as well. Recipe 15 also
+names later versions of the testnets and records none of them. -/
+theorem founding_versions :
+    let versions := fun selection =>
+      match initializeProg.run (genesisWorld { origin with selection }) with
+      | .error _ => none
+      | .ok (_, w') => some w'.fam.profiles
+    [0, 2, 5].map versions = [some [], some [], some []] ∧
+    [10, 11, 12, 13, 14, 15].map versions = List.replicate 6 (some [(1, 2), (6, 2)]) := by
+  decide +kernel
+
+/-- The cap must exceed six transactions and one more for each later chain that the recipe serves:
+seven for the smaller recipes, nine for those with both later testnets. -/
+theorem exempt_cap_bounds :
+    let founds := fun cap selection => initializeProg.succeeds (genesisWorld { origin with selection } cap)
+    [0, 2, 5, 10, 11, 12, 13, 14, 15].map (founds 6) = List.replicate 9 false ∧
+    [0, 2, 5, 10, 11, 12, 13, 14, 15].map (founds 7) =
+      List.replicate 3 true ++ List.replicate 6 false ∧
+    [0, 2, 5, 10, 11, 12, 13, 14, 15].map (founds 8) =
+      List.replicate 3 true ++ List.replicate 6 false ∧
+    [0, 2, 5, 10, 11, 12, 13, 14, 15].map (founds 9) = List.replicate 9 true := by decide +kernel
 
 /-- A missing required lookup cannot silently supply the baseline. -/
 theorem unresolved_catalog_refused :
-    initializeProg.succeeds (genesisWorld { origin with foundations := [none] }) = false ∧
-    initializeProg.succeeds
-      (genesisWorld { origin with selection := 5, foundations := [none, some 5] }) = false ∧
-    initializeProg.succeeds
-      (genesisWorld { origin with foundations := [some 2, some 5, some 10, none] }) = false ∧
-    initializeProg.succeeds
-      (genesisWorld { origin with foundations := [some 2, some 5, some 10, some 11, none] }) = false := by
+    initializeProg.succeeds (genesisWorld { origin with sccp := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with selection := 5, sccp := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with combined := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with testnets := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with testnetsCombined := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with testnetsPayments := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with testnetsPolls := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with testnetsTokens := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with testnetsMldsa := none }) = false := by
   decide +kernel
 
 /-- Both staking recipes and AXT receipts use the baseline inventory. Partial, reordered
@@ -137,6 +185,9 @@ theorem exact_inventory :
     initializes origin [(1, ⟨101⟩)] = false ∧
     initializes origin xorRoutes.reverse = false ∧
     initializes { origin with selection := 2 } xorRoutes = false ∧
+    initializes { origin with selection := 2 } allRoutes = false ∧
+    initializes { origin with selection := 10 } kusdRoutes = false ∧
+    initializes { origin with selection := 10 } (kusdRoutes ++ [(8, ⟨108⟩)]) = false ∧
     initializes { origin with network := 200 } xorRoutes = false := by decide +kernel
 
 /-- Even the selected inventory cannot overwrite a registered route or account. -/
@@ -146,16 +197,15 @@ theorem occupied_registration_refused :
     initializeProg.succeeds { w with fam.base.routes := [(6, ⟨⟨106⟩, 0, []⟩)] } = false := by
   decide +kernel
 
-/-- An occupied KUSD escrow conflicts with every SCCP foundation but leaves the four
-original registrations alone. -/
+/-- An occupied KUSD escrow conflicts with every SCCP foundation, and an occupied Solana or Sepolia
+escrow only with the three that have their routes. None touches the four original registrations. -/
 theorem signed_inventory :
-    let occupied := fun selection => { genesisWorld { origin with selection } with
-      ledger := { emptyLedger with account := fun a => a == ⟨107⟩ } }
-    initializeProg.succeeds (occupied 0) = true ∧
-    initializeProg.succeeds (occupied 2) = false ∧
-    initializeProg.succeeds (occupied 5) = false ∧
-    initializeProg.succeeds (occupied 10) = false ∧
-    initializeProg.succeeds (occupied 11) = false := by decide +kernel
+    let founds := fun selection escrow => initializeProg.succeeds
+      { genesisWorld { origin with selection } with
+        ledger := { emptyLedger with account := fun a => a == escrow } }
+    [0, 2, 5, 10, 11, 12].map (founds · ⟨107⟩) = [true, false, false, false, false, false] ∧
+    [0, 2, 5, 10, 11, 12].map (founds · ⟨108⟩) = [true, true, true, false, false, false] ∧
+    [0, 2, 5, 10, 11, 12].map (founds · ⟨109⟩) = [true, true, true, false, false, false] := by decide +kernel
 
 /-- Revision 0 is quarantined. Local time has passed the earliest closure at 2000,
 but the rate is still open and proof 6 is exactly at the finalized source cut. -/

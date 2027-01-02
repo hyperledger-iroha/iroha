@@ -4,7 +4,7 @@ Taira runs the four validators and nginx on one OVH Linux x86_64 machine.
 Both [SSH routes](../../docs/source/taira_retry.md#ovh-ssh-routes) use the same
 host key and login. Non-interactive sudo selects a distinct effective owner
 for each role. The root dispatcher advances only
-`/usr/local/libexec/iroha-taira-public-reset-v1` and the four validator
+`/usr/local/libexec/iroha-taira-kusd-public-reset-v1` and the four validator
 `guard.json` files. The signed host pair separately admits the unprivileged
 edge dispatcher, its capture key and its prepared guard.
 

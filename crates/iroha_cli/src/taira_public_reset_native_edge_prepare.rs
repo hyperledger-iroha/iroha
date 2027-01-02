@@ -17,7 +17,7 @@ use host_pair::{NativeFileIdentityV1, NativeObservedFileV1};
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 use iroha_crypto::KeyPair;
 #[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
-use iroha_fs::OwnerDirectory;
+use iroha_fs::{OwnerDirectory, ReaderDirectory};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 const REQUEST_SCHEMA: &str = "iroha.taira.public-reset.native-edge-prepare-request.v1";
@@ -84,7 +84,7 @@ type OwnerObservationV1 = native_edge_protocol::NativeOwnerObservationV1;
 
 #[cfg(any(all(test, unix), all(target_os = "linux", target_arch = "x86_64")))]
 struct RetainedInput {
-    parent: OwnerDirectory,
+    parent: ReaderDirectory,
     pin: PinnedInput,
     identity: NativeFileIdentityV1,
 }
@@ -100,7 +100,8 @@ impl RetainedInput {
     fn metadata(expected: &NativeObservedFileV1, owner: u32) -> Result<Self> {
         expected.validate_metadata(owner)?;
         let path = Path::new(&expected.path);
-        let parent = OwnerDirectory::open(
+        // Inputs are only read. The system's nginx lies in a folder of root, not of the edge account.
+        let parent = ReaderDirectory::open(
             path.parent()
                 .ok_or_else(|| eyre!("native input has no parent"))?,
         )?;
@@ -1290,6 +1291,26 @@ mod tests {
         assert!(RetainedInput::public(&wrong, uid, 128).is_err());
         fs::write(&path, b"changed").unwrap();
         assert!(retained.revalidate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_input_may_lie_in_a_folder_of_root() {
+        let path = Path::new(if cfg!(target_vendor = "apple") {
+            "/private/etc/passwd"
+        } else {
+            "/etc/passwd"
+        });
+        assert_eq!(path.parent().unwrap().metadata().unwrap().uid(), 0);
+        let reference = NativeObservedFileV1 {
+            path: path.to_str().unwrap().into(),
+            identity: native_identity(&path.metadata().unwrap()).unwrap(),
+        };
+        let uid = rustix::process::geteuid().as_raw();
+        RetainedInput::metadata(&reference, uid)
+            .unwrap()
+            .revalidate()
+            .unwrap();
     }
 
     #[cfg(unix)]

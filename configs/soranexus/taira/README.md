@@ -57,15 +57,17 @@ observation and transfer records. It verifies all nine executables and checks
 replay on private ledger copies before stopping validators. Repeating an
 installed release verifies it. Compatible releases retain the existing chain.
 
-Every run includes [paid public Nexus verification](../../../docs/source/taira_release.md#public-nexus-verification).
-Fresh faucet-funded accounts exercise every signing algorithm, create, mint and
+No run includes [paid public Nexus verification](../../../docs/source/taira_release.md#public-nexus-verification).
+The controller only proves the four running validators and their programs against
+the release. The separate `iroha taira verify-public --network-id NETWORK_ID` uses
+fresh faucet-funded accounts to exercise every signing algorithm, create, mint and
 transfer a token, register it with SCCP, deploy a contract and check its state.
 Use `iroha taira doctor` for read-only diagnostics.
 
 The controller generates a signed `full_inrou` genesis only for four verified
 vacant seats. A new genesis for an occupied network requires separate
-authorization and proof of full State preservation. The command installs
-one only for [the network the owner approved](../../../docs/source/taira_release.md#replace-the-one-approved-network).
+authorization and proof of full State preservation. This command replaces no
+network.
 
 Use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
 with the same `--expected-signer` used for preparation. It stops before
@@ -224,18 +226,23 @@ plus normalized rootfs total 1,651,772,096 bytes, within the 1600 MiB immutable 
 ceiling; staging still checks the actual prepared bytes. Official HTTPS checksum consistency and the
 independently reviewed repository archive digest remain mandatory. A failed preparation removes the stale
 `env.sh` success entry point and does not publish the failed normalized copy.
-The shipped profile gives each validator 4 GiB of Nexus disk space, including
-1 GiB for Kura, 512 MiB for
-snapshots and 2.5 GiB for SoraFS, plus an explicit 256 MiB encoded WSV memory
-budget. SoraFS retains both the 1600 MiB guest ceiling and the 512 MiB compressed
+The shipped profile gives each validator 20 GiB of Nexus disk space, including
+17 GiB for Kura, 512 MiB for snapshots and 2.5 GiB for SoraFS, plus an explicit
+256 MiB encoded WSV memory budget. Kura keeps 13.5 GiB for blocks, their indexes
+and sidecars beside at most 3.5 GiB of FASTPQ artifacts. Nothing removes a block:
+when the Kura share is full, every validator refuses the next block at the same
+height. Watch `storage_budget_bytes_used{component="kura"}` against
+`storage_budget_bytes_limit`, act at 60 and 80 percent, and raise the profile in a
+new release before it is full. The budget is a limit and reserves no space, so the
+filesystem needs its own alarm. SoraFS retains both the 1600 MiB guest ceiling and the 512 MiB compressed
 bundle ceiling, leaving 448 MiB for discovery, manifests and storage metadata.
 The shared policy requires at least 64 MiB of that headroom. The startup probe
 derives matching QEMU and cgroup geometry from the selected host CPU/RAM ceiling,
 including VMM overhead.
 
-For retained non-provider validators the 8 GiB profile adds 4 GiB of
-Kura space per seat to the shipped budget. Add 16 GiB to the aggregate
-runtime allowance below for four such seats, then account for staged
+Seats of an older network keep their exact 4, 5 or 8 GiB profile. The 8 GiB
+profile holds 5 GiB of Kura space, 1.5 GiB of it for blocks. Subtract 48 GiB from
+the aggregate runtime allowance below for four such seats, then account for staged
 artifacts, rehearsal copies and rollback space on their actual devices.
 
 The signed validator units must bound each validator process to 1000 millicores
@@ -244,15 +251,15 @@ and 2 GiB RAM separately from its Inrou worker. Four validators and workers plus
 Linux guest leaves 3 GiB additional guest headroom. These are allocation bounds,
 not performance qualification or a physical RAM reservation. Full disk budgeting
 must include all four root volumes, all four immutable image copies, app-data
-and Nexus caps (28.5 GiB combined at the admitted guest-image ceiling), guest OS,
+and Nexus caps (92.5 GiB combined at the admitted guest-image ceiling), guest OS,
 signed release/upload artifacts, preparation copies, staging and filesystem
 overhead. The 16 MiB temporary filesystem per replica is RAM-backed. Size the
 physically backed guest disk from the exact admitted canary, all retained copies
-and full runtime/Nexus growth allowances. A 64 GiB disk provides headroom; a
+and full runtime/Nexus growth allowances. A 128 GiB disk provides headroom; a
 smaller disk requires measured free bytes and artifact sizes demonstrating that
 all owners fit with an explicit operating reserve before native preparation.
 The retained original assets plus workspace, local-stage and host-stage guest
-copies are additional to the 28.5 GiB runtime allowance.
+copies are additional to the 92.5 GiB runtime allowance.
 Expand and qualify the actual guest only through the reviewed deployment
 procedure; never use compressed size or sparse current usage as the permitted
 full growth budget.
@@ -585,7 +592,7 @@ outside repositories and is never overwritten:
 
 ```bash
 "$TAIRA_RESET_CLI" taira public-reset operator-keygen \
-  --private-key-file /private/runtime/taira-public-reset/validator-operator.key
+  --private-key-file /data/taira-kusd/private/runtime/taira-public-reset/validator-operator.key
 ```
 
 Native context derivation obtains the operator public key from this actual
@@ -605,21 +612,23 @@ before anything consumes it ([SORA Parliament seating](#sora-parliament-seating)
 citizens cannot seat every Parliament body.
 
 Prepare the complete public bundle and nonce-bound beacon inputs natively before
-assembly. Paths are illustrative; use the approved release's actual generated
-network and canary public key, with fresh outputs in an owner-only runtime
-directory. The first command needs no topology or generated plan. Construct the
-closed topology intent using the exact resulting `canary-onboarding-request.json`
-and the independently selected topology before the second command:
+assembly. Use the approved release's actual generated network and canary public
+key, with fresh outputs in the owner-only runtime directory of this network. The
+same host runs two older networks. Never use their folders, which have the same
+names without `/data/taira-kusd`. The first command needs no topology or
+generated plan. Construct the closed topology intent using the exact resulting
+`canary-onboarding-request.json` and the independently selected topology before
+the second command:
 
 ```bash
 "$TAIRA_RESET_CLI" taira public-reset prepare-public-inputs \
-  --localnet-dir /private/runtime/taira-public-reset/network \
-  --canary-public-key /private/runtime/taira-public-reset/canary/public.key \
-  --output-dir /private/runtime/taira-public-reset/public-inputs
+  --localnet-dir /data/taira-kusd/private/runtime/taira-public-reset/network \
+  --canary-public-key /data/taira-kusd/private/runtime/taira-public-reset/canary/public.key \
+  --output-dir /data/taira-kusd/private/runtime/taira-public-reset/public-inputs
 "$TAIRA_RESET_CLI" taira public-reset prepare-beacon-inputs \
-  --intent /private/runtime/taira-public-reset/topology-intent.json \
-  --public-inputs /private/runtime/taira-public-reset/public-inputs \
-  --output /private/runtime/taira-public-reset/beacon-inputs.json
+  --intent /data/taira-kusd/private/runtime/taira-public-reset/topology-intent.json \
+  --public-inputs /data/taira-kusd/private/runtime/taira-public-reset/public-inputs \
+  --output /data/taira-kusd/private/runtime/taira-public-reset/beacon-inputs.json
 ```
 
 The six-file public bundle contains `genesis.json`, `genesis.signed.nrt`,
@@ -643,41 +652,41 @@ This example uses `full_inrou`; omit `--inrou-stage-dir` for `core_testnet`.
 
 ```bash
 reset_context_inputs=(
-  --public-inputs /private/runtime/taira-public-reset/public-inputs
-  --runtime-client-config /private/runtime/taira-public-reset/client.toml
-  --validator-client-config /private/runtime/taira-public-reset/client1.toml
-    /private/runtime/taira-public-reset/client2.toml
-    /private/runtime/taira-public-reset/client3.toml
-    /private/runtime/taira-public-reset/client4.toml
-  --validator-operator-key /private/runtime/taira-public-reset/validator-operator.key
-  --onboarding-token /private/runtime/taira-public-reset/onboarding-token
-  --inrou-stage-dir /private/runtime/taira-public-reset/inrou-stage
-  --validator-unit /private/runtime/taira-public-reset/initial-units/iroha3d-taira-validator-1.service
-    /private/runtime/taira-public-reset/initial-units/iroha3d-taira-validator-2.service
-    /private/runtime/taira-public-reset/initial-units/iroha3d-taira-validator-3.service
-    /private/runtime/taira-public-reset/initial-units/iroha3d-taira-validator-4.service
-  --native-edge-capability /private/runtime/taira-public-reset/native-edge-capability.json
-  --known-hosts /private/runtime/taira-public-reset/known_hosts
+  --public-inputs /data/taira-kusd/private/runtime/taira-public-reset/public-inputs
+  --runtime-client-config /data/taira-kusd/private/runtime/taira-public-reset/client.toml
+  --validator-client-config /data/taira-kusd/private/runtime/taira-public-reset/client1.toml
+    /data/taira-kusd/private/runtime/taira-public-reset/client2.toml
+    /data/taira-kusd/private/runtime/taira-public-reset/client3.toml
+    /data/taira-kusd/private/runtime/taira-public-reset/client4.toml
+  --validator-operator-key /data/taira-kusd/private/runtime/taira-public-reset/validator-operator.key
+  --onboarding-token /data/taira-kusd/private/runtime/taira-public-reset/onboarding-token
+  --inrou-stage-dir /data/taira-kusd/private/runtime/taira-public-reset/inrou-stage
+  --validator-unit /data/taira-kusd/private/runtime/taira-public-reset/initial-units/taira-kusd-validator-1.service
+    /data/taira-kusd/private/runtime/taira-public-reset/initial-units/taira-kusd-validator-2.service
+    /data/taira-kusd/private/runtime/taira-public-reset/initial-units/taira-kusd-validator-3.service
+    /data/taira-kusd/private/runtime/taira-public-reset/initial-units/taira-kusd-validator-4.service
+  --native-edge-capability /data/taira-kusd/private/runtime/taira-public-reset/authority/native-edge-capability.json
+  --known-hosts /data/taira-kusd/private/runtime/taira-public-reset/authority/known_hosts
 )
 reset_local_inputs=(
   "${reset_context_inputs[@]}"
-  --beacon-inputs /private/runtime/taira-public-reset/beacon-inputs.json
-  --beacon-validator-unit /private/runtime/taira-public-reset/beacon-units/iroha3d-taira-validator-1.service
-    /private/runtime/taira-public-reset/beacon-units/iroha3d-taira-validator-2.service
-    /private/runtime/taira-public-reset/beacon-units/iroha3d-taira-validator-3.service
-    /private/runtime/taira-public-reset/beacon-units/iroha3d-taira-validator-4.service
+  --beacon-inputs /data/taira-kusd/private/runtime/taira-public-reset/beacon-inputs.json
+  --beacon-validator-unit /data/taira-kusd/private/runtime/taira-public-reset/beacon-units/taira-kusd-validator-1.service
+    /data/taira-kusd/private/runtime/taira-public-reset/beacon-units/taira-kusd-validator-2.service
+    /data/taira-kusd/private/runtime/taira-public-reset/beacon-units/taira-kusd-validator-3.service
+    /data/taira-kusd/private/runtime/taira-public-reset/beacon-units/taira-kusd-validator-4.service
 )
 "$TAIRA_RESET_CLI" taira public-reset assemble \
-  --intent /private/runtime/taira-public-reset/topology-intent.json \
+  --intent /data/taira-kusd/private/runtime/taira-public-reset/topology-intent.json \
   "${reset_local_inputs[@]}" \
-  --output /private/runtime/taira-public-reset/inventory.json
+  --output /data/taira-kusd/private/runtime/taira-public-reset/inventory.json
 "$TAIRA_RESET_CLI" taira public-reset authorize \
-  --inventory /private/runtime/taira-public-reset/inventory.json \
+  --inventory /data/taira-kusd/private/runtime/taira-public-reset/inventory.json \
   "${reset_local_inputs[@]}" \
-  --trusted-public-key /private/runtime/taira-public-reset/trusted-public-key.json \
+  --trusted-public-key /data/taira-kusd/private/runtime/taira-public-reset/authority/trusted-public-key.json \
   --signing-key-fd 3 \
-  --output /private/runtime/taira-public-reset/authorization.json \
-  3< /private/runtime/taira-public-reset/owner-signing-key
+  --output /data/taira-kusd/private/runtime/taira-public-reset/authorization.json \
+  3< /data/taira-kusd/private/runtime/taira-public-reset/authority/owner-signing-key
 ```
 
 Assembly independently rederives the context and validates the generated beacon
@@ -725,11 +734,11 @@ same signed revision. Check the approved paths before contacting the hosts.
 ```bash
 : "${TAIRA_RESET_CLI:?Set this to the verified Linux iroha path}"
 "$TAIRA_RESET_CLI" taira public-reset preflight \
-  --inventory /private/runtime/taira-public-reset/inventory.json \
-  --authorization /private/runtime/taira-public-reset/authorization.json \
-  --trusted-public-key /private/runtime/taira-public-reset/trusted-public-key.json \
-  --ssh-identity /private/runtime/taira-public-reset/id_ed25519 \
-  --known-hosts /private/runtime/taira-public-reset/known_hosts
+  --inventory /data/taira-kusd/private/runtime/taira-public-reset/inventory.json \
+  --authorization /data/taira-kusd/private/runtime/taira-public-reset/authorization.json \
+  --trusted-public-key /data/taira-kusd/private/runtime/taira-public-reset/authority/trusted-public-key.json \
+  --ssh-identity /data/taira-kusd/private/runtime/taira-public-reset/authority/id_ed25519 \
+  --known-hosts /data/taira-kusd/private/runtime/taira-public-reset/authority/known_hosts
 ```
 
 `iroha taira public-reset preflight` admits the signed local inputs and then
@@ -867,7 +876,7 @@ validator config before genesis is signed.
 | Setting | Value |
 |---|---|
 | genesis citizens `C` | 16 |
-| `citizenship_bond_amount` | 1 000 000 XOR (40 faucet claims) |
+| `citizenship_bond_amount` | 1 000 000 XOR (400 faucet claims) |
 | `rules_committee_size`, `agenda_council_size`, `interest_panel_size`, `review_panel_size`, `coordination_council_size`, `mpc_committee_size`, `fma_committee_size`, `oversight_committee_size` | 5 each |
 | `policy_jury_size` / `confirmation_jury_size` | 9 / 7 |
 | `parliament_alternate_size` | 3 |
@@ -885,7 +894,7 @@ Jury of at most 20 seats never needs a Confirmation Jury, and the fixed windows
 of one round sum to about 1 104 blocks (about 74 minutes at 4 s per block)
 before deliberation.
 
-Adaptive faucet difficulty: the faucet pays 25 000 XOR at a 4-bit scrypt proof
+Adaptive faucet difficulty: the faucet pays 2 500 XOR at a 4-bit scrypt proof
 of work (`log_n = 13, r = 8`, about 8 MiB and tens of milliseconds per
 evaluation on a desktop core). Torii counts the claims committed in the 64
 blocks that end at the claimant's chosen anchor, plus queued claims, and every
@@ -897,11 +906,12 @@ accepts anchors at most 6 blocks old (`pow_max_anchor_age_blocks = 6`, far
 below the 64-block lookback):
 
 - an occasional claim costs 2^4 = 16 evaluations, under a second on a desktop;
-- the cheapest burst of the 40 claims of one citizenship bond, one claim per
+- the cheapest burst of 40 claims, the least a citizenship bond may take, one claim per
   block with every claim pinned to the oldest accepted anchor, counts every
   claim more than 6 blocks old and costs 81 984 evaluations (8 claims at the
   base, then one extra bit per 2 counted claims up to the cap), roughly half an
-  hour to an hour of one desktop core instead of 640 evaluations;
+  hour to an hour of one desktop core instead of 640 evaluations. The bond takes
+  400 claims of 2 500 XOR, 1 556 544 evaluations in the same way;
 - the cap bounds an honest claim at 2^12 = 4 096 evaluations, a few minutes on a
   desktop core and longer on a phone. Iroha produces no empty blocks, so on an
   idle Taira the lookback can hold only faucet claims; a higher cap (for example
@@ -979,14 +989,15 @@ propose` immediately (§4.14.8 of `specs/sccp.md`). The operator is fixed for
 the life of the network and visible in the `custom` map at `/v1/parameters`.
 Production genesis omits this parameter.
 
-The seating command selects `runtime_taira_public_foundation_v1` with or without
-an operator. The [signed recipe](../../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations)
-includes SCCP accounting, the TON and Solana verifiers, citizen referenda and
+The options of the seating command select the [signed recipe](../../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations).
+`--sccp-testnets --private-payments --application-polls=ml-dsa-65 --sccp-token-registration`
+selects the recipe of a new public Taira: SCCP accounting with all its testnet
+verifiers, private payments, signed vault deposits, polls for ML-DSA-65 accounts and
 [permissionless SCCP token registration](../../../specs/sccp.md#231-permissionless-token-registration).
-It creates fresh ballot escrow and slash receiver accounts, discards both keys
-and sets voting policy on each validator. Fresh public input preparation checks
-the signed recipe, public Nexus signature policy, enabled SCCP initializer and
-voting custody. Existing roots need governed changes for missing additions.
+`--citizen-referenda` instead selects public referenda. It creates fresh ballot
+escrow and slash receiver accounts, discards both keys and sets the voting policy
+on each validator. Fresh public input preparation then checks the voting custody.
+Existing roots need governed changes for missing additions.
 
 A test network that must run encrypted FHE jobs can add
 `--fhe-governor-public-key`: genesis then grants that account
@@ -1116,8 +1127,8 @@ drawn or seated citizens can act.
 
 ### Residual Sybil risk
 
-Citizenship is only as scarce as test XOR. The bond of 40 faucet claims and the
-adaptive faucet raise the cost of a burst-farmed citizen to about 82 000 scrypt
+Citizenship is only as scarce as test XOR. The bond of 400 faucet claims and
+the adaptive faucet raise the cost of a burst-farmed citizen to about 1.6 million scrypt
 evaluations, but a patient claimant who waits for the lookback to move past
 earlier claims (or fills it with cheap transactions of its own) pays the base
 difficulty, any holder of test XOR can transfer it, and
@@ -1188,6 +1199,18 @@ A generated deployment gives it to the account of `client.toml`, which also
 funds the faucet; the template gives it to the account that holds the genesis
 XOR and Digital Shekel. SCCP carries it to TON testnet on the `ton-testnet-kusd`
 route (`specs/sccp.md` §2.3), whose Taira escrow accepts exactly this definition.
+
+SCCP carries XOR to Solana testnet on the `solana-testnet` route
+(`specs/sccp_solana.md`) and to the Ethereum testnet Sepolia on the
+`ethereum-sepolia` route (`specs/sccp.md` §2.3). Their escrows and their light
+clients exist only on a network that was founded with them: pass
+`--sccp-testnets` next to `--sccp-operator-public-key` to
+`iroha taira seat-parliament`. Add `--private-payments` to found the network with
+private payments (`specs/ironwood_runtime_transition.md`), account signing keys and
+signed vault deposits as well (`specs/account_signing_keys.md`). No later change adds
+private payments to a network that has the SCCP accounting. Such a network starts
+without a pool: a holder of `CanEnactGovernance` creates one per asset with steps 5 to 7
+of `specs/ironwood_activation_runbook.md`.
 
 The offline `taira inrou-stage` command assigns the canary an immutable
 `artifact-<digest>` service version derived from the complete canonical bundle
@@ -1265,25 +1288,38 @@ Inrou V1 requires its own preseeded store and disallows running the embedded
 provider on the same validator. On these validators, storage-backed endpoints
 such as `/v1/sorafs/capacity/state` return HTTP 404 with `feature_disabled`.
 
-To serve content alongside Inrou, provision separate provider nodes with
+To serve content alongside Inrou, provision separate provider nodes. Genesis
+of the network in `/data/taira-kusd` already contains what only the chain can
+give ([`taira_deploy_genesis.py`](../../../scripts/taira_deploy_genesis.py)):
 
-- provider admission in finalized chain state, either the genesis
-  `InitializeSorafsProviderAdmissionV1` instruction or Parliament
-  `ConfigureCouncil` and `Admit` effects. Public Taira 2536 also has a
-  [deployment-specific one-use bootstrap decision](../../../specs/sorafs/taira_repair_v1.md).
-  Activation needs the matching release, qualification and all four scheduled signatures.
-- holders for the SoraFS reserve-policy, provider-credit and
-  replication-completion permissions and for the gateway-compliance operator
-  role, none of which the current Taira genesis grants;
+- provider admission. `InitializeSorafsProviderAdmissionV1` names the council and
+  the three providers of [`sorafs_founding.json`](sorafs_founding.json). Any
+  other provider needs the Parliament effect `Admit`.
+- the SoraFS permissions, among them reserve policy, provider credit and
+  replication completion, each in its own scope. Those of a single provider cover
+  the three providers and sixteen identities reserved for later.
+- the gateway-compliance operator role. The bridge operator receives the
+  permissions and the role, and passes the permissions on to the accounts that
+  do the work.
+
+Block 1 does not contain, and the installer does not set up,
+
+- the provider nodes with their storage services. The four validators store no
+  SoraFS content;
 - DNS and a TLS certificate for the CID host suffix. Use a dedicated
   registrable domain on the Public Suffix List rather than a `sora.org`
   subdomain, so hosted content cannot set cookies for other `sora.org` sites.
 
+The older public network 2536 has its own
+[one-use bootstrap decision](../../../specs/sorafs/taira_repair_v1.md). It needs the
+matching release, qualification and all four scheduled signatures, and says
+nothing about this network.
+
 For nginx edge configurations with literal CID origins, set
 `map_hash_bucket_size 128` in the HTTP scope before the first map, unless the
 existing setting already accommodates the longest origin. Validate the assembled
-configuration with `nginx -t` and check exact origin matching. Keep 4978 provider
-names and storage separate from 2536.
+configuration with `nginx -t` and check exact origin matching. Keep the provider
+names and the storage of each network apart, also of the older 4978 and 2536.
 
 Publishing needs no granted permission. Any account that pays the pin and
 transaction fees can register a manifest and receives compact finality

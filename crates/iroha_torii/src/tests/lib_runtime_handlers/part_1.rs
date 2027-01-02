@@ -2818,6 +2818,10 @@ fn mk_app_state_for_tests_with_native_scope(
         transaction_ingress_compute_inflight: Arc::new(tokio::sync::Semaphore::new(
             defaults::torii::TRANSACTION_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS.get(),
         )),
+        #[cfg(feature = "app_api")]
+        application_poll_read_inflight: Arc::new(tokio::sync::Semaphore::new(16)),
+        #[cfg(feature = "app_api")]
+        application_poll_page_inflight: Arc::new(tokio::sync::Semaphore::new(4)),
         anonymous_ballot_ingress_inflight: Arc::new(tokio::sync::Semaphore::new(
             defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS.get(),
         )),
@@ -2825,6 +2829,8 @@ fn mk_app_state_for_tests_with_native_scope(
             Some(defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC.get()),
             Some(defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST.get()),
         ),
+        #[cfg(feature = "app_api")]
+        ballot_ingress_shares: super::BallotIngressShares::new(Default::default()),
         anonymous_ballot_max_body_bytes: defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_BODY_BYTES
             .get(),
         #[cfg(feature = "app_api")]
@@ -3078,7 +3084,6 @@ fn mk_app_state_for_tests_with_native_scope(
         vpn_receipts: Arc::new(DashMap::new()),
         vpn_state_lock: Arc::new(std::sync::Mutex::new(vpn::VpnRuntimeState::default())),
         soracloud_runtime: None,
-        solana_attestor: None,
         #[cfg(feature = "connect")]
         torii_proxy_pending: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         #[cfg(feature = "connect")]

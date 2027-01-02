@@ -17,7 +17,6 @@ use iroha_sccp::api::{
     SccpMessageStatusV1, SccpOutboundPageV1, SccpRecentMessagesV1, SccpRotationV1,
     SccpTokenRegistrationV1,
 };
-use iroha_sccp::solana::request::{SolanaAttestationRequestV1, SolanaAttestedV1};
 
 /// Blocking SCCP reads backed by the asynchronous SCCP capability.
 ///
@@ -313,18 +312,6 @@ impl Sccp<'_> {
     ) -> Result<SccpMessageProofBundleV1> {
         self.runtime
             .block_on(self.inner.message_proof(message_id, at))?
-    }
-
-    /// Ask the peer to collect the committee's signatures over a finalized Solana record or clock.
-    ///
-    /// # Errors
-    /// Returns the asynchronous operation error or a typed runtime rejection.
-    pub fn solana_attestation(
-        &self,
-        request: &SolanaAttestationRequestV1,
-    ) -> Result<SolanaAttestedV1> {
-        self.runtime
-            .block_on(self.inner.solana_attestation(request))?
     }
 
     /// Read the proof bundle of one destination control.

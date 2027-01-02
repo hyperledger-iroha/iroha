@@ -13,7 +13,8 @@ use super::*;
 use crate::runtime::catalog::{
     additions::{
         ACCOUNT_SIGNING_KEYS, APPLICATION_POLLS, Addition, CITIZEN_REFERENDA_KEYLESS,
-        PARLIAMENT_ANONYMOUS, RESTRICTED_DATASPACE_READ, SORAFS_REPAIR,
+        MLDSA_APPLICATION_POLLS, MLDSA_THRESHOLD_POLLS, PARLIAMENT_ANONYMOUS,
+        RESTRICTED_DATASPACE_READ, SORAFS_REPAIR,
     },
     parliament_runtime_enactment::{TIMED_OVN_ADMISSION_WIRE_IDS, require_production_support},
 };
@@ -53,7 +54,9 @@ fn check_closures(selection: &RootSelectionV1, height: u64) -> Result<(), Catalo
 pub(super) struct Additions {
     reads: bool,
     referenda: bool,
-    polls: bool,
+    // Rebuild the same owner in the successor services profile. A boolean would
+    // lose the distinction between the two policies on the same metadata wire.
+    polls: Option<Addition>,
 }
 
 impl Additions {
@@ -62,7 +65,7 @@ impl Additions {
             .then_some(RESTRICTED_DATASPACE_READ)
             .into_iter()
             .chain(self.referenda.then_some(CITIZEN_REFERENDA_KEYLESS))
-            .chain(self.polls.then_some(APPLICATION_POLLS))
+            .chain(self.polls)
     }
 }
 
@@ -149,7 +152,7 @@ pub(super) fn additions(
         return Ok(Some(Additions {
             reads: false,
             referenda: false,
-            polls: false,
+            polls: None,
         }));
     }
     let owns = |wire: &str, module: &str| {
@@ -159,7 +162,13 @@ pub(super) fn additions(
     };
     let additions = Additions {
         reads: owns("iroha.grant", RESTRICTED_DATASPACE_READ.module),
-        polls: owns(APPLICATION_POLLS.rebinds[0], APPLICATION_POLLS.module),
+        polls: [
+            APPLICATION_POLLS,
+            MLDSA_APPLICATION_POLLS,
+            MLDSA_THRESHOLD_POLLS,
+        ]
+        .into_iter()
+        .find(|addition| owns(addition.rebinds[0], addition.module)),
         referenda: owns(
             "iroha.governance.citizen_referendum.create.v1",
             CITIZEN_REFERENDA_KEYLESS.module,
@@ -173,7 +182,7 @@ pub(super) fn additions(
     {
         return Ok(None);
     }
-    if (!additions.reads && !additions.referenda && !additions.polls)
+    if (!additions.reads && !additions.referenda && additions.polls.is_none())
         || !owns(
             "iroha.account.signing_key.set.v1",
             ACCOUNT_SIGNING_KEYS.module,
@@ -206,7 +215,7 @@ pub(super) fn additions(
                 .reads
                 .then_some((RESTRICTED_DATASPACE_READ, height))
                 .into_iter()
-                .chain(additions.polls.then_some((APPLICATION_POLLS, height))),
+                .chain(additions.polls.map(|poll| (poll, height))),
         )?
     } else {
         compose(

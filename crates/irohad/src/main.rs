@@ -3445,6 +3445,15 @@ impl Iroha {
             }
         }
         let state: Arc<State> = state;
+        // The first private payment would otherwise build this key while its block executes. That
+        // still happens if the thread cannot start, or if no block of this network was committed
+        // before this start.
+        if iroha_core::runtime::ironwood::installed(&state) {
+            let _ = std::thread::Builder::new()
+                .name("ironwood-key".into())
+                .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
+                .spawn(iroha_core_privacy::privacy_engines::orchard::prepare_verifying_key_v1);
+        }
         #[cfg(any(unix, windows))]
         if let Some(native) = native_provider_ingest.as_ref() {
             native
@@ -3933,11 +3942,25 @@ impl Iroha {
         };
         #[cfg(not(feature = "xmss-finality"))]
         let xmss = None;
+        // Shares and certificates of final blocks for other chains; it waits for its seats.
+        let sccp_shares = sumeragi.as_ref().filter(|_| !emergency_fast).map(|handle| {
+            let (sender, child) = iroha_core::sumeragi::finality::outbound::service::start(
+                Arc::clone(&state),
+                handle.clone(),
+                config.common.trusted_peers.value().myself.id().clone(),
+                config.sumeragi.sccp_outbound_dir.clone(),
+                network.clone(),
+                supervisor.shutdown_signal(),
+            );
+            supervisor.monitor(child);
+            sender
+        });
         // Native service commissioning can itself need a transaction committed by the peers.
         let (torii_started, relay_task) = network_relay::NetworkRelay {
             state: Arc::clone(&state),
             pq_beacon,
             xmss,
+            sccp_shares,
             local_peer: config.common.trusted_peers.value().myself.id().clone(),
             da_relay_period,
             tx_gossiper,
@@ -4841,19 +4864,6 @@ impl Iroha {
                 config.common.key_pair.clone(), supervisor.shutdown_signal(),
             ));
         }
-        // Torii and the keeper share the node's Solana attestor, which signs with the node key.
-        #[cfg(any(unix, windows))]
-        let solana_attestor = if emergency_fast {
-            None
-        } else {
-            sccp_keeper::solana::attestor(
-                config.sccp.light_client_keeper.clone(),
-                config.common.key_pair.clone(),
-            )
-            .await
-        };
-        #[cfg(not(any(unix, windows)))]
-        let solana_attestor: Option<Arc<iroha_torii::SolanaAttestor>> = None;
         // The SCCP keeper is a supervised task of its own and never aborts the node: its
         // public RPC delays neither block production nor any other task.
         #[cfg(any(unix, windows))]
@@ -4864,7 +4874,6 @@ impl Iroha {
                 &PeerId::new(config.common.key_pair.public_key().clone()),
                 &config.sccp.keeper,
                 config.sccp.light_client_keeper.clone(),
-                solana_attestor.clone(),
                 supervisor.shutdown_signal(),
             )
         {
@@ -5214,11 +5223,6 @@ impl Iroha {
             runtime_deps
         }
         })();
-        let runtime_deps = if let Some(attestor) = solana_attestor {
-            runtime_deps.with_solana_attestor(attestor)
-        } else {
-            runtime_deps
-        };
         let queue_backpressure = queue.backpressure_handle();
         // Start proof lanes before Torii begins accepting submissions so one-time GPU setup happens
         // during node startup instead of the first hot-path transaction burst.

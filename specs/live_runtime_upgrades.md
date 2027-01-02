@@ -200,12 +200,15 @@ The release compiles each closed recipe from the baseline and these additions al
 |---|---|---|---|
 | `runtime_private_swap_foundation_v1` | `iroha.private_swap.v1` | five bindings and four empty tables | `private_swap_genesis_parameter_v1` |
 | `runtime_sccp_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2` | two bindings, five rebindings, two empty tables and one verifier hook | `sccp_genesis_parameter_v1` |
-| `runtime_sccp_solana_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.sccp.light_client.solana-mainnet.v1` | those of `runtime_sccp_foundation_v1` and a second verifier hook | `sccp_solana_genesis_parameter_v1` |
 | `runtime_sorafs_reliability_foundation_v1` | `iroha.sorafs.reliability.v1` | seventeen existing SoraFS bindings move to its implementation; no interface or table is added | `sorafs_reliability_genesis_parameter_v1` |
 | `runtime_citizen_referenda_foundation_v1` | `iroha.governance.referenda.v1` | one binding, two rebindings and two empty tables | `citizen_referenda_genesis_parameter_v1` |
 | `runtime_sccp_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.governance.referenda.v1` | three bindings, seven rebindings, four empty tables and one verifier hook | `sccp_citizen_referenda_genesis_parameter_v1` |
-| `runtime_sccp_solana_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.sccp.light_client.solana-mainnet.v1`, `iroha.governance.referenda.v1` | those of `runtime_sccp_citizen_referenda_foundation_v1` and a second verifier hook | `sccp_solana_citizen_referenda_genesis_parameter_v1` |
-| `runtime_taira_public_foundation_v1` | `runtime_sccp_solana_citizen_referenda_foundation_v1` plus `iroha.sccp.tokens.v1` | one additional binding and the empty `world.sccp_tokens` table | `taira_genesis_parameter_v1` |
+| `runtime_sccp_testnets_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.sccp.light_client.solana-testnet.v1`, `iroha.sccp.light_client.ethereum-sepolia.v1`, `iroha.sccp.light_client.ethereum-mainnet.v2` | two bindings, five rebindings, two empty tables and four verifier hooks | `sccp_testnets_genesis_parameter_v1` |
+| `runtime_sccp_testnets_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.sccp.light_client.solana-testnet.v1`, `iroha.sccp.light_client.ethereum-sepolia.v1`, `iroha.sccp.light_client.ethereum-mainnet.v2`, `iroha.governance.referenda.v1` | three bindings, seven rebindings, four empty tables and four verifier hooks | `sccp_testnets_citizen_referenda_genesis_parameter_v1` |
+| `runtime_sccp_testnets_private_payments_foundation_v1` | `iroha.ironwood.v1`, the five additions of `runtime_sccp_testnets_foundation_v1`, `iroha.account.signing_key.v1`, `iroha.runtime.signed_vault_deposit.v1` | the Ironwood bundle with its interfaces, services and twelve replaced tables; beyond it three bindings, five rebindings, four empty tables, four verifier hooks and one query without a binding | `sccp_testnets_private_payments_genesis_parameter_v1` |
+| `runtime_sccp_testnets_private_payments_polls_foundation_v1` | the private payments recipe plus `iroha.governance.application_polls.v1` | one additional metadata rebinding, no new table | `sccp_testnets_private_payments_polls_genesis_parameter_v1` |
+| `runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1` | the recipe with polls plus `iroha.sccp.tokens.v1` | one additional binding and one empty table | `sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1` |
+| `runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1` | the recipe above, but `iroha.governance.application_polls_mldsa_threshold.v1` owns the polls, and the five sleeping light-client verifiers | another owner of one binding and five more verifier hooks | `sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1` |
 | `runtime_npos_election_foundation_v1` | `iroha.npos.election.v1` | one candidate registration binding selects [weighted elections](npos_election.md) | `npos_election_genesis_parameter_v1` |
 | `runtime_commission_only_foundation_v1` | `iroha.staking.commission.v1` | one validator registration binding permits commission-only terms | `commission_only_genesis_parameter` |
 | `runtime_axt_source_receipts_foundation_v1` | `iroha.runtime.lifecycle.v1`, `iroha.runtime.native_amx_capture.v1`, `iroha.runtime.axt.source_receipts.v1` | keyed State with lifecycle and native AMX capture projected onto the receipt service | `axt_source_receipts_genesis_parameter_v1` |
@@ -216,7 +219,8 @@ recipes adopt keyed State and change the services profile. The receipt service a
 or storage table. Its marker requires original publication of both projected native
 owners. The catalog rejects duplicate names, selections or owner sets and verifies
 that the owners published by each recipe match its declaration, including intermediate
-publications. A strict subset remains valid for compositions such as SCCP with
+publications. The plain Ironwood bundle is no owner, because multiple recipes with Ironwood
+publish it. A strict subset remains valid for compositions such as SCCP with
 citizen referenda.
 
 The local Time and Ironwood recipe requires the disposable all-zero UUID chain label.
@@ -238,27 +242,62 @@ genesis. A genesis that signs one this release does not publish is invalid. It n
 starts on the baseline selection instead, so a misspelled recipe or one from another
 release cannot go unnoticed.
 
-The four `runtime_sccp_…` recipes and `runtime_taira_public_foundation_v1` include
-the accounting needed for SCCP route revisions (`sccp.md` §4.14.8). The public Taira
-recipe and the two with `solana` in their name include Solana's verifier. The
-selection grants no route authority and activates no profile version. Fresh
-Taira also selects citizen referenda and paid token registration, regardless
-of whether genesis appoints a bridge operator.
+A network founded with one of the six recipes whose name starts with
+`runtime_sccp_` can activate SCCP route revisions without a governed runtime
+change (`sccp.md` §4.14.8). The recipes named `sccp_testnets` also own the
+verifiers of the Solana testnet and Ethereum Sepolia light clients, and only their networks have
+these routes (`sccp.md` §2.3, `sccp_solana.md` §6). They select the second Ethereum mainnet verifier
+too, which reads the headers of the Gloas upgrade. `InitializeSccpV1` activates a fixed version of each
+chain for these recipes, from block 2 on (`sccp.md` §4.13.2). On every other
+network a later profile version needs a governance action. No recipe authorizes a route.
 
-The separate governed addition `iroha.sorafs.authority_governance.v1` can be
-drafted against the public Taira selection. The new services profile must
-already have the matching SCCP owners and the exact same verifier hooks.
-Verifier hooks retain empty storage access lists.
+The separate governed addition `iroha.sorafs.authority_governance.v1` can be drafted against a
+root that has selected the SCCP accounting. The new services profile must already have the matching
+SCCP owners and the exact same verifier hooks. Verifier hooks retain empty storage access lists.
+
+`runtime_sccp_testnets_private_payments_foundation_v1` is what a baseline root becomes when it
+adopts Ironwood, the additions of the testnets recipe, the
+[account signing keys and signed vault deposits](account_signing_keys.md) by change set, in this
+order. Ironwood replaces the native bundle, and this release composes it only onto a root without
+other additions to that bundle. A bridge network therefore cannot adopt
+[private payments](ironwood_runtime_transition.md) later: it has them from genesis or never. A
+contract can read signed deposits from the first block. The root can still adopt the anonymous
+Parliament, keyless citizen referenda and keyed State. This release compiles four additions for
+the services of the baseline only, so this root has to wait for a release that carries them:
+endorsed runtime upgrade proposals, the SoraFS bootstrap repair, private swaps and Kagemusha
+redemption. Game partitions and generic carrier artifacts build on the first of them. The recipe
+creates no payment pool and selects no trigger lifecycle. A holder of `CanEnactGovernance`
+bootstraps each pool after the founding ([runbook](ironwood_activation_runbook.md), steps 5 to 7).
+
+`runtime_sccp_testnets_private_payments_polls_foundation_v1` adds
+[application polls](application_polls.md) to this selection, using the same storage schema.
+Only this additional recipe selects the poll owner from genesis. Adopting polls by a later
+change set preserves the original marker. The global anonymous ballot entrypoint works for
+applications independently of selecting Parliament or citizen referenda.
+
+`runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1` adds the
+[token registration](sccp.md#231-permissionless-token-registration) to the recipe with polls, so any
+account can register a token from the first block without a change set. It changes no binding of that
+recipe. The table `world.sccp_tokens` gives the root another World schema. The root can still adopt
+the anonymous Parliament, keyless citizen referenda and keyed State.
+
+`runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1` is the recipe
+that Taira signs. It differs from the last one in the owner of the polls, which admits accounts
+with an ML-DSA-65 key alone, and in five more light-client verifiers:
+`iroha.sccp.light_client.ton-testnet.v3`, `iroha.sccp.light_client.ethereum-sepolia.v2` and
+`iroha.sccp.light_client.solana-testnet.v2` to `.v4`. They sleep until an action of the operator
+names one (`sccp.md` §4.13.2). Genesis refuses it unless the genesis authority and every validator have
+such a key. No change set can select that owner or leave it later.
 
 To enable [permissionless token registration](sccp.md#231-permissionless-token-registration)
 on an existing network, select the independent `iroha.sccp.tokens.v1` addition.
 It installs the empty `world.sccp_tokens` table and binds
-`iroha.sccp.register_token.v1`. Existing founding recipes stay unchanged.
+`iroha.sccp.register_token.v1`. The other founding recipes stay unchanged.
 Once the addition is active and SCCP is enabled, any signer can pay to register
 an existing global asset without a governance proposal.
 
-A baseline root selects `iroha.governance.referenda.v1` and
-`iroha.sorafs.authority_governance.v1` in
+`iroha.governance.referenda.v1` has no such limit. A baseline root, or one founded with
+`runtime_citizen_referenda_foundation_v1`, selects it and `iroha.sorafs.authority_governance.v1` in
 either order and reaches the same World schema.
 
 The original authenticated source, global scope, exact selection and transaction
@@ -467,6 +506,11 @@ genesis-signed execution policy and the governance authority.
    `(valid_until, tested_checkpoint)` must be lexicographically at least the retained pair.
    A valid tie replaces the retained statement. A refused relay leaves it intact.
    The node checks the same admission rules before returning a signed draft.
+   For a migration the node signs only against the committed predecessor and
+   only when the block-start progress check passes, reporting
+   `migration_predecessor_mismatch migration=<hex>` for a different predecessor
+   or `migration_not_ready migration=<hex> status=<state> height=<height-or-dash>`
+   for a blocked step (the dash denotes Absent or Running).
    From committed height `t` the first possible transaction is at `t + 1` and the
    earliest block start that could observe it is `t + 2`. If that height would
    overflow or fall at or after the exclusive end, the node refuses the draft.

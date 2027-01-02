@@ -425,9 +425,9 @@ all non-rate settings remain unchanged. Validate the result with the exact insta
 daemon's `--check-config --json` before installing it and restarting validators; running
 Torii buckets do not reload from disk. An output hash does not establish release qualification.
 `scripts/taira_validator_unit.py --role taira-validator-1 --amend-unit
-/etc/systemd/system/iroha3d-taira-validator-1.service --rate-config-receipt
+/etc/systemd/system/taira-kusd-validator-1.service --rate-config-receipt
 /private/runtime/native-rate-receipt.json --output
-/private/runtime/next/iroha3d-taira-validator-1.service` prepares the matching public
+/private/runtime/next/taira-kusd-validator-1.service` prepares the matching public
 unit by replacing only its old config fingerprint. It verifies the native receipt's
 source binding and fresh output metadata without reading config or signer bodies.
 The config path and full launcher stay unchanged; installation and restart remain
@@ -1660,6 +1660,16 @@ cat /path/to/contract.to | iroha --fee-payer authority tx ivm --gas-limit 100000
 These subcommands submit the provided IVM bytecode as an `Executable` to be executed outside a trigger context.
 
 ### Execute Multi-instruction Transactions
+
+The CLI accepts up to 64 MiB of input. A list can contain up to 100,000
+instructions. Bytes inside a base64 instruction count against separate
+limits of 16 MiB per vector and 64 MiB of aggregate elements. The typed
+reader also enforces its allocation budget. The default network limit is
+10 MiB for the complete signed transaction, including signatures.
+
+SoraFS and Parliament bootstrap commands allow up to 64 MiB for the JSON
+representation of a reviewed change set. They still check the input digest
+and enforce the 8 MiB limit on the canonical certificate.
 
 `--emit-instructions` prints a command's instructions as a JSON array instead of
 submitting them, and `--stdin-instructions` runs a JSON array read from stdin

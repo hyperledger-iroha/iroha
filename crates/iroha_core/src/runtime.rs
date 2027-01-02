@@ -873,6 +873,13 @@ pub(crate) fn parliament_anonymous_installed(selection: &RootSelectionV1) -> Res
         .contains(&"parliament_anonymous_attempts"))
 }
 
+/// Both kinds of signerless input share the global lane and its bounded
+/// verifier budget. Only Parliament owns its attempts and block-start work.
+pub(crate) fn anonymous_ballots_installed(selection: &RootSelectionV1) -> Result<bool, String> {
+    Ok(parliament_anonymous_installed(selection)?
+        || application_polls_enabled(selection).map_err(|error| error.to_string())?)
+}
+
 /// Whether the root selected this release's exact nondelegable SoraFS services.
 ///
 /// # Errors

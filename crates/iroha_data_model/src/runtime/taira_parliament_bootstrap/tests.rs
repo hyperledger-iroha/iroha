@@ -125,6 +125,35 @@ fn every_signature_must_verify_in_its_own_roster_slot() {
     );
 }
 
+/// A network whose validators vote with ML-DSA-65 signs the same plan with the same four seats.
+/// The keys and signatures are much larger than BLS or Ed25519 and must fit the certificate limit.
+#[test]
+fn four_ml_dsa_validators_sign_the_plan_within_the_size_limit() {
+    let keys: [KeyPair; 4] =
+        std::array::from_fn(|i| KeyPair::from_seed(vec![i as u8 + 1; 32], Algorithm::MlDsa));
+    let mut plan = plan();
+    plan.committee = keys.each_ref().map(|key| key.public_key().clone());
+    let message = plan.signing_bytes().unwrap();
+    let signatures = keys
+        .each_ref()
+        .map(|key| Signature::new(key.private_key(), &message));
+    let certificate = TairaParliamentBootstrapCertificateV1 { plan, signatures };
+    certificate.verify().unwrap();
+    let bytes = certificate.to_bytes().unwrap();
+    assert!(bytes.len() < TAIRA_PARLIAMENT_BOOTSTRAP_MAX_CERTIFICATE_BYTES_V1);
+    assert_eq!(
+        TairaParliamentBootstrapCertificateV1::from_bytes(&bytes).unwrap(),
+        certificate
+    );
+
+    let mut swapped = certificate;
+    swapped.signatures.swap(0, 1);
+    assert_eq!(
+        swapped.verify(),
+        Err(TairaParliamentBootstrapErrorV1::BadSignature(0))
+    );
+}
+
 #[test]
 fn plan_id_and_signature_cover_every_field() {
     let base = plan();
@@ -431,4 +460,43 @@ fn committed_2536_receipt_authenticates_the_exact_plan_and_four_signatures() {
     let mut altered = cert.clone();
     altered.plan.change_set.effective_height += 1;
     assert!(altered.to_bytes().is_err());
+}
+
+#[test]
+fn the_operator_rule_is_for_later_networks_on_the_taira_chain_only() {
+    use crate::governance::anonymous_ballot::ParliamentNetworkBootstrapV1;
+    use sha2::{Digest, Sha256};
+    let rule = include_bytes!(
+        "../../../../../specs/runtime/parliament-bootstrap-genesis-operator-v1.json"
+    );
+    let digest: [u8; 32] = Sha256::digest(rule).into();
+    assert_eq!(
+        digest,
+        GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+    );
+    let recorded = ParliamentNetworkBootstrapV1 {
+        authorization_digest: digest,
+        plan: [7; 32],
+    };
+    assert!(recorded.is_recognized());
+    assert!(
+        !ParliamentNetworkBootstrapV1 {
+            plan: [0; 32],
+            ..recorded
+        }
+        .is_recognized()
+    );
+
+    let mut p = plan();
+    p.authorization_digest = digest;
+    assert!(p.validate().is_err(), "another chain");
+    p.chain_id = ChainId::from(TAIRA_CHAIN);
+    p.validate()
+        .expect("Core joins the plan to the genesis operator");
+    // The rule cannot replace the recorded decision of 2536.
+    p.network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+        TAIRA_2536_NETWORK,
+    )));
+    p.change_set.network = p.network_id;
+    assert!(p.validate().is_err());
 }

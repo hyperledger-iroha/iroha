@@ -10,6 +10,8 @@ pub(super) mod dispatcher_transition;
 mod first_boot;
 #[path = "taira_public_reset_native_edge.rs"]
 mod native_edge;
+#[path = "taira_public_reset_pq_handoff.rs"]
+mod pq_handoff;
 #[cfg(all(test, unix))]
 #[path = "taira_public_reset_rollback_tests.rs"]
 mod rollback_tests;
@@ -156,7 +158,7 @@ const PREPARED_MUTATION_STATE_SCHEMA_V1: &str =
 const SSH: &str = "/usr/bin/ssh";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
-const FIXED_DISPATCHER: &str = "/usr/local/libexec/iroha-taira-public-reset-v1";
+const FIXED_DISPATCHER: &str = "/usr/local/libexec/iroha-taira-kusd-public-reset-v1";
 const HOST_DISPATCH_SUFFIX: &str = "taira public-reset host-dispatch --protocol v1";
 const MAX_PROCESS_OUTPUT: usize = 4 * 1024 * 1024;
 // A height record contains the full prefix and two signed observations from each
@@ -964,6 +966,12 @@ fn dispatch_locked_host_request(
     action: HostAction,
     body: &mut impl Read,
 ) -> Result<HostReceiptV1> {
+    if matches!(
+        action,
+        HostAction::Start | HostAction::Restart | HostAction::Seal | HostAction::MutationReserve
+    ) {
+        pq_handoff::verify_installed(admitted)?;
+    }
     if action == HostAction::MutationReserve {
         let progress = load_or_create_host_progress(admitted)?;
         return coordinate_prepared_mutation(admitted, &progress);
@@ -1260,7 +1268,8 @@ fn validate_prepared_mutation_identity(admitted: &HostAdmission) -> Result<()> {
     let scope = admitted.inventory.qualification_scope;
     let valid_kind = match request.mutation_phase.as_str() {
         "pre_edge" => {
-            scope
+            admitted
+                .inventory
                 .canary_kinds()
                 .contains(&request.mutation_kind.as_str())
                 && !request.mutation_kind.starts_with("beacon_")
@@ -1310,9 +1319,12 @@ fn validate_prepared_mutation_progress(
                 "onboarding" | "faucet" | "write_canary"
             ) =>
         {
+            // Both families submit the three application writes immediately
+            // after the last Start. PQ has no later provider activation.
             plan.iter()
-                .position(|key| key.action == HostAction::BeaconActivate.label())
-                .ok_or_else(|| eyre!("host plan omits provider activation"))?
+                .rposition(|key| key.action == HostAction::Start.label())
+                .ok_or_else(|| eyre!("host plan omits validator startup"))?
+                + 1
         }
         "pre_edge" => plan
             .iter()
@@ -3547,6 +3559,9 @@ fn admit_host_request(
         &authorization_sha256,
         authorization.claims.execution_expires_at_unix_ms,
     )?;
+    if action == HostAction::BeaconActivate && inventory.pq_bootstrap.is_some() {
+        return Err(eyre!("PQ validators have no threshold provider activation"));
+    }
     validate_host_artifact_request(&request, &inventory, &target, action)?;
     let request_sha256 = host_request_identity_sha256(&request)?;
     let action_deadline = monotonic_now
@@ -3956,6 +3971,44 @@ fn target_path_is_occupied(path: &Path, roots: &[&Path]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
 }
 
+/// Whether a procfs error means that the process exited during the census.
+///
+/// Opening or listing a vanished entry reports `ENOENT`, while reading one that was already open
+/// reports `ESRCH`.
+#[cfg(any(target_os = "linux", test))]
+fn process_is_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+}
+
+/// Replace `doubtful` by the error of a second lookup if that finds the process gone.
+///
+/// A process that exits under the reader answers `EACCES` for its links and `EINVAL` for its
+/// `mountinfo`. A live process that cannot be read may answer the same and keeps its error.
+#[cfg(any(target_os = "linux", test))]
+fn unless_process_is_gone<T, U>(
+    result: std::io::Result<T>,
+    doubtful: rustix::io::Errno,
+    lookup: impl FnOnce() -> std::io::Result<U>,
+) -> std::io::Result<T> {
+    result.map_err(|error| {
+        if error.raw_os_error() != Some(doubtful.raw_os_error()) {
+            return error;
+        }
+        match lookup() {
+            Err(gone) if process_is_gone(&gone) => gone,
+            _ => error,
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_link(path: &Path) -> std::io::Result<PathBuf> {
+    unless_process_is_gone(fs::read_link(path), rustix::io::Errno::ACCESS, || {
+        fs::read_link(path)
+    })
+}
+
 // Mark a mount namespace examined only after its evidence was read and checked.
 // An exiting representative must not suppress another live process in that namespace.
 #[cfg(any(target_os = "linux", test))]
@@ -3973,13 +4026,17 @@ fn inspect_process_namespace_evidence<R: Read>(
     }
     let file = match open() {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if process_is_gone(&error) => return Ok(()),
         Err(error) => {
             return Err(error).wrap_err("inspect vacant target process namespace");
         }
     };
     let mut bytes = Vec::new();
-    file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    match file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
+        Ok(_) => {}
+        Err(error) if process_is_gone(&error) => return Ok(()),
+        Err(error) => return Err(error).wrap_err("read vacant target process namespace"),
+    }
     if bytes.len() > 4 * 1024 * 1024 {
         return Err(eyre!("vacant target namespace evidence exceeds its bound"));
     }
@@ -4037,38 +4094,43 @@ fn require_no_live_path_references(roots: &[&Path], deadline: Instant) -> Result
         }
         let proc_root = entry.path();
         for name in ["exe", "cwd", "root"] {
-            match fs::read_link(proc_root.join(name)) {
+            match read_process_link(&proc_root.join(name)) {
                 Ok(path) if target_path_is_occupied(&path, roots) => {
                     return Err(eyre!("vacant target retains a live process path"));
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if process_is_gone(&error) => {}
                 Err(error) => return Err(error).wrap_err("inspect vacant target process path"),
             }
         }
         let fds = match fs::read_dir(proc_root.join("fd")) {
             Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if process_is_gone(&error) => continue,
             Err(error) => return Err(error).wrap_err("inspect vacant target process descriptors"),
         };
         for (index, fd) in fds.enumerate() {
             if index >= 65_536 {
                 return Err(eyre!("vacant target descriptor census exceeds its bound"));
             }
-            match fs::read_link(fd?.path()) {
+            let fd = match fd {
+                Ok(fd) => fd,
+                Err(error) if process_is_gone(&error) => break,
+                Err(error) => return Err(error).wrap_err("list vacant target process descriptors"),
+            };
+            match read_process_link(&fd.path()) {
                 Ok(path) if target_path_is_occupied(&path, roots) => {
                     return Err(eyre!("vacant target retains an open process descriptor"));
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if process_is_gone(&error) => {}
                 Err(error) => return Err(error).wrap_err("inspect vacant target descriptor"),
             }
         }
         for name in ["maps", "mountinfo"] {
             let namespace = if name == "mountinfo" {
-                match fs::read_link(proc_root.join("ns/mnt")) {
+                match read_process_link(&proc_root.join("ns/mnt")) {
                     Ok(namespace) => Some(namespace),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) if process_is_gone(&error) => continue,
                     Err(error) => {
                         return Err(error).wrap_err("inspect vacant target mount namespace");
                     }
@@ -4077,7 +4139,15 @@ fn require_no_live_path_references(roots: &[&Path], deadline: Instant) -> Result
                 None
             };
             inspect_process_namespace_evidence(roots, namespace, &mut mount_namespaces, || {
-                File::open(proc_root.join(name))
+                let file = File::open(proc_root.join(name));
+                if name == "mountinfo" {
+                    // Without a mount namespace left, the process is exiting.
+                    unless_process_is_gone(file, rustix::io::Errno::INVAL, || {
+                        read_process_link(&proc_root.join("ns/mnt"))
+                    })
+                } else {
+                    file
+                }
             })?;
         }
     }
@@ -4313,7 +4383,9 @@ fn require_vacant_rollback_postcondition(admitted: &HostAdmission) -> Result<()>
             let intent = load_state_move_intent(&rollback, admitted)?;
             require_state_identity(state, &intent)?;
             let fresh = rollback.join("fresh-state.after");
-            if fs::symlink_metadata(&fresh).is_ok() {
+            if admitted.inventory.pq_bootstrap.is_some() {
+                pq_handoff::verify_rolled_back(admitted, &fresh)?;
+            } else if fs::symlink_metadata(&fresh).is_ok() {
                 verify_populated_fresh_state_for_quarantine(&fresh, admitted)?;
             }
             require_session_manager_operation_applied(
@@ -4395,6 +4467,7 @@ fn reject_retired_epoch_worker_paths(state: &Path, unit: &Path) -> Result<()> {
 
 fn host_preflight(admitted: &HostAdmission) -> Result<()> {
     require_guest_validator_target(admitted)?;
+    pq_handoff::verify_staged(admitted)?;
     reject_retired_epoch_worker_paths(
         Path::new("/var/lib/taira-epoch-supervisor"),
         Path::new("/etc/systemd/system/iroha-taira-epoch-supervisor.service"),
@@ -5326,15 +5399,15 @@ fn host_forward_plan(admitted: &HostAdmission) -> Vec<HostActionKeyV1> {
             artifact_role: String::new(),
         });
     }
-    for validator in &validators {
-        plan.push(HostActionKeyV1 {
-            host_slug: validator.slug.clone(),
-            action: HostAction::BeaconActivate.label().to_owned(),
-            artifact_role: String::new(),
-        });
+    if admitted.inventory.pq_bootstrap.is_none() {
+        for validator in &validators {
+            plan.push(HostActionKeyV1 {
+                host_slug: validator.slug.clone(),
+                action: HostAction::BeaconActivate.label().to_owned(),
+                artifact_role: String::new(),
+            });
+        }
     }
-    // Beacon activation retains its real provider restarts. Engineering
-    // restart proofs are not part of the automatic deployment frontier.
     if let Some(edge) = edge {
         for artifact in &edge.artifacts {
             plan.push(HostActionKeyV1 {
@@ -5765,7 +5838,7 @@ fn host_coordination_path(admitted: &HostAdmission) -> Result<PathBuf> {
     let control = guard
         .parent()
         .ok_or_else(|| eyre!("reset guard has no host-global control parent"))?;
-    if control != guest_path("/var/lib/taira/.public-reset-control-v1") {
+    if control != guest_path("/data/taira-kusd/var/lib/taira/.public-reset-control-v1") {
         return Err(eyre!(
             "reset guard escaped the fixed host-global control root"
         ));
@@ -5980,6 +6053,7 @@ fn revalidate_cached_action_postcondition(
             beacon::revalidate_provider(admitted, validator)
         }
         HostAction::Start | HostAction::Restart => {
+            pq_handoff::verify_installed(admitted)?;
             let HostTarget::Validator(validator) = &admitted.target else {
                 return Err(eyre!("cached active receipt requires a validator target"));
             };
@@ -6034,6 +6108,7 @@ fn revalidate_current_target_postcondition(
             .iter()
             .any(|key| key.action == HostAction::Preseed.label())
     {
+        pq_handoff::verify_installed(admitted)?;
         // Preseed deliberately populates every reset-generated store on this
         // physical host. Once that barrier is durable, an older validator
         // receipt must prove the host-scoped barrier rather than incorrectly
@@ -6049,6 +6124,7 @@ fn revalidate_current_target_postcondition(
 
 fn verify_conservative_rollback_absence(admitted: &HostAdmission) -> Result<()> {
     require_guest_validator_target(admitted)?;
+    pq_handoff::verify_staged(admitted)?;
     if admitted.target.is_vacant() {
         require_vacant_host_precondition(admitted)?;
         if let HostTarget::Validator(validator) = &admitted.target {
@@ -6096,11 +6172,15 @@ fn verify_success_seal_postcondition(admitted: &HostAdmission) -> Result<()> {
     }
     match &admitted.target {
         HostTarget::Validator(validator) => {
-            // Only success sealing and its revalidation admit the DKG-derived file.
-            // Authenticate the retained installation proof and exact projection first.
-            let active = beacon::active_binding(admitted, validator)?
-                .ok_or_else(|| eyre!("success seal requires the active beacon provider"))?;
-            verify_exact_release_tree(admitted, &candidate, &expected_root, Some(&active))?;
+            // Threshold validators seal the DKG-derived file. A PQ validator
+            // must still own its original seat and run the initial unit.
+            pq_handoff::verify_installed(admitted)?;
+            let active = beacon::active_binding(admitted, validator)?;
+            ensure!(
+                active.is_some() == admitted.inventory.pq_bootstrap.is_none(),
+                "success seal provider does not match the signed beacon family"
+            );
+            verify_exact_release_tree(admitted, &candidate, &expected_root, active.as_ref())?;
             require_unit_active(&validator.systemd_unit, admitted.action_deadline)?;
             attest_validator_process(admitted, validator, &candidate, true)
         }
@@ -6188,6 +6268,7 @@ fn execute_host_action(
             let HostTarget::Validator(validator) = &admitted.target else {
                 return Err(eyre!("stop action requires a validator target"));
             };
+            pq_handoff::verify_staged(admitted)?;
             if validator.is_vacant() {
                 require_vacant_host_precondition(admitted)?;
             } else if validator.admitted_release()?.service_state.is_stopped()
@@ -7414,6 +7495,7 @@ fn reset_validator_state(admitted: &HostAdmission) -> Result<()> {
         reconcile_fresh_state(state, admitted)?;
         return sync_reset_state_parents(state, &previous, sync_directory);
     }
+    pq_handoff::verify_staged(admitted)?;
     require_root_directory(state, false, "authorized validator state root")?;
     if admitted.target.is_vacant() {
         require_empty_root_directory(state, "vacant validator state")?;
@@ -7538,12 +7620,14 @@ fn reconcile_fresh_state(state: &Path, admitted: &HostAdmission) -> Result<()> {
     }
     require_root_directory(state, true, "fresh validator state root")?;
     reconcile_fresh_state_layout(state, admitted)?;
+    pq_handoff::install(state, admitted)?;
     first_boot::arm_fresh_state(state, admitted)
 }
 
 /// Complete only authorization-bound directories and markers, never a launch token.
 fn reconcile_fresh_state_layout(state: &Path, admitted: &HostAdmission) -> Result<()> {
-    require_reconcilable_fresh_state_entries(state)?;
+    let has_seat = pq_handoff::contains_verified_seat(state, admitted)?;
+    require_reconcilable_fresh_state_entries(state, has_seat)?;
     ensure_generated_directory(state, admitted, "fresh_state", 0o700)?;
     for name in RESET_GENERATED_ENTRIES {
         let path = state.join(name);
@@ -7552,7 +7636,7 @@ fn reconcile_fresh_state_layout(state: &Path, admitted: &HostAdmission) -> Resul
     Ok(())
 }
 
-fn require_reconcilable_fresh_state_entries(state: &Path) -> Result<()> {
+fn require_reconcilable_fresh_state_entries(state: &Path, has_seat: bool) -> Result<()> {
     let mut marker_present = false;
     let mut marker_staging_present = false;
     let mut token_present = false;
@@ -7572,6 +7656,8 @@ fn require_reconcilable_fresh_state_entries(state: &Path) -> Result<()> {
             token_present = true;
         } else if name == OsStr::new(first_boot::TOKEN_STAGING) {
             token_staging_present = true;
+        } else if has_seat && name == OsStr::new(pq_handoff::DIRECTORY) {
+            continue;
         } else if !RESET_GENERATED_ENTRIES
             .iter()
             .any(|expected| name == OsStr::new(expected))
@@ -7598,7 +7684,15 @@ fn verify_fresh_state(admitted: &HostAdmission) -> Result<()> {
     let state = Path::new(admitted.target.state_root());
     require_root_directory(state, true, "fresh validator state root")?;
     verify_generated_marker(state, admitted, "fresh_state")?;
+    pq_handoff::verify_installed(admitted)?;
     let expected = std::iter::once(OsString::from(".public-reset-generated-v1.json"))
+        .chain(
+            admitted
+                .inventory
+                .pq_bootstrap
+                .as_ref()
+                .map(|_| OsString::from(pq_handoff::DIRECTORY)),
+        )
         .chain(std::iter::once(OsString::from(first_boot::TOKEN)))
         .chain(RESET_GENERATED_ENTRIES.into_iter().map(OsString::from))
         .collect::<BTreeSet<_>>();
@@ -7630,7 +7724,9 @@ fn verify_populated_fresh_state_for_quarantine(
 ) -> Result<()> {
     require_root_directory(state, true, "populated fresh validator state")?;
     verify_generated_marker(state, admitted, "fresh_state")?;
+    let has_seat = pq_handoff::contains_verified_seat(state, admitted)?;
     let expected = std::iter::once(OsString::from(".public-reset-generated-v1.json"))
+        .chain(has_seat.then(|| OsString::from(pq_handoff::DIRECTORY)))
         .chain(RESET_GENERATED_ENTRIES.into_iter().map(OsString::from))
         .collect::<BTreeSet<_>>();
     let mut actual = fs::read_dir(state)?
@@ -8507,6 +8603,23 @@ fn classify_manager_operation_evidence(
             ));
         }
     }
+    if values.get("LoadState") == Some(&"not-found") {
+        // `systemctl show` prints no ExecStart at all for a unit that does not exist.
+        let absent = BTreeMap::from([
+            ("LoadState", "not-found"),
+            ("ActiveState", "inactive"),
+            ("SubState", "dead"),
+            ("Result", "success"),
+            ("ExecMainCode", "0"),
+            ("ExecMainStatus", "0"),
+            ("InvocationID", ""),
+            ("Job", ""),
+        ]);
+        if values != absent {
+            return Err(eyre!("manager evidence of an absent unit is not empty"));
+        }
+        return Ok(ManagerOperationEvidence::Absent);
+    }
     for key in [
         "LoadState",
         "ActiveState",
@@ -8521,9 +8634,6 @@ fn classify_manager_operation_evidence(
         if !values.contains_key(key) {
             return Err(eyre!("manager evidence omits a required property"));
         }
-    }
-    if values["LoadState"] == "not-found" {
-        return Ok(ManagerOperationEvidence::Absent);
     }
     // `systemctl show` exposes the numeric waitid(2) CLD_* code here.
     // The human-readable `code=exited` belongs to the separate ExecStart
@@ -8790,11 +8900,15 @@ fn start_unit(admitted: &HostAdmission, label: &str, unit: &str) -> Result<()> {
         };
         attest_loaded_systemd_unit(validator, expected, admitted.action_deadline)?;
     }
+    if label != "rollback-start" {
+        pq_handoff::verify_installed(admitted)?;
+    }
     run_durable_manager_operation(admitted, label, "start", unit)?;
     require_unit_active(unit, admitted.action_deadline)
 }
 
 fn restart_unit(admitted: &HostAdmission, validator: &ValidatorV1) -> Result<()> {
+    pq_handoff::verify_installed(admitted)?;
     let active = beacon::active_binding(admitted, validator)?;
     let unit_sha256 = active
         .as_ref()
@@ -8988,6 +9102,9 @@ fn observe_validator_process(
     fresh_state: bool,
 ) -> Result<ValidatorProcessReadiness> {
     ensure_action_deadline(admitted)?;
+    if fresh_state {
+        pq_handoff::verify_installed(admitted)?;
+    }
     let binding = occupied::process_binding(admitted, validator, fresh_state)?;
     if release_root != binding.release_root
         || validated_current_release_target(admitted)? != binding.release_root
@@ -9319,6 +9436,7 @@ fn rollback_host(admitted: &HostAdmission) -> Result<()> {
             // rename interrupted before its parent barriers. A visible restore
             // cannot authorize a restart or rollback receipt on its own.
             sync_completed_rename(&previous, Path::new(&validator.state_root), sync_directory)?;
+            pq_handoff::verify_rolled_back(admitted, &fresh_trash)?;
             if validator.is_vacant() {
                 require_empty_root_directory(
                     Path::new(&validator.state_root),
@@ -9470,7 +9588,9 @@ fn verify_rollback_postcondition(admitted: &HostAdmission) -> Result<()> {
             let intent = load_state_move_intent(&nonce_root, admitted)?;
             require_state_identity(state, &intent)?;
             let fresh_trash = nonce_root.join("fresh-state.after");
-            if fresh_trash.exists() {
+            if admitted.inventory.pq_bootstrap.is_some() {
+                pq_handoff::verify_rolled_back(admitted, &fresh_trash)?;
+            } else if fresh_trash.exists() {
                 verify_populated_fresh_state_for_quarantine(&fresh_trash, admitted)?;
             }
             occupied::verify_restored_validator_unit(admitted)?;
@@ -15342,7 +15462,6 @@ pub(super) fn build_recovery_intent(
     let nonce = &inventory.authorization_nonce;
     let mutations = match step {
         ExecutionStep::Canary => inventory
-            .qualification_scope
             .canary_kinds()
             .iter()
             .map(|kind| recovery_child_mutation(nonce, "pre_edge", kind, None))
@@ -15605,9 +15724,8 @@ impl<R: ProcessRunner> ResetTransport for OpenSshTransport<'_, R> {
                     super::recovery_ready_to_resume_beacon_activation(intent, step),
                     deadline,
                 )?;
-                // This retained phase executes only the required eight-child
-                // bootstrap prefix. Provider activation restarts validators
-                // one at a time; confirm the mesh after that actual operation.
+                // Recheck after the three common ledger writes and, for
+                // threshold deployments, the additional provider restarts.
                 self.wait_for_validator_mesh(inventory, deadline)?;
                 Ok(())
             }
@@ -19449,9 +19567,12 @@ pub(super) mod tests {
 
     #[test]
     fn cleanup_plan_rechecks_the_selected_release_before_mutation() {
-        let planned =
-            Path::new("/srv/taira/node/releases/1111111111111111111111111111111111111111");
-        let other = Path::new("/srv/taira/node/releases/2222222222222222222222222222222222222222");
+        let planned = Path::new(
+            "/data/taira-kusd/srv/taira/node/releases/1111111111111111111111111111111111111111",
+        );
+        let other = Path::new(
+            "/data/taira-kusd/srv/taira/node/releases/2222222222222222222222222222222222222222",
+        );
         ensure_cleanup_plan_entry_not_selected("release", planned, other)
             .expect("an unselected old release remains eligible");
         let _error = ensure_cleanup_plan_entry_not_selected("release", planned, planned)
@@ -19747,12 +19868,14 @@ pub(super) mod tests {
             guard: HostGuardV1 {
                 schema: HOST_GUARD_SCHEMA_V1.to_owned(),
                 host_slug: "taira-validator-1".to_owned(),
-                service_root: "/srv/taira/taira-validator-1".to_owned(),
-                state_root: "/var/lib/taira/taira-validator-1".to_owned(),
+                service_root: "/data/taira-kusd/srv/taira/taira-validator-1".to_owned(),
+                state_root: "/data/taira-kusd/var/lib/taira/taira-validator-1".to_owned(),
                 trusted_key_sha256: "c".repeat(64),
                 dispatcher_path: FIXED_DISPATCHER.to_owned(),
                 dispatcher_sha256: "e".repeat(64),
-                upload_parent: "/srv/taira/taira-validator-1/.public-reset-upload-v1".to_owned(),
+                upload_parent:
+                    "/data/taira-kusd/srv/taira/taira-validator-1/.public-reset-upload-v1"
+                        .to_owned(),
             },
             action_deadline: Instant::now() + Duration::from_secs(60),
             execution_expired: false,
@@ -20967,7 +21090,9 @@ time.sleep(120)
             .map(|(index, placement)| ValidatorPreseedStore {
                 slug: format!("taira-validator-{}", index + 1),
                 placement: placement.clone(),
-                data_dir: PathBuf::from(format!("/var/lib/taira/validator-{index}/sorafs")),
+                data_dir: PathBuf::from(format!(
+                    "/data/taira-kusd/var/lib/taira/validator-{index}/sorafs"
+                )),
                 max_capacity_bytes: 1024,
             })
             .collect::<Vec<_>>();
@@ -21326,8 +21451,11 @@ time.sleep(120)
 
     #[test]
     fn validator_argv_rejects_duplicate_last_wins_flags() {
-        let executable = PathBuf::from("/srv/taira/taira-validator-1/current/bin/iroha3d_taira");
-        let config = PathBuf::from("/srv/taira/taira-validator-1/current/config/config.toml");
+        let executable =
+            PathBuf::from("/data/taira-kusd/srv/taira/taira-validator-1/current/bin/iroha3d_taira");
+        let config = PathBuf::from(
+            "/data/taira-kusd/srv/taira/taira-validator-1/current/config/config.toml",
+        );
         let exact = vec![
             executable.clone(),
             PathBuf::from("--config"),
@@ -21348,7 +21476,9 @@ time.sleep(120)
             3..3,
             [
                 PathBuf::from("--genesis-manifest-json"),
-                PathBuf::from("/srv/taira/taira-validator-1/current/genesis/genesis.json"),
+                PathBuf::from(
+                    "/data/taira-kusd/srv/taira/taira-validator-1/current/genesis/genesis.json",
+                ),
             ],
         );
         assert!(validate_validator_argv(&old_manifest, &executable, &config, false).is_err());
@@ -23965,6 +24095,12 @@ time.sleep(120)
         .into_bytes()
     }
 
+    /// Actual `systemctl show` output of systemd 259.9 and 252 for a unit that does not exist.
+    const ABSENT_MANAGER_UNIT: [&str; 2] = [
+        "LoadState=not-found\nActiveState=inactive\nSubState=dead\nJob=\nInvocationID=\nResult=success\nExecMainCode=0\nExecMainStatus=0\n",
+        "Result=success\nExecMainCode=0\nExecMainStatus=0\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nJob=\nInvocationID=\n",
+    ];
+
     #[test]
     fn manager_evidence_stays_pending_until_exact_terminal_job() {
         let intent = manager_intent_fixture();
@@ -23998,10 +24134,10 @@ time.sleep(120)
     fn manager_evidence_accepts_captured_systemd_numeric_exit_after_deadline() {
         let mut intent = manager_intent_fixture();
         intent.verb = "stop".to_owned();
-        intent.target_unit = "iroha3d-taira-validator-1.service".to_owned();
+        intent.target_unit = "taira-kusd-validator-1.service".to_owned();
         // Actual systemctl show properties from a completed retained oneshot.
         // ExecMainCode is numeric even though ExecStart renders code=exited.
-        let captured = b"ActiveState=active\nExecMainCode=1\nExecMainStatus=0\nExecStart={ path=/usr/bin/systemctl ; argv[]=/usr/bin/systemctl stop iroha3d-taira-validator-1.service ; ignore_errors=no ; start_time=[Mon 2026-09-07 23:57:26 UTC] ; stop_time=[Mon 2026-09-07 23:57:26 UTC] ; pid=25862 ; code=exited ; status=0 }\nInvocationID=b706c56d582b49e5b9e580fdd5d4ee14\nJob=\nLoadState=loaded\nResult=success\nSubState=exited\n";
+        let captured = b"ActiveState=active\nExecMainCode=1\nExecMainStatus=0\nExecStart={ path=/usr/bin/systemctl ; argv[]=/usr/bin/systemctl stop taira-kusd-validator-1.service ; ignore_errors=no ; start_time=[Mon 2026-09-07 23:57:26 UTC] ; stop_time=[Mon 2026-09-07 23:57:26 UTC] ; pid=25862 ; code=exited ; status=0 }\nInvocationID=b706c56d582b49e5b9e580fdd5d4ee14\nJob=\nLoadState=loaded\nResult=success\nSubState=exited\n";
         assert_eq!(
             classify_manager_operation_at(captured, &intent, intent.action_deadline_unix_ms + 1,)
                 .expect("retained successful stop remains observable after its mutation deadline"),
@@ -24057,6 +24193,63 @@ time.sleep(120)
                 .expect("canonical nonzero status"),
                 ManagerOperationEvidence::Rejected
             );
+        }
+    }
+
+    #[test]
+    fn manager_evidence_of_an_absent_unit_has_no_command_and_only_empty_values() {
+        let intent = manager_intent_fixture();
+        let classify =
+            |evidence: &str| classify_manager_operation_evidence(evidence.as_bytes(), &intent);
+        for absent in ABSENT_MANAGER_UNIT {
+            assert_eq!(
+                classify(absent).expect("absent unit"),
+                ManagerOperationEvidence::Absent
+            );
+        }
+        let absent = ABSENT_MANAGER_UNIT[0];
+        for command in [
+            "",
+            "{ path=/usr/bin/systemctl ; argv[]=/usr/bin/systemctl restart taira-validator-1.service ; }",
+        ] {
+            assert!(classify(&format!("{absent}ExecStart={command}\n")).is_err());
+        }
+        for (empty, changed) in [
+            ("ActiveState=inactive\n", "ActiveState=active\n"),
+            ("ActiveState=inactive\n", "ActiveState=failed\n"),
+            ("SubState=dead\n", "SubState=running\n"),
+            ("Result=success\n", "Result=exit-code\n"),
+            ("ExecMainCode=0\n", "ExecMainCode=1\n"),
+            ("ExecMainStatus=0\n", "ExecMainStatus=5\n"),
+            (
+                "InvocationID=\n",
+                "InvocationID=0123456789abcdef0123456789abcdef\n",
+            ),
+            ("Job=\n", "Job=42\n"),
+            ("LoadState=not-found\n", "LoadState=loaded\n"),
+            ("LoadState=not-found\n", "LoadState=masked\n"),
+            ("LoadState=not-found\n", "LoadState=error\n"),
+        ] {
+            assert!(
+                classify(&absent.replace(empty, changed)).is_err(),
+                "{changed}"
+            );
+        }
+        for line in absent.split_inclusive('\n') {
+            assert!(
+                classify(&absent.replace(line, "")).is_err(),
+                "without {line}"
+            );
+        }
+        for (active, sub) in [("active", "exited"), ("activating", "start")] {
+            let loaded = String::from_utf8(manager_evidence(active, sub, "success", "0", ""))
+                .expect("UTF-8 fixture");
+            let without_command = loaded
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("ExecStart="))
+                .collect::<String>();
+            assert!(classify(&loaded).is_ok());
+            assert!(classify(&without_command).is_err(), "loaded {active}");
         }
     }
 
@@ -24119,20 +24312,14 @@ time.sleep(120)
     #[test]
     fn manager_recovery_uses_immutable_mutation_deadline_but_observes_terminal_state() {
         let intent = manager_intent_fixture();
-        let absent = manager_evidence("inactive", "dead", "success", "0", "")
-            .into_iter()
-            .collect::<Vec<_>>();
-        let absent = String::from_utf8(absent)
-            .expect("UTF-8")
-            .replace("LoadState=loaded", "LoadState=not-found")
-            .into_bytes();
+        let absent = ABSENT_MANAGER_UNIT[0].as_bytes();
         assert_eq!(
-            classify_manager_operation_at(&absent, &intent, intent.action_deadline_unix_ms - 1,)
+            classify_manager_operation_at(absent, &intent, intent.action_deadline_unix_ms - 1,)
                 .expect("pre-deadline absence remains retryable"),
             ManagerOperationEvidence::Absent
         );
         assert_eq!(
-            classify_manager_operation_at(&absent, &intent, intent.action_deadline_unix_ms,)
+            classify_manager_operation_at(absent, &intent, intent.action_deadline_unix_ms,)
                 .expect("deadline makes proven absence terminal"),
             ManagerOperationEvidence::Rejected
         );
@@ -24411,7 +24598,7 @@ time.sleep(120)
 
     #[test]
     fn vacant_namespace_missing_representative_does_not_hide_live_mount() {
-        let roots = [Path::new("/var/lib/taira/validator-1")];
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
         let mut seen = BTreeSet::new();
         inspect_process_namespace_evidence(
             &roots,
@@ -24432,7 +24619,7 @@ time.sleep(120)
             || {
                 opened_live_representative = true;
                 Ok(std::io::Cursor::new(
-                    &b"36 22 0:1 /var/lib/taira/validator-1 /mnt/held rw - ext4 /dev/sda rw\n"[..],
+                    &b"36 22 0:1 /data/taira-kusd/var/lib/taira/validator-1 /mnt/held rw - ext4 /dev/sda rw\n"[..],
                 ))
             },
         );
@@ -24443,7 +24630,7 @@ time.sleep(120)
 
     #[test]
     fn vacant_namespace_successful_scan_deduplicates_without_opening_again() {
-        let roots = [Path::new("/var/lib/taira/validator-1")];
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
         let mut seen = BTreeSet::new();
         inspect_process_namespace_evidence(
             &roots,
@@ -24477,7 +24664,7 @@ time.sleep(120)
             }
         }
 
-        let roots = [Path::new("/var/lib/taira/validator-1")];
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
         let mut seen = BTreeSet::new();
         let error = inspect_process_namespace_evidence(
             &roots,
@@ -24505,9 +24692,185 @@ time.sleep(120)
         assert!(seen.is_empty());
     }
 
+    /// Hands out its text, then fails as procfs does when the process ends under the reader.
+    struct EndedRead(std::io::Cursor<&'static [u8]>, rustix::io::Errno);
+    impl Read for EndedRead {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buffer)? {
+                0 => Err(self.1.into()),
+                count => Ok(count),
+            }
+        }
+    }
+
+    #[test]
+    fn vacant_namespace_process_that_ends_is_skipped_without_marking() {
+        use rustix::io::Errno;
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
+        let mounts = &b"36 22 0:1 / / rw - ext4 /dev/sda rw\n"[..];
+        let mut seen = BTreeSet::new();
+        for namespace in [None, Some(PathBuf::from("mnt:[42]"))] {
+            for errno in [Errno::NOENT, Errno::SRCH] {
+                inspect_process_namespace_evidence(&roots, namespace.clone(), &mut seen, || {
+                    Err::<std::io::Empty, _>(errno.into())
+                })
+                .expect("the process ended before its evidence was opened");
+                for read in [&b""[..], mounts] {
+                    inspect_process_namespace_evidence(
+                        &roots,
+                        namespace.clone(),
+                        &mut seen,
+                        || Ok(EndedRead(std::io::Cursor::new(read), errno)),
+                    )
+                    .expect("the process ended while its evidence was read");
+                }
+            }
+            for errno in [Errno::ACCESS, Errno::PERM, Errno::IO, Errno::INVAL] {
+                assert!(
+                    inspect_process_namespace_evidence(
+                        &roots,
+                        namespace.clone(),
+                        &mut seen,
+                        || { Err::<std::io::Empty, _>(errno.into()) }
+                    )
+                    .is_err()
+                );
+                assert!(
+                    inspect_process_namespace_evidence(
+                        &roots,
+                        namespace.clone(),
+                        &mut seen,
+                        || { Ok(EndedRead(std::io::Cursor::new(mounts), errno)) }
+                    )
+                    .is_err()
+                );
+            }
+        }
+        assert!(
+            seen.is_empty(),
+            "partial evidence must not mark the namespace"
+        );
+    }
+
+    #[test]
+    fn vacant_namespace_doubtful_errors_need_a_second_lookup() {
+        use rustix::io::Errno;
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
+        let mut seen = BTreeSet::new();
+        for doubtful in [Errno::INVAL, Errno::ACCESS] {
+            let mut inspect = |open: Errno, lookup: std::io::Result<PathBuf>| {
+                inspect_process_namespace_evidence(
+                    &roots,
+                    Some(PathBuf::from("mnt:[42]")),
+                    &mut seen,
+                    || {
+                        let file = Err::<std::io::Empty, _>(open.into());
+                        unless_process_is_gone(file, doubtful, || lookup)
+                    },
+                )
+            };
+            for gone in [Errno::NOENT, Errno::SRCH] {
+                inspect(doubtful, Err(gone.into())).expect("the process ended");
+            }
+            for alive in [
+                Ok(PathBuf::from("mnt:[42]")),
+                Ok(PathBuf::from("mnt:[43]")),
+                Err(Errno::ACCESS.into()),
+                Err(Errno::INVAL.into()),
+            ] {
+                let error = inspect(doubtful, alive).expect_err("a live process must be readable");
+                assert_eq!(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error),
+                    Some(doubtful.raw_os_error())
+                );
+            }
+            // No other failure is excused by the second lookup.
+            for errno in [Errno::INVAL, Errno::ACCESS, Errno::PERM, Errno::IO] {
+                if errno != doubtful {
+                    assert!(inspect(errno, Err(Errno::NOENT.into())).is_err());
+                }
+            }
+            unless_process_is_gone(Ok(()), doubtful, || -> std::io::Result<()> {
+                panic!("readable evidence needs no second lookup")
+            })
+            .expect("a live process is readable");
+        }
+        assert!(seen.is_empty());
+    }
+
+    /// The errors of the real procfs, from own children of this test. This needs no privilege.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vacant_namespace_evidence_survives_a_real_process_that_ends() {
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
+        let start = || {
+            let child = std::process::Command::new("sleep").arg("600").spawn();
+            let child = child.expect("start a process");
+            let proc_root = Path::new("/proc").join(child.id().to_string());
+            (child, proc_root)
+        };
+        let end = |child: &mut std::process::Child| {
+            child.kill().expect("end the process");
+            child.wait().expect("reap the process");
+        };
+        let mounts = |proc_root: &Path| {
+            let file = File::open(proc_root.join("mountinfo"));
+            unless_process_is_gone(file, rustix::io::Errno::INVAL, || {
+                read_process_link(&proc_root.join("ns/mnt"))
+            })
+        };
+        let mut seen = BTreeSet::new();
+
+        // Reaped while its descriptors are listed and while its maps are read.
+        let (mut child, proc_root) = start();
+        let mut descriptors = fs::read_dir(proc_root.join("fd")).expect("list a live process");
+        let maps = File::open(proc_root.join("maps")).expect("open the maps of a live process");
+        end(&mut child);
+        // The kernel reports `ENOENT` here. A C library may turn it into the end of the list.
+        if let Some(error) = descriptors.find_map(std::result::Result::err) {
+            assert!(process_is_gone(&error), "{error}");
+        }
+        let error = (&maps).read_to_end(&mut Vec::new()).expect_err("vanished");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(rustix::io::Errno::SRCH.raw_os_error())
+        );
+        inspect_process_namespace_evidence(&roots, None, &mut seen, || Ok(maps)).unwrap();
+        let namespace = || Some(PathBuf::from("mnt:[42]"));
+        inspect_process_namespace_evidence(&roots, namespace(), &mut seen, || mounts(&proc_root))
+            .unwrap();
+
+        // Ended, but not reaped: the process entry remains without a mount namespace.
+        let (mut child, proc_root) = start();
+        fs::read_link(proc_root.join("ns/mnt")).expect("a live process has a namespace");
+        child.kill().expect("end the process");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while fs::read_link(proc_root.join("ns/mnt")).is_ok() {
+            assert!(Instant::now() < deadline, "the process did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = File::open(proc_root.join("mountinfo")).expect_err("no namespace is left");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(rustix::io::Errno::INVAL.raw_os_error())
+        );
+        inspect_process_namespace_evidence(&roots, namespace(), &mut seen, || mounts(&proc_root))
+            .unwrap();
+        assert!(seen.is_empty(), "no evidence was read completely");
+        child.wait().expect("reap the process");
+
+        let (mut child, proc_root) = start();
+        inspect_process_namespace_evidence(&roots, namespace(), &mut seen, || mounts(&proc_root))
+            .unwrap();
+        end(&mut child);
+        assert_eq!(seen, BTreeSet::from([PathBuf::from("mnt:[42]")]));
+    }
+
     #[test]
     fn vacant_namespace_evidence_keeps_utf8_and_exact_size_bounds() {
-        let roots = [Path::new("/var/lib/taira/validator-1")];
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
         let mut seen = BTreeSet::new();
         for bytes in [vec![0xff], vec![b' '; 4 * 1024 * 1024 + 1]] {
             assert!(
@@ -24555,7 +24918,7 @@ time.sleep(120)
 
     #[test]
     fn vacant_namespace_maps_evidence_is_always_scanned() {
-        let roots = [Path::new("/var/lib/taira/validator-1")];
+        let roots = [Path::new("/data/taira-kusd/var/lib/taira/validator-1")];
         let mut seen = BTreeSet::from([PathBuf::from("mnt:[42]")]);
         let mut opened = 0;
         inspect_process_namespace_evidence(&roots, None, &mut seen, || {
@@ -24569,7 +24932,8 @@ time.sleep(120)
             inspect_process_namespace_evidence(&roots, None, &mut seen, || {
                 opened += 1;
                 Ok(std::io::Cursor::new(
-                    &b"0000-1000 r-xp 0 00:01 1 /var/lib/taira/validator-1/state\n"[..],
+                    &b"0000-1000 r-xp 0 00:01 1 /data/taira-kusd/var/lib/taira/validator-1/state\n"
+                        [..],
                 ))
             })
             .is_err()
@@ -24746,19 +25110,19 @@ time.sleep(120)
     #[test]
     fn vacancy_matches_path_components_and_rejects_hidden_entries_and_dangling_selectors() {
         let roots = [
-            Path::new("/srv/taira/taira-validator-1"),
-            Path::new("/var/lib/taira/taira-validator-1"),
+            Path::new("/data/taira-kusd/srv/taira/taira-validator-1"),
+            Path::new("/data/taira-kusd/var/lib/taira/taira-validator-1"),
         ];
         assert!(target_path_is_occupied(
-            Path::new("/srv/taira/taira-validator-1/current/bin/iroha3d_taira"),
+            Path::new("/data/taira-kusd/srv/taira/taira-validator-1/current/bin/iroha3d_taira"),
             &roots
         ));
         assert!(target_path_is_occupied(
-            Path::new("/var/lib/taira/taira-validator-1/data (deleted)"),
+            Path::new("/data/taira-kusd/var/lib/taira/taira-validator-1/data (deleted)"),
             &roots
         ));
         assert!(!target_path_is_occupied(
-            Path::new("/srv/taira/taira-validator-10/current"),
+            Path::new("/data/taira-kusd/srv/taira/taira-validator-10/current"),
             &roots
         ));
         for root in roots {
@@ -24766,7 +25130,7 @@ time.sleep(120)
             assert!(target_path_is_occupied(&deleted, &roots));
         }
         assert!(!target_path_is_occupied(
-            Path::new("/var/lib/taira/taira-validator-10 (deleted)"),
+            Path::new("/data/taira-kusd/var/lib/taira/taira-validator-10 (deleted)"),
             &roots
         ));
         let directory = tempfile::tempdir().expect("vacancy fixture");
@@ -24950,8 +25314,12 @@ time.sleep(120)
             .admitted_release_root()
             .expect("admitted prior release");
         assert!(require_cleanup_release_not_prior(&admitted, "release", prior).is_err());
-        require_cleanup_release_not_prior(&admitted, "release", Path::new("/srv/taira/unrelated"))
-            .expect("other release is checked by the remaining cleanup admission rules");
+        require_cleanup_release_not_prior(
+            &admitted,
+            "release",
+            Path::new("/data/taira-kusd/srv/taira/unrelated"),
+        )
+        .expect("other release is checked by the remaining cleanup admission rules");
     }
 
     #[test]
@@ -25173,15 +25541,15 @@ time.sleep(120)
         for name in [first_boot::TOKEN, first_boot::TOKEN_STAGING] {
             let path = directory.path().join(name);
             fs::write(&path, b"").unwrap();
-            require_reconcilable_fresh_state_entries(directory.path()).unwrap();
+            require_reconcilable_fresh_state_entries(directory.path(), false).unwrap();
             fs::remove_file(path).unwrap();
         }
         fs::write(directory.path().join(first_boot::TOKEN), b"").unwrap();
         fs::write(directory.path().join(first_boot::TOKEN_STAGING), b"").unwrap();
-        assert!(require_reconcilable_fresh_state_entries(directory.path()).is_err());
+        assert!(require_reconcilable_fresh_state_entries(directory.path(), false).is_err());
         fs::remove_file(directory.path().join(first_boot::TOKEN_STAGING)).unwrap();
         fs::create_dir(directory.path().join("sumeragi-records")).unwrap();
-        assert!(require_reconcilable_fresh_state_entries(directory.path()).is_err());
+        assert!(require_reconcilable_fresh_state_entries(directory.path(), false).is_err());
     }
 
     #[cfg(unix)]
@@ -25199,7 +25567,7 @@ time.sleep(120)
                 .expect("private staging fixture");
             File::open(&staging).unwrap().sync_all().unwrap();
             let inode = fs::symlink_metadata(&staging).unwrap().ino();
-            require_reconcilable_fresh_state_entries(state)
+            require_reconcilable_fresh_state_entries(state, false)
                 .expect("exact unpublished marker reaches the strict publication recovery");
             assert_eq!(fs::read(&staging).unwrap(), contents);
             assert_eq!(fs::symlink_metadata(&staging).unwrap().ino(), inode);
@@ -25212,7 +25580,7 @@ time.sleep(120)
             for name in RESET_GENERATED_ENTRIES {
                 fs::create_dir(state.join(name)).expect("generated child namespace");
             }
-            require_reconcilable_fresh_state_entries(state)
+            require_reconcilable_fresh_state_entries(state, false)
                 .expect("published marker and generated children retain the existing namespace");
             assert_eq!(fs::symlink_metadata(&published).unwrap().ino(), inode);
         }
@@ -25234,14 +25602,14 @@ time.sleep(120)
             let foreign = state.join(name);
             fs::write(&foreign, b"preserve conflicting entry").unwrap();
             assert!(
-                require_reconcilable_fresh_state_entries(state).is_err(),
+                require_reconcilable_fresh_state_entries(state, false).is_err(),
                 "{name}"
             );
             assert_eq!(fs::read(&staging).unwrap(), bytes);
             assert_eq!(fs::read(&foreign).unwrap(), b"preserve conflicting entry");
             fs::remove_file(foreign).unwrap();
         }
-        require_reconcilable_fresh_state_entries(state)
+        require_reconcilable_fresh_state_entries(state, false)
             .expect("only the owned unpublished slot remains for publisher validation");
         assert_eq!(fs::read(&staging).unwrap(), bytes);
     }

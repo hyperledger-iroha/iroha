@@ -37,15 +37,20 @@ mod contract_lifecycle;
 mod deferred_consent;
 pub(crate) mod generic_carriers;
 mod global_foundation;
-pub(crate) use global_foundation::{GlobalFoundation, names_global_foundation};
+#[cfg(test)]
+pub(super) use global_foundation::print_selection_identities;
+pub(crate) use global_foundation::{GlobalFoundation, SccpRouteInventory, names_global_foundation};
 pub use global_foundation::{
     LOCAL_TIME_IRONWOOD_PARAMETER, axt_source_receipts_genesis_parameter_v1,
     citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter, has_foundation_form,
     local_time_ironwood_genesis_v1, npos_election_genesis_parameter_v1,
     private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
-    sccp_genesis_parameter_v1, sccp_solana_citizen_referenda_genesis_parameter_v1,
-    sccp_solana_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
-    taira_genesis_parameter_v1,
+    sccp_genesis_parameter_v1, sccp_testnets_citizen_referenda_genesis_parameter_v1,
+    sccp_testnets_genesis_parameter_v1, sccp_testnets_private_payments_genesis_parameter_v1,
+    sccp_testnets_private_payments_mldsa_polls_tokens_genesis_parameter_v1,
+    sccp_testnets_private_payments_polls_genesis_parameter_v1,
+    sccp_testnets_private_payments_polls_tokens_genesis_parameter_v1,
+    sorafs_reliability_genesis_parameter_v1,
 };
 mod ironwood_signing_keys;
 pub(crate) mod ivm_c10;
@@ -311,7 +316,9 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
         },
         taira_activation::ScheduleTairaTimeIronwoodV1,
         taira_keyed_state::ScheduleTairaKeyedStateV1,
-        taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+        taira_parliament_bootstrap::{
+            ScheduleCompactTairaParliamentBootstrapV1, ScheduleTairaParliamentBootstrapV1,
+        },
         taira_read_scope::ScheduleTairaReadScopeV1,
     };
     !matches!(
@@ -326,6 +333,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             | ScheduleTairaReadScopeV1::WIRE_ID
             | ScheduleParliamentCandidateActivationV1::WIRE_ID
             | ScheduleTairaParliamentBootstrapV1::WIRE_ID
+            | ScheduleCompactTairaParliamentBootstrapV1::WIRE_ID
     )
 }
 
@@ -1067,6 +1075,7 @@ impl ReleaseCatalog {
         }
         catalog.publish_parameter_additions(parameters::PARAMETERS)?;
         catalog.ironwood = Some(super::ironwood::build_catalog(&mut catalog)?);
+        catalog.compile_plain_ironwood_signing_keys()?;
         let baseline = catalog.baseline.clone();
         catalog.lifecycle = catalog.lifecycle_successor(&baseline)?;
         catalog.lifecycle_id = catalog.lifecycle.id()?;
@@ -1862,10 +1871,7 @@ impl ReleaseCatalog {
             .find(|addition| addition.module == module)
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
         let addition = if module == additions::ACCOUNT_SIGNING_KEYS.module {
-            self.signing_key_compositions
-                .get(&current.services_profile)
-                .filter(|(storage, _)| storage == &current.installed_storage)
-                .map_or(addition, |(_, standalone)| standalone)
+            self.account_signing_keys_for(addition, current)
         } else if module == additions::PARLIAMENT_ECONOMICS.module {
             self.parliament_economics_for(current)?
         } else if module == additions::KAGEMUSHA_SPARTAN.module {

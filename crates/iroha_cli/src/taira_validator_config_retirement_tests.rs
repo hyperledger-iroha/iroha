@@ -88,11 +88,22 @@ fn retirement_expands_only_retained_kura_and_preserves_explicit_caps() {
 }
 
 #[test]
-fn retirement_expands_the_shipped_taira_profile_without_changing_other_fields() {
-    let original = include_bytes!("../../../configs/soranexus/taira/config.toml");
-    let (output, changed) = project(original, None).unwrap();
+fn retirement_expands_the_first_taira_profile_without_changing_other_fields() {
+    let shipped = include_str!("../../../configs/soranexus/taira/config.toml");
+    // A new network starts with its final storage profile. Nothing migrates it.
+    let (output, changed) = project(shipped.as_bytes(), None).unwrap();
+    assert!(!changed);
+    assert_eq!(output.as_slice(), shipped.as_bytes());
+
+    let first: toml::Table = toml::from_str(BASE_STORAGE).unwrap();
+    let mut original: toml::Table = toml::from_str(shipped).unwrap();
+    original["nexus"]
+        .as_table_mut()
+        .unwrap()
+        .insert("storage".into(), first["nexus"]["storage"].clone());
+    let (output, changed) = project(toml::to_string(&original).unwrap().as_bytes(), None).unwrap();
     assert!(changed);
-    let mut expected: toml::Table = toml::from_str(std::str::from_utf8(original).unwrap()).unwrap();
+    let mut expected = original;
     let storage = expected["nexus"]["storage"].as_table_mut().unwrap();
     storage.insert(
         "local_budget_bytes".into(),
@@ -250,6 +261,14 @@ fn retirement_checks_each_projected_runtime_before_staging() {
     let (candidate, changed) = project(source.as_bytes(), None).unwrap();
     assert!(changed);
     validate_config(&candidate, path).unwrap();
+    let canonical = source
+        .replace("4294967296", "21474836480")
+        .replace("kura_blocks_bps = 2500", "kura_blocks_bps = 8500")
+        .replace("wsv_snapshots_bps = 1250", "wsv_snapshots_bps = 250")
+        .replace("sorafs_bps = 6250", "sorafs_bps = 1250");
+    let (unchanged, changed) = project(canonical.as_bytes(), None).unwrap();
+    assert!(!changed);
+    validate_config(&unchanged, path).unwrap();
     let staged = std::str::from_utf8(&candidate).unwrap();
     for drift in [
         staged.replace("8589934592", "5368709120"),
@@ -342,7 +361,7 @@ fn ram_lfe_selection_rejects_other_shapes() {
 
 #[test]
 fn retained_ram_lfe_input_is_an_operation_sibling() {
-    let parent = Path::new("/srv/taira/taira-validator-1/releases/c/config");
+    let parent = Path::new("/data/taira-kusd/srv/taira/taira-validator-1/releases/c/config");
     assert_eq!(
         retained_ram_lfe(&parent.join(".config.toml.update-1.retirement-original")).unwrap(),
         parent.join(".config.toml.update-1.retirement-ram-lfe")

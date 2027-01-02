@@ -14,6 +14,7 @@ use iroha_torii_shared::multisig_execution_evidence::{
     MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1, MultisigExecutionEvidenceRefV1,
     dictionary::{Dictionary, MEDIA_TYPE, REQUEST_HEADER},
 };
+use native_projection_response::view_after_busy;
 use norito::json::{BoundedJsonError, JsonSerialize as _, JsonWriteSink};
 use std::str::FromStr;
 const ROUTE: &str =
@@ -62,28 +63,35 @@ pub async fn handler(
     let mut admission = acquire_query_admission(app.as_ref(), true).await?;
     history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)?;
     let bytes = app.query_fanout_working_set_bytes;
-    let memory = crate::acquire_query_pool_credit(&app, bytes)
-        .await
-        .ok_or_else(capacity)?;
-    let memory = QueryFanoutMemoryReservation::new(memory);
-    // Tip certification is a finality read under that route's own bodyless admission,
-    // taken without waiting after the response credit so neither waits holding the other.
-    if admission.fanout_memory.is_none() {
-        admission.fanout_memory = Some(match crate::try_acquire_bodyless_finality_memory(&app) {
-            Ok(reservation) => reservation,
+    // Tip certification is a finality read under that route's own bodyless admission. It
+    // queues together with the response credit, so neither waits holding the other.
+    let memory = if admission.fanout_memory.is_none() {
+        let envelope = match QueryFanoutMemoryEnvelope::for_bodyless_finality(bytes) {
+            Ok(envelope) => envelope,
             Err(response) => return Ok(response),
-        });
-    }
+        };
+        let (read, response) =
+            crate::ledger_state_rows::read_and_response_memory(&app, envelope).await?;
+        admission.fanout_memory = Some(read);
+        response
+    } else {
+        QueryFanoutMemoryReservation::new(
+            crate::acquire_query_pool_credit(&app, bytes)
+                .await
+                .ok_or_else(capacity)?,
+        )
+    };
     let owner = history_producer::HistoryProducerOwner::from_admission(&admission)?;
     let budget = AllocationBudget::new(bytes);
     let max_response = app
         .torii_proxy_max_response_bytes
         .min(MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1);
     let state = app.state.clone();
+    let waiters = app.auth_publication_waiters.clone();
     let response = finality_interval::run_with_stop(admission, owner, move |owner, cancelled| {
         let memory = memory;
         let dictionary = dictionary.as_deref();
-        let retained_tip = certified_tip(&state, &owner, deadline, &cancelled)?;
+        let retained_tip = certified_tip(&state, &waiters, &owner, deadline, &cancelled)?;
         let tip = retained_tip.as_ref();
         let height = tip.height();
         let context_id = Hash::prehashed(*tip.id().0.as_ref());
@@ -92,8 +100,9 @@ pub async fn handler(
             multisig_proposal_terminal_execution_state_key(entrypoint, &account, &proposal),
         ];
         check_request_stop(deadline, &cancelled)?;
-        let mut body = state
-            .with_native_multisig_execution_snapshot_with_reference_v1(
+        // The capture opens its own view of the certified tip and waits for it the same way.
+        let mut body = CoreState::snapshot_after_busy(&waiters, deadline, || {
+            state.with_native_multisig_execution_snapshot_with_reference_v1(
                 tip,
                 &keys,
                 &budget,
@@ -122,7 +131,8 @@ pub async fn handler(
                     Ok(body)
                 },
             )
-            .map_err(snapshot_error)?;
+        })
+        .map_err(snapshot_error)?;
         check_request_stop(deadline, &cancelled)?;
         let encoded_dictionary = dictionary.and_then(|dictionary| {
             let compressed = compress_evidence(&body, dictionary, &budget)?;
@@ -175,13 +185,14 @@ pub async fn handler(
 /// certified frame; optional retention failure can require a longer direct proof walk.
 fn certified_tip(
     state: &CoreState,
+    waiters: &AllocationBudget,
     owner: &history_producer::HistoryProducerOwner,
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<impl AsRef<CommittedBlock> + use<>, Error> {
     check_request_stop(deadline, cancelled)?;
     let height = {
-        let view = state.try_view_once().map_err(|_| unavailable())?;
+        let view = view_after_busy(state, waiters, deadline).map_err(|_| unavailable())?;
         check_request_stop(deadline, cancelled)?;
         u64::try_from(view.height())
             .ok()
@@ -606,18 +617,20 @@ mod tests {
         };
         let deadline = Instant::now() + Duration::from_secs(60);
         let running = AtomicBool::new(false);
-        let tip = certified_tip(chain.state(), &owner(), deadline, &running).unwrap();
+        let waiters = AllocationBudget::new(1 << 20);
+        let tip = certified_tip(chain.state(), &waiters, &owner(), deadline, &running).unwrap();
         assert_eq!(tip.as_ref().height(), 4);
         assert_eq!(tip.as_ref().id(), chain.committed(4).id());
         drop(tip);
         // A later tip certifies the new height from the same State's ladder.
         chain.commit(Vec::new());
-        let tip = certified_tip(chain.state(), &owner(), deadline, &running).unwrap();
+        let tip = certified_tip(chain.state(), &waiters, &owner(), deadline, &running).unwrap();
         assert_eq!(tip.as_ref().id(), chain.committed(5).id());
         drop(tip);
         // A stopped request is unavailable rather than answered from an older cut.
+        let stopped = AtomicBool::new(true);
         assert!(matches!(
-            certified_tip(chain.state(), &owner(), deadline, &AtomicBool::new(true)),
+            certified_tip(chain.state(), &waiters, &owner(), deadline, &stopped),
             Err(Error::AppServiceUnavailable { .. })
         ));
         assert_eq!(pool.available_bytes(), 48_000_000);
@@ -644,6 +657,7 @@ mod tests {
         let consumed = owner.allocation_context().consumed_allocated_bytes();
         let result = certified_tip(
             chain.state(),
+            &AllocationBudget::new(1 << 20),
             &owner,
             Instant::now(),
             &AtomicBool::new(false),
@@ -774,6 +788,7 @@ mod tests {
                 let stopped = matches!(
                     certified_tip(
                         &state,
+                        &AllocationBudget::new(1 << 20),
                         &owner,
                         Instant::now() + Duration::from_secs(60),
                         &cancelled

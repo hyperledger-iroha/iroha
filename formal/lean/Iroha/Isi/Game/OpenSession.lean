@@ -54,7 +54,8 @@ def openGuards (ctx : Ctx A) (f : State A) (l : Ledger) (who : AccountId) (a : O
     (ctx.crypto.validManifest a.manifest, .policy),
     (stockAssetOk ctx a.manifest a.asset a.stake, .policy),
     ((openScale f l a).isSome, .policy),
-    (a.manifest.profile != ctx.crypto.stockProfile || ctx.policy.stock == .admitting, .policy) ]
+    (a.manifest.profile != ctx.crypto.stockProfile || ctx.policy.stock == .admitting, .policy),
+    (f.poolReserve (openCustody ctx a) == some false, .policy) ]
 
 /-- `assets_in_account_iter(custody)` is empty. -/
 def CustodyEmpty (l : Ledger) (c : AccountId) : Prop := ∀ k : AssetKey, k.account = c → l.bal k = none
@@ -199,6 +200,14 @@ theorem openSession_stock_admission {ctx : Ctx A} {who : AccountId} {a : OpenArg
   simp only [openGuards, passed_cons] at hg
   simpa [hp] using hg.2.2.2.2.2.2.2.1
 
+/-- The custody of a new session is never the reserve of a private pool, which could not pay out. -/
+theorem openSession_reserve {ctx : Ctx A} {who : AccountId} {a : OpenArgs}
+    {w w' : World (State A)} (h : (openSession ctx who a).run w = .ok ((), w')) :
+    w.fam.poolReserve (openCustody ctx a) = some false := by
+  obtain ⟨hg, _⟩ := openSession_ok.1 h
+  simp only [openGuards, passed_cons] at hg
+  simpa using hg.2.2.2.2.2.2.2.2.1
+
 isi "iroha.instruction.v1::game::OpenGameSessionV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for OpenGameSessionV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn stock_admission_open",
@@ -208,12 +217,13 @@ isi "iroha.instruction.v1::game::OpenGameSessionV1" where
     "crates/iroha_data_model/src/game.rs::game_session_records! {",
     "crates/iroha_data_model/src/game.rs::impl TryFrom<SignedStockCheckpointV1> for SignedGameCheckpointV1",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn save(st",
-    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes"]
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn update_session_indexes",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn backs_privacy_pool("]
   model := openSession
   characterization := [openSession_ok]
   effects := [openSession_within]
   authority := [openSession_authority, openSession_stock, openSession_stock_admission]
   conservation := [openSession_value]
-  invariant := [openSession_once]
+  invariant := [openSession_once, openSession_reserve]
 
 end Iroha.Isi.Game

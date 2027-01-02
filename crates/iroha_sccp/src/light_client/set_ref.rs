@@ -22,8 +22,15 @@ pub(super) struct SetFrameRef<'a, T> {
 }
 
 impl<'a, T> SetFrameRef<'a, T> {
-    pub(super) const fn ethereum(value: &'a T) -> Self {
-        Self { tag: 0, value }
+    pub(super) const fn ethereum(network: SccpNetworkV1, value: &'a T) -> Self {
+        Self {
+            tag: match network {
+                SccpNetworkV1::EthereumMainnet => 0,
+                SccpNetworkV1::EthereumSepolia => 5,
+                _ => panic!("expected Ethereum profile"),
+            },
+            value,
+        }
     }
     pub(super) const fn bsc(value: &'a T) -> Self {
         Self { tag: 1, value }
@@ -37,6 +44,9 @@ impl<'a, T> SetFrameRef<'a, T> {
             },
             value,
         }
+    }
+    pub(super) const fn solana(value: &'a T) -> Self {
+        Self { tag: 4, value }
     }
 }
 
@@ -150,6 +160,25 @@ impl SerializePayload for TonEpochRef<'_> {
     }
 }
 
+/// Solana validators borrowing a verified roster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SolanaEpochRef<'a> {
+    pub(super) epoch: u64,
+    pub(super) set_program: [u8; 32],
+    pub(super) shred_version: u16,
+    pub(super) validators: &'a [u8],
+}
+
+impl SerializePayload for SolanaEpochRef<'_> {
+    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), norito::Error> {
+        write_len_prefixed(writer, &self.epoch)?;
+        norito::core::write_len(writer, 32)?;
+        writer.write_all(&self.set_program)?;
+        write_len_prefixed(writer, &self.shred_version)?;
+        write_len_prefixed(writer, &self.validators)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,23 +226,57 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_solana_sets_reproduce_the_single_canonical_frame() {
+        use crate::light_client::solana::{SOLANA_VALIDATOR_BYTES, SolanaEpochV1};
+        for count in [0, 1, 485] {
+            let set = SolanaEpochV1 {
+                epoch: 1_131,
+                set_program: [6; 32],
+                shred_version: 9_065,
+                validators: vec![7; count * SOLANA_VALIDATOR_BYTES],
+            };
+            let borrowed = SolanaEpochRef {
+                epoch: set.epoch,
+                set_program: set.set_program,
+                shred_version: set.shred_version,
+                validators: &set.validators,
+            };
+            assert_eq!(
+                norito::encode_canonical(&SetFrameRef::solana(&borrowed)).unwrap(),
+                SccpLcSetDataV1::SolanaTestnet(set).to_frame().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn borrowed_ethereum_and_ton_sets_reproduce_the_single_canonical_frame() {
         let committee = EthereumNativeSyncCommitteeV1 {
             public_keys: vec![vec![7; 48]; 512],
             aggregate_public_key: vec![9; 48],
         };
-        let ethereum = SccpLcSetDataV1::Ethereum(EthereumSyncCommitteeSetV1 {
+        let ethereum = EthereumSyncCommitteeSetV1 {
             period: 17,
             committee: committee.clone(),
-        });
+        };
         let borrowed = EthereumSetRef {
             period: 17,
             committee: &committee,
         };
-        assert_eq!(
-            norito::encode_canonical(&SetFrameRef::ethereum(&borrowed)).unwrap(),
-            ethereum.to_frame().unwrap()
-        );
+        for (network, owned) in [
+            (
+                SccpNetworkV1::EthereumMainnet,
+                SccpLcSetDataV1::Ethereum(ethereum.clone()),
+            ),
+            (
+                SccpNetworkV1::EthereumSepolia,
+                SccpLcSetDataV1::EthereumSepolia(ethereum),
+            ),
+        ] {
+            assert_eq!(
+                norito::encode_canonical(&SetFrameRef::ethereum(network, &borrowed)).unwrap(),
+                owned.to_frame().unwrap()
+            );
+        }
 
         for count in [0, 1, 17] {
             let validators = TonValidatorConfigV1 {

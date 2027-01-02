@@ -741,3 +741,122 @@ async fn shutdown_aborts_a_response_that_never_finishes() {
         .expect("Torii test task should not panic")
         .expect("Torii test server should exit cleanly");
 }
+
+#[cfg(feature = "app_api")]
+#[tokio::test(start_paused = true)]
+async fn stalled_poll_page_releases_its_socket_and_permit_without_blocking_other_reads() {
+    use super::{PollResponse, PollSocket, serve_torii_http_connection};
+    use axum::{body::Bytes, response::Response};
+    use tokio::{sync::Semaphore, time::timeout_at};
+
+    const PAGE: usize = 934_000;
+    const STATE: usize = 2_048;
+    let pages = Arc::new(Semaphore::new(4));
+    let states = Arc::new(Semaphore::new(16));
+    let (armed, mut deadlines) = tokio::sync::mpsc::unbounded_channel();
+    let handler = |pool: Arc<Semaphore>, size: usize, lifetime: Duration| {
+        let armed = armed.clone();
+        move |axum::Extension(socket): axum::Extension<PollSocket>| {
+            let permit = pool.clone().try_acquire_owned().expect("free read slot");
+            let expires = tokio::time::Instant::now() + lifetime;
+            let response = Response::new(Body::from(Bytes::from_owner(PollResponse {
+                data: vec![b'x'; size],
+                _permit: permit,
+                _deadline: socket.arm(expires),
+            })));
+            armed.send(expires).unwrap();
+            async move { response }
+        }
+    };
+    let router = Router::new()
+        .route(
+            "/page",
+            get(handler(pages.clone(), PAGE, Duration::from_millis(300))),
+        )
+        .route(
+            "/state",
+            get(handler(states.clone(), STATE, Duration::from_millis(100))),
+        );
+    // The socket's ordinary write-progress timeout cannot satisfy the much
+    // earlier response deadline. No physical listener or real clock is needed.
+    let transport = ValidatedToriiHttpTransport::new(ToriiHttpTransport {
+        write_timeout: Duration::from_secs(30),
+        ..Default::default()
+    })
+    .unwrap();
+    let limit = NonZeroUsize::new(3).unwrap();
+    let admission = SocketAdmission::new(limit, limit);
+    let request = |path: &'static str| {
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let remote = StdSocketAddr::from((Ipv4Addr::LOCALHOST, 41_337));
+        let server = tokio::spawn(serve_torii_http_connection(
+            stream,
+            remote,
+            admission.try_acquire(remote.ip()).unwrap(),
+            router.clone(),
+            transport.config,
+            ShutdownSignal::new(),
+            transport.max_header_bytes,
+        ));
+        async move {
+            client
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            (client, server)
+        }
+    };
+    let (mut stalled, mut server) = request("/page").await;
+    let deadline = tokio::time::timeout(Duration::from_secs(1), deadlines.recv())
+        .await
+        .expect("the first request reached the handler")
+        .unwrap();
+    assert_eq!(pages.available_permits(), 3);
+    assert_eq!(states.available_permits(), 16);
+    for (path, size) in [("/state", STATE), ("/page", PAGE)] {
+        let (mut reader, completed) = request(path).await;
+        timeout_at(deadline, deadlines.recv())
+            .await
+            .expect("an independent request entered before the first page expired")
+            .unwrap();
+        assert_eq!(
+            states.available_permits(),
+            if path == "/state" { 15 } else { 16 }
+        );
+        assert_eq!(
+            pages.available_permits(),
+            if path == "/page" { 2 } else { 3 }
+        );
+        let mut reply = Vec::new();
+        timeout_at(deadline, reader.read_to_end(&mut reply))
+            .await
+            .expect("another client can finish while the first page is stalled")
+            .unwrap();
+        completed.await.unwrap().unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200 "));
+        let body = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(reply.len() - body, size);
+        assert_eq!(states.available_permits(), 16);
+        assert_eq!(pages.available_permits(), 3);
+    }
+    assert!(
+        timeout_at(deadline - Duration::from_millis(5), &mut server)
+            .await
+            .is_err()
+    );
+    assert_eq!(pages.available_permits(), 3);
+    let _closed = timeout_at(deadline + Duration::from_millis(10), server)
+        .await
+        .expect("the total page deadline closed the socket")
+        .expect("no server panic");
+    assert_eq!(pages.available_permits(), 4);
+    assert_eq!(admission.state.lock().active, 0);
+    // No read from this client until after the server has gone away.
+    let mut truncated = Vec::new();
+    stalled.read_to_end(&mut truncated).await.unwrap();
+    assert!(truncated.starts_with(b"HTTP/1.1 200 "));
+    assert!(truncated.len() < PAGE);
+}

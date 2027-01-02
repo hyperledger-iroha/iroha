@@ -5,7 +5,7 @@ use crate::light_client::{
     SccpVerifierWorkV1, bsc, ethereum,
     profile::*,
     proof::SccpLcSegmentV1,
-    solana::{self, SolanaContext},
+    solana,
     state::{
         SccpLcStateView,
         admitted::{SccpLcAdmittedDeltaV1, SccpLcDeltaBuilderV1, SccpLcDeltaCapacityV1},
@@ -34,7 +34,12 @@ impl PreparedLcFrameV1<SccpLcBootstrapDataV1> {
     #[must_use]
     pub fn work(&self) -> SccpVerifierWorkV1 {
         let (native_headers, native_header_bytes) = match &self.value {
-            SccpLcBootstrapDataV1::Ethereum(_) | SccpLcBootstrapDataV1::Solana(_) => (0, 0),
+            SccpLcBootstrapDataV1::SolanaTestnet(value) => {
+                return solana::bootstrap_work(value).with_frame_bytes(self.encoded_len);
+            }
+            SccpLcBootstrapDataV1::Ethereum(_) | SccpLcBootstrapDataV1::EthereumSepolia(_) => {
+                (0, 0)
+            }
             SccpLcBootstrapDataV1::Bsc(value) => (
                 2,
                 (value.checkpoint_header.len() as u64)
@@ -199,7 +204,19 @@ impl<'a> PreparedLcEvidencePairV1<'a> {
     /// # Errors
     /// Rejects an unrepresentable counter sum before verifier execution.
     pub fn work(&self) -> Result<SccpVerifierWorkV1, SccpLcAttemptErrorV1> {
-        let one = |frame: &PreparedLcFrameV1<SccpLcEvidenceV1>| frame.value.work(frame.encoded_len);
+        let one = |frame: &PreparedLcFrameV1<SccpLcEvidenceV1>| {
+            match frame.get() {
+                SccpLcEvidenceV1::Ethereum(value) | SccpLcEvidenceV1::EthereumSepolia(value) => {
+                    ethereum::evidence_work(value)
+                }
+                SccpLcEvidenceV1::Bsc(value) => bsc::evidence_work(value),
+                SccpLcEvidenceV1::Ton(value) | SccpLcEvidenceV1::TonTestnet(value) => {
+                    ton::evidence_work(value)
+                }
+                SccpLcEvidenceV1::SolanaTestnet(value) => solana::evidence_work(value),
+            }
+            .with_frame_bytes(frame.encoded_len)
+        };
         one(&self.first)
             .checked_add(&one(&self.second))
             .ok_or_else(|| SccpLcError::MalformedFrame("evidence work overflows").into())
@@ -224,9 +241,12 @@ impl<'a> PreparedLcEvidencePairV1<'a> {
         self.second.value.expect_network(network)?;
         let memory = LcMemory::admitted(&self.first.budget, self.first.maximum);
         match (&self.first.value, &self.second.value) {
-            (SccpLcEvidenceV1::Ethereum(a), SccpLcEvidenceV1::Ethereum(b)) => {
+            (SccpLcEvidenceV1::Ethereum(a), SccpLcEvidenceV1::Ethereum(b))
+            | (SccpLcEvidenceV1::EthereumSepolia(a), SccpLcEvidenceV1::EthereumSepolia(b)) => {
                 ethereum::verify_equivocation_native(
-                    &profiles.ethereum,
+                    profiles
+                        .ethereum_for(network)
+                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
                     view,
                     &lc,
                     (a, self.first_bytes),
@@ -259,6 +279,17 @@ impl<'a> PreparedLcEvidencePairV1<'a> {
                     &memory,
                 )
             }
+            (SccpLcEvidenceV1::SolanaTestnet(a), SccpLcEvidenceV1::SolanaTestnet(b)) => {
+                solana::verify_equivocation_native(
+                    &profiles.solana_testnet,
+                    view,
+                    &lc,
+                    (a, self.first_bytes),
+                    (b, self.second_bytes),
+                    now,
+                    &memory,
+                )
+            }
             (a, b) => Err(SccpLcError::NetworkMismatch {
                 expected: a.network(),
                 found: b.network(),
@@ -273,23 +304,42 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
     /// totals against the committed policy before invoking [`Self::verify_advance`].
     #[must_use]
     pub fn work(&self) -> SccpVerifierWorkV1 {
-        self.value.work(self.encoded_len)
+        match self.get() {
+            SccpLcAdvanceV1::Ethereum(value) | SccpLcAdvanceV1::EthereumSepolia(value) => {
+                ethereum::advance_work(value)
+            }
+            SccpLcAdvanceV1::Bsc(value) => bsc::advance_work(value),
+            SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
+                ton::advance_work(value)
+            }
+            SccpLcAdvanceV1::SolanaTestnet(value) => solana::advance_work(value),
+            SccpLcAdvanceV1::Backfill {
+                segment: SccpLcSegmentV1::Ethereum(value) | SccpLcSegmentV1::EthereumSepolia(value),
+            } => ethereum::segment_work(value),
+            SccpLcAdvanceV1::Backfill {
+                segment: SccpLcSegmentV1::Bsc(value),
+            } => bsc::segment_work(value),
+        }
+        .with_frame_bytes(self.encoded_len)
     }
 
     /// Whether the frame claims to move `head`, read from its own, unverified contents.
     ///
     /// Every advance that moves `head` claims to, so admission can refuse one that does not
     /// before any signature check. A claim proves nothing: [`Self::verify_advance`] decides.
-    /// A `Backfill` never moves the head.
+    /// A `Backfill` never moves the head. A Solana advance always claims to: its parent links
+    /// must be checked before its height is known.
     #[must_use]
     pub fn claims_progress(&self, profiles: &SccpChainProfilesV1, head: &SccpLcHeadV1) -> bool {
         match self.get() {
-            SccpLcAdvanceV1::Ethereum(value) => ethereum::claims_progress(value, head),
+            SccpLcAdvanceV1::Ethereum(value) | SccpLcAdvanceV1::EthereumSepolia(value) => {
+                ethereum::claims_progress(value, head)
+            }
             SccpLcAdvanceV1::Bsc(value) => bsc::claims_progress(&profiles.bsc, value, head),
             SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
                 ton::claims_progress(value, head)
             }
-            SccpLcAdvanceV1::Solana(value) => solana::claims_progress(value, head),
+            SccpLcAdvanceV1::SolanaTestnet(_) => true,
             SccpLcAdvanceV1::Backfill { .. } => false,
         }
     }
@@ -315,7 +365,7 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
         )?;
         self.value.expect_network(network)?;
         let (sets, checkpoints) = match &self.value {
-            SccpLcAdvanceV1::Ethereum(value) => {
+            SccpLcAdvanceV1::Ethereum(value) | SccpLcAdvanceV1::EthereumSepolia(value) => {
                 let count = value.updates.len().min(ETHEREUM_MAX_UPDATES_PER_ADVANCE);
                 (count, count)
             }
@@ -326,7 +376,10 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
             SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
                 (value.hops.len().min(TON_MAX_HOPS_PER_ADVANCE), 0)
             }
-            SccpLcAdvanceV1::Solana(_) => (0, 0),
+            SccpLcAdvanceV1::SolanaTestnet(value) => (
+                usize::from(matches!(value, solana::SolanaLcAdvanceV1::Handover(_))),
+                0,
+            ),
             SccpLcAdvanceV1::Backfill { .. } => (0, 1),
         };
         let mut output = SccpLcDeltaBuilderV1::new(
@@ -340,15 +393,19 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
         )?;
         let memory = LcMemory::admitted(&self.budget, self.maximum);
         let head = match &self.value {
-            SccpLcAdvanceV1::Ethereum(value) => ethereum::apply_advance_into(
-                &profiles.ethereum,
-                view,
-                &lc,
-                value,
-                now,
-                &memory,
-                &mut output,
-            )?,
+            SccpLcAdvanceV1::Ethereum(value) | SccpLcAdvanceV1::EthereumSepolia(value) => {
+                ethereum::apply_advance_into(
+                    profiles
+                        .ethereum_for(network)
+                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                    view,
+                    &lc,
+                    value,
+                    now,
+                    &memory,
+                    &mut output,
+                )?
+            }
             SccpLcAdvanceV1::Bsc(value) => {
                 bsc::apply_advance_into(&profiles.bsc, view, &lc, value, now, &memory, &mut output)?
             }
@@ -365,11 +422,17 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
                     &mut output,
                 )?
             }
-            SccpLcAdvanceV1::Solana(value) => {
-                SolanaContext::new(profiles, view, now)?.advance(&lc.head, value)?
-            }
+            SccpLcAdvanceV1::SolanaTestnet(value) => solana::apply_advance_into(
+                &profiles.solana_testnet,
+                view,
+                &lc,
+                value,
+                now,
+                &memory,
+                &mut output,
+            )?,
             SccpLcAdvanceV1::Backfill {
-                segment: SccpLcSegmentV1::Ethereum(value),
+                segment: SccpLcSegmentV1::Ethereum(value) | SccpLcSegmentV1::EthereumSepolia(value),
             } => {
                 ethereum::apply_backfill_into(view, &lc, value, now, &mut output)?;
                 None
@@ -409,7 +472,17 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
     /// Exact work categories for reserving committed transaction and block policy totals.
     #[must_use]
     pub fn work(&self) -> SccpVerifierWorkV1 {
-        self.value.work(self.encoded_len)
+        match self.get() {
+            SccpSourceProofV1::Ethereum(value) | SccpSourceProofV1::EthereumSepolia(value) => {
+                ethereum::proof_work(value)
+            }
+            SccpSourceProofV1::Bsc(value) => bsc::proof_work(value),
+            SccpSourceProofV1::Ton(value) | SccpSourceProofV1::TonTestnet(value) => {
+                ton::proof_work(value)
+            }
+            SccpSourceProofV1::SolanaTestnet(value) => solana::proof_work(value),
+        }
+        .with_frame_bytes(self.encoded_len)
     }
 
     /// Verify a proof of `route` against its immutable source/overlay with scratch and outputs
@@ -438,31 +511,26 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
             SccpLcDeltaCapacityV1 {
                 new_sets: 0,
                 superseded_sets: 0,
-                checkpoints: if matches!(
-                    self.value,
-                    SccpSourceProofV1::Ton(_)
-                        | SccpSourceProofV1::TonTestnet(_)
-                        | SccpSourceProofV1::Solana(_)
-                ) {
-                    0
-                } else {
-                    2
-                },
+                checkpoints: if network.is_evm() { 2 } else { 0 },
                 set_bytes: 0,
             },
             &self.budget,
         )?;
         let memory = LcMemory::admitted(&self.budget, self.maximum);
         let (event, finality) = match &self.value {
-            SccpSourceProofV1::Ethereum(value) => ethereum::verify_proof_native(
-                &profiles.ethereum,
-                view,
-                &lc,
-                value,
-                now,
-                &memory,
-                &mut output,
-            )?,
+            SccpSourceProofV1::Ethereum(value) | SccpSourceProofV1::EthereumSepolia(value) => {
+                ethereum::verify_proof_native(
+                    profiles
+                        .ethereum_for(network)
+                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                    view,
+                    &lc,
+                    value,
+                    now,
+                    &memory,
+                    &mut output,
+                )?
+            }
             SccpSourceProofV1::Bsc(value) => bsc::verify_proof_native(
                 &profiles.bsc,
                 view,
@@ -484,9 +552,15 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                     &memory,
                 )?
             }
-            SccpSourceProofV1::Solana(value) => {
-                SolanaContext::new(profiles, view, now)?.proof(route, value)?
-            }
+            SccpSourceProofV1::SolanaTestnet(value) => solana::verify_proof_native(
+                &profiles.solana_testnet,
+                view,
+                &lc,
+                route,
+                value,
+                now,
+                &memory,
+            )?,
         };
         Ok(SccpAdmittedProofV1 {
             finality,

@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::sccp::{
-    deployment::{SccpEvmDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1},
+    deployment::{
+        SccpEvmDeploymentV1, SccpSolanaDeploymentV1, SccpTonCodeRefV1, SccpTonDeploymentV1,
+    },
     light_client::SccpLightClientParamsError,
     params::SccpParametersError,
     test_support::{assert_rejects_unknown_field, roundtrip},
@@ -13,6 +15,7 @@ const JSON_MAX: u64 = SCCP_JSON_SAFE_U64_MAX_V1;
 const ETH: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
+const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
 
 fn network_id(seed: u8) -> NetworkId {
@@ -44,6 +47,14 @@ fn ton(master_account: [u8; 32]) -> SccpDeploymentV1 {
         minter_code: code(1),
         wallet_code: code(2),
         bucket_code: code(3),
+    })
+}
+
+fn solana(bridge: [u8; 32]) -> SccpDeploymentV1 {
+    SccpDeploymentV1::Solana(SccpSolanaDeploymentV1 {
+        program: [0xc4; 32],
+        program_hash: [0xc5; 32],
+        bridge,
     })
 }
 
@@ -590,6 +601,14 @@ fn register_route_cap_and_deployment_are_checked() {
         validate(vec![with_cap(TON, ton([0x33; 32]), 1 << 96)]),
         Err(SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action: 0 })
     );
+    assert_eq!(
+        validate(vec![with_cap(SOLANA, solana([0x34; 32]), (1 << 64) - 1)]),
+        Ok(())
+    );
+    assert_eq!(
+        validate(vec![with_cap(SOLANA, solana([0x34; 32]), 1 << 64)]),
+        Err(SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge { action: 0 })
+    );
     for (network, deployment) in [
         (ETH, ton([0x33; 32])),
         (BSC, ton([0x33; 32])),
@@ -597,6 +616,8 @@ fn register_route_cap_and_deployment_are_checked() {
         (ETH, evm([0; 20])),
         (BSC, evm([0; 20])),
         (TON, ton([0; 32])),
+        (SOLANA, ton([0x33; 32])),
+        (SOLANA, solana([0; 32])),
     ] {
         assert_eq!(
             validate(vec![with_cap(network, deployment, 1)]),
@@ -743,18 +764,6 @@ fn initialize_light_client_is_checked() {
 fn activate_light_client_profile_is_checked() {
     assert_eq!(validate(vec![activate_profile(ETH, 2)]), Ok(()));
     assert_eq!(validate(vec![activate_profile(TON, u32::MAX)]), Ok(()));
-    // Solana has no version from genesis, so its first one is activated.
-    let solana = SccpNetworkV1::SolanaMainnet;
-    assert_eq!(validate(vec![activate_profile(solana, 1)]), Ok(()));
-    assert_eq!(
-        validate(vec![activate_profile(solana, 0)]),
-        Err(
-            SccpGovernanceStaticError::GenesisLightClientProfileVersion {
-                action: 0,
-                version: 0
-            }
-        )
-    );
     for version in [0, 1] {
         assert_eq!(
             validate(vec![activate_profile(ETH, version)]),
@@ -1144,7 +1153,7 @@ fn static_errors_render_their_context() {
 }
 
 #[test]
-fn trusted_checkpoints_are_refused_for_ton() {
+fn trusted_checkpoints_are_refused_where_the_light_client_reads_none() {
     let install = |network| {
         SccpGovernanceActionV1::InstallTrustedCheckpoint(SccpInstallTrustedCheckpointActionV1 {
             network,
@@ -1163,11 +1172,31 @@ fn trusted_checkpoints_are_refused_for_ton() {
         ]),
         Err(SccpGovernanceStaticError::TonTrustedCheckpoint { action: 1 })
     );
-    assert!(
-        SccpGovernanceStaticError::TonTrustedCheckpoint { action: 1 }
-            .to_string()
-            .contains("reads none")
+    assert_eq!(
+        validate(vec![install(SOLANA)]),
+        Err(SccpGovernanceStaticError::SolanaTrustedCheckpoint { action: 0 })
     );
+    // A refusal's text is part of the committed result, so the texts of TON never change.
+    for (error, text) in [
+        (
+            SccpGovernanceStaticError::TonTrustedCheckpoint { action: 1 },
+            "action 1 installs a TON checkpoint; the TON light client reads none",
+        ),
+        (
+            SccpGovernanceStaticError::SolanaTrustedCheckpoint { action: 1 },
+            "action 1 installs a Solana checkpoint; the Solana light client reads none",
+        ),
+        (
+            SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action: 1 },
+            "action 1 registers a TON max_wrapped_supply of 2^96 or more",
+        ),
+        (
+            SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge { action: 1 },
+            "action 1 registers a Solana max_wrapped_supply of 2^64 or more",
+        ),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
 }
 
 #[test]
@@ -1308,6 +1337,41 @@ fn fast_pause_suspension_subjects_duration_bound_and_json_precision() {
     payload.network = TAIRA;
     assert_eq!(
         validate(vec![wrong_network]),
+        Err(SccpGovernanceStaticError::TairaNetwork { action: 0 })
+    );
+}
+
+#[test]
+fn transfer_limit_names_its_route_and_must_say_null_to_remove_the_limit() {
+    let action = |network, max_amount| {
+        SccpGovernanceActionV1::SetOutboundTransferLimit(SccpSetOutboundTransferLimitActionV1 {
+            network,
+            max_amount,
+        })
+    };
+    for max_amount in [Some(1), Some(u128::MAX), None] {
+        let action = action(ETH, max_amount);
+        roundtrip(&action);
+        assert_rejects_unknown_field(&action, &["payload"]);
+        assert_eq!(action.subject(), SccpGovernanceSubjectV1::Route(ETH));
+        assert!(action.encode().starts_with(&19_u32.encode()));
+    }
+    let removed = norito::json::to_json(&action(ETH, None)).unwrap();
+    assert!(removed.contains(r#""max_amount":null"#), "{removed}");
+    let omitted = removed
+        .replace(r#","max_amount":null"#, "")
+        .replace(r#""max_amount":null,"#, "");
+    assert_ne!(omitted, removed);
+    assert!(
+        norito::json::from_str::<SccpGovernanceActionV1>(&omitted).is_err(),
+        "a forgotten field must not remove the limit"
+    );
+    assert_eq!(
+        validate(vec![action(ETH, Some(0))]),
+        Err(SccpGovernanceStaticError::ZeroTransferLimit { action: 0 })
+    );
+    assert_eq!(
+        validate(vec![action(TAIRA, None)]),
         Err(SccpGovernanceStaticError::TairaNetwork { action: 0 })
     );
 }

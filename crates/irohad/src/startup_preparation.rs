@@ -2,6 +2,37 @@
 
 use super::*;
 
+/// A signed PQ NPoS network cannot advance through its first freeze without
+/// ceremony custody. Require the real installation before replay or live work,
+/// including for launchers whose runtime has a no-op attachment hook.
+///
+/// # Errors
+/// Reject invalid signed metadata, missing runtime, or unavailable ceremony custody.
+pub(super) fn attach_signed_pq_beacon(
+    genesis: &iroha_data_model::block::SignedBlock,
+    state: &State,
+    runtime: Option<&dyn PqFinalityRuntimeV1>,
+) -> ReportResult<(), StartError> {
+    let (epoch, _) = iroha_data_model::sumeragi_finality::authenticated_genesis(genesis)
+        .map_err(|error| Report::new(StartError::InitKura).attach(error.to_string()))?
+        .into_parts();
+    if epoch.authorization.beacon != iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1 {
+        return Ok(());
+    }
+    let missing = || {
+        Report::new(StartError::InitKura)
+            .attach("signed PQ beacon requires an enrolled validator and its ceremony custody")
+    };
+    runtime
+        .ok_or_else(missing)?
+        .attach_beacon_inbox(state)
+        .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
+    if !state.pq_beacon_custody_attached() {
+        return Err(missing());
+    }
+    Ok(())
+}
+
 /// Actual native startup owners; no scalar verdict can substitute for this handoff.
 pub struct PreparedNative {
     pub(super) config: Config,
@@ -544,19 +575,11 @@ impl PreparedStartup {
         if !emergency_fast
             && !taira
             && signed_consensus_mode == iroha_data_model::block::consensus::ConsensusMode::Npos
-            && let Some(runtime) = pq_runtime
+            && signed_context.root_scope
+                == iroha_data_model::block::consensus::SumeragiRootScope::Global
             && let Some(block) = effective_genesis
         {
-            let (epoch, _) = iroha_data_model::sumeragi_finality::authenticated_genesis(block)
-                .map_err(|error| Report::new(StartError::InitKura).attach(error.to_string()))?
-                .into_parts();
-            if epoch.authorization.beacon
-                == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
-            {
-                runtime
-                    .attach_beacon_inbox(&state)
-                    .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
-            }
+            attach_signed_pq_beacon(block, &state, pq_runtime)?;
         }
         let capture_replay_seed = || -> ReportResult<_, StartError> {
             Ok(if emergency_fast {

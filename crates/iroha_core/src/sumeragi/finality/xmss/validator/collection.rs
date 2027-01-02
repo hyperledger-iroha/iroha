@@ -397,6 +397,158 @@ mod tests {
         authenticated_genesis, test_fixtures::NativeFinalityFixture,
     };
 
+    // Offset of the view in the 165 bytes of a Commit vote.
+    const VIEW: std::ops::Range<usize> = 93..101;
+
+    // Four enrolled seats of one signed test genesis, each with its own store.
+    struct Seats {
+        label: &'static str,
+        paths: Vec<std::path::PathBuf>,
+        stores: Vec<std::path::PathBuf>,
+        keys: Vec<[u8; 40]>,
+        chain: NativeFinalityFixture,
+        roster: GenesisXmssRosterV1,
+        epoch: iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Seats {
+        fn enroll(label: &'static str) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let fixture = NativeFinalityFixture::start_mldsa_npos(label);
+            let (founders, _) = authenticated_genesis(fixture.genesis())
+                .unwrap()
+                .into_parts();
+            let (mut paths, mut stores, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, member) in founders.committee.iter().enumerate() {
+                let path = directory.path().join(format!("issuer-{i}"));
+                let store = directory.path().join(format!("blocks-{i}"));
+                PrivateDirectory::open_or_create(&store).unwrap();
+                keys.push(ValidatorV1::enroll(&path, member.validator.public_key(), 4).unwrap());
+                paths.push(path);
+                stores.push(store);
+            }
+            let chain = NativeFinalityFixture::start_pq_xmss_at(label, 1, &keys);
+            let genesis = authenticated_genesis(chain.genesis()).unwrap();
+            let roster = genesis.xmss_roster().unwrap().clone();
+            let (epoch, _) = genesis.into_parts();
+            Self {
+                label,
+                paths,
+                stores,
+                keys,
+                chain,
+                roster,
+                epoch,
+                _directory: directory,
+            }
+        }
+
+        fn open(&self, i: usize) -> Collector {
+            let pk = self.epoch.committee[i].validator.public_key();
+            let key = ValidatorV1::open_checked(&self.paths[i], pk, Some(&self.keys[i])).unwrap();
+            Collector::new(
+                &self.stores[i],
+                self.roster.clone(),
+                &self.epoch,
+                self.label.to_owned(),
+                key,
+            )
+            .unwrap()
+        }
+    }
+
+    fn certificate_view(tip: &VerifiedSumeragiBlock) -> u64 {
+        let certificate = tip.block().commit_certificate().unwrap();
+        let qc: Qc = norito::decode_canonical(certificate.commit_qc()).unwrap();
+        qc.view
+    }
+
+    #[test]
+    fn certificates_of_different_views_complete_one_window() {
+        let mut seats = Seats::enroll("threshold-xmss-views");
+        let (mut reader, mut other_reader) = (seats.chain.verifier(), seats.chain.verifier());
+        let block = seats
+            .chain
+            .block_with_submitted_work(seats.chain.next_header());
+        let proof = seats.chain.certify(block);
+        let other = seats.chain.certify_in_view(&proof, 1, &[1, 2, 3]);
+        let tip = reader.verify(&proof).unwrap();
+        let other_tip = other_reader.verify(&other).unwrap();
+        assert_eq!(
+            (certificate_view(&tip), certificate_view(&other_tip)),
+            (0, 1)
+        );
+        assert_eq!(tip.core_hash(), other_tip.core_hash());
+
+        let (vote, mask) = commit(&tip, 4).unwrap();
+        let (other_vote, other_mask) = commit(&other_tip, 4).unwrap();
+        assert_eq!(vote, other_vote);
+        assert_eq!(vote[VIEW], tip.header().view_change_index().to_be_bytes());
+        assert_eq!((mask, other_mask), (0b0111, 0b1110));
+
+        // Seats 0 and 1 keep the certificate of view 0, seats 2 and 3 that of view 1.
+        let mut nodes: Vec<_> = (0..4).map(|i| seats.open(i)).collect();
+        let shares: Vec<_> = nodes
+            .iter_mut()
+            .zip([&tip, &tip, &other_tip, &other_tip])
+            .map(|(node, tip)| node.advance(tip, None).unwrap())
+            .collect();
+        // Each of these two needs one share from a node with the other certificate.
+        for i in [0, 3] {
+            let (node, store) = (&mut nodes[i], &seats.stores[i]);
+            let required: Vec<_> = node.missing().collect();
+            assert_eq!(required, [(1, 2), (2, 2)]);
+            for (seat, _) in required {
+                assert!(node.accept(seat, shares[seat].clone()));
+            }
+            assert!(node.missing().next().is_none());
+            assert!(node.flush(store, None).unwrap());
+            let proof =
+                super::super::super::read_proof(store, seats.roster.network_id(), 2, 2).unwrap();
+            assert!(node.batch.verify(&proof));
+        }
+    }
+
+    #[test]
+    fn share_over_another_view_is_refused() {
+        let mut seats = Seats::enroll("threshold-xmss-other-view");
+        let mut reader = seats.chain.verifier();
+        let mut header = seats.chain.next_header();
+        header.set_view_change_index(2);
+        let block = seats.chain.block_with_submitted_work(header);
+        let proof = seats.chain.certify(block);
+        let proof = seats.chain.certify_in_view(&proof, 3, &[1, 2, 3]);
+        let tip = reader.verify(&proof).unwrap();
+        assert_eq!(certificate_view(&tip), 3);
+        let (mut vote, mask) = commit(&tip, 4).unwrap();
+        assert_eq!(vote[VIEW], 2u64.to_be_bytes());
+
+        let mut node = seats.open(3);
+        node.advance(&tip, None).unwrap();
+        let network = node.network;
+        // Only a disposable test key may sign different messages at one leaf.
+        let peer = seats.open(1);
+        let mut sign = |view: u64| {
+            vote[VIEW].copy_from_slice(&view.to_be_bytes());
+            let mut batch = Batch::new(&seats.keys).unwrap();
+            batch.push(&vote, mask).unwrap();
+            let (_, index, message) = batch.attestations().next().unwrap();
+            let signature = sign_at_index(&peer.signer.key, &message, index);
+            assert!(batch.verify_share(1, 2, &signature));
+            AttestationV1 {
+                network,
+                height: 2,
+                seat: 1,
+                signature: signature.to_bytes().to_vec(),
+            }
+        };
+        for view in [0, 1, 3] {
+            assert!(!node.accept(1, sign(view)));
+        }
+        assert!(node.accept(1, sign(2)));
+    }
+
     #[test]
     fn exchange_is_seat_bound_and_recovers_lost_shares_after_restart() {
         const CHAIN: &str = "threshold-xmss-recovery";

@@ -76,7 +76,8 @@ use iroha_data_model::{
         params::SccpParametersV1,
         reconciliation::{SccpForgedMintPayloadV1, SccpForgedMintProofV1},
         registry::{
-            SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
+            SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_SEPOLIA_XOR_V1,
+            SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1, SCCP_ROUTE_ID_TAIRA_SOLANA_TESTNET_XOR_V1,
             SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1, SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
             SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, SCCP_SOURCE_CHAINS_V1, SccpRouteActivationV1,
             SccpRouteRevisionV1, SccpRouteV1, route_id_for,
@@ -98,8 +99,9 @@ const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TAIRA: SccpNetworkV1 = SccpNetworkV1::SoraTaira;
 const TON_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
-const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaMainnet;
-const EXTERNAL: [SccpNetworkV1; 6] = [ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA];
+const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaTestnet;
+const SEPOLIA: SccpNetworkV1 = SccpNetworkV1::EthereumSepolia;
+const EXTERNAL: [SccpNetworkV1; 7] = [ETH, BSC, TON, TON_TEST, TON_KUSD, SOLANA, SEPOLIA];
 const ACTIVATIONS: [SccpRouteActivationV1; 5] = [
     SccpRouteActivationV1::Staged,
     SccpRouteActivationV1::Bidirectional,
@@ -947,6 +949,14 @@ fn constants_match_the_spec() {
     assert_eq!(
         SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
         "taira_ton_testnet_xor"
+    );
+    assert_eq!(
+        SCCP_ROUTE_ID_TAIRA_SOLANA_TESTNET_XOR_V1,
+        "taira_solana_testnet_xor"
+    );
+    assert_eq!(
+        SCCP_ROUTE_ID_TAIRA_ETH_SEPOLIA_XOR_V1,
+        "taira_eth_sepolia_xor"
     );
 }
 
@@ -2059,6 +2069,8 @@ fn escrow_ids_are_deterministic_and_distinct_per_route_and_network_id() {
         SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1,
+        SCCP_ROUTE_ID_TAIRA_SOLANA_TESTNET_XOR_V1,
+        SCCP_ROUTE_ID_TAIRA_ETH_SEPOLIA_XOR_V1,
     ];
     let mut seen = BTreeMap::new();
     for seed in [0x11_u8, 0x12, 0xff] {

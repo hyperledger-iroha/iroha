@@ -6,12 +6,12 @@
 //! reject an unselected proposal without knowing its verifier.
 
 use super::*;
-use additions::SCCP_RISK;
+use additions::{ACCOUNT_SIGNING_KEYS, SCCP_RISK};
 use iroha_data_model::{
-    bridge::SccpNetworkV1, sccp::light_client::sccp_lc_genesis_profile_version_v1,
+    bridge::SccpNetworkV1, sccp::light_client::SCCP_LC_GENESIS_PROFILE_VERSION_V1,
 };
 use iroha_sccp::light_client::profile::{
-    SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
+    SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1, is_baseline_network,
 };
 
 pub(crate) const PREFIX: &str = "iroha.sccp.light_client.";
@@ -109,6 +109,63 @@ impl ReleaseCatalog {
         }
         Ok(addition)
     }
+
+    /// The signing keys that `current` can add. `ordered` follows endorsed proposals and game
+    /// partitions, although the handler uses neither. The release also compiles a standalone
+    /// owner for roots with exactly the storage it names.
+    ///
+    /// SCCP accounting installs its own tables beside that storage and keeps its interfaces, so
+    /// a bridge network selects the same standalone owner, before or after it adopts Parliament
+    /// and citizen referenda. A root that already has the ordered predecessors keeps the ordered
+    /// owner. Any other root is refused by the closure check, as before.
+    pub(super) fn account_signing_keys_for<'a>(
+        &'a self,
+        ordered: &'a AdditionDefinitions,
+        current: &RootSelectionV1,
+    ) -> &'a AdditionDefinitions {
+        let Some((storage, standalone)) =
+            self.signing_key_compositions.get(&current.services_profile)
+        else {
+            return ordered;
+        };
+        if storage == &current.installed_storage {
+            return standalone;
+        }
+        let accounts_for_sccp = current.bindings.iter().any(|binding| {
+            binding.wire_id == SCCP_RISK.rebinds[0]
+                && self.native_module(&binding.implementation) == Some(SCCP_RISK.module)
+        }) && storage
+            .iter()
+            .all(|id| current.installed_storage.binary_search(id).is_ok());
+        if accounts_for_sccp && !self.has_ordered_signing_key_predecessors(ordered, current) {
+            standalone
+        } else {
+            ordered
+        }
+    }
+
+    /// Whether `current` holds everything that the ordered signing-key owner names besides its
+    /// own definitions.
+    fn has_ordered_signing_key_predecessors(
+        &self,
+        ordered: &AdditionDefinitions,
+        current: &RootSelectionV1,
+    ) -> bool {
+        debug_assert_eq!(ordered.module, ACCOUNT_SIGNING_KEYS.module);
+        let Some(DefinitionDescriptorV1::Implementation(implementation)) =
+            self.definitions.get(&ordered.implementation)
+        else {
+            return false;
+        };
+        let own: BTreeSet<_> = ordered.definitions().into_iter().collect();
+        let holds = |named: &DefinitionIds, held: &[DefinitionId]| {
+            named
+                .iter()
+                .all(|id| own.contains(id) || held.binary_search(id).is_ok())
+        };
+        holds(&implementation.reads, &current.installed_storage)
+            && holds(&implementation.invokes, &current.active)
+    }
 }
 
 /// An immutable reference closure per network and version, binding the exact profile hash.
@@ -143,6 +200,18 @@ pub(crate) fn descriptor(
             max_call_depth: 1,
         },
     })
+}
+
+/// The first version of `network` that a runtime selection has to name. Version one of the
+/// baseline chains belongs to the foundation. A chain that a later release adds is an addition
+/// from its first version, so a network founded before it never runs its verifier unasked.
+fn first_published_version(network: SccpNetworkV1) -> u32 {
+    SCCP_LC_GENESIS_PROFILE_VERSION_V1 + u32::from(is_baseline_network(network))
+}
+
+/// Whether the runtime selection has to name the verifier of this version.
+pub(crate) fn requires_selection(network: SccpNetworkV1, version: u32) -> bool {
+    version >= first_published_version(network)
 }
 
 /// Derive readiness solely from the committed selection. Local availability is checked only
@@ -187,7 +256,21 @@ pub(crate) fn retains_profiles_at(
         let mut records =
             store::light_client_profiles::range(world, (network, 0)..=(network, u32::MAX)).rev();
         let Some(((_, version), newest)) = records.next() else {
-            return true;
+            // No activation: version one executes, but only where a light client exists.
+            return !requires_selection(network, SCCP_LC_GENESIS_PROFILE_VERSION_V1)
+                || !store::light_clients::contains(world, &network)
+                || SccpLcProfileCatalogV1::compiled()
+                    .profile_hash(network, SCCP_LC_GENESIS_PROFILE_VERSION_V1)
+                    .is_some_and(|profile_hash| {
+                        selected(
+                            successor,
+                            network,
+                            SccpLcProfileRefV1 {
+                                version: SCCP_LC_GENESIS_PROFILE_VERSION_V1,
+                                profile_hash,
+                            },
+                        )
+                    });
         };
         let retains = |version, profile_hash| {
             selected(
@@ -208,15 +291,16 @@ pub(crate) fn retains_profiles_at(
 }
 
 impl ReleaseCatalog {
-    /// The version from genesis belongs to the foundation. Publish each later verifier against
-    /// every compiled services profile without changing the baseline or selecting any version.
+    /// Publish each verifier outside the foundation ([`first_published_version`]) against every
+    /// compiled services profile without changing the baseline or selecting any version.
     pub(super) fn publish_sccp_profiles(
         &mut self,
         profiles: &SccpLcProfileCatalogV1<'_>,
     ) -> Result<(), CatalogError> {
-        if SCCP_LC_PROFILE_NETWORKS_V1.into_iter().all(|network| {
-            profiles.latest_version(network) <= sccp_lc_genesis_profile_version_v1(network)
-        }) {
+        if SCCP_LC_PROFILE_NETWORKS_V1
+            .into_iter()
+            .all(|network| profiles.latest_version(network) < first_published_version(network))
+        {
             return Ok(());
         }
         let services: Vec<_> = self
@@ -227,8 +311,7 @@ impl ReleaseCatalog {
             })
             .collect();
         for network in SCCP_LC_PROFILE_NETWORKS_V1 {
-            let first = sccp_lc_genesis_profile_version_v1(network) + 1;
-            for version in first..=profiles.latest_version(network) {
+            for version in first_published_version(network)..=profiles.latest_version(network) {
                 let profile_hash = profiles
                     .profile_hash(network, version)
                     .expect("the compiled profile catalog is contiguous");
@@ -368,7 +451,7 @@ mod tests {
     use iroha_data_model::runtime::lifecycle::{
         ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
     };
-    use iroha_sccp::light_client::profile::ETHEREUM_MAINNET;
+    use iroha_sccp::light_client::profile::{ETHEREUM_MAINNET, ETHEREUM_MAINNET_V2};
 
     #[test]
     fn accounting_preserves_exact_wires_and_storage_in_either_services_order() {
@@ -495,14 +578,214 @@ mod tests {
         }
     }
 
+    /// A bridge network adds signing keys and the deposit query, in either order, with or
+    /// without citizen referenda. Nothing that its founding selected changes.
+    #[test]
+    fn a_bridge_network_adds_signing_keys_and_the_vault_deposit_query() {
+        use crate::{
+            runtime::{
+                citizen_referenda_enabled, keyed_state,
+                vault_deposit_query::{Access, MODULE, access},
+            },
+            smartcontracts::isi::sccp::risk,
+        };
+        use additions::{
+            CITIZEN_REFERENDA_KEYLESS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS,
+            PARLIAMENT_ANONYMOUS,
+        };
+        use iroha_data_model::sumeragi_finality::{
+            native_world_schema_family_v1, world_state_selection_schema_v1,
+        };
+        let catalog = release_catalog().unwrap();
+        let root = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+            [0x31; 32],
+        )));
+        let select = |before: &RootSelectionV1, module: &str| {
+            let change =
+                catalog.activation(module, before, &catalog.definitions, root, 50, [1; 32])?;
+            Ok::<_, CatalogError>(
+                change
+                    .apply(before, &catalog.definitions)
+                    .unwrap()
+                    .selection,
+            )
+        };
+        // The two governed keyed State steps: the adoption kernel, then the profile cutover.
+        let with_keyed_state = |before: &RootSelectionV1| {
+            (0..2).fold(before.clone(), |selection, _| {
+                keyed_state::next_change_set(root, &selection, &catalog.definitions, 50, [1; 32])
+                    .unwrap()
+                    .apply(&selection, &catalog.definitions)
+                    .unwrap()
+                    .selection
+            })
+        };
+        let then = |before: &RootSelectionV1, modules: &[&str]| {
+            modules.iter().fold(before.clone(), |selection, module| {
+                select(&selection, module).unwrap()
+            })
+        };
+        let [wire] = ACCOUNT_SIGNING_KEYS.instructions else {
+            panic!("one signing-key wire expected");
+        };
+        let owner = |selection: &RootSelectionV1| {
+            selection
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == *wire)
+                .map(|binding| binding.implementation)
+        };
+        let standalone = owner(&select(&catalog.baseline, ACCOUNT_SIGNING_KEYS.module).unwrap());
+        assert!(standalone.is_some());
+        let (mut networks, mut networks_with_keyless) = (0, 0);
+        for found in catalog.global_foundations() {
+            if !risk::selected(&found.selection) || owner(&found.selection).is_some() {
+                continue;
+            }
+            networks += 1;
+            let before = &found.selection;
+            let keys = select(before, ACCOUNT_SIGNING_KEYS.module).unwrap();
+            assert_eq!(owner(&keys), standalone);
+            let wallet = select(&keys, MODULE).unwrap();
+            assert_eq!(
+                wallet,
+                select(
+                    &select(before, MODULE).unwrap(),
+                    ACCOUNT_SIGNING_KEYS.module
+                )
+                .unwrap()
+            );
+            assert_eq!(catalog.unsupported(&wallet), None);
+            assert_eq!(access(&keys, 50), Access::Legacy);
+            assert_eq!(access(&wallet, 50), Access::Enabled);
+            // One new wire, two tables. Every founding binding, table and verifier stays.
+            assert_eq!(wallet.bindings.len(), before.bindings.len() + 1);
+            assert!(before.bindings.iter().all(|b| wallet.bindings.contains(b)));
+            assert_eq!(
+                wallet.installed_storage.len(),
+                before.installed_storage.len() + 2
+            );
+            assert!(before.active.iter().all(|id| wallet.active.contains(id)));
+            assert_eq!(wallet.services_profile, before.services_profile);
+            assert_eq!(wallet.kernel, before.kernel);
+            assert_eq!(wallet.restrictions, before.restrictions);
+            assert!(risk::selected(&wallet));
+            assert!(
+                catalog
+                    .selected_sccp_verifiers(&wallet)
+                    .eq(catalog.selected_sccp_verifiers(before))
+            );
+            assert_eq!(
+                citizen_referenda_enabled(&wallet).unwrap(),
+                citizen_referenda_enabled(before).unwrap()
+            );
+            for selection in [&keys, &wallet] {
+                let schema = world_state_selection_schema_v1(selection).unwrap();
+                assert!(native_world_schema_family_v1().contains(&schema));
+            }
+            // Keyed State replaces the commitment and only adds tables, so its place in the
+            // order does not matter either.
+            let keyed = with_keyed_state(&wallet);
+            assert_eq!(catalog.unsupported(&keyed), None);
+            assert_eq!(access(&keyed, 50), Access::Enabled);
+            assert_eq!(owner(&keyed), standalone);
+            assert!(keyed_state::selected(&keyed) && risk::selected(&keyed));
+            keyed_state::schema_digest(&keyed).unwrap();
+            for order in [
+                [ACCOUNT_SIGNING_KEYS.module, MODULE],
+                [MODULE, ACCOUNT_SIGNING_KEYS.module],
+            ] {
+                assert_eq!(then(&with_keyed_state(before), &order), keyed);
+            }
+            // A later services change carries both, so the network can still adopt Parliament.
+            let parliament = select(&wallet, PARLIAMENT_ANONYMOUS.module).unwrap();
+            assert_ne!(parliament.services_profile, wallet.services_profile);
+            assert_eq!(catalog.unsupported(&parliament), None);
+            assert_eq!(access(&parliament, 50), Access::Enabled);
+            assert!(risk::selected(&parliament));
+            assert!(owner(&parliament).is_some());
+            let verifiers = |selection: &RootSelectionV1| {
+                catalog
+                    .selected_sccp_verifiers(selection)
+                    .map(|id| catalog.native_module(&id).unwrap().to_owned())
+                    .collect::<BTreeSet<_>>()
+            };
+            assert_eq!(verifiers(&parliament), verifiers(before));
+            // Taking Parliament first and the rest by vote reaches the same selection.
+            let parliament_first = select(before, PARLIAMENT_ANONYMOUS.module).unwrap();
+            assert_eq!(
+                then(&parliament_first, &[ACCOUNT_SIGNING_KEYS.module, MODULE]),
+                parliament
+            );
+            // Keyless referenda exclude the original module, so only the other foundations
+            // adopt them.
+            let keyless = CITIZEN_REFERENDA_KEYLESS.module;
+            if citizen_referenda_enabled(before).unwrap() {
+                assert!(select(&parliament, keyless).is_err());
+            } else {
+                networks_with_keyless += 1;
+                let complete = select(&parliament, keyless).unwrap();
+                assert_eq!(catalog.unsupported(&complete), None);
+                assert!(risk::selected(&complete));
+                assert_eq!(access(&complete, 50), Access::Enabled);
+                for order in [
+                    [keyless, ACCOUNT_SIGNING_KEYS.module, MODULE],
+                    [ACCOUNT_SIGNING_KEYS.module, keyless, MODULE],
+                    [MODULE, keyless, ACCOUNT_SIGNING_KEYS.module],
+                ] {
+                    assert_eq!(then(&parliament_first, &order), complete);
+                }
+                let keyed = with_keyed_state(&complete);
+                assert_eq!(catalog.unsupported(&keyed), None);
+                assert_eq!(access(&keyed, 50), Access::Enabled);
+                keyed_state::schema_digest(&keyed).unwrap();
+                let rest = [keyless, ACCOUNT_SIGNING_KEYS.module, MODULE];
+                assert_eq!(then(&with_keyed_state(&parliament_first), &rest), keyed);
+                let all = [PARLIAMENT_ANONYMOUS.module, keyless, MODULE];
+                assert_eq!(
+                    then(
+                        &with_keyed_state(before),
+                        &[&all[..], &[ACCOUNT_SIGNING_KEYS.module]].concat()
+                    ),
+                    keyed
+                );
+                let referenda_first = select(&parliament_first, keyless).unwrap();
+                for selection in [&parliament_first, &referenda_first, &parliament, &complete] {
+                    let schema = world_state_selection_schema_v1(selection).unwrap();
+                    assert!(native_world_schema_family_v1().contains(&schema));
+                }
+            }
+
+            // A root that took the ordered predecessors keeps the ordered owner.
+            let games = [
+                ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
+                GAME_PARTITIONS.module,
+            ]
+            .into_iter()
+            .fold(before.clone(), |root, module| {
+                select(&root, module).unwrap()
+            });
+            let ordered = owner(&select(&games, ACCOUNT_SIGNING_KEYS.module).unwrap());
+            assert!(ordered.is_some());
+            assert_ne!(ordered, standalone);
+        }
+        assert_eq!((networks, networks_with_keyless), (4, 2));
+        // Without SCCP accounting, an extra table still refuses signing keys.
+        let referenda = select(&catalog.baseline, additions::CITIZEN_REFERENDA.module).unwrap();
+        assert!(select(&referenda, ACCOUNT_SIGNING_KEYS.module).is_err());
+    }
+
     #[test]
     fn only_a_release_with_the_verifier_can_attest_its_exact_selection() {
         let existing = release_catalog().unwrap();
         let mut next = existing.clone();
         let network = SccpNetworkV1::EthereumMainnet;
+        // The two versions of this release, and one that only the next release compiles.
         let profiles = [
             ETHEREUM_MAINNET,
-            ETHEREUM_MAINNET.with_supported_until_epoch(ETHEREUM_MAINNET.supported_until_epoch + 1),
+            ETHEREUM_MAINNET_V2,
+            ETHEREUM_MAINNET_V2
+                .with_supported_until_epoch(ETHEREUM_MAINNET_V2.supported_until_epoch + 1),
         ];
         let catalog = SccpLcProfileCatalogV1 {
             ethereum: &profiles,
@@ -510,8 +793,8 @@ mod tests {
         };
         next.publish_sccp_profiles(&catalog).unwrap();
         let profile = SccpLcProfileRefV1 {
-            version: 2,
-            profile_hash: profiles[1].profile_hash(),
+            version: 3,
+            profile_hash: profiles[2].profile_hash(),
         };
         let current = &existing.baseline;
         let root = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(

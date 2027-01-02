@@ -7,6 +7,7 @@
 
 pub mod bsc;
 pub mod ethereum;
+pub mod solana;
 pub mod ton;
 pub mod ton_capture;
 

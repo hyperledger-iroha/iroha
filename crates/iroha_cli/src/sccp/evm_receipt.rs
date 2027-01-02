@@ -259,9 +259,11 @@ impl EvmTransport<'_> {
                 &norito::json!({
                     "network": (self.network.profile_key()),
                     "profile_hash": (hex::encode(match self.network {
-                        SccpNetworkV1::EthereumMainnet => profiles.ethereum.profile_hash(),
                         SccpNetworkV1::BscMainnet => profiles.bsc.profile_hash(),
-                        _ => return Err(eyre!("unsupported receipt network")),
+                        network => profiles
+                            .ethereum_for(network)
+                            .ok_or_else(|| eyre!("unsupported receipt network"))?
+                            .profile_hash(),
                     })),
                 }),
             )?,
@@ -356,7 +358,9 @@ fn receipt_limits(
     light_client.params.validate()?;
     let configured = light_client.params.max_ancestry_headers as usize;
     let headers = match network {
-        SccpNetworkV1::EthereumMainnet => configured.min(ETHEREUM_MAX_ANCESTRY_HEADERS) + 1,
+        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::EthereumSepolia => {
+            configured.min(ETHEREUM_MAX_ANCESTRY_HEADERS) + 1
+        }
         SccpNetworkV1::BscMainnet => configured.min(BSC_MAX_SEGMENT_HEADERS),
         _ => {
             return Err(eyre!(
@@ -387,7 +391,7 @@ fn verify_header_chain(
     for wire in headers {
         let header = decode_execution_header(wire)?;
         let time = match network {
-            SccpNetworkV1::EthereumMainnet => header
+            SccpNetworkV1::EthereumMainnet | SccpNetworkV1::EthereumSepolia => header
                 .timestamp
                 .checked_mul(1000)
                 .ok_or_else(|| eyre!("receipt header time overflows"))?,

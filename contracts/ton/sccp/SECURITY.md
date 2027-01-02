@@ -180,19 +180,15 @@ action-phase failures return nothing (§5.3.5 "Bounce flags").
 
 `raw_reserve` mode 2 retains
 the minter's funded `MINTER_FLOOR` and prior balance within the admitted step budget;
-buckets reserve the greater of `BUCKET_FLOOR` and their prior balance. Quotes
-include seven days of storage grace. The minter prepays 100 years of its maximum
-custody, 2,380 cells/790,000 bits with all 512 operations; a native test enforces
-that bound with at most 5% headroom. A bucket and a wallet hold a receipt for a
-few blocks, so they reserve for the receipts they hold and not for the capacity
-of 512: `BUCKET_FLOOR` is 100 years of 28 cells/10,400 bits and the wallet's floor
-five years of 40 cells/13,400 bits, plus 2 cells/154 bits for each receipt. Every
-dispatch carries the floor of its own receipt, and the destination checks the
-floor of the state it will leave before the effect, so overlapping operations at
-one destination stay funded. Native tests cover one receipt to 512, spread and
-consecutive keys, and 20 receipts in flight at one bucket and one wallet. A
-bucket keeps the long period because its flags prevent replay. A wallet does not
-need it: the minter never repeats a mint whose receipt is missing.
+buckets and credited wallets reserve the greater of their floor and their prior
+balance. Quotes include seven days of storage grace. Every
+account prepays 100 years at current prices for what it holds. The minter pays
+for its largest empty state, and the call that opens an operation pays for that
+row: at most 2,328 cells/789,000 bits with 512 operations. A bucket
+(`BUCKET_FLOOR`) or wallet admits a new receipt only when its own rent is
+covered: at most 1,054 cells/82,204 bits for a bucket and 1,065 cells/86,004 bits
+for a wallet with 512 receipts. Native tests enforce these bounds, at most 5%
+headroom and the price of smaller receipt counts.
 Capacity is checked before effects, with no eviction or unbounded retry map.
 A mid-flight price change can require a newly funded retry, preserving the
 operation and receipt across failed deliveries.

@@ -18,9 +18,7 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use iroha_core::state::{
-    StateView, StorageReadOnly as _, WorldReadOnly as _, WorldStateSnapshotError,
-};
+use iroha_core::state::{StateView, StorageReadOnly as _, WorldReadOnly as _};
 use iroha_crypto::Hash;
 use iroha_data_model::asset::{AssetBalanceScope, AssetId, definition::AssetConfidentialPolicy};
 use iroha_model_base::topology::DataSpaceId;
@@ -157,16 +155,11 @@ async fn handler(
     let result = runtime
         .run_blocking(PrivateSettlementPrincipalV1::Operator, move || {
             let ids = selector(&body).ok_or_else(invalid)?;
-            // Wait only on the actual publication that prevented acquisition. Never
-            // retry an acquired cut, discard a mixed observation or reopen a view.
-            let view = iroha_core::state::State::snapshot_after_busy(
+            // Never retry an acquired cut, discard a mixed observation or reopen a view.
+            let view = crate::native_projection_response::view_after_busy(
+                &app.state,
                 &app.auth_publication_waiters,
                 deadline,
-                || {
-                    app.state
-                        .try_view_once()
-                        .map_err(WorldStateSnapshotError::View)
-                },
             )
             .map_err(|_| unavailable())?;
             observe(&view, ids).ok_or_else(unavailable)

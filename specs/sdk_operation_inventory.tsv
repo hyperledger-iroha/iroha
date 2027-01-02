@@ -433,7 +433,7 @@ governance.anonymous_ballot.submit	POST	/v1/gov/anonymous-ballots	public	unauthe
 governance.anonymous_parliament.attempt.draft	POST	/v1/gov/anonymous-parliament/attempts/draft	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.anonymous_parliament.credential.draft	POST	/v1/gov/anonymous-parliament/credentials/draft	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.anonymous_parliament.transition.draft	POST	/v1/gov/anonymous-parliament/transitions/draft	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
-governance.application_poll.page	GET	/v1/gov/anonymous-ballots/polls/{session}/pages/{page}	public	torii_default	public	read	http	feature(app_api)	false	false	false	false
+governance.application_poll.page.read	GET	/v1/gov/anonymous-ballots/polls/{session}/pages/{page}	public	torii_default	public	read	http	feature(app_api)	false	false	false	false
 governance.application_poll.read	GET	/v1/gov/anonymous-ballots/polls/{session}	public	torii_default	public	read	http	feature(app_api)	false	false	false	false
 governance.application_poll.submit	POST	/v1/gov/anonymous-ballots/polls	public	unauthenticated	anonymous_ballot_proof	mutation	http	feature(app_api)	false	false	false	false
 governance.ballot.plain	POST	/v1/gov/ballots/plain	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
@@ -654,7 +654,6 @@ sccp.message.read	GET	/v1/sccp/messages/{message_id}	public	torii_default	public
 sccp.messages.recent	GET	/v1/sccp/messages/recent	public	torii_default	public	read	http	always	false	true	false	false
 sccp.outbound.by_nonce	GET	/v1/sccp/outbound/{network}/{revision}	public	torii_default	public	read	http	always	false	true	false	false
 sccp.registry.read	GET	/v1/sccp/registry	public	torii_default	public	read	http	always	false	true	false	false
-sccp.solana.attestations	POST	/v1/sccp/solana/attestations	public	torii_default	public	read	http	always	false	true	false	false
 sccp.token.read	GET	/v1/sccp/tokens/{definition_id}	public	torii_default	public	read	http	always	false	true	false	false
 sns.dataspace_lease.read	GET	/v1/sns/dataspaces/{alias}/lease/{height}	public	torii_default	public	read	http	always	true	false	false	true
 soradns.directory.events	GET	/v1/soradns/directory/events	public	torii_default	public	read	http	feature(app_api)	false	true	false	false

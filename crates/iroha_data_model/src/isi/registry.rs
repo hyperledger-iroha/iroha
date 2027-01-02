@@ -548,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(Sha256::digest(compiled.as_bytes())),
-            "9b508b529d93c983424c1e65ec4af0b1110234cf67d7e0fcdac8e7ed75b67429",
+            "2fb99fe0fb26b8b0d3ca7ebfaaba7609260c56bba7019379b5c909b65e4688aa",
             "first-release instruction inventory changed"
         );
     }
@@ -694,6 +694,7 @@ mod tests {
         crate::isi::runtime_retirement::RetireRuntimeDefinitionV1::WIRE_ID,
         "iroha.runtime.taira_keyed_state.schedule.v1",
         "iroha.runtime.taira_parliament_bootstrap.schedule.v1",
+        "iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1",
         "iroha.runtime.taira_read_scope.schedule.v1",
         "iroha.runtime.taira_time_ironwood.schedule.v1",
         crate::isi::sccp::FundSccpReconciliationV1::WIRE_ID,

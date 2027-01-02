@@ -232,7 +232,7 @@ get fun `test Rust retry BoC clears the recorded activation`() {
             env,
             env.deployer,
             vecBocCell(VEC_BOC_RETRY).beginParse() as RemainingBitsAndRefs,
-            env.minter.retryRequiredValue(retry.operationId),
+            env.minter.retryRequiredValue(),
         ),
         0,
     );

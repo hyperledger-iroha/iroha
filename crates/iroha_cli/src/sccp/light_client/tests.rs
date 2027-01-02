@@ -8,16 +8,16 @@ fn profile_rows() -> (Vec<SccpLcProfileStatusV1>, [u8; 32]) {
     (
         SCCP_LC_PROFILE_NETWORKS_V1
             .into_iter()
-            .filter_map(|network| {
-                let selected = active.get(network)?;
-                Some(SccpLcProfileStatusV1 {
+            .map(|network| {
+                let selected = active.get(network).unwrap();
+                SccpLcProfileStatusV1 {
                     network,
                     version: selected.version,
                     profile_hash: selected.profile_hash,
                     activation_height: None,
                     proposal_id: None,
                     supported_until_ms: None,
-                })
+                }
             })
             .collect(),
         active.policy_hash(),
@@ -54,25 +54,6 @@ fn committed_profile_resolution_rejects_missing_duplicate_unknown_and_mismatched
             .contains("does not compile")
     );
     assert!(resolve_profiles(&rows, [0; 32]).is_err());
-    // An activated Solana profile adds a row, which nobody can leave out or repeat.
-    let catalog = SccpLcProfileCatalogV1::compiled();
-    let solana = SccpNetworkV1::SolanaMainnet;
-    let first = SccpLcProfileRefV1 {
-        version: 1,
-        profile_hash: iroha_sccp::light_client::solana::SOLANA_MAINNET.profile_hash(),
-    };
-    let policy = catalog.genesis().with(solana, first).policy_hash();
-    assert!(resolve_profiles(&rows, policy).is_err());
-    let mut rows = rows;
-    rows.push(SccpLcProfileStatusV1 {
-        network: solana,
-        version: first.version,
-        profile_hash: first.profile_hash,
-        ..rows[0].clone()
-    });
-    assert!(resolve_profiles(&rows, policy).unwrap().solana().is_ok());
-    rows.push(rows[4].clone());
-    assert!(resolve_profiles(&rows, policy).is_err());
 }
 
 #[test]
@@ -90,6 +71,26 @@ fn backfill_range_is_inclusive_and_capped_before_rpc_allocation() {
         (0, 1, 0),
     ] {
         assert!(backfill_range(first, last, bound).is_err());
+    }
+}
+
+#[test]
+fn backfill_segments_name_their_own_chain() {
+    for network in [
+        SccpNetworkV1::EthereumMainnet,
+        SccpNetworkV1::EthereumSepolia,
+        SccpNetworkV1::BscMainnet,
+    ] {
+        let segment = header_segment(network).unwrap()(vec![vec![1]]);
+        assert_eq!(segment.network(), network);
+    }
+    for network in [SccpNetworkV1::TonTestnet, SccpNetworkV1::SolanaTestnet] {
+        let refusal = header_segment(network).unwrap_err().to_string();
+        assert!(refusal.starts_with(network.profile_key()), "{refusal}");
+        assert!(
+            refusal.contains("only Ethereum and BSC have one"),
+            "{refusal}"
+        );
     }
 }
 

@@ -116,6 +116,26 @@ fn fixture() -> Fixture {
     }
 }
 
+#[test]
+fn expanded_change_set_json_keeps_its_pin_and_canonical_size_check() {
+    let mut fixture = fixture();
+    let expected =
+        prepare(&fixture.context, &fixture.roster, fixture.now_ms).expect("original plan");
+    let path = &fixture.context.change_set_json;
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes.resize(MAX_CERTIFICATE_BYTES + 1, b' ');
+    std::fs::write(path, &bytes).unwrap();
+    assert!(
+        prepare(&fixture.context, &fixture.roster, fixture.now_ms).is_err(),
+        "altered input must still match the reviewed pin"
+    );
+    fixture.context.change_set_blake3_hex = *blake3::hash(&bytes).as_bytes();
+    let actual = prepare(&fixture.context, &fixture.roster, fixture.now_ms)
+        .expect("expanded JSON of the same plan");
+    assert_eq!(actual, expected);
+    assert!(norito::canonical_frame_len(&actual).unwrap() <= MAX_CERTIFICATE_BYTES);
+}
+
 fn shares(
     fixture: &Fixture,
     draft: &TairaParliamentBootstrapPlanV1,
@@ -183,6 +203,13 @@ fn the_certificate_requires_all_four_and_the_named_authorization() {
     assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
     other.authorization_digest_hex = iroha_data_model::governance::anonymous_ballot::TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
     assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
+    // The operator rule of a later network holds on the Taira chain only.
+    other.authorization_digest_hex = iroha_data_model::governance::anonymous_ballot::GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
+    other.chain_id = ChainId::from("another-chain");
+    assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
+    other.chain_id = fixture.context.chain_id.clone();
+    let later = prepare(&other, &fixture.roster, fixture.now_ms).expect("a later Taira network");
+    assert_eq!(later.runtime_proposer, other.runtime_proposer);
     // An expired plan never prepares.
     assert!(
         prepare(

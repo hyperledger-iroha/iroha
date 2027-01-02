@@ -14,13 +14,52 @@ open Iroha Iroha.Isi Iroha.Isi.Runtime.ChangeSets
 
 def modelState (h : Host) (s : State) : State :=
   {s with
-    taira := s.chain == h.chain && s.network == h.network
+    taira := match decision h s.chain s.network with
+      | .ok (some .owner) => true
+      | _ => false
+    operator := match decision h s.chain s.network with
+      | .ok (some (.operator account)) => some account
+      | _ => none
     globalScope := h.global.toOption == some true
     receipts := fun k => if k = .parliamentBootstrap then (inputPlan h).toOption.join else s.receipts k}
 
 def modelCrypto (h : Host) (crypto : Crypto) : Crypto :=
-  {crypto with certified := fun k cert =>
-    if k = .parliamentBootstrap then (verify h cert).isOk else crypto.certified k cert}
+  {crypto with
+    operatorRule := h.operatorRule
+    certified := fun k cert =>
+      if k = .parliamentBootstrap then (verify h cert).isOk else crypto.certified k cert}
+
+/-- The reader's decision is the one the model takes from its deployment projection. -/
+private theorem decided_iff {h s c cert} : decides (modelCrypto h c) (modelState h s) cert = true ↔
+    ∃ d, decision h s.chain s.network = .ok (some d) ∧ names h cert d = true := by
+  simp only [decides, modelCrypto, modelState]
+  cases read : decision h s.chain s.network with
+  | error e => by_cases rule : cert.authorization = h.operatorRule <;> simp [rule]
+  | ok o =>
+    cases o with
+    | none => by_cases rule : cert.authorization = h.operatorRule <;> simp [rule]
+    | some d =>
+      cases d with
+      | owner => by_cases rule : cert.authorization = h.operatorRule <;> simp [names, rule]
+      | operator account =>
+        by_cases rule : cert.authorization = h.operatorRule
+        · simpa [names, rule] using eq_comm
+        · simp [names, rule]
+
+/-- A schedule admitted by `may_schedule` has the deployment and the sender the model requires. -/
+theorem may_schedule_iff {h s c cert sender} : maySchedule h s cert sender = .ok true ↔
+    deploys (modelCrypto h c) .parliamentBootstrap sender cert (modelState h s) = true := by
+  simp only [deploys, if_true, decides, modelCrypto, modelState, maySchedule]
+  cases read : decision h s.chain s.network with
+  | error e => by_cases rule : cert.authorization = h.operatorRule <;> simp [rule, bind, Except.bind]
+  | ok o =>
+    cases o with
+    | none =>
+      by_cases rule : cert.authorization = h.operatorRule <;>
+        simp [rule, bind, Except.bind, pure, Except.pure]
+    | some d =>
+      cases d <;> by_cases rule : cert.authorization = h.operatorRule <;>
+        simp [names, rule, bind, Except.bind, pure, Except.pure] <;> grind
 
 private theorem retained_some {h cert} : retained h = .ok (some cert) ↔
     inputPlan h = .ok (some cert) ∧ verify h cert = .ok () := by
@@ -35,24 +74,30 @@ private theorem retained_some {h cert} : retained h = .ok (some cert) ↔
       | ok u => cases u; simp [retained, input, checked, bind, Except.bind, pure, Except.pure]; rintro rfl; exact checked
 
 private theorem scoped_some {h s cert} : scopedPlan h s = .ok (some cert) ↔
-    s.chain = h.chain ∧ s.network = h.network ∧ inputPlan h = .ok (some cert) ∧
+    (∃ d, decision h s.chain s.network = .ok (some d) ∧ names h cert d = true) ∧
+    inputPlan h = .ok (some cert) ∧
     verify h cert = .ok () ∧ cert.chain = s.chain ∧ cert.network = s.network ∧ h.global = .ok true := by
   rw [← and_assoc (a := inputPlan h = .ok (some cert)), ← retained_some]
-  by_cases chain : s.chain = h.chain <;> by_cases network : s.network = h.network <;>
-    simp [scopedPlan, chain, network, bne, pure, Except.pure]
+  cases decided : decision h s.chain s.network with
+  | error e => simp [scopedPlan, decided, bind, Except.bind]
+  | ok o => cases o with
+  | none => simp [scopedPlan, decided, bind, Except.bind, pure, Except.pure]
+  | some d =>
+  simp only [scopedPlan, decided, bind, Except.bind, pure, Except.pure, Except.ok.injEq,
+    Option.some.injEq, exists_eq_left']
   cases held : retained h with
-  | error e => cases e <;> simp [verified, bind, Except.bind]
+  | error e => cases e <;> simp [verified]
   | ok o =>
     cases o with
-    | none => simp [verified, bind, Except.bind]
+    | none => simp [verified]
     | some c =>
       cases scope : h.global with
       | error e =>
         by_cases ch : c.chain = s.chain <;> by_cases net : c.network = s.network <;>
-          simp [verified, ch, net, bind, Except.bind] <;> grind
+          simp [verified, ch, net] <;> grind
       | ok v =>
         cases v <;> by_cases ch : c.chain = s.chain <;> by_cases net : c.network = s.network <;>
-          simp [verified, ch, net, bind, Except.bind] <;> grind
+          simp [verified, ch, net] <;> grind
 
 private theorem erased_input (h : Host) (c : Certificate) :
     (inputPlan h).toOption.join = some c ↔ inputPlan h = .ok (some c) := by
@@ -68,14 +113,15 @@ private theorem model_active {h s c cert} :
     activeBootstrap (modelCrypto h c) (modelState h s) = some cert ↔
     scopedPlan h s = .ok (some cert) ∧ cert.changeSet.effective ≤ s.height ∧
     (s.records cert.changeSet.id).any (matchesRow · cert) = true := by
-  rw [active_bootstrap_iff, scoped_some]
-  simp only [modelState, modelCrypto, if_pos, Bool.and_eq_true, beq_iff_eq, erased_input, erased_scope, erased_verify]
+  rw [active_bootstrap_iff, scoped_some, decided_iff]
+  generalize (∃ d, decision h s.chain s.network = .ok (some d) ∧ names h cert d = true) = decided
+  simp only [modelState, modelCrypto, if_pos, beq_iff_eq, erased_input, erased_scope, erased_verify]
   cases row : s.records cert.changeSet.id <;> simp [matchesRow, and_assoc]
   constructor
-  · rintro ⟨frame, chain, network, scope, verify, ch, net, due, change, notice, width, status⟩
-    exact ⟨chain, network, frame, verify, ch, net, scope, due, status, change, notice, width⟩
-  · rintro ⟨chain, network, frame, verify, ch, net, scope, due, status, change, notice, width⟩
-    exact ⟨frame, chain, network, scope, verify, ch, net, due, change, notice, width, status⟩
+  · rintro ⟨frame, decided, scope, verify, ch, net, due, change, notice, width, status⟩
+    exact ⟨decided, frame, verify, ch, net, scope, due, status, change, notice, width⟩
+  · rintro ⟨decided, frame, verify, ch, net, scope, due, status, change, notice, width⟩
+    exact ⟨frame, decided, scope, verify, ch, net, due, change, notice, width, status⟩
 
 /-- Exact authority correspondence. Encoding the change-set ID is the extra observation
 between the model's total identity and a successful production read. -/
@@ -123,7 +169,7 @@ theorem proposer_refines {h s a} (c : Crypto) : proposer h s a = .ok true ↔
 theorem authority_refines {h s auth plan} (c : Crypto) : authority h s = .ok (some (auth, plan)) ↔
     ∃ cert, activeBootstrap (modelCrypto h c) (modelState h s) = some cert ∧
       h.changeIdentity cert.changeSet = .ok () ∧ h.planIdentity cert = .ok () ∧
-      h.ownerAuthorization = auth ∧ cert.plan = plan := by
+      cert.authorization = auth ∧ cert.plan = plan := by
   simp only [← and_assoc (a := activeBootstrap _ _ = _), ← activated_refines]
   cases run : activated h s with
   | error e => simp [authority, run, bind, Except.bind]

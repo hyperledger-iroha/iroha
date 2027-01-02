@@ -326,7 +326,6 @@ fn retained_original_trust_replays_genuine_proof_and_preserves_checkpoint_identi
         light_client: initial.light_client,
         sets: initial.sets,
         checkpoints,
-        attestors: None,
     })
     .unwrap();
     assert_eq!(item.label, "source.original_trust");

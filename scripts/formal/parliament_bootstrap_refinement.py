@@ -19,6 +19,7 @@ DATA = "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs"
 PURPOSE = "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs"
 CREATOR = "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous/runtime_upgrade.rs"
 WORLD = "crates/iroha_core/src/smartcontracts/isi/world.rs"
+REPAIR = "crates/iroha_core/src/runtime/sorafs_repair.rs"
 
 RULES = {
     "path": (CORE, None, 'fn certificate_path(', """
@@ -63,15 +64,16 @@ RULES = {
             chain_id: &ChainId,
             network: NetworkId,
         ) -> Result<Option<TairaParliamentBootstrapPlanV1>, ExecutionDeferred> {
-            if !is_deployment(chain_id, network) {
+            let Some(decision) = decision(world, chain_id, network)? else {
                 return Ok(None);
-            }
+            };
             let Some(certificate) = verified(retained(world))?.flatten() else {
                 return Ok(None);
             };
             let plan = certificate.plan;
             if &plan.chain_id != chain_id
                 || plan.network_id != network
+                || !decision.names(&plan)
                 || crate::sumeragi::lanes::routing::read_routing_root_scope(world)?
                     != Some(iroha_data_model::block::consensus::SumeragiRootScope::Global)
             {
@@ -206,6 +208,12 @@ RULES = {
                     if !self.matches_2536_decision(proposer.into()) {
                         return Err(Shape($_scope_message:literal));
                     }
+                } else if self.authorization_digest
+                    == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+                {
+                    if self.chain_id.as_str() != TAIRA_CHAIN {
+                        return Err(Shape($_operator_message:literal));
+                    }
                 } else if self.authorization_digest != TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 {
                     return Err(Shape($_owner_message:literal,));
                 }
@@ -251,8 +259,59 @@ RULES = {
         }"""),
     "genesis2536": (DATA, None, 'pub fn is_taira_2536_parliament_deployment(', """
         pub fn is_taira_2536_parliament_deployment(chain: &ChainId, network: NetworkId) -> bool {
-            chain.as_str() == "fc56984b-2be7-431d-840e-21514d1883f0"
-                && network.as_bytes() == &TAIRA_2536_NETWORK
+            chain.as_str() == TAIRA_CHAIN && network.as_bytes() == &TAIRA_2536_NETWORK
+        }"""),
+    "names": (CORE, "Decision", 'fn names(', """
+        fn names(&self, plan: &TairaParliamentBootstrapPlanV1) -> bool {
+            let by_operator =
+                plan.authorization_digest == GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
+            match self {
+                Self::Owner => !by_operator,
+                Self::GenesisOperator(operator) => by_operator && plan.runtime_proposer == *operator,
+            }
+        }"""),
+    "decision": (CORE, None, 'fn decision(', """
+        fn decision(
+            world: &impl WorldReadOnly,
+            chain_id: &ChainId,
+            network: NetworkId,
+        ) -> Result<Option<Decision>, ExecutionDeferred> {
+            if is_deployment(chain_id, network) {
+                return Ok(Some(Decision::Owner));
+            }
+            if chain_id.as_str() != super::sorafs_repair::TAIRA_CHAIN {
+                return Ok(None);
+            }
+            let Some(parameter) = world
+                .parameters()
+                .custom()
+                .get(sccp_operator::parameter_id())
+            else {
+                return Ok(None);
+            };
+            match sccp_operator::account_id(parameter) {
+                Ok(operator) => Ok(Some(Decision::GenesisOperator(operator))),
+                Err(error) => match json_decode_attempt_error(error, |_| ()) {
+                    ExecutionAttemptError::Deferred(original) => Err(original),
+                    ExecutionAttemptError::Rejected(()) => Ok(None),
+                },
+            }
+        }"""),
+    "sender": (CORE, None, 'pub(super) fn may_schedule(', """
+        pub(super) fn may_schedule(
+            world: &impl WorldReadOnly,
+            chain_id: &ChainId,
+            network: NetworkId,
+            plan: &TairaParliamentBootstrapPlanV1,
+            sender: &AccountId,
+        ) -> Result<bool, ExecutionDeferred> {
+            Ok(decision(world, chain_id, network)?.is_some_and(|decision| {
+                decision.names(plan)
+                    && match decision {
+                        Decision::Owner => true,
+                        Decision::GenesisOperator(operator) => operator == *sender,
+                    }
+            }))
         }"""),
     "scope2536": (DATA, "TairaParliamentBootstrapPlanV1", 'fn matches_2536_decision(', """
         fn matches_2536_decision(&self, proposer_sha256: [u8; 32]) -> bool {
@@ -348,9 +407,30 @@ def check_decision_2536(code):
     };""", None, DATA)
 
 
+def check_operator_rule(code):
+    """The pinned digest is the retained rule, which leaves both recorded decisions alone."""
+    record = (ROOT / "specs/runtime/parliament-bootstrap-genesis-operator-v1.json").read_bytes()
+    rule = json.loads(record)
+    digest = hashlib.sha256(record).hexdigest()
+    if digest != "443c458059db21224d731723a99c6f90c453f80404a4d36ca4f4bee00a1edfd8":
+        raise ValueError("review the genesis operator rule before changing its scope")
+    if rule["kind"] != "rule" or rule["operator_parameter"] != "sccp_test_network_operator":
+        raise ValueError("the operator rule is no owner decision and names the genesis parameter")
+    values = ", ".join(f"0x{v:02x}" for v in bytes.fromhex(digest))
+    name = "GENESIS_OPERATOR_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1"
+    _declaration(_source_code((ROOT / PURPOSE).read_text()),
+                 f"pub const {name}: [u8; 32] = [{values},];", None, name)
+    # `_source_code` blanks string literals, so the chain label is read from the original text.
+    for path, visibility in ((DATA, ""), (REPAIR, "pub(super) ")):
+        line = f'{visibility}const TAIRA_CHAIN: &str = "{rule["chain_id"]}";'
+        if (ROOT / path).read_text().count(line) != 1:
+            raise ValueError(f"{path} must name the Taira chain of the operator rule")
+
+
 def layout():
     code = _source_code((ROOT / DATA).read_text())
     check_decision_2536(code)
+    check_operator_rule(code)
     for constant, value in (("TAIRA_PARLIAMENT_BOOTSTRAP_COMMITTEE_SIZE_V1", "4"),
                             ("TAIRA_PARLIAMENT_BOOTSTRAP_MAX_CERTIFICATE_BYTES_V1", "8 * 1024 * 1024")):
         _declaration(code, f"pub const {constant}: usize = {value};", None, DATA)
@@ -402,11 +482,16 @@ open Iroha Iroha.Isi Iroha.Isi.Runtime.ChangeSets
 inductive Fault | invalid | unavailable deriving DecidableEq
 abbrev Read := Except Fault
 
-/-- `input` is the entry at the fixed bootstrap certificate State path. The deployment
-identifiers and ownerAuthorization parameterize one of the two approved deployments.
-Successful signed-plan encoding includes validation of that deployment's digest. On
-2536 it also checks the fixed predecessor, proposer commitment and notice. Encoded identities
-on successful reads are represented by the identity fields of the argument itself. -/
+/-- Who decides the one activation: a recorded owner decision, or the operator that the signed
+genesis of a later network fixed. -/
+inductive Decision | owner | operator (account : AccountId)
+
+/-- `input` is the entry at the fixed bootstrap certificate State path. `named` holds for the two
+deployments with a recorded decision. `operator` is the committed genesis parameter: `invalid`
+denotes a malformed value, which names nobody. Successful signed-plan encoding includes validation
+of the deployment's digest. On 2536 it also checks the fixed predecessor, proposer commitment and
+notice. Encoded identities on successful reads are represented by the identity fields of the
+argument itself. -/
 structure Host where
   input : Option Nat
   length : Nat → Nat
@@ -414,12 +499,13 @@ structure Host where
   frameSize : Certificate → Read Unit
   signingBytes : Certificate → Read Nat
   signedAt : Certificate → Fin 4 → Nat → Bool
-  chain : Nat
-  network : Nat
+  named : Nat → Nat → Bool
+  tairaChain : Nat
+  operator : Read (Option AccountId)
+  operatorRule : Nat
   global : Read Bool
   changeIdentity : ChangeSet → Read Unit
   planIdentity : Certificate → Read Unit
-  ownerAuthorization : Nat
 
 def verify (h : Host) (cert : Certificate) : Read Unit := do
   h.frameSize cert
@@ -442,10 +528,26 @@ def retained (h : Host) : Read (Option Certificate) := do
   verify h cert
   return some cert
 
+def decision (h : Host) (chain network : Nat) : Read (Option Decision) := do
+  if h.named chain network then return some .owner
+  if chain != h.tairaChain then return none
+  let some account := (← verified h.operator).join | return none
+  return some (.operator account)
+
+def names (h : Host) (cert : Certificate) : Decision → Bool
+  | .owner => cert.authorization != h.operatorRule
+  | .operator account => cert.authorization == h.operatorRule && cert.runtimeProposer == account
+
+def maySchedule (h : Host) (s : State) (cert : Certificate) (sender : AccountId) : Read Bool := do
+  let some d ← decision h s.chain s.network | return false
+  return names h cert d && match d with
+    | .owner => true
+    | .operator account => account == sender
+
 def scopedPlan (h : Host) (s : State) : Read (Option Certificate) := do
-  if s.chain != h.chain || s.network != h.network then return none
+  let some d ← decision h s.chain s.network | return none
   let some cert := (← verified (retained h)).join | return none
-  if cert.chain != s.chain || cert.network != s.network then return none
+  if cert.chain != s.chain || cert.network != s.network || !names h cert d then return none
   if ← h.global then return some cert else return none
 
 def matchesRow (r : Record) (cert : Certificate) : Bool :=
@@ -463,7 +565,7 @@ def proposer (h : Host) (s : State) (account : AccountId) : Read Bool := do
 
 def authority (h : Host) (s : State) : Read (Option (Nat × Nat)) := do
   let some cert ← activated h s | return none
-  return (← verified (h.planIdentity cert)).map fun _ => (h.ownerAuthorization, cert.plan)
+  return (← verified (h.planIdentity cert)).map fun _ => (cert.authorization, cert.plan)
 
 /-- The queried direct account grants, associated roles and each surviving role's permissions. -/
 structure Grants where

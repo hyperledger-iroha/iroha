@@ -111,13 +111,13 @@ fn beacon_native_args(memory: NonZeroUsize, subcommand: &str) -> Vec<OsString> {
     ]
 }
 
-fn beacon_network_args(inventory: &InventoryV1) -> [OsString; 6] {
-    [
+fn beacon_network_args(inventory: &InventoryV1) -> Result<[OsString; 6]> {
+    Ok([
         "--chain-id".into(),
         inventory.chain_id.as_str().into(),
         "--network-id".into(),
         inventory
-            .beacon_bootstrap
+            .threshold_plan()?
             .request
             .dkg_session
             .network_id
@@ -125,7 +125,7 @@ fn beacon_network_args(inventory: &InventoryV1) -> [OsString; 6] {
             .into(),
         "--chain-discriminant".into(),
         inventory.chain_discriminant.to_string().into(),
-    ]
+    ])
 }
 
 /// A required part of the signed inventory, never populated after authorization.
@@ -218,7 +218,7 @@ pub(in super::super) fn validated_unit_credential_paths(
         let slug = reset::VALIDATOR_SLUGS[index];
         let seat = unit.signer_index;
         let expected = format!(
-            "/var/lib/taira/.public-reset-control-v1/beacon/{}/ceremony/attempt-{}-seat-{seat}/{CREDENTIAL_FILE}",
+            "/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon/{}/ceremony/attempt-{}-seat-{seat}/{CREDENTIAL_FILE}",
             hex::encode(inputs.request.dkg_session.network_id.as_bytes()),
             hex::encode(inputs.request.dkg_session.attempt_id),
         );
@@ -419,7 +419,7 @@ fn derive_public_beacon_inputs_from_slots(
             + 1;
         final_units.push(PreparedBeaconUnitV1 {
             validator: validator.slug.to_owned(), signer_index: u16::try_from(seat)?,
-            credential_path: format!("/var/lib/taira/.public-reset-control-v1/beacon/{network_root}/ceremony/attempt-{attempt}-seat-{seat}/{CREDENTIAL_FILE}"),
+            credential_path: format!("/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon/{network_root}/ceremony/attempt-{attempt}-seat-{seat}/{CREDENTIAL_FILE}"),
             config_file: "beacon.toml".into(),
         });
     }
@@ -431,27 +431,31 @@ fn derive_public_beacon_inputs_from_slots(
     })
 }
 
-pub(in super::super) fn ceremony_root(inventory: &InventoryV1) -> PathBuf {
-    Path::new("/var/lib/taira/.public-reset-control-v1/beacon").join(hex::encode(
-        inventory
-            .beacon_bootstrap
-            .request
-            .dkg_session
-            .network_id
-            .as_bytes(),
-    ))
+pub(in super::super) fn ceremony_root(inventory: &InventoryV1) -> Result<PathBuf> {
+    Ok(
+        Path::new("/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon").join(
+            hex::encode(
+                inventory
+                    .threshold_plan()?
+                    .request
+                    .dkg_session
+                    .network_id
+                    .as_bytes(),
+            ),
+        ),
+    )
 }
 
-fn credential_path(inventory: &InventoryV1, index: usize) -> PathBuf {
-    let attempt = hex::encode(inventory.beacon_bootstrap.request.dkg_session.attempt_id);
-    ceremony_root(inventory)
+fn credential_path(inventory: &InventoryV1, index: usize) -> Result<PathBuf> {
+    let attempt = hex::encode(inventory.threshold_plan()?.request.dkg_session.attempt_id);
+    Ok(ceremony_root(inventory)?
         .join("ceremony")
         .join(format!("attempt-{attempt}-seat-{}", index + 1))
-        .join(CREDENTIAL_FILE)
+        .join(CREDENTIAL_FILE))
 }
 
 pub(in super::super) fn validate_plan(inventory: &InventoryV1) -> Result<()> {
-    let plan = &inventory.beacon_bootstrap;
+    let plan = inventory.threshold_plan()?;
     let request = &plan.request;
     let expected_roster = inventory
         .validator_clients
@@ -541,7 +545,7 @@ pub(in super::super) fn validate_plan(inventory: &InventoryV1) -> Result<()> {
             .ok_or_else(|| eyre!("beacon unit has no exact roster seat"))?;
         if !text.contains(&config)
             || !text.contains(
-                credential_path(inventory, seat)
+                credential_path(inventory, seat)?
                     .to_str()
                     .ok_or_else(|| eyre!("beacon credential path is not UTF-8"))?,
             )
@@ -701,7 +705,10 @@ pub(super) fn plan_genesis(
     inventory: &InventoryV1,
     wire: &[u8],
 ) -> Result<iroha_genesis::ValidatedGenesisBundle> {
-    let plan = &inventory.beacon_bootstrap;
+    if let Some(plan) = &inventory.pq_bootstrap {
+        return plan.genesis(inventory, wire);
+    }
+    let plan = inventory.threshold_plan()?;
     let manifest = json::from_slice(&plan.genesis_manifest)
         .wrap_err("signed beacon manifest is not native genesis JSON")?;
     let validated = iroha_genesis::validate_prepared_genesis_bundle(
@@ -710,6 +717,16 @@ pub(super) fn plan_genesis(
         &plan.genesis_public_key,
         inventory.next_genesis_hash.parse()?,
     )?;
+    if iroha_data_model::sumeragi_finality::authenticated_genesis(validated.block())
+        .map_err(|error| eyre!(error.to_string()))?
+        .into_parts()
+        .0
+        .authorization
+        .beacon
+        == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+    {
+        return Err(eyre!("PQ genesis cannot authorize a threshold ceremony"));
+    }
     let roster = validated
         .validator_pops()
         .keys()
@@ -924,7 +941,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
     ) -> Result<()> {
         let inventory = &self.admitted.inventory;
         validate_plan(inventory)?;
-        let root = ceremony_root(inventory);
+        let root = ceremony_root(inventory)?;
         if root.join("complete.json").try_exists()? {
             validate_completed_ceremony(
                 inventory,
@@ -937,7 +954,9 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         require_new_ceremony(&root, next)?;
         // The authenticated local apply process already owns its journal lock.
         // This separate public-reset namespace is owner-private and never action.lock.
-        ensure_private_directory(Path::new("/var/lib/taira/.public-reset-control-v1/beacon"))?;
+        ensure_private_directory(Path::new(
+            "/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon",
+        ))?;
         ensure_private_directory(&root)?;
         let first = &inventory.validators[0];
         let mut wire = self.closure.stream_file(&first.slug, "genesis")?;
@@ -954,7 +973,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         let mut observer =
             AuthenticatedHeightObserverV1::new(&genesis, &inventory.chain_id, peers(inventory)?)?;
         let initial = observe_new(&mut observer, &clients, inventory, deadline)?;
-        let request = &inventory.beacon_bootstrap.request;
+        let request = &inventory.threshold_plan()?.request;
         GlobalThresholdBeaconDkgStateV1::validate_session(
             &request.dkg_session,
             &AdaptiveGlobalThresholdBeaconDkgCryptoV1,
@@ -971,7 +990,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         reset::inputs::write_new_private(&root.join("request.json"), &request_bytes)?;
         reset::inputs::write_new_private(
             &root.join("genesis-manifest.json"),
-            &inventory.beacon_bootstrap.genesis_manifest,
+            &inventory.threshold_plan()?.genesis_manifest,
         )?;
         reset::inputs::write_new_private_bounded(
             &root.join("genesis.signed.nrt"),
@@ -980,7 +999,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         )?;
         reset::inputs::write_new_private(
             &root.join("genesis.public-key"),
-            format!("{}\n", inventory.beacon_bootstrap.genesis_public_key).as_bytes(),
+            format!("{}\n", inventory.threshold_plan()?.genesis_public_key).as_bytes(),
         )?;
         mark_started(
             &root,
@@ -991,7 +1010,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         let h1 = initial
             .proof_at(NonZeroU64::new(1).ok_or_else(|| eyre!("invalid genesis height"))?)
             .ok_or_else(|| eyre!("authenticated h1 finality is unavailable"))?;
-        let mut proof_args = Vec::from(beacon_network_args(inventory));
+        let mut proof_args = Vec::from(beacon_network_args(inventory)?);
         proof_args.extend([
             "--request".into(),
             root.join("request.json").into_os_string(),
@@ -1091,7 +1110,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
             < self
                 .admitted
                 .inventory
-                .beacon_bootstrap
+                .threshold_plan()?
                 .request
                 .dkg_session
                 .acceptances_end_height
@@ -1184,7 +1203,7 @@ fn validate_bundle_identity(
     bundle: &PublicBundleV1,
     credential_memory: NonZeroUsize,
 ) -> Result<()> {
-    let plan = &inventory.beacon_bootstrap;
+    let plan = inventory.threshold_plan()?;
     if bundle.schema != BUNDLE_SCHEMA
         || json::to_value(&bundle.request)? != json::to_value(&plan.request)?
         || json::to_value(&bundle.genesis.manifest)?
@@ -1303,7 +1322,7 @@ fn verify_native_install(
     let temporary = private_beacon_workdir(root, "native-bundle-check-")?;
     let output = temporary.path().join("instructions.json");
     let mut args = beacon_native_args(credential_memory, "assemble-genesis-install");
-    args.extend(beacon_network_args(inventory));
+    args.extend(beacon_network_args(inventory)?);
     args.extend(["--bundle".into(), bundle_path.clone().into_os_string()]);
     let mut certificate = bundle.finalization_draft.clone();
     certificate.signatures.clear();
@@ -1342,9 +1361,9 @@ fn verify_native_install(
     }
     iroha_core::state::verify_threshold_key_lifecycle_certificate_v1(
         &certificate,
-        &inventory.beacon_bootstrap.request.dkg_session.network_id,
+        &inventory.threshold_plan()?.request.dkg_session.network_id,
         certificate.effective_height,
-        &inventory.beacon_bootstrap.request.authorization_roster,
+        &inventory.threshold_plan()?.request.authorization_roster,
     )
     .map_err(|_| eyre!("beacon install certificate has no exact native quorum"))?;
     let (_, after) = read_ceremony_json::<PublicBundleV1>(&bundle_path, "beacon bundle")?;
@@ -1404,7 +1423,7 @@ impl InstallEnvelopeV1 {
             || hex::encode(transaction.hash().as_ref()) != self.transaction_hash
             || transaction.instructions() != &Executable::from(native_instructions.to_vec())
             || transaction.network_id()
-                != Some(&inventory.beacon_bootstrap.request.dkg_session.network_id)
+                != Some(&inventory.threshold_plan()?.request.dkg_session.network_id)
             || transaction.authority().to_string() != inventory.canary_onboarding_request.account_id
             || transaction.fee_payment_intent() != &self.fee_quote.intent
             || !inventory_fee_payment_intent(inventory)?
@@ -1458,7 +1477,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
             let peer = &self
                 .admitted
                 .inventory
-                .beacon_bootstrap
+                .threshold_plan()?
                 .request
                 .authorization_roster[seat];
             let index = self
@@ -1500,7 +1519,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
                 ));
             }
             let mut args = beacon_native_args(credential_memory, "sign-genesis-install");
-            args.extend(beacon_network_args(&self.admitted.inventory));
+            args.extend(beacon_network_args(&self.admitted.inventory)?);
             args.extend([
                 "--bundle".into(),
                 root.join("ceremony/public-bundle.json").into_os_string(),
@@ -1530,7 +1549,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
     ) -> Result<()> {
         use iroha_data_model::transaction::Executable;
         use iroha_model_base::metadata::Metadata;
-        let root = ceremony_root(&self.admitted.inventory);
+        let root = ceremony_root(&self.admitted.inventory)?;
         if !recovery_only {
             self.sign_beacon_certificate(&root, deadline)?;
         }
@@ -1701,7 +1720,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
                     &self
                         .admitted
                         .inventory
-                        .beacon_bootstrap
+                        .threshold_plan()?
                         .request
                         .dkg_session
                         .network_id,
@@ -1815,7 +1834,7 @@ fn validate_installation_proof(
             "beacon proof chain has no authenticated genesis anchor"
         ));
     }
-    let network = inventory.beacon_bootstrap.request.dkg_session.network_id;
+    let network = inventory.threshold_plan()?.request.dkg_session.network_id;
     let mut verifier = genesis_verifier(&genesis, &inventory.chain_id)?;
     let mut carrier = None;
     for proof in &proofs {
@@ -1870,7 +1889,7 @@ fn provider_projection(
     validator: &ValidatorV1,
 ) -> Result<ProviderProjection> {
     let inventory = &admitted.inventory;
-    let root = ceremony_root(inventory);
+    let root = ceremony_root(inventory)?;
     let source = artifact(&validator.artifacts, "config")?;
     verify_regular_hash(Path::new(&source.remote_path), &source.sha256)?;
     let (file, snapshot) =
@@ -1915,7 +1934,7 @@ fn provider_projection(
         .find(|provider| provider.validator == peer)
         .ok_or_else(|| eyre!("beacon public provider seat absent"))?;
     let config = derive_config(&bytes, provider)?;
-    let unit = &inventory.beacon_bootstrap.final_units[role];
+    let unit = &inventory.threshold_plan()?.final_units[role];
     let projected = Path::new(&source.remote_path).with_file_name("beacon.toml");
     reset::validate_validator_genesis_config(
         &config,
@@ -1939,7 +1958,10 @@ pub(super) fn active_binding(
     admitted: &HostAdmission,
     validator: &ValidatorV1,
 ) -> Result<Option<ActiveBinding>> {
-    let root = ceremony_root(&admitted.inventory);
+    if admitted.inventory.pq_bootstrap.is_some() {
+        return Ok(None);
+    }
+    let root = ceremony_root(&admitted.inventory)?;
     let path = root.join(format!("{}.active.json", validator.slug));
     if !path.try_exists()? {
         return Ok(None);
@@ -1965,7 +1987,10 @@ pub(super) fn prepared_unit_hash(
     admitted: &HostAdmission,
     validator: &ValidatorV1,
 ) -> Result<Option<String>> {
-    let path = ceremony_root(&admitted.inventory)
+    if admitted.inventory.pq_bootstrap.is_some() {
+        return Ok(None);
+    }
+    let path = ceremony_root(&admitted.inventory)?
         .join(format!("{}.activation-prepared.json", validator.slug));
     if !path.try_exists()? {
         return Ok(None);
@@ -2022,7 +2047,7 @@ pub(super) fn recover_provider_host(
         // replacing units or running manager operations. A subsequent forward
         // command owns those writes and re-verifies the original authorization.
         let (expected, _, projected, _) = provider_projection(admitted, validator)?;
-        let root = ceremony_root(&admitted.inventory);
+        let root = ceremony_root(&admitted.inventory)?;
         for suffix in ["activation-prepared", "active"] {
             let path = root.join(format!("{}.{}.json", validator.slug, suffix));
             if path.try_exists()? {
@@ -2134,7 +2159,7 @@ fn publish_provider_unit(
 
 pub(super) fn activate_provider(admitted: &HostAdmission, validator: &ValidatorV1) -> Result<()> {
     let (marker, config, projected, unit) = provider_projection(admitted, validator)?;
-    let root = ceremony_root(&admitted.inventory);
+    let root = ceremony_root(&admitted.inventory)?;
     let prepared = root.join(format!("{}.activation-prepared.json", validator.slug));
     let bytes = canonical_json_report_bytes(&json::to_value(&marker)?)?;
     if prepared.try_exists()? {
@@ -2300,7 +2325,7 @@ pub(in super::super) fn fixture_plan(
         let seat = roster.iter().position(|value| value == &peer).unwrap() + 1;
         let attempt = hex::encode(request.dkg_session.attempt_id);
         let network_root = hex::encode(request.dkg_session.network_id.as_bytes());
-        let bytes = format!("[Service]\nExecStart=/fixture --config {}/current/config/beacon.toml --credential /var/lib/taira/.public-reset-control-v1/beacon/{network_root}/ceremony/attempt-{attempt}-seat-{seat}/{CREDENTIAL_FILE}\n", validator.service_root).into_bytes();
+        let bytes = format!("[Service]\nExecStart=/fixture --config {}/current/config/beacon.toml --credential /data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon/{network_root}/ceremony/attempt-{attempt}-seat-{seat}/{CREDENTIAL_FILE}\n", validator.service_root).into_bytes();
         FinalUnitV1 { validator: validator.slug.clone(), sha256: sha256_hex(&bytes), bytes }
     }).collect();
     BeaconBootstrapPlanV1 {
@@ -2320,6 +2345,24 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
         resume_submitted_provider: bool,
         deadline: Instant,
     ) -> Result<()> {
+        if self.admitted.inventory.pq_bootstrap.is_some() {
+            // PQ seats start with their own custody. Only the ordinary ledger
+            // operations survive. No threshold ceremony, provider or second unit.
+            let steps = self.admitted.inventory.canary_kinds();
+            if resume_submitted_provider || next > steps.len() {
+                return Err(eyre!("invalid PQ bootstrap continuation"));
+            }
+            for (index, kind) in steps.iter().copied().enumerate().skip(next) {
+                self.run_journaled_write_canary_child(
+                    progress,
+                    index,
+                    remaining_seconds(deadline)?,
+                    "pre_edge",
+                    kind,
+                )?;
+            }
+            return Ok(());
+        }
         if resume_submitted_provider && !(4..8).contains(&next) {
             return Err(eyre!("submitted continuation is not a provider activation"));
         }
@@ -2432,13 +2475,13 @@ pub(in super::super) fn derive_plan(
     genesis_public_key: &PublicKey,
 ) -> Result<()> {
     let (inputs, _) = read_public::<PreparedBeaconInputsV1>(inputs_path, "native beacon inputs")?;
-    inventory.beacon_bootstrap = load_plan(
+    inventory.beacon_bootstrap = Some(load_plan(
         &inventory.validators,
         inputs_path,
         manifest_path,
         unit_paths,
         genesis_public_key,
-    )?;
+    )?);
     validate_plan(inventory)?;
     let source = artifact(&inventory.validators[0].artifacts, "genesis")?;
     let path = Path::new(&source.local_path);
@@ -2448,7 +2491,7 @@ pub(in super::super) fn derive_plan(
         return Err(eyre!("beacon signed genesis changed during assembly"));
     }
     let genesis = plan_genesis(inventory, &bytes)?;
-    let manifest = json::from_slice(&inventory.beacon_bootstrap.genesis_manifest)?;
+    let manifest = json::from_slice(&inventory.threshold_plan()?.genesis_manifest)?;
     let expected = derive_public_beacon_inputs(
         &genesis,
         &manifest,
@@ -2472,7 +2515,7 @@ mod tests {
     fn beacon_commands_bind_the_signed_chain_network_and_discriminant() {
         let inventory = reset::sample_inventory_fixture();
         assert_eq!(
-            beacon_network_args(&inventory),
+            beacon_network_args(&inventory).unwrap(),
             [
                 OsString::from("--chain-id"),
                 OsString::from(&inventory.chain_id),
@@ -2480,6 +2523,8 @@ mod tests {
                 OsString::from(
                     inventory
                         .beacon_bootstrap
+                        .as_ref()
+                        .unwrap()
                         .request
                         .dkg_session
                         .network_id
@@ -2777,16 +2822,26 @@ mod tests {
         let network = hex::encode(
             inventory
                 .beacon_bootstrap
+                .as_ref()
+                .unwrap()
                 .request
                 .dkg_session
                 .network_id
                 .as_bytes(),
         );
-        let attempt = hex::encode(inventory.beacon_bootstrap.request.dkg_session.attempt_id);
+        let attempt = hex::encode(
+            inventory
+                .beacon_bootstrap
+                .as_ref()
+                .unwrap()
+                .request
+                .dkg_session
+                .attempt_id,
+        );
         let mut inputs = PreparedBeaconInputsV1 {
             schema: "iroha.taira.public-reset.beacon-inputs.v1".into(),
             authorization_nonce: nonce.clone(),
-            request: inventory.beacon_bootstrap.request.clone(),
+            request: inventory.beacon_bootstrap.as_ref().unwrap().request.clone(),
             final_units: reset::VALIDATOR_SLUGS
                 .iter()
                 .enumerate()
@@ -2796,7 +2851,7 @@ mod tests {
                         validator: (*slug).into(),
                         signer_index: u16::try_from(seat).expect("fixture value fits u16"),
                         credential_path: format!(
-                            "/var/lib/taira/.public-reset-control-v1/beacon/{network}/ceremony/attempt-{attempt}-seat-{seat}/{CREDENTIAL_FILE}"
+                            "/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon/{network}/ceremony/attempt-{attempt}-seat-{seat}/{CREDENTIAL_FILE}"
                         ),
                         config_file: "beacon.toml".into(),
                     }
@@ -2804,13 +2859,41 @@ mod tests {
                 .collect(),
         };
         let paths = validated_unit_credential_paths(&inputs).unwrap();
-        assert_eq!(
-            paths[0].as_deref(),
-            Some(inputs.final_units[0].credential_path.as_str())
-        );
+        for (index, path) in paths.iter().enumerate() {
+            assert_eq!(
+                path.as_deref().map(Path::new),
+                Some(credential_path(&inventory, index).unwrap().as_path())
+            );
+        }
+        // The tests of scripts/taira_retry.py read this sample, so that neither side can move a
+        // path alone. It leaves out the parts of the request that the script never reads.
+        let sample = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/tests/fixtures/taira_beacon_inputs_v1.json"),
+        )
+        .unwrap();
+        let sample: json::Value = json::from_str(&sample).unwrap();
+        let native = json::to_value(&inputs).unwrap();
+        assert_eq!(sample["inputs"]["final_units"], native["final_units"]);
+        for name in ["network_id", "session_id", "attempt_id"] {
+            assert_eq!(
+                sample["inputs"]["request"]["dkg_session"][name],
+                native["request"]["dkg_session"][name]
+            );
+        }
+        let activation = ProviderActivationV1 {
+            schema: "iroha.taira.public-reset.beacon-provider-active.v1".into(),
+            authorization_sha256: "b".repeat(64),
+            bundle_sha256: "f".repeat(64),
+            validator: reset::VALIDATOR_SLUGS[0].into(),
+            session_id: inputs.request.dkg_session.session_id,
+            config_sha256: "9".repeat(64),
+            unit_sha256: "d".repeat(64),
+        };
+        assert_eq!(sample["activation"], json::to_value(&activation).unwrap());
         let canonical = inputs.final_units[0].credential_path.clone();
         inputs.final_units[0].credential_path = format!(
-            "/var/lib/taira/.public-reset-control-v1/beacon/{nonce}/ceremony/seat-1/{CREDENTIAL_FILE}"
+            "/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon/{nonce}/ceremony/seat-1/{CREDENTIAL_FILE}"
         );
         assert!(validated_unit_credential_paths(&inputs).is_err());
         inputs.final_units[0].credential_path = canonical;
@@ -2848,7 +2931,13 @@ mod tests {
             authority.to_string(),
             inventory.canary_onboarding_request.account_id
         );
-        let network = inventory.beacon_bootstrap.request.dkg_session.network_id;
+        let network = inventory
+            .beacon_bootstrap
+            .as_ref()
+            .unwrap()
+            .request
+            .dkg_session
+            .network_id;
         // Native transcript/QC verification precedes this envelope boundary.
         // Here the exact typed instruction bytes are the already-verified input.
         let certificate = ThresholdKeyLifecycleCertificateV1 {
@@ -2857,7 +2946,13 @@ mod tests {
             expected_active_session_id: None,
             effective_height: 7,
             network_id: network,
-            roster_hash: inventory.beacon_bootstrap.request.dkg_session.roster_hash,
+            roster_hash: inventory
+                .beacon_bootstrap
+                .as_ref()
+                .unwrap()
+                .request
+                .dkg_session
+                .roster_hash,
             committee_size: 4,
             quorum: 3,
             session_id: [42; 32],
@@ -2932,29 +3027,73 @@ mod tests {
     fn signed_beacon_plan_binds_roster_seats_and_exact_final_units() {
         let inventory = reset::sample_inventory_fixture();
         validate_plan(&inventory).unwrap();
-        let wire = json::to_value(&inventory.beacon_bootstrap).unwrap();
+        let wire = json::to_value(&inventory.beacon_bootstrap.as_ref().unwrap()).unwrap();
         let decoded: BeaconBootstrapPlanV1 = json::from_value(wire.clone()).unwrap();
         assert_eq!(json::to_value(&decoded).unwrap(), wire);
         for case in 0..9 {
             let mut changed = inventory.clone();
             match case {
-                0 => changed.beacon_bootstrap.final_units.swap(0, 1),
-                1 => changed.beacon_bootstrap.final_units[0].bytes.push(b' '),
+                0 => changed
+                    .beacon_bootstrap
+                    .as_mut()
+                    .unwrap()
+                    .final_units
+                    .swap(0, 1),
+                1 => changed.beacon_bootstrap.as_mut().unwrap().final_units[0]
+                    .bytes
+                    .push(b' '),
                 2 => changed
                     .beacon_bootstrap
+                    .as_mut()
+                    .unwrap()
                     .request
                     .authorization_roster
                     .swap(0, 1),
                 3 => {
-                    changed.beacon_bootstrap.request.provider_handles[0] =
-                        changed.beacon_bootstrap.request.provider_handles[1].clone()
+                    changed
+                        .beacon_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .request
+                        .provider_handles[0] = changed
+                        .beacon_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .request
+                        .provider_handles[1]
+                        .clone()
                 }
-                4 => changed.beacon_bootstrap.request.provider_revision = 0,
-                5 => changed.beacon_bootstrap.request.dkg_session.session_id = [9; 32],
-                6 => changed.beacon_bootstrap.request.dkg_session.attempt_id = [9; 32],
+                4 => {
+                    changed
+                        .beacon_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .request
+                        .provider_revision = 0
+                }
+                5 => {
+                    changed
+                        .beacon_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .request
+                        .dkg_session
+                        .session_id = [9; 32]
+                }
+                6 => {
+                    changed
+                        .beacon_bootstrap
+                        .as_mut()
+                        .unwrap()
+                        .request
+                        .dkg_session
+                        .attempt_id = [9; 32]
+                }
                 7 => {
                     changed
                         .beacon_bootstrap
+                        .as_mut()
+                        .unwrap()
                         .request
                         .dkg_session
                         .authority_generation = 1
@@ -2962,6 +3101,8 @@ mod tests {
                 _ => {
                     changed
                         .beacon_bootstrap
+                        .as_mut()
+                        .unwrap()
                         .request
                         .dkg_session
                         .acceptances_end_height = 5
@@ -2973,8 +3114,8 @@ mod tests {
         alternate_authorization.authorization_nonce = "12345678abcdefghijklmnopqrstuvwx".into();
         reset::validate_nonce(&alternate_authorization.authorization_nonce).unwrap();
         assert_eq!(
-            ceremony_root(&inventory),
-            ceremony_root(&alternate_authorization)
+            ceremony_root(&inventory).unwrap(),
+            ceremony_root(&alternate_authorization).unwrap()
         );
         let mut absent = json::to_value(&inventory).unwrap();
         absent.as_object_mut().unwrap().remove("beacon_bootstrap");

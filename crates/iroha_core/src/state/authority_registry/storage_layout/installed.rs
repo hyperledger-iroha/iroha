@@ -10,7 +10,7 @@ use iroha_data_model::{
     isi::installed_sccp,
     sccp::deployment::{SccpDeploymentV1, SccpSolanaDeploymentV1},
 };
-use iroha_schema::{IntoSchema, Metadata};
+use iroha_schema::{IntoSchema, MetaMap, Metadata};
 use sha2::{Digest, Sha256};
 
 use super::{HEADER, PINNED_SHA256, baseline_storage_rows, structure};
@@ -32,30 +32,22 @@ fn pinned_positions() -> BTreeMap<&'static str, &'static str> {
         .collect()
 }
 
-fn enum_schema<T: IntoSchema>() -> iroha_schema::EnumMeta {
-    match T::schema().get::<T>() {
-        Some(Metadata::Enum(variants)) => variants.clone(),
-        other => panic!("not an enum: {other:?}"),
+/// Undo the reviewed SCCP additions in a compiled graph: the networks after the installed five
+/// and the Solana deployment of a route. Everything else must equal the original capture.
+fn remove_sccp_additions(graph: &mut MetaMap, networks: &iroha_schema::EnumMeta) {
+    assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(networks.clone())));
+    if graph.contains_key::<SccpDeploymentV1>() {
+        let installed = installed_sccp::SccpDeploymentV1::schema();
+        let families = installed
+            .get::<installed_sccp::SccpDeploymentV1>()
+            .expect("installed deployment families");
+        assert!(!graph.insert::<SccpDeploymentV1>(families.clone()));
+        assert!(graph.remove::<SccpSolanaDeploymentV1>());
     }
 }
 
-/// Undo the one deployment that the first release adds, and nothing else.
-fn remove_solana_deployment(graph: &mut iroha_schema::MetaMap) {
-    let original = enum_schema::<installed_sccp::SccpDeploymentV1>();
-    let expanded = enum_schema::<SccpDeploymentV1>();
-    let (solana, retained) = expanded.variants.split_last().unwrap();
-    assert_eq!(retained, original.variants.as_slice());
-    assert_eq!((solana.discriminant, solana.tag.as_str()), (3, "solana"));
-    assert_eq!(
-        solana.ty,
-        Some(std::any::TypeId::of::<SccpSolanaDeploymentV1>())
-    );
-    assert!(!graph.insert::<SccpDeploymentV1>(Metadata::Enum(original)));
-    assert!(graph.remove::<SccpSolanaDeploymentV1>());
-}
-
-/// Rebuild the proposal graph from the installed table and the two exact additions.
-/// Replacing the two SCCP enums alone must reproduce the original SCCP-only candidate.
+/// Rebuild the proposal graph from the installed table and the reviewed additions.
+/// The KUSD network, the first of the additions, must reproduce the original SCCP-only candidate.
 fn check_proposal_extensions(
     compiled: iroha_schema::MetaMap,
     frozen: &str,
@@ -74,13 +66,12 @@ fn check_proposal_extensions(
         Some(&Metadata::Enum(original.clone()))
     );
     assert_eq!(structure::digest(source.clone()), frozen);
-    assert!(!source.insert::<installed_sccp::SccpNetworkV1>(Metadata::Enum(expanded.clone())));
-    SccpSolanaDeploymentV1::update_schema_map(&mut source);
-    let deployment = Metadata::Enum(enum_schema::<SccpDeploymentV1>());
-    assert!(!source.insert::<installed_sccp::SccpDeploymentV1>(deployment));
+    let mut kusd_only = expanded.clone();
+    kusd_only.variants.truncate(original.variants.len() + 1);
+    assert!(!source.insert::<installed_sccp::SccpNetworkV1>(Metadata::Enum(kusd_only)));
     assert_eq!(
         structure::digest(source.clone()),
-        "36d7fba73155bf56f686e255c0722ba5574198ef61af865bdc2b344f67e84776"
+        "a882f84067ad5f1b69d997f827be402fbc9dca4125a4d2cd8beecbdbd0aa9d10"
     );
     let Some(Metadata::Enum(mut kinds)) = source.get::<installed_sccp::ProposalKind>().cloned()
     else {
@@ -95,6 +86,36 @@ fn check_proposal_extensions(
         ty: Some(std::any::TypeId::of::<Mandate>()),
     });
     assert!(!source.insert::<installed_sccp::ProposalKind>(Metadata::Enum(kinds)));
+    // The KUSD + economic mandate projection before adding the Solana and Ethereum Sepolia routes
+    // and the transfer-limit action. Index 13 is reserved. The mandate is the one of this release:
+    // its constitutional terms carry the round of a motion and no digest of the electorate.
+    assert_eq!(
+        structure::digest(source.clone()),
+        "074d5def2f945d7c5f9137bbb59288bfb9446023db88bf00226b63532e31b65b"
+    );
+    assert!(!source.insert::<installed_sccp::SccpNetworkV1>(Metadata::Enum(expanded.clone())));
+    SccpSolanaDeploymentV1::update_schema_map(&mut source);
+    let families = SccpDeploymentV1::schema();
+    let families = families
+        .get::<SccpDeploymentV1>()
+        .expect("deployment families");
+    assert!(!source.insert::<installed_sccp::SccpDeploymentV1>(families.clone()));
+    let Some(Metadata::Enum(mut actions)) = source
+        .get::<installed_sccp::SccpGovernanceActionV1>()
+        .cloned()
+    else {
+        panic!("installed SCCP governance actions must be an enum")
+    };
+    assert_eq!(actions.variants.len(), 18);
+    assert_eq!(actions.variants.last().unwrap().discriminant, 18);
+    type Limit = iroha_data_model::sccp::governance::SccpSetOutboundTransferLimitActionV1;
+    Limit::update_schema_map(&mut source);
+    actions.variants.push(iroha_schema::EnumVariant {
+        tag: "set_outbound_transfer_limit".to_owned(),
+        discriminant: 19,
+        ty: Some(std::any::TypeId::of::<Limit>()),
+    });
+    assert!(!source.insert::<installed_sccp::SccpGovernanceActionV1>(Metadata::Enum(actions)));
     assert_eq!(structure::digest(compiled), structure::digest(source));
 }
 
@@ -110,18 +131,44 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
     let Some(Metadata::Enum(successor)) = expanded.get::<SccpNetworkV1>() else {
         panic!("expanded network must be an enum")
     };
-    let [retained @ .., kusd, solana] = successor.variants.as_slice() else {
-        panic!("the expanded network adds two variants")
-    };
+    let (retained, added) = successor.variants.split_at(original.variants.len());
     assert_eq!(retained, original.variants.as_slice());
-    for (added, discriminant, tag) in [
-        (kusd, 0x46, "ton_testnet_kusd"),
-        (solana, 0x47, "solana_mainnet"),
-    ] {
-        assert_eq!(added.discriminant, discriminant);
-        assert_eq!(added.tag, tag);
-        assert!(added.ty.is_none());
-    }
+    assert!(added.iter().all(|network| network.ty.is_none()));
+    assert_eq!(
+        added
+            .iter()
+            .map(|network| (network.discriminant, network.tag.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0x46, "ton_testnet_kusd"),
+            (0x47, "solana_testnet"),
+            (0x48, "ethereum_sepolia")
+        ]
+    );
+    let families = |schema: Option<&Metadata>| {
+        let Some(Metadata::Enum(families)) = schema else {
+            panic!("deployment families must be an enum")
+        };
+        families
+            .variants
+            .iter()
+            .map(|family| (family.discriminant, family.tag.clone(), family.ty))
+            .collect::<Vec<_>>()
+    };
+    let installed_families = families(
+        installed_sccp::SccpDeploymentV1::schema().get::<installed_sccp::SccpDeploymentV1>(),
+    );
+    let expanded_families = families(SccpDeploymentV1::schema().get::<SccpDeploymentV1>());
+    let (retained, added) = expanded_families.split_at(installed_families.len());
+    assert_eq!(retained, installed_families);
+    assert_eq!(
+        added,
+        [(
+            3,
+            "solana".to_owned(),
+            Some(std::any::TypeId::of::<SccpSolanaDeploymentV1>())
+        )]
+    );
 
     let rows = baseline_storage_rows();
     let networks: BTreeSet<_> = rows
@@ -149,13 +196,9 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
             assert_eq!(&target, compiled, "{label} destination");
             if target.contains_key::<SccpNetworkV1>() {
                 projected.insert((name, side));
-                // Hold the rest of the compiled graph fixed. The new tags
+                // Hold the rest of the compiled graph fixed. The additions
                 // must be its only difference from the original capture.
-                assert!(!target.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
-            }
-            if target.contains_key::<SccpDeploymentV1>() {
-                assert_eq!((name, side), ("world.sccp_routes", "value"));
-                remove_solana_deployment(&mut target);
+                remove_sccp_additions(&mut target, original);
             }
             assert_eq!(
                 structure::digest(target),
@@ -189,7 +232,7 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
                 check_proposal_extensions(graph, positions[label.as_str()], original, successor);
                 continue;
             }
-            assert!(!graph.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
+            remove_sccp_additions(&mut graph, original);
             assert_eq!(
                 structure::digest(graph),
                 positions[label.as_str()],

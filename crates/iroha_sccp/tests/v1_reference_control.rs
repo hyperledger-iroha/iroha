@@ -92,6 +92,10 @@ const ETHEREUM_ADDRESS: [u8; 20] = [0x22; 20];
 const BSC_ADDRESS: [u8; 20] = [0x24; 20];
 /// The account id of the TON minter.
 const TON_ACCOUNT_ID: [u8; 32] = [0x35; 32];
+/// The placeholder bridge account of the Solana route.
+const SOLANA_BRIDGE: [u8; 32] = [0x47; 32];
+/// The Sepolia contract.
+const SEPOLIA_ADDRESS: [u8; 20] = [0x28; 20];
 /// The recipient of the transfers.
 const RECIPIENT: [u8; 20] = [0x44; 20];
 /// The unit of the transfer amounts.
@@ -103,14 +107,15 @@ const MATRIX_EXPIRY: u64 = T0 + 10 * DAY;
 /// A fast-pause expiry that ends in 001 ms: no destination clock value equals it.
 const SUB_SECOND_EXPIRY: u64 = T0 + 2 * HOUR + 1;
 
-/// The EVM and TON profiles, in tag order. The control leaves of Solana are in
-/// `fixtures/sccp/solana_v1.json`.
-const TARGETS: [SccpNetworkV1; 5] = [
+/// The profiles a control leaf can target, in tag order.
+const TARGETS: [SccpNetworkV1; 7] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
     SccpNetworkV1::TonTestnet,
     SccpNetworkV1::TonTestnetKusd,
+    SccpNetworkV1::SolanaTestnet,
+    SccpNetworkV1::EthereumSepolia,
 ];
 
 // §3.4 and §5.2.2 values that the specification pins. They are asserted on every build.
@@ -186,7 +191,7 @@ fn spec_nonce2_preimage() -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The destination word of the route to `target`: `word(address)` of an EVM contract, the
-/// account id of the TON minter (§3.4).
+/// account id of the TON minter (§3.4), the bridge account of the Solana program.
 ///
 /// # Panics
 /// When `target` is not one of [`TARGETS`].
@@ -197,6 +202,8 @@ fn destination_word(target: SccpNetworkV1) -> [u8; 32] {
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             TON_ACCOUNT_ID
         }
+        SccpNetworkV1::SolanaTestnet => SOLANA_BRIDGE,
+        SccpNetworkV1::EthereumSepolia => word_address(&SEPOLIA_ADDRESS),
         other => panic!("{} has no destination word here", other.profile_key()),
     }
 }

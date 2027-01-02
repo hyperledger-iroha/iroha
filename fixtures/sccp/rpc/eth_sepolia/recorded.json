@@ -1,0 +1,640 @@
+{
+  "exchanges": {
+    "block_12446245": {
+      "body": "block_12446245.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea25",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (104 hashes) removed; header fields unchanged"
+    },
+    "block_12446246": {
+      "body": "block_12446246.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea26",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (339 hashes) removed; header fields unchanged"
+    },
+    "block_12446247": {
+      "body": "block_12446247.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea27",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (151 hashes) removed; header fields unchanged"
+    },
+    "block_12446248": {
+      "body": "block_12446248.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea28",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (202 hashes) removed; header fields unchanged"
+    },
+    "block_12446249": {
+      "body": "block_12446249.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea29",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (216 hashes) removed; header fields unchanged"
+    },
+    "block_12446250": {
+      "body": "block_12446250.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea2a",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (149 hashes) removed; header fields unchanged"
+    },
+    "block_12446251": {
+      "body": "block_12446251.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea2b",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (203 hashes) removed; header fields unchanged"
+    },
+    "block_12446252": {
+      "body": "block_12446252.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea2c",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (301 hashes) removed; header fields unchanged"
+    },
+    "block_12446253": {
+      "body": "block_12446253.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea2d",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (175 hashes) removed; header fields unchanged"
+    },
+    "block_12446254": {
+      "body": "block_12446254.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea2e",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (191 hashes) removed; header fields unchanged"
+    },
+    "block_12446255": {
+      "body": "block_12446255.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea2f",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (176 hashes) removed; header fields unchanged"
+    },
+    "block_12446256": {
+      "body": "block_12446256.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea30",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (209 hashes) removed; header fields unchanged"
+    },
+    "block_12446257": {
+      "body": "block_12446257.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea31",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (211 hashes) removed; header fields unchanged"
+    },
+    "block_12446258": {
+      "body": "block_12446258.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea32",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (175 hashes) removed; header fields unchanged"
+    },
+    "block_12446259": {
+      "body": "block_12446259.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea33",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (267 hashes) removed; header fields unchanged"
+    },
+    "block_12446260": {
+      "body": "block_12446260.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea34",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (181 hashes) removed; header fields unchanged"
+    },
+    "block_12446261": {
+      "body": "block_12446261.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea35",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (180 hashes) removed; header fields unchanged"
+    },
+    "block_12446262": {
+      "body": "block_12446262.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea36",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (160 hashes) removed; header fields unchanged"
+    },
+    "block_12446263": {
+      "body": "block_12446263.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea37",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (147 hashes) removed; header fields unchanged"
+    },
+    "block_12446264": {
+      "body": "block_12446264.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea38",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (264 hashes) removed; header fields unchanged"
+    },
+    "block_12446265": {
+      "body": "block_12446265.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea39",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (205 hashes) removed; header fields unchanged"
+    },
+    "block_12446266": {
+      "body": "block_12446266.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea3a",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (293 hashes) removed; header fields unchanged"
+    },
+    "block_12446267": {
+      "body": "block_12446267.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea3b",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (178 hashes) removed; header fields unchanged"
+    },
+    "block_12446268": {
+      "body": "block_12446268.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea3c",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (238 hashes) removed; header fields unchanged"
+    },
+    "block_12446269": {
+      "body": "block_12446269.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea3d",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (240 hashes) removed; header fields unchanged"
+    },
+    "block_12446270": {
+      "body": "block_12446270.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea3e",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (228 hashes) removed; header fields unchanged"
+    },
+    "block_12446271": {
+      "body": "block_12446271.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea3f",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (252 hashes) removed; header fields unchanged"
+    },
+    "block_12446272": {
+      "body": "block_12446272.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea40",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (256 hashes) removed; header fields unchanged"
+    },
+    "block_12446273": {
+      "body": "block_12446273.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea41",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (243 hashes) removed; header fields unchanged"
+    },
+    "block_12446274": {
+      "body": "block_12446274.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea42",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (221 hashes) removed; header fields unchanged"
+    },
+    "block_12446275": {
+      "body": "block_12446275.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea43",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (227 hashes) removed; header fields unchanged"
+    },
+    "block_12446276": {
+      "body": "block_12446276.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea44",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (360 hashes) removed; header fields unchanged"
+    },
+    "block_12446277": {
+      "body": "block_12446277.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea45",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (197 hashes) removed; header fields unchanged"
+    },
+    "block_12446278": {
+      "body": "block_12446278.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea46",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (250 hashes) removed; header fields unchanged"
+    },
+    "block_12446279": {
+      "body": "block_12446279.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea47",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (238 hashes) removed; header fields unchanged"
+    },
+    "block_12446280": {
+      "body": "block_12446280.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea48",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (303 hashes) removed; header fields unchanged"
+    },
+    "block_12446281": {
+      "body": "block_12446281.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea49",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (249 hashes) removed; header fields unchanged"
+    },
+    "block_12446282": {
+      "body": "block_12446282.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea4a",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (179 hashes) removed; header fields unchanged"
+    },
+    "block_12446283": {
+      "body": "block_12446283.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea4b",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (159 hashes) removed; header fields unchanged"
+    },
+    "block_12446284": {
+      "body": "block_12446284.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea4c",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (157 hashes) removed; header fields unchanged"
+    },
+    "block_12446285": {
+      "body": "block_12446285.json",
+      "request": {
+        "method": "eth_getBlockByNumber",
+        "params": [
+          "0xbdea4d",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (206 hashes) removed; header fields unchanged"
+    },
+    "bootstrap": {
+      "body": "bootstrap.json",
+      "request": {
+        "accept": "application/json",
+        "method": "GET",
+        "path": "/eth/v1/beacon/light_client/bootstrap/0x1036656b2c65d3b04eeb06d3ac6afe14e9a16268ac7cbdff478b07b30bf9c986"
+      },
+      "source": "https://ethereum-sepolia-beacon-api.publicnode.com",
+      "status": 200
+    },
+    "bootstrap_block": {
+      "body": "bootstrap_block.json",
+      "request": {
+        "method": "eth_getBlockByHash",
+        "params": [
+          "0xc99ed46059653c0027956da06421e54fef18710ea5405dc5685d084ff7d08c71",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (284 hashes) removed; header fields unchanged"
+    },
+    "finality_update": {
+      "body": "finality_update.json",
+      "request": {
+        "accept": "application/json",
+        "method": "GET",
+        "path": "/eth/v1/beacon/light_client/finality_update"
+      },
+      "source": "https://ethereum-sepolia-beacon-api.publicnode.com",
+      "status": 200
+    },
+    "history_proof": {
+      "body": "history_proof.json",
+      "request": {
+        "method": "eth_getProof",
+        "params": [
+          "0x0000F90827F1C53a10cb7A02335B175320002935",
+          [
+            "0x0000000000000000000000000000000000000000000000000000000000001014"
+          ],
+          "0xbdea4d"
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200
+    },
+    "receipts_12446245": {
+      "body": "receipts_12446245.json",
+      "request": {
+        "method": "eth_getBlockReceipts",
+        "params": [
+          "0xbdea25"
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200
+    },
+    "update_block_0": {
+      "body": "update_block_0.json",
+      "request": {
+        "method": "eth_getBlockByHash",
+        "params": [
+          "0x2cd25b6cf3debab8befbcf8f24eca4ba27df1ca35292a478e3bb96b083c059ee",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (235 hashes) removed; header fields unchanged"
+    },
+    "update_block_1": {
+      "body": "update_block_1.json",
+      "request": {
+        "method": "eth_getBlockByHash",
+        "params": [
+          "0x5734ae802e31fbdb4115adfec9a512b68067f3e1042c7dccb018e816cb77f37b",
+          false
+        ]
+      },
+      "source": "https://ethereum-sepolia-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "transactions array (218 hashes) removed; header fields unchanged"
+    },
+    "updates": {
+      "body": "updates.json",
+      "request": {
+        "accept": "application/json",
+        "method": "GET",
+        "path": "/eth/v1/beacon/light_client/updates?start_period=1453&count=2"
+      },
+      "source": "https://ethereum-sepolia-beacon-api.publicnode.com",
+      "status": 200
+    }
+  },
+  "summary": {
+    "bootstrap_slot": 11909888,
+    "event_block": 12446245,
+    "finalized_block": 12446285,
+    "finalized_slot": 11912352,
+    "period": 1454,
+    "signature_slot": 11912432
+  }
+}

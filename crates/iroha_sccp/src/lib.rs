@@ -18,7 +18,8 @@ mod ethereum_native;
 pub mod ethereum_source;
 pub mod light_client;
 mod native_memory;
-pub mod solana;
+mod solana_native;
+pub mod solana_source;
 pub mod v1;
 pub use ethereum_native::*;
 #[cfg(any(test, feature = "test-fixtures"))]

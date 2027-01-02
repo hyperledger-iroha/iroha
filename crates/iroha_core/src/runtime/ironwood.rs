@@ -30,7 +30,8 @@ pub(crate) mod admission;
 mod parliament;
 
 const DOMAIN: &[u8] = b"iroha:runtime:ironwood:v1\0";
-const MODULE: &str = "iroha.ironwood.v1";
+/// Release label of the native bundle that carries the private payment pool.
+pub(crate) const MODULE: &str = "iroha.ironwood.v1";
 const PRIVACY_FIELDS: [&str; 12] = [
     "world.privacy_protocol_policies",
     "world.privacy_pgc_accounts",
@@ -246,6 +247,11 @@ pub(super) fn build_catalog(catalog: &mut ReleaseCatalog) -> Result<IronwoodCata
     })
 }
 
+/// Whether the committed state of a node holds the storage of private payments.
+pub fn installed(state: &crate::state::State) -> bool {
+    enabled(state.world.runtime_selection.view().get())
+}
+
 /// Whether the installed immutable storage contracts retain the Ironwood grammar.
 /// Services and implementation identities may evolve independently; they do not define a
 /// stored payload's grammar. Historical definitions remain in the compiled release catalog.
@@ -404,6 +410,32 @@ pub(crate) fn validate_cutover(
         );
     }
     if !enabled_with_definitions(previous, published) && enabled_with_definitions(next, published) {
+        // Ironwood changes definition IDs and event grammars. A storage migration
+        // does not authorize changing an existing application's poll policy.
+        use super::catalog::additions::{
+            APPLICATION_POLLS, MLDSA_APPLICATION_POLLS, MLDSA_THRESHOLD_POLLS,
+        };
+        let poll_policy = |selection: &RootSelectionV1| {
+            let wire = APPLICATION_POLLS.rebinds[0];
+            let index = selection
+                .bindings
+                .binary_search_by(|binding| binding.wire_id.as_str().cmp(wire))
+                .ok()?;
+            let owner = catalog.native_module(&selection.bindings[index].implementation)?;
+            [
+                APPLICATION_POLLS,
+                MLDSA_APPLICATION_POLLS,
+                MLDSA_THRESHOLD_POLLS,
+            ]
+            .map(|addition| addition.module)
+            .into_iter()
+            .find(|&policy| policy == owner)
+        };
+        if let Some(policy) = poll_policy(previous)
+            && poll_policy(next) != Some(policy)
+        {
+            return Err("Ironwood migration changes the selected application poll policy".into());
+        }
         let Some(Descriptor::ServicesProfile(actual)) =
             published.definition(&next.services_profile)
         else {
@@ -1287,21 +1319,45 @@ pub(super) fn register_service_compositions(
 /// unrelated compiled service compositions are not published by this selection.
 #[cfg(any(test, feature = "iroha-core-tests"))]
 pub fn install_for_test(world: &mut crate::state::World) {
-    use crate::state::StorageReadOnly as _;
-
     let catalog = super::release_catalog().expect("catalog");
     let extension = catalog.ironwood.as_ref().expect("Ironwood");
+    install_selection_for_test(
+        world,
+        &extension.selection,
+        extension
+            .definitions
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone())),
+    );
+}
+
+/// Install what `runtime_sccp_testnets_private_payments_foundation_v1` founds.
+#[cfg(test)]
+pub(crate) fn install_private_payments_foundation_for_test(world: &mut crate::state::World) {
+    let found = super::release_catalog()
+        .expect("catalog")
+        .private_payments_foundation()
+        .expect("compiled recipe");
+    install_selection_for_test(world, &found.selection, found.definitions.clone());
+}
+
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(crate) fn install_selection_for_test(
+    world: &mut crate::state::World,
+    selection: &RootSelectionV1,
+    definitions: impl IntoIterator<Item = (DefinitionId, Descriptor)>,
+) {
+    use crate::state::StorageReadOnly as _;
+
     let mut published: BTreeMap<_, _> = world
         .runtime_definitions
         .view()
         .iter()
         .map(|(id, descriptor)| (*id, descriptor.clone()))
         .collect();
-    for id in &extension.definitions {
-        published.insert(*id, catalog.definitions[id].clone());
-    }
+    published.extend(definitions);
     world.runtime_definitions = published.into_iter().collect();
-    world.runtime_selection = mv::cell::Cell::new(extension.selection.clone());
+    world.runtime_selection = mv::cell::Cell::new(selection.clone());
 }
 
 #[cfg(test)]

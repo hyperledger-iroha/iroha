@@ -508,6 +508,7 @@ struct ContractSubmissionWaitResponse {
     block_height: Option<u64>,
     scope: String,
     resolved_from: String,
+    #[norito(rename = "final")]
     r#final: iroha_torii_shared::PipelineTransactionStatusResponse,
 }
 fn contract_submit_only_response(
@@ -2116,6 +2117,47 @@ mod tests {
         assert_eq!(oversized.len(), encoded.len());
         assert!(load_code_bytes(None, Some(&oversized)).is_err());
         assert!(load_code_bytes(None, Some(&format!("{encoded}AAAA"))).is_err());
+    }
+
+    /// Scripts read the written answer by these exact keys, `final` without Rust's raw prefix.
+    #[test]
+    fn contract_submission_wait_response_is_written_with_the_exact_keys() {
+        let hash = format!("{}b", "a".repeat(63));
+        let response = ContractSubmissionWaitResponse {
+            submit: norito::json!({ "tx_hash_hex": (hash.clone()) }),
+            trace: None,
+            terminal_kind: "Applied".to_owned(),
+            attempts: 1,
+            elapsed_ms: 1,
+            block_height: Some(7),
+            scope: "global".to_owned(),
+            resolved_from: "state".to_owned(),
+            r#final: iroha_torii_shared::PipelineTransactionStatusResponse::new(
+                hash.clone(),
+                iroha_torii_shared::PipelineTransactionStatus {
+                    kind: "Applied".to_owned(),
+                    block_height: Some(7),
+                },
+                "global".to_owned(),
+                "state".to_owned(),
+            ),
+        };
+        let written = norito::json::to_value(&response).unwrap();
+        let written = written.as_object().unwrap();
+        assert_eq!(
+            written.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "attempts",
+                "block_height",
+                "elapsed_ms",
+                "final",
+                "resolved_from",
+                "scope",
+                "submit",
+                "terminal_kind",
+            ]
+        );
+        assert_eq!(written["final"]["hash"].as_str(), Some(&*hash));
     }
 
     #[test]

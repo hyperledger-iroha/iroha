@@ -74,6 +74,8 @@ pub fn decode_xmss_parameter_v1(value: &CustomParameter) -> Result<Vec<Key>, &'s
 #[derive(Clone, Debug)]
 pub struct GenesisXmssRosterV1 {
     network: NetworkId,
+    // Only the threshold family advances from bootstrap to an installed transcript.
+    pq_beacon: bool,
     validators: Vec<PublicKey>,
     keys: Vec<Key>,
 }
@@ -84,14 +86,19 @@ impl GenesisXmssRosterV1 {
         keys: Vec<Key>,
     ) -> Result<Self, &'static str> {
         if epoch.mode != ConsensusMode::Npos
-            || epoch.authorization.beacon != BeaconEpochBindingV1::Bootstrap
             || epoch.validator_algorithm().ok() != Some(Algorithm::MlDsa)
             || keys.len() != epoch.committee.len()
         {
-            return Err("XMSS requires the complete signed ML-DSA threshold committee");
+            return Err("XMSS requires the complete signed ML-DSA NPoS committee");
         }
+        let pq_beacon = match &epoch.authorization.beacon {
+            BeaconEpochBindingV1::Bootstrap => false,
+            BeaconEpochBindingV1::PqV1 => true,
+            BeaconEpochBindingV1::Installed(_) => return Err("invalid XMSS founding beacon"),
+        };
         Ok(Self {
             network: epoch.network_id,
+            pq_beacon,
             validators: epoch
                 .committee
                 .iter()
@@ -114,8 +121,12 @@ impl GenesisXmssRosterV1 {
         (epoch.network_id == self.network
             && epoch.mode == ConsensusMode::Npos
             && matches!(
-                epoch.authorization.beacon,
-                BeaconEpochBindingV1::Bootstrap | BeaconEpochBindingV1::Installed(_)
+                (self.pq_beacon, &epoch.authorization.beacon),
+                (true, BeaconEpochBindingV1::PqV1)
+                    | (
+                        false,
+                        BeaconEpochBindingV1::Bootstrap | BeaconEpochBindingV1::Installed(_)
+                    )
             )
             && epoch
                 .committee

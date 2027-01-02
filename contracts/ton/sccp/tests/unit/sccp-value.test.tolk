@@ -34,14 +34,23 @@ const DAY_S = 86400
 const PIN_VALIDITY_S = 1209600
 
 /// A minter deployed with 0.2 TON whose first finalize (nonce 0, 1000 to
-/// `alice`) paid the floor deficit: it then holds exactly MINTER_FLOOR.
+/// `alice`) paid the floor deficit with its two operations. It is then set to
+/// exactly the MINTER_FLOOR of a minter without open operations.
 fun envAtFloor(alice: address): Env {
     val env = setupEnvFunded(4, TEST_MAX_SUPPLY, grams("0.2"));
-    expect(testing.getAccountBalance(env.minter.address) < sccpMinterFloor()).toBeTrue();
+    expect(testing.getAccountBalance(env.minter.address) < sccpMinterFloor(0)).toBeTrue();
     val d = deliverDefault(env, 0, 1000, alice);
     expect(sendFinalize(env, env.deployer, d, finalizeValue(env, 0))).toHaveAllSuccessfulTxs();
-    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor());
+    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor(2));
+    setAccountBalance(env.minter.address, sccpMinterFloor(0));
     return env;
+}
+
+/// The quote of a step worth `step` that opens `opened` operations at a minter
+/// that has none and holds `stored`.
+fun quoted(step: coins, opened: int, stored: coins): coins {
+    return step + max(0, sccpMinterFloor(opened + SCCP_QUOTE_OPERATIONS) - stored) +
+        sccpMinterStorageGrace();
 }
 
 /// Inline `sccp_apply_control` of `c` with `value` attached.
@@ -199,19 +208,20 @@ get fun `test the quote is the entry minimum plus the storage grace`() {
     val alice = testing.treasury("alice").address;
     val env = envAtFloor(alice);
     testing.setNow(T0 + 3 * DAY_S);
-    // the stored balance is still exactly the floor: no deficit
+    // the stored balance is still exactly the floor: the deficit is the room
+    // for the operations a call opens and for those that others open first
+    val held = sccpMinterFloor(0);
     val quote = env.minter.applyControlRequiredValue();
-    expect(quote).toEqual(sccpApplyControlRequiredValue() + sccpMinterStorageGrace());
+    expect(quote).toEqual(quoted(sccpApplyControlRequiredValue(), 0, held));
     expect(env.minter.checkpointRequiredValue()).toEqual(
-        sccpCheckpointRequiredValue() + sccpMinterStorageGrace(),
+        quoted(sccpCheckpointRequiredValue(), 0, held),
     );
-    expect(env.minter.voidRequiredValue(1)).toEqual(
-        sccpVoidRequiredValue(0) + sccpMinterStorageGrace(),
-    );
+    expect(env.minter.retryRequiredValue()).toEqual(quoted(sccpRetryRequiredValue(), 0, held));
+    expect(env.minter.voidRequiredValue(1)).toEqual(quoted(sccpVoidRequiredValue(0), 1, held));
     expect(env.minter.voidFrozenRequiredValue(512)).toEqual(
-        sccpVoidFrozenRequiredValue(1) + sccpMinterStorageGrace(),
+        quoted(sccpVoidFrozenRequiredValue(1), 2, held),
     );
-    expect(env.minter.minterFloor()).toEqual(sccpMinterFloor());
+    expect(env.minter.minterFloor()).toEqual(sccpMinterFloor(0));
     // the grace is seven days of storage of the largest minter
     expect(sccpMinterStorageGrace()).toEqual(
         calculateStorageFee(
@@ -231,17 +241,17 @@ get fun `test the quote is the entry minimum plus the storage grace`() {
     expect(env.minter.getSccpState().parliamentPaused).toBeFalse();
     // the failed call collected three days of storage, which the grace of the
     // earlier quote covers; the floor is topped up again from the grace
-    expect(testing.getAccountBalance(env.minter.address) < sccpMinterFloor()).toBeTrue();
+    expect(testing.getAccountBalance(env.minter.address) < sccpMinterFloor(0)).toBeTrue();
     val ok = sendControlWith(env, c, quote);
     expect(ok).toHaveAllSuccessfulTxs();
     expect(env.minter.getSccpState().parliamentPaused).toBeTrue();
-    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor());
+    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor(0));
 
-    // a quote goes stale only when another transaction collects more storage
-    // than the grace: here a burn after 400 idle days
-    testing.setNow(T0 + 400 * DAY_S);
+    // a quote goes stale only when other transactions take more than its room
+    // and grace: here a burn that collects the storage of 8000 idle days
+    testing.setNow(T0 + 8000 * DAY_S);
     val stale = env.minter.deployBucketsRequiredValue(1);
-    expect(stale).toEqual(sccpDeployBucketsRequiredValue(1) + sccpMinterStorageGrace());
+    expect(stale).toEqual(quoted(sccpDeployBucketsRequiredValue(1), 1, held));
     expect(
         sendBurn(env, alice, 1, snakeOfLength(8), burnValue(env, alice)),
     ).toHaveAllSuccessfulTxs();
@@ -255,7 +265,7 @@ get fun `test the quote is the entry minimum plus the storage grace`() {
     val fresh = env.minter.deployBucketsRequiredValue(1);
     expect(fresh > stale).toBeTrue();
     expect(sendDeployBuckets(env, 1, fresh)).toHaveAllSuccessfulTxs();
-    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor());
+    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor(1));
 }
 
 get fun `test an underfunded call fails before any signature is verified`() {
@@ -309,6 +319,7 @@ get fun `test an underfunded call fails before any signature is verified`() {
         sendDeployBuckets(env, 2, sccpDeployBucketsRequiredValue(2) - 1),
         SccpErrors.NotEnoughValue,
     );
+    expectOutcome(sendRetry(env, 0, sccpRetryRequiredValue() - 1), SccpErrors.NotEnoughValue);
     testing.setNow(T0 + PIN_VALIDITY_S + 1);
     expectOutcome(
         sendVoidFrozen(env, 0, 1, sccpVoidFrozenRequiredValue(1) - 1),
@@ -321,7 +332,7 @@ get fun `test burns below the floor complete without paying toward it`() {
     val alice = testing.treasury("alice").address;
     val env = envAtFloor(alice);
     // storage drift or a storage-price increase left the minter far below its floor
-    val low = sccpMinterFloor() / 2;
+    val low = sccpMinterFloor(0) / 2;
     setAccountBalance(env.minter.address, low);
     val burn = sendBurn(env, alice, 400, snakeOfLength(1024), burnValue(env, alice));
     expect(burn).toHaveAllSuccessfulTxs();
@@ -400,7 +411,7 @@ get fun `test a bucket reply at a minter below its floor completes without payin
     cursor.executeN(2);
     expect(env.minter.getSccpState().pendingSupply).toEqual(300);
     // storage drift or a storage-price increase leaves the minter far below its floor
-    val low = sccpMinterFloor() / 2;
+    val low = sccpMinterFloor(0) / 2;
     setAccountBalance(env.minter.address, low);
     val rest = cursor.executeAllRemaining();
     cursor.close();
@@ -428,7 +439,7 @@ get fun `test a bucket reply at a minter below its floor completes without payin
         }),
     );
     duplicate.executeN(2);
-    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor());
+    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor(1));
     expect(env.minter.getSccpState().pendingSupply).toEqual(300);
     setAccountBalance(env.minter.address, low);
     val refused = duplicate.executeAllRemaining();
@@ -445,7 +456,7 @@ get fun `test a bucket reply at a minter below its floor completes without payin
 get fun `test storage a caller did not pay for stays a deficit for the next caller`() {
     val alice = testing.treasury("alice").address;
     val env = envAtFloor(alice);
-    val floor = sccpMinterFloor();
+    val floor = sccpMinterFloor(0);
     testing.setNow(T0 + 3 * DAY_S);
     // the stored balance is the floor, so the entry minimum is the step alone
     val c = deliverControl(env, 1, true);
@@ -462,7 +473,7 @@ get fun `test storage a caller did not pay for stays a deficit for the next call
     expect(deficit < sccpMinterStorageGrace()).toBeTrue();
     // the next caller is quoted the deficit and closes it
     val quote = env.minter.applyControlRequiredValue();
-    expect(quote).toEqual(step + deficit + sccpMinterStorageGrace());
+    expect(quote).toEqual(quoted(step, 0, after));
     val next = deliverControl(env, 2, false);
     expectOutcome(sendControlWith(env, next, step + deficit - 1), SccpErrors.NotEnoughValue);
     expect(sendControlWith(env, next, step + deficit)).toHaveAllSuccessfulTxs();
@@ -475,9 +486,7 @@ get fun `test apply control on an under-floor minter needs its quote`() {
     val env = setupEnvFunded(4, TEST_MAX_SUPPLY, grams("0.2"));
     val balance = testing.getAccountBalance(env.minter.address);
     val quote = env.minter.applyControlRequiredValue();
-    expect(quote).toEqual(
-        sccpApplyControlRequiredValue() + sccpMinterFloor() - balance + sccpMinterStorageGrace(),
-    );
+    expect(quote).toEqual(quoted(sccpApplyControlRequiredValue(), 0, balance));
     val c = deliverControl(env, 1, true);
     // without the deficit: rejected and bounced, nothing applied or absorbed
     val poor = sendControlWith(env, c, sccpApplyControlRequiredValue());
@@ -491,12 +500,12 @@ get fun `test apply control on an under-floor minter needs its quote`() {
     expect(ok).toHaveAllSuccessfulTxs();
     expect(ok).toEmitExternalMessage<SccpControlAppliedEvent>();
     expect(env.minter.getSccpState().parliamentPaused).toBeTrue();
-    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor());
+    expect(testing.getAccountBalance(env.minter.address)).toEqual(sccpMinterFloor(0));
 }
 
 get fun `test a latch at a minter below its floor keeps the deficit and refunds the rest`() {
     val env = setupEnvFunded(4, TEST_MAX_SUPPLY, grams("0.2"));
-    val floor = sccpMinterFloor();
+    val floor = sccpMinterFloor(0);
     val balance = testing.getAccountBalance(env.minter.address);
     val deficit = floor - balance;
     expect(deficit > 0).toBeTrue();
@@ -541,10 +550,11 @@ get fun `test a latch at a minter below its floor keeps the deficit and refunds 
 get fun `test a top-up closes the floor deficit for the next caller`() {
     val env = setupEnvFunded(4, TEST_MAX_SUPPLY, grams("0.2"));
     val stranger = testing.treasury("stranger").address;
-    val floor = sccpMinterFloor();
-    val deficit = floor - testing.getAccountBalance(env.minter.address);
+    val floor = sccpMinterFloor(0);
+    val balance = testing.getAccountBalance(env.minter.address);
+    val deficit = floor - balance;
     expect(env.minter.deployBucketsRequiredValue(1)).toEqual(
-        sccpDeployBucketsRequiredValue(1) + deficit + sccpMinterStorageGrace(),
+        quoted(sccpDeployBucketsRequiredValue(1), 1, balance),
     );
     // anyone may add to the floor (§5.3.5)
     expect(

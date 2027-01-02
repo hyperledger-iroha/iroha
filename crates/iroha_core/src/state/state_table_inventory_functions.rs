@@ -71,6 +71,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Seed, DERIVED_SEED),
     ),
     function(
+        "crates/iroha_core/src/beacon.rs",
+        "verified_pq_governance_pulse_v1",
+        1,
+        UseOwner::Other(Use::Seed, DERIVED_SEED),
+    ),
+    function(
         "crates/iroha_core/src/block.rs",
         "execute_and_record_canonical_outputs_in_context",
         1,
@@ -79,6 +85,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     function(
         "crates/iroha_core/src/governance/parliament/planner.rs",
         "verified_pulse",
+        1,
+        UseOwner::Other(Use::Seed, DERIVED_SEED),
+    ),
+    function(
+        "crates/iroha_core/src/governance/parliament/planner.rs",
+        "verified_release_pulse",
         1,
         UseOwner::Other(Use::Seed, DERIVED_SEED),
     ),
@@ -787,6 +799,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     function(
         "crates/iroha_core/src/smartcontracts/isi/world.rs",
         "parliament_finalized_pulse_seed_v1",
+        1,
+        UseOwner::Other(Use::Seed, DERIVED_SEED),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/world.rs",
+        "parliament_sortition_seed_v1",
         1,
         UseOwner::Other(Use::Seed, DERIVED_SEED),
     ),

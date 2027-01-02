@@ -141,6 +141,9 @@ expected_hash_file = "genesis.expected_hash"
 ## Defaults are siblings of the Kura store directory.
 # records_dir = "./storage-sumeragi-records"
 # installation_log = "./storage-sumeragi-installation.log"
+## BLS key, signing record and certificates of an ML-DSA-65 seat for other chains
+## (`specs/sccp.md` §3.8); outside both folders above.
+# sccp_outbound_dir = "./storage-sccp-outbound"
 ## Consensus keys retired by a rotation (§10.3); list them for good.
 # retired_keys = []
 

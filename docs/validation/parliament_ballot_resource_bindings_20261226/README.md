@@ -208,6 +208,15 @@ The staking meter adds charges for individual staking instruction types.
 It returns no price for credential registration, which still reaches the
 same proof charge and payload calculation.
 
+The staking capacity constant and the charges for Orchard and Ironwood
+submissions leave the registration meter unchanged. The signerless ballot
+entrypoint now accepts either the Parliament or application poll family.
+Signed credential registration keeps its own admission rules. The new
+compact Parliament bootstrap instruction has a separate wire ID. The
+bootstrap authorization and BLS helper exports leave the ballot fields
+unchanged. The reconstructed accounting report differs only in eleven
+source digests.
+
 The game meter branches on concrete game instructions. It returns no
 charge for a Parliament credential, which still reaches the registration
 meter. Declaring the installed sponsor module alongside the other installed

@@ -124,7 +124,8 @@ CONTEXT = {
     # carrier reservation once. This precedes construction and changes no State.
     "start": "7f3ad06594cbc70f5fcfc02f5e4e1b9b693ee6de2b5d48d38e935130429a4859",
     # SlashObservations starts empty. Its reserved rows transfer at apply_prepared.
-    "construct": "2de9a1ef9db3fb051f09e9d749f4f678ee32ad0a9fc5138781e3226e9ba9a735",
+    # No block carries application polls before governance_start::run has returned.
+    "construct": "ec2eb7563cc12ba4e3b4aa5636e6c16863388c66c8a419c665e913f19fc66e66",
     # The migration child takes the original height's lane map. The transaction
     # wraps that map in Tree, so materialize() returns it without recomputing it.
     "phase": "84fbb35d72b7040b92f57f65dd99272160e7fe0a04ac5d886f0cbc0b58132ab5",

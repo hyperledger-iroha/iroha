@@ -217,14 +217,21 @@ pub(super) fn validate_runtime(runtime: &CurrentRuntime) -> Result<()> {
     )?;
     for (index, prior) in runtime.validators.iter().enumerate() {
         let slug = SLUGS[index];
-        let service = format!("/srv/taira/{slug}");
+        let service = format!("/data/taira-kusd/srv/taira/{slug}");
         validate_lower_hex("current configuration revision", &prior.commit, 40)?;
         need(
             prior.release_root == format!("{service}/releases/{}", prior.commit)
                 && prior.service_state.is_stopped(),
             "exact stopped configuration binding required",
         )?;
-        occupied::validate_prior_binding(prior, &service, &format!("iroha3d-{slug}.service"))?;
+        occupied::validate_prior_binding(
+            prior,
+            &service,
+            &format!(
+                "{}.service",
+                slug.replacen("taira-validator-", "taira-kusd-validator-", 1)
+            ),
+        )?;
     }
     let claims = &runtime.native_edge.claims;
     runtime.native_edge.verify(
@@ -241,10 +248,10 @@ fn selected_role(slug: &str, release: &str, files: Vec<Pin>) -> Result<OccupiedR
         SLUGS.contains(&slug),
         "guest runtime role must be a validator",
     )?;
-    let state = format!("/var/lib/taira/{slug}");
+    let state = format!("/data/taira-kusd/var/lib/taira/{slug}");
     require_root_directory(Path::new(&state), true, "preserved state")?;
     let state_meta = fs::symlink_metadata(&state)?;
-    let current = format!("/srv/taira/{slug}/current");
+    let current = format!("/data/taira-kusd/srv/taira/{slug}/current");
     require_root_no_symlink_ancestors(Path::new(&current), "preserved selector")?;
     let meta = fs::symlink_metadata(&current)?;
     need(

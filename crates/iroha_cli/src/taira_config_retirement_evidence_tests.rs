@@ -3,7 +3,7 @@ use super::*;
 
 fn fixture(changed: bool) -> (json::Value, json::Value, json::Value) {
     let operation = format!("update-{}", "a".repeat(32));
-    let plan = norito::json!({"operation":operation,"commit":("b".repeat(40)),"network_id":"network", "deployment":{"config_root":"/srv/taira","config_release":("c".repeat(40)),"config_filename":"beacon.toml"}});
+    let plan = norito::json!({"operation":operation,"commit":("b".repeat(40)),"network_id":"network", "deployment":{"config_root":"/data/taira-kusd/srv/taira","config_release":("c".repeat(40)),"config_filename":"beacon.toml"}});
     let mut prepared_rows = Vec::new();
     let mut installed_rows = Vec::new();
     for (index, role) in VALIDATOR_SLUGS.iter().enumerate() {
@@ -137,7 +137,7 @@ fn retirement_paths_keep_linux_spelling_on_every_client_host() {
     let (plan, prepared, installed) = fixture(true);
     let (source, staged, original) = config_paths(&plan, VALIDATOR_SLUGS[0]).unwrap();
     let parent = format!(
-        "/srv/taira/taira-validator-1/releases/{}/config",
+        "/data/taira-kusd/srv/taira/taira-validator-1/releases/{}/config",
         "c".repeat(40)
     );
     let operation = format!("update-{}", "a".repeat(32));

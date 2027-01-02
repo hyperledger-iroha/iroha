@@ -22,21 +22,21 @@ open Iroha.Isi.Runtime.ChangeSets (ChangeSet Notice Attestation)
 open Iroha.Isi.Runtime.ChangeSets (State Crypto activeBootstrap)
 
 /-- Project the pair read by G3 from the retained bootstrap certificate. A refused
-read or a different authorization identity supplies no usable plan. -/
+read supplies no usable plan. -/
 def bootstrapContext (ctx : Context) (reader : BootstrapRust.Host) (s : State) : Context :=
-  { ctx with ownerAuthorization := reader.ownerAuthorization, activeBootstrap := do
-      let (owner, plan) ← (BootstrapRust.authority reader s).toOption.join
-      guard (owner = reader.ownerAuthorization)
-      return plan }
+  match (BootstrapRust.authority reader s).toOption.join with
+  | some (authorization, plan) =>
+    { ctx with ownerAuthorization := authorization, activeBootstrap := some plan }
+  | none => { ctx with activeBootstrap := none }
 
 /-- A bootstrap-purpose G3 publication requires the very same plan returned by the
 retained-certificate reader, including successful change and plan identity computations. -/
 theorem bootstrap_publication {h ctx reader s before after receipt owner plan} {cert : Certificate}
     (crypto : Crypto) (purpose : cert.purpose = .bootstrap owner plan)
     (ok : G3Rust.rustApply h (bootstrapContext ctx reader s) cert before = ⟨true, after, some receipt⟩) :
-    owner = reader.ownerAuthorization ∧ plan ≠ 0 ∧
-    ∃ stored, activeBootstrap (BootstrapRust.modelCrypto reader crypto) (BootstrapRust.modelState reader s) = some stored ∧
-      reader.changeIdentity stored.changeSet = .ok () ∧ reader.planIdentity stored = .ok () ∧ stored.plan = plan := by
+    plan ≠ 0 ∧ ∃ stored, activeBootstrap (BootstrapRust.modelCrypto reader crypto) (BootstrapRust.modelState reader s) = some stored ∧
+      reader.changeIdentity stored.changeSet = .ok () ∧ reader.planIdentity stored = .ok () ∧
+      stored.authorization = owner ∧ stored.plan = plan := by
   obtain refused | ⟨_, _, published, step, _⟩ := G3Rust.apply_refines h (bootstrapContext ctx reader s) cert before
   · rw [ok] at refused
     cases refused
@@ -46,7 +46,7 @@ theorem bootstrap_publication {h ctx reader s before after receipt owner plan} {
   rw [purpose] at auth
   simp only [authorized, Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at auth
   obtain ⟨⟨identity, nonzero⟩, active⟩ := auth
-  refine ⟨identity, nonzero, ?_⟩
+  refine ⟨nonzero, ?_⟩
   cases read : BootstrapRust.authority reader s with
   | error why => simp [bootstrapContext, read, Except.toOption, Option.join] at active
   | ok answer =>
@@ -54,12 +54,10 @@ theorem bootstrap_publication {h ctx reader s before after receipt owner plan} {
     | none => simp [bootstrapContext, read, Except.toOption, Option.join] at active
     | some pair =>
       obtain ⟨a, id⟩ := pair
-      by_cases eq : a = reader.ownerAuthorization
-      · simp [bootstrapContext, read, Except.toOption, Option.join, guard, eq] at active
-        subst id
-        obtain ⟨stored, activePlan, change, encoded, _, same⟩ := (BootstrapRust.authority_refines crypto).mp read
-        exact ⟨stored, activePlan, change, encoded, same⟩
-      · simp [bootstrapContext, read, Except.toOption, Option.join, guard, eq, failure] at active
+      simp [bootstrapContext, read, Except.toOption, Option.join] at identity active
+      subst identity id
+      obtain ⟨stored, activePlan, change, encoded, same, plan⟩ := (BootstrapRust.authority_refines crypto).mp read
+      exact ⟨stored, activePlan, change, encoded, same, plan⟩
 
 /-- Restore the raw status and retain the caller's remaining receipt payload. -/
 def raw (payload : Receipt → α) (r : Receipt) : Raw α :=

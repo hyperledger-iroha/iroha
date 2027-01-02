@@ -10,7 +10,8 @@ use iroha_data_model::{
     governance::types::parliament_expected_head_root_v1,
     sccp::governance::{
         SccpFreezeLightClientActionV1, SccpGovernanceStaticError, SccpSetDestinationPausedActionV1,
-        SccpSetFastPauseSuspendedActionV1, SccpSetTairaPausedActionV1,
+        SccpSetFastPauseSuspendedActionV1, SccpSetOutboundTransferLimitActionV1,
+        SccpSetTairaPausedActionV1,
     },
 };
 use iroha_sccp::v1::hashes::to_hex;
@@ -25,7 +26,10 @@ const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
 const TON_TEST_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
-const SOLANA: SccpNetworkV1 = SccpNetworkV1::SolanaMainnet;
+const SOLANA_TEST: SccpNetworkV1 = SccpNetworkV1::SolanaTestnet;
+const SEPOLIA: SccpNetworkV1 = SccpNetworkV1::EthereumSepolia;
+/// Every external network, in the order of its tag.
+const NETWORKS: [SccpNetworkV1; 7] = [ETH, BSC, TON, TON_TEST, TON_TEST_KUSD, SOLANA_TEST, SEPOLIA];
 
 fn hx(bytes: &[u8]) -> String {
     format!("0x{}", to_hex(bytes))
@@ -47,7 +51,8 @@ fn subject_json(subject: Subject) -> Value {
         TON => "ton-mainnet",
         TON_TEST => "ton-testnet",
         TON_TEST_KUSD => "ton-testnet-kusd",
-        SOLANA => "solana-mainnet",
+        SOLANA_TEST => "solana-testnet",
+        SEPOLIA => "ethereum-sepolia",
         _ => panic!("external fixture network"),
     });
     json!({"kind": kind, "network": network})
@@ -69,7 +74,8 @@ fn action_json(action: &Action) -> Value {
         TON => "ton-mainnet",
         TON_TEST => "ton-testnet",
         TON_TEST_KUSD => "ton-testnet-kusd",
-        SOLANA => "solana-mainnet",
+        SOLANA_TEST => "solana-testnet",
+        SEPOLIA => "ethereum-sepolia",
         _ => unreachable!(),
     };
     match action {
@@ -85,6 +91,9 @@ fn action_json(action: &Action) -> Value {
         }
         Action::SetFastPauseSuspended(a) => {
             json!({"kind": "set_fast_pause_suspended", "network": network, "duration_ms": (a.duration_ms)})
+        }
+        Action::SetOutboundTransferLimit(a) => {
+            json!({"kind": "set_outbound_transfer_limit", "network": network, "max_amount": (a.max_amount.map(|limit| limit.to_string()))})
         }
         _ => panic!("unhandled fixture action"),
     }
@@ -183,7 +192,7 @@ fn row(
 fn build() -> Value {
     let mut subjects = Vec::new();
     for constructor in [Subject::Route, Subject::RouteControl, Subject::LightClient] {
-        subjects.extend([ETH, BSC, TON, TON_TEST, TON_TEST_KUSD, SOLANA].map(constructor));
+        subjects.extend(NETWORKS.map(constructor));
     }
     subjects.push(Subject::Parameters);
     for constructor in [
@@ -191,7 +200,7 @@ fn build() -> Value {
         Subject::FastHold,
         Subject::FastPauseControl,
     ] {
-        subjects.extend([ETH, BSC, TON, TON_TEST, TON_TEST_KUSD, SOLANA].map(constructor));
+        subjects.extend(NETWORKS.map(constructor));
     }
     let revisions: Vec<_> = subjects
         .iter()
@@ -219,6 +228,12 @@ fn build() -> Value {
         network: TON,
         duration_ms: 60_000,
     });
+    let limit = |max_amount| {
+        Action::SetOutboundTransferLimit(SccpSetOutboundTransferLimitActionV1 {
+            network: TON_TEST,
+            max_amount,
+        })
+    };
     let freeze = Action::FreezeLightClient(SccpFreezeLightClientActionV1 { network: BSC });
     let rows = vec![
         row("absent_route_head", vec![pause.clone()], &[], false, false),
@@ -253,6 +268,20 @@ fn build() -> Value {
         row(
             "fast_pause_control_head",
             vec![suspend.clone()],
+            &revisions,
+            false,
+            false,
+        ),
+        row(
+            "transfer_limit_set",
+            vec![limit(Some(1_000_000_000_000))],
+            &revisions,
+            false,
+            false,
+        ),
+        row(
+            "transfer_limit_removed",
+            vec![limit(None)],
             &revisions,
             false,
             false,

@@ -1,7 +1,8 @@
 //! Authenticate native routes and deployment pins from a selected signed genesis and complete certified World cut.
 
+use super::{checked_blocks::CheckedBlocks, flows, node_reads, world_cut};
 use crate::RunContext;
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha::{
     blocking::Client,
     client::sccp::SccpFinalityAt,
@@ -30,15 +31,20 @@ use iroha_sccp::{
     api::{SccpCapabilitiesV1, SccpGenerationV1},
     v1::committee::committee_root,
 };
-use iroha_sccp_wallet::{journal::SccpEvidenceItemV1, pure::preflight::check_cut_freshness};
+use iroha_sccp_wallet::{
+    journal::SccpEvidenceItemV1,
+    pure::preflight::{CutFreshnessError, check_cut_freshness},
+};
 use std::{
+    cell::RefCell,
     io::Read as _,
     num::NonZeroU64,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// Signed genesis selected independently of Torii discovery.
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 pub(super) struct GenesisArgs {
     /// Canonical signed genesis retained independently of Torii discovery.
     #[arg(long)]
@@ -72,6 +78,165 @@ pub(super) struct OriginArgs {
     /// release's baseline/Ironwood family; foreign anchors remain exact. Finality binds the height.
     #[arg(long)]
     pub world_schema_hash: Hash,
+}
+
+/// Origin of a command that refuses an old cut. It reads the newest one itself, unless the user
+/// selects a saved one.
+#[derive(clap::Args, Debug)]
+pub(super) struct CurrentOriginArgs {
+    /// Trust root of every certificate below.
+    #[command(flatten)]
+    genesis: GenesisArgs,
+    /// Independently selected installation schema anchor. Known native anchors qualify the
+    /// release's baseline/Ironwood family; foreign anchors remain exact. Finality binds the height.
+    #[arg(long)]
+    world_schema_hash: Hash,
+    /// Use the saved cut of this height (at least 2) instead of a new one.
+    #[arg(long, requires = "world_snapshot", value_parser=clap::value_parser!(u64).range(2..))]
+    at_height: Option<u64>,
+    /// That saved cut, a complete canonical `WorldStateSnapshotV1` frame of
+    /// `iroha sccp export-cut`.
+    #[arg(
+        long,
+        requires = "at_height",
+        conflicts_with_all = ["observed_height", "cut_config", "tls_root"]
+    )]
+    world_snapshot: Option<PathBuf>,
+    /// Certified height read from another validator. A new cut below it is refused, so a node that
+    /// is behind, or that hides newer blocks, cannot show this command an old state.
+    #[arg(long, value_parser=clap::value_parser!(u64).range(2..))]
+    observed_height: Option<u64>,
+    /// Client configuration of an account with `CanReadCertifiedOriginals` that reads the new
+    /// cut and does nothing else. Without it the account of this command reads the cut.
+    #[arg(long, value_name = "FILE")]
+    cut_config: Option<PathBuf>,
+    /// DER certificate that alone vouches for the endpoint of the new cut, for a node outside the
+    /// public certificate system.
+    #[arg(long, value_name = "FILE")]
+    tls_root: Option<PathBuf>,
+}
+
+/// So many cuts a command reads at most, one after the other.
+const MOST_CUTS: usize = 5;
+/// As long as its newest block is younger than this, one node alone may say that there is no newer
+/// one. Later the chain can be idle, or the node can be behind.
+const YOUNG_MS: u64 = 10 * 60 * 1000;
+/// A check of the certified tip that took this long is made again with the tip of then.
+const QUICK_CHECK: Duration = Duration::from_secs(2);
+
+impl CurrentOriginArgs {
+    /// The saved cut that the user selected.
+    fn selected(&self) -> Option<OriginArgs> {
+        Some(self.at(self.at_height?, self.world_snapshot.clone()?))
+    }
+
+    fn at(&self, at_height: u64, world_snapshot: PathBuf) -> OriginArgs {
+        OriginArgs {
+            genesis: self.genesis.clone(),
+            at_height,
+            world_snapshot,
+            world_schema_hash: self.world_schema_hash,
+        }
+    }
+
+    /// Run `command` with the selected cut, or else with the newest one and, as long as it has
+    /// sent nothing, again with a newer one when the chain has passed that.
+    pub fn with_cut<C: RunContext>(
+        &self,
+        context: &mut C,
+        mut command: impl FnMut(&mut C, &OriginArgs) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(selected) = self.selected() {
+            return command(context, &selected);
+        }
+        with_newer_cuts(|| {
+            let (at_height, snapshot) = world_cut::newest(
+                context,
+                &self.genesis,
+                self.world_schema_hash,
+                self.observed_height,
+                self.cut_config.as_deref(),
+                self.tls_root.as_deref(),
+            )?;
+            command(context, &self.at(at_height, snapshot.path().to_path_buf()))
+        })
+    }
+
+    /// Refuse what cannot be taken back while one node alone says that there is no block after an
+    /// old one, here the one of the cut. If that node is behind, nobody sees a pause, a quarantine
+    /// or a freeze since then. A saved cut already lies at a height that other validators named.
+    pub fn require_other_source(
+        &self,
+        cut_height: u64,
+        cut_time_ms: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let age_ms = now_ms.saturating_sub(cut_time_ms);
+        if age_ms < YOUNG_MS || self.world_snapshot.is_some() {
+            return Ok(());
+        }
+        let too_low = match self.observed_height {
+            Some(height) if height >= cut_height => return Ok(()),
+            // It was read before this block came, so it says nothing about a later one.
+            Some(height) => format!(" --observed-height {height} is too old for that."),
+            None => String::new(),
+        };
+        Err(eyre!(
+            "block {cut_height}, the newest one of this node, is {} minutes old. Either nobody \
+             uses the chain now, or this node is behind, and this node alone cannot show which. A \
+             burn cannot be taken back, so this run has sent nothing.{too_low} Ask a second \
+             validator: open https://ADDRESS-OF-THE-VALIDATOR/v1/sccp/finality/latest in a \
+             browser, and run the same command again with --observed-height and the number after \
+             \"height\". If you know no second validator, make any transaction on Taira first. Its \
+             block is new, and then the command needs no height",
+            age_ms / 60_000
+        ))
+    }
+}
+
+/// Make each attempt with its own cut until one ends for another reason than the age of the cut.
+fn with_newer_cuts(mut attempt: impl FnMut() -> Result<()>) -> Result<()> {
+    let mut left = MOST_CUTS;
+    loop {
+        left -= 1;
+        match attempt() {
+            Err(error) if only_the_cut_is_old(&error) => {
+                let passed = passed_by(&error);
+                // The error itself advises to export a newer cut, which only helps with a saved one.
+                ensure!(
+                    left > 0,
+                    "the chain went on {MOST_CUTS} times before this command was ready: {passed}. \
+                     This run has sent nothing. Run the same command again, it reads a newer cut \
+                     by itself"
+                );
+                eprintln!(
+                    "The chain went on before this command was ready: {passed}. This run has sent \
+                     nothing and reads a newer cut."
+                );
+            }
+            end => return end,
+        }
+    }
+}
+
+/// What the chain has done since the cut of an error that [`only_the_cut_is_old`] accepts.
+fn passed_by(error: &eyre::Report) -> String {
+    match error.downcast_ref::<CutFreshnessError>() {
+        Some(CutFreshnessError::Stale {
+            cut_height,
+            tip_height,
+        }) => format!("the cut was at block {cut_height} and the chain is at {tip_height}"),
+        _ => "the bridge has changed since the cut".to_owned(),
+    }
+}
+
+/// Whether a newer cut is all that the command needs, and it has sent nothing with this one.
+fn only_the_cut_is_old(error: &eyre::Report) -> bool {
+    let stale = matches!(
+        error.downcast_ref::<CutFreshnessError>(),
+        Some(CutFreshnessError::Stale { .. })
+    );
+    (stale || error.is::<CutPassed>()) && !error.is::<flows::Sent>()
 }
 
 /// Only this module can create deployment inputs after original authority checks.
@@ -143,6 +308,13 @@ fn authenticate_record(
     Ok(record)
 }
 
+/// The World schemas that this release knows for the installation anchor `schema_hash`. The first call
+/// of a process computes for some seconds, so a command that needs a new cut makes it first.
+pub(super) fn known_schemas(schema_hash: Hash) -> Result<Vec<Hash>> {
+    iroha_core::state::State::native_world_schemas_for_anchor_v1(schema_hash)
+        .map_err(eyre::Report::msg)
+}
+
 pub(super) fn authenticated_world(
     wire: &[u8],
     schema_hash: Hash,
@@ -150,8 +322,7 @@ pub(super) fn authenticated_world(
 ) -> Result<(VerifiedWorldStateSnapshotV1, usize)> {
     let snapshot = WorldStateSnapshotV1::decode_bounded_canonical(wire)?;
     use iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1 as _;
-    iroha_core::state::State::native_world_schemas_for_anchor_v1(schema_hash)
-        .map_err(eyre::Report::msg)?
+    known_schemas(schema_hash)?
         .as_slice()
         .select_schema(snapshot.schema_hash)?;
     Ok((snapshot.authenticate(tip)?, snapshot.entries.len()))
@@ -185,6 +356,14 @@ pub(super) struct AuthenticatedOrigin {
     world: VerifiedWorldStateSnapshotV1,
     element_count: usize,
     verifier: SumeragiFinalityVerifier,
+    /// Checks a block below those that `verifier` still holds, if it did not begin at genesis.
+    earlier: Option<EarlierBlocks>,
+}
+
+/// The saved positions and the endpoint that serves the certificates between them.
+struct EarlierBlocks {
+    checked: CheckedBlocks,
+    fetch: Box<dyn Fn(NonZeroU64) -> Result<SumeragiFinalityProof>>,
 }
 
 /// Installation and frozen-void evidence authenticated by the current unfrozen client.
@@ -205,13 +384,30 @@ fn original_anchor(height: u64, block: &VerifiedSumeragiBlock) -> Result<SccpAnc
     })
 }
 
+/// The endpoint's answer is not the value of the selected cut. Every transfer of anyone changes
+/// its route, and every advance its light client, so this is ordinary on a busy bridge. The cut
+/// of a running command never moves: only another run can go on.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the endpoint's answer differs from the selected cut; if the bridge has moved on since, \
+     export a newer cut and run the same command again"
+)]
+pub(super) struct CutPassed;
+
 impl AuthenticatedOrigin {
     fn retained_decision(&self, proof: &SumeragiFinalityProof) -> Result<VerifiedSumeragiBlock> {
         ensure!(
             proof.height() <= self.height(),
             "transaction is newer than the selected original cut; resume with a cut at or after its height"
         );
-        let block = self.verifier.verify_retained_decision(proof)?;
+        let oldest = self.verifier.oldest_authenticated_height().unwrap_or(1);
+        let block = match &self.earlier {
+            // Only genesis needs no parent.
+            Some(EarlierBlocks { checked, fetch }) if oldest > 1 && proof.height() <= oldest => {
+                checked.earlier(&self.verifier, proof, fetch)?
+            }
+            _ => self.verifier.verify_retained_decision(proof)?,
+        };
         let network = self.verifier.initial_epoch().network_id;
         ensure!(
             self.verifier.root_scope() == SumeragiRootScope::Global
@@ -249,6 +445,10 @@ impl AuthenticatedOrigin {
             return Ok(None);
         }
         let proof = fetch(height)?;
+        ensure!(
+            proof.height() == height.get(),
+            "the endpoint answered with another height than the requested one"
+        );
         let block = if height.get() == 1 {
             self.retained_decision(&proof)?
         } else {
@@ -418,7 +618,8 @@ impl AuthenticatedOrigin {
             "route names another requested network"
         );
         self.world
-            .verify_table_value("world.sccp_routes", &network, route)?;
+            .verify_table_value("world.sccp_routes", &network, route)
+            .wrap_err(CutPassed)?;
         Ok(())
     }
 
@@ -480,12 +681,36 @@ impl AuthenticatedOrigin {
     /// blocks (§7.1 step 2, §7.2 step 1). Idle Taira chains produce no blocks, so the bound
     /// counts blocks, not time.
     pub fn require_current_cut(&self, client: &Client) -> Result<SccpEvidenceItemV1> {
-        let tip = client.sccp().finality(SccpFinalityAt::Latest)?.height;
-        self.check_current_cut(tip, |height| {
-            client
-                .client()
-                .get_sumeragi_finality_proof(height, self.verifier.root_scope())
-        })
+        let scope = self.verifier.root_scope();
+        self.require_tip(
+            QUICK_CHECK,
+            || newest_height(client),
+            |tip| {
+                let mut later = node_reads::certificates(client.client().clone(), scope, tip);
+                move |height: NonZeroU64| later.read(height)
+            },
+        )
+    }
+
+    /// Check the cut against the height that `newest` names, with the certificates of `later` up
+    /// to it. On a busy node the pauses between them can last for minutes. The cut is then compared
+    /// with the newest height once more, because a pause or a freeze of that time would not be seen.
+    fn require_tip<F>(
+        &self,
+        quick: Duration,
+        mut newest: impl FnMut() -> Result<u64>,
+        later: impl FnOnce(u64) -> F,
+    ) -> Result<SccpEvidenceItemV1>
+    where
+        F: FnMut(NonZeroU64) -> Result<SumeragiFinalityProof>,
+    {
+        let tip = newest()?;
+        let begun = Instant::now();
+        let evidence = self.check_current_cut(tip, later(tip))?;
+        if begun.elapsed() >= quick {
+            check_cut_freshness(self.height(), newest()?)?;
+        }
+        Ok(evidence)
     }
 
     /// Accept the tip claim `tip` only after extending a copy of the original certified prefix
@@ -529,6 +754,12 @@ impl AuthenticatedOrigin {
     }
 }
 
+/// The height of the newest certified block that the endpoint of `client` names.
+pub(super) fn newest_height(client: &Client) -> Result<u64> {
+    node_reads::Patience::new(node_reads::PATIENCE)
+        .read(|| Ok(client.sccp().finality(SccpFinalityAt::Latest)?.height))
+}
+
 /// Open the Global verifier of the independently retained genesis for the configured network.
 pub(super) fn genesis_verifier(
     configured: NetworkId,
@@ -569,30 +800,77 @@ pub(super) fn genesis_verifier(
     Ok(verifier)
 }
 
-/// Verify every certificate from genesis to `height`, keeping the decision there and the
-/// original anchor at `anchor_height`. The caller selects the height, so an endpoint cannot
-/// extend this work by advertising a new tip.
+/// The blocks that this computer has checked before. Without them a command does the same work
+/// from genesis, which only takes longer, so a directory that cannot be used is no failure.
+pub(super) fn checked_blocks<C: RunContext>(
+    context: &C,
+    genesis: &SumeragiFinalityVerifier,
+) -> Option<CheckedBlocks> {
+    context
+        .sccp_config()
+        .and_then(|config| CheckedBlocks::open(&config.journal_dir, genesis))
+        .inspect_err(|error| {
+            eprintln!("warning: every block since genesis is checked again: {error:#}");
+        })
+        .ok()
+}
+
+/// Verify every certificate from genesis to `height`, keeping the decision there. What `checked`
+/// holds was verified before by this computer. The caller selects the height, so an endpoint
+/// cannot extend this work by advertising a new tip. A walk that ends early because the endpoint
+/// does not answer saves how far it got, and the next command goes on from there.
 pub(super) fn certified_tip(
     verifier: &mut SumeragiFinalityVerifier,
+    checked: Option<&CheckedBlocks>,
     height: u64,
-    anchor_height: Option<u64>,
     mut fetch: impl FnMut(NonZeroU64) -> Result<SumeragiFinalityProof>,
-) -> Result<(VerifiedSumeragiBlock, Option<SccpAnchorV1>)> {
+) -> Result<VerifiedSumeragiBlock> {
     ensure!(height >= 2, "native authority needs a certified successor");
-    let mut tip = None;
-    let mut anchor = None;
-    for current in 1..=height {
-        let proof = fetch(NonZeroU64::new(current).expect("positive range"))?;
-        let authenticated = verifier.verify(&proof)?;
-        let exact = original_anchor(current, &authenticated)?;
-        if anchor_height == Some(current) {
-            anchor = Some(exact);
-        }
+    let mut tip = checked
+        .and_then(|checked| checked.resume(height))
+        .map(|(resumed, block)| {
+            *verifier = resumed;
+            block
+        });
+    let mut saved = Instant::now();
+    // The certificate of the newest checked block while no position holds that block.
+    let mut unsaved = None;
+    let resumed = verifier.authenticated_height();
+    for current in resumed.unwrap_or(0) + 1..=height {
+        let proof = match fetch(NonZeroU64::new(current).expect("positive range")) {
+            Ok(proof) => proof,
+            Err(error) => {
+                if let (Some(checked), Some(proof)) = (checked, &unsaved) {
+                    checked.save(verifier, proof)?;
+                }
+                return Err(error);
+            }
+        };
+        let authenticated = verifier.verify(&proof).wrap_err_with(|| {
+            let positions = checked.map(|checked| checked.path().display().to_string());
+            match (resumed, positions) {
+                (Some(resumed), Some(positions)) => format!(
+                    "the endpoint's block {current} does not continue the blocks that this computer \
+                     has checked up to {resumed} ({positions})"
+                ),
+                _ => format!("the endpoint's block {current} does not continue the signed genesis"),
+            }
+        })?;
+        original_anchor(current, &authenticated)?;
         tip = Some(authenticated);
+        // Genesis is no position.
+        unsaved = (current > 1).then_some(proof);
+        if let Some(checked) = checked
+            && (current == height || checked.is_due(saved))
+            && let Some(proof) = unsaved.take()
+        {
+            checked.save(verifier, &proof)?;
+            saved = Instant::now();
+        }
     }
     let tip = tip.ok_or_else(|| eyre!("no certified successor"))?;
     tip.verify_global_scope(verifier.initial_epoch().network_id, verifier.chain_id())?;
-    Ok((tip, anchor))
+    Ok(tip)
 }
 
 pub(super) fn authenticate_origin<C: RunContext>(
@@ -603,40 +881,69 @@ pub(super) fn authenticate_origin<C: RunContext>(
     authenticate_origin_with_anchor(context, client, args, None).map(|(origin, _)| origin)
 }
 
-/// Retain at most one original certified anchor while performing the same contiguous walk.
+/// Authenticate at most one original anchor as well, in the same contiguous history.
 pub(super) fn authenticate_origin_with_anchor<C: RunContext>(
     context: &C,
     client: &Client,
     args: &OriginArgs,
     anchor_height: Option<u64>,
 ) -> Result<(AuthenticatedOrigin, Option<SccpAnchorV1>)> {
+    authenticate_origin_from(context, client, args, anchor_height, |genesis| {
+        checked_blocks(context, genesis)
+    })
+}
+
+/// Begin at the newest position that `positions` offers, or at genesis.
+fn authenticate_origin_from<C: RunContext>(
+    context: &C,
+    client: &Client,
+    args: &OriginArgs,
+    anchor_height: Option<u64>,
+    positions: impl FnOnce(&SumeragiFinalityVerifier) -> Option<CheckedBlocks>,
+) -> Result<(AuthenticatedOrigin, Option<SccpAnchorV1>)> {
     let mut verifier = genesis_verifier(context.config().network_id, &args.genesis)?;
-    let (tip, anchor) = certified_tip(&mut verifier, args.at_height, anchor_height, |height| {
-        client
-            .client()
-            .get_sumeragi_finality_proof(height, SumeragiRootScope::Global)
+    let checked = positions(&verifier);
+    let scope = SumeragiRootScope::Global;
+    let source = client.client();
+    let certificates = || node_reads::certificates(source.clone(), scope, args.at_height);
+    let mut walk = certificates();
+    let tip = certified_tip(&mut verifier, checked.as_ref(), args.at_height, |height| {
+        walk.read(height)
     })?;
     let snapshot_wire = bounded_read(&args.world_snapshot, MAX_WORLD_STATE_SNAPSHOT_BYTES_V1)?;
     let (world, element_count) = authenticated_world(&snapshot_wire, args.world_schema_hash, &tip)?;
-    Ok((
-        AuthenticatedOrigin {
-            network: *verifier.initial_epoch().network_id.as_bytes(),
-            instance: verifier.instance().0,
-            world,
-            element_count,
-            verifier,
-        },
-        anchor,
-    ))
+    let original = AuthenticatedOrigin {
+        network: *verifier.initial_epoch().network_id.as_bytes(),
+        instance: verifier.instance().0,
+        world,
+        element_count,
+        verifier,
+        earlier: checked.map(|checked| {
+            let earlier = RefCell::new(certificates());
+            EarlierBlocks {
+                checked,
+                fetch: Box::new(move |height| earlier.borrow_mut().read(height)),
+            }
+        }),
+    };
+    let anchor = match anchor_height {
+        Some(height) => original.evidence_anchor(height, |height| {
+            node_reads::certificate(source, height, scope)
+        })?,
+        None => None,
+    };
+    Ok((original, anchor))
 }
 
+/// The committee that a new deployment trusts for good. A saved position proves only that this user
+/// wrote it, so this checks every block since genesis again.
 pub(super) fn authenticate<C: RunContext>(
     context: &C,
     client: &Client,
     args: &OriginArgs,
     selected: Option<u64>,
 ) -> Result<AuthenticatedPin> {
-    let original = authenticate_origin(context, client, args)?;
+    let (original, _) = authenticate_origin_from(context, client, args, None, |_| None)?;
     let capabilities = client.sccp().capabilities()?;
     original.verify_capabilities(&capabilities)?;
     let world = &original.world;
@@ -711,6 +1018,141 @@ mod tests {
     };
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_model_base::topology::LaneId;
+
+    #[test]
+    fn a_command_starts_again_only_for_an_old_cut_and_before_it_has_sent_anything() {
+        let stale = || {
+            eyre::Report::new(CutFreshnessError::Stale {
+                cut_height: 7,
+                tip_height: 12,
+            })
+        };
+        let passed = || eyre!("another route").wrap_err(CutPassed);
+        let run = |errors: Vec<eyre::Report>| {
+            let (mut errors, mut attempts) = (errors.into_iter(), 0);
+            let end = with_newer_cuts(|| {
+                attempts += 1;
+                errors.next().map_or(Ok(()), Err)
+            });
+            (attempts, end.map_err(|error| format!("{error:#}")))
+        };
+        assert_eq!(run(Vec::new()), (1, Ok(())));
+        assert_eq!(run(vec![stale(), passed().wrap_err("burn")]), (3, Ok(())));
+        // Another refusal is the end, also one about a tip below the cut.
+        let below = CutFreshnessError::TipBelowCut {
+            cut_height: 7,
+            tip_height: 6,
+        };
+        for error in [eyre!("the route is paused"), below.into()] {
+            let (text, (attempts, end)) = (format!("{error:#}"), run(vec![error]));
+            assert_eq!((attempts, end), (1, Err(text)));
+        }
+        // What was sent is not sent again, however old the cut is.
+        let (attempts, end) = run(vec![passed().wrap_err(flows::Sent)]);
+        assert_eq!(attempts, 1);
+        assert!(end.unwrap_err().contains("the transaction was sent"));
+        // A command never goes after a chain without end. It then does not ask for an export,
+        // because it reads the next cut by itself.
+        let old_cuts: [(&dyn Fn() -> eyre::Report, &str); 2] = [
+            (&stale, "the chain is at 12"),
+            (&passed, "the bridge has changed"),
+        ];
+        for (old, why) in old_cuts {
+            let advice = format!("{:#}", old());
+            assert!(advice.contains("export a"), "{advice}");
+            let (attempts, end) = run((0..=MOST_CUTS).map(|_| old()).collect());
+            assert_eq!(attempts, MOST_CUTS);
+            let end = end.unwrap_err();
+            assert!(end.contains(why), "{end}");
+            assert!(
+                end.contains("sent nothing. Run the same command again"),
+                "{end}"
+            );
+            assert!(!end.contains("export"), "{end}");
+        }
+    }
+
+    /// The arguments of a command with a complete root of trust and `more`.
+    fn current_origin(more: &[&str]) -> Result<CurrentOriginArgs, clap::Error> {
+        #[derive(clap::Parser, Debug)]
+        struct Cli {
+            #[command(flatten)]
+            origin: CurrentOriginArgs,
+        }
+        let public = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519)
+            .public_key()
+            .to_string();
+        let hash = Hash::new(b"selected original").to_string();
+        let root = [
+            "command",
+            "--signed-genesis",
+            "genesis.nrt",
+            "--genesis-manifest",
+            "genesis.json",
+            "--genesis-public-key",
+            &public,
+            "--genesis-hash",
+            &hash,
+            "--world-schema-hash",
+            &hash,
+        ];
+        <Cli as clap::Parser>::try_parse_from(root.iter().chain(more)).map(|cli| cli.origin)
+    }
+
+    #[test]
+    fn a_saved_cut_is_used_only_when_it_is_selected_completely() {
+        let hash = Hash::new(b"selected original").to_string();
+        let parse = |more: &[&str]| current_origin(more).map(|origin| origin.selected());
+        let saved = ["--at-height", "7", "--world-snapshot", "world.nrt"];
+        let selected = parse(&saved).unwrap().unwrap();
+        assert_eq!(selected.at_height, 7);
+        assert_eq!(selected.world_snapshot, Path::new("world.nrt"));
+        assert_eq!(selected.genesis.genesis_hash.to_string(), hash);
+        // A cut that the command reads itself can come over its own way and account.
+        let way = ["--cut-config", "reader.toml", "--tls-root", "node.der"];
+        for own in [&way[..0], &way[..2], &way[2..], &way[..]] {
+            assert!(parse(own).unwrap().is_none());
+        }
+        assert!(parse(&saved[..2]).is_err());
+        assert!(parse(&saved[2..]).is_err());
+        let observed = ["--observed-height", "9"];
+        assert!(parse(&observed).unwrap().is_none());
+        for both in [&way[..2], &way[2..], &observed[..]] {
+            assert!(parse(&[&saved[..], both].concat()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_burn_needs_more_than_one_node_when_the_newest_block_is_old() {
+        let allowed = |more: &[&str], age_ms: u64| {
+            let origin = current_origin(more).unwrap();
+            origin.require_other_source(9, 1_000, 1_000 + age_ms)
+        };
+        assert!(allowed(&[], YOUNG_MS - 1).is_ok());
+        let error = allowed(&[], YOUNG_MS).unwrap_err().to_string();
+        assert!(error.contains("10 minutes old"), "{error}");
+        // It says what to do in words that need no other document.
+        for help in [
+            "this run has sent nothing. Ask a second validator",
+            "/v1/sccp/finality/latest in a browser",
+            "with --observed-height and the number after \"height\"",
+            "make any transaction on Taira first",
+        ] {
+            assert!(error.contains(help), "{error}");
+        }
+        // The account that reads the cut says nothing about other nodes.
+        assert!(allowed(&["--cut-config", "reader.toml"], YOUNG_MS).is_err());
+        assert!(allowed(&["--observed-height", "9"], YOUNG_MS).is_ok());
+        // Another node that does not know this block either says nothing about a later one.
+        let error = allowed(&["--observed-height", "8"], YOUNG_MS).unwrap_err();
+        assert!(error.to_string().contains("8 is too old"), "{error:#}");
+        assert!(allowed(&["--observed-height", "8"], YOUNG_MS - 1).is_ok());
+        let saved = ["--at-height", "7", "--world-snapshot", "world.nrt"];
+        assert!(allowed(&saved, YOUNG_MS).is_ok());
+        // A clock that is behind the chain is no reason.
+        let origin = current_origin(&[]).unwrap();
+        assert!(origin.require_other_source(9, 1_000, 0).is_ok());
+    }
 
     fn record() -> SccpGenerationV1 {
         let mut keys: Vec<[u8; 48]> = (1..=4)
@@ -803,6 +1245,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: 2,
             verifier,
+            earlier: None,
         };
         assert_eq!(original.height(), tip.height());
         assert!(original.verify_generation(1, row.clone()).unwrap().members[0].is_none());
@@ -863,6 +1306,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: 1,
             verifier: native.verifier(),
+            earlier: None,
         };
         original.verify_anchor_witness(1, &witness).unwrap();
         let anchor = SccpAnchorV1 {
@@ -906,6 +1350,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: 2,
             verifier,
+            earlier: None,
         };
         let capabilities = SccpCapabilitiesV1 {
             network_id: original.network,
@@ -929,6 +1374,7 @@ mod tests {
             chain_id: "discovery only".into(),
             profiles: vec![],
             profiles_policy_hash: [0; 32],
+            outbound_transfer_limits: Vec::new(),
             limits: SccpReadLimitsV1::v1(),
             path_templates: vec![],
         };
@@ -978,6 +1424,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: snapshot.entries.len(),
             verifier: native.verifier(),
+            earlier: None,
         };
         assert_eq!(
             exact.parameters(&view).unwrap(),
@@ -1043,6 +1490,7 @@ mod tests {
             world: snapshot.authenticate(&tip).unwrap(),
             element_count: 1,
             verifier: native.verifier(),
+            earlier: None,
         };
         original.verify_route(network, &route).unwrap();
         assert!(
@@ -1133,6 +1581,7 @@ mod tests {
             world,
             element_count,
             verifier,
+            earlier: None,
         };
         let pin = SccpCommitteePinV1 {
             generation: row.generation,
@@ -1248,8 +1697,9 @@ mod record;
 
 impl AuthenticatedOrigin {
     /// Resolve profiles only after proving their newest selection against this complete cut.
-    /// An omitted higher activation, unknown catalog version, substituted activation, or
-    /// discovery from another committed height refuses local claim verification.
+    /// An omitted higher activation, unknown catalog version, substituted activation, or one
+    /// that is newer than the cut refuses local claim verification. The endpoint may have
+    /// committed more blocks meanwhile: the rows themselves decide, not the height they came from.
     pub fn light_client_profiles(
         &self,
         client: &Client,
@@ -1258,7 +1708,6 @@ impl AuthenticatedOrigin {
         self.verify_capabilities(&capabilities)?;
         authenticate_light_client_profiles(
             &self.world,
-            capabilities.committed_height,
             &capabilities.light_client_profiles,
             capabilities.profiles_policy_hash,
         )
@@ -1267,16 +1716,11 @@ impl AuthenticatedOrigin {
 
 fn authenticate_light_client_profiles(
     world: &VerifiedWorldStateSnapshotV1,
-    committed_height: u64,
     selected_profiles: &[iroha_sccp::api::SccpLcProfileStatusV1],
     policy_hash: [u8; 32],
 ) -> Result<iroha_sccp::light_client::profile::SccpChainProfilesV1> {
     use iroha::data_model::sccp::light_client::SccpLcProfileActivationV1;
-    use iroha::data_model::sccp::light_client::sccp_lc_genesis_profile_version_v1;
-    ensure!(
-        committed_height == world.height(),
-        "profile discovery is not at the selected original cut"
-    );
+    use iroha_sccp::light_client::profile::GENESIS_PROFILE_VERSION;
     let profiles = super::light_client::resolve_profiles(selected_profiles, policy_hash)?;
     let height = world
         .height()
@@ -1284,7 +1728,7 @@ fn authenticate_light_client_profiles(
         .ok_or_else(|| eyre!("next profile height overflows"))?;
     let mut domain = Vec::new();
     for selected in selected_profiles {
-        if selected.version == sccp_lc_genesis_profile_version_v1(selected.network) {
+        if selected.version == GENESIS_PROFILE_VERSION {
             ensure!(
                 selected.activation_height.is_none() && selected.proposal_id.is_none(),
                 "genesis profile carries an invented activation"
@@ -1311,7 +1755,7 @@ fn authenticate_light_client_profiles(
         }
         // resolve_profiles bounded this version by the finite locally compiled catalog.
         domain.extend(
-            ((sccp_lc_genesis_profile_version_v1(selected.network) + 1)..=selected.version)
+            ((GENESIS_PROFILE_VERSION + 1)..=selected.version)
                 .map(|version| (selected.network, version)),
         );
     }
@@ -1322,12 +1766,15 @@ fn authenticate_light_client_profiles(
 #[cfg(test)]
 mod profile_tests {
     use super::*;
-    use iroha::data_model::sumeragi_finality::{
-        WorldStateElementKindV1, WorldStateSnapshotEntryV1, test_fixtures::NativeFinalityFixture,
-        world_state_value_hash_v1,
+    use iroha::data_model::{
+        sccp::light_client::SccpLcProfileActivationV1,
+        sumeragi_finality::{
+            WorldStateElementKindV1, WorldStateSnapshotEntryV1,
+            test_fixtures::NativeFinalityFixture, world_state_value_hash_v1,
+        },
     };
     use iroha_sccp::light_client::profile::{
-        GENESIS_PROFILES, SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1,
+        GENESIS_PROFILES, SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
     };
 
     #[test]
@@ -1336,16 +1783,16 @@ mod profile_tests {
         let active = catalog.genesis();
         let rows: Vec<_> = SCCP_LC_PROFILE_NETWORKS_V1
             .into_iter()
-            .filter_map(|network| {
-                let profile = active.get(network)?;
-                Some(iroha_sccp::api::SccpLcProfileStatusV1 {
+            .map(|network| {
+                let profile = active.get(network).unwrap();
+                iroha_sccp::api::SccpLcProfileStatusV1 {
                     network,
                     version: profile.version,
                     profile_hash: profile.profile_hash,
                     activation_height: None,
                     proposal_id: None,
                     supported_until_ms: None,
-                })
+                }
             })
             .collect();
         let authenticate = |entries| {
@@ -1361,29 +1808,52 @@ mod profile_tests {
         };
         let world = authenticate(vec![]);
         assert_eq!(
-            authenticate_light_client_profiles(&world, world.height(), &rows, active.policy_hash())
-                .unwrap(),
+            authenticate_light_client_profiles(&world, &rows, active.policy_hash()).unwrap(),
             GENESIS_PROFILES
         );
-        assert!(
-            authenticate_light_client_profiles(
-                &world,
-                world.height() + 1,
-                &rows,
-                active.policy_hash()
+        // An endpoint that has gone on to later blocks decides nothing: its newer version counts
+        // from the height that the cut itself records for it.
+        let network = SccpNetworkV1::TonTestnet;
+        let profile_hash = catalog.profile_hash(network, 2).unwrap();
+        let policy_hash = active
+            .with(
+                network,
+                SccpLcProfileRefV1 {
+                    version: 2,
+                    profile_hash,
+                },
             )
-            .is_err()
-        );
+            .policy_hash();
+        let at = |activation_height, recorded: bool| {
+            let activation = SccpLcProfileActivationV1 {
+                profile_hash,
+                activation_height,
+                proposal_id: [7; 32],
+            };
+            let mut rows = rows.clone();
+            let row = rows.iter_mut().find(|row| row.network == network).unwrap();
+            row.version = 2;
+            row.profile_hash = profile_hash;
+            row.activation_height = Some(activation_height);
+            row.proposal_id = Some(activation.proposal_id);
+            let recorded = recorded.then(|| WorldStateSnapshotEntryV1 {
+                field_id: "world.sccp_light_client_profiles".into(),
+                kind: WorldStateElementKindV1::Table,
+                key_hash: Some(world_state_value_hash_v1(&(network, 2_u32)).unwrap()),
+                value_hash: world_state_value_hash_v1(&activation).unwrap(),
+            });
+            let cut = authenticate(recorded.into_iter().collect());
+            authenticate_light_client_profiles(&cut, &rows, policy_hash)
+        };
+        let next = world.height() + 1;
+        assert_ne!(at(next, true).unwrap(), GENESIS_PROFILES);
+        assert!(at(next, false).is_err());
+        let early = at(next + 1, true).unwrap_err().to_string();
+        assert_eq!(early, "profile is not active at the original next height");
         let mut invented = rows.clone();
         invented[0].activation_height = Some(world.height());
         assert!(
-            authenticate_light_client_profiles(
-                &world,
-                world.height(),
-                &invented,
-                active.policy_hash()
-            )
-            .is_err()
+            authenticate_light_client_profiles(&world, &invented, active.policy_hash()).is_err()
         );
         let hidden = authenticate(vec![WorldStateSnapshotEntryV1 {
             field_id: "world.sccp_light_client_profiles".into(),
@@ -1393,15 +1863,7 @@ mod profile_tests {
             ),
             value_hash: Hash::new(b"hidden newer activation"),
         }]);
-        assert!(
-            authenticate_light_client_profiles(
-                &hidden,
-                hidden.height(),
-                &rows,
-                active.policy_hash()
-            )
-            .is_err()
-        );
+        assert!(authenticate_light_client_profiles(&hidden, &rows, active.policy_hash()).is_err());
     }
 }
 
@@ -1420,6 +1882,7 @@ pub(super) fn test_cut(
         world: snapshot.authenticate(&tip).unwrap(),
         element_count: snapshot.entries.len(),
         verifier,
+        earlier: None,
     }
 }
 
@@ -1703,6 +2166,95 @@ mod cut_tests {
         assert!(cut.evidence_anchor(2, |_| Ok(proofs[1].clone())).is_err());
     }
 
+    /// A command that began at a saved position answers as one that began at genesis.
+    #[test]
+    fn a_resumed_cut_still_proves_every_block_since_genesis() {
+        // An unoptimized build needs more than the 2 MiB of a test's thread.
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(prove_every_block_from_a_resumed_cut)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn prove_every_block_from_a_resumed_cut() {
+        let snapshot = WorldStateSnapshotV1 {
+            schema_hash: Hash::new(b"resumed cut fixture"),
+            entries: Vec::new(),
+        };
+        let mut native = NativeFinalityFixture::start("sccp-resumed-cut");
+        let mut proofs = vec![native.genesis_proof().clone()];
+        for _ in 0..8 {
+            let block = native.block_with_submitted_work(native.next_header());
+            proofs.push(native.certify_with_world_root(block, snapshot.root().unwrap()));
+        }
+        let at = {
+            let proofs = proofs.clone();
+            move |height: NonZeroU64| Ok(proofs[usize::try_from(height.get() - 1)?].clone())
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join("journal");
+        let genesis = || {
+            let committee = native.genesis_proof().committee.clone();
+            SumeragiFinalityVerifier::new(native.genesis(), native.chain_id(), committee).unwrap()
+        };
+        let open = || CheckedBlocks::open(&journal, &genesis()).unwrap();
+        for height in [4, 9] {
+            certified_tip(&mut genesis(), Some(&open()), height, &at).unwrap();
+        }
+        let resumed = || {
+            let (mut verifier, checked) = (genesis(), open());
+            let tip = certified_tip(&mut verifier, Some(&checked), 9, |_| {
+                panic!("every block was checked before")
+            })
+            .unwrap();
+            AuthenticatedOrigin {
+                network: *native.network_id().as_bytes(),
+                instance: verifier.instance().0,
+                world: snapshot.authenticate(&tip).unwrap(),
+                element_count: 0,
+                verifier,
+                earlier: Some(EarlierBlocks {
+                    checked,
+                    fetch: Box::new(at.clone()),
+                }),
+            }
+        };
+        let cut = resumed();
+        assert_eq!(cut.height(), 9);
+        for proof in &proofs {
+            let height = proof.height();
+            let block = native.verifier().verify_retained_decision(proof).unwrap();
+            let anchor = cut.evidence_anchor(height, &at).unwrap().unwrap();
+            assert_eq!(anchor, original_anchor(height, &block).unwrap());
+            // Genesis is an anchor and never holds a transaction.
+            assert_eq!(cut.verify_retained_block(proof).is_ok(), height > 1);
+        }
+        assert_eq!(cut.evidence_anchor(10, |_| unreachable!()).unwrap(), None);
+        for (requested, index) in [(1, 1), (2, 0), (5, 5), (9, 7)] {
+            assert!(
+                cut.evidence_anchor(requested, |_| Ok(proofs[index].clone()))
+                    .is_err()
+            );
+        }
+        let mut foreign = NativeFinalityFixture::start("sccp-resumed-foreign");
+        let block = foreign.block_with_submitted_work(foreign.next_header());
+        let foreign = foreign.certify_with_world_root(block, snapshot.root().unwrap());
+        assert!(cut.evidence_anchor(2, |_| Ok(foreign)).is_err());
+        // Without the endpoint only a block between the positions stays unproven.
+        let mut silent = resumed();
+        silent.earlier.as_mut().unwrap().fetch = Box::new(|_| Err(eyre!("unavailable")));
+        assert!(silent.verify_retained_block(&proofs[3]).is_ok());
+        let error = silent.verify_retained_block(&proofs[5]).unwrap_err();
+        assert!(error.to_string().contains("unavailable"), "{error:#}");
+        // An answer for another height is refused before any walk.
+        let error = silent
+            .evidence_anchor(6, |_| Ok(proofs[6].clone()))
+            .unwrap_err();
+        assert!(error.to_string().contains("another height"), "{error:#}");
+    }
+
     #[test]
     fn a_stale_cut_is_refused_and_a_tip_claim_must_extend_the_original_prefix() {
         let (cut, proofs) = chain("sccp-cut-freshness", MAX_CUT_LAG_BLOCKS + 1);
@@ -1746,5 +2298,36 @@ mod cut_tests {
         );
         // Checking never moves the selected cut.
         assert_eq!(cut.height(), height);
+    }
+
+    /// A pause of minutes between two certificates must not leave a burn with an old tip.
+    #[test]
+    fn a_check_that_took_long_compares_the_cut_with_the_newest_tip() {
+        let (cut, proofs) = chain("sccp-cut-slow", 1);
+        let (height, proofs) = (cut.height(), &proofs);
+        let check = |quick: Duration, second: u64| {
+            let mut tips = [height + 1, second].into_iter();
+            let mut asked = 0;
+            let end = cut.require_tip(
+                quick,
+                || {
+                    asked += 1;
+                    tips.next().ok_or_else(|| eyre!("asked too often"))
+                },
+                move |_| move |at: NonZeroU64| Ok(proofs[&at.get()].clone()),
+            );
+            (asked, end.map(drop))
+        };
+        let last = height + MAX_CUT_LAG_BLOCKS;
+        let (asked, end) = check(Duration::MAX, last + 1);
+        assert_eq!(asked, 1);
+        end.unwrap();
+        let (asked, end) = check(Duration::ZERO, last);
+        assert_eq!(asked, 2);
+        end.unwrap();
+        let (asked, end) = check(Duration::ZERO, last + 1);
+        assert_eq!(asked, 2);
+        // The command then starts again with a newer cut.
+        assert!(only_the_cut_is_old(&end.unwrap_err()));
     }
 }

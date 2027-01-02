@@ -164,7 +164,8 @@ def rustDue (cert : Certificate) (atPass : Anchor) : Option Unit := do
   pure ()
 
 def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
+  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization ||
+    authorization == c.operatorAuthorization) && plan != 0
 
 def rustValidate (c : Context) (candidatePolicyOK : Bool) : Purpose → Bool
   | .candidate => candidatePolicyOK

@@ -11,11 +11,9 @@ use iroha_sccp_wallet::{
         SccpJournalRecordV1, SccpJournalRoot, SccpJournalStep, SccpStepOutcomeKindV1,
     },
 };
+use iroha_torii_shared::FeeQuoteResponse;
 use iroha_version::codec::DecodeVersioned as _;
 use norito::json::JsonSerialize;
-
-mod solana;
-pub(super) use solana::{recover_solana, solana};
 
 /// Optional explicit id for an independently intended repetition of the same transfer.
 #[derive(Debug, Default, clap::Args)]
@@ -236,7 +234,26 @@ pub(super) fn taira<C: RunContext>(
     instructions: Vec<InstructionBox>,
     items: Vec<SccpEvidenceItemV1>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
-    taira_signed(context, original, flow, action, instructions, items, None)
+    let terms = Terms::default();
+    taira_signed(context, original, flow, action, instructions, items, terms)
+}
+
+/// [`taira`] that prints what `announce` makes of the fee quote before a new transaction is
+/// recorded and sent.
+pub(super) fn taira_announced<C: RunContext>(
+    context: &mut C,
+    original: &origin::AuthenticatedOrigin,
+    flow: &Flow,
+    action: SccpFlowActionV1,
+    instructions: Vec<InstructionBox>,
+    items: Vec<SccpEvidenceItemV1>,
+    announce: &dyn Fn(&FeeQuoteResponse) -> String,
+) -> Result<Option<SccpJournalOutcomeV1>> {
+    let terms = Terms {
+        announce: Some(announce),
+        ..Terms::default()
+    };
+    taira_signed(context, original, flow, action, instructions, items, terms)
 }
 
 /// [`taira`] whose new signature lets the transaction execute no later than `expiry_ms` (Unix
@@ -251,15 +268,20 @@ pub(super) fn taira_expiring<C: RunContext>(
     items: Vec<SccpEvidenceItemV1>,
     expiry_ms: u64,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
-    taira_signed(
-        context,
-        original,
-        flow,
-        action,
-        instructions,
-        items,
-        Some(expiry_ms),
-    )
+    let terms = Terms {
+        expiry_ms: Some(expiry_ms),
+        ..Terms::default()
+    };
+    taira_signed(context, original, flow, action, instructions, items, terms)
+}
+
+/// What holds for a new signature only. A retained original keeps its own terms.
+#[derive(Clone, Copy, Default)]
+struct Terms<'a> {
+    /// The latest time at which the transaction may execute, in Unix milliseconds.
+    expiry_ms: Option<u64>,
+    /// What to print once the fee is known, before anything is recorded or sent.
+    announce: Option<&'a dyn Fn(&FeeQuoteResponse) -> String>,
 }
 
 /// Quote and sign one Taira transaction, its lifetime bounded by `expiry_ms` when given.
@@ -269,7 +291,7 @@ pub(super) fn quote_and_sign(
     fee_payment: iroha_data_model::transaction::FeePaymentIntent,
     metadata: iroha_model_base::metadata::Metadata,
     expiry_ms: Option<u64>,
-) -> Result<(SignedTransaction, iroha_torii_shared::FeeQuoteResponse)> {
+) -> Result<(SignedTransaction, FeeQuoteResponse)> {
     match expiry_ms {
         Some(expiry_ms) => crate::quote_and_sign_transaction_with_expiry(
             client,
@@ -289,7 +311,7 @@ fn taira_signed<C: RunContext>(
     action: SccpFlowActionV1,
     instructions: Vec<InstructionBox>,
     mut items: Vec<SccpEvidenceItemV1>,
-    expiry_ms: Option<u64>,
+    terms: Terms<'_>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
     ensure!(
         !context.input_instructions(),
@@ -320,8 +342,11 @@ fn taira_signed<C: RunContext>(
             Executable::from(instructions),
             context.transaction_fee_payment()?,
             context.transaction_metadata().cloned().unwrap_or_default(),
-            expiry_ms,
+            terms.expiry_ms,
         )?;
+        if let Some(announce) = terms.announce {
+            context.println(announce(&quote))?;
+        }
         bind_intent(&mut items, digest);
         bind_flow(flow, &mut items);
         items.push(evidence("taira.fee_quote", &quote)?);
@@ -334,7 +359,7 @@ fn taira_signed<C: RunContext>(
         .wrap_err("nothing was sent, because the transaction could not be recorded first")?
     };
     check_flow(flow, &step)?;
-    run_taira_step(context, original, &step, flow.rebroadcast)
+    run_taira_step(context, original, &step, flow.rebroadcast, None)
 }
 
 /// Recover the exact original before fresh proof discovery, eligibility or signing.
@@ -349,14 +374,15 @@ pub(super) fn recover_taira(
         return Ok(false);
     };
     check_flow(flow, &step)?;
-    let outcome = run_taira_step(context, original, &step, flow.rebroadcast)?;
+    let outcome = run_taira_step(context, original, &step, flow.rebroadcast, None)?;
     if outcome.is_some() && retry_allowed(flow, action, &step)? {
         return Ok(false);
     }
     Ok(true)
 }
 
-/// Reconcile a retained prerequisite before a fresh proof can select another backfill.
+/// Reconcile a retained prerequisite before a fresh proof can select another one. It also ends
+/// when the light client of the cut stores what it brings although somebody else brought it.
 pub(super) fn recover_advance(
     context: &mut impl RunContext,
     original: &origin::AuthenticatedOrigin,
@@ -369,7 +395,10 @@ pub(super) fn recover_advance(
         return Ok(false);
     }
     check_flow(flow, &step)?;
-    let outcome = run_taira_step(context, original, &step, flow.rebroadcast)?;
+    let client = blocking(context)?;
+    let transaction = original_transaction(context, step.record())?;
+    let stored = || catch_up::superseded(&client, original, &transaction);
+    let outcome = run_taira_step(context, original, &step, flow.rebroadcast, Some(&stored))?;
     Ok(!confirmed(outcome.as_ref()) && !retry_allowed(flow, SccpFlowActionV1::Advance, &step)?)
 }
 
@@ -446,7 +475,8 @@ fn checked_outcome(outcome: Option<SccpJournalOutcomeV1>) -> Result<Option<SccpJ
 }
 
 /// Reconcile, then dispatch once `guard` accepts the first dispatch or an explicit rebroadcast,
-/// and wait for the outcome. Waiting never asks the guard again.
+/// and wait for the outcome until `hopeless` says that this call can no longer learn it. Waiting
+/// never asks the guard again.
 fn drive_and_wait(
     context: &impl RunContext,
     step: &SccpJournalStep,
@@ -454,14 +484,24 @@ fn drive_and_wait(
     guard: impl FnOnce() -> Result<()>,
     observe: impl FnMut(&SccpJournalRecordV1) -> Result<Option<SccpJournalOutcomeV1>>,
     dispatch: impl FnMut(&[u8]) -> Result<()>,
+    hopeless: impl Fn() -> bool,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
     let config = context.sccp_config()?;
     let wait = Wait {
         timeout: config.confirmation_timeout,
         interval: config.poll_interval,
     };
-    wait.drive(step, rebroadcast, guard, observe, dispatch)
+    wait.drive(step, rebroadcast, guard, observe, dispatch, hopeless)
 }
+
+/// The transaction of a step was sent. A command that fails like this must not start again by
+/// itself: only its user knows whether another attempt is wanted.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the transaction was sent, but its outcome could not be read; run the same command again to \
+     resume"
+)]
+pub(super) struct Sent;
 
 /// How long to wait for the outcome of a dispatched transaction, and how often to look.
 #[derive(Clone, Copy)]
@@ -473,7 +513,8 @@ struct Wait {
 impl Wait {
     /// A failed observation stops the step only before the dispatch, when an unknown earlier
     /// outcome could be hidden. Afterwards nothing is left to refuse, so the wait goes on, and
-    /// the last failure is reported if the outcome is still unknown at the end.
+    /// the last failure is reported if the outcome is still unknown at the end. It ends at once
+    /// when the chain has passed the cut, because this call cannot read a newer one.
     fn drive(
         self,
         step: &SccpJournalStep,
@@ -481,14 +522,17 @@ impl Wait {
         guard: impl FnOnce() -> Result<()>,
         mut observe: impl FnMut(&SccpJournalRecordV1) -> Result<Option<SccpJournalOutcomeV1>>,
         mut dispatch: impl FnMut(&[u8]) -> Result<()>,
+        hopeless: impl Fn() -> bool,
     ) -> Result<Option<SccpJournalOutcomeV1>> {
         let started = std::time::Instant::now();
         let dispatched = std::cell::Cell::new(false);
+        let cut_passed = std::cell::Cell::new(false);
         let mut failure = None;
         let mut observe = |record: &SccpJournalRecordV1| {
             failure = None;
             match observe(record).and_then(checked_outcome) {
                 Err(error) if dispatched.get() => {
+                    cut_passed.set(error.downcast_ref::<origin::CutPassed>().is_some());
                     failure = Some(error);
                     Ok(None)
                 }
@@ -502,7 +546,7 @@ impl Wait {
         })?;
         // Without a dispatch, this step was already sent and has just been reconciled.
         dispatched.set(true);
-        while outcome.is_none() {
+        while outcome.is_none() && !cut_passed.get() && !hopeless() {
             let Some(remaining) = self.timeout.checked_sub(started.elapsed()) else {
                 break;
             };
@@ -516,20 +560,36 @@ impl Wait {
             })?;
         }
         match (outcome, failure) {
-            (None, Some(error)) => Err(error.wrap_err(
-                "the transaction was sent, but its outcome could not be read; run the same \
-                 command again to resume",
-            )),
+            (None, Some(error)) => Err(error.wrap_err(Sent)),
             (outcome, _) => Ok(outcome),
         }
     }
 }
 
+/// What a step has come to by what the node tells about its transaction. `superseded` says
+/// whether the chain has the effect without it. That is not asked when the receipt confirms the
+/// transaction, or when only a newer cut can prove it.
+fn concluded(
+    observation: native_receipt::Observation,
+    superseded: impl FnOnce() -> Result<Option<SccpJournalOutcomeV1>>,
+) -> Result<Option<SccpJournalOutcomeV1>> {
+    use native_receipt::Observation;
+    Ok(match observation {
+        Observation::Proven(outcome) if confirmed(Some(&outcome)) => Some(outcome),
+        Observation::Proven(failed) => superseded()?.or(Some(failed)),
+        Observation::AboveCut(_) => None,
+        Observation::Unknown => superseded()?,
+    })
+}
+
+/// Reconcile a retained Taira transaction, or send it if it never was. `superseded` is asked at
+/// most once, because the cut of this call does not change.
 fn run_taira_step(
     context: &mut impl RunContext,
     original: &origin::AuthenticatedOrigin,
     step: &SccpJournalStep,
     rebroadcast: bool,
+    mut superseded: Option<&dyn Fn() -> Result<Option<SccpJournalOutcomeV1>>>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
     let transaction = original_transaction(context, step.record())?;
     let deadline = std::time::Instant::now()
@@ -544,6 +604,7 @@ fn run_taira_step(
         prepared.as_bytes() == step.record().submission,
         "SDK wire differs from the durable original"
     );
+    let above_cut = std::cell::Cell::new(None);
     let outcome = drive_and_wait(
         context,
         step,
@@ -554,16 +615,43 @@ fn run_taira_step(
                 original.source_verification_time_ms(super::wall_clock_ms()),
             )
         },
-        |_| native_receipt::observe(&native, original, &transaction, closes_when_lapsed(step)?),
         |_| {
-            let hash = client.submit_prepared_transaction_payload(&prepared)?;
+            let observation = native_receipt::observe(
+                &native,
+                original,
+                &transaction,
+                closes_when_lapsed(step)?,
+            )?;
+            above_cut.set(match &observation {
+                native_receipt::Observation::AboveCut(height) => Some(height.get()),
+                _ => None,
+            });
+            concluded(observation, || {
+                superseded
+                    .take()
+                    .map_or(Ok(None), |superseded| superseded())
+            })
+        },
+        |_| {
+            let sent = client.submit_prepared_transaction_payload(&prepared);
+            let hash = if step.record().action == SccpFlowActionV1::Advance {
+                sent.wrap_err(catch_up::NOT_TAKEN)?
+            } else {
+                sent?
+            };
             ensure!(
                 hash == transaction.hash(),
                 "submission returned a different transaction hash"
             );
             Ok(())
         },
+        || above_cut.get().is_some(),
     )?;
+    if outcome.is_none()
+        && let Some(height) = above_cut.get()
+    {
+        context.println(newer_cut_hint(height, original.height()))?;
+    }
     print_outcome(context, step, outcome.as_ref(), transaction.hash().as_ref())?;
     Ok(outcome)
 }
@@ -611,6 +699,14 @@ fn ton_event(outcome: Option<&SccpJournalOutcomeV1>) -> Result<norito::json::Val
         })
 }
 
+/// How to finish a transaction that the selected cut is too old to prove.
+fn newer_cut_hint(reported: u64, selected: u64) -> String {
+    format!(
+        "The node reports the transaction in block {reported}, after the selected cut {selected}. \
+         Run the same command again with a cut at block {reported} or later to prove the result."
+    )
+}
+
 /// What the operator can do next.
 const fn recovery_hint(
     action: SccpFlowActionV1,
@@ -625,6 +721,11 @@ const fn recovery_hint(
             ) =>
         {
             "none needed once the message is released or refunded; if its status still names a reason to wait, run the same command with --retry after that has cleared"
+        }
+        Some(SccpStepOutcomeKindV1::Confirmed | SccpStepOutcomeKindV1::Superseded)
+            if matches!(action, SccpFlowActionV1::Advance) =>
+        {
+            "none needed for this advance of Taira's light client; the claim or the refund that needs it is a step of its own, and the command goes on with that"
         }
         Some(SccpStepOutcomeKindV1::Confirmed | SccpStepOutcomeKindV1::Superseded) => {
             "none needed; the same flow id returns this result"
@@ -848,6 +949,7 @@ fn run_evm_step(
             );
             Ok(())
         },
+        || false,
     )?;
     print_outcome(context, step, outcome.as_ref(), &hash)?;
     Ok(outcome)
@@ -1000,12 +1102,21 @@ fn ton_step<E: Into<TonEffect>>(
         flow.rebroadcast,
         || {
             // Without the marker of a dispatch, the wallet's own state can still close the step.
-            ensure!(
-                super::wall_clock_ms() < deadline_ms,
-                "the retained TON message expired; run the same command again without \
-                 --rebroadcast until its wallet state is proven"
-            );
-            if retained { guard() } else { Ok(()) }
+            let not_expired = || -> Result<()> {
+                ensure!(
+                    super::wall_clock_ms() < deadline_ms,
+                    "the retained TON message expired; run the same command again without \
+                     --rebroadcast until its wallet state is proven"
+                );
+                Ok(())
+            };
+            not_expired()?;
+            if retained {
+                guard()?;
+                // On a busy node the guard can take longer than the message lives.
+                not_expired()?;
+            }
+            Ok(())
         },
         |_| {
             let expired = super::wall_clock_ms() >= deadline_ms;
@@ -1033,6 +1144,7 @@ fn ton_step<E: Into<TonEffect>>(
             );
             Ok(())
         },
+        || false,
     )?;
     print_outcome(context, &step, outcome.as_ref(), &hash)?;
     if outcome.is_none() && deadline_ms <= super::wall_clock_ms() {
@@ -1157,6 +1269,10 @@ mod tests {
     }
 
     pub(in crate::sccp) fn test_flow(prefix: &str) -> (tempfile::TempDir, Flow) {
+        test_flow_of(SccpFlowKindV1::Inbound, prefix)
+    }
+
+    fn test_flow_of(kind: SccpFlowKindV1, prefix: &str) -> (tempfile::TempDir, Flow) {
         let base =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sccp-continuation");
         std::fs::create_dir_all(&base).unwrap();
@@ -1175,10 +1291,7 @@ mod tests {
                     .unwrap()
                     .network(&network)
                     .unwrap()
-                    .flow(&SccpFlowIdV1 {
-                        kind: SccpFlowKindV1::Inbound,
-                        id: [11; 32],
-                    })
+                    .flow(&SccpFlowIdV1 { kind, id: [11; 32] })
                     .unwrap(),
                 *network.as_bytes(),
             )
@@ -1269,6 +1382,12 @@ mod tests {
                     SccpFlowActionV1::SettleInbound | SccpFlowActionV1::SettleRefund
                 )
             );
+            // An advance only prepares a claim or a refund, so its end is not theirs.
+            assert_eq!(
+                recovery_hint(action, Some(SccpStepOutcomeKindV1::Confirmed))
+                    .contains("the claim or the refund that needs it is a step of its own"),
+                action == SccpFlowActionV1::Advance
+            );
             step.complete(&SccpJournalOutcomeV1 {
                 outcome: SccpStepOutcomeKindV1::Failed,
                 transaction: vec![1; 32],
@@ -1312,6 +1431,7 @@ mod tests {
                 || require_live(&transaction, 11_000),
                 |_| Ok(None),
                 |_| panic!("an expired transfer was sent"),
+                || false,
             )
             .unwrap_err();
         assert!(refused.to_string().contains("--retry"), "{refused}");
@@ -1348,6 +1468,122 @@ mod tests {
         assert_eq!(flow.phase().unwrap(), SccpFlowPhaseV1::Complete);
     }
 
+    fn ended(outcome: SccpStepOutcomeKindV1) -> SccpJournalOutcomeV1 {
+        SccpJournalOutcomeV1 {
+            outcome,
+            transaction: vec![1; 32],
+            evidence: vec![evidence("seen", &norito::json!({"block": 7})).unwrap()],
+        }
+    }
+
+    #[test]
+    fn a_step_is_superseded_unless_its_own_receipt_confirms_it_or_waits_above_the_cut() {
+        use SccpStepOutcomeKindV1::{Confirmed, Failed, Superseded};
+        use native_receipt::Observation;
+        let above = || Observation::AboveCut(std::num::NonZeroU64::new(9).unwrap());
+        for (observation, asked, with, without) in [
+            (
+                Observation::Proven(ended(Confirmed)),
+                false,
+                Some(Confirmed),
+                Some(Confirmed),
+            ),
+            (
+                Observation::Proven(ended(Failed)),
+                true,
+                Some(Superseded),
+                Some(Failed),
+            ),
+            (Observation::Unknown, true, Some(Superseded), None),
+            (above(), false, None, None),
+        ] {
+            let again = match &observation {
+                Observation::Proven(outcome) => Observation::Proven(outcome.clone()),
+                Observation::AboveCut(_) => above(),
+                Observation::Unknown => Observation::Unknown,
+            };
+            let mut question = false;
+            let outcome = concluded(observation, || {
+                question = true;
+                Ok(Some(ended(Superseded)))
+            })
+            .unwrap();
+            assert_eq!(
+                (question, outcome.map(|outcome| outcome.outcome)),
+                (asked, with)
+            );
+            let outcome = concluded(again, || Ok(None)).unwrap();
+            assert_eq!(outcome.map(|outcome| outcome.outcome), without);
+        }
+    }
+
+    /// A run that breaks off leaves its advance in the journal, and Taira may have refused it
+    /// because somebody else was faster. The next run finds it, sends no other one and goes on.
+    #[test]
+    fn a_refused_advance_is_found_again_and_stops_neither_claim_nor_refund() {
+        for (kind, proof) in [
+            (SccpFlowKindV1::Inbound, SccpFlowActionV1::ProveInbound),
+            (SccpFlowKindV1::Refund, SccpFlowActionV1::ProveVoid),
+        ] {
+            goes_on_after_a_refused_advance(kind, proof);
+        }
+    }
+
+    fn goes_on_after_a_refused_advance(kind: SccpFlowKindV1, proof: SccpFlowActionV1) {
+        let (_dir, flow) = test_flow_of(kind, "advance-");
+        let prepare = |action, submission: &[u8]| {
+            let mut items = vec![evidence("source", &norito::json!({"nonce": 3})).unwrap()];
+            bind_intent(&mut items, intent(submission));
+            bind_flow(&flow, &mut items);
+            flow.prepare(action, SccpNetworkV1::SoraTaira, submission.to_vec(), items)
+        };
+        let wait = Wait {
+            timeout: std::time::Duration::from_secs(5),
+            interval: std::time::Duration::from_millis(1),
+        };
+        let step = prepare(SccpFlowActionV1::Advance, &[1, 2, 3]).unwrap();
+        let refused = wait
+            .drive(
+                &step,
+                false,
+                || Ok(()),
+                |_| concluded(native_receipt::Observation::Unknown, || Ok(None)),
+                |_| Err(eyre!("the advance does not move the head").wrap_err(catch_up::NOT_TAKEN)),
+                || false,
+            )
+            .unwrap_err();
+        let text = format!("{refused:#}");
+        assert!(text.contains("export a newer cut"), "{text}");
+        assert!(text.contains("does not move the head"), "{text}");
+        // The relayers start again at once only if nothing is known to be on its way.
+        assert!(!text.contains("the transaction was sent"), "{text}");
+        drop(step);
+        assert!(prepare(proof, &[4, 5, 6]).is_err());
+
+        let step = flow.pending().unwrap().expect("the same advance");
+        assert_eq!(step.record().action, SccpFlowActionV1::Advance);
+        assert_eq!(step.record().submission, [1, 2, 3]);
+        let outcome = wait
+            .drive(
+                &step,
+                false,
+                || panic!("nothing is sent"),
+                |_| {
+                    concluded(native_receipt::Observation::Unknown, || {
+                        Ok(Some(ended(SccpStepOutcomeKindV1::Superseded)))
+                    })
+                },
+                |_| panic!("the advance is sent twice"),
+                || false,
+            )
+            .unwrap();
+        assert!(confirmed(outcome.as_ref()));
+        drop(step);
+        assert!(flow.pending().unwrap().is_none());
+        let next = prepare(proof, &[4, 5, 6]).unwrap();
+        assert_eq!(next.record().action, proof);
+    }
+
     #[test]
     fn a_wait_outlives_failed_observations_only_after_the_dispatch() {
         let (_dir, flow) = test_flow("wait-");
@@ -1378,6 +1614,7 @@ mod tests {
             || panic!("the guard runs after reconciliation"),
             |_| Err(eyre!("endpoint unavailable")),
             |_| panic!("dispatched without reconciliation"),
+            || false,
         );
         assert!(refused.is_err());
         assert!(!step.submission_recorded().unwrap());
@@ -1398,11 +1635,13 @@ mod tests {
                 Ok(None)
             },
             |_| Ok(()),
+            || false,
         )
         .unwrap_err();
         assert!(reads >= 2, "{reads}");
         assert!(format!("{unknown:#}").contains("endpoint unavailable"));
         assert!(unknown.to_string().contains("run the same command again"));
+        assert!(unknown.is::<Sent>());
         assert!(step.submission_recorded().unwrap());
         assert!(step.outcome().unwrap().is_none());
 
@@ -1421,10 +1660,99 @@ mod tests {
                 || panic!("a resumed wait does not ask the guard"),
                 |_| answers.next().unwrap(),
                 |_| panic!("a resumed wait does not rebroadcast"),
+                || false,
             )
             .unwrap();
         assert_eq!(outcome, Some(confirmed()));
         assert_eq!(step.outcome().unwrap(), Some(confirmed()));
+    }
+
+    /// Somebody else's transfer changed what the cut holds. Waiting on could never end well.
+    #[test]
+    fn a_wait_ends_at_once_when_the_chain_has_passed_the_cut() {
+        let (_dir, flow) = test_flow("passed-");
+        let step = prepare_ton_original(
+            &flow,
+            SccpNetworkV1::TonMainnet,
+            SccpFlowActionV1::Burn,
+            vec![evidence("verified.burn_intent", &norito::json!({"amount": "15"})).unwrap()],
+            |_| Ok(vec![1, 2, 3]),
+        )
+        .unwrap();
+        let mut reads = 0;
+        let error = Wait {
+            timeout: std::time::Duration::from_secs(600),
+            interval: std::time::Duration::from_millis(1),
+        }
+        .drive(
+            &step,
+            false,
+            || Ok(()),
+            |_| {
+                reads += 1;
+                if reads == 1 {
+                    return Ok(None);
+                }
+                Err(eyre!("another value").wrap_err(origin::CutPassed))
+            },
+            |_| Ok(()),
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert!(
+            format!("{error:#}").contains("export a newer cut"),
+            "{error:#}"
+        );
+        assert!(step.submission_recorded().unwrap());
+        assert!(step.outcome().unwrap().is_none());
+    }
+
+    /// A result above the selected cut can never be proven by the same call.
+    #[test]
+    fn a_hopeless_wait_ends_at_once_and_leaves_the_step_open() {
+        let (_dir, flow) = test_flow("hopeless-");
+        let step = prepare_ton_original(
+            &flow,
+            SccpNetworkV1::TonMainnet,
+            SccpFlowActionV1::Burn,
+            vec![evidence("verified.burn_intent", &norito::json!({"amount": "15"})).unwrap()],
+            |_| Ok(vec![1, 2, 3]),
+        )
+        .unwrap();
+        let reads = std::cell::Cell::new(0);
+        let started = std::time::Instant::now();
+        let outcome = Wait {
+            timeout: std::time::Duration::from_secs(600),
+            interval: std::time::Duration::from_millis(1),
+        }
+        .drive(
+            &step,
+            false,
+            || Ok(()),
+            |_| {
+                reads.set(reads.get() + 1);
+                Ok(None)
+            },
+            |_| Ok(()),
+            || reads.get() >= 2,
+        )
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        // One look before the dispatch and one after it, then no further poll.
+        assert_eq!((outcome, reads.get()), (None, 2));
+        assert!(step.submission_recorded().unwrap());
+        assert!(step.outcome().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_newer_cut_hint_names_both_blocks() {
+        let hint = newer_cut_hint(17, 12);
+        assert!(
+            hint.contains("block 17, after the selected cut 12"),
+            "{hint}"
+        );
+        assert!(hint.contains("cut at block 17 or later"), "{hint}");
     }
 
     #[test]

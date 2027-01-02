@@ -149,6 +149,26 @@ fn fixture() -> Fixture {
     }
 }
 
+#[test]
+fn expanded_change_set_json_keeps_its_pin_and_canonical_size_check() {
+    let mut fixture = fixture();
+    let expected =
+        prepare(&fixture.payload, &fixture.context, &fixture.roster).expect("original plan");
+    let path = &fixture.context.change_set_json;
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes.resize(MAX_CERTIFICATE_BYTES + 1, b' ');
+    std::fs::write(path, &bytes).unwrap();
+    assert!(
+        prepare(&fixture.payload, &fixture.context, &fixture.roster).is_err(),
+        "altered input must still match the reviewed pin"
+    );
+    fixture.context.change_set_blake3_hex = *blake3::hash(&bytes).as_bytes();
+    let actual = prepare(&fixture.payload, &fixture.context, &fixture.roster)
+        .expect("expanded JSON of the same plan");
+    assert_eq!(actual, expected);
+    assert!(norito::canonical_frame_len(&actual).unwrap() <= MAX_CERTIFICATE_BYTES);
+}
+
 fn draft_args(fixture: &Fixture) -> DraftArgs {
     let draft = prepare(&fixture.payload, &fixture.context, &fixture.roster).expect("draft");
     let bytes = norito::encode_canonical(&draft).expect("encode draft");

@@ -1,0 +1,25 @@
+# Try it after the installation: `systemctl start sccp-solana-alarm@test.service`. The message has to arrive.
+[Unit]
+Description=Tell a person about %i of the SCCP bridge to Solana
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+DynamicUser=yes
+# One user for all alarms, because they share the directory and two can come at the same time.
+User=sccp-solana-alarm
+StateDirectory=sccp-solana-alarm
+StateDirectoryMode=0700
+# One line with the address that gets the message. It can hold a key, so the file belongs to root with mode 0600.
+LoadCredential=address:/etc/sccp-solana-relayer/alarm-address
+ExecStart=/usr/bin/env node /opt/sccp-solana-relayer/alarm.mjs %i ${CREDENTIALS_DIRECTORY}/address
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=256M

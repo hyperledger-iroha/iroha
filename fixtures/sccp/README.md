@@ -24,7 +24,6 @@ and native-certificate calldata against the current Rust verifier.
 | `commitment_tree_v1.json` | 512 mixed transfer and 199-byte control leaves, exact preimages, every path for 1–17 and 512 leaves, and node/leaf/index/count/path confusion refusals. |
 | `history_v1.json` | 40 history leaves, every prefix root, right-bagged peaks and paths. |
 | `evm_calldata_v1.json` | Genuine BLS certificates, exact committee handoff, direct/historical/stored-checkpoint proofs, current calldata and views, source logs and malformed burn/void calldata. |
-| `solana_v1.json` | Vectors of the Solana destination (§5.6): hash-to-G2 hints and points, program addresses, burn payloads and state-machine scenarios. Written and checked by `python3 scripts/sccp_reference/solana.py`; replayed by `contracts/solana/sccp`. |
 
 The retired attestation and roster fixtures and their generators are removed.
 Their current consensus requirements are covered by `finality_v1.json`,
@@ -54,11 +53,25 @@ scripts/cargo_fast.sh --target-slot sccp --stable-local-metadata --incremental -
 
 `native_transfer_event_v1.json` holds the inbound transfer and void vectors
 of every source: the `SccpTransferToTaira` and `SccpVoided` logs (Ethereum,
-BSC) and the `sccp_transfer_to_taira` external-out body `BoC` with its minter
-(TON mainnet and testnet), each with the normalized event Taira derives.
+Sepolia, BSC) and the `sccp_transfer_to_taira` external-out body `BoC` with its minter
+(TON mainnet and testnet), and the event body of the Solana program, each with
+the normalized event Taira derives.
 `crates/iroha_sccp/tests/ethereum_light_client.rs` regenerates it with
-`--ignored regenerate_native_transfer_event_v1` and runs the Ethereum, BSC and TON
+`--ignored regenerate_native_transfer_event_v1` and runs the Ethereum, Sepolia, BSC and TON
 vectors through their light clients.
+
+`solana_blocks_v1.json` holds blocks of a local Agave 4.5.2 cluster under certificate
+finality, as its validator's repair port served them: the bridge's transactions and the
+blocks with their finality certificates (`specs/sccp_solana.md` §7).
+`contracts/solana/sccp/tests/validator.mjs --alpenglow` records them with
+`SCCP_CAPTURE=<file>`, and the light client's tests in `iroha_sccp` read them.
+
+`solana_testnet/` holds public data of Solana testnet, recorded on 2026-12-31. `<slot>.shreds` are the
+data shreds of a block, 1,203 bytes each, as validators served them. `crates/iroha_sccp_rpc/tests/live_solana.rs`
+records them with `SCCP_SOLANA_CAPTURE_DIR=<directory>`. Slot 482636255 ended epoch 1129, 482636256 began epoch 1130 and
+482636259 carries its certificate. Slot 482761977 spends a durable nonce, and 482761978 carries its certificate. Slot 482816760
+holds a transaction of version 1. `validators-<epoch>.bin` are the 120-byte records (`specs/sccp_solana.md`
+§5.4) of the validators that Solana admitted to the epoch, from the header of a public snapshot.
 
 `governance_v1.json`, `fast_pause_v1.json`, `forgery_evidence_v1.json` and
 `liability_v1.json` have independent Python producers in
@@ -86,6 +99,15 @@ inclusive time/progress/cap legs, L5, both evidence/unbond orders, pruning and P
 the ignored `regenerate_ton_boc_vectors`). The Python builder checks each
 recorded cell graph and hash before rendering `sccp-boc-vectors.gen.tolk`;
 `sccp-boc.test.tolk` replays the original message bodies and malformed snakes.
+
+`ton_testnet_wallet_state_v1.json` is a real capture from TON testnet liteservers:
+a light-client bootstrap and, 19 minutes later, the account-state proof of an active
+wallet, in the two-root bag that liteservers serve. It is not generated. Synthetic
+chains do not reproduce that form, so keep the raw bytes.
+`ton_testnet_wallet_state_compact_v1.json` is the same capture of 2026-12-31, after
+the testnet moved to TON global version 19: its blocks carry compact state updates.
+The ignored live test `ton_testnet_wallet_state_verifies` (`iroha_sccp_rpc`,
+`tests/live_mainnet.rs`) writes such a capture when `SCCP_LIVE_CAPTURE_DIR` is set.
 
 ## Reference vectors (revision 5)
 
@@ -285,4 +307,3 @@ of 790,000 bits and 2,380 cells in `sccp-fees.tolk`.
 ## Captured RPC responses
 
 `rpc/` holds captured public-RPC responses; see `rpc/transport/README.md`.
-`rpc/solana/` holds answers of a local Solana validator; see its `README.md`.

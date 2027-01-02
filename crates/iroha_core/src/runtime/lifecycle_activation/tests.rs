@@ -788,6 +788,11 @@ fn a_founded_root_owns_only_the_recipe_that_its_genesis_signed() {
     const SCCP: &str = "runtime_sccp_foundation_v1";
     const REFERENDA: &str = "runtime_citizen_referenda_foundation_v1";
     const BOTH: &str = "runtime_sccp_citizen_referenda_foundation_v1";
+    const TESTNETS: &str = "runtime_sccp_testnets_foundation_v1";
+    const PAYMENTS: &str = "runtime_sccp_testnets_private_payments_foundation_v1";
+    const POLLS: &str = "runtime_sccp_testnets_private_payments_polls_foundation_v1";
+    const TOKENS: &str = "runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1";
+    const STRICT: &str = "runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1";
     let catalog = release_catalog().unwrap();
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"founded root with a later addition"),
@@ -811,17 +816,39 @@ fn a_founded_root_owns_only_the_recipe_that_its_genesis_signed() {
         both.implementations
             .is_superset(&named(REFERENDA).implementations)
     );
+    // The strict polls replace one owner. Neither recipe contains the other.
+    let only = |a: &str, b: &str| {
+        let (a, b) = (named(a), named(b));
+        a.implementations.difference(&b.implementations).count()
+    };
+    assert_eq!((only(STRICT, TOKENS), only(TOKENS, STRICT)), (1, 1));
+    // Every owner of the recipe with private payments is composed against the Ironwood bundle.
+    assert!(
+        named(PAYMENTS)
+            .implementations
+            .is_disjoint(&named(TESTNETS).implementations)
+    );
 
     let accounting = [SCCP_RISK.module, "iroha.sccp.light_client.ton-testnet.v2"];
     let paths = catalog
         .global_foundations()
         .iter()
-        .map(|found| (found, Vec::new()))
+        .map(|found| (found, Vec::new(), found))
         .chain([
-            (named(SCCP), vec![CITIZEN_REFERENDA.module]),
-            (named(REFERENDA), accounting.to_vec()),
+            (
+                named(PAYMENTS),
+                vec![crate::runtime::catalog::additions::APPLICATION_POLLS.module],
+                named(POLLS),
+            ),
+            (
+                named(POLLS),
+                vec![crate::runtime::catalog::additions::SCCP_TOKEN_REGISTRATION.module],
+                named(TOKENS),
+            ),
+            (named(SCCP), vec![CITIZEN_REFERENDA.module], both),
+            (named(REFERENDA), accounting.to_vec(), both),
         ]);
-    for (found, adopted) in paths {
+    for (found, adopted, complete) in paths {
         let name = found.parameter.id().to_string();
         let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
         let mut block = world.block();
@@ -835,16 +862,13 @@ fn a_founded_root_owns_only_the_recipe_that_its_genesis_signed() {
         block.commit();
         assert_eq!(owned(&world), [name.clone()]);
 
-        let complete = !adopted.is_empty();
         let mut height = 2;
         for module in adopted {
             height += 1;
             activate(&world, catalog, network, Some(module), height);
             assert_eq!(owned(&world), [name.clone()], "after {module}");
         }
-        if complete {
-            assert_eq!(world.view().runtime_selection(), &both.selection);
-        }
+        assert_eq!(world.view().runtime_selection(), &complete.selection);
 
         // Every other recipe name is an ordinary parameter on this root, whatever it holds.
         let mut block = world.block();
@@ -886,7 +910,7 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    assert_eq!(catalog.global_foundations().len(), 12);
+    assert_eq!(catalog.global_foundations().len(), 15);
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));

@@ -94,19 +94,12 @@ impl SccpFlowActionV1 {
                 A::Burn | A::Advance | A::ProveInbound | A::SettleInbound | A::ObserveComplete
             ) | (
                 F::Refund,
-                A::Checkpoint
-                    | A::Void
-                    | A::Advance
-                    | A::ProveVoid
-                    | A::SettleRefund
-                    | A::ObserveComplete
+                A::Void | A::Advance | A::ProveVoid | A::SettleRefund | A::ObserveComplete
             ) | (
                 F::CommitteeSync,
                 A::Checkpoint | A::Control | A::ObserveComplete
-            ) | (
-                F::ControlApply,
-                A::Checkpoint | A::Control | A::ObserveComplete
-            ) | (F::EvidenceSubmission, A::RecordEvidence)
+            ) | (F::ControlApply, A::Control | A::ObserveComplete)
+                | (F::EvidenceSubmission, A::RecordEvidence)
                 | (F::Deployment, A::Deploy)
                 | (F::TonRecovery, A::RetryRecovery)
         );

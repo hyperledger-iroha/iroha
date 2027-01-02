@@ -513,7 +513,7 @@ OVH_DESTINATION = f"{OVH_LOGIN}@{OVH_HOST}"
 OVH_HOST_KEY_FINGERPRINT = "SHA256:5+uorphhgp9scV9Ipyah5xbqgoDlec9Jh/bZZQdz190"
 OVH_VALIDATOR_COMMAND = "/usr/bin/sudo -n -H -u root -- /usr/bin/python3 -I -"
 # Public name of a reset network. Offline tests bind this to taira_constants.
-RESET_ORIGIN = "https://reset.sorafs.taira.sora.org"
+RESET_ORIGIN = "https://taira.sora.org:9445"
 
 
 def ovh_validator_command(source):
@@ -780,7 +780,7 @@ RETIRE_BINS = None
 RETIRE_BINARY_MANIFEST = None
 RETIRE_PUBLIC_IMPORTS = ()
 RETIRE_PROTECTED_INPUTS = ()
-RETIRE_DEPLOYMENT_STATE = Path('/var/lib/taira-deployment')
+RETIRE_DEPLOYMENT_STATE = Path('/data/taira-kusd/var/lib/taira-deployment')
 RETIRE_WORKER_STATE = Path('/var/lib/taira-epoch-supervisor')
 RETIRE_WORKER_UNIT = Path('/etc/systemd/system/iroha-taira-epoch-supervisor.service')
 
@@ -906,7 +906,7 @@ def _retire_binary(g, path, expected):
 
 
 def _retire_systemd_empty(g):
-    names = [f"iroha3d-taira-validator-{i}.service" for i in range(1, 5)] + [
+    names = [f"taira-kusd-validator-{i}.service" for i in range(1, 5)] + [
         "nginx.service"
     ]
     fields = (
@@ -1223,7 +1223,7 @@ def _retire_root_identity(path):
     }
 
 
-def _retire_validate_terminal(inventory, value, *, expected_commit=None, expected_deployment=None):
+def _retire_validate_terminal(inventory, value, *, expected_commit=None, expected_deployment=None, any_step=False):
     # Native rollback failures are append-only history. A successful resume
     # retains them; the terminal state and completed counters prove recovery.
     history = value.get("rollback_failures")
@@ -1233,6 +1233,12 @@ def _retire_validate_terminal(inventory, value, *, expected_commit=None, expecte
             r"class=operation_failed;sha256=[0-9a-f]{64}", entry
         ) is not None for entry in history
     )
+    # The native journal names a validator right before its first upload: none in `preflight`, one
+    # after the other in `stage`, and all four from `stop` on. Only a caller that checks every seat
+    # itself may take a rollback from before the end of `reset`.
+    steps = qualification_steps(inventory.get("qualification_scope"))
+    touched = value.get("touched_validators")
+    counts = {steps.index("preflight"): (0,), steps.index("stage"): range(5)} if any_step else {}
     _retire_need(
         inventory["revision"]["commit"] == (RETIRE_COMMIT if expected_commit is None else expected_commit)
         and inventory["deployment_id"] == (RETIRE_RETAINED_DEPLOYMENT if expected_deployment is None else expected_deployment)
@@ -1240,12 +1246,13 @@ def _retire_validate_terminal(inventory, value, *, expected_commit=None, expecte
         and value.get("status") == value.get("phase") == "rolled_back"
         and type(value.get("next_step")) is int
         and value.get("qualification_scope") == inventory.get("qualification_scope")
-        and qualification_steps(inventory.get("qualification_scope")).index("reset") + 1 <= value["next_step"] <= len(qualification_steps(inventory.get("qualification_scope"))) - 3
+        and (0 if any_step else steps.index("reset") + 1) <= value["next_step"] <= len(steps) - 3
         and value.get("recovery_intent") is None
-        and value.get("touched_validators") == list(RETIRE_SLUGS[:-1])
+        and touched in [list(RETIRE_SLUGS[:count]) for count in counts.get(value["next_step"], (4,))]
         and type(value.get("edge_touched")) is bool
         and value.get("edge_rollback_complete") is value["edge_touched"]
-        and value.get("rollback_next_validator") == 4
+        and type(value.get("rollback_next_validator")) is int
+        and value["rollback_next_validator"] == len(touched)
         and history_valid,
         "requires complete native rollback of all touched validators and edge",
     )
@@ -2950,7 +2957,7 @@ def _continuity_capture(args):
         unit = validator["systemd_unit"]
         _continuity_need(
             role == "taira-validator-" + str(index + 1)
-            and unit == "iroha3d-" + role + ".service",
+            and unit == role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service",
             "Validator unit order differs",
         )
         state = _continuity_systemd(unit)
@@ -2968,9 +2975,9 @@ def _continuity_capture(args):
         exe = artifacts["iroha3d"]
         config = artifacts["config"]
         expected_cmd = [
-            f"/srv/taira/{role}/current/bin/iroha3d_taira",
+            f"/data/taira-kusd/srv/taira/{role}/current/bin/iroha3d_taira",
             "--config",
-            f"/srv/taira/{role}/current/config/config.toml",
+            f"/data/taira-kusd/srv/taira/{role}/current/config/config.toml",
             "--sora",
         ]
         _continuity_need(
@@ -2999,8 +3006,8 @@ def _continuity_capture(args):
                     "port": 8080 + index,
                     "argv": expected_cmd,
                     "launch_selector": {
-                        "path": f"/srv/taira/{role}/current",
-                        "target": f"/srv/taira/{role}/releases/{CONTINUITY_COMMIT}",
+                        "path": f"/data/taira-kusd/srv/taira/{role}/current",
+                        "target": f"/data/taira-kusd/srv/taira/{role}/releases/{CONTINUITY_COMMIT}",
                     },
                 },
                 "unit_sha256": validator["systemd_unit_sha256"],
@@ -3043,6 +3050,19 @@ def _continuity_capture(args):
     )
 
 
+def native_beacon_ceremony(request):
+    """Return the beacon folder and the attempt that the native program derives from `request`."""
+    session = request.get("dkg_session")
+    require(isinstance(session, dict) and isinstance(session.get("network_id"), str)
+            and re.fullmatch("hash:[0-9A-F]{64}#[0-9A-F]{4}", session["network_id"])
+            and all(isinstance(session.get(name), list) and len(session[name]) == 32
+                    and all(type(byte) is int and 0 <= byte <= 255 for byte in session[name])
+                    for name in ("session_id", "attempt_id")),
+            "native beacon request names no exact network, session and attempt")
+    return (Path("/data/taira-kusd/var/lib/taira/.public-reset-control-v1/beacon")
+            / session["network_id"][5:69].lower(), bytes(session["attempt_id"]).hex())
+
+
 def beacon_completed_rows(runtime, assembly, before):
     """Bind final process paths to completed native authorization and activation.
 
@@ -3066,6 +3086,9 @@ def beacon_completed_rows(runtime, assembly, before):
     require(len(prior) == 4, "pre-start beacon identities repeat")
     rows = {}
     bundle_sha = None
+    root, _ = native_beacon_ceremony(plan["request"])
+    # The native activation record spells in upper-case hex what the request holds as 32 numbers.
+    session_id = bytes(plan["request"]["dkg_session"]["session_id"]).hex().upper()
     for validator, client, unit in zip(validators, clients, units):
         role = validator["slug"]
         require(client["slug"] == unit["validator"] == role and client["peer_id"] in prior,
@@ -3073,8 +3096,7 @@ def beacon_completed_rows(runtime, assembly, before):
         row = copy.deepcopy(prior[client["peer_id"]])
         require(row["systemd_unit"] == validator["systemd_unit"],
                 "pre-start unit differs from completed validator")
-        marker_path = (Path("/var/lib/taira/.public-reset-control-v1/beacon")
-                       / inventory["authorization_nonce"] / (role + ".active.json"))
+        marker_path = root / (role + ".active.json")
         marker = decode(public_record(marker_path, owner=0, private=True, limit=65536))
         require(isinstance(marker, dict) and set(marker) == {
                     "schema", "authorization_sha256", "bundle_sha256", "validator",
@@ -3082,7 +3104,7 @@ def beacon_completed_rows(runtime, assembly, before):
                 and marker["schema"] == "iroha.taira.public-reset.beacon-provider-active.v1"
                 and marker["authorization_sha256"] == frontier["authorization_sha256"]
                 and marker["validator"] == role
-                and marker["session_id"] == plan["request"]["dkg_session"]["session_id"]
+                and marker["session_id"] == session_id
                 and marker["unit_sha256"] == unit["sha256"]
                 and all(isinstance(marker[name], str)
                         and re.fullmatch("[0-9a-f]{64}", marker[name])
@@ -3102,9 +3124,9 @@ def beacon_completed_rows(runtime, assembly, before):
         binding = row["binding"]
         require(binding["argv"].count("--config") == 1
                 and binding["argv"][binding["argv"].index("--config") + 1]
-                    == f"/srv/taira/{role}/current/config/config.toml",
+                    == f"/data/taira-kusd/srv/taira/{role}/current/config/config.toml",
                 "pre-start config argument differs from exact initial renderer")
-        binding["argv"][binding["argv"].index("--config") + 1] = f"/srv/taira/{role}/current/config/beacon.toml"
+        binding["argv"][binding["argv"].index("--config") + 1] = f"/data/taira-kusd/srv/taira/{role}/current/config/beacon.toml"
         binding["config_path"] = final_config
         binding["config_sha256"] = marker["config_sha256"]
         binding["config_files"] = [{"path": final_config, "sha256": marker["config_sha256"]}]
@@ -3259,7 +3281,7 @@ BOOT_EXPECTED_MAC = None
 BOOT_COMMIT = None
 BOOT_BINARY_MANIFEST = None
 BOOT_ASSEMBLY = None
-BOOT_UNITS = tuple((f"iroha3d-taira-validator-{i}.service" for i in range(1, 5))) + (
+BOOT_UNITS = tuple((f"taira-kusd-validator-{i}.service" for i in range(1, 5))) + (
     "nginx.service",
 )
 BOOT_PROPERTIES = (
@@ -3510,10 +3532,10 @@ def _boot_process_start_ticks(pid):
 def _boot_selector(row):
     unit = row["systemd_unit"]
     _boot_need(unit in BOOT_UNITS[:4], "unexpected selector unit")
-    role = unit.removeprefix("iroha3d-").removesuffix(".service")
+    role = unit.replace("taira-kusd-validator-", "taira-validator-", 1).removesuffix(".service")
     expected = {
-        "path": f"/srv/taira/{role}/current",
-        "target": f"/srv/taira/{role}/releases/{BOOT_COMMIT}",
+        "path": f"/data/taira-kusd/srv/taira/{role}/current",
+        "target": f"/data/taira-kusd/srv/taira/{role}/releases/{BOOT_COMMIT}",
     }
     _boot_need(
         row["binding"]["launch_selector"] == expected,
@@ -3816,6 +3838,7 @@ def prepare_beacon_arguments(cli, assembly, plan, static_args, arguments, draft,
     validators = draft["validators"]
     require(len(validators) == 4 and len(arguments["--validator-unit"]) == 4,
             "beacon preparation requires four exact validator units")
+    root, ceremony = native_beacon_ceremony(value["request"])
     seen = set()
     # Admit all public descriptors before executing even the authenticated renderer.
     for index, (validator, row) in enumerate(zip(validators, value["final_units"]), 1):
@@ -3826,11 +3849,10 @@ def prepare_beacon_arguments(cli, assembly, plan, static_args, arguments, draft,
                 and row["signer_index"] not in seen and row["config_file"] == "beacon.toml",
                 "native beacon unit descriptors omit, repeat or reorder a validator seat")
         seat = row["signer_index"]
-        expected = (Path("/var/lib/taira/.public-reset-control-v1/beacon")
-                    / draft["authorization_nonce"] / "ceremony" / f"seat-{seat}"
+        expected = (root / "ceremony" / f"attempt-{ceremony}-seat-{seat}"
                     / "iroha-global-beacon-partial-signer-v1.norito")
         require(row["credential_path"] == str(expected),
-                "native beacon credential path differs from its nonce and signer seat")
+                "native beacon credential path differs from its network, attempt and signer seat")
         seen.add(seat)
     renderer = _continuity_load_public_module(
         Path(plan["unit_renderer"]["path"]), plan["unit_renderer"]["sha256"])
@@ -3846,7 +3868,7 @@ def prepare_beacon_arguments(cli, assembly, plan, static_args, arguments, draft,
             row["credential_path"], config_file=row["config_file"])
         require(isinstance(rendered, str), "authenticated renderer omitted exact unit text")
         path = units / validator["systemd_unit"]
-        require(path.parent == units and path.name == f"iroha3d-{validator['slug']}.service",
+        require(path.parent == units and path.name == (validator['slug'].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"),
                 "signed validator unit filename differs")
         write_public_bytes(path, rendered.encode(), mode=0o644)
         paths.append(str(path))
@@ -4106,8 +4128,8 @@ def configure_protocols(
             Path(path).name: Path(path) for path in arguments["--validator-unit"]
         },
         "RETIRE_RUNTIME": runtime,
-        "RETIRE_CONTROL": Path("/var/lib/taira/.public-reset-control-v1"),
-        "RETIRE_DISPATCHER": Path("/usr/local/libexec/iroha-taira-public-reset-v1"),
+        "RETIRE_CONTROL": Path("/data/taira-kusd/var/lib/taira/.public-reset-control-v1"),
+        "RETIRE_DISPATCHER": Path("/usr/local/libexec/iroha-taira-kusd-public-reset-v1"),
         "RETIRE_WORK": attempt / "retirement",
         "RETIRE_COMMIT": commit,
         "RETIRE_CLI_SHA": cli_sha,

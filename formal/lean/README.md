@@ -5834,27 +5834,23 @@ The projection omits events, permission epochs, cache invalidations and the per-
 counters of account admission. The lifecycle cases explicitly identify the indexes they observe.
 
 The account metadata vectors use a root with application polls inactive. In
-`MetadataPoll`, an active root routes `app_poll_register_v1` to self-enrollment and
-rejects it if the anonymous ballot service is missing or the poll owner cannot be resolved.
-Both ML-DSA owners require a single, directly signed self-write and a ready epoch on the
-same network. The `strict_schedule` theorem separates their admission rules. The standard
-owner checks the validated committee's signing algorithm and requires the PQ beacon under
-NPoS. The threshold owner requires NPoS, a bootstrap or installed threshold beacon and a
-nonempty committee in which every seat uses ML-DSA. The `mark_used_once` theorem proves
-that a successful strict registration consumes the transaction-local authorization.
-A refusal returns no successor state.
+`MetadataPoll`, an active root routes `app_poll_register_v1` to self-enrollment.
+The `authority` theorem requires a direct self-write. Both ML-DSA owners also
+require a direct ML-DSA signature and a ready epoch on the same network. The
+standard owner checks the validated committee's signing algorithm and requires
+the PQ beacon under NPoS. The founding owner requires NPoS and a nonempty
+committee in which every seat uses ML-DSA. It accepts bootstrap, installed
+and PQ beacons.
 
-The `registration_window` theorem covers the threshold lookup on every enrollment.
-Threshold polls must open after the block timestamp and within 30 days of it. They must
-close after opening and within 90 days of it. The witnesses check both inclusive limits,
-one millisecond beyond each and a closing time at the maximum timestamp.
-All owners check the stored board's opening time, capacity and seat uniqueness. Only the
-selected poll changes in persistent storage. Runtime selection, the executor's authorization
-for this exact instruction, the ready epoch's fields, typed decoding, digests and encoding
-are inputs.
-The `one_seat` theorem rules out repeat enrollment for the same session. The witnesses
-in `Witness/RegistryAccountSet.lean` exercise all three owners' admission rules, including
-refusals for an unresolved owner, a missing executor mark or an ineligible schedule.
+The `registration_window` theorem covers all three owners. A poll must open
+after the block timestamp and within 30 days of it. It must close after opening
+and within 90 days of it. The witnesses in `Witness/RegistryAccountSet.lean`
+check both inclusive limits, one millisecond beyond each, and the last closing
+time that leaves seven days of retention before the maximum timestamp.
+The `enroll_seat` theorem checks capacity and seat uniqueness. The `enroll_once`
+theorem rules out reusing the transaction's authorization. Runtime selection,
+executor authorization, the ready epoch's fields, typed decoding, digests and
+encoding are inputs.
 
 The Lean witnesses and focused Rust tests also exercise two cases outside these vector worlds.
 

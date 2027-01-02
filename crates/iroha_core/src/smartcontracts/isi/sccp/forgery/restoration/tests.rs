@@ -3,7 +3,10 @@ use super::*;
 use crate::{
     query::store::LiveQueryStore,
     smartcontracts::isi::sccp::{
-        forgery::tests::{active_member_chain_with_penalty_delay, future},
+        forgery::tests::{
+            active_member_chain_with_penalty_delay, future, future_of_seats, keys,
+            ml_dsa_member_chain, ml_dsa_voters,
+        },
         test_support::{publish_fixture_evidence, remove_fixture_evidence},
     },
     sumeragi::{
@@ -142,6 +145,68 @@ fn signed_submit_pending_and_applied_roundtrip_through_actual_state_restore() {
         EvidencePenaltyStatus::Pending
     );
     assert_eq!(restored.world.sccp_forgery_offences.view().len(), 3);
+}
+
+/// The offenders are the owners of the seats, the recorded peers are the BLS keys that signed.
+/// Both come from the generation, so a restart needs no registration to check them.
+#[test]
+fn forgery_under_the_keys_of_ml_dsa_seats_is_recorded_penalized_and_restored() {
+    let (mut chain, ordinary) = ml_dsa_member_chain(2);
+    let evidence = future_of_seats(&chain, &keys());
+    let tip = chain.state().view().native_execution_tip().unwrap();
+    let signed = chain.sign(
+        &ordinary,
+        [InstructionBox::from(evidence)],
+        tip.creation_time_ms() + 1,
+    );
+    assert_eq!(chain.commit(vec![signed]), [true]);
+    let id = *chain
+        .state()
+        .view()
+        .world()
+        .consensus_evidence()
+        .iter()
+        .next()
+        .unwrap()
+        .0;
+    let original = claim(chain.state(), id);
+    let RecordedEvidenceV1::SccpForgery(material) = &original.evidence else {
+        panic!("SCCP record")
+    };
+    let owners = ml_dsa_voters();
+    let owners = owners[..3]
+        .iter()
+        .map(|voter| iroha_data_model::account::AccountId::new(voter.public_key().clone()));
+    assert!(
+        material
+            .offenders
+            .iter()
+            .map(|offender| offender.validator.clone())
+            .eq(owners)
+    );
+    let peers = keys();
+    assert!(
+        original
+            .attribution
+            .offenders
+            .iter()
+            .map(|offender| offender.peer_id.public_key())
+            .eq(peers[..3].iter().map(iroha_crypto::KeyPair::public_key))
+    );
+    validate_persisted_records(chain.state()).unwrap();
+    let restored = replay_restore(&chain, ml_dsa_member_chain(2).0);
+    assert_eq!(claim(restored.state(), id), original);
+    drop(restored);
+
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    assert!(matches!(
+        claim(chain.state(), id).penalty_status,
+        EvidencePenaltyStatus::Applied { .. }
+    ));
+    validate_persisted_records(chain.state()).unwrap();
+    let restored = replay_restore(&chain, ml_dsa_member_chain(2).0);
+    assert_eq!(claim(restored.state(), id), claim(chain.state(), id));
 }
 
 #[test]

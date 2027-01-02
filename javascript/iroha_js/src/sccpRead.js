@@ -17,7 +17,8 @@ const EXTERNAL_NETWORKS = Object.freeze({
   "ton-mainnet": "ton_mainnet",
   "ton-testnet": "ton_testnet",
   "ton-testnet-kusd": "ton_testnet_kusd",
-  "solana-mainnet": "solana_mainnet",
+  "solana-testnet": "solana_testnet",
+  "ethereum-sepolia": "ethereum_sepolia",
 });
 const ROUTE_IDS = Object.freeze({
   ethereum_mainnet: "taira_eth_xor",
@@ -25,12 +26,17 @@ const ROUTE_IDS = Object.freeze({
   ton_mainnet: "taira_ton_xor",
   ton_testnet: "taira_ton_testnet_xor",
   ton_testnet_kusd: "taira_ton_testnet_kusd",
-  solana_mainnet: "taira_sol_xor",
+  solana_testnet: "taira_solana_testnet_xor",
+  ethereum_sepolia: "taira_eth_sepolia_xor",
 });
 // Networks with a light client of their own; ton_testnet verifies ton_testnet_kusd.
 const SOURCE_CHAINS = Object.freeze([
-  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_mainnet",
+  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_testnet", "ethereum_sepolia",
 ]);
+const DEPLOYMENT_FAMILIES = Object.freeze({
+  ethereum_mainnet: "evm", bsc_mainnet: "evm", ton_mainnet: "ton", ton_testnet: "ton",
+  ton_testnet_kusd: "ton", solana_testnet: "solana", ethereum_sepolia: "evm",
+});
 
 function fail(context, expected) {
   throw new TypeError(`${context} must be ${expected}`);
@@ -79,6 +85,10 @@ const u128 = uint(128);
 function u128Text(value, context) {
   if (typeof value !== "string" || !/^(?:0|[1-9][0-9]{0,38})$/.test(value) ||
     BigInt(value) > (1n << 128n) - 1n) fail(context, "canonical u128 decimal text");
+}
+function transferLimit(value, context) {
+  u128Text(value, context);
+  if (value === "0") fail(context, "a positive limit");
 }
 function quantity(value, context) {
   // Native Quantity shares the signed 512-bit mantissa and scale <= 28 domain.
@@ -200,6 +210,9 @@ const capabilities = fields({
   chain_id: text,
   profiles: array(fields({ network: sourceChain, supported_until_ms: nullable(u64) }), SOURCE_CHAINS.length),
   profiles_policy_hash: hash,
+  // One row per route; null means the Parliament removed the limit.
+  outbound_transfer_limits: array(fields({ network, max_amount: nullable(transferLimit) }),
+    Object.keys(EXTERNAL_NETWORKS).length),
   limits: fields({ recent_messages: u32, outbound_page: u32, controls_page: u32, rotations_page: u32 }),
   path_templates: array(text, 128),
 });
@@ -207,10 +220,8 @@ const tonCode = fields({ hash, depth: u16 });
 const deployment = tagged("family", "deployment", {
   evm: fields({ address: hex(20), runtime_code_hash: hash }),
   ton: fields({ master_account: hash, minter_code: tonCode, wallet_code: tonCode, bucket_code: tonCode }),
-  solana: fields({ program: hash, route: hash, program_hash: hash }),
+  solana: fields({ program: hash, program_hash: hash, bridge: hash }),
 });
-const deploymentFamily = (name) =>
-  name.startsWith("ton_") ? "ton" : name === "solana_mainnet" ? "solana" : "evm";
 const revision = fields({
   revision: u32, deployment, destination_word: hash,
   initial_committee: fields({ generation: u64, committee_root: hash, start_height: u64, until_ms: u64 }),
@@ -247,6 +258,7 @@ export function normalizeSccpCapabilitiesV1(value) {
   capabilities(value, context);
   uniqueNetworks(value.profiles, `${context}.profiles`);
   uniqueNetworks(value.light_client_profiles, `${context}.light_client_profiles`);
+  uniqueNetworks(value.outbound_transfer_limits, `${context}.outbound_transfer_limits`);
   return value;
 }
 
@@ -258,8 +270,7 @@ export function normalizeSccpRegistryV1(value) {
   for (const entry of value) {
     if (entry.route_id !== ROUTE_IDS[entry.network.network]) fail(`${context}.route_id`, "the current network route id");
     for (const item of Object.values(entry.revisions)) {
-      const family = deploymentFamily(entry.network.network);
-      if (item.deployment.family !== family) fail(`${context}.deployment.family`, "the network's deployment family");
+      if (item.deployment.family !== DEPLOYMENT_FAMILIES[entry.network.network]) fail(`${context}.deployment.family`, "the network's deployment family");
     }
   }
   return value;

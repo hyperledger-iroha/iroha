@@ -66,6 +66,32 @@ fun BucketStorage.requireActiveFromMinter(self, sender: address) {
     assert (self.activated) throw SccpErrors.BucketNotActive;
 }
 
+/// Answers the minter with the value left above the floor of the receipts the
+/// bucket now holds.
+@noinline
+fun replyFromBucket(
+    minter: address,
+    receipts: int,
+    incomingValue: coins,
+    operationId: uint64,
+    stage: uint8,
+    attempt: uint64,
+    result: uint2,
+    queryId: uint64,
+    response: address,
+) {
+    sccpReserveFloor(sccpBucketFloor(receipts), incomingValue);
+    sccpSendRecoveryAck(
+        minter,
+        operationId,
+        stage,
+        attempt,
+        result,
+        queryId,
+        response,
+    );
+}
+
 fun onInternalMessage(in: InMessage) {
     assert (in.body.remainingBitsCount() >= 32) throw SccpErrors.InvalidMessage;
     val opcode = in.body.preloadUint(32);
@@ -136,9 +162,10 @@ fun onInternalMessage(in: InMessage) {
                 storage.recovery = receipts.toCell();
                 storage.save();
             }
-            sccpReserveFloor(sccpBucketFloor(receipts.count), in.valueCoins);
-            sccpSendRecoveryAck(
+            replyFromBucket(
                 storage.minterAddress,
+                receipts.count,
+                in.valueCoins,
                 msg.operationId,
                 msg.stage,
                 msg.attempt,
@@ -149,9 +176,10 @@ fun onInternalMessage(in: InMessage) {
         }
         SccpRecoveryConfirm => {
             val result = receipts.confirm(msg.operationId, msg.stage, msg.attempt);
-            sccpReserveFloor(sccpBucketFloor(receipts.count), in.valueCoins);
-            sccpSendRecoveryAck(
+            replyFromBucket(
                 storage.minterAddress,
+                receipts.count,
+                in.valueCoins,
                 msg.operationId,
                 msg.stage,
                 msg.attempt,
@@ -164,9 +192,10 @@ fun onInternalMessage(in: InMessage) {
             receipts.drop(msg.operationId, msg.stage, msg.attempt);
             storage.recovery = receipts.toCell();
             storage.save();
-            sccpReserveFloor(sccpBucketFloor(receipts.count), in.valueCoins);
-            sccpSendRecoveryAck(
+            replyFromBucket(
                 storage.minterAddress,
+                receipts.count,
+                in.valueCoins,
                 msg.operationId,
                 msg.stage,
                 msg.attempt,

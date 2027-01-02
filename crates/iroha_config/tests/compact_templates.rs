@@ -403,6 +403,10 @@ fn peer_reference_template_matches_runtime_defaults() {
             &minimal.sumeragi.installation_log,
             &mut explicit.sumeragi.installation_log,
         ),
+        (
+            &minimal.sumeragi.sccp_outbound_dir,
+            &mut explicit.sumeragi.sccp_outbound_dir,
+        ),
     ] {
         assert_eq!(default.as_path(), configured.as_path());
         configured.clone_from(default);

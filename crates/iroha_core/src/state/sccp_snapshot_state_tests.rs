@@ -892,25 +892,11 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
     validate(&mut world).expect("no outstanding installation");
 }
 
-#[test]
-fn waiting_claims_and_refunds_merge_in_key_order() {
-    let ids = |seeds: &[u8]| seeds.iter().map(|seed| [*seed; 32]).collect::<Vec<_>>();
-    for (claims, refunds) in [
-        (&[1, 4, 5][..], &[2, 3][..]),
-        (&[][..], &[1, 2, 3, 4, 5][..]),
-        (&[1, 2, 3, 4, 5][..], &[][..]),
-    ] {
-        let both = merged(ids(claims).into_iter(), ids(refunds).into_iter());
-        assert_eq!(both.collect::<Vec<_>>(), ids(&[1, 2, 3, 4, 5]));
-    }
-}
-
 fn replay_releases(world: &mut WorldData, lc: u64) -> Result<(), SccpRestoreError> {
     let budget = world.sccp_committee_generations.allocation_budget().clone();
     transfers::check_burn_changes(&mut world.sccp_inbound_messages)?;
     validate_release_history(
         &mut world.sccp_inbound_messages,
-        &mut world.sccp_outbound_messages,
         &mut world.sccp_risk,
         &mut world.sccp_reconciliations,
         &mut world.sccp_routes,
@@ -2966,7 +2952,7 @@ fn pause_snapshot_admits_complete_current_and_undo_graph_once_and_holds_final_re
     // Cell values remain charged until the original EBR generation is reclaimed.
     // Advancing that real collector is distinct from dropping shared payload readers.
     fn collect_until(budget: &AllocationBudget, expected: usize) {
-        let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while budget.reserved_bytes() != expected {
             assert!(
                 std::time::Instant::now() < deadline,

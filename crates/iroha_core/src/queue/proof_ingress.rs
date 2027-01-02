@@ -26,7 +26,10 @@ use iroha_sccp::light_client::SccpVerifierWorkV1;
 
 use super::{Error, Queue, SubmissionOrigin, SubmissionSource, state_view_height_for_routing};
 use crate::{
-    smartcontracts::isi::sccp::{admission::SccpAdmissionRejectV1, fees, hold, verifier_budget},
+    smartcontracts::isi::sccp::{
+        admission::{SccpAdmissionRejectV1, SccpAdmissionView as _},
+        fees, hold, verifier_budget,
+    },
     state::State,
     tx::AcceptedTransaction,
 };
@@ -208,8 +211,10 @@ impl Queue {
         transaction: &AcceptedTransaction<'_>,
         state: &State,
     ) -> Result<(), Error> {
-        let mut works = verifier_budget::signed_work(transaction.entrypoint()).peekable();
-        let (Some(signed), Some(_)) = (transaction.external(), works.peek()) else {
+        let Some(signed) = transaction
+            .external()
+            .filter(|_| verifier_budget::verifies(transaction.entrypoint()))
+        else {
             return Ok(());
         };
         let view = state.view();
@@ -227,7 +232,9 @@ impl Queue {
             ..ProofCharge::new(source.0)
         };
         let now = Instant::now();
-        works
+        let limits = view.sccp_verifier_limits();
+        let budget = view.sccp_execution_budget();
+        verifier_budget::signed_work(transaction.entrypoint(), limits, &budget)
             .try_for_each(|work| self.charge_sccp_proof(&mut charge, &work, now))
             .map_err(|_| Error::Full)
     }

@@ -491,19 +491,25 @@ python3.12 -ISB scripts/sumeragi_pq_relay.py \
 Use a lowercase HTTPS origin without a path or trailing slash. The follower
 verifies TLS using the system trust store. Plain HTTP is limited to an
 explicit port on 127.0.0.1. No remote response selects another URL or
-height. By default the follower scans local decisions from height 2,
-then requests only the first missing height. This includes observer epochs
-when the local validator does not vote. It atomically replaces a changed
-candidate while awaiting the local decision, so a bad first reply does
-not reserve a slot. Local filesystem errors stop the process. Unavailable
+height. At startup and restart the follower scans consecutive heights
+from 2 (or the configured first execution vote). The local replay quorum
+advances the cursor even on a seat that omits decision exports. A local
+decision alone also advances it. Only the first missing height is requested,
+including during observer epochs when the local validator does not vote.
+The follower atomically replaces a changed candidate while awaiting local
+progress, so a bad first reply does not reserve a slot. Local filesystem
+errors stop the process. Unavailable
 votes retry independently per peer. Monitor these retries, free space,
 process health and the gap between committed and archived heights.
 
-The local decision file is a polling cursor only. Core still authenticates
+These local markers only control polling. Core still authenticates
 the execution and the original signed quorum. A transport failure cannot
-authorize payment. Retain the entire verified archive, including votes
-and original quorums, for cold replay. This relay supplies new votes and
-does not restore missing history or provision key transitions. Exercise
+authorize payment. The follower checks file metadata only. If a damaged
+quorum blocks replay, restore authenticated archive evidence from backup
+and confirm Core replays the affected height before resuming publication.
+Retain votes and original quorums on every seat and a complete decision
+history with an independent backup for cold replay. This relay supplies new
+votes and does not restore missing history or provision key transitions. Exercise
 the local transport checks with OpenSSL on PATH for the disposable TLS fixture. Run
 `python3.12 -ISB pytests/scripts/test_sumeragi_pq_relay.py -v`.
 
@@ -593,6 +599,29 @@ an authenticated vote. Reads use retained directory handles and refuse
 indirect, changing and oversized files. The validator never consumes a
 peer's decision file. Capacity planning must account for retention of every
 height and the full public block in each decision.
+
+## Replica decision exports
+
+Ordinary fresh enrollment accepts `--omit-decision-export`. Select it only on
+replicas that have access to another complete, continuously maintained
+decision export. At least one seat must keep the default full output.
+Retain a recovery copy on independent storage. A sole unavailable source
+interrupts cold proof publication. Existing enrollment and migration
+commands keep their original behavior.
+
+The local option takes effect from enrollment, including on restart. It
+only suppresses creation of missing `decision-*.norito` files. The archive
+still verifies each candidate, checks any existing file, writes the local
+vote and replay quorum, retains the authenticated beacon frames, and syncs
+before advancing. This option deletes nothing. Keep the signing record,
+Kura, native history, public genesis proof, quorums, votes and beacon files
+on each replica. Keep `--retain-public-stock` for Stock witnesses. The
+public enrollment, execution pins and signature formats do not change.
+
+A cold Stock reader needs every successor from height two. Its witness may
+have signed locally even when another seat assembled its quorum without
+that vote. Use [separate decision and vote sources](stock_replay.md#separate-decision-and-vote-sources)
+when running a witness against a replica.
 
 ## Delivery and recovery
 

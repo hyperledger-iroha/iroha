@@ -23,10 +23,7 @@
 //!   monotonic with payload sizes and relative complexity.
 use crate::zk::VerificationRefusal;
 use crate::zk::verification_attempt::{codec_attempt, completed_result};
-use iroha_config::parameters::{
-    actual::ConfidentialGas as ActualConfidentialGas,
-    defaults::nexus::staking::MAX_VALIDATORS as DEFAULT_LANE_VALIDATORS,
-};
+use iroha_config::parameters::actual::ConfidentialGas as ActualConfidentialGas;
 use iroha_data_model::{
     account::AccountController, isi as dm_isi, isi::InstructionBox, proof::ProofAttachment,
     zk::OpenVerifyEnvelope,
@@ -97,9 +94,12 @@ const BASE_KAIGI_LEAVE_ZK: u64 = 1_520;
 const BASE_KAIGI_USAGE_ZK: u64 = 1_180;
 /// Reading one retained validator registration or stake position.
 const PER_STAKING_ROW: u64 = 8;
+/// Validators of a lane that every staking charge covers. A charge is part of each block that
+/// paid it, so this number is written here and does not follow a default of the configuration.
+const STAKING_LANE_VALIDATORS: u64 = 32;
 /// Every staking operation settles due activations, released exits and closed registrations
-/// first: three passes over a lane's registrations at the default validator capacity.
-const STAKING_LIFECYCLE_ESCROW: u64 = 3 * PER_STAKING_ROW * DEFAULT_LANE_VALIDATORS.get() as u64;
+/// first: three passes over a lane's registrations at the covered validator capacity.
+const STAKING_LIFECYCLE_ESCROW: u64 = 3 * PER_STAKING_ROW * STAKING_LANE_VALIDATORS;
 /// One pass over a validator's positions at the default share capacity of an authored genesis.
 const STAKING_POSITIONS_ESCROW: u64 = 256 * PER_STAKING_ROW;
 /// Checking one BLS12-381 peer signature or proof of possession: two pairings and a hash to
@@ -588,6 +588,17 @@ fn staking_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
     }
     None
 }
+/// Verification base of one native privacy proof. A failed proof reserves nothing of the block
+/// budget for privacy actions, so its gas alone limits how many of them one block can make every
+/// validator check. One Orchard or Ironwood check takes 25 ms of an Apple M3 core, valid or not,
+/// and always covers two actions. 33 of them fit into a block of 50 000 000 gas. A higher base
+/// would not leave room for the largest proof in the shipped block of 1 680 000 gas.
+const PRIVACY_PROOF_VERIFY: u64 = 1_500_000;
+/// Privacy proof bytes per gas unit (decoding and hashing).
+const PRIVACY_PROOF_BYTES_PER_GAS: u64 = 64;
+fn privacy_proof_gas(proof_bytes: usize) -> u64 {
+    PRIVACY_PROOF_VERIFY.saturating_add(sccp_byte_gas(proof_bytes, 1, PRIVACY_PROOF_BYTES_PER_GAS))
+}
 /// Gas of the SCCP v1 instructions (`specs/sccp.md` §4), proportional to their proof work and
 /// payload bytes, or `None` for any other instruction.
 fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
@@ -741,6 +752,12 @@ fn meter_instruction_without_proof_attachment(
     }
     if any.is::<dm_isi::game::RegisterExecutionProofProfileV1>() {
         return 32_000;
+    }
+    if let Some(submission) = any.downcast_ref::<dm_isi::privacy::SubmitPrivacyIronwoodProofV1>() {
+        return privacy_proof_gas(submission.envelope.proof.as_bytes().len());
+    }
+    if let Some(submission) = any.downcast_ref::<dm_isi::privacy::SubmitPrivacyProofV1>() {
+        return privacy_proof_gas(submission.envelope.proof.bytes().as_bytes().len());
     }
     if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitGameCheckpointV1>() {
         return 40_000_u64.saturating_add((checkpoint.encode().len() as u64).saturating_mul(5));
@@ -1851,6 +1868,20 @@ mod tests {
             },
         ));
         let settled = BASE_CUSTOM + STAKING_LIFECYCLE_ESCROW;
+        // The table of `specs/nexus_public_lanes.md` §2.8, in its order and in numbers.
+        assert_eq!(
+            [
+                BASE_CUSTOM + BASE_TRANSFER,
+                settled,
+                settled + BASE_TRANSFER,
+                settled + BASE_TRANSFER + STAKING_POSITIONS_ESCROW,
+                settled + STAKING_PEER_SIGNATURE,
+                settled + BASE_TRANSFER + 2 * STAKING_PEER_SIGNATURE,
+            ],
+            [308, 896, 1_076, 3_124, 32_896, 65_076]
+        );
+        let default_capacity = iroha_config::parameters::defaults::nexus::staking::MAX_VALIDATORS;
+        assert!(u64::from(default_capacity.get()) <= STAKING_LANE_VALIDATORS);
         let cases: Vec<(InstructionBox, u64)> = vec![
             (
                 ActivatePublicLaneValidator {
@@ -3147,6 +3178,23 @@ mod tests {
             0
         );
     }
+    /// A failed proof reserves nothing else, so the gas of a block has to limit how many of them
+    /// every validator checks in vain.
+    #[test]
+    fn private_payment_gas_limits_the_proofs_of_a_block() {
+        let (orchard, ironwood, _) =
+            crate::runtime::catalog::tests::privacy_resolution_instructions();
+        for submission in [orchard, ironwood] {
+            let gas = meter_instruction(&submission, &DEFAULT_ZK_GAS).expect("classified");
+            assert!(gas >= PRIVACY_PROOF_VERIFY);
+            // The block gas limits of public Taira and of the shipped configuration.
+            assert!(50_000_000 / gas <= 33, "{gas}");
+            assert!(gas <= 1_680_000, "{gas}");
+        }
+        let largest = iroha_data_model::privacy::TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1;
+        assert!(privacy_proof_gas(largest as usize) <= 1_680_000);
+    }
+
     #[test]
     fn sccp_gas_grows_with_native_proof_work_and_fits_the_block() {
         use crate::smartcontracts::isi::sccp::test_support::SampleInstructions as I;

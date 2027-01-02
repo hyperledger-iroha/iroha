@@ -98,7 +98,7 @@ fun deployUninitialized(storage: MinterStorage): SccpTairaXorMinter {
         deployer.address,
         createMessage({
             bounce: BounceMode.NoBounce,
-            value: sccpMinterFloor() + grams("5"),
+            value: sccpMinterFloor(0) + grams("5"),
             dest: { workchain: BASECHAIN, stateInit: minter.stateInit! },
             body: TopUpTons { queryId: 0 },
         }),

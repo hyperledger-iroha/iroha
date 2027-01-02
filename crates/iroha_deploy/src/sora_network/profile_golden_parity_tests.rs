@@ -346,9 +346,13 @@ fn sora_nexus_v1_genesis_recipe_matches_kagami_taira_genesis() {
     let mut expected_staking = recipe.public_lane_staking.clone();
     expected_staking.stake_escrow_account_id = generated_gas.clone();
     expected_staking.slash_sink_account_id = generated_gas;
+    // Public Taira states the terms of SCCP and the bond of its own validators itself.
+    expected_staking.unbonding_delay_ms = crate::genesis::sccp::UNBONDING_DELAY_MS;
+    expected_staking.max_slash_bps = crate::genesis::sccp::MAX_SLASH_BPS;
+    expected_staking.min_validator_stake = TAIRA_MIN_SELF_BOND.into();
     assert_eq!(
         signed_staking, expected_staking,
-        "all original staking terms match the authored recipe"
+        "all other staking terms match the authored recipe"
     );
     assert_eq!(
         kagami.manifest.consensus_mode(),
@@ -373,10 +377,8 @@ fn sora_nexus_v1_genesis_recipe_matches_kagami_taira_genesis() {
         "epoch_length_blocks"
     );
     assert_eq!(npos.max_validators(), geometry.npos_max_validators);
-    assert_eq!(
-        npos.min_self_bond(),
-        &Quantity::from(recipe.npos_min_self_bond)
-    );
+    assert_eq!(npos.min_self_bond(), &Quantity::from(TAIRA_MIN_SELF_BOND));
+    assert!(Quantity::from(recipe.npos_min_self_bond) < Quantity::from(TAIRA_MIN_SELF_BOND));
     assert_eq!(
         parameters.block().max_transactions().get(),
         recipe.block_max_transactions

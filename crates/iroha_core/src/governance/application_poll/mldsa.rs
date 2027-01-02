@@ -34,12 +34,17 @@ pub(crate) fn direct_enrollment(
             if matches!(items.as_ref(), [sole] if sole == instruction))
 }
 
-fn eligible_threshold_epoch(epoch: &ValidatorEpochContextV1, network: &NetworkId) -> bool {
+pub(crate) fn eligible_strict_poll_epoch(
+    epoch: &ValidatorEpochContextV1,
+    network: &NetworkId,
+) -> bool {
     &epoch.network_id == network
         && epoch.mode == ConsensusMode::Npos
         && matches!(
             epoch.authorization.beacon,
-            BeaconEpochBindingV1::Bootstrap | BeaconEpochBindingV1::Installed(_)
+            BeaconEpochBindingV1::Bootstrap
+                | BeaconEpochBindingV1::Installed(_)
+                | BeaconEpochBindingV1::PqV1
         )
         && !epoch.committee.is_empty()
         && epoch
@@ -67,7 +72,7 @@ pub(super) fn eligible_schedule(tx: &StateTransaction<'_, '_>) -> bool {
             match crate::runtime::catalog::single_rebind::threshold_poll_owner(
                 tx.world.runtime_selection(),
             ) {
-                Ok(true) => eligible_threshold_epoch(&slot.epoch, &tx.network_id),
+                Ok(true) => eligible_strict_poll_epoch(&slot.epoch, &tx.network_id),
                 Ok(false) => eligible_epoch(&slot.epoch, &tx.network_id),
                 Err(_) => false,
             }
@@ -86,29 +91,30 @@ mod tests {
     use iroha_primitives::json::Json;
 
     #[test]
-    fn threshold_polls_bind_the_network_beacon_and_every_native_seat() {
+    fn strict_polls_bind_the_network_and_every_native_seat_for_both_beacons() {
         let fixture = NativeFinalityFixture::start_mldsa_npos("audit");
         let network = fixture.network_id();
         let (mut epoch, _) = authenticated_genesis(fixture.genesis())
             .unwrap()
             .into_parts();
-        assert!(eligible_threshold_epoch(&epoch, &network));
+        assert!(eligible_strict_poll_epoch(&epoch, &network));
         let foreign = NativeFinalityFixture::start("audit");
         let (other, _) = authenticated_genesis(foreign.genesis())
             .unwrap()
             .into_parts();
-        assert!(!eligible_threshold_epoch(&epoch, &foreign.network_id()));
-        assert!(!eligible_threshold_epoch(&other, &foreign.network_id()));
+        assert!(!eligible_strict_poll_epoch(&epoch, &foreign.network_id()));
+        assert!(!eligible_strict_poll_epoch(&other, &foreign.network_id()));
         epoch.mode = ConsensusMode::Permissioned;
-        assert!(!eligible_threshold_epoch(&epoch, &network));
+        assert!(!eligible_strict_poll_epoch(&epoch, &network));
         epoch.mode = ConsensusMode::Npos;
         epoch.authorization.beacon = BeaconEpochBindingV1::PqV1;
-        assert!(!eligible_threshold_epoch(&epoch, &network));
+        assert!(eligible_strict_poll_epoch(&epoch, &network));
+        assert!(!eligible_strict_poll_epoch(&epoch, &foreign.network_id()));
         epoch.authorization.beacon = BeaconEpochBindingV1::Bootstrap;
         epoch.committee[1] = other.committee[1].clone();
-        assert!(!eligible_threshold_epoch(&epoch, &network));
+        assert!(!eligible_strict_poll_epoch(&epoch, &network));
         epoch.committee.clear();
-        assert!(!eligible_threshold_epoch(&epoch, &network));
+        assert!(!eligible_strict_poll_epoch(&epoch, &network));
     }
 
     #[test]
@@ -171,6 +177,9 @@ mod tests {
                 SumeragiRootScope::Global,
             ))
             .unwrap();
+        global
+            .set_parameter_for_testing(super::super::test_stamp(22))
+            .unwrap();
         global.commit();
         let state = State::new_with_chain_and_network_id_for_testing(
             world,
@@ -189,6 +198,7 @@ mod tests {
         payload[72..80].copy_from_slice(&300u64.to_be_bytes());
         let value = hex::encode(payload);
         assert!(!eligible_schedule(&tx));
+        tx.direct_application_enrollment = true;
         tx.direct_mldsa_poll_enrollment = true;
         assert!(super::super::enroll(&mut tx, &account, &account, &value).is_err());
         *tx.world.consensus_schedule.get_mut() = RetainedConsensusSchedule::admit(
@@ -198,6 +208,7 @@ mod tests {
         .unwrap();
         assert!(eligible_schedule(&tx));
         assert!(super::super::enroll(&mut tx, &account, &account, &value).is_err());
+        tx.direct_application_enrollment = true;
         tx.direct_mldsa_poll_enrollment = true;
         super::super::enroll(&mut tx, &account, &account, &value).unwrap();
         assert!(!tx.direct_mldsa_poll_enrollment);

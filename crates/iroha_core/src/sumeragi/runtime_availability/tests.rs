@@ -532,6 +532,7 @@ fn historical_lane_authority_retains_original_creation_bytes_and_prepaid_config_
         assert!(provider.scan.lock().is_none());
     }
     drop(owner);
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), before);
     assert!(provider.scan.lock().is_none());
 }
@@ -553,6 +554,7 @@ fn historical_lane_schedule_shares_one_funded_configuration_through_its_last_rea
         .authority(record.lane, &record.incarnation, instance)
         .unwrap()
         .unwrap();
+    provider.release_prefix_for_test();
     let installed = budget.reserved_bytes();
     // A full original pool cannot fund a copy, and no read may allocate one outside it.
     let full = budget
@@ -672,6 +674,7 @@ fn historical_lane_authority_refusal_keeps_original_file_and_rejects_a_fresh_rep
             &super::super::lanes::lane_height_config(&record).unwrap()
         );
         drop(owner);
+        provider.release_prefix_for_test();
         assert_eq!(budget.reserved_bytes(), before);
     });
     assert!(
@@ -725,6 +728,7 @@ fn historical_lane_authority_progresses_cancelled_original_scan_before_new_reque
         .unwrap();
     assert_eq!(owner.lane(), record.lane);
     drop(owner);
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), before);
 }
 
@@ -772,6 +776,7 @@ fn historical_lane_authority_rejects_changed_complete_creation_write_root() {
             .unwrap()
             .is_some()
     );
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), before);
 }
 
@@ -801,6 +806,7 @@ fn historical_lane_authority_rechecks_original_publication_after_refused_scan() 
     assert_eq!(error.io_kind(), io::ErrorKind::WouldBlock);
     assert!(error.to_string().contains("publication changed"));
     assert!(provider.scan.lock().is_none());
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), before);
     assert!(
         provider
@@ -808,6 +814,7 @@ fn historical_lane_authority_rechecks_original_publication_after_refused_scan() 
             .unwrap()
             .is_some()
     );
+    provider.release_prefix_for_test();
     assert_eq!(budget.reserved_bytes(), before);
 }
 

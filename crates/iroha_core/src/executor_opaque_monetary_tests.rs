@@ -289,3 +289,75 @@ fn raw_ivm_staking_trigger_requires_signed_monetary_plan() {
         );
     });
 }
+
+#[test]
+fn a_program_registers_a_trigger_only_for_a_listed_account() {
+    with_claim_fixture(|block, authority, _, _, _| {
+        for (listed, name) in [(false, "program_refused"), (true, "program_listed")] {
+            let trigger_id: TriggerId = name.parse().unwrap();
+            let trigger = Trigger::new(
+                trigger_id.clone(),
+                Action::new(
+                    Vec::<InstructionBox>::new(),
+                    Repeats::Exactly(1),
+                    authority.clone(),
+                    ExecuteTriggerEventFilter::new()
+                        .for_trigger(trigger_id.clone())
+                        .under_authority(authority.clone()),
+                )
+                .unwrap(),
+            );
+            let signed = signed(
+                block,
+                authority,
+                Executable::Ivm(IvmBytecode::from_compiled(create_trigger_program(&trigger))),
+            );
+            let call = Hash::from(signed.hash_as_entrypoint());
+            let mut tx = block.transaction_for_fastpq_testing(call);
+            bind_scope(&mut tx);
+            let registrars = if listed {
+                vec![authority.clone()]
+            } else {
+                Vec::new()
+            };
+            tx.world
+                .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+                    iroha_data_model::parameter::trigger_registration::custom_parameter(
+                        &registrars,
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            let result = Executor::Initial.execute_transaction(
+                &mut tx,
+                authority,
+                &signed,
+                &mut IvmCache::new(),
+            );
+            assert!(tx.last_tx_gas_used > 0, "the signed program ran");
+            let stored = tx
+                .world
+                .triggers
+                .by_call_triggers()
+                .get(&trigger_id)
+                .is_some();
+            if listed {
+                result.expect("a listed account's program registers");
+                assert!(stored);
+            } else {
+                let error = format!(
+                    "{:?}",
+                    result
+                        .map_err(crate::execution_attempt::expect_completed_rejection)
+                        .expect_err("an unlisted account's program is refused")
+                );
+                assert!(
+                    error.contains("cannot register trigger `program_refused`")
+                        && error.contains("`trigger_registration_policy_v1`"),
+                    "{error}"
+                );
+                assert!(!stored);
+            }
+        }
+    });
+}

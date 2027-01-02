@@ -1216,8 +1216,8 @@ mod tests {
         let root = private_directory();
         let path = root.path().join("client.toml");
         for dependency in [
-            "network_id_file = '/var/lib/taira/genesis.hash'\n",
-            "[account]\nchain_discriminant = 369\npublic_key = 'fixture-public'\nprivate_key_file = '/var/lib/taira/signer.key'\n",
+            "network_id_file = '/data/taira-kusd/var/lib/taira/genesis.hash'\n",
+            "[account]\nchain_discriminant = 369\npublic_key = 'fixture-public'\nprivate_key_file = '/data/taira-kusd/var/lib/taira/signer.key'\n",
         ] {
             let text = format!(
                 "chain = '{CHAIN_ID}'\nnetwork_id = 'fixture-network'\ntorii_url = 'http://127.0.0.1:28080/'\n{dependency}"

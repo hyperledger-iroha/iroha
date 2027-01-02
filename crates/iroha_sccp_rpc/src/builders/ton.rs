@@ -673,11 +673,12 @@ impl SourceChainBuilder for TonBuilder {
     /// a `partial` budget a liteserver that fails midway yields the finished ones.
     fn advance(
         &self,
-        head: &SccpLcHeadV1,
+        light_client: &dyn TairaLightClientView,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
+        let head = light_client.light_client()?.head;
         let mut hops = Vec::new();
-        let ended = self.collect_hops(head, budget.max_items, &mut hops);
+        let ended = self.collect_hops(&head, budget.max_items, &mut hops);
         if hops.is_empty() || !budget.partial {
             ended?;
         }

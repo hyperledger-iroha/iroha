@@ -525,7 +525,7 @@ fun handleConsumeRequest(
         ? sccpFinalizeRequiredValue(deployCount)
         : sccpVoidRequiredValue(deployCount);
     // §5.3.5: the value is checked before any signature is verified.
-    sccpCheckEntryValue(valueCoins, required);
+    sccpCheckEntryValue(valueCoins, required, recovery.count + deployCount + 1);
 
     val nowMs = sccpNowMs();
     val obtained = obtainX(
@@ -607,7 +607,7 @@ fun handleConsumeRequest(
         : operationId;
     st.recovery = recovery.toCell();
     st.save();
-    sccpReserveMinterFloor(valueCoins, required);
+    sccpReserveMinterFloor(valueCoins, required, recovery.count);
     emitObtained(obtained, source);
     dispatchRecovery(
         firstId,
@@ -658,8 +658,9 @@ fun handleApplyControl(
     val profile = sccpRequireBoundChain(config.profileTag);
     val proof = sccpOpenControlProof(control);
     val required = sccpApplyControlRequiredValue();
+    val operations = st.recovery.load().count;
     // §5.3.5: the value is checked before any signature is verified.
-    sccpCheckEntryValue(valueCoins, required);
+    sccpCheckEntryValue(valueCoins, required, operations);
 
     val nowMs = sccpNowMs();
     val obtained = obtainX(
@@ -709,7 +710,7 @@ fun handleApplyControl(
     }
     st.save();
 
-    sccpReserveMinterFloor(valueCoins, required);
+    sccpReserveMinterFloor(valueCoins, required, operations);
     emitObtained(obtained, source);
     emitEvent(SccpControlAppliedEvent {
         controlNonce: proof.controlNonce,
@@ -766,8 +767,9 @@ fun handleCheckpoint(
     val config = st.config.load();
     sccpRequireBoundChain(config.profileTag);
     val required = sccpCheckpointRequiredValue();
+    val operations = st.recovery.load().count;
     // §5.3.5: the value is checked before any signature is verified.
-    sccpCheckEntryValue(valueCoins, required);
+    sccpCheckEntryValue(valueCoins, required, operations);
 
     val nowMs = sccpNowMs();
     var committee = st.committee.load();
@@ -789,7 +791,7 @@ fun handleCheckpoint(
         st.committee = committee.toCell();
         st.save();
 
-        sccpReserveMinterFloor(valueCoins, required);
+        sccpReserveMinterFloor(valueCoins, required, operations);
         if (verified.fullPath) {
             emitCertificate(x.height, x.generation, cert);
         }
@@ -836,7 +838,7 @@ fun handleCheckpoint(
     }
     st.save();
 
-    sccpReserveMinterFloor(valueCoins, required);
+    sccpReserveMinterFloor(valueCoins, required, operations);
     if (verified.fullPath) {
         emitCertificate(x.height, x.generation, cert);
     }
@@ -1058,7 +1060,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             requireActiveOrNewBucket(recovery, idx, deployed);
             recovery.requireRoom(deployCount + 1);
             val required = sccpVoidFrozenRequiredValue(deployCount);
-            sccpCheckEntryValue(valueCoins, required);
+            sccpCheckEntryValue(valueCoins, required, recovery.count + deployCount + 1);
             val tail = ConsumeTail {
                 kind: SCCP_CONSUME_KIND_VOID,
                 recipient: null,
@@ -1085,7 +1087,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             }
             st.recovery = recovery.toCell();
             st.save();
-            sccpReserveMinterFloor(valueCoins, required);
+            sccpReserveMinterFloor(valueCoins, required, recovery.count);
             dispatchRecovery(
                 firstId,
                 recovery.operations.mustGet(firstId).load(),
@@ -1108,7 +1110,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             requireActiveOrNewBucket(recovery, st.deployedBuckets, st.deployedBuckets);
             recovery.requireRoom(count);
             val required = sccpDeployBucketsRequiredValue(count);
-            sccpCheckEntryValue(valueCoins, required);
+            sccpCheckEntryValue(valueCoins, required, recovery.count + count);
             val tail = ConsumeTail {
                 kind: SCCP_CONSUME_KIND_VOID,
                 recipient: null,
@@ -1125,7 +1127,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             st.deployedBuckets += count;
             st.recovery = recovery.toCell();
             st.save();
-            sccpReserveMinterFloor(valueCoins, required);
+            sccpReserveMinterFloor(valueCoins, required, recovery.count);
             dispatchRecovery(
                 firstId,
                 recovery.operations.mustGet(firstId).load(),
@@ -1140,16 +1142,14 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             assert (st.initialized) throw SccpErrors.NotInitialized;
             val config = st.config.load();
             sccpRequireBoundChain(config.profileTag);
+            val required = sccpRetryRequiredValue();
             var recovery = st.recovery.load();
+            sccpCheckEntryValue(valueCoins, required, recovery.count);
             val found = recovery.operations.get(msg.operationId);
             assert (found.isFound) throw SccpErrors.NothingToRetry;
             var operation = found.loadValue().load();
             assert (operation.phase != SCCP_RECOVERY_QUEUED) throw SccpErrors.BadRecovery;
-            val required = sccpRetryRequiredValue(
-                sccpActivationsLeft(operation, st.deployedBuckets),
-            );
-            sccpCheckEntryValue(valueCoins, required);
-            sccpReserveMinterFloor(valueCoins, required);
+            sccpReserveMinterFloor(valueCoins, required, recovery.count);
             if (operation.phase == SCCP_RECOVERY_FAILED) {
                 operation.retry();
                 recovery.operations.set(msg.operationId, operation.toCell());
@@ -1332,41 +1332,16 @@ fun onBouncedMessage(in: InMessageBounced) {
 // ---------------------------------------------------------------------------
 // Get methods (§5.3.6).
 
-/// `value` as 64 uppercase hexadecimal digits, the body of a `NetworkId`
-/// literal on Taira.
-fun sccpHexString(value: uint256): string {
-    var digits = beginCell();
-    var shift = 256;
-    repeat (64) {
-        shift -= 4;
-        val digit = (value >> shift) & 15;
-        digits.storeUint(digit + (digit < 10 ? 48 : 55), 8);
-    }
-    return digits.endCell() as unknown as string;
-}
-
 /// TEP-64 on-chain content of `profile`'s token, built at run time from
-/// constants and the bound network (§5.3.1). Both assets have 9 decimals on
-/// Taira and on TON. The description tells holders which Taira network
-/// redeems the token: a Taira reset strands the supply (§4.18).
-fun buildJettonContent(
-    profile: SccpTonProfile,
-    tairaNetworkId: uint256,
-): Cell<OnchainMetadataReply> {
+/// constants (§5.3.1). Both assets have 9 decimals on Taira and on TON.
+fun buildJettonContent(profile: SccpTonProfile): Cell<OnchainMetadataReply> {
     val kusd = profile.isKusd();
     val name = kusd ? "Taira KUSD" : "Taira XOR";
-    val symbol = kusd ? "tKUSD" : "tXOR";
+    val symbol = kusd ? "KUSD" : "XOR";
     var metadata: OnchainMetadataReply = { contentDict: [] };
     metadata.contentDict.set("name".sha256(), name.prefixWith00());
     metadata.contentDict.set("symbol".sha256(), symbol.prefixWith00());
     metadata.contentDict.set("decimals".sha256(), "9".prefixWith00());
-    val description = StringBuilder
-        .create()
-        .append(kusd ? "Taira test KUSD" : "Taira test XOR")
-        .append("; redeemable only on Taira network ")
-        .append(sccpHexString(tairaNetworkId))
-        .build();
-    metadata.contentDict.set("description".sha256(), description.prefixWith00());
     return metadata.toCell();
 }
 
@@ -1377,7 +1352,7 @@ get fun get_jetton_data(): JettonDataReply {
         totalSupply: st.totalSupply,
         mintable: true,
         adminAddress: null,
-        jettonContent: buildJettonContent({ tag: config.profileTag }, config.tairaNetworkId),
+        jettonContent: buildJettonContent({ tag: config.profileTag }),
         jettonWalletCode: config.walletCode,
     };
 }
@@ -1469,53 +1444,53 @@ fun deployCountForNonce(nonce: int): int {
     return bucketDeployCount(nonce >> SCCP_BUCKET_SHIFT, st.deployedBuckets);
 }
 
+/// Open operations after a call that adds `opened` rows.
+fun operationsAfter(opened: int): int {
+    val st = lazy MinterStorage.load();
+    return st.recovery.load().count + opened;
+}
+
 /// `finalize_required_value()` for the message with outbound `nonce` (§5.3.5).
 get fun finalize_required_value(nonce: int): int {
-    return sccpMinterQuote(sccpFinalizeRequiredValue(deployCountForNonce(nonce)));
+    val deploys = deployCountForNonce(nonce);
+    return sccpMinterQuote(sccpFinalizeRequiredValue(deploys), operationsAfter(deploys + 1));
 }
 
 /// `void_required_value()` for the message with outbound `nonce` (§5.3.5).
 get fun void_required_value(nonce: int): int {
-    return sccpMinterQuote(sccpVoidRequiredValue(deployCountForNonce(nonce)));
+    val deploys = deployCountForNonce(nonce);
+    return sccpMinterQuote(sccpVoidRequiredValue(deploys), operationsAfter(deploys + 1));
 }
 
 /// Required value of `sccp_void_frozen` starting at `firstNonce`.
 get fun void_frozen_required_value(firstNonce: int): int {
-    return sccpMinterQuote(sccpVoidFrozenRequiredValue(deployCountForNonce(firstNonce)));
+    val deploys = deployCountForNonce(firstNonce);
+    return sccpMinterQuote(sccpVoidFrozenRequiredValue(deploys), operationsAfter(deploys + 1));
 }
 
 /// Required value of `sccp_deploy_buckets` for `count` buckets.
 get fun deploy_buckets_required_value(count: int): int {
-    return sccpMinterQuote(sccpDeployBucketsRequiredValue(count));
+    return sccpMinterQuote(sccpDeployBucketsRequiredValue(count), operationsAfter(count));
 }
 
 /// Required value of `sccp_apply_control` and `sccp_apply_control_checkpoint`.
 get fun apply_control_required_value(): int {
-    return sccpMinterQuote(sccpApplyControlRequiredValue());
+    return sccpMinterQuote(sccpApplyControlRequiredValue(), operationsAfter(0));
 }
 
 /// Required value of one `sccp_checkpoint`, with or without `next_keys`.
 get fun checkpoint_required_value(): int {
-    return sccpMinterQuote(sccpCheckpointRequiredValue());
+    return sccpMinterQuote(sccpCheckpointRequiredValue(), operationsAfter(0));
 }
 
-/// Required value of `sccp_retry` for the retained operation `operationId`:
-/// the stages its chain still has to run (§5.3.5). `NothingToRetry` when no
-/// such operation is retained.
-get fun retry_required_value(operationId: int): int {
-    val st = MinterStorage.load();
-    val found = st.recovery.load().operations.get(operationId);
-    assert (found.isFound) throw SccpErrors.NothingToRetry;
-    return sccpMinterQuote(
-        sccpRetryRequiredValue(
-            sccpActivationsLeft(found.loadValue().load(), st.deployedBuckets),
-        ),
-    );
+/// Required value of `sccp_retry`.
+get fun retry_required_value(): int {
+    return sccpMinterQuote(sccpRetryRequiredValue(), operationsAfter(0));
 }
 
 /// `MINTER_FLOOR` at current prices (§5.3.5).
 get fun minter_floor(): int {
-    return sccpMinterFloor();
+    return sccpMinterFloor(operationsAfter(0));
 }
 
 /// Exact retained recovery row; null after authenticated completion.

@@ -810,8 +810,15 @@ fn require_cut(
 /// `B+R` is also the root that `runtime_citizen_referenda_foundation_v1` founds,
 /// `S+R` the one that `runtime_sccp_citizen_referenda_foundation_v1` founds, and `B+A+R` the one
 /// that selected R before A. Taira also requires P+K, with and without R, on both
-/// sides of the Ironwood cutover. Time and restricted read delegation add no storage. Neither does
-/// an SCCP verifier, so the recipes that include Solana's have the schemas of `S` and `S+R`.
+/// sides of the Ironwood cutover. Time and restricted read delegation add no storage.
+/// `S+K` and `S+K+R` are bridge networks whose accounts register signing keys without G.
+/// `S+P`, `S+P+R`, `S+P+K` and `S+P+K+R` are bridge networks that adopt Parliament, and
+/// keyless referenda after it, with the keys at any point.
+/// `Ironwood+S+K` is the root that `runtime_sccp_testnets_private_payments_foundation_v1`
+/// founds. It adopts R, or P and then keyless R.
+/// T is the SCCP token registration. `Ironwood+S+K+T` is the root that
+/// `runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1` founds, with the same
+/// successors. Application polls add no storage, and neither does an SCCP verifier.
 fn native_world_schema_selections_v1() -> Result<
     Vec<(
         String,
@@ -821,7 +828,8 @@ fn native_world_schema_selections_v1() -> Result<
 > {
     use crate::runtime::catalog::additions::{
         ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, CITIZEN_REFERENDA_KEYLESS,
-        ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
+        ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, PARLIAMENT_ANONYMOUS,
+        SCCP_TOKEN_REGISTRATION, SORAFS_AUTHORITY,
     };
     use iroha_data_model::runtime::definition::{
         DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
@@ -929,7 +937,7 @@ fn native_world_schema_selections_v1() -> Result<
         ironwood.selection.clone(),
         catalog.definitions.clone(),
     ));
-    let mut selections = Vec::with_capacity(2 * paths.len() + 7);
+    let mut selections = Vec::with_capacity(2 * paths.len() + 21);
     let mut successors = Vec::with_capacity(paths.len());
     for (name, selection, definitions) in paths {
         let (with_referenda, _) = advance(&selection, definitions, CITIZEN_REFERENDA.module)?;
@@ -937,8 +945,8 @@ fn native_world_schema_selections_v1() -> Result<
         successors.push((format!("{name}+R"), with_referenda));
     }
     selections.append(&mut successors);
-    // Qualify only the exact additional paths. The signed SCCP foundation and unrelated
-    // subsets of the Parliament, signing-key and referendum tables stay outside these paths.
+    // Qualify only the exact additional paths. Unrelated subsets of the Parliament,
+    // signing-key and referendum tables stay outside these paths.
     let (keys, key_definitions) = advance(
         &catalog.baseline,
         published.clone(),
@@ -955,6 +963,64 @@ fn native_world_schema_selections_v1() -> Result<
     // Taira's keyless custody uses the same two tables as the original module.
     let (with_referenda, _) = advance(
         &parliament_keys,
+        definitions,
+        CITIZEN_REFERENDA_KEYLESS.module,
+    )?;
+    // A bridge network takes signing keys without G, with or without citizen referenda.
+    let (sccp_keys, definitions) = advance(
+        &sccp.selection,
+        sccp.definitions.clone(),
+        ACCOUNT_SIGNING_KEYS.module,
+    )?;
+    let (sccp_keys_referenda, _) = advance(&sccp_keys, definitions, CITIZEN_REFERENDA.module)?;
+    let (sccp_parliament, definitions) = advance(
+        &sccp.selection,
+        sccp.definitions.clone(),
+        PARLIAMENT_ANONYMOUS.module,
+    )?;
+    let (sccp_parliament_referenda, _) = advance(
+        &sccp_parliament,
+        definitions.clone(),
+        CITIZEN_REFERENDA_KEYLESS.module,
+    )?;
+    let (sccp_parliament_keys, definitions) =
+        advance(&sccp_parliament, definitions, ACCOUNT_SIGNING_KEYS.module)?;
+    let (sccp_parliament_keys_referenda, _) = advance(
+        &sccp_parliament_keys,
+        definitions,
+        CITIZEN_REFERENDA_KEYLESS.module,
+    )?;
+    // A bridge network founded with private payments has the keys from its first block.
+    let payments = catalog
+        .private_payments_foundation()
+        .map_err(|error| error.to_string())?;
+    let (payments_referenda, _) = advance(
+        &payments.selection,
+        payments.definitions.clone(),
+        CITIZEN_REFERENDA.module,
+    )?;
+    let (payments_parliament, definitions) = advance(
+        &payments.selection,
+        payments.definitions.clone(),
+        PARLIAMENT_ANONYMOUS.module,
+    )?;
+    let (payments_parliament_referenda, _) = advance(
+        &payments_parliament,
+        definitions,
+        CITIZEN_REFERENDA_KEYLESS.module,
+    )?;
+    // Taira has the token registration from its first block too.
+    let (tokens, token_definitions) = advance(
+        &payments.selection,
+        payments.definitions.clone(),
+        SCCP_TOKEN_REGISTRATION.module,
+    )?;
+    let (tokens_referenda, _) =
+        advance(&tokens, token_definitions.clone(), CITIZEN_REFERENDA.module)?;
+    let (tokens_parliament, definitions) =
+        advance(&tokens, token_definitions, PARLIAMENT_ANONYMOUS.module)?;
+    let (tokens_parliament_referenda, _) = advance(
+        &tokens_parliament,
         definitions,
         CITIZEN_REFERENDA_KEYLESS.module,
     )?;
@@ -980,6 +1046,20 @@ fn native_world_schema_selections_v1() -> Result<
         ("B+P+K+R".to_owned(), with_referenda),
         ("Ironwood+P+K".to_owned(), combined),
         ("Ironwood+P+K+R".to_owned(), combined_referenda),
+        ("S+K".to_owned(), sccp_keys),
+        ("S+K+R".to_owned(), sccp_keys_referenda),
+        ("S+P".to_owned(), sccp_parliament),
+        ("S+P+R".to_owned(), sccp_parliament_referenda),
+        ("S+P+K".to_owned(), sccp_parliament_keys),
+        ("S+P+K+R".to_owned(), sccp_parliament_keys_referenda),
+        ("Ironwood+S+K".to_owned(), payments.selection.clone()),
+        ("Ironwood+S+K+R".to_owned(), payments_referenda),
+        ("Ironwood+S+P+K".to_owned(), payments_parliament),
+        ("Ironwood+S+P+K+R".to_owned(), payments_parliament_referenda),
+        ("Ironwood+S+K+T".to_owned(), tokens),
+        ("Ironwood+S+K+R+T".to_owned(), tokens_referenda),
+        ("Ironwood+S+P+K+T".to_owned(), tokens_parliament),
+        ("Ironwood+S+P+K+R+T".to_owned(), tokens_parliament_referenda),
     ]);
     Ok(selections)
 }

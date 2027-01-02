@@ -36,8 +36,17 @@ where
     }
     decoded.expect_network(network)?;
     let head = match decoded {
-        SccpLcBootstrapDataV1::Ethereum(value) => {
-            ethereum::verify_bootstrap_into(&profiles.ethereum, params, value, now, memory, output)?
+        SccpLcBootstrapDataV1::Ethereum(value) | SccpLcBootstrapDataV1::EthereumSepolia(value) => {
+            ethereum::verify_bootstrap_into(
+                profiles
+                    .ethereum_for(network)
+                    .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                params,
+                value,
+                now,
+                memory,
+                output,
+            )?
         }
         SccpLcBootstrapDataV1::Bsc(value) => {
             bsc::verify_bootstrap_into(&profiles.bsc, params, value, now, memory, output)?
@@ -54,9 +63,14 @@ where
                 output,
             )?
         }
-        SccpLcBootstrapDataV1::Solana(value) => {
-            solana::verify_bootstrap_into(profiles.solana()?, value, now, output)?
-        }
+        SccpLcBootstrapDataV1::SolanaTestnet(value) => solana::verify_bootstrap_into(
+            &profiles.solana_testnet,
+            params,
+            value,
+            now,
+            memory,
+            output,
+        )?,
     };
     Ok(InitialMetadata {
         light_client: SccpLightClientV1 {
@@ -101,8 +115,14 @@ where
         (SccpLcInitExpectationV1::Unusable, Some(installed)) if installed.is_frozen() => None,
         (SccpLcInitExpectationV1::Unusable, Some(installed)) => {
             let stale = match network {
-                SccpNetworkV1::EthereumMainnet => {
-                    ethereum::is_aged(&profiles.ethereum, &installed, now)
+                SccpNetworkV1::EthereumMainnet | SccpNetworkV1::EthereumSepolia => {
+                    ethereum::is_aged(
+                        profiles
+                            .ethereum_for(network)
+                            .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                        &installed,
+                        now,
+                    )
                 }
                 SccpNetworkV1::BscMainnet => bsc::is_aged(&installed, now),
                 SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
@@ -115,10 +135,10 @@ where
                         memory,
                     )? <= now
                 }
-                // An aged Solana client still advances, so only a frozen one starts again.
-                SccpNetworkV1::SolanaMainnet
-                | SccpNetworkV1::SoraTaira
-                | SccpNetworkV1::TonTestnetKusd => false,
+                SccpNetworkV1::SolanaTestnet => {
+                    solana::weak_subjectivity_deadline_ms(&installed) <= now
+                }
+                SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => false,
             };
             if !stale {
                 return Err(SccpLcError::UnexpectedLightClientState { network, expected }.into());
@@ -134,16 +154,21 @@ where
         }
         result.purge = SccpLcPurgeV1::KeepStored;
         let supersession = match network {
-            SccpNetworkV1::EthereumMainnet => {
-                ethereum::aged_supersession(&profiles.ethereum, view, &installed)?
+            SccpNetworkV1::EthereumMainnet | SccpNetworkV1::EthereumSepolia => {
+                ethereum::aged_supersession(
+                    profiles
+                        .ethereum_for(network)
+                        .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                    view,
+                    &installed,
+                )?
             }
             SccpNetworkV1::BscMainnet => bsc::aged_supersession(view, &installed),
             SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
                 ton::aged_supersession_native(view, &installed, memory)?
             }
-            SccpNetworkV1::SolanaMainnet
-            | SccpNetworkV1::SoraTaira
-            | SccpNetworkV1::TonTestnetKusd => None,
+            SccpNetworkV1::SolanaTestnet => solana::aged_supersession(view, &installed),
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         };
         if let Some(row) = supersession {
             output

@@ -393,12 +393,17 @@ fn copied_governance_records_keep_operator_and_exact_height() {
 }
 
 #[test]
-fn installed_filters_and_proposals_reject_the_successor_only_network() {
+fn installed_filters_and_proposals_reject_the_successor_only_networks() {
     let state = state();
     let view = state.view();
     let source = InstalledSource::bind(&view).unwrap();
     let catalog = release_catalog().unwrap();
-    for network in [SccpNetworkV1::TonTestnet, SccpNetworkV1::TonTestnetKusd] {
+    for network in [
+        SccpNetworkV1::TonTestnet,
+        SccpNetworkV1::TonTestnetKusd,
+        SccpNetworkV1::SolanaTestnet,
+        SccpNetworkV1::EthereumSepolia,
+    ] {
         for (name, (key, value)) in [
             ("triggers.data", trigger_row(network)),
             (

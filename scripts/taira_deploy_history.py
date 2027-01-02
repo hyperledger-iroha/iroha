@@ -24,8 +24,8 @@ from taira_update_guest import ENV
 # Original public Taira catalog (iroha_data_model/src/nexus/amx_context.rs).
 # A data space can have several lanes. Never filter on the original lane number.
 BPNG = "8648377547929788715"
-STATE = Path("/var/lib/taira")
-SERVICE = Path("/srv/taira")
+STATE = Path("/data/taira-kusd/var/lib/taira")
+SERVICE = Path("/data/taira-kusd/srv/taira")
 JOURNALS = ("storage/blocks/canonical/blocks.hashes", "storage/kura/blocks/canonical/blocks.hashes")
 
 # Canonical BlockIndex sentinels from iroha_core/src/kura.rs.

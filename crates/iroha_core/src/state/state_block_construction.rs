@@ -302,6 +302,7 @@ impl State {
                 frozen_execution_output_capacity: None,
                 execution_output_plan: None,
                 governance_start_outputs: None,
+                application_poll_carrier: false,
                 governance_due_applied: false,
                 sumeragi_schedule: crate::sumeragi::schedule::ScheduleStep::Off,
                 sumeragi_lanes_step: crate::sumeragi::lanes::step::LaneStep::Off,

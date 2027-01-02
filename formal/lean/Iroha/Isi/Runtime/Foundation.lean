@@ -56,9 +56,6 @@ def Distinct (release : List Recipe) : Prop :=
 
 /-- `RECIPES`. The symbols are 1 for the private swap, 2 for SCCP risk accounting, 3 for SoraFS
 reliability and 4 for citizen referenda. The combined recipe reuses symbols 2 and 4.
-Symbol 10 represents Solana's verifier, a hook that no instruction binds. The two recipes with it
-contain the owners of the recipe without it.
-Symbol 11 denotes paid SCCP token registration on the public Taira foundation.
 Symbol 5 represents the candidate registration binding for nomination-weighted elections.
 Symbol 6 represents the validator registration binding for commission-only terms.
 Symbols 7 and 8 are the lifecycle and native AMX implementations after projection onto
@@ -66,21 +63,34 @@ the AXT source receipt service. The service has no instruction of its own.
 Symbol 9 represents the shared Ironwood implementation identified by
 `BootstrapPrivacyIronwoodPoolV1`, the sole owner of the local Time and Ironwood marker.
 The trigger lifecycle selection publishes neither projected AXT owner.
-`compile_global_foundations` can resolve the active vault deposit query for a services
-profile. No signed recipe names that module or uses it as an owner. -/
+Symbols 10 and 11 represent the light-client verifiers of Solana testnet and Ethereum Sepolia,
+which bind no instruction. Symbols 12 to 15 represent SCCP risk accounting, those two verifiers and
+the account signing keys, each composed against the Ironwood bundle: they are other implementations
+than 2, 10 and 11. Symbol 16 is the unrestricted metadata binding for application polls, 17 the
+paid SCCP token registration and 18 the metadata binding for application polls of a network that
+votes with ML-DSA-65.
+The plain Ironwood bundle is no owner, because the local Time and Ironwood recipe
+publishes it too. The private payment recipes include the vault deposit query.
+`compile_global_foundations` resolves it for the services profile. It binds no instruction
+and no recipe lists it as an owner. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
-   ⟨"runtime_sccp_solana_foundation_v1", 10, [2, 10]⟩,
    ⟨"runtime_sorafs_reliability_foundation_v1", 3, [3]⟩,
    ⟨"runtime_citizen_referenda_foundation_v1", 4, [4]⟩,
    ⟨"runtime_sccp_citizen_referenda_foundation_v1", 5, [2, 4]⟩,
-   ⟨"runtime_sccp_solana_citizen_referenda_foundation_v1", 11, [2, 10, 4]⟩,
-   ⟨"runtime_taira_public_foundation_v1", 12, [2, 10, 4, 11]⟩,
    ⟨"runtime_npos_election_foundation_v1", 6, [5]⟩,
    ⟨"runtime_commission_only_foundation_v1", 7, [6]⟩,
    ⟨"runtime_axt_source_receipts_foundation_v1", 8, [7, 8]⟩,
-   ⟨"runtime_local_time_ironwood_foundation_v1", 9, [9]⟩]
+   ⟨"runtime_local_time_ironwood_foundation_v1", 9, [9]⟩,
+   ⟨"runtime_sccp_testnets_foundation_v1", 10, [2, 10, 11]⟩,
+   ⟨"runtime_sccp_testnets_citizen_referenda_foundation_v1", 11, [2, 10, 11, 4]⟩,
+   ⟨"runtime_sccp_testnets_private_payments_foundation_v1", 12, [12, 13, 14, 15]⟩,
+   ⟨"runtime_sccp_testnets_private_payments_polls_foundation_v1", 13, [12, 13, 14, 15, 16]⟩,
+   ⟨"runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1", 14,
+     [12, 13, 14, 15, 16, 17]⟩,
+   ⟨"runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1", 15,
+     [12, 13, 14, 15, 18, 17]⟩]
 
 theorem recipes_distinct : Distinct recipes := by unfold Distinct; decide
 
@@ -198,7 +208,7 @@ theorem baseline_owns_none {release : List Recipe} {baseline : Nat} {s : Root} {
     obtain ⟨_, hf, _⟩ := originally_within h hr ho hn
     cases hf
 
-/-- Each founded root owns exactly its own recipe among the nine in this release. -/
+/-- Each founded root owns exactly its own recipe among the twelve in this release. -/
 theorem release_owns_signed_only {baseline : Nat} {s : Root} {f r : Recipe}
     (h : Founded recipes baseline (some f) s) (hf : f ∈ recipes) (hr : r ∈ recipes) :
     owns recipes baseline s r = true ↔ r = f :=
@@ -233,8 +243,8 @@ even after acquiring both AXT receipt owners. Publishing Ironwood later or on a
 child root grants no ownership. -/
 theorem local_time_ironwood_ownership :
     let signed : Root := ⟨false, fun i => [9].contains i, []⟩
-    let withReceipts := adopt signed ⟨12, 13, [7, 8]⟩
-    let later := adopt ⟨false, fun _ => false, []⟩ ⟨12, 13, [9]⟩
+    let withReceipts := adopt signed ⟨10, 11, [7, 8]⟩
+    let later := adopt ⟨false, fun _ => false, []⟩ ⟨10, 11, [9]⟩
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
         ["runtime_local_time_ironwood_foundation_v1"] ∧
       (recipes.filter (owns recipes 0 withReceipts)).map Recipe.name =
@@ -252,35 +262,70 @@ theorem combined_root :
       (recipes.filter (owns recipes 0 s)).map Recipe.name =
         ["runtime_sccp_citizen_referenda_foundation_v1"] := by decide
 
+/-- A root founded with the later testnets owns that recipe alone. An SCCP root that selects their
+verifiers by a change set still owns the smaller recipe, whose genesis registered neither escrow. -/
+theorem testnets_root :
+    let signed : Root := ⟨false, fun i => [2, 10, 11].contains i, []⟩
+    let later : Root := adopt ⟨false, fun i => [2].contains i, []⟩ ⟨2, 10, [10, 11]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_sccp_testnets_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 later)).map Recipe.name = ["runtime_sccp_foundation_v1"] := by
+  decide
+
+/-- A root founded with private payments owns that recipe alone, also after it adopts citizen
+referenda. A root that adopts Ironwood, the bridge and the signing keys by change sets owns no
+recipe, although it reaches the same selection. -/
+theorem private_payments_root :
+    let signed : Root := ⟨false, fun i => [12, 13, 14, 15].contains i, []⟩
+    let later : Root := adopt ⟨false, fun _ => false, []⟩ ⟨0, 12, [12, 13, 14, 15]⟩
+    let owned := fun s => (recipes.filter (owns recipes 0 s)).map Recipe.name
+    owned signed = ["runtime_sccp_testnets_private_payments_foundation_v1"] ∧
+      owned (adopt signed ⟨12, 13, [4]⟩) =
+        ["runtime_sccp_testnets_private_payments_foundation_v1"] ∧
+      owned later = [] := by
+  decide
+
+/-- A poll-enabled founding has one owner. Adding polls to an existing private payments
+root preserves its original marker, even when both roots reach the same selection. -/
+theorem application_polls_root :
+    let signed : Root := ⟨false, fun i => [12, 13, 14, 15, 16].contains i, []⟩
+    let later : Root := adopt ⟨false, fun i => [12, 13, 14, 15].contains i, []⟩ ⟨12, 13, [16]⟩
+    let owned := fun s => (recipes.filter (owns recipes 0 s)).map Recipe.name
+    owned signed = ["runtime_sccp_testnets_private_payments_polls_foundation_v1"] ∧
+      owned (adopt signed ⟨13, 14, [4]⟩) =
+        ["runtime_sccp_testnets_private_payments_polls_foundation_v1"] ∧
+      owned later = ["runtime_sccp_testnets_private_payments_foundation_v1"] := by
+  decide
+
+/-- A root founded with the token registration owns that recipe alone. A root founded with polls
+keeps its own marker when it adopts the registration and reaches the same selection. -/
+theorem token_registration_root :
+    let signed : Root := ⟨false, fun i => [12, 13, 14, 15, 16, 17].contains i, []⟩
+    let later : Root :=
+      adopt ⟨false, fun i => [12, 13, 14, 15, 16].contains i, []⟩ ⟨13, 14, [17]⟩
+    let owned := fun s => (recipes.filter (owns recipes 0 s)).map Recipe.name
+    owned signed = ["runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1"] ∧
+      owned (adopt signed ⟨14, 15, [4]⟩) =
+        ["runtime_sccp_testnets_private_payments_polls_tokens_foundation_v1"] ∧
+      owned later = ["runtime_sccp_testnets_private_payments_polls_foundation_v1"] := by
+  decide
+
+/-- Taira signs the recipe whose polls demand ML-DSA-65. It owns that one alone, also after citizen
+referenda, and never the recipe with the ordinary polls. -/
+theorem mldsa_polls_root :
+    let signed : Root := ⟨false, fun i => [12, 13, 14, 15, 18, 17].contains i, []⟩
+    let owned := fun s => (recipes.filter (owns recipes 0 s)).map Recipe.name
+    owned signed = ["runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1"] ∧
+      owned (adopt signed ⟨15, 16, [4]⟩) =
+        ["runtime_sccp_testnets_private_payments_mldsa_polls_tokens_foundation_v1"] := by
+  decide
+
 /-- An SCCP root that adopts citizen referenda by a change set has the same selection as a root
 founded on the combined recipe, and still owns the SCCP recipe. -/
 theorem adopted_root :
     let s : Root := adopt ⟨false, fun i => [2].contains i, []⟩ ⟨2, 5, [4]⟩
     (recipes.filter (owns recipes 0 s)).map Recipe.name = ["runtime_sccp_foundation_v1"] := by
   decide
-
-/-- A root founded with Solana's verifier owns only its own recipe, also after it adopts citizen
-referenda. A root that adopts the verifier later keeps the recipe that its genesis signed. -/
-theorem solana_root :
-    let signed : Root := ⟨false, fun i => [2, 10].contains i, []⟩
-    let adopted := adopt signed ⟨10, 11, [4]⟩
-    let later := adopt ⟨false, fun i => [2].contains i, []⟩ ⟨2, 10, [10]⟩
-    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
-        ["runtime_sccp_solana_foundation_v1"] ∧
-      (recipes.filter (owns recipes 0 adopted)).map Recipe.name =
-        ["runtime_sccp_solana_foundation_v1"] ∧
-      (recipes.filter (owns recipes 0 later)).map Recipe.name =
-        ["runtime_sccp_foundation_v1"] := by decide
-
-/-- A public Taira genesis owns the combined marker. Activating the same token
-registration instruction on an older root preserves that root's original marker. -/
-theorem public_taira_root :
-    let signed : Root := ⟨false, fun i => [2, 10, 4, 11].contains i, []⟩
-    let adopted := adopt ⟨false, fun i => [2, 10, 4].contains i, []⟩ ⟨11, 12, [11]⟩
-    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
-        ["runtime_taira_public_foundation_v1"] ∧
-      (recipes.filter (owns recipes 0 adopted)).map Recipe.name =
-        ["runtime_sccp_solana_citizen_referenda_foundation_v1"] := by decide
 
 /-- Why `Founded.lineage` is needed. After a change set that returns the root to its founding
 selection, the rule finds no signed recipe any more, although no parameter changed. `apply` does not

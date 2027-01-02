@@ -56,8 +56,8 @@ ORIGINAL_TAIRA = 'hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF
 REPLACEABLE_TAIRA = 'hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5'
 # Offline tests bind the reset names to taira_constants.
 ORIGINAL_ORIGIN = 'https://taira.sora.org'
-RESET_ORIGIN = 'https://reset.sorafs.taira.sora.org'
-RESET_VALIDATOR_ORIGINS = tuple(f'https://reset-{i}.sorafs.taira.sora.org/' for i in range(1, 5))
+RESET_ORIGIN = 'https://taira.sora.org:9445'
+RESET_VALIDATOR_ORIGINS = tuple(f'https://kusd-{i}.sorafs.taira.sora.org:9445/' for i in range(1, 5))
 # Loopback Torii ports of the original network behind the main public name.
 ORIGINAL_PORTS = (18880, 18881, 18882, 18883)
 HISTORY_CONFLICT = 'history_boundary_requires_genesis_replay'
@@ -130,7 +130,7 @@ def configure(plan):
     ATTEMPT = BASE / plan['operation']
     NETWORK = deployment['network_id']
     ROLES = tuple(deployment['roles'])
-    UNITS = tuple(f'iroha3d-{role}.service' for role in ROLES)
+    UNITS = tuple((role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service") for role in ROLES)
     PORTS = tuple(deployment['ports'])
     REPLAY_BARRIER = deployment['replay_floor']
     PUBLIC_ORIGIN = deployment['public_origin']
@@ -400,7 +400,7 @@ def validate_failed_start_inputs(deployment, baseline, failed, records, operatio
     validate_update_plan_shape(failed)
     current = deployment['current']
     roles = deployment['roles']
-    units = [f'iroha3d-{role}.service' for role in roles]
+    units = [(role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service") for role in roles]
     need(failed.get('schema') == 'taira.daemon-update.plan.v1'
          and failed.get('deployment') == deployment
          and failed.get('network_id') == deployment['network_id']
@@ -810,7 +810,7 @@ def public_identity(index, *, expected_commit, minimum_height=0):
 
 def retained_identity(row, *, after=False):
     role = row['role']
-    unit = f'iroha3d-{role}.service'
+    unit = (role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
     fragment = Path('/etc/systemd/system') / unit
     stamp(fragment)
     raw = fragment.read_bytes()  # Public generated unit only.
@@ -842,7 +842,7 @@ def process_summary(props):
 
 
 def observe(row, *, after=False, allow_unavailable=False, expected_commit=None, minimum_height=0):
-    props = systemd(f'iroha3d-{row["role"]}.service')
+    props = systemd((row["role"].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"))
     need(props['ActiveState'] == 'active' and props['SubState'] == 'running'
          and props['ControlPID'] == '0',
          'validator not running: ' + row['role'] + ' ' + process_summary(props))
@@ -871,7 +871,7 @@ def observe(row, *, after=False, allow_unavailable=False, expected_commit=None, 
     except StartupProbeUnavailable as error:
         unavailable = error
     identity.update(systemd=props, public=public)
-    current = systemd(f'iroha3d-{row["role"]}.service')
+    current = systemd((row["role"].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"))
     need(current == props,
          'validator changed during observation: ' + row['role']
          + (('; ' + str(unavailable)) if unavailable else '')
@@ -929,7 +929,7 @@ def snapshot_events(role, invocation):
     def read(pattern, count):
         nonlocal remaining
         query = subprocess.run(['/usr/bin/journalctl', '--no-pager', '-o', 'json', '-n', str(count),
-                                '-u', f'iroha3d-{role}.service', '_SYSTEMD_INVOCATION_ID=' + invocation,
+                                '-u', (role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"), '_SYSTEMD_INVOCATION_ID=' + invocation,
                                 '--grep=' + pattern], stdin=subprocess.DEVNULL,
                                capture_output=True, timeout=15, env=ENV)
         # journalctl --grep returns 1 with no output for a clean no-match.
@@ -1581,7 +1581,7 @@ def verify_cohort_processes(observations, expected=None):
              'validator process changed across cohort verification: ' + role
              + ' expected=' + process_summary(original['systemd'])
              + '; observed=' + process_summary(props))
-        current = systemd(f'iroha3d-{role}.service')
+        current = systemd((role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"))
         need(current == props, 'validator process changed across cohort verification: ' + role
              + ' observed=' + process_summary(props) + '; current=' + process_summary(current))
 
@@ -1664,7 +1664,7 @@ def observe_cohort(rows, before, *, after, commit, retained_tip, expected_proces
 def startup_replay_progress(row, stopped_height):
     """Read one progress hint, separate from the bounded snapshot proof stream."""
     props = row['systemd']
-    unit = f"iroha3d-{row['role']}.service"
+    unit = (row['role'].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
     invocation, pid = props['InvocationID'], props['MainPID']
     try:
         query = subprocess.run(
@@ -1810,6 +1810,62 @@ def read_bounded_proc(path, limit):
     return raw
 
 
+# These carry the votes of one validator, see only its public folders, and systemd ends them before that validator.
+VOTE_CARRIER = re.compile(rb'/taira-kusd-votes-(serve@[1-4]|follow@[1-4]-[0-2])\.service')
+
+
+def precheck_foreign_mounts(before, proc=Path('/proc')):
+    """Catch retained mounts while validators still serve. Native still proves vacancy after stop."""
+    roots = {CONFIG_ROOT, STATE_ROOT, *(previous_daemon(role, resolved=True) for role in ROLES)}
+    deadline = time.monotonic() + 30
+
+    def cgroup(process):
+        rows = read_bounded_proc(process / 'cgroup', 16384).splitlines()
+        return next((line[3:] for line in rows if line.startswith(b'0::/')), b'')
+
+    # A validator and its workers go away together. Do not exempt their whole
+    # namespace: an unrelated service can share it and keep the mount alive.
+    validators = {row['systemd']['MainPID']: unit for row, unit in zip(before, UNITS, strict=True)}
+    groups = set()
+    for pid, unit in validators.items():
+        group = cgroup(proc / pid)
+        if group.endswith(b'/' + unit.encode()):
+            groups.add(group)
+    seen, blockers = set(), []
+    for count, process in enumerate((p for p in proc.iterdir() if p.name.isdecimal()), 1):
+        need(count <= 65_536 and time.monotonic() < deadline, 'pre-stop mount census exceeded its bound')
+        if process.name in validators:
+            continue
+        try:
+            namespace = os.readlink(process / 'ns/mnt')
+            if namespace in seen:
+                continue
+            group = cgroup(process)
+            if any(group == root or group.startswith(root + b'/') for root in groups) or VOTE_CARRIER.search(group):
+                continue
+            mounts = read_bounded_proc(process / 'mountinfo', 4 * 1024 * 1024)
+            if not mounts or os.readlink(process / 'ns/mnt') != namespace:
+                continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # Another live member of the same namespace must still be checked.
+        seen.add(namespace)
+        # Match the native census, including bind roots, mountpoints and mount sources.
+        for raw in mounts.split():
+            if not raw.startswith(b'/'):
+                continue
+            path = (os.fsdecode(raw).replace(r'\040', ' ').replace(r'\011', '\t')
+                    .replace(r'\012', '\n').replace(r'\134', '\\').removesuffix(' (deleted)'))
+            target = Path(path)
+            if any(target.is_relative_to(root) for root in roots):
+                service = next((s.decode() for s in reversed(group.split(b'/'))
+                                if re.fullmatch(rb'[A-Za-z0-9_@.-]{1,247}\.service', s)), None)
+                blockers.append(f'pid={process.name}' + (f' unit={service}' if service else ''))
+                break
+        if len(blockers) >= 8:
+            break
+    need(not blockers, 'foreign mount references retained validator paths before stop: ' + ', '.join(blockers))
+
+
 def cohort_process_start_time(pid):
     """Read a live process's public start-time field without its environment."""
     need(type(pid) is int and pid > 0, 'invalid updater process PID')
@@ -1855,7 +1911,7 @@ def cohort_observation_owner(pid=None):
 
 
 
-DEPLOYMENT_STATE_ROOT = Path('/var/lib/taira-deployment')
+DEPLOYMENT_STATE_ROOT = Path('/data/taira-kusd/var/lib/taira-deployment')
 
 
 def stopped_owner_maintenance(operation):
@@ -2053,7 +2109,7 @@ def capture_installation(request):
         configure(request)
         rows, observations = [], []
         for role in ROLES:
-            fragment = Path('/etc/systemd/system') / f'iroha3d-{role}.service'
+            fragment = Path('/etc/systemd/system') / (role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
             before = stamp(fragment)
             need(before[6] <= 128 * 1024, 'public unit exceeds bound')
             raw = fragment.read_bytes()
@@ -2078,7 +2134,7 @@ def bind_completed_cohort(units, recorded, checkpoints, intent):
     """Bind this update to the running processes, preserving the completed release evidence."""
     # A deliberate restart between updates changes the invocation which owns the
     # shutdown journal. Pin all current invocations before inspecting any one of them.
-    initial = [{'role': role, 'systemd': systemd(f'iroha3d-{role}.service')} for role in ROLES]
+    initial = [{'role': role, 'systemd': systemd((role.replace("taira-validator-", "taira-kusd-validator-", 1) + ".service"))} for role in ROLES]
     verify_cohort_processes(initial)
     bound = []
     for unit, old, checkpoint, live in zip(units, recorded, checkpoints, initial, strict=True):
@@ -2182,7 +2238,7 @@ def retained_attempt(plan):
 
 # Only the signed template shipped beside these scripts can authorize a
 # release-specific namespace transition. Update guests have no checkout.
-INROU_TEMPLATE_SHA256 = '6fa9a2552b7abd4b2961ef32702a3185eb6fb276300a24d2efa6c77519292737'
+INROU_TEMPLATE_SHA256 = 'c9bca3bde01d9552584c3a449e6efe43d160ee35af3db2debf337eb2c6d2147c'
 INROU_TEMPLATE = None
 APPARMOR_DIR = Path('/etc/apparmor.d')
 APPARMOR_PROFILES = Path('/sys/kernel/security/apparmor/profiles')
@@ -2199,8 +2255,8 @@ def inrou_policy(template, commit, operation=None):
     if operation is not None:
         need(re.fullmatch('update-[0-9a-f]{32}', operation), 'invalid Taira update operation')
         suffix += '-' + operation
-        native = f'/srv/taira/taira-validator-[1-4]/releases/{commit}/bin/iroha3d_taira'
-        daemon = f'/private/runtime/taira-public-reset/release-{suffix}/bin/iroha3d_taira'
+        native = f'/data/taira-kusd/srv/taira/taira-validator-[1-4]/releases/{commit}/bin/iroha3d_taira'
+        daemon = f'/data/taira-kusd/private/runtime/taira-public-reset/release-{suffix}/bin/iroha3d_taira'
         need(policy.count(native.encode()) == 2, 'unexpected Taira executable binding')
         policy = policy.replace(native.encode(), daemon.encode())
         for prefix in ('taira-inrou-', 'taira-sanitize-', 'taira-drop-'):
@@ -2373,7 +2429,7 @@ def apply(plan, capacity_source):
         need(snapshot['public']['commit'] == PREDECESSOR['commit'], 'predecessor runtime differs')
         before.append(snapshot)
         write_new(ATTEMPT / (row['role'] + '.before.service'), raw)
-        write_new(ATTEMPT / (f'iroha3d-{row["role"]}.service'), after, snapshot['unit_stamp'][2] & 0o7777)
+        write_new(ATTEMPT / ((row["role"].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")), after, snapshot['unit_stamp'][2] & 0o7777)
     record('retained-entry.json', before)
     # Native retirement owns the retained installation.
     prepared_configs = retire_validator_configs(plan['operation'], 'prepare', before)
@@ -2383,8 +2439,9 @@ def apply(plan, capacity_source):
                  GENESIS_MANIFEST, '--sora', '--check-config'],
                 timeout=90, name=f'check-config-{index+1}')
     command(['/usr/bin/systemd-analyze', 'verify',
-             *[ATTEMPT / (f'iroha3d-{row["role"]}.service') for row in plan['units']]],
+             *[ATTEMPT / ((row["role"].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")) for row in plan['units']]],
             name='verify-units')
+    precheck_foreign_mounts(before)
     replayed = prestop_replay(plan, capacity_source, check_paths)
     if isinstance(replayed, dict):
         record('incompatible.json', replayed)
@@ -2393,6 +2450,7 @@ def apply(plan, capacity_source):
     install_inrou_profile(INROU_TEMPLATE, plan['commit'], plan['operation'])
     probe_inrou_label(plan['commit'], plan['operation'])
     record('capacity-before-stop.json', storage_capacity(plan, capacity_source, 'apply'))
+    precheck_foreign_mounts(before)
     installed = []
     new_start_attempted = False
     validator_stop_attempted = False
@@ -2427,7 +2485,7 @@ def apply(plan, capacity_source):
         config_install_attempted = True
         CONFIG_RETIREMENT = retire_validator_configs(plan['operation'], 'install', before, prepared_configs)
         for row, original in zip(plan['units'], before, strict=True):
-            path = Path('/etc/systemd/system') / f'iroha3d-{row["role"]}.service'
+            path = Path('/etc/systemd/system') / (row["role"].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
             install_unit(path, base64.b64decode(row['after']), base64.b64decode(row['before']),
                          original['unit_stamp'][2] & 0o7777)
             installed.append(row)
@@ -2525,7 +2583,7 @@ def apply(plan, capacity_source):
                 # No new daemon was allowed to execute retained state. Restore all
                 # old units, including any replacement completed before an I/O error.
                 for row, original in zip(plan['units'], before, strict=True):
-                    path = Path('/etc/systemd/system') / f'iroha3d-{row["role"]}.service'
+                    path = Path('/etc/systemd/system') / (row["role"].replace("taira-validator-", "taira-kusd-validator-", 1) + ".service")
                     current = path.read_bytes()
                     old = base64.b64decode(row['before'])
                     new = base64.b64decode(row['after'])

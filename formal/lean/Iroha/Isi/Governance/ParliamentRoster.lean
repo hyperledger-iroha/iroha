@@ -25,7 +25,7 @@ def consumePulse (env : Env) (a : Attempt) (id : Nat) (ids : List Nat) (beacon h
                        primary := seatsOf env e.1 (plan e.2.req.body).1,
                        alternates := seatsOf env e.1 (plan e.2.req.body).2 })
     else e
-  ([(beacon == env.beacon && env.pulse beacon h pulse, .verification), (a.isActive id, .policy),
+  ([(beacon == env.beacon && env.sortitionPulse beacon h pulse, .verification), (a.isActive id, .policy),
     (!ids.isEmpty && ascending ids, .malformed),
     (decide (ids.length = waiting.length) && waiting.all (fun e => ids.contains e.2.req.id), .malformed),
     (waiting.all (fun e => a.drawable e.2.req.body && e.2.req.target == env.committee e.2.req.body &&

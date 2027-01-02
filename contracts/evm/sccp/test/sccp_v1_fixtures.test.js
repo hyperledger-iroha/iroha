@@ -17,7 +17,8 @@
 //   of an EVM target applied on its own chain;
 // - `payload_v1.json`, `commitment_tree_v1.json`, `history_v1.json` and
 //   `native_transfer_event_v1.json`: every EVM payload direction/refusal, every
-//   tree/history root and path, confusion negatives, and ETH/BSC event bytes;
+//   tree/history root and path, confusion negatives, and the event bytes of
+//   every EVM profile;
 // - `evm_calldata_v1.json`: every selector, topic, golden call, view, return
 //   and log, the P4 CREATE2 sample, and every `calldata_conformance` entry.
 //
@@ -60,7 +61,8 @@ const r = require("./sccp_replay.js");
 const shared = require("./sccp_shared_vectors.js");
 
 const { ethers, REPO } = m;
-const { ethereum: ETHEREUM, bsc: BSC } = m.PROFILES;
+const { ethereum: ETHEREUM, bsc: BSC, sepolia: SEPOLIA } = m.PROFILES;
+const EVM_PROFILES = Object.freeze([ETHEREUM, BSC, SEPOLIA]);
 
 const HARDFORKS = Object.freeze(["prague", "osaka"]);
 const FIXTURES = path.join(REPO, "fixtures", "sccp");
@@ -108,20 +110,20 @@ const ROW_COUNTS = Object.freeze({
   "transitions.certificates": 77,
   "transitions.committees": 17,
   "transitions.init_bounds": 5,
-  "transitions.selectors": 25,
+  "transitions.selectors": 24,
   "transitions.event_topics": 8,
   "control.scenarios": 10,
   "control.steps": 42,
   "control.certificates": 11,
   "control.spec_examples": 4,
-  "control.controls": 60,
-  "control.controls of an EVM target": 24,
+  "control.controls": 84,
+  "control.controls of an EVM target": 36,
   "control.rejected": 9,
   "control.rejected with a destination outcome": 8,
-  "calldata.selectors": 25,
+  "calldata.selectors": 24,
   "calldata.events": 8,
   "calldata.calls": 13,
-  "calldata.views": 16,
+  "calldata.views": 15,
   "calldata.logs": 4,
   "calldata_conformance.transferToTaira": 13,
   "calldata_conformance.voidFrozen": 12,
@@ -186,14 +188,17 @@ function expectedRows() {
     "ethereum/control.spec_examples": CONTROL.spec_examples.map((row) => `nonce ${row.control_nonce}`),
     "ethereum/control.controls": controlsOf(ETHEREUM),
     "bsc/control.controls": controlsOf(BSC),
+    "sepolia/control.controls": controlsOf(SEPOLIA),
     "ethereum/transitions.init_bounds": labels(TRANSITIONS.init_bounds),
     "bsc/transitions.init_bounds": labels(TRANSITIONS.init_bounds),
+    "sepolia/transitions.init_bounds": labels(TRANSITIONS.init_bounds),
     "ethereum/calldata.deployment": ["P4"],
     "ethereum/calldata.calls": labels(CALLDATA.calls),
     "ethereum/calldata.views": labels(CALLDATA.views),
     "ethereum/calldata.logs": labels(CALLDATA.logs),
     "ethereum/calldata_conformance": conformance,
     "bsc/calldata_conformance": conformance,
+    "sepolia/calldata_conformance": conformance,
     "ethereum/native_void_conformance": NATIVE_VOID_CONFORMANCE.map((row) => `${row.function}/${row.label}`),
   };
   for (const run of ["ethereum", "bsc", "dirty"]) {
@@ -424,7 +429,7 @@ describe("SCCP v1 fixtures: the JavaScript model reproduces the reference", () =
       "control.certificates": Object.keys(CONTROL.certificates).length,
       "control.spec_examples": CONTROL.spec_examples.length,
       "control.controls": CONTROL.controls.length,
-      "control.controls of an EVM target": count(CONTROL.controls, (row) => row.target === ETHEREUM.network || row.target === BSC.network),
+      "control.controls of an EVM target": count(CONTROL.controls, (row) => EVM_PROFILES.some((profile) => profile.network === row.target)),
       "control.rejected": CONTROL.rejected.length,
       "control.rejected with a destination outcome": count(CONTROL.rejected, (row) => row.destination !== null),
       "calldata.selectors": CALLDATA.selectors.length,
@@ -724,7 +729,8 @@ describe("SCCP v1 fixtures: the JavaScript model reproduces the reference", () =
   it("rebuilds every control leaf with its 199-byte preimage, and the constraint verdict of every rejected one", () => {
     for (const row of [...CONTROL.spec_examples, ...CONTROL.controls]) {
       const what = `${row.target} r${row.route_revision} n${row.control_nonce} t${row.track}`;
-      const profile = row.target.startsWith("ton-") ? null : m.profileOf(row.target);
+      const profile = EVM_PROFILES.find(({ network }) => network === row.target) ?? null;
+      assert.equal(profile === null, /^(ton|solana)-/.test(row.target), `${what}: chain family`);
       assert.equal(row.destination_word, CONTROL.destination_words[row.target], what);
       const fields = {
         laneBytes: row.lane_bytes,
@@ -1381,7 +1387,7 @@ for (const hardfork of HARDFORKS) {
 
     // -- deployment ---------------------------------------------------------
 
-    for (const profile of [ETHEREUM, BSC]) {
+    for (const profile of EVM_PROFILES) {
       it(`creates the destination through SCCP_EVM_DEPLOYER at its CREATE2 address on ${profile.name}`, async () => {
         const chain = await h.Chain.open(profile, { hardfork, allowBlocksWithSameTimestamp: true });
         try {
@@ -1608,7 +1614,7 @@ for (const hardfork of HARDFORKS) {
 
     // -- certificates the model mints -------------------------------------------
 
-    for (const profile of [ETHEREUM, BSC]) {
+    for (const profile of EVM_PROFILES) {
       it(`a history the model mints verifies on ${profile.name}: rotations and a history proof`, async () => {
         const { chain, destination, taira } = await modelDestination({ hardfork, profile });
         try {
@@ -1837,7 +1843,7 @@ for (const hardfork of HARDFORKS) {
       }
     });
 
-    for (const profile of [ETHEREUM, BSC]) {
+    for (const profile of EVM_PROFILES) {
       it(`control.controls: every recorded leaf of ${profile.network} is the one its contract computes`, async () => {
         const ofProfile = CONTROL.controls.filter((row) => row.target === profile.network);
         for (const revision of [...new Set(ofProfile.map((row) => row.route_revision))]) {
@@ -1985,9 +1991,7 @@ for (const hardfork of HARDFORKS) {
               const values = { consensusInstance: scenario.consensus_instance, equivocated: false,
                 maxValidityMs: m.MAX_VALIDITY_MS, isConsumed: false, transferNonces: 0n,
                 tairaNetworkId: scenario.taira_network_id, routeRevision: deployment.routeRevision,
-                maxWrappedSupply: deployment.maxWrappedSupply, mintingPaused: false, controlNonce: 0n, opCount: 0n,
-                contractURI: 'data:application/json;utf8,{"name":"Taira XOR","symbol":"tXOR","decimals":9,'
-                  + `"description":"Taira test XOR; redeemable only on Taira network ${scenario.taira_network_id.slice(2).toUpperCase()}"}` };
+                maxWrappedSupply: deployment.maxWrappedSupply, mintingPaused: false, controlNonce: 0n, opCount: 0n };
               assert(Object.hasOwn(values, row.function), `unhandled golden view ${row.function}`);
               expected = m.iface.encodeFunctionResult(row.function, [values[row.function]]);
             }
@@ -2094,7 +2098,7 @@ for (const hardfork of HARDFORKS) {
 
     // -- evm_calldata_v1.json calldata_conformance ------------------------------
 
-    for (const profile of [ETHEREUM, BSC]) {
+    for (const profile of EVM_PROFILES) {
       it(`calldata_conformance: accepts exactly the entries the Rust decoder accepts on ${profile.name}`, async () => {
         const { chain, destination, taira, deployment } = await modelDestination({ hardfork, profile });
         try {
@@ -2176,7 +2180,7 @@ for (const hardfork of HARDFORKS) {
     it("replays every history root and positional path through the block-reference verifier", async () => {
       await shared.replayHistory(hardfork, ledger, modelDestination);
     });
-    it("emits the ETH/BSC native transfer and void golden topics and data", async () => {
+    it("emits the native transfer and void golden topics and data", async () => {
       await shared.replayNativeEvents(hardfork, ledger, modelDestination);
     });
     it("replays shared fast-pause controls, expiry, clamp and stale-nonce outcomes", async () => {
@@ -2218,11 +2222,11 @@ for (const hardfork of HARDFORKS) {
           "control steps on ethereum": count("ethereum/control.steps"),
           "control steps on dirty memory": count("dirty/control.steps"),
           "rejected controls": count("ethereum/control.rejected"),
-          "control leaves on their chains": count("ethereum/control.controls", "bsc/control.controls"),
+          "control leaves on their chains": count("ethereum/control.controls", "bsc/control.controls", "sepolia/control.controls"),
           "spec control leaves": count("ethereum/control.spec_examples"),
-          "init bounds": count("ethereum/transitions.init_bounds", "bsc/transitions.init_bounds"),
+          "init bounds": count(...EVM_PROFILES.map(({ name }) => `${name}/transitions.init_bounds`)),
           "Rust golden entries": count("ethereum/calldata."),
-          "calldata conformance entries": count("ethereum/calldata_conformance", "bsc/calldata_conformance"),
+          "calldata conformance entries": count(...EVM_PROFILES.map(({ name }) => `${name}/calldata_conformance`)),
           "dynamic void conformance entries": count("ethereum/native_void_conformance"),
         },
         {
@@ -2237,9 +2241,9 @@ for (const hardfork of HARDFORKS) {
           "rejected controls": ROW_COUNTS["control.rejected with a destination outcome"],
           "control leaves on their chains": ROW_COUNTS["control.controls of an EVM target"],
           "spec control leaves": ROW_COUNTS["control.spec_examples"],
-          "init bounds": 2 * ROW_COUNTS["transitions.init_bounds"],
+          "init bounds": 3 * ROW_COUNTS["transitions.init_bounds"],
           "Rust golden entries": 1 + ROW_COUNTS["calldata.calls"] + ROW_COUNTS["calldata.views"] + ROW_COUNTS["calldata.logs"],
-          "calldata conformance entries": 2 * conformance,
+          "calldata conformance entries": 3 * conformance,
           "dynamic void conformance entries": ROW_COUNTS["calldata_conformance.voidExpired"] + ROW_COUNTS["calldata_conformance.voidExpiredFromCheckpoint"],
         },
       );

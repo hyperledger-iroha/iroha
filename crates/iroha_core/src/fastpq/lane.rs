@@ -874,7 +874,13 @@ fn spawn_worker(
                     let stopped = tokio::select! {
                         result = &mut task => {
                             match result {
-                                Ok(worker) => producer = Some(worker),
+                                Ok(worker) => {
+                                    // A stopped producer keeps its work and needs no further tick.
+                                    if worker.0.stopped() {
+                                        interval = None;
+                                    }
+                                    producer = Some(worker);
+                                }
                                 Err(error) => { warn!(?error, "FASTPQ producer task failed; disk work remains unresolved"); break; }
                             }
                             false

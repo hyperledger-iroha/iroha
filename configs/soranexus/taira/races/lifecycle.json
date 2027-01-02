@@ -1,0 +1,33 @@
+{
+  "schema": "iroha.taira.race-step-evidence.v1",
+  "step": "lifecycle",
+  "position": 3,
+  "observed": "On a trial network of four validators this step became active at its planned height. All four validators reported it as active.",
+  "trial": {
+    "network_id": "hash:00305492CF7DF162CFDE32713C2CF504682BA7013F02A634A0964C5217DD04CF#DA8C",
+    "foundation": "e4b5a5a11e02ed06b891fc37cf40dad7715f6785112c2f8458807ec7291c1ad3",
+    "validators": 4,
+    "program_source_commit": "a83539e4b8ace79ef88f4b0a818b914435074ad5",
+    "program_sha256": {
+      "debug/iroha": "046709d296f07918251775097568e35f085551c718e2a5abe32e038f1474a1d0",
+      "debug/iroha3d_taira": "c7ca992f969915973ac31c98f809f5c41c3cb4bf396a44f2f36e81f1a96e6c25",
+      "debug/kagami": "bb71b6d8a21cf70a3161a729bdd592533402ee867143258d2516cee2eae3511e"
+    },
+    "program_profile": "debug build for the trial, not the release programs",
+    "first_block_bytes": 594621,
+    "differences_from_the_release": [
+      "the account that sends the supports has a throwaway key of this trial, in place of the one that the owner makes",
+      "the evidence for the six race steps is a text of this trial",
+      "the founding script and its settings come from 622388998b + the changes of D of 06:41 UTC, the programs from another commit",
+      "the one-time keys of the validators have depth 14 instead of 24",
+      "an epoch has 900 blocks instead of 3600",
+      "every validator writes into its log what it signs (info,iroha_core::sumeragi::driver::audit=debug,iroha_p2p::peer::run=debug)"
+    ]
+  },
+  "run": "The race command was started several times and went on each time from the height of the chain. No validator was restarted.",
+  "effective_height": 74,
+  "activated_height": 74,
+  "predecessor": "fd97ef39ddb0a83ae71c0af7d028f8ce6a96a17c5e4246af79d276594771b0e3",
+  "successor": "9fe11bcf9c440ec365013dcc3e2fb01c14b60bfeb2087af62433868a6ff86c1f",
+  "scope": "The record shows that the programs of this source can take the step from the predecessor to the successor. It says nothing about the release programs, which are checked on their own."
+}

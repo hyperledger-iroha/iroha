@@ -143,6 +143,13 @@ impl CivicStateV1 {
         session: BeaconSessionId,
         slot: u64,
     ) -> Result<Option<Id>> {
+        // Both live observation and replay derive the logical session from
+        // `network`. Neither may substitute a different epoch's opening.
+        if let Some((_, seed)) =
+            crate::beacon::verified_pq_governance_pulse_v1(world, network, slot)
+        {
+            return Ok(Some(seed));
+        }
         let Some(key) = world.global_beacon_pulse_slots().get(&(session, slot)) else {
             return Ok(None);
         };

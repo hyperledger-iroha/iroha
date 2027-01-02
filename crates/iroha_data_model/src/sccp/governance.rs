@@ -17,9 +17,9 @@ use super::{
     deployment::SccpCommitteePinV1,
     deployment::SccpDeploymentV1,
     light_client::{
-        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcBootstrapV1, SccpLcCheckpointDataV1,
-        SccpLcInitExpectationV1, SccpLightClientParamsError, SccpLightClientParamsV1,
-        sccp_lc_genesis_profile_version_v1,
+        SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SCCP_LC_GENESIS_PROFILE_VERSION_V1, SccpLcBootstrapV1,
+        SccpLcCheckpointDataV1, SccpLcInitExpectationV1, SccpLightClientParamsError,
+        SccpLightClientParamsV1,
     },
     native::SccpNativeDataError,
     params::{SccpParametersError, SccpParametersV1},
@@ -222,7 +222,7 @@ pub struct SccpSetFastPauseSuspendedActionV1 {
 /// `RegisterRoute`: stage a new revision bound to one destination deployment.
 ///
 /// The pin is mandatory DATA. Core must authenticate it against retained generations, every
-/// intervening deadline, resolved membership and the destination deployment (§4.14.3 P0–P6).
+/// intervening deadline, resolved membership and the destination deployment (§4.14.3 P0–P5).
 #[derive(
     Debug,
     Clone,
@@ -346,6 +346,34 @@ pub struct SccpReleaseStrandedActionV1 {
     pub recipient: AccountId,
     /// Public memo, at most [`SCCP_GOVERNANCE_MEMO_MAX_BYTES_V1`] UTF-8 bytes.
     pub memo: String,
+}
+
+/// `SetOutboundTransferLimit`: set, raise or remove the most one outbound transfer may carry.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(no_fast_from_json, decode_from_slice, deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::sccp::governance::SccpSetOutboundTransferLimitActionV1")]
+pub struct SccpSetOutboundTransferLimitActionV1 {
+    /// External network of the route.
+    pub network: SccpNetworkV1,
+    /// Positive limit in Taira units as a decimal string; `null` removes the limit. Leaving the
+    /// field out is an error, never a removal.
+    #[norito(required, json = "crate::json_helpers::u128_string::option")]
+    pub max_amount: Option<u128>,
 }
 
 /// `SetTairaPaused`: ensure the route's live revision is `Paused` or `Bidirectional`.
@@ -519,8 +547,7 @@ pub struct SccpFreezeLightClientActionV1 {
 pub struct SccpActivateLightClientProfileActionV1 {
     /// External source chain.
     pub network: SccpNetworkV1,
-    /// Compiled profile version, above the network's newest recorded version. It is at least 2,
-    /// or at least 1 for a network with attested events, which has none from genesis.
+    /// Compiled profile version; at least 2 and above the network's newest recorded version.
     pub version: u32,
     /// Keccak-256 of the version's canonical profile bytes; the enacting release must compile
     /// the version with exactly this hash.
@@ -651,6 +678,10 @@ pub enum SccpGovernanceActionV1 {
     #[codec(index = 18)]
     #[norito(rename = "set_fast_pause_suspended")]
     SetFastPauseSuspended(SccpSetFastPauseSuspendedActionV1),
+    /// Set, raise or remove the limit on one outbound transfer (subject `Route`).
+    #[codec(index = 19)]
+    #[norito(rename = "set_outbound_transfer_limit")]
+    SetOutboundTransferLimit(SccpSetOutboundTransferLimitActionV1),
 }
 
 /// One entry of `base_revisions`: a subject and the `rev(s)` the proposer saw.
@@ -767,7 +798,7 @@ pub enum SccpGovernanceStaticError {
         /// Index of the offending action.
         action: usize,
     },
-    /// A Solana `RegisterRoute` carries a `max_wrapped_supply` above the largest token amount.
+    /// A Solana `RegisterRoute` carries `max_wrapped_supply ≥ 2^64`.
     #[error("action {action} registers a Solana max_wrapped_supply of 2^64 or more")]
     SolanaMaxWrappedSupplyTooLarge {
         /// Index of the offending action.
@@ -798,6 +829,12 @@ pub enum SccpGovernanceStaticError {
     /// `ReleaseStranded` releases zero.
     #[error("action {action} releases a zero amount")]
     ZeroAmount {
+        /// Index of the offending action.
+        action: usize,
+    },
+    /// `SetOutboundTransferLimit` sets zero; a pause closes a route, a limit does not.
+    #[error("action {action} sets a zero transfer limit")]
+    ZeroTransferLimit {
         /// Index of the offending action.
         action: usize,
     },
@@ -867,6 +904,12 @@ pub enum SccpGovernanceStaticError {
         /// Index of the offending action.
         action: usize,
     },
+    /// `InstallTrustedCheckpoint` names Solana, whose proofs bring their own certificate.
+    #[error("action {action} installs a Solana checkpoint; the Solana light client reads none")]
+    SolanaTrustedCheckpoint {
+        /// Index of the offending action.
+        action: usize,
+    },
     /// `SetParameters` carries parameters that break a §4.1 rule.
     #[error("action {action} parameters are invalid: {error}")]
     InvalidParameters {
@@ -916,9 +959,11 @@ impl SccpGovernanceActionV1 {
             | Self::RetireRevision(SccpRouteRevisionActionV1 { network, .. })
             | Self::RemoveStaged(SccpRouteRevisionActionV1 { network, .. })
             | Self::ReleaseStranded(SccpReleaseStrandedActionV1 { network, .. })
-            | Self::SetTairaPaused(SccpSetTairaPausedActionV1 { network, .. }) => {
-                SccpGovernanceSubjectV1::Route(*network)
-            }
+            | Self::SetTairaPaused(SccpSetTairaPausedActionV1 { network, .. })
+            | Self::SetOutboundTransferLimit(SccpSetOutboundTransferLimitActionV1 {
+                network,
+                ..
+            }) => SccpGovernanceSubjectV1::Route(*network),
             Self::SetDestinationPaused(action) => {
                 SccpGovernanceSubjectV1::RouteControl(action.network)
             }
@@ -1002,6 +1047,7 @@ impl SccpGovernanceActionV1 {
             | Self::RemoveStaged(_)
             | Self::ReleaseStranded(_)
             | Self::SetTairaPaused(_)
+            | Self::SetOutboundTransferLimit(_)
             | Self::SetDestinationPaused(_)
             | Self::FreezeLightClient(_)
             | Self::ActivateLightClientProfile(_) => None,
@@ -1051,16 +1097,15 @@ impl SccpGovernanceActionV1 {
                 if register.max_wrapped_supply == 0 {
                     return Err(SccpGovernanceStaticError::ZeroMaxWrappedSupply { action });
                 }
-                if register.network.is_ton()
-                    && register.max_wrapped_supply >= SCCP_TON_MAX_WRAPPED_SUPPLY_EXCLUSIVE_V1
+                if register
+                    .network
+                    .amount_bound()
+                    .is_some_and(|bound| register.max_wrapped_supply >= bound)
                 {
-                    return Err(SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action });
-                }
-                if register.network == SccpNetworkV1::SolanaMainnet
-                    && u64::try_from(register.max_wrapped_supply).is_err()
-                {
-                    return Err(SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge {
-                        action,
+                    return Err(if register.network.is_ton() {
+                        SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action }
+                    } else {
+                        SccpGovernanceStaticError::SolanaMaxWrappedSupplyTooLarge { action }
                     });
                 }
                 if !register.deployment.fits_network(register.network) {
@@ -1105,6 +1150,12 @@ impl SccpGovernanceActionV1 {
                 }
                 Ok(())
             }
+            Self::SetOutboundTransferLimit(limit) => {
+                if limit.max_amount == Some(0) {
+                    return Err(SccpGovernanceStaticError::ZeroTransferLimit { action });
+                }
+                Ok(())
+            }
             Self::SetDestinationPaused(control) => nonzero(control.revision),
             Self::InitializeLightClient(initialize) => {
                 if initialize.params.network != initialize.network {
@@ -1134,7 +1185,7 @@ impl SccpGovernanceActionV1 {
                 .validate()
                 .map_err(|error| SccpGovernanceStaticError::InvalidParameters { action, error }),
             Self::ActivateLightClientProfile(activate) => {
-                if activate.version <= sccp_lc_genesis_profile_version_v1(activate.network) {
+                if activate.version <= SCCP_LC_GENESIS_PROFILE_VERSION_V1 {
                     return Err(
                         SccpGovernanceStaticError::GenesisLightClientProfileVersion {
                             action,
@@ -1148,8 +1199,11 @@ impl SccpGovernanceActionV1 {
                 Ok(())
             }
             Self::InstallTrustedCheckpoint(install) => {
-                if !install.network.is_evm() {
+                if install.network.is_ton() {
                     return Err(SccpGovernanceStaticError::TonTrustedCheckpoint { action });
+                }
+                if install.network.is_solana() {
+                    return Err(SccpGovernanceStaticError::SolanaTrustedCheckpoint { action });
                 }
                 Ok(())
             }

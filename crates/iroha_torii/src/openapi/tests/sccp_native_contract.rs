@@ -70,18 +70,34 @@ fn sccp_external_network_contract_matches_the_registered_profiles() {
             Some(SCCP_SOURCE_CHAINS_V1.len() as u64)
         );
     }
-    let parameters =
-        document["paths"]["/v1/sccp/outbound/{network}/{revision}"]["get"]["parameters"]
-            .as_array()
-            .unwrap();
-    let selector = parameters
-        .iter()
-        .find(|parameter| parameter["name"].as_str() == Some("network"))
-        .unwrap();
+    // Capabilities report one transfer limit for every registered route.
     assert_eq!(
-        selector["schema"]["enum"].as_array().unwrap().as_slice(),
-        &keys[..]
+        schemas["SccpCapabilitiesV1"]["properties"]["outbound_transfer_limits"]["maxItems"]
+            .as_u64(),
+        Some(SCCP_ROUTE_NETWORKS_V1.len() as u64)
     );
+    // Every route that selects a network must list every registered one.
+    let mut selected = BTreeSet::new();
+    for (path, operations) in document["paths"].as_object().unwrap() {
+        if !path.starts_with("/v1/sccp/") || !path.contains("{network}") {
+            continue;
+        }
+        for operation in operations.as_object().unwrap().values() {
+            let selector = operation["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|parameter| parameter["name"].as_str() == Some("network"))
+                .unwrap();
+            assert_eq!(
+                selector["schema"]["enum"].as_array().unwrap().as_slice(),
+                &keys[..],
+                "{path}"
+            );
+            selected.insert(path.as_str());
+        }
+    }
+    assert!(selected.contains("/v1/sccp/outbound/{network}/{revision}"));
 }
 
 #[test]

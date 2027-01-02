@@ -4,7 +4,7 @@ pragma solidity 0.8.38;
 import {BLS12_381} from "./lib/BLS12_381.sol";
 
 /// @title SccpTairaXor
-/// @notice SCCP v1 destination for Taira XOR on Ethereum and BSC
+/// @notice SCCP v1 destination for Taira XOR on Ethereum, its Sepolia testnet and BSC
 /// (`specs/sccp.md` §5.1 and §5.2). The contract is the ERC-20/BEP-20 token
 /// itself with the bridge built in. It has no owner, guardian, admin key,
 /// setter or upgrade path, and it calls nothing but precompiles.
@@ -199,6 +199,7 @@ contract SccpTairaXor {
     uint8 private constant TAG_TAIRA = 0x40;
     uint8 private constant TAG_ETHEREUM = 0x41;
     uint8 private constant TAG_BSC = 0x42;
+    uint8 private constant TAG_ETHEREUM_SEPOLIA = 0x48;
 
     uint256 private constant X_BYTES = 221;
     uint256 private constant X_MAGIC = 0x534343502f46494e414c4954592f5631; // "SCCP/FINALITY/V1"
@@ -292,7 +293,7 @@ contract SccpTairaXor {
     /// @param tairaNetworkId_ Taira `NetworkId` (nonzero), the `network_id` of every accepted `X`.
     /// @param consensusInstance_ Taira's Sumeragi instance id `I` (nonzero), bound into every
     /// signed commit preimage.
-    /// @param networkTag_ Own profile tag: 0x41 Ethereum, 0x42 BSC.
+    /// @param networkTag_ Own profile tag: 0x41 Ethereum, 0x42 BSC, 0x48 Ethereum Sepolia.
     /// @param routeRevision_ Registered route revision bound into every payload (nonzero).
     /// @param maxWrappedSupply_ Immutable supply cap in Taira units (nonzero, below 2^128).
     /// @param initialGeneration_ Pinned committee generation (at least 1).
@@ -311,7 +312,9 @@ contract SccpTairaXor {
         uint64 initialStartHeight_,
         uint64 initialUntilMs_
     ) {
-        if (networkTag_ != TAG_ETHEREUM && networkTag_ != TAG_BSC) revert WrongChain();
+        if (networkTag_ != TAG_ETHEREUM && networkTag_ != TAG_BSC && networkTag_ != TAG_ETHEREUM_SEPOLIA) {
+            revert WrongChain();
+        }
         if (block.chainid != _identityWordOf(networkTag_)) revert WrongChain();
         uint256 nowMs = _nowMs();
         // The upper bound on `initialUntilMs_` is compared as a difference, after the lower
@@ -536,27 +539,6 @@ contract SccpTairaXor {
         return MAX_WRAPPED_SUPPLY;
     }
 
-    /// @notice Token metadata as a JSON data URI (ERC-7572). The description tells holders which
-    /// Taira network redeems the token: a Taira reset strands the supply (§4.18).
-    function contractURI() external view returns (string memory) {
-        return string.concat(
-            'data:application/json;utf8,{"name":"Taira XOR","symbol":"tXOR","decimals":9,',
-            '"description":"Taira test XOR; redeemable only on Taira network ',
-            _upperHex(TAIRA_NETWORK_ID),
-            '"}'
-        );
-    }
-
-    /// @dev The 64 uppercase hexadecimal digits of `word`, as in a Taira `NetworkId` literal.
-    function _upperHex(bytes32 word) private pure returns (string memory) {
-        bytes16 digits = "0123456789ABCDEF";
-        bytes memory text = new bytes(64);
-        for (uint256 i = 0; i < 64; ++i) {
-            text[i] = digits[(uint256(word) >> (252 - 4 * i)) & 0xf];
-        }
-        return string(text);
-    }
-
     // ---------------------------------------------------------------------
     // ERC-20 surface
     // ---------------------------------------------------------------------
@@ -568,7 +550,7 @@ contract SccpTairaXor {
 
     /// @notice Token symbol.
     function symbol() external pure returns (string memory) {
-        return "tXOR";
+        return "XOR";
     }
 
     /// @notice Token decimals; one token unit equals one Taira unit.
@@ -1494,18 +1476,21 @@ contract SccpTairaXor {
 
     /// @dev The §2.1 identity word (the EVM chain id) of an admitted network tag.
     function _identityWordOf(uint8 tag) private pure returns (uint256) {
-        return tag == TAG_ETHEREUM ? 1 : 56;
+        if (tag == TAG_ETHEREUM) return 1;
+        return tag == TAG_BSC ? 56 : 11155111;
     }
 
     /// @dev SCCP domain of an admitted network tag (§3.2).
     function _domainOf(uint8 tag) private pure returns (uint256) {
-        return tag == TAG_ETHEREUM ? 1 : 2;
+        if (tag == TAG_ETHEREUM) return 1;
+        return tag == TAG_BSC ? 2 : 9;
     }
 
     /// @dev Left-aligned `route_id` text and its length (§2.3).
     function _routeIdOf(uint8 tag) private pure returns (bytes32 routeId, uint256 length) {
         if (tag == TAG_ETHEREUM) return ("taira_eth_xor", 13);
-        return ("taira_bsc_xor", 13);
+        if (tag == TAG_BSC) return ("taira_bsc_xor", 13);
+        return ("taira_eth_sepolia_xor", 21);
     }
 
     /// @dev Calldata offset of the first byte of `data`.

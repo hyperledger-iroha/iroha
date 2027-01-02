@@ -10,17 +10,24 @@
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     NetworkId, ValidationFail,
+    account::AccountId,
     isi::{
         error::InstructionExecutionError,
         parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
-        runtime_upgrade::AttestRuntimeSupportV1, taira_activation::ScheduleTairaTimeIronwoodV1,
-        taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1,
+        runtime_upgrade::AttestRuntimeSupportV1,
+        taira_activation::ScheduleTairaTimeIronwoodV1,
+        taira_parliament_bootstrap::{
+            ScheduleCompactTairaParliamentBootstrapV1, ScheduleTairaParliamentBootstrapV1,
+        },
         taira_read_scope::ScheduleTairaReadScopeV1,
     },
     privacy::PrivacyIronwoodPoolBootstrapV1,
     runtime::{
         lifecycle::{ChangeSetStatusV1, RuntimeUpgradeActionV1},
         taira_activation::TairaActivationCertificateV1,
+        taira_parliament_bootstrap::{
+            TairaParliamentBootstrapCertificateV1, TairaParliamentBootstrapErrorV1,
+        },
     },
     transaction::{Executable, SignedTransaction},
 };
@@ -83,6 +90,7 @@ enum Schedule<'a> {
     TimeIronwood(&'a ScheduleTairaTimeIronwoodV1),
     ReadScope(&'a ScheduleTairaReadScopeV1),
     ParliamentBootstrap(&'a ScheduleTairaParliamentBootstrapV1),
+    CompactParliamentBootstrap(&'a ScheduleCompactTairaParliamentBootstrapV1),
     ParliamentCandidate(&'a ScheduleParliamentCandidateActivationV1),
 }
 
@@ -95,6 +103,8 @@ pub(crate) enum AdmittedSchedule {
     ReadScope([u8; 32]),
     /// The one anonymous Parliament activation.
     ParliamentBootstrap([u8; 32]),
+    /// Indexed transport, subject to the identical certificate and single-use receipt.
+    CompactParliamentBootstrap([u8; 32]),
     /// Fresh testing network only. No Taira or enactment authority.
     ParliamentCandidate([u8; 32]),
 }
@@ -113,6 +123,11 @@ impl<'a> Schedule<'a> {
         {
             return Some(Self::ParliamentCandidate(schedule));
         }
+        if let Some(schedule) =
+            instruction.downcast_ref::<ScheduleCompactTairaParliamentBootstrapV1>()
+        {
+            return Some(Self::CompactParliamentBootstrap(schedule));
+        }
         instruction
             .downcast_ref::<ScheduleTairaParliamentBootstrapV1>()
             .map(Self::ParliamentBootstrap)
@@ -120,6 +135,7 @@ impl<'a> Schedule<'a> {
 
     fn validate(
         self,
+        sender: &AccountId,
         world: &impl WorldReadOnly,
         chain: &ChainId,
         network: NetworkId,
@@ -127,6 +143,32 @@ impl<'a> Schedule<'a> {
         now_ms: u64,
         committee: &[PublicKey],
     ) -> Result<AdmittedSchedule, ExecutionAttemptError<ValidationFail>> {
+        let validate_parliament = |certificate: &TairaParliamentBootstrapCertificateV1| {
+            if !super::taira_parliament_bootstrap::may_schedule(
+                world,
+                chain,
+                network,
+                &certificate.plan,
+                sender,
+            )
+            .map_err(ExecutionAttemptError::Deferred)?
+            {
+                return Err(rejected(
+                    "Parliament bootstrap authority requires the exact Taira deployment and \
+                         its decision",
+                )
+                .into());
+            }
+            super::taira_parliament_bootstrap::validate_context(
+                certificate,
+                world,
+                chain,
+                network,
+                height,
+                now_ms,
+                committee,
+            )
+        };
         match self {
             Self::TimeIronwood(schedule) => validate_boundary(
                 &schedule.certificate,
@@ -170,23 +212,16 @@ impl<'a> Schedule<'a> {
                 )
                 .map(AdmittedSchedule::ParliamentCandidate)
             }
-            Self::ParliamentBootstrap(schedule) => {
-                if !super::taira_parliament_bootstrap::is_deployment(chain, network) {
-                    return Err(rejected(
-                        "Parliament bootstrap authority requires the exact Taira deployment",
-                    )
-                    .into());
-                }
-                super::taira_parliament_bootstrap::validate_context(
-                    &schedule.certificate,
-                    world,
-                    chain,
-                    network,
-                    height,
-                    now_ms,
-                    committee,
-                )
-                .map(AdmittedSchedule::ParliamentBootstrap)
+            Self::ParliamentBootstrap(schedule) => validate_parliament(&schedule.certificate)
+                .map(AdmittedSchedule::ParliamentBootstrap),
+            Self::CompactParliamentBootstrap(schedule) => {
+                let certificate = schedule.unpack_unverified().map_err(|err| match err {
+                    TairaParliamentBootstrapErrorV1::Unavailable(local) => {
+                        ExecutionAttemptError::Deferred(local.into())
+                    }
+                    err => ExecutionAttemptError::Rejected(rejected(err)),
+                })?;
+                validate_parliament(&certificate).map(AdmittedSchedule::CompactParliamentBootstrap)
             }
         }
     }
@@ -331,6 +366,7 @@ pub(crate) fn queue_admits(view: &StateView<'_>, signed: &SignedTransaction) -> 
         .collect();
     schedule
         .validate(
+            signed.authority(),
             view.world(),
             &view.chain_id,
             view.network_id,
@@ -371,6 +407,7 @@ pub(crate) fn prepare_signed_boundary(
             .collect();
         schedule
             .validate(
+                signed.authority(),
                 &*state.world,
                 &state.chain_id,
                 state.network_id,
@@ -411,6 +448,11 @@ pub(crate) fn admitted_by_boundary(
             .as_any()
             .is::<ScheduleParliamentCandidateActivationV1>(
         ),
+        Some(AdmittedSchedule::CompactParliamentBootstrap(_)) => {
+            instruction
+                .as_any()
+                .is::<ScheduleCompactTairaParliamentBootstrapV1>()
+        }
         Some(AdmittedSchedule::ParliamentBootstrap(_)) => instruction
             .as_any()
             .is::<ScheduleTairaParliamentBootstrapV1>(

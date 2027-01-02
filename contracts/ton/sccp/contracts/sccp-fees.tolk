@@ -10,8 +10,9 @@
 //
 // Minter floor accounting. Every entry step (checkpoint, finalize, void,
 // void_frozen, deploy_buckets, apply_control, retry) requires
-// `value ≥ step + max(0, MINTER_FLOOR − stored)`, where `stored` is the
-// balance the minter had when the transaction started, before its storage
+// `value ≥ step + max(0, MINTER_FLOOR − stored)`, where `MINTER_FLOOR` covers
+// the operations that are open after the step and `stored` is the balance the
+// minter had when the transaction started, before its storage
 // phase. A get method sees exactly that balance, so a quote does not go
 // stale while time passes. The quote adds `sccpMinterStorageGrace()` for
 // storage that other minter transactions collect between the quote and the
@@ -25,9 +26,9 @@ import "sccp-constants"
 import "sccp-errors"
 import "sccp-recovery"
 
-/// 100 years (§5.3.5 minter and bucket floors: bridge custody).
+/// 100 years (§5.3.5 minter and bucket floors).
 const SCCP_FLOOR_SECONDS = 3153600000
-/// 5 years: TEP-74 reference wallet minimum storage (§5.3.5 wallet floor).
+/// 5 years: TEP-74 reference wallet minimum storage.
 const SCCP_WALLET_MIN_STORAGE_SECONDS = 157680000
 /// 7 days: storage grace added to every minter quote (§5.3.5). It covers the
 /// storage that other minter transactions collect between a quote and the
@@ -65,27 +66,42 @@ const SCCP_GAS_WALLET_BOUNCE = 6000
 
 // Account state sizes including code, data and the account's own cell.
 // The maximum minter includes 31 keys, all checkpoints and 512 operation rows
-// with distinct immutable tails. Native fixtures measure its full DAG and
-// require at most 5% headroom. Capacity admission before dispatch makes this
-// an enforceable storage bound. Rust TON_MINTER_STATE_BITS / CELLS must match.
-const SCCP_MINTER_STATE_BITS = 790000
-const SCCP_MINTER_STATE_CELLS = 2380
+// with distinct immutable tails; each destination includes 512 receipts.
+// Native fixtures measure their full DAGs and require at most 5% headroom.
+// Capacity admission before dispatch makes these enforceable storage bounds.
+// Rust TON_MINTER_BASE_BITS / CELLS must match the minter's empty bound.
+//
+// A bucket or wallet is priced by the receipts it holds: its size without any,
+// plus one dictionary leaf and at most one fork for each receipt. The size at
+// `SCCP_RECOVERY_CAPACITY` receipts is the maximum.
+const SCCP_BUCKET_BASE_BITS = 9500
+const SCCP_BUCKET_BASE_CELLS = 30
+const SCCP_WALLET_BASE_BITS = 13300
+const SCCP_WALLET_BASE_CELLS = 41
+const SCCP_RECEIPT_BITS = 142
+const SCCP_RECEIPT_CELLS = 2
+const SCCP_BUCKET_STATE_BITS = SCCP_BUCKET_BASE_BITS + SCCP_RECOVERY_CAPACITY * SCCP_RECEIPT_BITS
+const SCCP_BUCKET_STATE_CELLS = SCCP_BUCKET_BASE_CELLS + SCCP_RECOVERY_CAPACITY * SCCP_RECEIPT_CELLS
+const SCCP_WALLET_STATE_BITS = SCCP_WALLET_BASE_BITS + SCCP_RECOVERY_CAPACITY * SCCP_RECEIPT_BITS
+const SCCP_WALLET_STATE_CELLS = SCCP_WALLET_BASE_CELLS + SCCP_RECOVERY_CAPACITY * SCCP_RECEIPT_CELLS
+// The minter is priced the same way: its largest state without operations, plus
+// a row (operation, tail, one leaf and at most one fork) for each open one.
+const SCCP_MINTER_BASE_BITS = 149000
+const SCCP_MINTER_BASE_CELLS = 280
+const SCCP_OPERATION_BITS = 1250
+const SCCP_OPERATION_CELLS = 4
+const SCCP_MINTER_STATE_BITS = SCCP_MINTER_BASE_BITS + SCCP_RECOVERY_CAPACITY * SCCP_OPERATION_BITS
+const SCCP_MINTER_STATE_CELLS = SCCP_MINTER_BASE_CELLS +
+    SCCP_RECOVERY_CAPACITY * SCCP_OPERATION_CELLS
+/// Operations that others may open between a quote and the send; a quote covers
+/// their rows and the unused part returns with the excess.
+const SCCP_QUOTE_OPERATIONS = 8
 
 // StateInit sizes attached to deployments (code + data + root), upper bounds.
-// They are also the account state of a bucket or wallet that holds no receipt.
-const SCCP_BUCKET_STATE_INIT_BITS = 10400
+const SCCP_BUCKET_STATE_INIT_BITS = 9600
 const SCCP_BUCKET_STATE_INIT_CELLS = 28
 const SCCP_WALLET_STATE_INIT_BITS = 13400
 const SCCP_WALLET_STATE_INIT_CELLS = 40
-
-// What one recovery receipt adds to the state of the bucket or wallet that
-// holds it, upper bounds for every number of receipts and every key: `n` rows
-// are `n` leaves and `n − 1` forks. A leaf stores the 66-bit receipt. The edge
-// labels hold at most the `n` keys of 72 bits less the two bits that each fork
-// spells, and each of the `2n − 1` edges spends at most 9 bits on its label's
-// form and length: 66n + 72n − 2(n − 1) + 9(2n − 1) < 154n.
-const SCCP_RECEIPT_BITS = 154
-const SCCP_RECEIPT_CELLS = 2
 
 // Message sizes (header and body cells), upper bounds.
 const SCCP_MSG_CONSUME_BITS = 1800
@@ -117,39 +133,47 @@ fun sccpForwardFee(bits: int, cells: int): coins {
     return calculateForwardFee(SCCP_WORKCHAIN, bits, cells);
 }
 
-/// `BUCKET_FLOOR`: 100 years of the storage of a bucket that holds `receipts`
-/// recovery receipts, at current prices. A receipt is held for a few blocks,
-/// so a bucket reserves for the ones it holds, not for its capacity.
+/// `BUCKET_FLOOR(n)`: 100 years of a bucket holding `receipts` receipts at
+/// current prices.
 fun sccpBucketFloor(receipts: int): coins {
     return calculateStorageFee(
         SCCP_WORKCHAIN,
         SCCP_FLOOR_SECONDS,
-        SCCP_BUCKET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS,
-        SCCP_BUCKET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS,
+        SCCP_BUCKET_BASE_BITS + receipts * SCCP_RECEIPT_BITS,
+        SCCP_BUCKET_BASE_CELLS + receipts * SCCP_RECEIPT_CELLS,
     );
 }
 
-/// `MINTER_FLOOR`: 100 years of the minter's maximal storage at current prices.
-fun sccpMinterFloor(): coins {
+/// `MINTER_FLOOR(n)`: 100 years of the minter with `operations` open operations
+/// at current prices.
+fun sccpMinterFloor(operations: int): coins {
     return calculateStorageFee(
         SCCP_WORKCHAIN,
         SCCP_FLOOR_SECONDS,
-        SCCP_MINTER_STATE_BITS,
-        SCCP_MINTER_STATE_CELLS,
+        SCCP_MINTER_BASE_BITS + operations * SCCP_OPERATION_BITS,
+        SCCP_MINTER_BASE_CELLS + operations * SCCP_OPERATION_CELLS,
     );
 }
 
-/// `WALLET_FLOOR`: five years (TEP-74 reference) of the storage of a wallet
-/// that holds `receipts` recovery receipts, at current prices. A mint and a
-/// transfer leave a new wallet the same reserve. A wallet that is ever deleted
-/// for rent cannot cause a second mint: the minter never repeats a mint whose
-/// receipt is absent (`handleRecoveryAck`).
-fun sccpWalletFloor(receipts: int): coins {
+/// Storage a freshly deployed wallet keeps (TEP-74 reference: 5 years).
+fun sccpWalletMinStorage(): coins {
     return calculateStorageFee(
         SCCP_WORKCHAIN,
         SCCP_WALLET_MIN_STORAGE_SECONDS,
-        SCCP_WALLET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS,
-        SCCP_WALLET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS,
+        SCCP_WALLET_STATE_INIT_BITS,
+        SCCP_WALLET_STATE_INIT_CELLS,
+    );
+}
+
+/// A wallet holding `receipts` bridge receipts prepays the same 100-year
+/// custody horizon as the minter and buckets, before it credits any minted
+/// tokens.
+fun sccpWalletRecoveryFloor(receipts: int): coins {
+    return calculateStorageFee(
+        SCCP_WORKCHAIN,
+        SCCP_FLOOR_SECONDS,
+        SCCP_WALLET_BASE_BITS + receipts * SCCP_RECEIPT_BITS,
+        SCCP_WALLET_BASE_CELLS + receipts * SCCP_RECEIPT_CELLS,
     );
 }
 
@@ -162,7 +186,7 @@ fun sccpRecoveryRoundTrip(): coins {
 }
 
 /// Value attached to an activation dispatch: the bucket's gas and its floor
-/// with the activation's receipt.
+/// with the activation's own receipt.
 fun sccpBucketActivationValue(): coins {
     return sccpGasFee(SCCP_GAS_RECOVERY) + sccpBucketFloor(1);
 }
@@ -179,28 +203,12 @@ fun sccpBucketActivationCost(): coins {
 
 /// Bucket round trip of one consume (a consume dispatch never carries a
 /// StateInit): forwarding there and back, bucket gas and the bucket floor
-/// with this receipt. A bucket that already holds receipts was funded for them
-/// by their own dispatches, so the line covers any number in flight.
+/// top-up.
 fun sccpConsumeRoundTrip(): coins {
     return sccpRecoveryRoundTrip() + sccpForwardFee(SCCP_MSG_CONSUME_BITS, SCCP_MSG_CONSUME_CELLS) +
         sccpGasFee(SCCP_GAS_RECOVERY) +
         sccpBucketFloor(1) +
         sccpForwardFee(SCCP_MSG_CONSUME_BITS, SCCP_MSG_CONSUME_CELLS);
-}
-
-/// Everything after the minter's entry step of a mint whose bucket is active:
-/// the consume, the wallet mint with a new wallet and its floor, the
-/// `sccp_finalized` event and the excess return.
-fun sccpMintDeliveryValue(): coins {
-    return sccpConsumeRoundTrip() + sccpGasFee(SCCP_GAS_RECOVERY) + sccpEventForwardFee() +
-        sccpForwardFee(
-            SCCP_MSG_INTERNAL_TRANSFER_BITS + SCCP_WALLET_STATE_INIT_BITS,
-            SCCP_MSG_INTERNAL_TRANSFER_CELLS + SCCP_WALLET_STATE_INIT_CELLS,
-        ) +
-        sccpGasFee(SCCP_GAS_WALLET_RECEIVE) +
-        sccpWalletFloor(1) +
-        sccpRecoveryRoundTrip() +
-        sccpExcessForwardFee();
 }
 
 /// Excess return to `response`.
@@ -239,7 +247,17 @@ fun sccpCheckpointRequiredValue(): coins {
 /// nonce's bucket is active).
 fun sccpFinalizeRequiredValue(deployCount: int): coins {
     return sccpGasFee(SCCP_GAS_MINTER_FINALIZE) + sccpInlineCertificateFees() +
-        sccpMintDeliveryValue() +
+        sccpConsumeRoundTrip() +
+        sccpGasFee(SCCP_GAS_RECOVERY) +
+        sccpEventForwardFee() +
+        sccpForwardFee(
+            SCCP_MSG_INTERNAL_TRANSFER_BITS + SCCP_WALLET_STATE_INIT_BITS,
+            SCCP_MSG_INTERNAL_TRANSFER_CELLS + SCCP_WALLET_STATE_INIT_CELLS,
+        ) +
+        sccpGasFee(SCCP_GAS_WALLET_RECEIVE) +
+        sccpWalletRecoveryFloor(1) +
+        sccpRecoveryRoundTrip() +
+        sccpExcessForwardFee() +
         deployCount * sccpBucketActivationCost();
 }
 
@@ -284,22 +302,12 @@ fun sccpApplyControlRequiredValue(): coins {
         sccpExcessForwardFee();
 }
 
-/// Step value of `sccp_retry` for an operation with `activations` bucket
-/// activations left, itself included ([sccpActivationsLeft]). A retry can
-/// finish its receipt handshake and then run every later stage of its chain:
-/// the remaining activations, the consume and the wallet mint. A mint is the
-/// costliest end of a chain, so its delivery bounds a void and a range too.
-fun sccpRetryRequiredValue(activations: int): coins {
-    return sccpGasFee(SCCP_GAS_MINTER_RETRY) + sccpMintDeliveryValue() +
-        activations * sccpBucketActivationCost();
-}
-
-/// Bucket activations left in the chain of `operation`, itself included. Only
-/// one activation chain exists at a time, and `deployedBuckets` already counts
-/// its last bucket (`requireActiveOrNewBucket`). Every other stage has none.
-@pure
-fun sccpActivationsLeft(operation: RecoveryOperation, deployedBuckets: int): int {
-    return operation.stage == SCCP_RECOVERY_ACTIVATE ? deployedBuckets - operation.nonce : 0;
+/// Step value of `sccp_retry`: the minter step, the costlier of the two
+/// retried messages and the excess return.
+fun sccpRetryRequiredValue(): coins {
+    // Any recovery stage can finish its receipt handshake and then dispatch
+    // the next stage. A complete maximum activation batch is a safe bound.
+    return sccpFinalizeRequiredValue(SCCP_MAX_DEPLOY_BUCKETS_PER_CALL);
 }
 
 /// The part of an SCCP burn that reaches the minter: the minter step, the
@@ -350,7 +358,7 @@ fun sccpTransferRequiredValue(forwardTonAmount: int, fwdFee: int): coins {
         ) +
         sccpGasFee(SCCP_GAS_WALLET_TRANSFER) +
         sccpGasFee(SCCP_GAS_WALLET_RECEIVE) +
-        sccpWalletFloor(0);
+        sccpWalletMinStorage();
 }
 
 /// Reserves `max(floor, balance before this message)` (mode 2): the account
@@ -390,9 +398,9 @@ fun sccpMinterStorageGrace(): coins {
 }
 
 /// Part of `MINTER_FLOOR` that a caller pays when the minter's balance is
-/// `stored`.
-fun sccpMinterFloorDeficit(stored: coins): coins {
-    val floor = sccpMinterFloor();
+/// `stored` and `operations` are open after the call.
+fun sccpMinterFloorDeficit(stored: coins, operations: int): coins {
+    val floor = sccpMinterFloor(operations);
     return stored >= floor ? 0 : floor - stored;
 }
 
@@ -402,11 +410,13 @@ fun sccpMinterStoredBalance(incomingValue: coins): coins {
     return contract.getOriginalBalance() - incomingValue + contract.getStoragePaidPayment();
 }
 
-/// Entry value check of a minter step worth `step` (§5.3.5); it runs before
-/// any signature is verified, so an underfunded call fails cheaply.
-fun sccpCheckEntryValue(incomingValue: coins, step: coins) {
+/// Entry value check of a minter step worth `step` that leaves `operations`
+/// open (§5.3.5); it runs before any signature is verified, so an underfunded
+/// call fails cheaply.
+fun sccpCheckEntryValue(incomingValue: coins, step: coins, operations: int) {
     assert (
-        incomingValue >= step + sccpMinterFloorDeficit(sccpMinterStoredBalance(incomingValue))
+        incomingValue >=
+        step + sccpMinterFloorDeficit(sccpMinterStoredBalance(incomingValue), operations)
     ) throw SccpErrors.NotEnoughValue;
 }
 
@@ -414,16 +424,21 @@ fun sccpCheckEntryValue(incomingValue: coins, step: coins) {
 /// than `before + value − step`, so the step keeps the value it was checked
 /// for; storage drift beyond what the caller attached stays a deficit for the
 /// next caller.
-fun sccpReserveMinterFloor(incomingValue: coins, step: coins) {
+fun sccpReserveMinterFloor(incomingValue: coins, step: coins, operations: int) {
     val before = contract.getOriginalBalance() - incomingValue;
     reserveGramsOnBalance(
-        min(max(sccpMinterFloor(), before), before + incomingValue - step),
+        min(max(sccpMinterFloor(operations), before), before + incomingValue - step),
         RESERVE_MODE_AT_MOST,
     );
 }
 
-/// Quote of a minter step worth `step` for get methods: the step, the floor
-/// deficit at the stored balance and the storage grace.
-fun sccpMinterQuote(step: coins): coins {
-    return step + sccpMinterFloorDeficit(contract.getOriginalBalance()) + sccpMinterStorageGrace();
+/// Quote of a minter step worth `step` for get methods, when `operations` are
+/// open after it: the step, the floor deficit at the stored balance, room for
+/// `SCCP_QUOTE_OPERATIONS` more, and the storage grace.
+fun sccpMinterQuote(step: coins, operations: int): coins {
+    val deficit = sccpMinterFloorDeficit(
+        contract.getOriginalBalance(),
+        operations + SCCP_QUOTE_OPERATIONS,
+    );
+    return step + deficit + sccpMinterStorageGrace();
 }

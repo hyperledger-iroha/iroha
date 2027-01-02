@@ -589,7 +589,7 @@ pub enum SccpBounceReasonV1 {
     #[codec(index = 0)]
     #[norito(rename = "undecodable_recipient")]
     UndecodableRecipient,
-    /// The recipient is an SCCP escrow account.
+    /// The recipient is an SCCP escrow account or the reserve account of a private pool.
     #[codec(index = 1)]
     #[norito(rename = "escrow_recipient")]
     EscrowRecipient,

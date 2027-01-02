@@ -13,11 +13,12 @@
 //! these checks.
 use super::H256;
 use crate::ethereum_native::{
-    BeaconBlockHeader, BlsPublicKey, BlsSignature, CapellaExecutionPayloadHeader,
-    CurrentSyncCommitteeBranch, DenebExecutionPayloadHeader, EthereumFork,
-    EthereumLightClientError, ExtraData, FinalityBranch, LightClientBootstrap, LightClientHeader,
-    LightClientUpdate, NextSyncCommitteeBranch, NextSyncCommitteeProof, Root,
-    SYNC_COMMITTEE_BITS_BYTES, SYNC_COMMITTEE_SIZE, SyncAggregate, SyncCommittee,
+    AuthenticatedExecutionBlock, BeaconBlockHeader, BlsPublicKey, BlsSignature,
+    CapellaExecutionPayloadHeader, CurrentSyncCommitteeBranch, DenebExecutionPayloadHeader,
+    EthereumFork, EthereumLightClientError, EthereumStateLayout, ExtraData, FinalityBranch,
+    LightClientBootstrap, LightClientHeader, LightClientUpdate, NextSyncCommitteeBranch,
+    NextSyncCommitteeProof, Root, SYNC_COMMITTEE_BITS_BYTES, SYNC_COMMITTEE_SIZE, SyncAggregate,
+    SyncCommittee,
 };
 use alloc::vec::Vec;
 use core::fmt;
@@ -69,6 +70,8 @@ pub enum EthereumNativeForkV1 {
     Electra,
     /// Fulu.
     Fulu,
+    /// Gloas.
+    Gloas,
 }
 impl From<EthereumNativeForkV1> for EthereumFork {
     fn from(value: EthereumNativeForkV1) -> Self {
@@ -79,6 +82,7 @@ impl From<EthereumNativeForkV1> for EthereumFork {
             EthereumNativeForkV1::Deneb => Self::Deneb,
             EthereumNativeForkV1::Electra => Self::Electra,
             EthereumNativeForkV1::Fulu => Self::Fulu,
+            EthereumNativeForkV1::Gloas => Self::Gloas,
         }
     }
 }
@@ -91,6 +95,7 @@ impl From<EthereumFork> for EthereumNativeForkV1 {
             EthereumFork::Deneb => Self::Deneb,
             EthereumFork::Electra => Self::Electra,
             EthereumFork::Fulu => Self::Fulu,
+            EthereumFork::Gloas => Self::Gloas,
         }
     }
 }
@@ -302,6 +307,43 @@ impl EthereumNativeDenebExecutionHeaderV1 {
         }
     }
 }
+/// Execution block that a Gloas light-client header names, by its hash alone.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    norito::derive::NoritoSerialize,
+    norito::derive::NoritoDeserialize,
+    norito::derive::JsonSerialize,
+    norito::derive::JsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_sccp::ethereum_source::EthereumNativeNamedExecutionBlockV1")]
+pub struct EthereumNativeNamedExecutionBlockV1 {
+    /// Execution block hash.
+    #[norito(with = "crate::json_utils::hex32")]
+    pub block_hash: H256,
+}
+/// Execution block that a Gloas light-client header names, opened by its header.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    norito::derive::NoritoSerialize,
+    norito::derive::NoritoDeserialize,
+    norito::derive::JsonSerialize,
+    norito::derive::JsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_sccp::ethereum_source::EthereumNativeOpenedExecutionBlockV1")]
+pub struct EthereumNativeOpenedExecutionBlockV1 {
+    /// RLP of the execution header; its keccak is the block hash.
+    #[norito(with = "crate::json_utils::bytes_hex")]
+    pub header: Vec<u8>,
+}
 /// Fork-closed execution payload header carried by a light-client header.
 #[derive(
     Clone,
@@ -321,6 +363,12 @@ pub enum EthereumNativeExecutionHeaderV1 {
     Capella(EthereumNativeCapellaExecutionHeaderV1),
     /// Deneb layout, inherited unchanged by Electra and Fulu.
     Deneb(EthereumNativeDenebExecutionHeaderV1),
+    /// Gloas: the hash of the named execution block. Enough for an attested header, whose
+    /// execution block no rule reads.
+    BlockHash(EthereumNativeNamedExecutionBlockV1),
+    /// Gloas: the header of the named execution block. A finalized or bootstrap header needs it,
+    /// because the hash alone authenticates no height, root or time.
+    BlockHeader(EthereumNativeOpenedExecutionBlockV1),
 }
 /// Wire representation of a fork-specific Ethereum `LightClientHeader`.
 #[derive(
@@ -342,7 +390,7 @@ pub struct EthereumNativeLightClientHeaderV1 {
     pub beacon: EthereumNativeBeaconHeaderV1,
     /// Execution header; absent exactly for Altair and Bellatrix.
     pub execution: Option<EthereumNativeExecutionHeaderV1>,
-    /// Execution-payload Merkle branch; empty before Capella, four roots after.
+    /// Execution Merkle branch: empty before Capella, four roots through Fulu, eleven in Gloas.
     #[norito(with = "crate::json_utils::vec_bytes_hex")]
     pub execution_branch: Vec<Vec<u8>>,
 }
@@ -394,6 +442,22 @@ impl EthereumNativeLightClientHeaderV1 {
                     )),
                 }
             }
+            (
+                EthereumNativeForkV1::Gloas,
+                Some(EthereumNativeExecutionHeaderV1::BlockHash(named)),
+            ) => Ok(LightClientHeader::Gloas {
+                beacon,
+                execution_block_hash: named.block_hash,
+                execution_branch: fixed_roots::<11>(&self.execution_branch, "execution branch")?,
+            }),
+            (
+                EthereumNativeForkV1::Gloas,
+                Some(EthereumNativeExecutionHeaderV1::BlockHeader(opened)),
+            ) => Ok(LightClientHeader::Gloas {
+                beacon,
+                execution_block_hash: decode_execution_header(&opened.header)?.hash,
+                execution_branch: fixed_roots::<11>(&self.execution_branch, "execution branch")?,
+            }),
             _ => Err(EthereumExecutionError::MalformedWire(
                 "fork-specific light-client header",
             )),
@@ -436,6 +500,18 @@ impl EthereumNativeLightClientHeaderV1 {
                 )),
                 roots_to_wire(execution_branch),
             ),
+            LightClientHeader::Gloas {
+                execution_block_hash,
+                execution_branch,
+                ..
+            } => (
+                Some(EthereumNativeExecutionHeaderV1::BlockHash(
+                    EthereumNativeNamedExecutionBlockV1 {
+                        block_hash: *execution_block_hash,
+                    },
+                )),
+                roots_to_wire(execution_branch),
+            ),
         };
         Self {
             fork: header.fork().into(),
@@ -443,6 +519,57 @@ impl EthereumNativeLightClientHeaderV1 {
             execution,
             execution_branch,
         }
+    }
+    /// Open the execution block that a Gloas header names, with its RLP execution header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EthereumExecutionError::MalformedHeader`] for a malformed execution header and
+    /// [`EthereumExecutionError::MalformedWire`] when this header does not name that block by its
+    /// hash.
+    pub fn open_execution_block(&mut self, header: Vec<u8>) -> Result<(), EthereumExecutionError> {
+        let hash = decode_execution_header(&header)?.hash;
+        match &self.execution {
+            Some(EthereumNativeExecutionHeaderV1::BlockHash(named)) if named.block_hash == hash => {
+                self.execution = Some(EthereumNativeExecutionHeaderV1::BlockHeader(
+                    EthereumNativeOpenedExecutionBlockV1 { header },
+                ));
+                Ok(())
+            }
+            _ => Err(EthereumExecutionError::MalformedWire(
+                "named execution block",
+            )),
+        }
+    }
+    /// The execution block this header authenticates: the payload header of Capella through Fulu,
+    /// or the opened block of a Gloas header. `None` when the header carries neither.
+    ///
+    /// `native` is this header's own [`Self::to_native`] conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EthereumExecutionError::MalformedHeader`] for a malformed execution header.
+    pub fn execution_block(
+        &self,
+        native: &LightClientHeader,
+    ) -> Result<Option<AuthenticatedExecutionBlock>, EthereumExecutionError> {
+        let Some(EthereumNativeExecutionHeaderV1::BlockHeader(opened)) = &self.execution else {
+            return Ok(native.authenticated_execution_block());
+        };
+        let header = decode_execution_header(&opened.header)?;
+        Ok(
+            (native.execution_block_hash() == Some(header.hash)).then_some(
+                AuthenticatedExecutionBlock {
+                    fork: native.fork(),
+                    parent_hash: header.parent_hash,
+                    state_root: header.state_root,
+                    receipts_root: header.receipts_root,
+                    block_number: header.number,
+                    timestamp: header.timestamp,
+                    block_hash: header.hash,
+                },
+            ),
+        )
     }
 }
 /// Wire representation of the official 512-position sync committee.
@@ -557,10 +684,9 @@ impl EthereumNativeLightClientBootstrapV1 {
             current_sync_committee: EthereumNativeSyncCommitteeV1::from_native(
                 &bootstrap.current_sync_committee,
             ),
-            current_sync_committee_branch: match &bootstrap.current_sync_committee_branch {
-                CurrentSyncCommitteeBranch::PreElectra(branch) => roots_to_wire(branch),
-                CurrentSyncCommitteeBranch::Electra(branch) => roots_to_wire(branch),
-            },
+            current_sync_committee_branch: roots_to_wire(
+                bootstrap.current_sync_committee_branch.as_slice(),
+            ),
         }
     }
 }
@@ -667,19 +793,13 @@ impl EthereumNativeLightClientUpdateV1 {
             next_sync_committee: update.next_sync_committee.as_ref().map(|next| {
                 EthereumNativeNextSyncCommitteeV1 {
                     committee: EthereumNativeSyncCommitteeV1::from_native(&next.committee),
-                    branch: match &next.branch {
-                        NextSyncCommitteeBranch::PreElectra(branch) => roots_to_wire(branch),
-                        NextSyncCommitteeBranch::Electra(branch) => roots_to_wire(branch),
-                    },
+                    branch: roots_to_wire(next.branch.as_slice()),
                 }
             }),
             finalized_header: EthereumNativeLightClientHeaderV1::from_native(
                 &update.finalized_header,
             ),
-            finality_branch: match &update.finality_branch {
-                FinalityBranch::PreElectra(branch) => roots_to_wire(branch),
-                FinalityBranch::Electra(branch) => roots_to_wire(branch),
-            },
+            finality_branch: roots_to_wire(update.finality_branch.as_slice()),
             sync_committee_bits: update.sync_aggregate.bits().to_vec(),
             sync_committee_signature: update.sync_aggregate.signature().to_bytes().to_vec(),
             signature_slot: update.signature_slot,
@@ -808,40 +928,45 @@ fn fixed_roots<const N: usize>(
     }
     Ok(out)
 }
-const fn uses_electra_layout(fork: EthereumNativeForkV1) -> bool {
-    matches!(
-        fork,
-        EthereumNativeForkV1::Electra | EthereumNativeForkV1::Fulu
-    )
-}
 fn current_committee_branch_from_wire(
     fork: EthereumNativeForkV1,
     roots: &[Vec<u8>],
 ) -> Result<CurrentSyncCommitteeBranch, EthereumExecutionError> {
-    Ok(if uses_electra_layout(fork) {
-        CurrentSyncCommitteeBranch::Electra(fixed_roots::<6>(roots, "current committee branch")?)
-    } else {
-        CurrentSyncCommitteeBranch::PreElectra(fixed_roots::<5>(roots, "current committee branch")?)
+    let field = "current committee branch";
+    Ok(match EthereumFork::from(fork).state_layout() {
+        EthereumStateLayout::PreElectra => {
+            CurrentSyncCommitteeBranch::PreElectra(fixed_roots(roots, field)?)
+        }
+        EthereumStateLayout::Electra => {
+            CurrentSyncCommitteeBranch::Electra(fixed_roots(roots, field)?)
+        }
+        EthereumStateLayout::Gloas => CurrentSyncCommitteeBranch::Gloas(fixed_roots(roots, field)?),
     })
 }
 fn next_committee_branch_from_wire(
     fork: EthereumNativeForkV1,
     roots: &[Vec<u8>],
 ) -> Result<NextSyncCommitteeBranch, EthereumExecutionError> {
-    Ok(if uses_electra_layout(fork) {
-        NextSyncCommitteeBranch::Electra(fixed_roots::<6>(roots, "next committee branch")?)
-    } else {
-        NextSyncCommitteeBranch::PreElectra(fixed_roots::<5>(roots, "next committee branch")?)
+    let field = "next committee branch";
+    Ok(match EthereumFork::from(fork).state_layout() {
+        EthereumStateLayout::PreElectra => {
+            NextSyncCommitteeBranch::PreElectra(fixed_roots(roots, field)?)
+        }
+        EthereumStateLayout::Electra => {
+            NextSyncCommitteeBranch::Electra(fixed_roots(roots, field)?)
+        }
+        EthereumStateLayout::Gloas => NextSyncCommitteeBranch::Gloas(fixed_roots(roots, field)?),
     })
 }
 fn finality_branch_from_wire(
     fork: EthereumNativeForkV1,
     roots: &[Vec<u8>],
 ) -> Result<FinalityBranch, EthereumExecutionError> {
-    Ok(if uses_electra_layout(fork) {
-        FinalityBranch::Electra(fixed_roots::<7>(roots, "finality branch")?)
-    } else {
-        FinalityBranch::PreElectra(fixed_roots::<6>(roots, "finality branch")?)
+    let field = "finality branch";
+    Ok(match EthereumFork::from(fork).state_layout() {
+        EthereumStateLayout::PreElectra => FinalityBranch::PreElectra(fixed_roots(roots, field)?),
+        EthereumStateLayout::Electra => FinalityBranch::Electra(fixed_roots(roots, field)?),
+        EthereumStateLayout::Gloas => FinalityBranch::Gloas(fixed_roots(roots, field)?),
     })
 }
 // ---------------------------------------------------------------------------------------------
@@ -2163,6 +2288,7 @@ mod tests {
             EthereumNativeForkV1::Deneb,
             EthereumNativeForkV1::Electra,
             EthereumNativeForkV1::Fulu,
+            EthereumNativeForkV1::Gloas,
         ] {
             assert_eq!(EthereumNativeForkV1::from(EthereumFork::from(fork)), fork);
         }

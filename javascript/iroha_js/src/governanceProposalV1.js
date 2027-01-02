@@ -327,10 +327,12 @@ const isTonNetwork = (network) =>
   network === "ton_mainnet" || network === "ton_testnet" || network === "ton_testnet_kusd";
 const SCCP_EXTERNAL_NETWORKS = Object.freeze([
   "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "ton_testnet_kusd",
-  "solana_mainnet",
+  "solana_testnet", "ethereum_sepolia",
 ]);
-const isSolanaNetwork = (network) => network === "solana_mainnet";
-const supplyBits = (network) => isTonNetwork(network) ? 96n : isSolanaNetwork(network) ? 64n : 128n;
+const isEvmNetwork = (network) =>
+  network === "ethereum_mainnet" || network === "bsc_mainnet" || network === "ethereum_sepolia";
+// Bits of the amounts that the chain's token holds.
+const sccpAmountBits = (network) => (isEvmNetwork(network) ? 128n : isTonNetwork(network) ? 96n : 64n);
 // The light client of ton_testnet verifies this route, which has none of its own.
 const hasLightClient = (network) => network !== "ton_testnet_kusd";
 const SCCP_ACTION_SUBJECTS = Object.freeze({
@@ -352,6 +354,7 @@ const SCCP_ACTION_SUBJECTS = Object.freeze({
   quarantine_revision: "forgery_hold",
   open_reconciliation: "forgery_hold",
   set_fast_pause_suspended: "fast_pause_control",
+  set_outbound_transfer_limit: "route",
 });
 const SCCP_ACTION_FIELDS = Object.freeze({
   register_route: ["revision", "deployment", "initial_committee", "max_wrapped_supply"],
@@ -371,6 +374,7 @@ const SCCP_ACTION_FIELDS = Object.freeze({
   attest_deployment_progress: ["revision", "at"],
   open_reconciliation: ["revision", "window_ms"],
   set_fast_pause_suspended: ["duration_ms"],
+  set_outbound_transfer_limit: ["max_amount"],
   set_parameters: ["next"],
 });
 // Three immutable maximum pause periods (sccp/params.rs), independent of live policy.
@@ -444,9 +448,12 @@ export function normalizeSccpRoute(value, context) {
     const payload = normalizeSccpActionPayload(action, entry.payload, key, `${label}.payload`);
     if (action === "register_route") {
       const deployment = payload.deployment.deployment;
-      const word = payload.deployment.family === "evm"
-        ? [...Array(12).fill(0), ...deployment.address] : deployment.master_account ?? deployment.route;
-      const destination = word.join(",");
+      const words = {
+        evm: () => [...Array(12).fill(0), ...deployment.address],
+        ton: () => deployment.master_account,
+        solana: () => deployment.bridge,
+      };
+      const destination = words[payload.deployment.family]().join(",");
       if (destinations.has(destination)) {
         throw new TypeError(`${label}.payload.deployment repeats a registered destination word`);
       }
@@ -502,7 +509,7 @@ function normalizeSccpActionPayload(action, value, network, context) {
       result.deployment = normalizeSccpDeployment(record.deployment, network, `${context}.deployment`);
       result.initial_committee = normalizeSccpCommitteePin(record.initial_committee, `${context}.initial_committee`);
       result.max_wrapped_supply = sccpAmount(record.max_wrapped_supply, 1n,
-        (1n << supplyBits(network.network)) - 1n, `${context}.max_wrapped_supply`);
+        (1n << sccpAmountBits(network.network)) - 1n, `${context}.max_wrapped_supply`);
       break;
     case "initialize_light_client": {
       const expected = exactRecord(record.expected, ["expected", "detail"], `${context}.expected`);
@@ -541,8 +548,8 @@ function normalizeSccpActionPayload(action, value, network, context) {
       });
       break;
     case "install_trusted_checkpoint":
-      if (isTonNetwork(network.network) || isSolanaNetwork(network.network)) {
-        throw new TypeError(`${context}.network must be an EVM network; other light clients read no checkpoints`);
+      if (!isEvmNetwork(network.network)) {
+        throw new TypeError(`${context}.network must be an EVM chain; other light clients read no checkpoints`);
       }
       result.checkpoint = normalizeSccpCheckpoint(record.checkpoint, `${context}.checkpoint`);
       break;
@@ -558,6 +565,11 @@ function normalizeSccpActionPayload(action, value, network, context) {
         throw new TypeError(`${context}.duration_ms exceeds three maximum pause periods`);
       }
       break;
+    case "set_outbound_transfer_limit":
+      // Null removes the limit.
+      result.max_amount = record.max_amount === null ? null
+        : sccpAmount(record.max_amount, 1n, (1n << 128n) - 1n, `${context}.max_amount`);
+      break;
     default:
       break;
   }
@@ -567,18 +579,7 @@ function normalizeSccpActionPayload(action, value, network, context) {
 function normalizeSccpDeployment(value, network, context) {
   const record = exactRecord(value, ["family", "deployment"], context);
   const label = `${context}.deployment`;
-  if (record.family === "solana" && isSolanaNetwork(network.network)) {
-    const deployed = exactRecord(record.deployment, ["program", "route", "program_hash"], label);
-    const program = byteArray(deployed.program, 32, `${label}.program`, { nonZero: true });
-    const route = byteArray(deployed.route, 32, `${label}.route`, { nonZero: true });
-    if (program.every((byte, index) => byte === route[index])) {
-      throw new TypeError(`${label}.route must differ from the program`);
-    }
-    return { family: "solana", deployment: {
-      program, route, program_hash: byteArray(deployed.program_hash, 32, `${label}.program_hash`),
-    } };
-  }
-  if (record.family === "evm" && !isTonNetwork(network.network) && !isSolanaNetwork(network.network)) {
+  if (record.family === "evm" && isEvmNetwork(network.network)) {
     const deployed = exactRecord(record.deployment, ["address", "runtime_code_hash"], label);
     return { family: "evm", deployment: {
       address: byteArray(deployed.address, 20, `${label}.address`, { nonZero: true }),
@@ -592,6 +593,14 @@ function normalizeSccpDeployment(value, network, context) {
       minter_code: normalizeSccpTonCode(deployed.minter_code, `${label}.minter_code`),
       wallet_code: normalizeSccpTonCode(deployed.wallet_code, `${label}.wallet_code`),
       bucket_code: normalizeSccpTonCode(deployed.bucket_code, `${label}.bucket_code`),
+    } };
+  }
+  if (record.family === "solana" && network.network === "solana_testnet") {
+    const deployed = exactRecord(record.deployment, ["program", "program_hash", "bridge"], label);
+    return { family: "solana", deployment: {
+      program: byteArray(deployed.program, 32, `${label}.program`, { nonZero: true }),
+      program_hash: byteArray(deployed.program_hash, 32, `${label}.program_hash`),
+      bridge: byteArray(deployed.bridge, 32, `${label}.bridge`, { nonZero: true }),
     } };
   }
   throw new TypeError(`${context}.family must match the external network`);
@@ -623,8 +632,9 @@ function normalizeSccpLightClientParams(value, network, context) {
     throw new TypeError(`${context}.network must match the action network`);
   }
   for (const field of jsonFields) {
-    const unused = field === "ws_bound_ms" ? isTonNetwork(network.network)
-      : field === "checkpoint_stride" && (isTonNetwork(network.network) || isSolanaNetwork(network.network));
+    // TON derives its bound from key blocks. Only EVM light clients store checkpoints.
+    const unused = (field === "ws_bound_ms" && isTonNetwork(network.network))
+      || (field === "checkpoint_stride" && !isEvmNetwork(network.network));
     result[field] = jsonUint(record[field], `${context}.${field}`, { allowZero: unused });
     if (unused && result[field] !== 0) {
       throw new TypeError(`${context}.${field} must be zero for this network`);

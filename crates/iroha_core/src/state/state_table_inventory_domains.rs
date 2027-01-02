@@ -63,18 +63,26 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Record,
         reason: "Application poll session and ballot scope identifiers bind a single descriptor and its sealed public roster.",
-        literals: &[
-            r"iroha.app.poll.result.v1",
-            r"iroha.app.poll.v1",
-            r"uranai.taira.sealed.v1",
-        ],
+        literals: &[r"iroha.app.poll.v1", r"uranai.taira.sealed.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The result digest of one application poll binds its session, sealed roster, counts and ordered public ballot records.",
+        literals: &[r"iroha.app.poll.result.v1"],
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "The SCCP foundation recipes name the light client modules that they select.",
+        reason: "The SCCP foundation recipes name their selected light client modules.",
         literals: &[
-            r"iroha.sccp.light_client.solana-mainnet.v1",
+            r"iroha.sccp.light_client.ethereum-mainnet.v2",
+            r"iroha.sccp.light_client.ethereum-sepolia.v1",
+            r"iroha.sccp.light_client.ethereum-sepolia.v2",
+            r"iroha.sccp.light_client.solana-testnet.v1",
+            r"iroha.sccp.light_client.solana-testnet.v2",
+            r"iroha.sccp.light_client.solana-testnet.v3",
+            r"iroha.sccp.light_client.solana-testnet.v4",
             r"iroha.sccp.light_client.ton-testnet.v2",
+            r"iroha.sccp.light_client.ton-testnet.v3",
         ],
     },
     OtherDomains {
@@ -426,7 +434,10 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Name,
         reason: "Wire identity of Taira's one certified anonymous Parliament activation; no selection binds it.",
-        literals: &[r"iroha.runtime.taira_parliament_bootstrap.schedule.v1"],
+        literals: &[
+            r"iroha.runtime.taira_parliament_bootstrap.schedule.v1",
+            r"iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1",
+        ],
     },
     OtherDomains {
         usage: Use::Record,
@@ -811,6 +822,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha:local-slash-publication:v1"],
     },
     OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "Checksum of one slot in the node-local file of SCCP certificates that validator shares made: it detects a torn or foreign slot and binds no State content",
+        literals: &[r"iroha:sccp-outbound-aggregate-slot:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Name,
         reason: "Schema identity of the retained native KAGEMUSHA A/B/C exchange result read by the signed test-chain fixture; selects the exact result layout, not a hash domain or State-content root",
         literals: &[r"iroha.kagemusha.native-abc-result.v1"],
@@ -934,6 +950,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Seed,
         reason: "Temporary network ID for deriving network-independent genesis parameters. Execution rebuilds the keyed State profile with the signed network identity.",
         literals: &[r"iroha:keyed-state:genesis-draft:v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Governance records the verified PQ opening for this network and slot.",
+        literals: &[r"iroha:pq-governance:pulse:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "The verified PQ opening identifies the sortition seed for this network and slot.",
+        literals: &[r"iroha:pq-governance:sortition:v1\0"],
     },
     OtherDomains {
         usage: Use::Record,

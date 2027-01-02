@@ -38,6 +38,9 @@ pub(super) struct TerminalInventory {
     pub(super) fee_intent: FeeIntentV1,
     /// Original beacon execution data, authenticated but never replayed.
     pub(super) beacon_bootstrap: Value,
+    /// Historical PQ seat digests remain covered by the original authorization.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub(super) pq_bootstrap: Option<Value>,
     pub(super) cleanup: CleanupV1,
     pub(super) timeouts: TimeoutsV1,
     pub(super) artifact_closure_sha256: String,

@@ -177,7 +177,7 @@ get fun `test recovery lost wallet prepared acknowledgement never credits twice`
         bouncedMessage(ack, walletOf(env, alice).address, grams("0.01")),
     );
     expect(jettonBalanceOf(env, alice)).toEqual(1000);
-    val retry = sendQuotedRetry(env, ack.operationId);
+    val retry = sendRetry(env, ack.operationId, env.minter.retryRequiredValue());
     expect(retry).toHaveAllSuccessfulTxs();
     expectEvents(
         retry,
@@ -211,7 +211,7 @@ get fun `test recovery lost wallet deletion acknowledgement retries only deletio
     val dropped = steps.at(steps.size() - 1).outMessages.at<SccpRecoveryAck>(0).loadBody();
     expect(dropped.result).toEqual(SCCP_RECEIPT_DROPPED);
     expect(minterStorage(env).recovery.load().count).toEqual(1);
-    val retry = sendQuotedRetry(env, dropped.operationId);
+    val retry = sendRetry(env, dropped.operationId, env.minter.retryRequiredValue());
     expect(retry).toHaveAllSuccessfulTxs();
     expect(retry).toNotHaveTx<SccpRecoveryDispatch>({});
     expect(jettonBalanceOf(env, alice)).toEqual(77);
@@ -236,11 +236,11 @@ get fun `test recovery wallet deletion with absent receipt fails closed without 
         createMessage({
             bounce: BounceMode.NoBounce,
             dest: state,
-            value: sccpWalletFloor(1),
+            value: sccpWalletRecoveryFloor(1),
             body: TopUpTons { queryId: 0 },
         }),
     );
-    val retry = sendQuotedRetry(env, ack.operationId);
+    val retry = sendRetry(env, ack.operationId, env.minter.retryRequiredValue());
     expect(retry).toHaveAllSuccessfulTxs();
     expect(retry).toNotHaveTx<SccpRecoveryDispatch>({});
     expect(jettonBalanceOf(env, alice)).toEqual(0);
@@ -276,6 +276,8 @@ get fun `test recovery full native minter rejects admission before signature or 
     storage.deployedBuckets = 1 << 55;
     storage.recovery = maximumRecoveryBook().toCell();
     setMinterStorage(env, storage);
+    // the callers that opened these operations paid their rent
+    setAccountBalance(env.minter.address, sccpMinterFloor(SCCP_RECOVERY_CAPACITY));
     val d = deliverDefault(env, 0, 77, testing.treasury("alice").address);
     val before = minterStorage(env).toCell().hash();
     expectOutcome(
@@ -309,7 +311,7 @@ get fun `test recovery native state sizes cover all 512 retained rows and receip
     expect(slots.insert(2, 2)).toBeTrue();
     expect(slots.insert(3, 3)).toBeTrue();
     storage.checkpoints = slots.toCell();
-    val maximumMinter = installPinned(storage, env.deployer, sccpMinterFloor() + grams("10"));
+    val maximumMinter = installPinned(storage, env.deployer, sccpMinterFloor(0) + grams("10"));
     val (mc, mb) = accountStorageUsed(maximumMinter.address);
     println("maximum recovery minter: {} cells, {} bits", mc, mb);
     expect(mc <= SCCP_MINTER_STATE_CELLS).toBeTrue();
@@ -341,12 +343,10 @@ get fun `test recovery native state sizes cover all 512 retained rows and receip
         .calculateSizeStrict(10000);
     println("maximum recovery wallet: {} cells, {} bits", wc, wb);
     println("maximum recovery bucket: {} cells, {} bits", bc, bb);
-    val receiptCells = SCCP_RECOVERY_CAPACITY * SCCP_RECEIPT_CELLS;
-    val receiptBits = SCCP_RECOVERY_CAPACITY * SCCP_RECEIPT_BITS;
-    expect(wc <= SCCP_WALLET_STATE_INIT_CELLS + receiptCells).toBeTrue();
-    expect(wb <= SCCP_WALLET_STATE_INIT_BITS + receiptBits).toBeTrue();
-    expect(bc <= SCCP_BUCKET_STATE_INIT_CELLS + receiptCells).toBeTrue();
-    expect(bb <= SCCP_BUCKET_STATE_INIT_BITS + receiptBits).toBeTrue();
+    expect(wc <= SCCP_WALLET_STATE_CELLS).toBeTrue();
+    expect(wb <= SCCP_WALLET_STATE_BITS).toBeTrue();
+    expect(bc <= SCCP_BUCKET_STATE_CELLS).toBeTrue();
+    expect(bb <= SCCP_BUCKET_STATE_BITS).toBeTrue();
 }
 
 /// Exact account data inspection and replacement for parser/capacity fixtures.
@@ -393,7 +393,7 @@ get fun `test recovery destination saturation precedes effect and stale deletion
             createMessage({ dest: {
                     workchain: 0,
                     stateInit: wallet.stateInit!,
-                }, value: sccpWalletFloor(SCCP_RECOVERY_CAPACITY) +
+                }, value: sccpWalletRecoveryFloor(SCCP_RECOVERY_CAPACITY) +
                     grams("1"), bounce: BounceMode.NoBounce, body: TopUpTons { queryId: 0 } }),
         ),
     ).toHaveSuccessfulDeploy({ to: wallet.address });
@@ -612,7 +612,7 @@ get fun `test recovery destination funding precedes receipt and monetary effect`
             createMessage({ dest: {
                     workchain: 0,
                     stateInit: wallet.stateInit!,
-                }, value: grams("0.005"), bounce: BounceMode.NoBounce, body: TopUpTons {
+                }, value: grams("0.01"), bounce: BounceMode.NoBounce, body: TopUpTons {
                     queryId: 0,
                 } }),
         ),
@@ -628,7 +628,7 @@ get fun `test recovery destination funding precedes receipt and monetary effect`
         7,
         0,
         env.deployer,
-        { value: grams("0.005"), bounce: true },
+        { value: grams("0.01"), bounce: true },
     );
     expect(poor).toHaveFailedTx<SccpRecoveryDispatch>({
         to: wallet.address,
@@ -736,7 +736,7 @@ get fun `test recovery concurrent retry cannot redirect original in flight exces
         createMessage({
             bounce: BounceMode.Only256BitsOfBody,
             dest: env.minter.address,
-            value: env.minter.retryRequiredValue(prepared.operationId),
+            value: env.minter.retryRequiredValue(),
             body: SccpRetry {
                 queryId: 99,
                 response: attacker,
@@ -800,7 +800,7 @@ get fun `test recovery a retry racing its in-flight original gets back its quote
     val bucket = env.minter.getBucketAddress(0);
     // A keeper retries while the consume is still in flight: its
     // confirmation queues behind the consume at the bucket.
-    val quote = env.minter.retryRequiredValue(operationId);
+    val quote = env.minter.retryRequiredValue();
     val retry = testing.processSingleTraceStep(
         keeper,
         createMessage({
@@ -905,7 +905,7 @@ get fun `test recovery destinations refuse dispatch, confirmation and deletion f
     val bucketBefore = recoveryAccountData(bucket.address);
     expect(WalletStorage.fromCell(walletBefore).recovery.load().count).toEqual(1);
     expect(BucketStorage.fromCell(bucketBefore).recovery.load().count).toEqual(1);
-    val value = sccpWalletFloor(1) + sccpBucketFloor(1) + grams("1");
+    val value = sccpWalletRecoveryFloor(2) + sccpBucketFloor(2) + grams("1");
     // A stranger's mint would credit tokens, and its deletion would erase the
     // receipt that keeps the pending mint from being repeated.
     val walletSent: array<SendResultList> = [
@@ -1055,7 +1055,7 @@ get fun `test recovery admission and acknowledgements stay funded at 512 retaine
     expect(env.minter.getSccpState().pendingSupply).toEqual(0);
     expect(env.minter.getSccpState().totalSupply).toEqual(84);
     expect(jettonBalanceOf(env, alice)).toEqual(84);
-    expect(testing.getAccountBalance(env.minter.address) >= sccpMinterFloor()).toBeTrue();
+    expect(testing.getAccountBalance(env.minter.address) >= sccpMinterFloor(0)).toBeTrue();
 }
 
 get fun `test recovery failed Finalized event keeps completed mint custody until one funded retry`() {
@@ -1094,7 +1094,7 @@ get fun `test recovery failed Finalized event keeps completed mint custody until
     expect(env.minter.getSccpState().opCount).toEqual(0);
     expect(jettonBalanceOf(env, alice)).toEqual(77);
     expect(env.minter.getSccpState().totalSupply).toEqual(77);
-    val retry = sendQuotedRetry(env, op);
+    val retry = sendRetry(env, op, env.minter.retryRequiredValue());
     expect(retry).toHaveAllSuccessfulTxs();
     expect(retry).toNotHaveTx<SccpRecoveryDispatch>({});
     expectEvents(
@@ -1133,7 +1133,7 @@ get fun `test recovery deepest dictionary path stays bounded at full custody`() 
     storage.recovery = book.toCell();
     setMinterStorage(env, storage);
     val before = minterStorage(env).toCell().hash();
-    val retry = sendQuotedRetry(env, 1);
+    val retry = sendRetry(env, 1, env.minter.retryRequiredValue());
     expect(retry).toHaveSuccessfulTx<SccpRetry>({ to: env.minter.address });
     expect(retry).toNotHaveTx<SccpRecoveryDispatch>({});
     reportGas(
@@ -1206,7 +1206,7 @@ get fun `test recovery deepest dictionary path stays bounded at full custody`() 
         bounced.getUsedGas({ to: env.minter.address, bounced: true }),
         SCCP_GAS_MINTER_BOUNCE,
     );
-    val retryFailed = sendQuotedRetry(env, 1);
+    val retryFailed = sendRetry(env, 1, env.minter.retryRequiredValue());
     expect(retryFailed).toHaveSuccessfulTx<SccpRetry>({ to: env.minter.address });
     reportGas(
         "recovery minter failed retry at 63 dictionary forks",
@@ -1215,164 +1215,82 @@ get fun `test recovery deepest dictionary path stays bounded at full custody`() 
     );
 }
 
-/// Delivers the mint of operation `operationId` to `wallet` as its minter,
-/// with `value`, and leaves its receipt retained: the deletion never comes.
-fun mintKeepingReceipt(
-    env: Env,
-    wallet: SccpTairaXorWallet,
-    operationId: int,
-    value: coins,
-): SendResult {
-    return testing.processSingleTraceStep(
-        env.minter.address,
-        createMessage({
-            bounce: BounceMode.Only256BitsOfBody,
-            dest: wallet.address,
-            value,
-            body: SccpRecoveryDispatch {
-                operationId,
-                stage: SCCP_RECOVERY_MINT,
-                attempt: 1,
-                nonce: 0,
-                count: 1,
-                amount: 10,
-                queryId: 0,
-                response: env.deployer,
-            },
-        }),
-    );
+/// A wallet or bucket with `count` open receipts that paid for them and then
+/// lost twenty years of rent while nobody used it.
+fun leaveIdle(target: address, stage: int, count: int) {
+    if (stage == SCCP_RECOVERY_MINT) {
+        var wallet = WalletStorage.fromCell(recoveryAccountData(target));
+        wallet.recovery = recoveryReceipts(stage, count).toCell();
+        replaceRecoveryAccountData(target, wallet.toCell());
+        setAccountBalance(target, sccpWalletRecoveryFloor(count) * 8 / 10);
+    } else {
+        var bucket = BucketStorage.fromCell(recoveryAccountData(target));
+        bucket.recovery = recoveryReceipts(stage, count).toCell();
+        replaceRecoveryAccountData(target, bucket.toCell());
+        setAccountBalance(target, sccpBucketFloor(count) * 8 / 10);
+    }
 }
 
-get fun `test recovery overlapping mints each fund only their own receipt`() {
+fun expectIdleRentPaidByLargerCall(stage: int) {
     val env = setupEnv();
     val alice = testing.treasury("alice").address;
-    finalizeOk(env, 0, 5, alice);
+    finalizeOk(env, 0, 100, alice);
+    val target = stage == SCCP_RECOVERY_MINT
+        ? walletOf(env, alice).address
+        : env.minter.getBucketAddress(0);
+    val floor = stage == SCCP_RECOVERY_MINT ? sccpWalletRecoveryFloor(401) : sccpBucketFloor(401);
+    leaveIdle(target, stage, 400);
+    val before = recoveryAccountData(target).hash();
+    val d = deliverDefault(env, 1, 7, alice);
+    val quote = finalizeValue(env, 1);
+    // the lost rent is more than the value of one receipt
+    expect(floor - testing.getAccountBalance(target) > sccpWalletRecoveryFloor(1)).toBeTrue();
+    val poor = sendFinalize(env, env.deployer, d, quote);
+    expect(poor).toHaveFailedTx<SccpRecoveryDispatch>({
+        to: target,
+        exitCode: SccpErrors.NotEnoughValue as int,
+    });
+    expect(recoveryAccountData(target).hash()).toEqual(before);
+    expect(jettonBalanceOf(env, alice)).toEqual(100);
+    expect(env.minter.getSccpState().totalSupply).toEqual(100);
+    // whatever stayed open completes with a retry; the message is unspent
+    val open = minterStorage(env).recovery.load().count;
+    println("stage {}: {} operations open after the refusal", stage, open);
+    if (open > 0) {
+        val id = minterStorage(env).recovery.load().nextId - 1;
+        expect(
+            sendRetry(env, id, env.minter.retryRequiredValue() + floor),
+        ).toHaveAllSuccessfulTxs();
+    }
+    expect(minterStorage(env).recovery.load().count).toEqual(0);
+    if (!isConsumedAt(env, 1)) {
+        expect(sendFinalize(env, env.deployer, d, quote + floor)).toHaveAllSuccessfulTxs();
+    }
+    expect(jettonBalanceOf(env, alice)).toEqual(107);
+    expect(env.minter.getSccpState().totalSupply).toEqual(107);
+    expect(testing.getAccountBalance(target) >= floor).toBeTrue();
+    expect(isConsumedAt(env, 1)).toBeTrue();
+}
+
+get fun `test rent lost by a bucket's open receipts refuses a mint before its effect and a larger call pays it`() {
+    expectIdleRentPaidByLargerCall(SCCP_RECOVERY_CONSUME);
+}
+
+get fun `test rent lost by a wallet's open receipts refuses a mint before its effect and a larger call pays it`() {
+    expectIdleRentPaidByLargerCall(SCCP_RECOVERY_MINT);
+}
+
+get fun `test a top-up of rent lets a mint at the quoted value pass hundreds of open receipts`() {
+    val env = setupEnv();
+    val alice = testing.treasury("alice").address;
+    finalizeOk(env, 0, 100, alice);
     val wallet = walletOf(env, alice);
-    // the first mint left the reserve of one receipt, already deleted
-    expect(testing.getAccountBalance(wallet.address)).toEqual(sccpWalletFloor(1));
-    // The line of a quote (§5.3.5), whatever the wallet already holds.
-    val line = sccpWalletFloor(1) + sccpGasFee(SCCP_GAS_WALLET_RECEIVE) + sccpGasFee(20000);
-    var held = 0;
-    repeat (20) {
-        held += 1;
-        val step = mintKeepingReceipt(env, wallet, 100 + held, line);
-        expect(step.outMessages.size()).toEqual(1);
-        expect(wallet.getWalletData().jettonBalance).toEqual(5 + 10 * held);
-        expect(testing.getAccountBalance(wallet.address)).toEqual(sccpWalletFloor(held));
-    }
+    leaveIdle(wallet.address, SCCP_RECOVERY_MINT, 400);
     expect(
-        WalletStorage.fromCell(recoveryAccountData(wallet.address)).recovery.load().count,
-    ).toEqual(20);
-    // one more without its own share is refused before the credit
-    val poor = sccpWalletFloor(21) - sccpWalletFloor(20);
-    val refused = mintKeepingReceipt(env, wallet, 200, poor);
-    expect(computeExitOf(refused.tx.load())).toEqual(SccpErrors.NotEnoughValue as int);
-    expect(wallet.getWalletData().jettonBalance).toEqual(205);
-    // deletions release receipts, and later mints reuse what they left
-    held = 0;
-    repeat (20) {
-        held += 1;
-        testing.processSingleTraceStep(
-            env.minter.address,
-            createMessage({
-                bounce: BounceMode.Only256BitsOfBody,
-                dest: wallet.address,
-                value: grams("0.05"),
-                body: SccpRecoveryDrop {
-                    operationId: 100 + held,
-                    stage: SCCP_RECOVERY_MINT,
-                    attempt: 1,
-                    queryId: 0,
-                    response: env.deployer,
-                },
-            }),
-        );
-    }
-    finalizeOk(env, 1, 5, alice);
-    expect(testing.getAccountBalance(wallet.address)).toEqual(sccpWalletFloor(20));
-    expect(wallet.getWalletData().jettonBalance).toEqual(210);
-}
-
-get fun `test recovery overlapping consumes each fund only their own receipt`() {
-    val env = setupEnv();
-    finalizeOk(env, 0, 5, testing.treasury("alice").address);
-    val bucket = bucketOf(env, 0);
-    expect(testing.getAccountBalance(bucket.address)).toEqual(sccpBucketFloor(1));
-    val line = sccpBucketFloor(1) + sccpGasFee(SCCP_GAS_RECOVERY);
-    var held = 0;
-    repeat (20) {
-        held += 1;
-        testing.processSingleTraceStep(
-            env.minter.address,
-            createMessage({
-                bounce: BounceMode.Only256BitsOfBody,
-                dest: bucket.address,
-                value: line,
-                body: SccpRecoveryDispatch {
-                    operationId: 100 + held,
-                    stage: SCCP_RECOVERY_CONSUME,
-                    attempt: 1,
-                    nonce: held,
-                    count: 1,
-                    amount: 0,
-                    queryId: 0,
-                    response: env.deployer,
-                },
-            }),
-        );
-        expect(bucket.isConsumed(held)).toBeTrue();
-        expect(testing.getAccountBalance(bucket.address)).toEqual(sccpBucketFloor(held));
-    }
-}
-
-get fun `test recovery retry is priced for the stages its chain has left`() {
-    val env = setupEnv();
-    val total = SCCP_MAX_DEPLOY_BUCKETS_PER_CALL;
-    val grace = sccpMinterStorageGrace();
-    val cursor = testing.createTraceIterationCursor(
-        env.deployer,
-        createMessage({
-            bounce: BounceMode.Only256BitsOfBody,
-            dest: env.minter.address,
-            value: env.minter.deployBucketsRequiredValue(total),
-            body: SccpDeployBuckets {
-                queryId: 0,
-                response: env.deployer,
-                count: total,
-            },
-        }),
-    );
-    // Buckets 0 and 1 complete; the acknowledgement of bucket 2 is lost.
-    recoverUntilDispatch(cursor, SCCP_RECOVERY_ACTIVATE);
-    recoverUntilDispatch(cursor, SCCP_RECOVERY_ACTIVATE);
-    val third = recoverUntilDispatch(cursor, SCCP_RECOVERY_ACTIVATE);
-    cursor.close();
-    val operationId = third.outMessages.at<SccpRecoveryAck>(0).loadBody().operationId;
-    val operation = minterStorage(env).recovery.load().operations.mustGet(operationId).load();
-    expect(operation.nonce).toEqual(2);
-    val left = total - 2;
-    expect(testing.getAccountBalance(env.minter.address) >= sccpMinterFloor()).toBeTrue();
-    val quote = env.minter.retryRequiredValue(operationId);
-    expect(quote).toEqual(sccpRetryRequiredValue(left) + grace);
-    expectOutcome(
-        sendRetry(env, operationId, sccpRetryRequiredValue(left) - 1),
-        SccpErrors.NotEnoughValue,
-    );
-    expect(sendRetry(env, operationId, quote)).toHaveAllSuccessfulTxs();
-    expect(minterStorage(env).recovery.load().count).toEqual(0);
-    expect(minterStorage(env).recovery.load().activatedBuckets).toEqual(total);
-
-    // A mint whose bucket is active has no activation left.
-    val alice = testing.treasury("alice").address;
-    val mint = testing.createTraceIterationCursor(
-        env.deployer,
-        recoveryFinalizeMessage(env, deliverDefault(env, 0, 77, alice)),
-    );
-    val credited = recoverUntilDispatch(mint, SCCP_RECOVERY_MINT);
-    mint.close();
-    val mintId = credited.outMessages.at<SccpRecoveryAck>(0).loadBody().operationId;
-    expect(env.minter.retryRequiredValue(mintId)).toEqual(sccpRetryRequiredValue(0) + grace);
-    expect(sendQuotedRetry(env, mintId)).toHaveAllSuccessfulTxs();
-    expect(jettonBalanceOf(env, alice)).toEqual(77);
-    expect(minterStorage(env).recovery.load().count).toEqual(0);
+        wallet.sendTopUpTons(env.deployer, 0, { value: sccpWalletRecoveryFloor(400) }),
+    ).toHaveSuccessfulTx<TopUpTons>({ to: wallet.address });
+    val d = deliverDefault(env, 1, 7, alice);
+    expect(sendFinalize(env, env.deployer, d, finalizeValue(env, 1))).toHaveAllSuccessfulTxs();
+    expect(jettonBalanceOf(env, alice)).toEqual(107);
+    expect(testing.getAccountBalance(wallet.address) >= sccpWalletRecoveryFloor(401)).toBeTrue();
 }

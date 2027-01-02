@@ -13,15 +13,8 @@
 //! Stored sets, freshness, fork bounds and checkpoints are applied by
 //! [`crate::light_client::ethereum`], which composes these checks.
 use core::fmt;
-use iroha_crypto::{
-    EthereumBlsCommitteeKeys, ethereum_bls_pop_fast_aggregate_verify,
-    ethereum_bls_pop_validate_public_keys,
-};
+use iroha_crypto::{ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_key};
 use sha2::{Digest as _, Sha256};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError},
-};
 /// A 32-byte Ethereum SSZ root.
 pub type Root = [u8; 32];
 /// Ethereum mainnet sync-committee size.
@@ -50,8 +43,17 @@ pub const FINALIZED_ROOT_GINDEX_ELECTRA: u64 = 169;
 pub const CURRENT_SYNC_COMMITTEE_GINDEX_ELECTRA: u64 = 86;
 /// `next_sync_committee` generalized index from Electra onward.
 pub const NEXT_SYNC_COMMITTEE_GINDEX_ELECTRA: u64 = 87;
-/// `execution_payload` generalized index in `BeaconBlockBody`.
+/// `finalized_checkpoint.root` generalized index from Gloas onward.
+pub const FINALIZED_ROOT_GINDEX_GLOAS: u64 = 735;
+/// `current_sync_committee` generalized index from Gloas onward.
+pub const CURRENT_SYNC_COMMITTEE_GINDEX_GLOAS: u64 = 2_945;
+/// `next_sync_committee` generalized index from Gloas onward.
+pub const NEXT_SYNC_COMMITTEE_GINDEX_GLOAS: u64 = 2_946;
+/// `execution_payload` generalized index in `BeaconBlockBody`, Capella through Fulu.
 pub const EXECUTION_PAYLOAD_GINDEX: u64 = 25;
+/// `signed_execution_payload_bid.message.parent_block_hash` generalized index in
+/// `BeaconBlockBody` from Gloas onward.
+pub const EXECUTION_BLOCK_HASH_GINDEX_GLOAS: u64 = 2_856;
 const ZERO_ROOT: Root = [0; 32];
 /// Errors returned while validating Ethereum light-client data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,19 +180,39 @@ pub enum EthereumFork {
     Electra,
     /// Fulu.
     Fulu,
+    /// Gloas.
+    Gloas,
+}
+/// Merkle layout of `BeaconState`, which fixes the depth of every light-client branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EthereumStateLayout {
+    /// Altair through Deneb.
+    PreElectra,
+    /// Electra and Fulu.
+    Electra,
+    /// Gloas.
+    Gloas,
 }
 impl EthereumFork {
     /// Every supported fork in activation order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Altair,
         Self::Bellatrix,
         Self::Capella,
         Self::Deneb,
         Self::Electra,
         Self::Fulu,
+        Self::Gloas,
     ];
-    const fn uses_electra_state_layout(self) -> bool {
-        matches!(self, Self::Electra | Self::Fulu)
+    /// Layout of this fork's `BeaconState`.
+    pub(crate) const fn state_layout(self) -> EthereumStateLayout {
+        match self {
+            Self::Altair | Self::Bellatrix | Self::Capella | Self::Deneb => {
+                EthereumStateLayout::PreElectra
+            }
+            Self::Electra | Self::Fulu => EthereumStateLayout::Electra,
+            Self::Gloas => EthereumStateLayout::Gloas,
+        }
     }
 }
 /// Activation parameters for one fixed Ethereum fork.
@@ -218,9 +240,11 @@ impl ForkActivation {
 pub struct ForkSchedule {
     genesis_validators_root: Root,
     activations: [ForkActivation; 6],
+    gloas: Option<ForkActivation>,
 }
 impl ForkSchedule {
-    /// Validate and construct a complete Altair-through-Fulu schedule.
+    /// Validate and construct a complete Altair-through-Fulu schedule, continued by Gloas when
+    /// `gloas` is set.
     ///
     /// Activation epochs must be nondecreasing (multiple forks at genesis are
     /// valid on development networks), and all fork versions must be unique.
@@ -231,44 +255,46 @@ impl ForkSchedule {
     pub fn new(
         genesis_validators_root: Root,
         activations: [ForkActivation; 6],
+        gloas: Option<ForkActivation>,
     ) -> Result<Self, EthereumLightClientError> {
         if genesis_validators_root == ZERO_ROOT {
             return Err(EthereumLightClientError::ZeroGenesisValidatorsRoot);
         }
-        if activations
-            .windows(2)
-            .any(|pair| pair[0].epoch > pair[1].epoch)
-        {
-            return Err(EthereumLightClientError::InvalidForkSchedule(
-                "activation epochs must be nondecreasing",
-            ));
-        }
-        for (index, activation) in activations.iter().enumerate() {
-            if activations[..index]
-                .iter()
-                .any(|prior| prior.version == activation.version)
-            {
-                return Err(EthereumLightClientError::InvalidForkSchedule(
-                    "fork versions must be unique",
-                ));
-            }
-        }
-        Ok(Self {
+        let schedule = Self {
             genesis_validators_root,
             activations,
-        })
+            gloas,
+        };
+        for (index, (_, activation)) in schedule.activations().enumerate() {
+            for (_, prior) in schedule.activations().take(index) {
+                if prior.epoch > activation.epoch {
+                    return Err(EthereumLightClientError::InvalidForkSchedule(
+                        "activation epochs must be nondecreasing",
+                    ));
+                }
+                if prior.version == activation.version {
+                    return Err(EthereumLightClientError::InvalidForkSchedule(
+                        "fork versions must be unique",
+                    ));
+                }
+            }
+        }
+        Ok(schedule)
     }
     /// Return the genesis validators root.
     pub const fn genesis_validators_root(&self) -> Root {
         self.genesis_validators_root
     }
-    /// Return the activation parameters for a supported fork.
-    pub const fn activation(&self, fork: EthereumFork) -> ForkActivation {
-        self.activations[fork as usize]
+    /// Return the activation parameters of `fork`, or `None` when this schedule ends before it.
+    pub fn activation(&self, fork: EthereumFork) -> Option<ForkActivation> {
+        self.activations()
+            .find_map(|(scheduled, activation)| (scheduled == fork).then_some(activation))
     }
-    /// Return every activation in fork order.
-    pub const fn activations(&self) -> [ForkActivation; 6] {
-        self.activations
+    /// Every scheduled fork with its activation, in fork order.
+    pub fn activations(&self) -> impl Iterator<Item = (EthereumFork, ForkActivation)> + '_ {
+        EthereumFork::ALL
+            .into_iter()
+            .zip(self.activations.into_iter().chain(self.gloas))
     }
     /// Select the active fork for a slot.
     ///
@@ -281,7 +307,7 @@ impl ForkSchedule {
     ) -> Result<(EthereumFork, ForkActivation), EthereumLightClientError> {
         let epoch = slot / SLOTS_PER_EPOCH;
         let mut selected = None;
-        for (fork, activation) in EthereumFork::ALL.into_iter().zip(self.activations) {
+        for (fork, activation) in self.activations() {
             if activation.epoch <= epoch {
                 selected = Some((fork, activation));
             }
@@ -301,18 +327,22 @@ pub struct LightClientGeneralizedIndices {
 }
 /// Return the light-client generalized indices for a supported fork.
 pub const fn generalized_indices(fork: EthereumFork) -> LightClientGeneralizedIndices {
-    if fork.uses_electra_state_layout() {
-        LightClientGeneralizedIndices {
-            finalized_root: FINALIZED_ROOT_GINDEX_ELECTRA,
-            current_sync_committee: CURRENT_SYNC_COMMITTEE_GINDEX_ELECTRA,
-            next_sync_committee: NEXT_SYNC_COMMITTEE_GINDEX_ELECTRA,
-        }
-    } else {
-        LightClientGeneralizedIndices {
+    match fork.state_layout() {
+        EthereumStateLayout::PreElectra => LightClientGeneralizedIndices {
             finalized_root: FINALIZED_ROOT_GINDEX_PRE_ELECTRA,
             current_sync_committee: CURRENT_SYNC_COMMITTEE_GINDEX_PRE_ELECTRA,
             next_sync_committee: NEXT_SYNC_COMMITTEE_GINDEX_PRE_ELECTRA,
-        }
+        },
+        EthereumStateLayout::Electra => LightClientGeneralizedIndices {
+            finalized_root: FINALIZED_ROOT_GINDEX_ELECTRA,
+            current_sync_committee: CURRENT_SYNC_COMMITTEE_GINDEX_ELECTRA,
+            next_sync_committee: NEXT_SYNC_COMMITTEE_GINDEX_ELECTRA,
+        },
+        EthereumStateLayout::Gloas => LightClientGeneralizedIndices {
+            finalized_root: FINALIZED_ROOT_GINDEX_GLOAS,
+            current_sync_committee: CURRENT_SYNC_COMMITTEE_GINDEX_GLOAS,
+            next_sync_committee: NEXT_SYNC_COMMITTEE_GINDEX_GLOAS,
+        },
     }
 }
 /// Return the sync-committee period containing `slot`.
@@ -458,6 +488,8 @@ impl DenebExecutionPayloadHeader {
 }
 /// Fixed execution-payload Merkle branch at generalized index 25.
 pub type ExecutionBranch = [Root; 4];
+/// Fixed execution-block-hash Merkle branch at generalized index 2,856.
+pub type GloasExecutionBranch = [Root; 11];
 /// Official fork-specific SSZ `LightClientHeader`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightClientHeader {
@@ -507,6 +539,19 @@ pub enum LightClientHeader {
         /// Execution payload branch in the beacon block body.
         execution_branch: ExecutionBranch,
     },
+    /// Gloas header, which names an execution block by its hash alone.
+    ///
+    /// The payload of a Gloas slot is revealed after its beacon block and may be withheld. The
+    /// beacon block therefore commits, in its payload bid, to the execution block it builds on,
+    /// and that block is final once the beacon block is.
+    Gloas {
+        /// Beacon header.
+        beacon: BeaconBlockHeader,
+        /// Hash of the execution block that the beacon block builds on.
+        execution_block_hash: Root,
+        /// Branch of that hash in the beacon block body.
+        execution_branch: GloasExecutionBranch,
+    },
 }
 /// Execution-layer fields authenticated by a Capella-or-later light-client header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,7 +580,8 @@ impl LightClientHeader {
             | Self::Capella { beacon, .. }
             | Self::Deneb { beacon, .. }
             | Self::Electra { beacon, .. }
-            | Self::Fulu { beacon, .. } => beacon,
+            | Self::Fulu { beacon, .. }
+            | Self::Gloas { beacon, .. } => beacon,
         }
     }
     /// Return the closed fork variant carried by the header.
@@ -547,15 +593,17 @@ impl LightClientHeader {
             Self::Deneb { .. } => EthereumFork::Deneb,
             Self::Electra { .. } => EthereumFork::Electra,
             Self::Fulu { .. } => EthereumFork::Fulu,
+            Self::Gloas { .. } => EthereumFork::Gloas,
         }
     }
     /// Return execution-layer fields authenticated by this header, if present.
     ///
     /// Altair and Bellatrix light-client headers do not carry an execution
-    /// payload proof and therefore return `None`.
+    /// payload proof, and a Gloas header authenticates a block hash only
+    /// ([`Self::execution_block_hash`]). They therefore return `None`.
     pub fn authenticated_execution_block(&self) -> Option<AuthenticatedExecutionBlock> {
         let capella = match self {
-            Self::Altair { .. } | Self::Bellatrix { .. } => return None,
+            Self::Altair { .. } | Self::Bellatrix { .. } | Self::Gloas { .. } => return None,
             Self::Capella { execution, .. } => execution,
             Self::Deneb { execution, .. }
             | Self::Electra { execution, .. }
@@ -571,14 +619,33 @@ impl LightClientHeader {
             block_hash: capella.block_hash,
         })
     }
-    fn execution_root_and_branch(&self) -> Option<(Root, &ExecutionBranch)> {
+    /// Hash of the execution block that this header authenticates, if any.
+    pub const fn execution_block_hash(&self) -> Option<Root> {
+        match self {
+            Self::Altair { .. } | Self::Bellatrix { .. } => None,
+            Self::Capella { execution, .. } => Some(execution.block_hash),
+            Self::Deneb { execution, .. }
+            | Self::Electra { execution, .. }
+            | Self::Fulu { execution, .. } => Some(execution.capella.block_hash),
+            Self::Gloas {
+                execution_block_hash,
+                ..
+            } => Some(*execution_block_hash),
+        }
+    }
+    /// The execution leaf of this header with its generalized index and branch in the body.
+    fn execution_leaf(&self) -> Option<(Root, u64, &[Root])> {
         match self {
             Self::Altair { .. } | Self::Bellatrix { .. } => None,
             Self::Capella {
                 execution,
                 execution_branch,
                 ..
-            } => Some((execution.hash_tree_root(), execution_branch)),
+            } => Some((
+                execution.hash_tree_root(),
+                EXECUTION_PAYLOAD_GINDEX,
+                execution_branch,
+            )),
             Self::Deneb {
                 execution,
                 execution_branch,
@@ -593,39 +660,48 @@ impl LightClientHeader {
                 execution,
                 execution_branch,
                 ..
-            } => Some((execution.hash_tree_root(), execution_branch)),
+            } => Some((
+                execution.hash_tree_root(),
+                EXECUTION_PAYLOAD_GINDEX,
+                execution_branch,
+            )),
+            Self::Gloas {
+                execution_block_hash,
+                execution_branch,
+                ..
+            } => Some((
+                *execution_block_hash,
+                EXECUTION_BLOCK_HASH_GINDEX_GLOAS,
+                execution_branch,
+            )),
         }
     }
     /// Compute the canonical fork-specific SSZ `hash_tree_root`.
     pub fn hash_tree_root(&self) -> Root {
-        match self.execution_root_and_branch() {
+        match self.execution_leaf() {
             None => self.beacon().hash_tree_root(),
-            Some((execution_root, execution_branch)) => merkleize(&[
-                self.beacon().hash_tree_root(),
-                execution_root,
-                merkleize(execution_branch),
-            ]),
+            Some((leaf, _, branch)) => {
+                merkleize(&[self.beacon().hash_tree_root(), leaf, merkleize(branch)])
+            }
         }
     }
-    /// Check the fork variant against the schedule and the execution payload branch against the
-    /// beacon body root.
+    /// Check the fork variant against the schedule and the execution branch against the beacon
+    /// body root.
     ///
     /// # Errors
     ///
     /// Returns an error when the slot precedes Altair, the fork variant differs from the
-    /// schedule, or the execution branch does not prove the payload header.
+    /// schedule, or the execution branch does not prove the payload header or block hash.
     pub fn validate(&self, schedule: &ForkSchedule) -> Result<(), EthereumLightClientError> {
         let (expected, _) = schedule.fork_at_slot(self.beacon().slot)?;
         let actual = self.fork();
         if expected != actual {
             return Err(EthereumLightClientError::HeaderForkMismatch { expected, actual });
         }
-        let Some((execution_root, execution_branch)) = self.execution_root_and_branch() else {
+        let Some((leaf, gindex, branch)) = self.execution_leaf() else {
             return Ok(());
         };
-        if merkle_root_from_branch(execution_root, EXECUTION_PAYLOAD_GINDEX, execution_branch)
-            != Some(self.beacon().body_root)
-        {
+        if merkle_root_from_branch(leaf, gindex, branch) != Some(self.beacon().body_root) {
             return Err(EthereumLightClientError::InvalidExecutionBranch);
         }
         Ok(())
@@ -707,111 +783,12 @@ impl SyncCommittee {
     ///
     /// Returns the first invalid position, or the aggregate-key error.
     pub fn validate(&self) -> Result<(), EthereumLightClientError> {
-        VALIDATED_COMMITTEES.validate(self)
-    }
-}
-/// One sync committee with its decoded keys (about 80 KiB).
-struct DecodedCommittee {
-    committee: SyncCommittee,
-    keys: EthereumBlsCommitteeKeys,
-}
-impl DecodedCommittee {
-    /// Decode all 512 keys, or return `None` when their memory cannot be reserved.
-    fn new(committee: &SyncCommittee) -> Option<Arc<Self>> {
-        #[cfg(test)]
-        COMMITTEE_DECODINGS.with(|count| count.set(count.get() + 1));
-        let keys =
-            EthereumBlsCommitteeKeys::decode(&committee.pubkeys.map(BlsPublicKey::to_bytes))?;
-        Some(Arc::new(Self {
-            committee: *committee,
-            keys,
-        }))
-    }
-}
-#[cfg(test)]
-thread_local! {
-    static COMMITTEE_DECODINGS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-/// The most recently used decoded committees of this process.
-///
-/// Decoding 512 keys takes nearly all the time of one update's verification, and one committee
-/// signs every update of its 27-hour period. An entry answers only for the identical committee and
-/// decides as a fresh decoding does, so the cache never influences a verdict.
-struct CommitteeCache {
-    recent: Mutex<VecDeque<Arc<DecodedCommittee>>>,
-    capacity: usize,
-}
-/// Committees that verified a signature. They come from stored sets, so a submitter cannot insert
-/// one, and at most 14 periods are fresh under the 14-day weak-subjectivity bound.
-static SIGNING_COMMITTEES: CommitteeCache = CommitteeCache::new(16);
-/// Committees whose 513 keys are all valid, as updates announce them. The update is not verified
-/// at that point, so anyone can displace these; that costs one decoding.
-static VALIDATED_COMMITTEES: CommitteeCache = CommitteeCache::new(2);
-impl CommitteeCache {
-    const fn new(capacity: usize) -> Self {
-        Self {
-            recent: Mutex::new(VecDeque::new()),
-            capacity,
+        for (position, public_key) in self.pubkeys.iter().enumerate() {
+            ethereum_bls_pop_validate_public_key(&public_key.0)
+                .map_err(|_| EthereumLightClientError::InvalidCommitteePublicKey(position))?;
         }
-    }
-    fn find(&self, committee: &SyncCommittee) -> Option<Arc<DecodedCommittee>> {
-        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        let position = recent
-            .iter()
-            .position(|entry| entry.committee == *committee)?;
-        let entry = recent.remove(position)?;
-        recent.push_back(Arc::clone(&entry));
-        Some(entry)
-    }
-    fn insert(&self, entry: &Arc<DecodedCommittee>) {
-        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        // Another thread may have decoded the same committee meanwhile.
-        recent.retain(|other| other.committee != entry.committee);
-        while recent.len() >= self.capacity {
-            recent.pop_front();
-        }
-        recent.push_back(Arc::clone(entry));
-    }
-    /// Run `KeyValidate` over the keys of `committee`, decoding a committee known here once.
-    fn validate(&self, committee: &SyncCommittee) -> Result<(), EthereumLightClientError> {
-        if self.find(committee).is_some() {
-            return Ok(());
-        }
-        let decoded = DecodedCommittee::new(committee);
-        let invalid = match &decoded {
-            Some(entry) => entry.keys.first_invalid(),
-            None => ethereum_bls_pop_validate_public_keys(
-                &committee.pubkeys.map(BlsPublicKey::to_bytes),
-            )
-            .err(),
-        };
-        if let Some(position) = invalid {
-            return Err(EthereumLightClientError::InvalidCommitteePublicKey(
-                position,
-            ));
-        }
-        ethereum_bls_pop_validate_public_keys(&[committee.aggregate_pubkey.0])
-            .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)?;
-        if let Some(entry) = &decoded {
-            self.insert(entry);
-        }
-        Ok(())
-    }
-    /// Return the decoded keys of the signing `committee`, taking them from `validated` when it
-    /// was just learned. `None` means that their memory cannot be reserved.
-    fn signing(
-        &self,
-        validated: &Self,
-        committee: &SyncCommittee,
-    ) -> Option<Arc<DecodedCommittee>> {
-        if let Some(entry) = self.find(committee) {
-            return Some(entry);
-        }
-        let entry = validated
-            .find(committee)
-            .or_else(|| DecodedCommittee::new(committee))?;
-        self.insert(&entry);
-        Some(entry)
+        ethereum_bls_pop_validate_public_key(&self.aggregate_pubkey.0)
+            .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)
     }
 }
 /// Official SSZ `SyncAggregate` (`Bitvector[512]` plus one BLS signature).
@@ -861,12 +838,39 @@ pub enum CurrentSyncCommitteeBranch {
     PreElectra([Root; 5]),
     /// Electra and Fulu (`floorlog2(86) == 6`).
     Electra([Root; 6]),
+    /// Gloas (`floorlog2(2945) == 11`).
+    Gloas([Root; 11]),
 }
 impl CurrentSyncCommitteeBranch {
+    /// The branch of `fork`, or an error when `roots` has another length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EthereumLightClientError::CurrentCommitteeBranchForkMismatch`].
+    pub fn from_roots(
+        fork: EthereumFork,
+        roots: &[Root],
+    ) -> Result<Self, EthereumLightClientError> {
+        match fork.state_layout() {
+            EthereumStateLayout::PreElectra => roots.try_into().map(Self::PreElectra),
+            EthereumStateLayout::Electra => roots.try_into().map(Self::Electra),
+            EthereumStateLayout::Gloas => roots.try_into().map(Self::Gloas),
+        }
+        .map_err(|_| EthereumLightClientError::CurrentCommitteeBranchForkMismatch)
+    }
+    /// Siblings from the leaf to the root.
+    pub const fn as_slice(&self) -> &[Root] {
+        match self {
+            Self::PreElectra(branch) => branch,
+            Self::Electra(branch) => branch,
+            Self::Gloas(branch) => branch,
+        }
+    }
     fn as_slice_for_fork(&self, fork: EthereumFork) -> Result<&[Root], EthereumLightClientError> {
-        match (fork.uses_electra_state_layout(), self) {
-            (false, Self::PreElectra(branch)) => Ok(branch),
-            (true, Self::Electra(branch)) => Ok(branch),
+        match (fork.state_layout(), self) {
+            (EthereumStateLayout::PreElectra, Self::PreElectra(branch)) => Ok(branch),
+            (EthereumStateLayout::Electra, Self::Electra(branch)) => Ok(branch),
+            (EthereumStateLayout::Gloas, Self::Gloas(branch)) => Ok(branch),
             _ => Err(EthereumLightClientError::CurrentCommitteeBranchForkMismatch),
         }
     }
@@ -878,12 +882,39 @@ pub enum FinalityBranch {
     PreElectra([Root; 6]),
     /// Electra and Fulu (`floorlog2(169) == 7`).
     Electra([Root; 7]),
+    /// Gloas (`floorlog2(735) == 9`).
+    Gloas([Root; 9]),
 }
 impl FinalityBranch {
+    /// The branch of `fork`, or an error when `roots` has another length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EthereumLightClientError::FinalityBranchForkMismatch`].
+    pub fn from_roots(
+        fork: EthereumFork,
+        roots: &[Root],
+    ) -> Result<Self, EthereumLightClientError> {
+        match fork.state_layout() {
+            EthereumStateLayout::PreElectra => roots.try_into().map(Self::PreElectra),
+            EthereumStateLayout::Electra => roots.try_into().map(Self::Electra),
+            EthereumStateLayout::Gloas => roots.try_into().map(Self::Gloas),
+        }
+        .map_err(|_| EthereumLightClientError::FinalityBranchForkMismatch)
+    }
+    /// Siblings from the leaf to the root.
+    pub const fn as_slice(&self) -> &[Root] {
+        match self {
+            Self::PreElectra(branch) => branch,
+            Self::Electra(branch) => branch,
+            Self::Gloas(branch) => branch,
+        }
+    }
     fn as_slice_for_fork(&self, fork: EthereumFork) -> Result<&[Root], EthereumLightClientError> {
-        match (fork.uses_electra_state_layout(), self) {
-            (false, Self::PreElectra(branch)) => Ok(branch),
-            (true, Self::Electra(branch)) => Ok(branch),
+        match (fork.state_layout(), self) {
+            (EthereumStateLayout::PreElectra, Self::PreElectra(branch)) => Ok(branch),
+            (EthereumStateLayout::Electra, Self::Electra(branch)) => Ok(branch),
+            (EthereumStateLayout::Gloas, Self::Gloas(branch)) => Ok(branch),
             _ => Err(EthereumLightClientError::FinalityBranchForkMismatch),
         }
     }
@@ -895,12 +926,39 @@ pub enum NextSyncCommitteeBranch {
     PreElectra([Root; 5]),
     /// Electra and Fulu (`floorlog2(87) == 6`).
     Electra([Root; 6]),
+    /// Gloas (`floorlog2(2946) == 11`).
+    Gloas([Root; 11]),
 }
 impl NextSyncCommitteeBranch {
+    /// The branch of `fork`, or an error when `roots` has another length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EthereumLightClientError::NextCommitteeBranchForkMismatch`].
+    pub fn from_roots(
+        fork: EthereumFork,
+        roots: &[Root],
+    ) -> Result<Self, EthereumLightClientError> {
+        match fork.state_layout() {
+            EthereumStateLayout::PreElectra => roots.try_into().map(Self::PreElectra),
+            EthereumStateLayout::Electra => roots.try_into().map(Self::Electra),
+            EthereumStateLayout::Gloas => roots.try_into().map(Self::Gloas),
+        }
+        .map_err(|_| EthereumLightClientError::NextCommitteeBranchForkMismatch)
+    }
+    /// Siblings from the leaf to the root.
+    pub const fn as_slice(&self) -> &[Root] {
+        match self {
+            Self::PreElectra(branch) => branch,
+            Self::Electra(branch) => branch,
+            Self::Gloas(branch) => branch,
+        }
+    }
     fn as_slice_for_fork(&self, fork: EthereumFork) -> Result<&[Root], EthereumLightClientError> {
-        match (fork.uses_electra_state_layout(), self) {
-            (false, Self::PreElectra(branch)) => Ok(branch),
-            (true, Self::Electra(branch)) => Ok(branch),
+        match (fork.state_layout(), self) {
+            (EthereumStateLayout::PreElectra, Self::PreElectra(branch)) => Ok(branch),
+            (EthereumStateLayout::Electra, Self::Electra(branch)) => Ok(branch),
+            (EthereumStateLayout::Gloas, Self::Gloas(branch)) => Ok(branch),
             _ => Err(EthereumLightClientError::NextCommitteeBranchForkMismatch),
         }
     }
@@ -1028,8 +1086,7 @@ impl LightClientUpdate {
         }
         Ok(())
     }
-    /// Verify the aggregate signature against the committee of `period(signature_slot)`, which
-    /// must come from verified state.
+    /// Verify the aggregate signature against the committee of `period(signature_slot)`.
     ///
     /// # Errors
     ///
@@ -1040,43 +1097,19 @@ impl LightClientUpdate {
         committee: &SyncCommittee,
         schedule: &ForkSchedule,
     ) -> Result<(), EthereumLightClientError> {
+        #[expect(
+            clippy::large_stack_arrays,
+            reason = "The protocol fixes 512 keys; bounded stack scratch avoids unadmitted verifier allocations"
+        )]
+        let mut selected = [[0; 48]; SYNC_COMMITTEE_SIZE];
+        let count =
+            selected_participant_public_keys(committee, self.sync_aggregate.bits(), &mut selected);
         let signing_root =
             sync_committee_signing_root(&self.attested_header, self.signature_slot, schedule)?;
-        verify_sync_aggregate(
-            SIGNING_COMMITTEES
-                .signing(&VALIDATED_COMMITTEES, committee)
-                .as_deref(),
-            committee,
-            &self.sync_aggregate,
-            &signing_root,
-        )
-        .map_err(|_| EthereumLightClientError::InvalidSyncCommitteeSignature)
+        let signature = self.sync_aggregate.signature().to_bytes();
+        ethereum_bls_pop_fast_aggregate_verify(&selected[..count], &signing_root, &signature)
+            .map_err(|_| EthereumLightClientError::InvalidSyncCommitteeSignature)
     }
-}
-/// Verify `aggregate` with the `decoded` keys of `committee`, or from its compressed keys when
-/// memory for the decoded ones was refused.
-fn verify_sync_aggregate(
-    decoded: Option<&DecodedCommittee>,
-    committee: &SyncCommittee,
-    aggregate: &SyncAggregate,
-    signing_root: &Root,
-) -> Result<(), iroha_crypto::Error> {
-    let signature = aggregate.signature().to_bytes();
-    if let Some(decoded) = decoded {
-        let bits = aggregate.bits();
-        let positions = (0..SYNC_COMMITTEE_SIZE)
-            .filter(|position| bits[position / 8] & (1_u8 << (position % 8)) != 0);
-        return decoded
-            .keys
-            .fast_aggregate_verify(positions, signing_root, &signature);
-    }
-    #[expect(
-        clippy::large_stack_arrays,
-        reason = "The protocol fixes 512 keys; stack scratch needs no memory from the allocator that refused it"
-    )]
-    let mut selected = [[0; 48]; SYNC_COMMITTEE_SIZE];
-    let count = selected_participant_public_keys(committee, aggregate.bits(), &mut selected);
-    ethereum_bls_pop_fast_aggregate_verify(&selected[..count], signing_root, &signature)
 }
 /// Compute the native Ethereum `DOMAIN_SYNC_COMMITTEE` signing root.
 ///
@@ -1248,8 +1281,18 @@ mod tests {
                 ForkActivation::new(epochs[4], [5, 0, 0, 0]),
                 ForkActivation::new(epochs[5], [6, 0, 0, 0]),
             ],
+            None,
         )
         .expect("valid test schedule")
+    }
+    fn gloas_schedule(epoch: u64) -> ForkSchedule {
+        let fulu = schedule_with_epochs([0, 0, 0, 0, 0, 0]);
+        ForkSchedule::new(
+            fulu.genesis_validators_root,
+            fulu.activations,
+            Some(ForkActivation::new(epoch, [7, 0, 0, 0])),
+        )
+        .expect("valid Gloas schedule")
     }
     fn altair_schedule() -> ForkSchedule {
         schedule_with_epochs([0, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX])
@@ -1391,7 +1434,7 @@ mod tests {
         }
     }
     #[test]
-    fn generalized_indices_switch_only_at_electra() {
+    fn generalized_indices_switch_at_electra_and_gloas() {
         assert_eq!(
             generalized_indices(EthereumFork::Deneb),
             LightClientGeneralizedIndices {
@@ -1411,6 +1454,14 @@ mod tests {
         assert_eq!(
             generalized_indices(EthereumFork::Fulu),
             generalized_indices(EthereumFork::Electra)
+        );
+        assert_eq!(
+            generalized_indices(EthereumFork::Gloas),
+            LightClientGeneralizedIndices {
+                finalized_root: 735,
+                current_sync_committee: 2_945,
+                next_sync_committee: 2_946,
+            }
         );
         assert_eq!(sync_committee_period_at_slot(8_191), 0);
         assert_eq!(sync_committee_period_at_slot(8_192), 1);
@@ -1474,7 +1525,7 @@ mod tests {
     #[test]
     fn fork_schedule_is_closed_ordered_and_validated() {
         assert_eq!(
-            ForkSchedule::new(root(1), [ForkActivation::new(0, [0; 4]); 6]),
+            ForkSchedule::new(root(1), [ForkActivation::new(0, [0; 4]); 6], None),
             Err(EthereumLightClientError::InvalidForkSchedule(
                 "fork versions must be unique"
             ))
@@ -1486,13 +1537,13 @@ mod tests {
         }
         activations[3] = ForkActivation::new(1, [3, 0, 0, 1]);
         assert_eq!(
-            ForkSchedule::new(root(1), activations),
+            ForkSchedule::new(root(1), activations, None),
             Err(EthereumLightClientError::InvalidForkSchedule(
                 "activation epochs must be nondecreasing"
             ))
         );
         assert_eq!(
-            ForkSchedule::new(ZERO_ROOT, [ForkActivation::new(0, [1, 0, 0, 0]); 6]),
+            ForkSchedule::new(ZERO_ROOT, [ForkActivation::new(0, [1, 0, 0, 0]); 6], None),
             Err(EthereumLightClientError::ZeroGenesisValidatorsRoot)
         );
         let schedule = schedule_with_epochs([1, 2, 3, 4, 5, 6]);
@@ -1506,11 +1557,136 @@ mod tests {
                 .map(|(fork, _)| fork),
             Ok(EthereumFork::Fulu)
         );
-        assert_eq!(schedule.activations()[2].epoch(), 3);
         assert_eq!(
-            schedule.activation(EthereumFork::Deneb).version(),
-            [4, 0, 0, 0]
+            schedule
+                .activations()
+                .map(|(fork, activation)| (fork, activation.epoch()))
+                .nth(2),
+            Some((EthereumFork::Capella, 3))
         );
+        assert_eq!(
+            schedule
+                .activation(EthereumFork::Deneb)
+                .map(ForkActivation::version),
+            Some([4, 0, 0, 0])
+        );
+        assert_eq!(schedule.activation(EthereumFork::Gloas), None);
+        assert_eq!(
+            schedule.fork_at_slot(u64::MAX).map(|(fork, _)| fork),
+            Ok(EthereumFork::Fulu),
+            "a schedule without Gloas never selects it"
+        );
+    }
+    #[test]
+    fn a_gloas_activation_continues_the_schedule_under_the_same_rules() {
+        let schedule = gloas_schedule(4);
+        assert_eq!(schedule.activations().count(), 7);
+        for (slot, fork, version) in [
+            (4 * SLOTS_PER_EPOCH - 1, EthereumFork::Fulu, 6),
+            (4 * SLOTS_PER_EPOCH, EthereumFork::Gloas, 7),
+        ] {
+            let (selected, activation) = schedule.fork_at_slot(slot).expect("scheduled");
+            assert_eq!((selected, activation.version()), (fork, [version, 0, 0, 0]));
+        }
+        let fulu = schedule_with_epochs([1, 2, 3, 4, 5, 6]);
+        for (epoch, version, reason) in [
+            (5, [7, 0, 0, 0], "activation epochs must be nondecreasing"),
+            (6, [2, 0, 0, 0], "fork versions must be unique"),
+        ] {
+            assert_eq!(
+                ForkSchedule::new(
+                    root(0xa5),
+                    fulu.activations,
+                    Some(ForkActivation::new(epoch, version)),
+                ),
+                Err(EthereumLightClientError::InvalidForkSchedule(reason))
+            );
+        }
+    }
+    #[test]
+    fn a_gloas_header_binds_the_named_block_hash_at_gindex_2856() {
+        let schedule = gloas_schedule(2);
+        let execution_block_hash = root(0x51);
+        let execution_branch = core::array::from_fn(|index| {
+            root(u8::try_from(index).expect("eleven siblings") + 0x60)
+        });
+        let body_root = merkle_root_from_branch(
+            execution_block_hash,
+            EXECUTION_BLOCK_HASH_GINDEX_GLOAS,
+            &execution_branch,
+        )
+        .expect("eleven siblings");
+        let beacon = BeaconBlockHeader {
+            slot: 2 * SLOTS_PER_EPOCH,
+            proposer_index: 1,
+            parent_root: root(0x52),
+            state_root: root(0x53),
+            body_root,
+        };
+        let header = LightClientHeader::Gloas {
+            beacon,
+            execution_block_hash,
+            execution_branch,
+        };
+        header.validate(&schedule).expect("valid block hash branch");
+        assert_eq!(header.execution_block_hash(), Some(execution_block_hash));
+        assert_eq!(header.authenticated_execution_block(), None);
+        assert_eq!(
+            header.hash_tree_root(),
+            hash_nodes(
+                &hash_nodes(&beacon.hash_tree_root(), &execution_block_hash),
+                &hash_nodes(&merkleize(&execution_branch), &ZERO_ROOT),
+            )
+        );
+        let forged = LightClientHeader::Gloas {
+            beacon,
+            execution_block_hash: root(0x54),
+            execution_branch,
+        };
+        assert_eq!(
+            forged.validate(&schedule),
+            Err(EthereumLightClientError::InvalidExecutionBranch)
+        );
+        // A schedule without Gloas still expects a Fulu header at this slot.
+        assert_eq!(
+            header.validate(&schedule_with_epochs([0; 6])),
+            Err(EthereumLightClientError::HeaderForkMismatch {
+                expected: EthereumFork::Fulu,
+                actual: EthereumFork::Gloas,
+            })
+        );
+    }
+    #[test]
+    fn committee_and_finality_branches_have_one_shape_per_state_layout() {
+        let roots = [root(9); 12];
+        for fork in EthereumFork::ALL {
+            let indices = generalized_indices(fork);
+            let depth = |gindex: u64| (u64::BITS - 1 - gindex.leading_zeros()) as usize;
+            for length in 0..=roots.len() {
+                let branch = &roots[..length];
+                let current = CurrentSyncCommitteeBranch::from_roots(fork, branch);
+                let finality = FinalityBranch::from_roots(fork, branch);
+                let next = NextSyncCommitteeBranch::from_roots(fork, branch);
+                assert_eq!(
+                    current.is_ok(),
+                    length == depth(indices.current_sync_committee)
+                );
+                assert_eq!(finality.is_ok(), length == depth(indices.finalized_root));
+                assert_eq!(next.is_ok(), length == depth(indices.next_sync_committee));
+                if let Ok(current) = current {
+                    assert_eq!(current.as_slice_for_fork(fork), Ok(branch));
+                    assert_eq!(current.as_slice(), branch);
+                }
+                if let Ok(finality) = finality {
+                    assert_eq!(finality.as_slice_for_fork(fork), Ok(branch));
+                    assert_eq!(finality.as_slice(), branch);
+                }
+                if let Ok(next) = next {
+                    assert_eq!(next.as_slice_for_fork(fork), Ok(branch));
+                    assert_eq!(next.as_slice(), branch);
+                }
+            }
+        }
     }
     #[test]
     fn execution_header_is_bound_at_gindex_25() {
@@ -1793,144 +1969,6 @@ mod tests {
             Err(EthereumLightClientError::InvalidSyncCommitteeSignature)
         );
     }
-    fn decodings() -> usize {
-        COMMITTEE_DECODINGS.with(core::cell::Cell::get)
-    }
-    #[test]
-    fn one_committee_is_decoded_once_across_validation_and_signatures() {
-        let (signing, validated) = (CommitteeCache::new(2), CommitteeCache::new(1));
-        let known = committee(GENERATOR_PUBLIC_KEY);
-        let before = decodings();
-        validated.validate(&known).expect("valid keys");
-        validated.validate(&known).expect("still valid");
-        let entry = signing.signing(&validated, &known).expect("memory");
-        assert!(entry.committee == known);
-        signing.signing(&validated, &known).expect("memory");
-        assert_eq!(decodings() - before, 1, "learned, then signing");
-
-        // A committee with one invalid key is refused each time and never retained.
-        let mut broken = known;
-        broken.pubkeys[7] = BlsPublicKey::new([0xff; 48]);
-        let refused = Err(EthereumLightClientError::InvalidCommitteePublicKey(7));
-        assert_eq!(validated.validate(&broken), refused);
-        assert_eq!(validated.validate(&broken), refused);
-        broken = known;
-        broken.aggregate_pubkey = BlsPublicKey::new([0xff; 48]);
-        let refused = Err(EthereumLightClientError::InvalidCommitteeAggregatePublicKey);
-        assert_eq!(validated.validate(&broken), refused);
-        assert_eq!(validated.validate(&broken), refused);
-        assert_eq!(decodings() - before, 5);
-        validated.validate(&known).expect("the valid entry stayed");
-        assert_eq!(decodings() - before, 5);
-
-        // The bound holds and the least recently used committee leaves first.
-        for tag in [1, 2] {
-            let mut other = known;
-            other.aggregate_pubkey = BlsPublicKey::new([tag; 48]);
-            signing.signing(&validated, &other).expect("memory");
-            assert!(signing.find(&known).is_some());
-        }
-        assert_eq!(signing.recent.lock().expect("unpoisoned").len(), 2);
-        assert_eq!(decodings() - before, 7);
-    }
-    /// `SyncCommittee::validate` without retained committees: one key after the other.
-    fn validate_each_key(committee: &SyncCommittee) -> Result<(), EthereumLightClientError> {
-        for (position, public_key) in committee.pubkeys.iter().enumerate() {
-            ethereum_bls_pop_validate_public_keys(&[public_key.0])
-                .map_err(|_| EthereumLightClientError::InvalidCommitteePublicKey(position))?;
-        }
-        ethereum_bls_pop_validate_public_keys(&[committee.aggregate_pubkey.0])
-            .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)
-    }
-    #[test]
-    fn retained_committees_validate_like_separate_keys() {
-        let known = committee(GENERATOR_PUBLIC_KEY);
-        let mut negated = GENERATOR_PUBLIC_KEY;
-        negated[0] ^= 0x20;
-        let changed_flags = |flags: u8| {
-            let mut key = GENERATOR_PUBLIC_KEY;
-            key[0] = (key[0] & 0x1f) | flags;
-            key
-        };
-        let mut identity = [0; 48];
-        identity[0] = 0xc0;
-        // The point with x = 4 lies on the curve and outside the subgroup.
-        let mut outside_subgroup = [0; 48];
-        (outside_subgroup[0], outside_subgroup[47]) = (0x80, 4);
-        let mut cases = vec![known, committee(negated)];
-        for (key, first, later) in [
-            (identity, 0, 511),
-            (outside_subgroup, 511, 511),
-            (changed_flags(0x00), 17, 18),
-            (changed_flags(0xc0), 256, 400),
-            ([0xff; 48], 1, 2),
-        ] {
-            let key = BlsPublicKey::new(key);
-            let mut invalid = known;
-            invalid.pubkeys[first] = key;
-            invalid.pubkeys[later] = key;
-            cases.push(invalid);
-            // An invalid committee key is named before an invalid aggregate key.
-            invalid.aggregate_pubkey = key;
-            cases.push(invalid);
-            let mut invalid = known;
-            invalid.aggregate_pubkey = key;
-            cases.push(invalid);
-        }
-        let expected: Vec<_> = cases.iter().map(validate_each_key).collect();
-        assert_eq!(expected.iter().filter(|verdict| verdict.is_ok()).count(), 2);
-        // The second pass meets the retained committees; the smaller cache keeps replacing them.
-        for cache in [CommitteeCache::new(1), CommitteeCache::new(2)] {
-            for _ in 0..2 {
-                for (committee, expected) in cases.iter().zip(&expected) {
-                    assert_eq!(cache.validate(committee), *expected);
-                }
-            }
-        }
-    }
-    #[test]
-    fn decoded_and_compressed_committees_decide_alike() {
-        let schedule = altair_schedule();
-        let mut known = committee(GENERATOR_PUBLIC_KEY);
-        // Position 400 is outside the 342 participants, so its invalid key is never read.
-        known.pubkeys[400] = BlsPublicKey::new([0xff; 48]);
-        let update = unsigned_update(
-            2,
-            3,
-            4,
-            &committee(GENERATOR_PUBLIC_KEY),
-            FIXTURE_AGGREGATE_SIGNATURE,
-        );
-        let root = sync_committee_signing_root(&update.attested_header, 4, &schedule)
-            .expect("signing root");
-        let decoded = DecodedCommittee::new(&known).expect("memory");
-        let decide = |bits, signature, root: &Root| {
-            let aggregate = SyncAggregate::new(bits, BlsSignature::new(signature));
-            let cached = verify_sync_aggregate(Some(&decoded), &known, &aggregate, root).is_ok();
-            let direct = verify_sync_aggregate(None, &known, &aggregate, root).is_ok();
-            assert_eq!(cached, direct);
-            cached
-        };
-        let threshold = participant_bits(FINALITY_PARTICIPANT_THRESHOLD);
-        assert!(decide(threshold, FIXTURE_AGGREGATE_SIGNATURE, &root));
-        assert!(!decide(threshold, FIXTURE_AGGREGATE_SIGNATURE, &ZERO_ROOT));
-        assert!(!decide(threshold, [0xff; 96], &root));
-        assert!(!decide(
-            participant_bits(343),
-            FIXTURE_AGGREGATE_SIGNATURE,
-            &root
-        ));
-        assert!(!decide(
-            participant_bits(401),
-            FIXTURE_AGGREGATE_SIGNATURE,
-            &root
-        ));
-        assert!(!decide(
-            participant_bits(0),
-            FIXTURE_AGGREGATE_SIGNATURE,
-            &root
-        ));
-    }
     #[test]
     fn signing_root_uses_previous_slot_fork_and_genesis_root() {
         let schedule = schedule_with_epochs([0, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX]);
@@ -1946,7 +1984,7 @@ mod tests {
             .expect("previous slot selects Bellatrix");
         assert_ne!(at_boundary, after_boundary);
         let other_schedule =
-            ForkSchedule::new(root(0xa6), schedule.activations).expect("second schedule");
+            ForkSchedule::new(root(0xa6), schedule.activations, None).expect("second schedule");
         assert_ne!(
             at_boundary,
             sync_committee_signing_root(&header, 32, &other_schedule)

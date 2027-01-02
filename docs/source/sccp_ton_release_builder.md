@@ -80,9 +80,10 @@ in Python and compares them with the Tolk script's output. Regenerate after a
 contract change; update any affected Rust golden assertions in the same change.
 
 The Rust mirror reads the expected addresses from that fixture. The minter's
-maximum 512-operation graph is bounded by 2,380 cells/790,000 bits; destination
-wallet and bucket fixtures retain 512 receipts each. These admitted capacities
-are priced for 100 years at current TON storage rates. The canonical empty
+maximum 512-operation graph is bounded by 2,328 cells/789,000 bits; destination
+wallet and bucket fixtures retain 512 receipts each. Each account is
+priced for 100 years at current TON storage rates: the minter for its open
+operations, and a wallet or bucket for the receipts it holds. The canonical empty
 minter book is 139 bits; each mandatory child receipt cell is 11 bits. Native
 capacity, lost-ACK, stale-delete and full-graph tests accompany the layout and
 code-hash checks. Component checks do not qualify deployment.

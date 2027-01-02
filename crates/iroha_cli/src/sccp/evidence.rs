@@ -1,6 +1,6 @@
 //! Original-root forgery candidates, durable submission and committed evidence status.
 
-use super::{AnchorArgs, blocking, flows, origin};
+use super::{AnchorArgs, blocking, flows, node_reads, origin};
 use crate::{Run, RunContext};
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha::data_model::{
@@ -158,7 +158,8 @@ pub(super) fn inspect(
         certified.result,
         || {
             anchor = original.evidence_anchor(header.height(), |height| {
-                client.client().get_sumeragi_finality_proof(
+                node_reads::certificate(
+                    client.client(),
                     height,
                     iroha::data_model::block::consensus::SumeragiRootScope::Global,
                 )

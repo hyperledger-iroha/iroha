@@ -20,8 +20,8 @@ use iroha_data_model::{
 use crate::{
     Error, FINALITY_HEAVY_QUERY_RATE_COST, QueryFanoutMemoryReservation, SharedAppState,
     acquire_query_admission, check_access_enforced_with_cost, conversion_error,
-    negotiate_heavy_query_response_format, proof_response_with_exact_egress_bounded, routing,
-    utils::ResponseFormat,
+    native_projection_response::view_after_busy, negotiate_heavy_query_response_format,
+    proof_response_with_exact_egress_bounded, routing, utils::ResponseFormat,
 };
 
 const ROUTE: &str = iroha_torii_shared::route_catalog::core::GAME_SESSION_PROOF.path();
@@ -79,6 +79,8 @@ pub(crate) async fn handler(
         .torii_proxy_max_response_bytes
         .min(MAX_STATE_ROWS_FRAME_BYTES_V1);
     let state = app.state.clone();
+    let waiters = app.auth_publication_waiters.clone();
+    let deadline = std::time::Instant::now() + crate::query_admission_remaining(&app);
     let response =
         routing::run_admitted_blocking(admission, "game session proof worker failed", move || {
             // Match the bounded native source and egress policy of the signed
@@ -94,9 +96,8 @@ pub(crate) async fn handler(
             let _source = budget
                 .try_reserve_bytes(limits.journal_bytes + limits.allocated_bytes)
                 .map_err(|_| capacity())?;
-            let view = state
-                .try_view_once()
-                .map_err(crate::app_auth::authorization_view_error)?;
+            let view = view_after_busy(&state, &waiters, deadline)
+                .map_err(crate::native_projection_response::view_error)?;
             if !iroha_core::runtime::keyed_state::selected(view.world().runtime_selection()) {
                 return Err(unavailable());
             }
@@ -120,7 +121,6 @@ pub(crate) async fn handler(
                     unavailable,
                 )
             })?;
-            drop(view);
 
             let _selector = budget
                 .try_reserve_bytes(table.len() + Hash::LENGTH)
@@ -129,9 +129,9 @@ pub(crate) async fn handler(
             norito::codec::encode_adaptive_into(&id, &mut key).map_err(|_| unavailable())?;
             let keys = [(table.to_owned(), key)];
             // State rejoins the independently certified block hash and result to
-            // its current publication. A moving tip or unsupported profile fails.
+            // the publication in this same view. An unsupported profile fails.
             let proof = state
-                .keyed_state_rows(&tip, &keys, &budget)
+                .keyed_state_rows(view, &tip, &keys, &budget)
                 .map_err(|_| unavailable())?;
             let [row] = proof.rows.as_slice() else {
                 return Err(unavailable());
@@ -146,9 +146,8 @@ pub(crate) async fn handler(
             // The certified execution precedes the publication tail. Release
             // only bytes identical to the exact public-by-id representation
             // at that same decision, without buffering a second session.
-            let public = state
-                .try_view_once()
-                .map_err(crate::app_auth::authorization_view_error)?;
+            let public = view_after_busy(&state, &waiters, deadline)
+                .map_err(crate::native_projection_response::view_error)?;
             if u64::try_from(public.height()).ok() != Some(height)
                 || public.block_hashes().last() != Some(&proof.block_hash)
                 || !iroha_core::runtime::keyed_state::selected(public.world().runtime_selection())

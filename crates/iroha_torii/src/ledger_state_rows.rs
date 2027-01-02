@@ -1,6 +1,6 @@
 //! Exact table/key lookups at the present certified Global State root and a few before it.
 use crate::history_producer::HistoryProducerOwner;
-use crate::native_projection_response::capacity;
+use crate::native_projection_response::{capacity, view_after_busy};
 use crate::*;
 use iroha_allocation::AllocationBudget;
 use iroha_core::{
@@ -100,23 +100,34 @@ fn forbidden() -> Error {
     ))
 }
 
-fn with_reader<T>(
+/// Check the reader's current authority, waiting until `deadline` for a publication or
+/// another reader that refuses the authorization view.
+async fn with_reader<T>(
     app: &SharedAppState,
     owner: &crate::history_producer::HistoryProducerOwner,
     account: &AccountId,
-    check: impl FnOnce(&WorldView<'_>, bool) -> Result<T, Error>,
+    deadline: tokio::time::Instant,
+    mut check: impl FnMut(&WorldView<'_>, bool) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    owner.scope(|| {
-        app.state
-            .try_with_authorization_view(owner.allocation_context(), |view| {
-                let world = view.world();
-                if world.accounts().get(account).is_none() {
-                    return Err(forbidden());
-                }
-                check(world, crate::stream_control::can_read_all(world, account)?)
+    crate::app_auth::authorize_after_publication_outcome(
+        &app.auth_publication_waiters,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        || {
+            owner.scope(|| {
+                app.state
+                    .try_with_authorization_view(owner.allocation_context(), |view| {
+                        let world = view.world();
+                        if world.accounts().get(account).is_none() {
+                            return Err(forbidden());
+                        }
+                        check(world, crate::stream_control::can_read_all(world, account)?)
+                    })
+                    .map_err(crate::app_auth::authorization_view_error)?
             })
-            .map_err(crate::app_auth::authorization_view_error)?
-    })
+        },
+    )
+    .await
+    .0
 }
 
 /// Why one selected row is open to the reader.
@@ -142,7 +153,7 @@ impl ReadAuthority {
         reader: &AccountId,
         global: bool,
         keys: &[(String, Vec<u8>)],
-        exact: Vec<Permission>,
+        exact: &[Permission],
     ) -> Result<Self, Error> {
         if global {
             return Ok(Self::Ledger);
@@ -157,8 +168,8 @@ impl ReadAuthority {
             .iter()
             .zip(exact)
             .map(|((table, key), permission)| {
-                if exact_active && world.account_contains_inherent_permission(reader, &permission) {
-                    return Ok(RowAuthority::Grant(permission));
+                if exact_active && world.account_contains_inherent_permission(reader, permission) {
+                    return Ok(RowAuthority::Grant(permission.clone()));
                 }
                 if let Some(grant) = state_scope_permission::read_grant(world, reader, table, key) {
                     return Ok(RowAuthority::Grant(grant.clone()));
@@ -323,6 +334,19 @@ pub(crate) async fn proof_read_owners(
     let envelope =
         QueryFanoutMemoryEnvelope::for_body_admission(app.query_fanout_working_set_bytes)
             .map_err(|_| capacity())?;
+    let (reservation, proof) = read_and_response_memory(app, envelope).await?;
+    let auth = HistoryProducerOwner::from_reservation(&reservation)?;
+    Ok((auth, proof))
+}
+
+/// Queue the memory of a read (`envelope`) and of its retained response as one acquisition,
+/// so that no request can hold one of them while it waits for the other.
+pub(crate) async fn read_and_response_memory(
+    app: &SharedAppState,
+    envelope: QueryFanoutMemoryEnvelope,
+) -> Result<(QueryFanoutMemoryReservation, QueryFanoutMemoryReservation), Error> {
+    let pool = &app.query_fanout_inflight;
+    let bytes = u64::try_from(envelope.working_set_bytes).map_err(|_| capacity())?;
     let pair = pool
         .permits_for_parts([bytes, bytes])
         .ok_or_else(capacity)?;
@@ -330,14 +354,13 @@ pub(crate) async fn proof_read_owners(
     let mut permit = acquire_query_pool_permits(app, pool, pair)
         .await
         .ok_or_else(capacity)?;
-    let proof = permit
+    let response = permit
         .split(usize::try_from(single.get()).map_err(|_| capacity())?)
         .ok_or_else(capacity)?;
-    let reservation =
+    let read =
         QueryFanoutMemoryReservation::from_admitted_fanout(permit, envelope, pool.generation())
             .map_err(|_| capacity())?;
-    let auth = HistoryProducerOwner::from_reservation(&reservation)?;
-    Ok((auth, QueryFanoutMemoryReservation::new(proof)))
+    Ok((read, QueryFanoutMemoryReservation::new(response)))
 }
 
 /// Charge the exact request buffer independently before retaining it in the proof queue.
@@ -485,17 +508,19 @@ pub async fn handler(
         })
         .collect::<Result<_, _>>()?;
     // Each check opens a fresh view under the same admitted authorization budget.
-    let authority = std::sync::Arc::new(with_reader(
-        &app,
-        &auth,
-        &verified.account,
-        |world, global| ReadAuthority::select(world, &verified.account, global, &keys, grants),
-    )?);
+    let authority = std::sync::Arc::new(
+        with_reader(&app, &auth, &verified.account, deadline, |world, global| {
+            ReadAuthority::select(world, &verified.account, global, &keys, &grants)
+        })
+        .await?,
+    );
+    drop(grants);
     let source_authority = authority.clone();
     let source_selection_charge = selection_charge.clone();
     let reader = verified.account.clone();
     let state = app.state.clone();
     let recent = app.recent_state_rows.clone();
+    let waiters = app.auth_publication_waiters.clone();
     let maximum = app
         .torii_proxy_max_response_bytes
         .min(MAX_STATE_ROWS_FRAME_BYTES_V1);
@@ -514,9 +539,8 @@ pub async fn handler(
             let _source = budget
                 .try_reserve_bytes(limits.journal_bytes + limits.allocated_bytes)
                 .map_err(|_| capacity())?;
-            let view = state
-                .try_view_once()
-                .map_err(crate::app_auth::authorization_view_error)?;
+            let view = view_after_busy(&state, &waiters, deadline.into_std())
+                .map_err(crate::native_projection_response::view_error)?;
             let present = u64::try_from(view.height()).ok() == Some(height);
             let proof = if present {
                 let tip = norito::core::with_decode_limits_scope(decode_limits, || {
@@ -527,9 +551,8 @@ pub async fn handler(
                         unavailable,
                     )
                 })?;
-                drop(view);
                 state
-                    .keyed_state_rows(&tip, &keys, &budget)
+                    .keyed_state_rows(view, &tip, &keys, &budget)
                     .or_else(|refusal| {
                         // The next block can commit while the certificate is read.
                         let execution = recent.at(height).ok_or(refusal)?;
@@ -574,9 +597,10 @@ pub async fn handler(
             Ok(response)
         })
         .await?;
-    with_reader(&app, &auth, &verified.account, |world, global| {
+    with_reader(&app, &auth, &verified.account, deadline, |world, global| {
         authority.recheck(world, &verified.account, global)
-    })?;
+    })
+    .await?;
     let mut response = proof_response_with_exact_egress_bounded(
         app.as_ref(),
         &headers,
@@ -587,9 +611,10 @@ pub async fn handler(
         maximum,
     )
     .await?;
-    with_reader(&app, &auth, &verified.account, |world, global| {
+    with_reader(&app, &auth, &verified.account, deadline, |world, global| {
         authority.recheck(world, &verified.account, global)
-    })?;
+    })
+    .await?;
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -792,21 +817,17 @@ mod tests {
                 .into()
             })
             .collect();
-        assert!(ReadAuthority::select(&world.view(), reader, false, &keys, vec![]).is_err());
-        let original =
-            ReadAuthority::select(&world.view(), reader, true, &keys, grants.clone()).unwrap();
+        assert!(ReadAuthority::select(&world.view(), reader, false, &keys, &[]).is_err());
+        let original = ReadAuthority::select(&world.view(), reader, true, &keys, &grants).unwrap();
         assert!(original.recheck(&world.view(), reader, false).is_err());
         world
             .account_permissions_mut_for_testing()
             .insert(reader.clone(), [grants[0].clone()].into());
-        assert!(
-            ReadAuthority::select(&world.view(), reader, false, &keys, grants.clone()).is_err()
-        );
+        assert!(ReadAuthority::select(&world.view(), reader, false, &keys, &grants).is_err());
         world
             .account_permissions_mut_for_testing()
             .insert(reader.clone(), grants.iter().cloned().collect());
-        let allowed =
-            ReadAuthority::select(&world.view(), reader, false, &keys, grants.clone()).unwrap();
+        let allowed = ReadAuthority::select(&world.view(), reader, false, &keys, &grants).unwrap();
         assert!(allowed.recheck(&world.view(), reader, false).is_ok());
         world
             .account_permissions_mut_for_testing()
@@ -1286,15 +1307,12 @@ mod tests {
         let auth =
             crate::history_producer::HistoryProducerOwner::authentication_read(&app).unwrap();
         let select = |account: &AccountId, count: usize| {
-            with_reader(&app, &auth, account, |world, global| {
-                ReadAuthority::select(
-                    world,
-                    account,
-                    global,
-                    &keys[..count],
-                    grants[..count].to_vec(),
-                )
+            let now = tokio::time::Instant::now();
+            with_reader(&app, &auth, account, now, |world, global| {
+                ReadAuthority::select(world, account, global, &keys[..count], &grants[..count])
             })
+            .now_or_never()
+            .expect("no publication to wait for")
         };
         let mut change = |permission: Permission, grant: bool| {
             let instruction = if grant {
@@ -1355,7 +1373,7 @@ mod tests {
         let other = seat(&CARPENTER_ID);
         // Nobody holds a grant here, so only the call can open a row.
         let select = |state: &iroha_core::state::State, reader: &AccountId, keys: &[_]| {
-            let exact = keys
+            let exact: Vec<_> = keys
                 .iter()
                 .map(|(table, key): &(String, Vec<u8>)| {
                     CanReadStateRow {
@@ -1365,7 +1383,7 @@ mod tests {
                     .into()
                 })
                 .collect();
-            ReadAuthority::select(state.view().world(), reader, false, keys, exact)
+            ReadAuthority::select(state.view().world(), reader, false, keys, &exact)
         };
         let opens =
             |fixture: &crate::kaigi_call_fixture::KaigiCallFixture,

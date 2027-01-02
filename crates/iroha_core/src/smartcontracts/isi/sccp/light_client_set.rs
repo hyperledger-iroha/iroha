@@ -110,7 +110,14 @@ impl RetainedSccpLcSet {
             norito::core::DecodeBudgetContext::allocation_layout(),
         ])?;
         let shell = ChargedShared::<Bytes>::reserve_from(&mut control)?;
-        let available = budget.limit_bytes().saturating_sub(budget.reserved_bytes());
+        // At most the record's canonical decode bound, never the rest of the shared pool.
+        let available = budget
+            .limit_bytes()
+            .saturating_sub(budget.reserved_bytes())
+            .min(
+                norito::canonical_decode_limits(encoded.as_slice().len())
+                    .max_total_allocated_bytes(),
+            );
         let mut allowance = budget.try_reserve_bytes(available)?;
         let context = norito::core::DecodeBudgetContext::from_reservation(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, available, usize::MAX),
@@ -310,7 +317,15 @@ mod tests {
         drop(restored);
         drop(owner);
         assert_eq!(budget.reserved_bytes(), original);
+        let encoded = next.encode();
         drop(next);
         assert_eq!(budget.reserved_bytes(), 0);
+        let pool = AllocationBudget::new(1 << 30);
+        drop(RetainedSccpLcSet::decode_snapshot_hex(&hex::encode(&encoded), &pool).unwrap());
+        assert!(
+            pool.peak_reserved_bytes() < 1 << 20,
+            "one stored set held {} bytes of a pool that others share",
+            pool.peak_reserved_bytes()
+        );
     }
 }

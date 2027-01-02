@@ -133,6 +133,12 @@ theorem metadata_authority {e ids cur a r} {w : World State}
   have := h (mayRegister w a r, .unauthorized) (by simp [metadataGuards])
   simpa [mayRegister, Bool.or_eq_true, or_assoc] using this
 
+theorem metadata_admitted {e ids cur a r} {w : World State}
+    (h : ∀ g ∈ metadataGuards e ids cur a r w, g.1 = true) :
+    w.fam.height = 1 ∨ w.fam.registrars = .absent ∨ ∃ l, w.fam.registrars = .listed l ∧ a ∈ l := by
+  have := h (admitted w.fam a, .unauthorized) (by simp [metadataGuards])
+  simpa [admitted, Registry.TriggerPolicy.admitted_iff] using this
+
 theorem metadata_scope {e ids cur a r} {w : World State}
     (h : ∀ g ∈ metadataGuards e ids cur a r w, g.1 = true) (hd : r.kind = .data) :
     (w.fam.ownsScope r.owner r.filter = true ∨ globalPerm r.owner ∈ w.authz.direct a) ∧
@@ -148,6 +154,16 @@ theorem registerCurrent_authority {e ids a r} {w w' : World State}
     (h : (registerCurrent e ids a r).run w = .ok ((), w')) :
     w.fam.height = 1 ∨ a = r.owner ∨ w.authz.holds a (registerPerm r.owner) = true :=
   metadata_authority ((registerCurrent_ok ..).1 h).1.metadata
+/-- Both instructions ask the committed list about the submitting account, after the checks that open
+them and before every other registration rule. -/
+theorem registerC10_admitted {e ids a r} {w w' : World State}
+    (h : (registerC10 e ids a r).run w = .ok ((), w')) :
+    w.fam.height = 1 ∨ w.fam.registrars = .absent ∨ ∃ l, w.fam.registrars = .listed l ∧ a ∈ l :=
+  metadata_admitted ((registerC10_ok ..).1 h).1.metadata
+theorem registerCurrent_admitted {e ids a r} {w w' : World State}
+    (h : (registerCurrent e ids a r).run w = .ok ((), w')) :
+    w.fam.height = 1 ∨ w.fam.registrars = .absent ∨ ∃ l, w.fam.registrars = .listed l ∧ a ∈ l :=
+  metadata_admitted ((registerCurrent_ok ..).1 h).1.metadata
 theorem registerC10_scope {e ids a r} {w w' : World State} (h : (registerC10 e ids a r).run w = .ok ((), w'))
     (hd : r.kind = .data) : (w.fam.ownsScope r.owner r.filter = true ∨ globalPerm r.owner ∈ w.authz.direct a) ∧
       total w.fam ids .data < 4096 ∧ ownedCount w.fam ids r.owner + ownedCandidates w.fam ids r.owner < 64 :=

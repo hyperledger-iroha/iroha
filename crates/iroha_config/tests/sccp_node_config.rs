@@ -80,7 +80,7 @@ fn empty_config_yields_every_default_with_key_dir_under_kura_store_dir() {
     assert_eq!(keeper.poll_interval, Duration::from_millis(60_000));
     assert_eq!(keeper.request_timeout, Duration::from_millis(10_000));
     assert_eq!(keeper.poll_budget, Duration::from_millis(120_000));
-    assert_eq!(keeper.max_advance_bytes.get(), 262_144);
+    assert_eq!(keeper.max_advance_bytes.get(), 524_288);
     assert!(keeper.secret_headers.is_empty());
     let endpoints = &keeper.endpoints;
     assert_eq!(
@@ -97,7 +97,18 @@ fn empty_config_yields_every_default_with_key_dir_under_kura_store_dir() {
             defaults::sccp::endpoints::ETHEREUM_BEACON,
         ),
         (&endpoints.bsc, defaults::sccp::endpoints::BSC),
-        (&endpoints.solana, defaults::sccp::endpoints::SOLANA),
+        (
+            &endpoints.solana_testnet,
+            defaults::sccp::endpoints::SOLANA_TESTNET,
+        ),
+        (
+            &endpoints.ethereum_sepolia_execution,
+            defaults::sccp::endpoints::ETHEREUM_SEPOLIA_EXECUTION,
+        ),
+        (
+            &endpoints.ethereum_sepolia_beacon,
+            defaults::sccp::endpoints::ETHEREUM_SEPOLIA_BEACON,
+        ),
     ] {
         assert!(!list.is_empty());
         assert_eq!(list, &actual::compiled_http_endpoints(compiled));
@@ -187,7 +198,6 @@ fn endpoint_override_replaces_only_that_default_list() {
     );
     assert_eq!(endpoints.ethereum_beacon, compiled.ethereum_beacon);
     assert_eq!(endpoints.bsc, compiled.bsc);
-    assert_eq!(endpoints.solana, compiled.solana);
 }
 
 #[test]
@@ -203,6 +213,51 @@ fn testnet_liteserver_override_preserves_mainnet_defaults() {
     assert_eq!(
         endpoints.ton_liteservers,
         actual::SccpLightClientKeeperEndpoints::compiled_defaults().ton_liteservers
+    );
+}
+
+#[test]
+fn a_local_solana_node_replaces_the_public_endpoint() {
+    let config = load(
+        "[sccp.light_client_keeper.endpoints]\nsolana_testnet = [\"http://127.0.0.1:8899\"]\n",
+    )
+    .expect("valid loopback endpoint");
+    let endpoints = &config.sccp.light_client_keeper.endpoints;
+    assert_eq!(endpoints.solana_testnet.len(), 1);
+    assert_eq!(
+        endpoints.solana_testnet[0].as_str(),
+        "http://127.0.0.1:8899/"
+    );
+    assert_rejected(
+        "[sccp.light_client_keeper.endpoints]\nsolana_testnet = [\"http://example.org\"]\n",
+        "endpoints.solana_testnet[0]: an endpoint URL must use https",
+    );
+}
+
+#[test]
+fn sepolia_endpoints_are_separate_from_the_mainnet_ones() {
+    let config = load(
+        "[sccp.light_client_keeper.endpoints]\n\
+         ethereum_sepolia_execution = [\"http://127.0.0.1:8545\"]\n\
+         ethereum_sepolia_beacon = [\"https://beacon.example.org\"]\n",
+    )
+    .expect("valid endpoints");
+    let endpoints = &config.sccp.light_client_keeper.endpoints;
+    let compiled = actual::SccpLightClientKeeperEndpoints::compiled_defaults();
+    assert_eq!(
+        endpoints.ethereum_sepolia_execution[0].as_str(),
+        "http://127.0.0.1:8545/"
+    );
+    assert_eq!(
+        endpoints.ethereum_sepolia_beacon[0].as_str(),
+        "https://beacon.example.org/"
+    );
+    assert_eq!(endpoints.ethereum_execution, compiled.ethereum_execution);
+    assert_eq!(endpoints.ethereum_beacon, compiled.ethereum_beacon);
+    assert_rejected(
+        "[sccp.light_client_keeper.endpoints]\n\
+         ethereum_sepolia_beacon = [\"http://beacon.example.org\"]\n",
+        "endpoints.ethereum_sepolia_beacon[0]: an endpoint URL must use https",
     );
 }
 

@@ -48,6 +48,9 @@ structure State (A : Type) where
   nft : NftTables
   /-- `AssetDefinition::balance_scope_policy() == Global`. -/
   globalScoped : AssetDefId → Bool
+  /-- `backs_privacy_pool`: whether the account is the reserve of a private pool, which only that pool
+  can debit. `none` if the retained reserves are unreadable. -/
+  poolReserve : AccountId → Option Bool
   /-- Tables of the asset family that decide a numeric movement. -/
   asset : A
 

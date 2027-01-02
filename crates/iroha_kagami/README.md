@@ -4,6 +4,12 @@ Kagami provides managed developer networks and native contract deployment, plus
 operator tooling for genesis, validator keys, and inspection. Managed commands
 use the shared `iroha_deploy` engine and Musubi deployment service.
 
+Genesis JSON admits up to 16 MiB including base64 expansion. A single encoded
+instruction may use the remaining document space. Binary genesis and codec
+readers allow 16 MiB per byte vector and 64 MiB of aggregate elements, with
+a 64 MiB input and 128 MiB allocation limit. The default IVM program limit
+remains 4 MiB. JSON array entry limits are checked separately.
+
 ## Build
 
 From anywhere in the repository, build `kagami` together with the daemon it starts:

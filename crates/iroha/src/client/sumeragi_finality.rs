@@ -534,10 +534,13 @@ impl Client {
         deadline: std::time::Instant,
     ) -> Result<GenesisFinalityReadiness> {
         if challenge == [0; 32]
-            || expected_node.public_key().try_algorithm()? != iroha_crypto::Algorithm::BlsNormal
+            || !matches!(
+                expected_node.public_key().try_algorithm()?,
+                iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
+            )
         {
             return Err(eyre!(
-                "genesis readiness requires a nonzero challenge and selected BLS node"
+                "genesis readiness requires a nonzero challenge and a selected BLS or ML-DSA-65 node"
             ));
         }
         let deadline = self

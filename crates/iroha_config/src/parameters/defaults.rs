@@ -263,21 +263,46 @@ pub mod taira {
     pub const NEXUS_MAX_WSV_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
     /// Denominator used by the Nexus storage weight fields.
     pub const STORAGE_WEIGHT_BASIS_POINTS: u16 = 10_000;
-    /// Aggregate Nexus disk budget for one validator.
-    pub const NEXUS_STORAGE_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    /// Aggregate Nexus disk budget for one validator of a new network.
+    ///
+    /// Nothing removes a canonical block body, and a validator whose Kura share is
+    /// full refuses the next block. Every validator holds the same blocks, so a
+    /// share that is too small stops the whole network at one height.
+    pub const NEXUS_STORAGE_BUDGET_BYTES: u64 = 20 * 1024 * 1024 * 1024;
     /// Kura share of the Nexus disk budget, in basis points.
-    pub const NEXUS_KURA_BLOCKS_BPS: u16 = 2_500;
+    /// 17 GiB for the canonical ledger and bounded FASTPQ artifacts together.
+    pub const NEXUS_KURA_BLOCKS_BPS: u16 = 8_500;
     /// WSV snapshot share of the Nexus disk budget, in basis points.
-    pub const NEXUS_WSV_SNAPSHOTS_BPS: u16 = 1_250;
+    pub const NEXUS_WSV_SNAPSHOTS_BPS: u16 = 250;
     /// `SoraFS` share of the Nexus disk budget, in basis points.
-    pub const NEXUS_SORAFS_BPS: u16 = 6_250;
+    pub const NEXUS_SORAFS_BPS: u16 = 1_250;
+    /// Part of the Kura share outside all FASTPQ owners: blocks, their indexes and sidecars.
+    pub const NEXUS_LEDGER_BYTES: u64 = 13_824 * 1024 * 1024;
     /// Effective `SoraFS` component cap derived from the aggregate budget.
     pub const SORAFS_STORAGE_CAP_BYTES: u64 =
         NEXUS_STORAGE_BUDGET_BYTES * NEXUS_SORAFS_BPS as u64 / STORAGE_WEIGHT_BASIS_POINTS as u64;
+    /// First Taira budget, kept valid for running seats and as the migration source.
+    pub const ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    /// One GiB for Kura in the first profile.
+    pub const ORIGINAL_NEXUS_KURA_BLOCKS_BPS: u16 = 2_500;
+    /// 512 MiB for WSV snapshots in the first profile.
+    pub const ORIGINAL_NEXUS_WSV_SNAPSHOTS_BPS: u16 = 1_250;
+    /// 2.5 GiB for guest and bundle storage in the first profile.
+    pub const ORIGINAL_NEXUS_SORAFS_BPS: u16 = 6_250;
+    const _: () = assert!(
+        ORIGINAL_NEXUS_KURA_BLOCKS_BPS
+            + ORIGINAL_NEXUS_WSV_SNAPSHOTS_BPS
+            + ORIGINAL_NEXUS_SORAFS_BPS
+            == STORAGE_WEIGHT_BASIS_POINTS
+            && ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES * ORIGINAL_NEXUS_SORAFS_BPS as u64
+                == SORAFS_STORAGE_CAP_BYTES * STORAGE_WEIGHT_BASIS_POINTS as u64
+            && ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES * ORIGINAL_NEXUS_WSV_SNAPSHOTS_BPS as u64
+                == NEXUS_STORAGE_BUDGET_BYTES * NEXUS_WSV_SNAPSHOTS_BPS as u64
+    );
     /// Routine update for retained, non-provider seats. The additional GiB is
     /// reserved for Kura's shared block and FASTPQ store alone.
     pub const EXPANDED_NEXUS_STORAGE_BUDGET_BYTES: u64 =
-        NEXUS_STORAGE_BUDGET_BYTES + 1024 * 1024 * 1024;
+        ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES + 1024 * 1024 * 1024;
     /// Two GiB for Kura after the update.
     pub const EXPANDED_NEXUS_KURA_BLOCKS_BPS: u16 = 4_000;
     /// Keep the original 512 MiB for WSV snapshots.
@@ -320,14 +345,21 @@ pub mod taira {
             && RETAINED_STORAGE_BYTES * RETAINED_WSV_BPS as u64
                 == NEXUS_STORAGE_BUDGET_BYTES * NEXUS_WSV_SNAPSHOTS_BPS as u64
     );
+    // A new network keeps every other owner exactly as large as the retained profile.
+    const _: () = assert!(
+        NEXUS_STORAGE_BUDGET_BYTES * NEXUS_KURA_BLOCKS_BPS as u64
+            == (RETAINED_FASTPQ_POLICY.max_total_bytes.get() + NEXUS_LEDGER_BYTES)
+                * STORAGE_WEIGHT_BASIS_POINTS as u64
+            && NEXUS_LEDGER_BYTES > RETAINED_LEDGER_BYTES
+    );
     /// Aggregate SORA Nexus disk budget for a validator that also runs a `SoraFS` provider.
     ///
-    /// With the fixed weights its `SoraFS` share holds a 4 GiB provider store beside the
+    /// With the weights of the first profile its `SoraFS` share holds a 4 GiB provider store beside the
     /// 1600 MiB guest and 512 MiB bundle ceilings, with 1472 MiB headroom.
     pub const PROVIDER_NEXUS_STORAGE_BUDGET_BYTES: u64 = 12 * 1024 * 1024 * 1024;
     /// Effective `SoraFS` component cap of a provider validator.
     pub const PROVIDER_SORAFS_STORAGE_CAP_BYTES: u64 = PROVIDER_NEXUS_STORAGE_BUDGET_BYTES
-        * NEXUS_SORAFS_BPS as u64
+        * ORIGINAL_NEXUS_SORAFS_BPS as u64
         / STORAGE_WEIGHT_BASIS_POINTS as u64;
 
     const _: () = assert!(
@@ -387,18 +419,38 @@ pub mod taira {
         #[test]
         fn nexus_storage_contains_the_complete_admitted_preseed() {
             let mib = 1024 * 1024;
-            assert_eq!(NEXUS_STORAGE_BUDGET_BYTES, 4096 * mib);
-            for (weight, expected_mib) in [
-                (NEXUS_KURA_BLOCKS_BPS, 1024),
-                (NEXUS_WSV_SNAPSHOTS_BPS, 512),
-                (NEXUS_SORAFS_BPS, 2560),
+            for (budget, budget_mib, weights) in [
+                (
+                    NEXUS_STORAGE_BUDGET_BYTES,
+                    20_480,
+                    [
+                        (NEXUS_KURA_BLOCKS_BPS, 17_408),
+                        (NEXUS_WSV_SNAPSHOTS_BPS, 512),
+                        (NEXUS_SORAFS_BPS, 2560),
+                    ],
+                ),
+                (
+                    ORIGINAL_NEXUS_STORAGE_BUDGET_BYTES,
+                    4096,
+                    [
+                        (ORIGINAL_NEXUS_KURA_BLOCKS_BPS, 1024),
+                        (ORIGINAL_NEXUS_WSV_SNAPSHOTS_BPS, 512),
+                        (ORIGINAL_NEXUS_SORAFS_BPS, 2560),
+                    ],
+                ),
             ] {
-                assert_eq!(
-                    NEXUS_STORAGE_BUDGET_BYTES * u64::from(weight)
-                        / u64::from(STORAGE_WEIGHT_BASIS_POINTS),
-                    expected_mib * mib
-                );
+                assert_eq!(budget, budget_mib * mib);
+                for (weight, expected_mib) in weights {
+                    assert_eq!(
+                        budget * u64::from(weight) / u64::from(STORAGE_WEIGHT_BASIS_POINTS),
+                        expected_mib * mib
+                    );
+                }
             }
+            assert_eq!(
+                NEXUS_LEDGER_BYTES + RETAINED_FASTPQ_POLICY.max_total_bytes.get(),
+                17_408 * mib
+            );
             let payload_ceiling = INROU_GUEST_IMAGE_MAX_BYTES
                 + super::super::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES_LIMIT;
             assert_eq!(SORAFS_STORAGE_CAP_BYTES - payload_ceiling, 448 * mib);
@@ -4653,6 +4705,8 @@ pub mod sumeragi {
     /// Suffix of the default key installation log, a sibling of the Kura store directory and
     /// outside the record directory (§7.4).
     pub const INSTALLATION_LOG_SUFFIX: &str = "-sumeragi-installation.log";
+    /// Suffix of the default folder of outbound SCCP certificates, a sibling of the Kura store.
+    pub const SCCP_OUTBOUND_DIR_SUFFIX: &str = "-sccp-outbound";
     /// `NPoS` epoch, randomness, election, and reconfiguration defaults.
     pub mod npos {
         /// Epoch length in blocks.
@@ -5194,8 +5248,9 @@ pub mod sccp {
         pub const REQUEST_TIMEOUT_MS: u64 = 10_000;
         /// Wall-clock budget of one network's poll: every RPC request of one advance build.
         pub const POLL_BUDGET_MS: u64 = 120_000;
-        /// Largest encoded advance the keeper submits.
-        pub const MAX_ADVANCE_BYTES: usize = 262_144;
+        /// Largest encoded advance the keeper submits. A Solana validator set of 2,000 accounts
+        /// needs about 300,000 bytes and cannot be split.
+        pub const MAX_ADVANCE_BYTES: usize = 524_288;
         /// Longest accepted endpoint list per chain.
         pub const MAX_ENDPOINTS_PER_LIST: usize = 64;
         /// Most accepted `[[sccp.light_client_keeper.secret_headers]]` entries.
@@ -5221,11 +5276,19 @@ pub mod sccp {
             "https://bsc-dataseed.bnbchain.org",
             "https://bsc-rpc.publicnode.com",
         ];
-        /// Solana mainnet JSON-RPC endpoints of different operators. A validator attests an event
-        /// only if two of them agree, so one operator must not appear twice.
-        pub const SOLANA: &[&str] = &[
-            "https://api.mainnet-beta.solana.com",
-            "https://solana-rpc.publicnode.com",
+        /// Solana testnet JSON-RPC endpoints. They also name the validators whose repair ports
+        /// serve the blocks.
+        pub const SOLANA_TESTNET: &[&str] = &["https://api.testnet.solana.com"];
+        /// Ethereum Sepolia execution-layer JSON-RPC endpoints.
+        pub const ETHEREUM_SEPOLIA_EXECUTION: &[&str] = &[
+            "https://ethereum-sepolia-rpc.publicnode.com",
+            "https://sepolia.gateway.tenderly.co",
+            "https://sepolia.drpc.org",
+        ];
+        /// Ethereum Sepolia beacon API endpoints serving the light-client routes.
+        pub const ETHEREUM_SEPOLIA_BEACON: &[&str] = &[
+            "https://ethereum-sepolia-beacon-api.publicnode.com",
+            "https://lodestar-sepolia.chainsafe.io",
         ];
         /// TON mainnet liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`, copied from
         /// the `liteservers` array of `https://ton.org/global-config.json` (signed-integer IP

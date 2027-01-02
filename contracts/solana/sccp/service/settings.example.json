@@ -1,0 +1,21 @@
+{
+  "rpc": "https://api.testnet.solana.com",
+  "keypair": "$CREDENTIALS_DIRECTORY/solana.json",
+  "program": "<address of the bridge program>",
+  "config": "<133 bytes of the bridge in hexadecimal>",
+  "taira": "https://taira.sora.org:9445",
+  "directory": "$STATE_DIRECTORY",
+  "iroha": {
+    "path": "/opt/sccp-solana-relayer/iroha",
+    "config": "$CREDENTIALS_DIRECTORY/relayer.toml",
+    "exporter": "$CREDENTIALS_DIRECTORY/relayer.toml",
+    "genesis": {
+      "signed_genesis": "/opt/sccp-solana-relayer/genesis.signed.nrt",
+      "genesis_manifest": "/opt/sccp-solana-relayer/genesis.json",
+      "genesis_public_key": "<public key of the genesis signer>",
+      "genesis_hash": "<hash of the signed genesis block>",
+      "world_schema_hash": "<hash of the world schema>"
+    }
+  },
+  "limits": { "jobs_per_day": 200, "reserve_sol": 0.65, "xor_per_day": 5, "low_xor": 5, "smallest_claim_xor": 0.1 }
+}

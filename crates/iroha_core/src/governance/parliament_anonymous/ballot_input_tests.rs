@@ -364,7 +364,7 @@ pub(crate) fn execute(
     index: u32,
 ) -> Result<BallotInputOutcomeV1, BallotInputErrorV1> {
     let mut tx = block.try_transaction().expect("a World transaction");
-    let outcome = execute_ballot_input(&mut tx, envelope, index);
+    let outcome = execute_ballot_input(&mut tx, envelope, index, true);
     if outcome == Ok(BallotInputOutcomeV1::Accepted) {
         tx.apply();
     }
@@ -544,7 +544,8 @@ fn ballots_are_decided_by_their_board_from_before_the_opening_to_the_closure() {
         // Inputs no valid block carries. None of them is recorded, and each is a verdict.
         let mut invalid = |envelope: &CanonicalAnonymousBallotEnvelopeV1| {
             let mut tx = block.try_transaction().expect("a World transaction");
-            let error = execute_ballot_input(&mut tx, envelope, 2).expect_err("an invalid input");
+            let error =
+                execute_ballot_input(&mut tx, envelope, 2, true).expect_err("an invalid input");
             assert!(!error.is_local(), "a verdict on the block: {error}");
             let BallotInputErrorV1::BlockInvalid(reason) = error else {
                 unreachable!("not local")
@@ -714,7 +715,7 @@ fn a_stored_board_that_does_not_recompute_defers_the_input() {
     let mut block = state.block(header(height + 1, rows.next_due() - 1));
     let mut tx = block.try_transaction().expect("a World transaction");
     // The stamp is irrelevant: the board is recomputed when its scope is looked up.
-    let error = execute_ballot_input(&mut tx, &stamped(&authorization(AYE_0), 0), 0)
+    let error = execute_ballot_input(&mut tx, &stamped(&authorization(AYE_0), 0), 0, true)
         .expect_err("an unusable board");
     assert!(matches!(error, BallotInputErrorV1::Board(_)), "{error}");
     assert!(error.is_local(), "World's corruption is never a verdict");
@@ -736,7 +737,8 @@ fn the_block_budget_charges_one_reservation_and_the_copied_bytes_per_ballot() {
         check_block_ballot_budget(
             world.parameters(),
             |scope| world.parliament_anonymous_boards().get(scope),
-            |_| false,
+            |_, _| Err(BallotBudgetErrorV1::UnknownScope),
+            || true,
             ballots.iter().copied(),
         )
     };
@@ -803,7 +805,12 @@ fn application_poll_context_bytes_bound_block_admission() {
         check_block_ballot_budget(
             view.world().parameters(),
             |_| None,
-            |candidate| selected && *candidate == scope,
+            |candidate, _| {
+                (selected && *candidate == scope)
+                    .then_some(())
+                    .ok_or(BallotBudgetErrorV1::UnknownScope)
+            },
+            || false,
             &ballots,
         )
     };
@@ -871,4 +878,50 @@ fn a_charge_that_does_not_fit_takes_nothing() {
         Err(BallotBudgetErrorV1::Reservations { limit: 2 }),
         "a block carries at most B_work ballots, whatever their bytes"
     );
+}
+
+#[test]
+fn mixed_block_reserves_parliament_even_when_polls_arrive_first() {
+    let (rows, _) = deliberating();
+    let state = rows.state();
+    let view = state.view();
+    let world = view.world();
+    // Scope classification and work charges here precede proof verification.
+    let parliament = envelope(AYE_0);
+    let scope = BallotScopeV1::new([0xee; 64]);
+    let mut poll = authorization(AYE_1);
+    poll.scope = scope;
+    let first = stamped(&poll, 0);
+    let second = stamped(&poll, 1);
+    let check = |mixed, ballots| {
+        check_block_ballot_budget(
+            world.parameters(),
+            |scope| world.parliament_anonymous_boards().get(scope),
+            |known, _| {
+                (*known == scope)
+                    .then_some(())
+                    .ok_or(BallotBudgetErrorV1::UnknownScope)
+            },
+            || mixed,
+            ballots,
+        )
+    };
+    assert!(check(false, [&first, &second]).is_ok());
+    assert!(check(true, [&first, &parliament]).is_ok());
+    assert!(check(true, [&parliament, &first]).is_ok());
+    assert!(matches!(
+        check(true, [&first, &second]),
+        Err(BallotBudgetErrorV1::Reservations { limit: 1 })
+    ));
+    let mut budget = BallotBlockBudgetV1::of(world.parameters())
+        .unwrap()
+        .for_proposal();
+    budget.charge_application(260_000, true).unwrap();
+    assert!(budget.charge_application(260_000, true).is_err());
+    budget.charge(260_000).unwrap();
+    assert!(budget.charge(1).is_err());
+    let mut single = BallotBlockBudgetV1::of(world.parameters()).unwrap();
+    single.reservation_limit = 1;
+    assert!(single.charge_application(1, true).is_err());
+    assert!(single.charge(1).is_ok());
 }

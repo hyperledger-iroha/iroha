@@ -148,8 +148,9 @@ pub mod bls {
 #[cfg(feature = "bls")]
 pub use self::signature::bls::{
     BlsNormal, BlsNormalPrivateKey, BlsNormalPublicKey, BlsSmall, BlsSmallPrivateKey,
-    BlsSmallPublicKey, ETHEREUM_BLS_POP_DST, EthereumBlsCommitteeKeys,
-    ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_keys,
+    BlsSmallPublicKey, ETHEREUM_BLS_POP_DST, EthereumBlsCommitteeKeys, bls_pop_verify_possession,
+    ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_key,
+    ethereum_bls_pop_validate_public_keys,
 };
 #[cfg(all(feature = "bls", feature = "pqc"))]
 /// ML-DSA-65 consensus signatures of the hybrid post-quantum Sumeragi suite

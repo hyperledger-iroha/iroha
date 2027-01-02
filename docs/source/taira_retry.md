@@ -12,6 +12,11 @@ inventory. Fresh installations and any account-ID cutover use the signed native
 `iroha taira public-reset preflight` and `apply` workflow. An inventory that lacks
 the retained unit digest cannot authorize retirement.
 
+Do not use this command for the founding of the separate four-validator network
+beside the existing ones. After a complete rollback of its first installation,
+clear the seats with `scripts/deploy_taira.py --retire-rollback` and continue with
+a fresh review.
+
 For a changed release, freeze the source once and run `scripts/taira_release.py
 prepare` with the existing warm Cargo lane. Preparation builds the signed source
 and captures the release artifacts without running regression tests. It records
@@ -28,7 +33,7 @@ deployment readiness: signed native authorization, preflight, canary, finality,
 readiness and restart checks still run during deployment.
 
 Retirement joins the coordinator and host-action locks, then the shared
-`/var/lib/taira-deployment/.deployment.lock`. The root-owned mode0600 lock must
+`/data/taira-kusd/var/lib/taira-deployment/.deployment.lock`. The root-owned mode0600 lock must
 already exist under a mode0700 root. A held or missing lock, retained
 `.reset-owner.json`, or retired epoch-worker state or service stops retirement
 without creating or removing authority. Locks remain held through rechecks,

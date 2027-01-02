@@ -49,7 +49,7 @@ TYPED_FILES = (
     *(f"vendor/num-bigint-0.5.1/src/{name}.rs"
       for name in ("big_digit", "bigint", "biguint", "bigint/convert", "biguint/convert")),
 )
-TYPED_REVIEWED = "8b1754dd3248f53b879b55e6e80d2322dc4ca2867a96551239ed38825e399304"
+TYPED_REVIEWED = "427a70b92ada817b1cd4e13065a7283c1021cc60f92fb5553829cc60fd5f91af"
 
 
 def source_digest(repo: Path, files: tuple[str, ...] = FILES) -> str:

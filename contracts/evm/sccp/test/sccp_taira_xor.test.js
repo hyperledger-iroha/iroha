@@ -2,8 +2,9 @@
 
 // Behaviour and revert-path suite for `contracts/evm/sccp/SccpTairaXor.sol`
 // (`specs/sccp.md` §5.1, §5.2 and the §11.5 contract rules) on the locked EDR
-// runtime. Every test runs under the Prague and the Osaka rules and for both
-// destination profiles (Ethereum, chain id 1; BSC, chain id 56).
+// runtime. Every test runs under the Prague and the Osaka rules and for every
+// destination profile (Ethereum, chain id 1; BSC, chain id 56; Ethereum
+// Sepolia, chain id 11155111).
 //
 // `sccp_v1_fixtures.test.js` replays the shared fixtures. This suite covers
 // what no fixture row reaches: every constructor bound at both edges, the
@@ -16,8 +17,7 @@
 // rotation, the saturating arithmetic of §5.1.2, the ERC-20 surface, and the
 // publication of `SccpCertificate` exactly on the full path. Transfer and
 // control leaves are minted for each profile's own lane and for the CREATE2
-// address of the destination under test, so the BSC profile runs every leaf
-// rule too.
+// address of the destination under test, so every profile runs every leaf rule.
 //
 // Every certificate is signed by the independent model (`sccp_v1_model.js`),
 // which first reproduces the certificates of `fixtures/sccp/finality_v1.json`
@@ -45,13 +45,13 @@ const h = require("./sccp_edr_harness.js");
 const r = require("./sccp_replay.js");
 
 const { ethers, ZERO32, ZERO_ADDRESS, U64_MAX } = m;
-const { ethereum: ETHEREUM, bsc: BSC } = m.PROFILES;
+const { ethereum: ETHEREUM, bsc: BSC, sepolia: SEPOLIA } = m.PROFILES;
 const abi = ethers.AbiCoder.defaultAbiCoder();
 
 const HARDFORKS = Object.freeze(["prague", "osaka"]);
-const PROFILES = Object.freeze([ETHEREUM, BSC]);
+const PROFILES = Object.freeze([ETHEREUM, BSC, SEPOLIA]);
 // A chain id that is no profile's: a destination copied there refuses every entry point.
-const UNRELATED_CHAIN = Object.freeze({ name: "unrelated", chainId: 11_155_111n });
+const UNRELATED_CHAIN = Object.freeze({ name: "unrelated", chainId: 17_000n });
 
 const NETWORK_ID = `0x${"5a".repeat(32)}`;
 const OTHER_NETWORK_ID = `0x${"a5".repeat(32)}`;
@@ -905,23 +905,13 @@ for (const hardfork of HARDFORKS) {
           h.expectedRuntime(h.immutableWords(deployment)),
         );
         assert.equal(await dest.view("name"), "Taira XOR");
-        assert.equal(await dest.view("symbol"), "tXOR");
+        assert.equal(await dest.view("symbol"), "XOR");
         assert.equal(await dest.view("decimals"), 9n);
         assert.equal(await dest.view("totalSupply"), 0n);
         assert.equal(await dest.view("tairaNetworkId"), NETWORK_ID);
         assert.equal(await dest.view("consensusInstance"), INSTANCE);
         assert.equal(await dest.view("routeRevision"), BigInt(REVISION));
         assert.equal(await dest.view("maxWrappedSupply"), CAP);
-        const uri = await dest.view("contractURI");
-        const prefix = "data:application/json;utf8,";
-        assert(uri.startsWith(prefix));
-        assert.deepEqual(JSON.parse(uri.slice(prefix.length)), {
-          name: "Taira XOR",
-          symbol: "tXOR",
-          decimals: 9,
-          description:
-            "Taira test XOR; redeemable only on Taira network " + NETWORK_ID.slice(2).toUpperCase(),
-        });
         assert.equal(await dest.view("maxValidityMs"), m.MAX_VALIDITY_MS);
         assert.deepEqual(
           [...(await dest.view("initialCommittee"))],

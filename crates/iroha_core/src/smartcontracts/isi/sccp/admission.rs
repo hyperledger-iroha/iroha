@@ -23,7 +23,7 @@
 //! the same parent World ([`super::fees::exempt_class_in_block`]), so every exempt transaction
 //! is counted, and a paid transaction of an exempt shape is not.
 
-use super::params;
+use super::params::{self, SccpPolicyError};
 use crate::state::{StateReadOnly, WorldReadOnly};
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
@@ -35,11 +35,14 @@ use iroha_data_model::{
             SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1,
         },
     },
-    sccp::params::SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1,
+    sccp::{
+        params::{SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, SccpParametersV1},
+        registry::SCCP_SOURCE_CHAINS_V1,
+    },
     transaction::{Executable, SignedTransaction, TransactionEntrypoint, TransactionPayload},
 };
 use iroha_sccp::light_client::{
-    SccpVerifierWorkV1, prepared::SccpLcAttemptErrorV1,
+    SccpVerifierWorkV1, prepared::SccpLcAttemptErrorV1, profile::is_baseline_network,
     state::admitted::SccpLcDeltaAdmissionErrorV1,
 };
 use norito::codec::Encode;
@@ -321,6 +324,17 @@ pub(crate) fn exempt_class_of_entrypoint_from(
     }
 }
 
+/// The earliest Taira time of a block that can carry a transaction created at `creation_time_ms`:
+/// after the committed tip and strictly after the creation time (the block-time rule,
+/// `crate::block::creation_time_after_inputs`). Acceptance bounds the creation time by the local
+/// clock. On an idle chain the committed tip's time lags behind the source chain, and an
+/// advance checked against it was refused ("source time ahead of the Taira block time") until
+/// another transaction made a block, although the advance's own block would accept it.
+#[must_use]
+pub fn carrier_time_ms(committed_time_ms: u64, creation_time_ms: u64) -> u64 {
+    committed_time_ms.max(creation_time_ms.saturating_add(1))
+}
+
 /// The committed state that exempt pre-verification reads beyond World: every committed state
 /// view provides it.
 pub trait SccpAdmissionView {
@@ -330,11 +344,6 @@ pub trait SccpAdmissionView {
     fn sccp_verifier_limits(&self) -> &iroha_config::parameters::actual::Sccp;
     /// Return the live Taira `NetworkId`, which message ids bind.
     fn taira_network_id(&self) -> iroha_data_model::NetworkId;
-    /// Read the light clients of `world` with the committee that attests now (§4.13.6).
-    fn attested_light_clients<'world, W: WorldReadOnly + ?Sized>(
-        &self,
-        world: &'world W,
-    ) -> super::light_clients::AttestedLightClientView<'world, W>;
     /// Return the Taira time of the latest committed block (admission-time freshness checks).
     fn committed_time_ms(&self) -> u64;
     /// Exact original executed time for pause expiry, distinct from fee observation time.
@@ -353,15 +362,6 @@ impl<T: StateReadOnly + ?Sized> SccpAdmissionView for T {
     }
     fn taira_network_id(&self) -> iroha_data_model::NetworkId {
         *self.network_id()
-    }
-    fn attested_light_clients<'world, W: WorldReadOnly + ?Sized>(
-        &self,
-        world: &'world W,
-    ) -> super::light_clients::AttestedLightClientView<'world, W> {
-        let network_id = *self.network_id().as_bytes();
-        let instance =
-            super::light_clients::consensus_instance(&network_id, self.chain_id().as_str());
-        super::light_clients::AttestedLightClientView::new(world, network_id, instance)
     }
     fn committed_time_ms(&self) -> u64 {
         self.query_ledger_time_ms()
@@ -498,6 +498,7 @@ pub(crate) fn classify_from(
                 world,
                 view,
                 next_block_height,
+                carrier_time_ms(view.committed_time_ms(), payload.creation_time_ms),
                 instruction,
                 &payload.authority,
                 ingress,
@@ -549,8 +550,8 @@ pub fn exempt_cap(world: &(impl WorldReadOnly + ?Sized)) -> Option<u32> {
 /// Return whether a block whose eligible SCCP transactions have `classes`
 /// ([`exempt_class_of_entrypoint`]), in block order, respects the per-block caps of the parent
 /// state `world` (§4.19): at most one keepalive, one forgery evidence and one keeper advance
-/// per source chain, and at most `max_exempt_transactions_per_block` less the fixed quotas
-/// ([`SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1`]) of self-claims.
+/// per source chain that `world` serves, and at most `max_exempt_transactions_per_block` less those fixed quotas of
+/// self-claims.
 ///
 /// This is the rule [`SccpExemptBlockBudgetV1`] applies during proposal selection, so a block
 /// its proposer built always passes.
@@ -758,9 +759,45 @@ pub struct SccpExemptBlockBudgetV1 {
     /// Self-claims that still fit: the cap less the quotas reserved for the other classes, so
     /// that no backlog of claims can keep evidence, a due keepalive or an advance out.
     self_claims: Option<u32>,
+    /// Chains of later releases that this network serves. Each has a quota of its own.
+    later_networks: BTreeSet<SccpNetworkV1>,
     advanced_networks: BTreeSet<SccpNetworkV1>,
     forgery_included: bool,
     keepalive_included: bool,
+}
+
+/// The source chains of later releases whose routes the genesis of this network provisioned.
+fn later_networks(
+    parent: &(impl super::eligibility::EligibilityRead + ?Sized),
+) -> BTreeSet<SccpNetworkV1> {
+    SCCP_SOURCE_CHAINS_V1
+        .into_iter()
+        .filter(|network| !is_baseline_network(*network) && parent.route(*network).is_some())
+        .collect()
+}
+
+/// The exempt transactions of one block that are not self-claims (§4.19).
+fn fixed_exempt_quotas(later_networks: &BTreeSet<SccpNetworkV1>) -> u32 {
+    SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1
+        + u32::try_from(later_networks.len()).expect("few source chains")
+}
+
+/// Refuse a cap that leaves no self-claim beside the fixed quotas of the chains that this
+/// network serves. The parameter table alone checks the baseline chains only (§4.1).
+///
+/// # Errors
+///
+/// Returns [`SccpPolicyError::ExemptCapTooSmall`] with both numbers.
+pub(super) fn check_exempt_cap(
+    world: &(impl WorldReadOnly + ?Sized),
+    parameters: &SccpParametersV1,
+) -> Result<(), SccpPolicyError> {
+    let quotas = fixed_exempt_quotas(&later_networks(&super::eligibility::Current(world)));
+    let cap = parameters.max_exempt_transactions_per_block;
+    if cap <= quotas {
+        return Err(SccpPolicyError::ExemptCapTooSmall { cap, quotas });
+    }
+    Ok(())
 }
 
 impl SccpExemptBlockBudgetV1 {
@@ -768,20 +805,27 @@ impl SccpExemptBlockBudgetV1 {
     /// transaction is then exempt).
     #[must_use]
     pub fn new(world: &(impl WorldReadOnly + ?Sized)) -> Self {
-        Self::from_parameters(super::store::parameters::get(world).as_ref())
+        Self::from_parent(&super::eligibility::Current(world))
     }
 
-    /// Build the cap from the exact captured predecessor parameter reference.
+    /// Build the cap from the exact captured predecessor.
+    ///
+    /// The advance quota of a chain that a later release adds comes out of the self-claims, but
+    /// only on a network whose genesis provisioned its route. Every other network keeps the
+    /// split it was founded with.
     #[must_use]
-    pub(crate) fn from_parameters(
-        parameters: Option<&iroha_data_model::sccp::params::SccpParametersV1>,
+    pub(crate) fn from_parent(
+        parent: &(impl super::eligibility::EligibilityRead + ?Sized),
     ) -> Self {
+        let later_networks = later_networks(parent);
+        let quotas = fixed_exempt_quotas(&later_networks);
         Self {
-            self_claims: parameters.map(|parameters| {
+            self_claims: parent.parameters().map(|parameters| {
                 parameters
                     .max_exempt_transactions_per_block
-                    .saturating_sub(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1)
+                    .saturating_sub(quotas)
             }),
+            later_networks,
             advanced_networks: BTreeSet::new(),
             forgery_included: false,
             keepalive_included: false,
@@ -799,7 +843,10 @@ impl SccpExemptBlockBudgetV1 {
             SccpExemptClassV1::ForgeryEvidence => {
                 !std::mem::replace(&mut self.forgery_included, true)
             }
-            SccpExemptClassV1::KeeperAdvance { network } => self.advanced_networks.insert(network),
+            SccpExemptClassV1::KeeperAdvance { network } => {
+                (is_baseline_network(network) || self.later_networks.contains(&network))
+                    && self.advanced_networks.insert(network)
+            }
             SccpExemptClassV1::SelfClaim => match self.self_claims.as_mut() {
                 None => true,
                 Some(0) => false,
@@ -821,6 +868,15 @@ mod tests {
     };
     use iroha_data_model::{account::AccountId, sccp::params::SccpParametersV1};
     use ivm_abi::error::VmDeferral;
+
+    #[test]
+    fn an_advance_is_checked_at_the_time_of_the_block_that_carries_it() {
+        // Idle chain: the last block is old, the advance's own block comes after its creation.
+        assert_eq!(carrier_time_ms(1_000, 500_000), 500_001);
+        // Busy chain: the committed tip is already later than the creation time.
+        assert_eq!(carrier_time_ms(600_000, 500_000), 600_000);
+        assert_eq!(carrier_time_ms(7, u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn source_rejection_preserves_typed_protocol_blame_and_original_local_refusal() {
@@ -1139,41 +1195,69 @@ mod tests {
         assert!(budget.admit(None));
     }
 
+    /// Every network founded before the later chains existed keeps its split of the cap. One
+    /// that serves a later chain takes that advance out of the self-claims.
     #[test]
     fn a_backlog_of_self_claims_leaves_every_other_quota_free() {
         let state = blank_state();
-        let mut block = state.block(header(2));
+        let mut block = state.block(header(1));
         let mut stx = block.transaction();
         let parameters = SccpParametersV1::taira_default();
         store::parameters::set(&mut stx, Some(parameters));
-        let mut budget = SccpExemptBlockBudgetV1::new(&*stx.world);
-        let claims = (0..100)
-            .take_while(|_| budget.admit(Some(SccpExemptClassV1::SelfClaim)))
-            .count();
-        assert_eq!(
-            u32::try_from(claims).expect("small"),
-            parameters.max_exempt_transactions_per_block - SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1
-        );
-        let others = [
-            SccpExemptClassV1::ForgeryEvidence,
-            SccpExemptClassV1::Keepalive,
-        ]
-        .into_iter()
-        .chain(
-            iroha_data_model::sccp::registry::SCCP_SOURCE_CHAINS_V1
-                .map(|network| SccpExemptClassV1::KeeperAdvance { network }),
-        )
-        .collect::<Vec<_>>();
-        assert_eq!(
-            others.len() + claims,
-            parameters.max_exempt_transactions_per_block as usize + 1,
-            "the quotas fill the cap exactly, and Solana's advance comes on top"
-        );
-        for class in others {
-            assert!(budget.admit(Some(class)), "{class:?} behind the claims");
-            assert!(!budget.admit(Some(class)), "{class:?} once");
+        let later = [SccpNetworkV1::SolanaTestnet, SccpNetworkV1::EthereumSepolia];
+        for quotas in [6, 7, 8] {
+            let (served, unserved) = later.split_at(quotas - 6);
+            if let Some(network) = served.last() {
+                super::super::escrow::create_escrows_for(&mut stx, &[*network]).expect("route");
+            }
+            let mut budget = SccpExemptBlockBudgetV1::new(&*stx.world);
+            let claims = (0..100)
+                .take_while(|_| budget.admit(Some(SccpExemptClassV1::SelfClaim)))
+                .count();
+            assert_eq!(
+                claims + quotas,
+                parameters.max_exempt_transactions_per_block as usize
+            );
+            let others = [
+                SccpExemptClassV1::ForgeryEvidence,
+                SccpExemptClassV1::Keepalive,
+            ]
+            .into_iter()
+            .chain(
+                SCCP_SOURCE_CHAINS_V1
+                    .into_iter()
+                    .filter(|network| !unserved.contains(network))
+                    .map(|network| SccpExemptClassV1::KeeperAdvance { network }),
+            )
+            .collect::<Vec<_>>();
+            assert_eq!(others.len(), quotas, "the quotas fill the cap exactly");
+            for network in later {
+                assert_eq!(
+                    budget
+                        .clone()
+                        .admit(Some(SccpExemptClassV1::KeeperAdvance { network })),
+                    served.contains(&network)
+                );
+            }
+            for class in others {
+                assert!(budget.admit(Some(class)), "{class:?} behind the claims");
+                assert!(!budget.admit(Some(class)), "{class:?} once");
+            }
+            assert!(!budget.admit(Some(SccpExemptClassV1::SelfClaim)));
+            // The cap must keep one self-claim beside the quotas of the served chains.
+            let quotas = u32::try_from(quotas).expect("few quotas");
+            let mut capped = parameters;
+            capped.max_exempt_transactions_per_block = quotas + 1;
+            assert_eq!(check_exempt_cap(&*stx.world, &capped), Ok(()));
+            capped.max_exempt_transactions_per_block = quotas;
+            assert_eq!(
+                check_exempt_cap(&*stx.world, &capped),
+                Err(SccpPolicyError::ExemptCapTooSmall {
+                    cap: quotas,
+                    quotas
+                })
+            );
         }
-        assert!(!budget.admit(Some(SccpExemptClassV1::SelfClaim)));
     }
 
     fn signed(seed: u8, instructions: Vec<InstructionBox>) -> SignedTransaction {

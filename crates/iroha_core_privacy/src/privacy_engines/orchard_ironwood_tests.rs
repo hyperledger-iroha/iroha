@@ -94,6 +94,55 @@ fn ironwood_spend_pays_foreign_recipient_and_returns_payer_change() {
         verify_ironwood_bundle_v1(&changed, &proved.authorization, &consensus_limits()).is_err()
     );
 }
+/// A payer that signs a false amount passes every spend authorization and is stopped by the key
+/// that the value commitments of the actions leave for the balance.
+#[test]
+fn ironwood_signed_false_amounts_fail_the_binding_signature() {
+    let recipient = FullViewingKey::from(&spending_key(0x62)).address_at(0_u32, Scope::External);
+    // The note is worth 17. The second payer pays 16 for it, the third takes 17 out instead.
+    for (claimed, expected) in [
+        (-17, Ok(())),
+        (-16, Err(OrchardNativeErrorV1::BindingSignature)),
+        (17, Err(OrchardNativeErrorV1::BindingSignature)),
+    ] {
+        let prepared = prepare_ironwood_bundle_v1_with_rng(
+            orchard_empty_root_v1(),
+            vec![],
+            vec![IronwoodOutputProverInputV1::new(
+                None,
+                recipient,
+                17,
+                &[0x62; 512],
+            )],
+            1,
+            &mut ProverEntropyRngV1(ProverEntropyModeV1::Healthy),
+        )
+        .unwrap()
+        .0;
+        let binding = consensus_binding(0x44);
+        let public = OrchardBundlePublicV1 {
+            consensus_binding: binding,
+            anchor: prepared.draft.anchor,
+            value_balance: claimed,
+            actions: prepared.draft.actions,
+        };
+        let sighash = derive_ironwood_bundle_sighash_v1(&public, &consensus_limits()).unwrap();
+        let mut rng = prepared.upstream_rng;
+        let signed = prepared
+            .proven
+            .apply_signatures(UnwrapErr(&mut rng), sighash, &prepared.signing_keys)
+            .unwrap();
+        let authorization =
+            encode_authorized_bundle_for_profile_v1(&signed, &binding, BundleProfileV1::Ironwood)
+                .unwrap()
+                .authorization;
+        assert_eq!(
+            verify_ironwood_bundle_v1(&public, &authorization, &consensus_limits()),
+            expected,
+            "{claimed}"
+        );
+    }
+}
 #[test]
 fn ironwood_deposit_and_orchard_authorizations_reject_cross_profile_replay() {
     let (new_public, new_proof) = ironwood_fixture();

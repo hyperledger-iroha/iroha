@@ -1,5 +1,10 @@
 //! Ethereum evidence builders (spec §4.13.3, §4.13.5, §7.2, §7.3).
 //!
+//! One builder serves both beacon chains, mainnet and Sepolia: the profile names the network, its
+//! schedule and the frame of everything built. A Gloas header names its execution block only by
+//! hash, so the builder reads the header of a finalized or bootstrap block from the execution
+//! endpoint and attaches it.
+//!
 //! Sync-committee advances, bootstraps and inbound and void proofs, built from the standard
 //! beacon light-client API (JSON) and execution JSON-RPC ([`EthereumBuilder`]), or from any other
 //! [`EthereumSource`]. Everything built is untrusted until `iroha_sccp` verifies it; the builders
@@ -36,9 +41,9 @@ use iroha_sccp::{
     FinalityBranch, ForkSchedule, LightClientBootstrap, LightClientHeader, LightClientUpdate,
     NextSyncCommitteeBranch, NextSyncCommitteeProof, Root, SyncAggregate, SyncCommittee,
     ethereum_source::{
-        EthereumNativeLightClientBootstrapV1, EthereumNativeLightClientUpdateV1,
-        EthereumNativeMptProofV1, decode_execution_header, rlp_encode_bytes, rlp_encode_list,
-        rlp_encode_u64, rlp_encode_uint_bytes,
+        EthereumNativeLightClientBootstrapV1, EthereumNativeLightClientHeaderV1,
+        EthereumNativeLightClientUpdateV1, EthereumNativeMptProofV1, decode_execution_header,
+        rlp_encode_bytes, rlp_encode_list, rlp_encode_u64, rlp_encode_uint_bytes,
     },
     light_client::{
         ethereum::{
@@ -121,15 +126,21 @@ fn hex_list(value: &Value, key: &str) -> Result<Vec<Vec<u8>>, BuildError> {
         .collect()
 }
 
-fn roots<const N: usize>(value: &Value, key: &str) -> Result<[Root; N], BuildError> {
+fn roots(value: &Value, key: &str) -> Result<Vec<Root>, BuildError> {
     hex_list(value, key)?
         .into_iter()
         .map(|root| {
             Root::try_from(root.as_slice()).map_err(|_| json("a branch root is not 32 bytes"))
         })
-        .collect::<Result<Vec<_>, _>>()?
-        .try_into()
-        .map_err(|_| json(format!("branch `{key}` has the wrong length")))
+        .collect()
+}
+
+fn wrong_length(key: &str) -> BuildError {
+    json(format!("branch `{key}` has the wrong length"))
+}
+
+fn fixed_roots<const N: usize>(value: &Value, key: &str) -> Result<[Root; N], BuildError> {
+    roots(value, key)?.try_into().map_err(|_| wrong_length(key))
 }
 
 fn le_u256_from_decimal(text: &str) -> Result<[u8; 32], BuildError> {
@@ -147,6 +158,7 @@ fn fork_from_version(response: &Value) -> Result<EthereumFork, BuildError> {
         "deneb" => Ok(EthereumFork::Deneb),
         "electra" => Ok(EthereumFork::Electra),
         "fulu" => Ok(EthereumFork::Fulu),
+        "gloas" => Ok(EthereumFork::Gloas),
         other => Err(json(format!("unsupported consensus version `{other}`"))),
     }
 }
@@ -163,6 +175,13 @@ fn beacon_header(value: &Value) -> Result<BeaconBlockHeader, BuildError> {
 
 fn light_client_header(value: &Value, fork: EthereumFork) -> Result<LightClientHeader, BuildError> {
     let beacon = beacon_header(field(value, "beacon")?)?;
+    if fork == EthereumFork::Gloas {
+        return Ok(LightClientHeader::Gloas {
+            beacon,
+            execution_block_hash: hex_fixed(value, "execution_block_hash")?,
+            execution_branch: fixed_roots(value, "execution_branch")?,
+        });
+    }
     let execution = field(value, "execution")?;
     let capella = CapellaExecutionPayloadHeader {
         parent_hash: hex_fixed(execution, "parent_hash")?,
@@ -182,7 +201,7 @@ fn light_client_header(value: &Value, fork: EthereumFork) -> Result<LightClientH
         transactions_root: hex_fixed(execution, "transactions_root")?,
         withdrawals_root: hex_fixed(execution, "withdrawals_root")?,
     };
-    let execution_branch: [Root; 4] = roots(value, "execution_branch")?;
+    let execution_branch: [Root; 4] = fixed_roots(value, "execution_branch")?;
     let deneb = || -> Result<DenebExecutionPayloadHeader, BuildError> {
         Ok(DenebExecutionPayloadHeader {
             capella,
@@ -211,8 +230,10 @@ fn light_client_header(value: &Value, fork: EthereumFork) -> Result<LightClientH
             execution: deneb()?,
             execution_branch,
         },
-        EthereumFork::Altair | EthereumFork::Bellatrix => {
-            return Err(json("pre-Capella light-client headers are not supported"));
+        EthereumFork::Altair | EthereumFork::Bellatrix | EthereumFork::Gloas => {
+            return Err(json(
+                "only Capella through Fulu headers carry a payload header",
+            ));
         }
     })
 }
@@ -234,7 +255,9 @@ fn committee(value: &Value) -> Result<SyncCommittee, BuildError> {
     ))
 }
 
-/// Parse a beacon `/light_client/bootstrap` JSON response (`{version, data}`).
+/// Parse a beacon `/light_client/bootstrap` JSON response (`{version, data}`). A Gloas header
+/// still needs the header of the execution block that it names
+/// ([`EthereumNativeLightClientHeaderV1::open_execution_block`]).
 ///
 /// # Errors
 ///
@@ -244,12 +267,9 @@ pub fn bootstrap_from_beacon_json(
 ) -> Result<EthereumNativeLightClientBootstrapV1, BuildError> {
     let fork = fork_from_version(response)?;
     let data = field(response, "data")?;
-    let electra = matches!(fork, EthereumFork::Electra | EthereumFork::Fulu);
-    let branch = if electra {
-        CurrentSyncCommitteeBranch::Electra(roots(data, "current_sync_committee_branch")?)
-    } else {
-        CurrentSyncCommitteeBranch::PreElectra(roots(data, "current_sync_committee_branch")?)
-    };
+    let key = "current_sync_committee_branch";
+    let branch = CurrentSyncCommitteeBranch::from_roots(fork, &roots(data, key)?)
+        .map_err(|_| wrong_length(key))?;
     Ok(EthereumNativeLightClientBootstrapV1::from_native(
         &LightClientBootstrap {
             header: light_client_header(field(data, "header")?, fork)?,
@@ -262,32 +282,40 @@ pub fn bootstrap_from_beacon_json(
 /// Parse one beacon light-client update or finality update JSON object (`{version, data}`).
 ///
 /// The finalized header is decoded with the fork its slot has in `schedule`, which may be
-/// earlier than the attested header's `version`.
+/// earlier than the attested header's `version`. A Gloas finalized header still needs the header
+/// of the execution block that it names.
 ///
 /// # Errors
 ///
-/// Returns [`BuildError::Json`] for any shape or width mismatch.
+/// Returns [`BuildError::Json`] for any shape or width mismatch, and [`BuildError::NotServed`]
+/// while a Gloas update still finalizes a block before the fork: the beacon API serves that
+/// header in the Gloas form, which its own state root does not commit to. A pair of epochs later
+/// the finalized header is a Gloas header.
 pub fn update_from_beacon_json(
     response: &Value,
     schedule: &ForkSchedule,
 ) -> Result<EthereumNativeLightClientUpdateV1, BuildError> {
     let fork = fork_from_version(response)?;
     let data = field(response, "data")?;
-    let electra = matches!(fork, EthereumFork::Electra | EthereumFork::Fulu);
     let finalized = field(data, "finalized_header")?;
     let finalized_slot = decimal(field(finalized, "beacon")?, "slot")?;
     let finalized_fork = schedule
         .fork_at_slot(finalized_slot)
         .map_err(|_| json("the finalized slot precedes Altair"))?
         .0;
+    if fork == EthereumFork::Gloas && finalized_fork != EthereumFork::Gloas {
+        return Err(BuildError::NotServed(
+            "no block of the Gloas fork is finalized yet".into(),
+        ));
+    }
     let next_sync_committee = match data.get("next_sync_committee") {
         Some(next) => Some(NextSyncCommitteeProof {
             committee: committee(next)?,
-            branch: if electra {
-                NextSyncCommitteeBranch::Electra(roots(data, "next_sync_committee_branch")?)
-            } else {
-                NextSyncCommitteeBranch::PreElectra(roots(data, "next_sync_committee_branch")?)
-            },
+            branch: NextSyncCommitteeBranch::from_roots(
+                fork,
+                &roots(data, "next_sync_committee_branch")?,
+            )
+            .map_err(|_| wrong_length("next_sync_committee_branch"))?,
         }),
         None => None,
     };
@@ -297,11 +325,8 @@ pub fn update_from_beacon_json(
             attested_header: light_client_header(field(data, "attested_header")?, fork)?,
             next_sync_committee,
             finalized_header: light_client_header(finalized, finalized_fork)?,
-            finality_branch: if electra {
-                FinalityBranch::Electra(roots(data, "finality_branch")?)
-            } else {
-                FinalityBranch::PreElectra(roots(data, "finality_branch")?)
-            },
+            finality_branch: FinalityBranch::from_roots(fork, &roots(data, "finality_branch")?)
+                .map_err(|_| wrong_length("finality_branch"))?,
             sync_aggregate: SyncAggregate::new(
                 hex_fixed(aggregate, "sync_committee_bits")?,
                 BlsSignature::new(hex_fixed(aggregate, "sync_committee_signature")?),
@@ -315,7 +340,7 @@ pub fn update_from_beacon_json(
 // Execution RLP
 // ---------------------------------------------------------------------------------------------
 
-/// Re-encode `header` as its consensus RLP (London through Prague fields in order; optional
+/// Re-encode `header` as its consensus RLP (London through Amsterdam fields in order; optional
 /// trailing fields are included when present).
 #[must_use]
 pub fn header_rlp(header: &EvmHeader) -> Vec<u8> {
@@ -353,6 +378,12 @@ pub fn header_rlp(header: &EvmHeader) -> Vec<u8> {
     }
     if let Some(hash) = header.requests_hash {
         fields.push(rlp_encode_bytes(&hash));
+    }
+    if let Some(hash) = header.block_access_list_hash {
+        fields.push(rlp_encode_bytes(&hash));
+    }
+    if let Some(slot) = header.slot_number {
+        fields.push(rlp_encode_u64(slot));
     }
     rlp_encode_list(&fields)
 }
@@ -516,7 +547,7 @@ pub fn evm_event_block(
 
 /// Ethereum data an evidence builder reads. [`EthereumBuilder`] serves it from public RPC.
 pub trait EthereumSource {
-    /// The latest finality update.
+    /// The latest finality update, whose finalized header opens its execution block.
     ///
     /// # Errors
     ///
@@ -524,7 +555,7 @@ pub trait EthereumSource {
     fn finality_update(&self) -> Result<EthereumNativeLightClientUpdateV1, BuildError>;
 
     /// The best committee updates of at most `count` sync-committee periods from
-    /// `start_period`, oldest first.
+    /// `start_period`, oldest first. Every finalized header opens its execution block.
     ///
     /// # Errors
     ///
@@ -576,7 +607,7 @@ pub trait EthereumSource {
 // Advance
 // ---------------------------------------------------------------------------------------------
 
-/// Build an advance of a light client at `head`: the committee update of every period from its
+/// Build an advance of the light client of `profile`'s network at `head`: the committee update of every period from its
 /// newest stored one to the latest finality's period, oldest first, then the finality update,
 /// stepped to `budget`. A light client further behind than `budget` holds receives the oldest
 /// updates that fit; each teaches the committee the next one is signed by, so the following
@@ -587,6 +618,7 @@ pub trait EthereumSource {
 /// Any source failure, [`BuildError::UpToDate`] when the latest finality is not beyond `head`,
 /// or not even one update fitting `budget`.
 pub fn build_advance<S: EthereumSource + ?Sized>(
+    profile: &EthereumChainProfileV1,
     source: &S,
     head: &SccpLcHeadV1,
     budget: AdvanceBudgetV1,
@@ -611,8 +643,18 @@ pub fn build_advance<S: EthereumSource + ?Sized>(
         updates.push(finality);
     }
     fit_advance(updates, budget, |updates| {
-        SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 { updates })
+        let advance = EthereumLcAdvanceV1 { updates };
+        if is_sepolia(profile) {
+            SccpLcAdvanceV1::EthereumSepolia(advance)
+        } else {
+            SccpLcAdvanceV1::Ethereum(advance)
+        }
     })
+}
+
+/// Which of the two Ethereum frames carries what is built under `profile`.
+fn is_sepolia(profile: &EthereumChainProfileV1) -> bool {
+    profile.network() == SccpNetworkV1::EthereumSepolia
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -739,19 +781,25 @@ fn build_ancestry<S: EthereumSource + ?Sized>(
 }
 
 fn proof_bytes(
+    profile: &EthereumChainProfileV1,
     anchor: EthereumProofAnchorV1,
     ancestry: EthereumAncestryV1,
     block: &EvmEventBlockV1,
     event: EthereumEventSelectorV1,
 ) -> Result<SccpSourceProofBytesV1, BuildError> {
-    SccpSourceProofV1::Ethereum(EthereumSourceProofV1 {
+    let proof = EthereumSourceProofV1 {
         anchor,
         ancestry,
         event_header: block.header.clone(),
         transaction_index: block.transaction_index,
         receipt_proof: block.receipt_proof.clone(),
         event,
-    })
+    };
+    if is_sepolia(profile) {
+        SccpSourceProofV1::EthereumSepolia(proof)
+    } else {
+        SccpSourceProofV1::Ethereum(proof)
+    }
     .to_bytes()
     .map_err(|error| BuildError::Inconsistent(format!("proof frame: {error}")))
 }
@@ -764,11 +812,11 @@ fn proof_bytes(
 pub fn finalized_anchor(
     update: &EthereumNativeLightClientUpdateV1,
 ) -> Result<EthereumAnchorPointV1, BuildError> {
-    let block = update
-        .finalized_header
+    let header = &update.finalized_header;
+    let block = header
         .to_native()
         .ok()
-        .and_then(|header| header.authenticated_execution_block())
+        .and_then(|native| header.execution_block(&native).ok().flatten())
         .ok_or_else(|| {
             BuildError::Inconsistent("the finality update has no execution block".into())
         })?;
@@ -834,6 +882,7 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
                     return Ok(SourceEvidenceV1 {
                         backfills: Vec::new(),
                         proof: proof_bytes(
+                            profile,
                             EthereumProofAnchorV1::FinalityUpdate(Box::new(finality)),
                             ancestry,
                             &block,
@@ -875,7 +924,13 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
             Ok(ancestry) => {
                 return Ok(SourceEvidenceV1 {
                     backfills: Vec::new(),
-                    proof: proof_bytes(anchor_at(stored.number), ancestry, &block, selector)?,
+                    proof: proof_bytes(
+                        profile,
+                        anchor_at(stored.number),
+                        ancestry,
+                        &block,
+                        selector,
+                    )?,
                 });
             }
             Err(error) => failures.build(
@@ -897,9 +952,14 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
         .segments
         .iter()
         .map(|(first, last)| {
-            backfill_bytes(SccpLcSegmentV1::Ethereum(EthereumHeaderSegmentV1 {
+            let segment = EthereumHeaderSegmentV1 {
                 headers: chain[index(*first)..=index(*last)].to_vec(),
-            }))
+            };
+            backfill_bytes(if is_sepolia(profile) {
+                SccpLcSegmentV1::EthereumSepolia(segment)
+            } else {
+                SccpLcSegmentV1::Ethereum(segment)
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let ancestry = if plan.anchor == block.number {
@@ -911,7 +971,7 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
     };
     Ok(SourceEvidenceV1 {
         backfills,
-        proof: proof_bytes(anchor_at(plan.anchor), ancestry, &block, selector)?,
+        proof: proof_bytes(profile, anchor_at(plan.anchor), ancestry, &block, selector)?,
     })
 }
 
@@ -952,6 +1012,42 @@ impl EthereumBuilder {
             .map_err(|error| BuildError::Inconsistent(format!("fork schedule: {error:?}")))
     }
 
+    /// Attach the header of the execution block that a Gloas `header` names. Every other header
+    /// carries its payload header already.
+    fn open_execution_block(
+        &self,
+        header: &mut EthereumNativeLightClientHeaderV1,
+    ) -> Result<(), BuildError> {
+        let native = header
+            .to_native()
+            .map_err(|error| BuildError::Inconsistent(format!("beacon header: {error:?}")))?;
+        let LightClientHeader::Gloas {
+            execution_block_hash,
+            ..
+        } = native
+        else {
+            return Ok(());
+        };
+        let block = self
+            .execution
+            .transport()
+            .ask_each(|| self.execution.block_by_hash(&execution_block_hash))?
+            .ok_or_else(|| {
+                BuildError::NotServed(format!(
+                    "no execution endpoint has block {}",
+                    format_data(&execution_block_hash)
+                ))
+            })?;
+        header
+            .open_execution_block(checked_header_rlp(&block)?)
+            .map_err(|_| {
+                BuildError::Inconsistent(format!(
+                    "block {} is not the one that the beacon header names",
+                    block.header.number
+                ))
+            })
+    }
+
     /// Build the `InitializeLightClient` bootstrap of the finalized beacon block `block_root`,
     /// so every Parliament member can rebuild the exact bootstrap a proposal names.
     ///
@@ -963,9 +1059,15 @@ impl EthereumBuilder {
             "/eth/v1/beacon/light_client/bootstrap/{}",
             format_data(block_root)
         ))?;
-        SccpLcBootstrapDataV1::Ethereum(bootstrap_from_beacon_json(&response)?)
-            .to_bootstrap()
-            .map_err(|error| BuildError::Inconsistent(format!("bootstrap frame: {error}")))
+        let mut bootstrap = bootstrap_from_beacon_json(&response)?;
+        self.open_execution_block(&mut bootstrap.header)?;
+        if is_sepolia(&self.profile) {
+            SccpLcBootstrapDataV1::EthereumSepolia(bootstrap)
+        } else {
+            SccpLcBootstrapDataV1::Ethereum(bootstrap)
+        }
+        .to_bootstrap()
+        .map_err(|error| BuildError::Inconsistent(format!("bootstrap frame: {error}")))
     }
 }
 
@@ -1005,7 +1107,9 @@ impl EthereumSource for EthereumBuilder {
             .beacon
             .transport()
             .get_json("/eth/v1/beacon/light_client/finality_update")?;
-        update_from_beacon_json(&response, &self.schedule()?)
+        let mut update = update_from_beacon_json(&response, &self.schedule()?)?;
+        self.open_execution_block(&mut update.finalized_header)?;
+        Ok(update)
     }
 
     fn committee_updates(
@@ -1022,7 +1126,11 @@ impl EthereumSource for EthereumBuilder {
             .ok_or_else(|| json("light-client updates are not an array"))?
             .iter()
             .take(usize::try_from(count).unwrap_or(usize::MAX))
-            .map(|item| update_from_beacon_json(item, &schedule))
+            .map(|item| {
+                let mut update = update_from_beacon_json(item, &schedule)?;
+                self.open_execution_block(&mut update.finalized_header)?;
+                Ok(update)
+            })
             .collect()
     }
 
@@ -1080,7 +1188,7 @@ impl EthereumSource for EthereumBuilder {
 
 impl SourceChainBuilder for EthereumBuilder {
     fn network(&self) -> SccpNetworkV1 {
-        SccpNetworkV1::EthereumMainnet
+        self.profile.network()
     }
 
     fn bootstrap(&self) -> Result<SccpLcBootstrapV1, BuildError> {
@@ -1090,10 +1198,15 @@ impl SourceChainBuilder for EthereumBuilder {
 
     fn advance(
         &self,
-        head: &SccpLcHeadV1,
+        light_client: &dyn TairaLightClientView,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-        build_advance(self, head, budget)
+        build_advance(
+            &self.profile,
+            self,
+            &light_client.light_client()?.head,
+            budget,
+        )
     }
 
     fn evidence(

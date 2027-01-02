@@ -36,10 +36,7 @@ pub struct VerifyArgs {
     /// Configured endpoint override; empty uses the SCCP client configuration.
     #[arg(long, default_value = "")]
     rpc_url: String,
-    /// Solana: your own build of `contracts/solana/sccp`. The program must run exactly this code.
-    #[arg(long)]
-    solana_program_file: Option<PathBuf>,
-    /// Additional EVM or Solana checkpoint heights to inspect (at most sixteen).
+    /// Additional EVM checkpoint heights to inspect (at most sixteen).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), num_args = 1..=16)]
     checkpoint_height: Vec<u64>,
 }
@@ -416,28 +413,40 @@ fn verify_solana(
     args: &VerifyArgs,
     registration: &SccpRegisterRouteActionV1,
 ) -> Result<()> {
+    let SccpDeploymentV1::Solana(deployment) = registration.deployment else {
+        return Err(eyre!("not Solana"));
+    };
+    let arguments = iroha_sccp::v1::solana_bridge::SolanaBridgeArgsV1 {
+        taira_network_id: original.network,
+        consensus_instance: original.instance,
+        network: registration.network,
+        route_revision: registration.revision,
+        max_wrapped_supply: u64::try_from(registration.max_wrapped_supply)
+            .map_err(|_| eyre!("a Solana supply cap must be below 2^64"))?,
+        pin: registration.initial_committee,
+    };
     ensure!(
-        args.checkpoint_height.len() <= 16,
-        "too many sampled checkpoints"
+        arguments.address(&deployment.program) == Some(deployment.bridge),
+        "proposed bridge differs from the one of the original arguments"
     );
-    let observed = solana::deploy::review(
+    let observed = solana::SolanaDestination::connect(
         &context.sccp_config()?,
         &args.rpc_url,
-        args.solana_program_file.as_deref(),
-        original,
-        registration,
-        &args.checkpoint_height,
-    )?;
+        deployment,
+        iroha_sccp::v1::proof::DestinationV1 {
+            network: registration.network,
+            route_revision: registration.revision,
+            destination_word: deployment.bridge,
+        },
+    )?
+    .observe()?;
+    solana::require_pristine(&observed)?;
     verify_committee(
         client,
         original,
         registration.initial_committee.generation,
-        &observed.committee,
-    )?;
-    for (height, id) in observed.checkpoints {
-        verify_checkpoint(context, client, &args.origin, height, id)?;
-    }
-    Ok(())
+        &observed.state.committee,
+    )
 }
 
 pub fn verify(context: &mut impl RunContext, args: &VerifyArgs) -> Result<()> {

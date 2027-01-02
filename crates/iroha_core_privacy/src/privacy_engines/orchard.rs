@@ -985,6 +985,11 @@ fn derive_bundle_sighash_for_profile_v1(
     }
     Ok(hasher.finalize().into())
 }
+/// Build the key that checks Orchard and Ironwood proofs now. Without this the first proof
+/// builds it, and a validator checks that proof while it executes a block.
+pub fn prepare_verifying_key_v1() {
+    let _ = orchard_v3_verifying_key();
+}
 fn orchard_v3_verifying_key() -> &'static VerifyingKey {
     static VERIFYING_KEY: OnceLock<VerifyingKey> = OnceLock::new();
     VERIFYING_KEY.get_or_init(|| VerifyingKey::build(OrchardCircuitVersion::PostNu6_3))

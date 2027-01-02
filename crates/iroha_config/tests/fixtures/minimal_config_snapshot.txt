@@ -789,6 +789,7 @@ Root {
         records_dir: "./storage-sumeragi-records",
         xmss_issuer_dir: None,
         installation_log: "./storage-sumeragi-installation.log",
+        sccp_outbound_dir: "./storage-sccp-outbound",
         retired_keys: [],
     },
     block_sync: BlockSync {
@@ -2075,7 +2076,7 @@ Root {
             poll_interval: 60s,
             request_timeout: 10s,
             poll_budget: 120s,
-            max_advance_bytes: 262144,
+            max_advance_bytes: 524288,
             endpoints: SccpLightClientKeeperEndpoints {
                 ethereum_execution: [
                     "https://ethereum-rpc.publicnode.com/",
@@ -2089,10 +2090,6 @@ Root {
                 bsc: [
                     "https://bsc-dataseed.bnbchain.org/",
                     "https://bsc-rpc.publicnode.com/",
-                ],
-                solana: [
-                    "https://api.mainnet-beta.solana.com/",
-                    "https://solana-rpc.publicnode.com/",
                 ],
                 ton_liteservers: [
                     "5.9.10.47:19949:n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=",
@@ -2123,6 +2120,18 @@ Root {
                     "62.112.8.51:36005:39EIFy/IaCjgJSu1WvHJjD/mNbGI0c+bM/hrkCjzfrw=",
                     "95.217.141.49:17439:0MIADpLH4VQn+INHfm0FxGiuZZAA8JfTujRqQugkkA8=",
                     "65.21.238.183:16351:Mf/JGvcWAvcrN3oheze8RF/ps6p7oL6ifrIzFmGQFQ8=",
+                ],
+                solana_testnet: [
+                    "https://api.testnet.solana.com/",
+                ],
+                ethereum_sepolia_execution: [
+                    "https://ethereum-sepolia-rpc.publicnode.com/",
+                    "https://sepolia.gateway.tenderly.co/",
+                    "https://sepolia.drpc.org/",
+                ],
+                ethereum_sepolia_beacon: [
+                    "https://ethereum-sepolia-beacon-api.publicnode.com/",
+                    "https://lodestar-sepolia.chainsafe.io/",
                 ],
             },
             secret_headers: [],

@@ -3,8 +3,9 @@
 //! Validates that it executes inside the genesis block under `NPoS` with `max_validators` in
 //! 4..=31, checks the §4.1 parameter table with the staking floor L1 ([`check_parameters`]),
 //! stores the parameters and the nonzero reset nonce, creates the route escrow accounts
-//! and an empty registry, and no route. SCCP exists on a network iff `sccp_parameters` is
-//! present, so a second initialization is refused.
+//! and an empty registry, and no route. A testnets foundation also starts its source chains under
+//! fixed light-client profile versions (§4.13.2). SCCP exists on a network iff
+//! `sccp_parameters` is present, so a second initialization is refused.
 //!
 //! Generation 1 uses the original Global `NPoS` genesis context; staged World writes cannot
 //! manufacture it. The epoch guard and pinned slash policy are checked before publication.
@@ -36,6 +37,9 @@ fn refuse(reason: impl core::fmt::Display) -> Error {
 ///   provides none, that bound is deferred, never treated as met by a zero latency.
 ///
 /// Parliament attempts and registration independently require a covered bound (§10.2).
+///
+/// `max_exempt_transactions_per_block` must also exceed the fixed quotas of the chains whose
+/// routes this network has (§4.19).
 ///
 /// Retained generations keep their original validity and grace; a new parameter set cannot
 /// make those existing liabilities exceed the pinned staking delay.
@@ -78,7 +82,7 @@ pub fn check_parameters(
     for staking in [policy, current_policy] {
         super::params::validate_staking_custody(state_transaction.network_id(), staking)?;
     }
-    Ok(())
+    super::admission::check_exempt_cap(&*state_transaction.world, parameters)
 }
 
 /// Execute `InitializeSccpV1`.
@@ -148,6 +152,10 @@ pub fn execute_initialize(
     store::parameters::set(state_transaction, Some(instruction.parameters));
     store::reset_nonce::set(state_transaction, Some(instruction.reset_nonce));
     escrow::create_route_escrows(state_transaction)?;
+    super::light_clients::activate_founding_profiles(state_transaction)?;
+    // The routes exist only now, and each later chain among them takes one exempt transaction.
+    super::admission::check_exempt_cap(&*state_transaction.world, &instruction.parameters)
+        .map_err(refuse)?;
     generations::install_genesis(state_transaction, generation).map_err(|original| {
         state_transaction.arm_local_storage_refusal(original);
         refuse("local genesis generation map admission did not complete")
@@ -160,6 +168,7 @@ mod tests {
     use super::*;
     use crate::smartcontracts::isi::sccp::test_support::{
         SCCP_UNBONDING_DELAY_MS, SampleInstructions, authority, blank_state_with_staking, header,
+        install_seats, ml_dsa_genesis_context, original_genesis_context, sample_generation_at,
     };
     use iroha_data_model::{
         bridge::SccpNetworkV1,
@@ -195,21 +204,6 @@ mod tests {
         stx.world
             .set_parameter_for_testing(Parameter::Custom(npos.into_custom_parameter()))
             .expect("fixture NPoS parameters");
-    }
-
-    fn original_genesis_context() -> iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1 {
-        use iroha_data_model::{
-            parameter::system::SumeragiConsensusMode,
-            sumeragi_finality::{authenticated_genesis, test_fixtures::NativeFinalityFixture},
-        };
-        let fixture = NativeFinalityFixture::start_with_mode(
-            "sccp-init-original-context",
-            SumeragiConsensusMode::Npos,
-        );
-        authenticated_genesis(fixture.genesis())
-            .expect("signed genesis")
-            .into_parts()
-            .0
     }
 
     fn seed_genesis_members(
@@ -274,6 +268,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ml_dsa_genesis_founds_the_first_generation_on_its_seats() {
+        let original = ml_dsa_genesis_context();
+        let state = blank_state();
+        let mut block = state.block(header(1));
+        let mut stx = block.transaction();
+        stx.native_genesis_context = Some(&original);
+        set_max_validators(&mut stx, Some(4));
+        seed_genesis_members(&mut stx, &original);
+        let refused = refusal(execute_initialize(
+            SampleInstructions::initialize(),
+            &authority(1),
+            &mut stx,
+        ));
+        assert!(refused.contains("InvalidInputs"), "{refused}");
+        assert!(store::committee_generations::is_empty(&*stx.world));
+
+        // The voters ascend by their own identities and the keys by the BLS bytes.
+        let keys = sample_generation_at(1, 1).keys;
+        let voters = original.committee.iter().rev();
+        let voters = voters
+            .map(|member| member.validator.clone())
+            .collect::<Vec<_>>();
+        install_seats(&mut stx, &voters, &keys);
+        execute_initialize(SampleInstructions::initialize(), &authority(1), &mut stx)
+            .expect("seated ML-DSA-65 genesis");
+        let generation = store::committee_generations::get(&*stx.world, &1).unwrap();
+        assert_eq!(generation.keys, keys);
+        let owners = voters
+            .iter()
+            .map(|voter| Some(AccountId::new(voter.public_key().clone())));
+        assert!(
+            generation
+                .members
+                .iter()
+                .map(|member| member.as_ref().map(|member| member.validator.clone()))
+                .eq(owners),
+            "each key keeps the owner of its seat"
+        );
+    }
+
     fn initialize(
         height: u64,
         max_validators: Option<u32>,
@@ -332,10 +367,15 @@ mod tests {
             assert!(route.revisions.is_empty(), "genesis registers no route");
         }
         assert_eq!(store::routes::len(&*stx.world), 4);
-        let kusd = SccpNetworkV1::TonTestnetKusd;
-        assert!(store::routes::get(&*stx.world, &kusd).is_none());
-        let account = escrow::escrow_account(stx.network_id(), kusd).unwrap();
-        assert!(stx.world.account(&account).is_err());
+        for later in [
+            SccpNetworkV1::TonTestnetKusd,
+            SccpNetworkV1::SolanaTestnet,
+            SccpNetworkV1::EthereumSepolia,
+        ] {
+            assert!(store::routes::get(&*stx.world, &later).is_none());
+            let account = escrow::escrow_account(stx.network_id(), later).unwrap();
+            assert!(stx.world.account(&account).is_err());
+        }
         assert!(store::routes::get(&*stx.world, &SccpNetworkV1::SoraTaira).is_none());
         let again = refusal(execute_initialize(instruction, &authority(1), &mut stx));
         assert!(again.contains("already initialized"), "{again}");

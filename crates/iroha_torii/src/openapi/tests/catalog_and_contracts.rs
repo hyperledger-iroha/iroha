@@ -282,6 +282,17 @@ fn explorer_transaction_proof_contract_is_selective_and_dataspace_visible() {
     let certificate = &document["components"]["schemas"]["ExplorerTransactionProofCertificate"];
     assert_eq!(certificate["properties"].as_object().unwrap().len(), 3);
     assert!(certificate["properties"].get("availability").is_none());
+    for (field, bytes) in [
+        ("consensus_header", 64_u64 * 1024),
+        ("commit_qc", 128 * 1024),
+        ("result_preimage", 512 * 1024),
+    ] {
+        assert_eq!(
+            certificate["properties"][field]["maxLength"].as_u64(),
+            Some(bytes.div_ceil(3) * 4),
+            "{field}"
+        );
+    }
     assert!(operation["responses"].get("404").is_some());
 }
 
@@ -489,6 +500,7 @@ fn sccp_governance_openapi_tracks_the_v1_parliament_proposal() {
             "freeze_light_client",
             "set_parameters",
             "activate_light_client_profile",
+            "set_outbound_transfer_limit",
         ]
     );
     let ton = schemas
@@ -518,7 +530,7 @@ fn sccp_governance_openapi_tracks_the_v1_parliament_proposal() {
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    assert_eq!(solana, ["program", "route", "program_hash"]);
+    assert_eq!(solana, ["program", "program_hash", "bridge"]);
 }
 #[test]
 fn production_constants_embedded_in_openapi_remain_frozen() {
@@ -776,7 +788,7 @@ fn openapi_operations_equal_the_enabled_catalog_projection() {
     ))]
     assert_eq!(
         expected.len(),
-        685,
+        684,
         "unexpected catalog operation count for the full Torii documentation profile"
     );
     let spec = generate_spec();
@@ -1240,6 +1252,20 @@ fn account_capabilities_document_exact_public_bootstrap_policy() {
         Some(65535)
     );
     assert_eq!(schema["required"].as_array().expect("required").len(), 4);
+    // The policy can admit every registered signing algorithm.
+    let signing = &schema["properties"]["allowed_signing"];
+    let named: BTreeSet<_> = signing["items"]["enum"]
+        .as_array()
+        .expect("signing algorithms")
+        .iter()
+        .map(|name| name.as_str().expect("signing algorithm"))
+        .collect();
+    let registered: BTreeSet<_> = iroha_crypto::Algorithm::ALL
+        .iter()
+        .map(|algorithm| algorithm.as_static_str())
+        .collect();
+    assert_eq!(named, registered);
+    assert_eq!(signing["maxItems"].as_u64(), Some(registered.len() as u64));
     let node = openapi_operation(&document, "/v1/node/capabilities", "get");
     assert!(
         node["parameters"]

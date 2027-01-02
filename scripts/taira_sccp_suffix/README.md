@@ -10,7 +10,7 @@ installs a policy or qualifies a live upgrade.
 
 Use Python 3.11 or newer, a trusted Rust compiler matching the local Iroha
 build, and its prebuilt libraries. The two public proposal fixtures in
-`crates/iroha_sccp/tests/fixtures/taira_ton_v2/` are pinned by
+`crates/iroha_adoption_import/src/taira_parliament/effects/` are pinned by
 SHA-256. Compare them with the two originals extracted by the Parliament
 archive check. Keep transaction bodies, state replies and executables outside
 source control.
@@ -66,11 +66,14 @@ from a pipe. Only aggregate results are printed.
   The inbound transfer payload matches the registered minter's transaction
   and the claimed payload. Exact amount conversion, route bounds and
   checked arithmetic return the projected liability to zero.
-- At 22411 the encoded client must match the exact SHA-256 of the row that was
-  matched to the signed execution root when it was recorded. The final advance
-  predicts a client row at 22412 with SHA-256
+- At 22411 the encoded client must match the exact SHA-256 of the row
+  authenticated by the adoption importer. The final advance predicts a
+  client row at 22412 with SHA-256
   `b63590f957f71491463cd2092d90036c6e2ce34bdb5bac3313eac044ba7f621d`.
-  This release has no program that matches either row to its signed root again.
+  Use [the adoption importer](../../docs/source/stock_replay.md#reconstruct-the-two-closed-taira-parliament-decisions)
+  to match this to the independent 24-position keyed response under the
+  signed execution root at 22412. The earlier destination-only response
+  does not contain the light-client row.
 
 ## Native TON verification and V1 comparison
 
