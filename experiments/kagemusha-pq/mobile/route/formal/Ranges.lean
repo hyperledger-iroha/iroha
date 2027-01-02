@@ -301,8 +301,8 @@ theorem shear_undo (x : Nat → K) : shear (undo x) = x := by
   rw [shear,same (undo x) x i spots (fun s hs => (unchanged x s.1 (untouched s hs)).2),undo]
   grind
 
-theorem measured : cutOK 467075 ∧ 467075+72 = 467147 ∧ 467075+493 = 467568 ∧
-    2^20 - 467568 = 581008 ∧ 467075+456+29 = 467560 := by
+theorem measured : cutOK 493655 ∧ 493655+72 = 493727 ∧ 493655+493 = 494148 ∧
+    2^20 - 494148 = 554428 ∧ 493655+456+29 = 494140 := by
   unfold cutOK
   omega
 

@@ -3,10 +3,12 @@
 //! TODO: authenticate the private dot product and layout against both seals.
 //! The private check here supplies no monetary authority.
 use super::*;
+#[path = "single.rs"]
+mod single;
 #[path = "span.rs"]
 pub(in crate::recursive::whole::gap) mod span;
-const DOMAIN: &[u8] = b"KP/ROUTE/SCOPE/1";
-pub(in crate::recursive::whole::gap) const WORDS: usize = 12;
+const DOMAIN: &[u8] = b"KP/ROUTE/CROSS/1";
+pub(in crate::recursive::whole::gap) const WORDS: usize = 12 + 4 * single::COUNT;
 const _: () = assert!(BITS == 20 && shift::START == LEN - 128 && shift::END == LEN - 64);
 
 #[derive(PartialEq, Eq)]
@@ -14,11 +16,14 @@ pub(in crate::recursive::whole::gap) struct Evaluation {
     rho: Q,
     value: Q,
     weight: Q,
+    pub(in crate::recursive::whole::gap) seal: [F; 8],
+    single: [Q; single::COUNT],
 }
 impl Evaluation {
     pub(in crate::recursive::whole::gap) fn words(&self) -> impl Iterator<Item = F> {
         [self.rho, self.value, self.weight]
             .into_iter()
+            .chain(self.single)
             .flat_map(|x| x.0)
     }
 }
@@ -207,13 +212,18 @@ pub(in crate::recursive::whole::gap) fn derive(
     image: &image::Cubics,
     coins: &[F; 29],
     occupied: usize,
+    seal: [F; 8],
 ) -> Evaluation {
     let (rho, sigma, b, high, rule) = draw(occupied, &query.binding, coins, image);
     let joint = Joint::new(query, s, image, coins, rho, sigma);
+    let weight = joint.interpolate(&b, high) + rule.project(&b, high);
+    let single = single::read(&joint, rule, &query.binding, sigma, weight, &seal);
     Evaluation {
         rho,
         value: joint.target,
-        weight: joint.interpolate(&b, high) + rule.project(&b, high),
+        weight,
+        seal,
+        single,
     }
 }
 
@@ -338,7 +348,14 @@ pub(in crate::recursive::whole::gap) fn check(
         LEN - occupied - 456 - 37,
         start.elapsed().as_micros()
     );
-    Ok(Evaluation { rho, value, weight })
+    let (seal, single) = single::prove(&joint, rule, &query.binding, sigma, weight, secret, late)?;
+    Ok(Evaluation {
+        rho,
+        value,
+        weight,
+        seal,
+        single,
+    })
 }
 
 impl Wide {
@@ -470,7 +487,7 @@ fn offsets(
     mut head: [Wide; 8],
     mut pads: [Wide; 8],
     at: &[Wide; BITS],
-) -> (Wide, Wide) {
+) -> (Wide, Wide, [Wide; 16]) {
     let zero = b.zero_extension();
     let one = b.one_extension();
     let unit = Wide(one, zero);
@@ -495,6 +512,7 @@ fn offsets(
     let omega = b.constant_extension(OMEGA - E::ONE);
     let low = at[0].mac(b, omega, unit);
     let a = a.mul(b, low);
+    let saved = tail;
     let c = fold(b, &mut tail, &at[..4]);
     let offsets = fold(b, &mut [a, c], &at[4..5]);
     // Positions 32..40 are the two base-field pads. All other
@@ -504,10 +522,11 @@ fn offsets(
     let select4 = unit.minus(b, at[4]);
     let p = p.mul(b, select).mul(b, select4);
     let panel = fold(b, &mut [offsets, p], &at[5..6]);
-    (value, panel)
+    (value, panel, saved)
 }
 
 pub(in crate::recursive::whole::gap::orbit) struct Inputs<'a> {
+    pub(in crate::recursive::whole::gap::orbit) seal: [Target; 8],
     pub(in crate::recursive::whole::gap::orbit) occupied: usize,
     pub(in crate::recursive::whole::gap::orbit) binding: [Target; 8],
     pub(in crate::recursive::whole::gap::orbit) ends: [X; 2],
@@ -608,7 +627,7 @@ impl Inputs<'_> {
                 direct = direct.plus(b, term);
             }
         }
-        let (value, panel) = offsets(b, self.packet, raw, head, pads, &at);
+        let (value, panel, tail) = offsets(b, self.packet, raw, head, pads, &at);
         b.connect_extension(direct.0, value.0);
         b.connect_extension(direct.1, value.1);
         let mid = b.num_gates();
@@ -629,6 +648,28 @@ impl Inputs<'_> {
             mid - start,
             b.num_gates() - mid,
             b.num_gates() - start
+        );
+        let before = b.num_gates();
+        single::Circuit {
+            point: self.point,
+            sites,
+            head,
+            tail,
+            pads,
+            a,
+            beta,
+            occupied: self.occupied,
+        }
+        .constrain(
+            b,
+            &self.binding,
+            [rho, sigma, t, eta, value, w],
+            &self.seal,
+            out,
+        );
+        eprintln!(
+            "single_slot gates={} new_seal_bytes=48 values_sent=0 authenticated=false",
+            b.num_gates() - before
         );
     }
 }
