@@ -71,7 +71,7 @@ theorem poll_schedule_admission :
   decide +kernel
 
 /-- All three poll owners allow up to 30 days before opening and 90 days of voting.
-At the maximum block time, a wrapped opening time is already past. -/
+The last valid closing time leaves seven days of retention before the maximum timestamp. -/
 theorem poll_window_boundaries :
     let admits := fun (t : Poll.Tables) (opens closes : Nat) =>
       (Poll.exec alice alice Poll.selector "seat").succeeds
@@ -79,13 +79,16 @@ theorem poll_window_boundaries :
           codec := {t.codec with request := fun _ => some ⟨7, opens, closes, 9⟩}})
     let opens := 1000 + 30 * 86_400_000
     let closes := opens + 90 * 86_400_000
+    let lastClose := 2^64 - 1 - 7 * 86_400_000
     let bounds := fun (t : Poll.Tables) =>
       admits t opens closes = true ∧
       admits t (opens + 1) closes = false ∧
       admits t opens (closes + 1) = false ∧
       admits t 1000 1001 = false ∧
       admits t 1001 1001 = false ∧
-      admits {t with now := 2^64 - 1} 0 1 = false
+      admits {t with now := 2^64 - 1} 0 1 = false ∧
+      admits {t with now := lastClose - 2} (lastClose - 1) lastClose = true ∧
+      admits {t with now := lastClose - 2} (lastClose - 1) (lastClose + 1) = false
     bounds pollTables ∧
     bounds {pollTables with threshold := some false} ∧
     bounds {pollTables with strict := false, threshold := some false} := by

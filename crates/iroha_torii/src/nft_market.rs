@@ -249,6 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_scan_needs_a_free_query_worker() {
+        // Access checks require an authenticated root before a scan can request a worker.
         let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
         let state = std::sync::Arc::get_mut(&mut app).expect("unique app state");
         state.query_queue_timeout = std::time::Duration::ZERO;
@@ -264,7 +265,11 @@ mod tests {
             )
             .await
         };
-        let worker = app.query_inflight.clone().try_acquire_owned();
+        let worker = app
+            .query_inflight
+            .clone()
+            .try_acquire_owned()
+            .expect("sole query worker");
         assert!(matches!(
             list().await,
             Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(

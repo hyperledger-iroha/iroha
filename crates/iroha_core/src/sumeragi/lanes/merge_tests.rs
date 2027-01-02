@@ -671,6 +671,9 @@ fn proposal_releases_each_decoded_lane_batch_before_reading_the_next() {
     use crate::test_allocations::live_allocations_during;
 
     const MESSAGE_BYTES: usize = 256 * 1024;
+    // Keep retired fixture generations charged so unrelated refunds cannot
+    // change the pool balance while we measure each proposal read.
+    let _epoch = crossbeam_epoch::pin();
     let mut fixture = Fixture::start();
     fixture.chain.commit(Vec::new());
     fixture.chain.commit(Vec::new());

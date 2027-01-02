@@ -96,13 +96,21 @@ pub struct ResolvedHirPhase {
     source_name: Option<String>,
 }
 impl ResolvedHirPhase {
-    /// Type-check the resolved program and derive its complete effect HIR.
+    /// Type-check the resolved program and prove its source obligations before lowering.
     pub fn type_effect(self) -> Result<TypedEffectHirPhase, DiagnosticBundle> {
         let diagnostic_name = self.source_name.clone();
         run_phase(diagnostic_name.as_deref(), move || {
-            let resolved =
-                Arc::try_unwrap(self.program).unwrap_or_else(|shared| shared.as_ref().clone());
-            let program = self.session.type_effect_compilation_unit(resolved)?;
+            let program = self.session.type_effect_compilation_unit(self.program)?;
+            // The remaining phases lower this exact HIR directly. Discharge the
+            // ordinary session's source obligations before handing it off.
+            if crate::verify::is_specified(&program) {
+                let _chain_discriminant = self.session.enter_chain_discriminant();
+                let report =
+                    crate::verify::verify_source_obligations(&program, self.session.verification());
+                if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
+                    return Err(diagnostics);
+                }
+            }
             Ok(TypedEffectHirPhase {
                 compiler: self.compiler,
                 program: Arc::new(program),
@@ -123,11 +131,9 @@ impl TypedEffectHirPhase {
     pub fn lower_ir(self) -> Result<LoweredIrPhase, DiagnosticBundle> {
         let diagnostic_name = self.source_name.clone();
         run_phase(diagnostic_name.as_deref(), move || {
-            let typed =
-                Arc::try_unwrap(self.program).unwrap_or_else(|shared| shared.as_ref().clone());
             let program = self
                 .compiler
-                .lower_typed_program(typed, self.source_name.as_deref())?;
+                .lower_typed_program(self.program, self.source_name.as_deref())?;
             Ok(LoweredIrPhase {
                 compiler: self.compiler,
                 program,
@@ -260,6 +266,95 @@ mod tests {
         assert_eq!(phased.manifest, ordinary.manifest);
         assert_eq!(phased.report, ordinary.report);
     }
+    #[test]
+    fn phase_sequence_rejects_a_refuted_specification_before_lowering() {
+        let source = "seiyaku Flags { #[verified] view fn active() authorize(anyone) -> bool ensures(result) { false } }";
+        let name = "bench/refuted.ko";
+        let ordinary = CompilerSession::default()
+            .build(CompileRequest {
+                source,
+                source_name: Some(name),
+            })
+            .expect_err("ordinary build rejects the false postcondition");
+        assert!(
+            ordinary
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "E_VERIFY_REFUTED")
+        );
+        let resolved = SourcePhase::new(CompilerOptions::default(), source, Some(name.to_owned()))
+            .parse()
+            .expect("source parses")
+            .resolve()
+            .expect("source resolves");
+        let Err(phased) = resolved.type_effect() else {
+            panic!("a refuted specification must never reach lowering");
+        };
+        assert_eq!(phased, ordinary);
+    }
+    #[test]
+    fn phase_sequence_matches_ordinary_compilation_of_a_proved_specification() {
+        let source = "seiyaku Flags { #[verified] view fn active() authorize(anyone) -> bool ensures(result) { true } }";
+        let name = "bench/proved.ko";
+        let ordinary = CompilerSession::default()
+            .build(CompileRequest {
+                source,
+                source_name: Some(name),
+            })
+            .expect("ordinary build proves the postcondition");
+        let phased = build_through_phases(source, name).expect("phased build proves it too");
+        assert_eq!(phased.artifact, ordinary.artifact);
+        assert_eq!(phased.contract_interface, ordinary.contract_interface);
+        assert_eq!(phased.manifest, ordinary.manifest);
+        assert_eq!(phased.report, ordinary.report);
+    }
+    #[test]
+    fn lowered_phases_share_the_immutable_typed_source() {
+        let source = r#"seiyaku Shared {
+            permission Admin;
+            enum Status { Active = 1, Paused = 2 }
+            event Changed { Status status }
+            #[effects(event)]
+            kotoage fn run() authorize(Admin) {
+                emit Changed { status: Status::Active };
+            }
+            view fn value() authorize(anyone) -> int { return 7; }
+        }"#;
+        let parsed = SourcePhase::new(
+            CompilerOptions::default(),
+            source,
+            Some("shared.ko".to_owned()),
+        )
+        .parse()
+        .unwrap();
+        let resolved = parsed.resolve().unwrap();
+        let typed = resolved.clone().type_effect().unwrap();
+        let other = resolved.type_effect().unwrap();
+        let original = Arc::clone(&typed.program);
+        let lowered = typed.lower_ir().unwrap();
+        assert!(Arc::ptr_eq(&original, &lowered.program.typed));
+        let compile = |lowered: LoweredIrPhase| {
+            lowered
+                .construct_ssa()
+                .unwrap()
+                .optimize()
+                .unwrap()
+                .destroy_ssa()
+                .unwrap()
+                .emit()
+                .unwrap()
+        };
+        let first = compile(lowered);
+        let second = compile(other.lower_ir().unwrap());
+        assert_eq!(first.contract_interface, second.contract_interface);
+        assert_eq!(first.contract_interface.permissions.len(), 1);
+        assert_eq!(first.contract_interface.events.len(), 1);
+        assert_eq!(first.contract_interface.enum_types.len(), 1);
+        assert_eq!(first.artifact, second.artifact);
+        assert_eq!(first.manifest, second.manifest);
+        assert_eq!(first.report, second.report);
+    }
+
     #[test]
     fn phase_sequence_handoffs_from_a_small_caller_at_the_depth_boundary() {
         let depth = crate::source::MAX_NESTING_DEPTH - 2;

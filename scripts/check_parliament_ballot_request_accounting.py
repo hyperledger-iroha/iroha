@@ -25,7 +25,7 @@ INTERCEPT = 4096
 SLOPE = Fraction(2_750_672 + 65_536, 740)
 # Batching changes field operations and storage. The request accounting
 # counts logical AES blocks and sponge permutations across those batches.
-REVIEWED_SOURCE_SHA256 = "79e0ec69c5109baa4480a96fdc7657b4048096e0bc428549094a76e1fe11ccec"
+REVIEWED_SOURCE_SHA256 = "4d126b3d24974329117fbca83a6bb2a20d774d080f4f98c2ae0babcd851eb2c8"
 
 
 def source_inventory(root: Path) -> dict[str, str]:

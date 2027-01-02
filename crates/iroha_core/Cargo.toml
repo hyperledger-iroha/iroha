@@ -70,38 +70,20 @@ test-network-private-settlement-evidence = []
 # default/node/release feature sets never include it.
 test-network-parliament-signers = []
 runtime = ["json", "bls", "zk-ipa-native"]
-node = [
-    "runtime",
-    "app_api",
-    "gost",
-    "sm",
-    "telemetry",
-    "zk-preverify",
-]
+node = ["runtime", "app_api", "gost", "sm", "telemetry", "zk-preverify"]
 # Enable QUIC transport helpers for Norito Streaming.
 quic = ["iroha_p2p/quic"]
 # Enable Norito-backed JSON helpers throughout the core crate.
-json = [
-    "iroha_crypto/json",
-    "iroha_primitives/json",
-]
+json = ["iroha_crypto/json", "iroha_primitives/json"]
 # Enable Chinese SM algorithm family plumbing in dependent crates.
-sm = [
-    "iroha_config/sm",
-    "iroha_crypto/sm",
-    "iroha_data_model/sm",
-]
+sm = ["iroha_config/sm", "iroha_crypto/sm", "iroha_data_model/sm"]
 # Enable TC26 GOST algorithm family plumbing in dependent crates.
-gost = [
-    "iroha_config/gost",
-    "iroha_crypto/gost",
-    "iroha_data_model/gost",
-]
+gost = ["iroha_config/gost", "iroha_crypto/gost", "iroha_data_model/gost"]
 # Optional OpenSSL/Tongsuo SM provider remains a separately qualified preview.
 sm-ffi-openssl = [
-    "sm",
-    "iroha_config/sm-ffi-openssl",
-    "iroha_crypto/sm-ffi-openssl",
+  "sm",
+  "iroha_config/sm-ffi-openssl",
+  "iroha_crypto/sm-ffi-openssl",
 ]
 # Enable app-facing convenience helpers (testing utilities shared with Torii).
 app_api = []
@@ -110,7 +92,11 @@ telemetry = []
 # Support Prometheus metrics. See https://prometheus.io/.
 expensive-telemetry = ["telemetry", "iroha_telemetry/metric-instrumentation"]
 # Enable stable fixed-width Core kernels and primitives SIMD backends.
-simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"]
+simd = [
+  "iroha_primitives/simd-accel",
+  "iroha_core_privacy/simd",
+  "iroha_parliament_ballot/accel",
+]
 profiling = []
 # Enable FASTPQ GPU helper paths used by the daemon feature of the same name.
 fastpq-gpu = ["fastpq_prover/fastpq-gpu"]
@@ -127,11 +113,11 @@ bench = []
 # sealed canonical-action builders, never the data model's general fixture
 # constructors or block-tampering helpers.
 privacy-release-evidence = [
-    "dep:orchard",
-    "dep:incrementalmerkletree",
-    "iroha_core_privacy/privacy-release-evidence",
-    "json",
-    "iroha_data_model/privacy-exact12-conformance",
+  "dep:orchard",
+  "dep:incrementalmerkletree",
+  "iroha_core_privacy/privacy-release-evidence",
+  "json",
+  "iroha_data_model/privacy-exact12-conformance",
 ]
 # Native IPA polynomial-opening verifier (no external halo2 libs). Default-on.
 zk-ipa-native = []
@@ -152,11 +138,11 @@ dev-tests = []
 # when building core tests. Production node builds must leave this disabled so
 # every user-provided executor path runs the admitted guest bytecode.
 iroha-core-tests = [
-    "iroha_data_model/test-fixtures",
-    "iroha_sccp/test-fixtures",
-    "iroha_core_zk/test-utils",
-    "iroha_core_privacy/test-utils",
-    "iroha_core_timed_ovn/test-utils",
+  "iroha_data_model/test-fixtures",
+  "iroha_sccp/test-fixtures",
+  "iroha_core_zk/test-utils",
+  "iroha_core_privacy/test-utils",
+  "iroha_core_timed_ovn/test-utils",
 ]
 
 # Ignored genuine-proof merchant acceptance (100 payers, one merchant) through iroha_core_zk's
@@ -187,12 +173,20 @@ iroha_parliament_ballot = { workspace = true }
 iroha_allocation = { workspace = true }
 iroha_model_base = { workspace = true }
 iroha_world_tables = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "http"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "transparent_api",
+  "http",
+] }
 iroha_macro = { workspace = true }
 iroha_p2p = { workspace = true }
 iroha_logger = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "pqc"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+  "pqc",
+] }
 iroha_version = { workspace = true }
 iroha_config = { workspace = true }
 iroha_futures = { workspace = true }
@@ -208,7 +202,9 @@ iroha_executor_data_model = { workspace = true }
 ivm = { workspace = true }
 ivm_abi = { workspace = true }
 fastpq_prover = { path = "../fastpq_prover" }
-fastpq_xmss_receiver = { path = "../../experiments/fastpq-xmss/receiver", features = ["prover"], optional = true }
+fastpq_xmss_receiver = { path = "../../experiments/fastpq-xmss/receiver", features = [
+  "prover",
+], optional = true }
 fastpq_isi = { path = "../fastpq_isi" }
 mv = { workspace = true }
 concread = { workspace = true, features = ["ebr", "maps"] }
@@ -226,13 +222,26 @@ http = "1.3.1"
 ff = "0.14.0"
 iroha_zkp_halo2 = { path = "../iroha_zkp_halo2" }
 kaigi_zk = { path = "../kaigi_zk" }
-orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "multicore", "std", "zeroize"], optional = true }
+orchard = { version = "=0.16.0", default-features = false, features = [
+  "circuit",
+  "multicore",
+  "std",
+  "zeroize",
+], optional = true }
 incrementalmerkletree = { version = "=0.9.0", optional = true }
 
 dashmap = { workspace = true }
 eyre = { workspace = true }
 rand = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time", "rt", "io-util", "rt-multi-thread", "macros", "fs"] }
+tokio = { workspace = true, features = [
+  "sync",
+  "time",
+  "rt",
+  "io-util",
+  "rt-multi-thread",
+  "macros",
+  "fs",
+] }
 thiserror = { workspace = true }
 displaydoc = { workspace = true }
 parking_lot = { workspace = true, features = ["deadlock_detection"] }
@@ -242,8 +251,16 @@ blake3 = "1.8.2"
 zstd = { workspace = true }
 blake2 = { workspace = true }
 iroha_file_mmap = { path = "../iroha_file_mmap" }
-p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa", "pkcs8", "hash2curve"] }
-zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
+p256 = { version = "0.14.0", default-features = false, features = [
+  "std",
+  "ecdsa",
+  "pkcs8",
+  "hash2curve",
+] }
+zeroize = { version = "1.8.2", default-features = false, features = [
+  "alloc",
+  "std",
+] }
 indexmap = "2.12.0"
 
 [target.'cfg(unix)'.dependencies]
@@ -262,14 +279,25 @@ libc = { version = "0.2.177", features = ["extra_traits"] }
 iroha_plonk = { workspace = true }
 iroha_pasta = { workspace = true }
 mv = { workspace = true, features = ["test"] }
-iroha_core_privacy = { workspace = true, default-features = false, features = ["test-utils"] }
+iroha_core_privacy = { workspace = true, default-features = false, features = [
+  "test-utils",
+] }
 iroha_core_timed_ovn = { workspace = true, features = ["test-utils"] }
 # Fixed-tape ballots with pinned stamps for the signerless-execution tests.
 iroha_parliament_ballot = { workspace = true, features = ["test-fixtures"] }
 kotodama_lang = { workspace = true }
-iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
-iroha_crypto = { workspace = true, default-features = false, features = ["bfv-test-fixtures"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures", "privacy-exact12-conformance", "identity-probe"] }
+iroha_core_zk = { workspace = true, default-features = false, features = [
+  "test-utils",
+] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "bfv-test-fixtures",
+] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "transparent_api",
+  "test-fixtures",
+  "privacy-exact12-conformance",
+  "identity-probe",
+] }
 crossbeam-epoch = "=0.9.21"
 futures = { workspace = true, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["test-util"] }
@@ -388,10 +416,7 @@ name = "gen_pin_snapshot"
 required-features = ["iroha-core-tests"]
 
 [package.metadata.cargo-all-features]
-denylist = [
-    "schema-endpoint",
-    "telemetry",
-]
+denylist = ["schema-endpoint", "telemetry"]
 skip_optional_dependencies = true
 
 # Real native Kaigi proofs remain an explicit focused target under the ZK test feature.

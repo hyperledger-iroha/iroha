@@ -70,8 +70,24 @@ fn replay_and_storage_refuse_a_checkpoint_of_another_network() {
     assert_eq!(tree(root.path()), before);
 }
 
+/// Keep the adopted store and its nested replay and export checks on one worker.
+/// The archive and State frames together can exceed libtest's stack in debug builds.
+pub(super) fn run_taira_case(test: fn()) {
+    std::thread::Builder::new()
+        .name("taira-replay".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(test)
+        .expect("spawn Taira replay fixture")
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
 #[test]
 fn replayed_adoption_anchor_requires_the_operator_checkpoint_even_after_snapshot_restore() {
+    run_taira_case(check_replayed_adoption_anchor);
+}
+
+fn check_replayed_adoption_anchor() {
     use iroha_config::parameters::user::UpgradeCheckpoint;
     use iroha_core::state::upgrade_checkpoint::{
         require_replayed_anchor, require_restored_adoption,

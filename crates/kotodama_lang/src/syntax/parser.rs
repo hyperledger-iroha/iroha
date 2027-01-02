@@ -228,9 +228,15 @@ fn parse_program_internal(
     fragment: Option<bool>,
 ) -> ProgramParseOutput {
     let lexed = lex(source, budget);
-    let lossless_tokens = lexed.tokens.clone();
+    let lossless_tokens = lexed.tokens;
     let (lowered_tokens, mut lexical_diagnostics, mut omitted_lexical_diagnostics) =
-        crate::lexer::lower_lexed_recovering_with_omissions(source, budget, lexed);
+        crate::lexer::lower_green_tokens(
+            source,
+            budget,
+            &lossless_tokens,
+            lexed.diagnostics,
+            lexed.omitted_diagnostics,
+        );
     let fragment = fragment.unwrap_or_else(|| {
         !matches!(
             lowered_tokens.first().map(|token| &token.kind),
@@ -598,6 +604,34 @@ mod tests {
                 .any(|token| token.kind == SyntaxKind::Decimal)
         );
     }
+    #[test]
+    fn compiler_and_recovery_keep_the_original_lexer_tape() {
+        let budget = FrontendBudget::v1();
+        for (text, valid) in [
+            (
+                "/// item\nseiyaku Tape { fn f() { /* comment */ let value = 7; } }\n",
+                true,
+            ),
+            (
+                "seiyaku Tape { fn f() { let value = 7; } } @ // invalid\n",
+                false,
+            ),
+        ] {
+            let source = SourceFile::new(SourceId(1), "tape.ko", text);
+            let scanned = lex(&source, budget);
+            let expected = scanned.tokens.clone();
+            let (significant, diagnostics) =
+                crate::lexer::lower_lexed_recovering(&source, budget, scanned);
+            assert_eq!(diagnostics.is_empty(), valid);
+            let parsed = parse_program_internal(&source, budget, false, Some(false));
+            assert_eq!(parsed.sourced_program.is_some(), valid);
+            assert_eq!(parsed.tree.text(&source), text);
+            assert_eq!(parsed.tree.into_tokens(), expected);
+            assert_eq!(parsed.tokens, significant);
+            assert_eq!(parsed.diagnostics.diagnostics, diagnostics);
+        }
+    }
+
     #[test]
     fn compiler_uses_one_direct_cst_lowering_without_a_token_only_reparse() {
         crate::parser::reset_direct_cst_lowering_count();

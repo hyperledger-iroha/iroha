@@ -204,6 +204,103 @@ fn deadline_left(deadline: Instant) -> Result<Duration> {
         .ok_or_else(|| eyre!("resource policy case exceeded its deadline"))
 }
 
+/// A background history reader can hold this fixture's single full query reservation.
+/// The details SDK exposes only the status and code of a canonical refusal, so limit
+/// retries even within the case deadline. A persistent refusal must fail the test.
+fn read_transaction_details<T>(
+    deadline: Instant,
+    mut read: impl FnMut() -> Result<T, QueryError>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, QueryError> {
+    const RETRY_AFTER: Duration = Duration::from_secs(1);
+    let mut result = read();
+    for _ in 0..3 {
+        let Err(QueryError::Other(error)) = &result else {
+            break;
+        };
+        if error.to_string()
+            != "transaction-details HTTP 429 Too Many Requests failure has code query_validation_failed"
+            || deadline.saturating_duration_since(Instant::now()) <= RETRY_AFTER
+        {
+            break;
+        }
+        sleep(RETRY_AFTER);
+        if Instant::now() >= deadline {
+            break;
+        }
+        result = read();
+    }
+    result
+}
+
+#[test]
+fn transaction_details_retry_is_bounded_and_preserves_refusals() {
+    let busy = || {
+        QueryError::Other(eyre!(
+            "transaction-details HTTP {} failure has code query_validation_failed",
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ))
+    };
+    let deadline = Instant::now() + CASE_TIMEOUT;
+    let mut attempts = [Err(busy()), Ok(42)].into_iter();
+    let mut delays = Vec::new();
+    let value = read_transaction_details(
+        deadline,
+        || attempts.next().unwrap(),
+        |delay| delays.push(delay),
+    );
+    assert_eq!(value.unwrap(), 42);
+    assert_eq!(delays, [Duration::from_secs(1)]);
+
+    let mut reads = 0;
+    let error = read_transaction_details::<()>(
+        deadline,
+        || {
+            reads += 1;
+            Err(busy())
+        },
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(reads, 4);
+    assert_eq!(error.to_string(), busy().to_string());
+
+    for (until, error) in [
+        (Instant::now(), busy()),
+        (
+            deadline,
+            QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::NotFound)),
+        ),
+        (
+            deadline,
+            QueryError::Other(eyre!(
+                "transaction-details HTTP 403 Forbidden failure has code query_validation_failed"
+            )),
+        ),
+        (
+            deadline,
+            QueryError::Other(eyre!(
+                "transaction-details HTTP 429 Too Many Requests failure has code unrecognized_error_code"
+            )),
+        ),
+        (
+            deadline,
+            QueryError::Other(eyre!(
+                "transaction-details HTTP 429 Too Many Requests failure is not one canonical Norito ErrorEnvelope payload"
+            )),
+        ),
+    ] {
+        let expected = error.to_string();
+        let mut once = Some(error);
+        let actual = read_transaction_details::<()>(
+            until,
+            || Err(once.take().unwrap()),
+            |_| panic!("unexpected retry for {expected}"),
+        );
+        assert_eq!(actual.unwrap_err().to_string(), expected);
+    }
+}
+
 /// The exact committed transaction on one validator, by entrypoint hash, through the
 /// authenticated transaction-details route (Torii admits no signed `FindTransactions` scan).
 /// The route selects the one committed entrypoint by exact equality; absence means not yet
@@ -211,9 +308,15 @@ fn deadline_left(deadline: Instant) -> Result<Duration> {
 fn committed(
     client: &Client,
     transaction: &SignedTransaction,
+    deadline: Instant,
 ) -> Result<Option<CommittedTransaction>> {
     let expected = transaction.hash_as_entrypoint();
-    match client.client().get_transaction_details(expected) {
+    // Each call signs a fresh one-shot query for the same transaction.
+    match read_transaction_details(
+        deadline,
+        || client.client().get_transaction_details(expected),
+        std::thread::sleep,
+    ) {
         Ok(details) => {
             // The intent hash alone does not cover the authorization witness.
             ensure!(
@@ -240,7 +343,7 @@ fn committed_on_all(
     loop {
         let mut records = Vec::with_capacity(clients.len());
         for client in clients {
-            if let Some(record) = committed(client, transaction)? {
+            if let Some(record) = committed(client, transaction, deadline)? {
                 records.push(record);
             }
         }
@@ -432,6 +535,7 @@ fn headers_agree(
     clients: &[Client],
     height: u64,
     anchor: &SignedTransaction,
+    deadline: Instant,
 ) -> Result<iroha_crypto::HashOf<BlockHeader>> {
     ensure!(height > 0, "header agreement needs a committed height");
     ensure!(
@@ -457,7 +561,7 @@ fn headers_agree(
             status.status
         );
         records.push(
-            committed(client, anchor)?
+            committed(client, anchor, deadline)?
                 .ok_or_else(|| eyre!("validator {index} has not committed the anchor"))?,
         );
     }
@@ -795,7 +899,7 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         let tip = status_height(&rt, &network.validators()[0])?;
         advance_to(&rt, &network, &clients, tip, &mut nonces, deadline)?;
         // The exact cap's block is the committed tip on every validator.
-        let original_block = headers_agree(&rt, &network, &clients, tip, &exact)?;
+        let original_block = headers_agree(&rt, &network, &clients, tip, &exact, deadline)?;
 
         // All validators restart onto the same committed policy and continue.
         rt.block_on(network.shutdown());
@@ -805,7 +909,7 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         ensure!(privacy_limits_on_all(&clients)? == tight);
         let filler = advance_to(&rt, &network, &clients, tip + 1, &mut nonces, deadline)?
             .ok_or_else(|| eyre!("height {} was reached without a committed filler", tip + 1))?;
-        headers_agree(&rt, &network, &clients, tip + 1, &filler)?;
+        headers_agree(&rt, &network, &clients, tip + 1, &filler, deadline)?;
 
         // A local sync budget one byte below the committed payload plus FRAME_OVERHEAD.
         let peer = &network.validators()[3];
@@ -857,7 +961,7 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         rt.block_on(peer.start_checked(layers.iter(), None))?;
         let filler = advance_to(&rt, &network, &clients, tip + 2, &mut nonces, deadline)?
             .ok_or_else(|| eyre!("height {} was reached without a committed filler", tip + 2))?;
-        headers_agree(&rt, &network, &clients, tip + 2, &filler)?;
+        headers_agree(&rt, &network, &clients, tip + 2, &filler, deadline)?;
         ensure!(parameters_on_all(&clients)? == tightened);
 
         // The signed X.509 framing is outside the action charge. Check both ends of
@@ -892,7 +996,7 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         rt.block_on(network.shutdown());
         rt.block_on(network.start_all())?;
         advance_to(&rt, &network, &clients, height, &mut nonces, deadline)?;
-        headers_agree(&rt, &network, &clients, height, &exact_context)?;
+        headers_agree(&rt, &network, &clients, height, &exact_context, deadline)?;
         ensure!(parameters_on_all(&clients)? == minimum);
         ensure!(privacy_limits_on_all(&clients)? == tight);
         // The new cap is below 10 MiB. The original signed frame must remain
@@ -905,7 +1009,7 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         }
         let successor = advance_to(&rt, &network, &clients, height + 1, &mut nonces, deadline)?
             .ok_or_else(|| eyre!("expected a committed successor at the exact context limit"))?;
-        headers_agree(&rt, &network, &clients, height + 1, &successor)?;
+        headers_agree(&rt, &network, &clients, height + 1, &successor, deadline)?;
         Ok(())
     })();
     rt.block_on(network.shutdown_and_release());

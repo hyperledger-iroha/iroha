@@ -2152,6 +2152,11 @@ impl IVM {
         private: bool,
     ) -> Result<(), VMError> {
         let range = Self::memory_privacy_range(addr, len)?;
+        if self.zk_mode {
+            // Keep disposal independent of the private write footprint, even
+            // after a host replaces the public memory field or ZK mode ends.
+            self.memory.require_full_disposal_scan();
+        }
         self.private_memory_bytes
             .try_prepare_update(&range, self.zk_mode && private)
     }

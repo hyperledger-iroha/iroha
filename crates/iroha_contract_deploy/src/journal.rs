@@ -13,6 +13,14 @@ pub struct Journal {
     lock_snapshot: FileSnapshot,
 }
 
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the same open file description
+        // when the next deployment stage reopens this journal. Only the owner unlocks.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl Journal {
     pub(super) fn open(path: &Path, create: bool) -> Result<Self> {
         let directory = if create {

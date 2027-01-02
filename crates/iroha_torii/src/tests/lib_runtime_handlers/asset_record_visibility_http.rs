@@ -8,7 +8,7 @@ mod asset_record_visibility_http {
     use iroha_core::{smartcontracts::Execute as _, state::World};
     use iroha_crypto::{Hash, KeyPair};
     use iroha_data_model::{
-        Registrable,
+        Level, Registrable,
         account::{Account, AccountId},
         asset::{
             AssetBalancePolicy, AssetBalanceScope, AssetDefinition, AssetDefinitionId, AssetId,
@@ -18,7 +18,7 @@ mod asset_record_visibility_http {
             BondIdentifiers, BondRecord, BondTerms,
         },
         domain::Domain,
-        isi::nft_market::OfferNftV1,
+        isi::{Log, nft_market::OfferNftV1},
         nexus::UniversalAccountId,
         nft::{Nft, NftId},
         repo::{RepoAgreement, RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
@@ -197,14 +197,22 @@ mod asset_record_visibility_http {
                     None,
                 )
             });
-            // Only the reads are under test. The offers are made without a transaction, because
-            // the initial executor admits no NFT market instruction.
             let site = Site::start("asset-record-visibility", world, |chain| {
-                chain.setup_world_at(2_000, |transaction| {
+                // The Initial executor does not admit NFT sale instructions. Seed the read
+                // fixture through the native owner and custody checks at the next height.
+                chain.setup_world_at(2_000, |tx| {
                     for offer in offers {
-                        offer.execute(&owner, transaction).expect("NFT offer");
+                        offer.execute(&owner, tx).expect("owner reserves the NFT");
                     }
                 });
+                let marker = Log::new(Level::INFO, "asset record visibility".into());
+                let signed = chain.sign(&issuer, [marker.into()], 1_999);
+                assert_eq!(
+                    chain.commit_at(2_000, vec![signed]),
+                    [true],
+                    "signed fixture transaction rejected: {:?}",
+                    chain.committed(chain.height()).block().output_error(0)
+                );
             });
             Self {
                 site,

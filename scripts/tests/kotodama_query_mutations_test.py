@@ -291,6 +291,10 @@ def _assert_named_results(workflow, title, command, cases):
     assert '          for case_name in "${cases[@]}"; do' in step.splitlines()
     assert '            test "$(grep -Fxc "test $case_name ... ok" "$log")" -eq 1' in step.splitlines()
     if title == "Oracle schedule golden":
+        # The conformance runner has its own checkout and no Lean build from the proof job.
+        conformance = workflow.split("\n  conformance:\n", 1)[1]
+        build = "working-directory: formal/lean\n        run: lake build --wfail Kotodama.NativeQueue"
+        assert conformance.index("*install_pinned_lean") < conformance.index(build) < conformance.index(marker)
         replay = """          expected="$RUNNER_TEMP/oracle-native.lean.txt"
           observed="$RUNNER_TEMP/oracle-native.rust.txt"
           (cd formal/lean && lake env lean --run tools/KotodamaNativeQueue.lean) > "$expected"

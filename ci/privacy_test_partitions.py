@@ -47,6 +47,24 @@ def inventory(path: Path, allowed: set[str], *, partition: bool = False) -> set[
     return selected_tests(json.loads(path.read_text(encoding="utf-8")), allowed, partition=partition)
 
 
+def test_profile(packages: list[str]) -> list[str]:
+    """Use one checked test profile for doctests, native discovery and both archives."""
+    profile = ["--config", "profile.test.package.iroha_core_privacy.opt-level=3",
+               "--config", "profile.test.package.iroha_execution_stark.opt-level=2"]
+    if "iroha_core_zk" in packages:
+        # A single affine-opening case exceeded 349 minutes on a six-hour
+        # worker. Partitions cannot divide a single test. Keep the same
+        # assertions and overflow checks when optimizing its dependencies.
+        for package in ("iroha_core_zk", "iroha_zkp_vole", "sha3", "shake", "aes"):
+            key = f"profile.test.package.{package}"
+            profile.extend([
+                "--config", f"{key}.opt-level=3",
+                "--config", f"{key}.debug-assertions=true",
+                "--config", f"{key}.overflow-checks=true",
+            ])
+    return profile
+
+
 def build(packages: list[str]) -> None:
     """Compile the original package set once and archive the selected native binaries by owner."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -57,8 +75,7 @@ def build(packages: list[str]) -> None:
         raise ValueError("unsupported Rust test command")
     # Reuse the router's exact default features, target gates and package arguments.
     arguments = command[4:]
-    profile = ["--config", "profile.test.package.iroha_core_privacy.opt-level=3",
-               "--config", "profile.test.package.iroha_execution_stark.opt-level=2"]
+    profile = test_profile(packages)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     subprocess.run([*command[:4], *profile, *arguments, "--doc"], check=True)
     native = ["cargo", "nextest"]

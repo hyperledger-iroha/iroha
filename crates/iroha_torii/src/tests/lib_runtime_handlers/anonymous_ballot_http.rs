@@ -152,3 +152,39 @@ async fn anonymous_ballot_http_reads_open_records_and_admits_the_genuine_envelop
     shutdown.send(()).unwrap();
     server.await.unwrap();
 }
+
+#[cfg(all(feature = "connect", feature = "app_api"))]
+#[tokio::test]
+async fn application_poll_read_releases_capacity_on_projection_failure() {
+    // This signed genesis has no selected application poll module.
+    let app = mk_native_app_state_for_tests();
+    let permits = &app.application_poll_read_inflight;
+    let capacity = permits.available_permits();
+    assert!(capacity > 0);
+    let read = || {
+        super::handler_gov_application_poll_read(
+            axum::extract::State(Arc::clone(&app)),
+            axum::Extension(super::PollSocket(Arc::new(tokio::sync::Notify::new()))),
+            axum::http::HeaderMap::new(),
+            axum::extract::ConnectInfo("127.0.0.1:8080".parse().unwrap()),
+            axum::extract::Path("5a".repeat(32)),
+        )
+    };
+    let held = permits
+        .try_acquire_many(u32::try_from(capacity).unwrap())
+        .unwrap();
+    assert!(matches!(
+        read().await,
+        Err(super::Error::ProofRateLimited { .. })
+    ));
+    drop(held);
+    let error = read()
+        .await
+        .expect_err("poll projection requires the governed module");
+    assert!(matches!(
+        error,
+        super::Error::Query(iroha_data_model::ValidationFail::InternalError(message))
+            if message == "application poll state unavailable"
+    ));
+    assert_eq!(permits.available_permits(), capacity);
+}

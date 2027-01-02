@@ -843,10 +843,21 @@ fn expand_ahead<'a>(
     .unwrap()
 }
 
+// Concurrent genesis decoding replaces the instruction registry and correctly
+// cancels preparation. Measure uninterrupted early work in its own process.
+fn isolate_early_work(test: &str) -> bool {
+    crate::unit_test_support::run_in_isolated_harness(&format!(
+        "block::valid::tests::native_validation_tests::payment_overlap::{test}"
+    ))
+}
+
 /// Every check that comes before the verdicts today still gives its own refusal, although
 /// the equations of the same block, one of them bad, are already running or have failed.
 #[test]
 fn early_equations_yield_to_every_earlier_refusal() {
+    if isolate_early_work("early_equations_yield_to_every_earlier_refusal") {
+        return;
+    }
     let (node, parent) = fixture_with_parent(3);
     let inputs = payments(&node, None);
     let assemble = |inputs| node.proposal(inputs, node.cadence());
@@ -953,6 +964,9 @@ fn a_held_refusal_starts_no_equation_and_keeps_its_position() {
 /// ordinary group holds starts none at all.
 #[test]
 fn equations_start_ahead_only_where_they_save_work() {
+    if isolate_early_work("equations_start_ahead_only_where_they_save_work") {
+        return;
+    }
     let _cache = crate::tx::isolate_ed25519_evidence();
     let (node, _) = fixture_with_parent(3);
     let state = node.chain.state();
@@ -989,6 +1003,9 @@ fn equations_start_ahead_only_where_they_save_work() {
 #[test]
 fn skipped_signature_kinds_move_no_early_proof() {
     const OTHERS: u32 = 64;
+    if isolate_early_work("skipped_signature_kinds_move_no_early_proof") {
+        return;
+    }
     let _cache = crate::tx::isolate_ed25519_evidence();
     let other = KeyPair::try_from_seed(vec![7; 32], Algorithm::Secp256k1).unwrap();
     let (node, _) = with_parent(fixture_funding(3, Some(&other)));
@@ -1042,6 +1059,9 @@ fn drive(
 /// The driver's real path, with the work ahead of State switched on, off and broken.
 #[test]
 fn driver_returns_the_same_blocks_receipts_and_refusals_with_early_work() {
+    if isolate_early_work("driver_returns_the_same_blocks_receipts_and_refusals_with_early_work") {
+        return;
+    }
     let (mut early, _) = fixture_with_parent(3);
     let (mut ordinary, _) = fixture_with_parent(3);
     let original = early.proposal(payments(&early, Some(1)), early.cadence());

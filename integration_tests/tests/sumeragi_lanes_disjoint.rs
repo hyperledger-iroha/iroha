@@ -5,7 +5,7 @@
 //! exercises restricted data spaces and monetary settlement.
 
 use super::*;
-use eyre::{ensure, eyre};
+use eyre::{WrapErr as _, ensure, eyre};
 use iroha::data_model::{
     asset::{AssetBalancePolicy, AssetDefinition, AssetId},
     block::{ExternalExecutionContext, consensus::NexusFeeReceipt},
@@ -33,8 +33,9 @@ const LANES: [LaneId; 2] = [LaneId::new(2), LaneId::new(3)];
 const MEMBERS: usize = 4;
 const AUTHORITY_FEE_SEED: u32 = 1_000_000;
 const DISJOINT_CADENCE: Duration = Duration::from_millis(333);
-// This carrier must remain valid while the other lane commits and four stopped seats replay Kura.
-const RESTART_CARRIER_TTL: Duration = Duration::from_secs(15 * 60);
+// Cover lane and Global agreement, including the stopped committee's Kura replay.
+// Global rescue must remain unavailable throughout every signed carrier's lifetime.
+const CARRIER_TTL: Duration = Duration::from_secs(15 * 60);
 
 fn policy(entries: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
     assert_eq!(entries.len(), LANES.len() * MEMBERS);
@@ -45,7 +46,7 @@ fn policy(entries: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
     // Global rescue uses two anchor windows of committed time, independently
     // of the stall window. Only a lane merge can settle this test's live work.
     policy.anchor_freshness =
-        u64::try_from(RESTART_CARRIER_TTL.as_millis() / (2 * DISJOINT_CADENCE.as_millis()) + 1)
+        u64::try_from(CARRIER_TTL.as_millis() / (2 * DISJOINT_CADENCE.as_millis()) + 1)
             .expect("bounded disjoint fixture window");
     policy.stall_window = 10_000;
     policy.fixed = entries
@@ -163,25 +164,35 @@ fn disjoint_genesis(
 }
 
 /// Check signer ownership on the original observed processes, including global lane observers.
-fn ready_frontiers(network: &Network, peers: &[&NetworkPeer]) -> Result<[u64; 2]> {
+fn ready_frontiers(
+    network: &Network,
+    peers: &[(&NetworkPeer, iroha::client::Client)],
+    deadline: Instant,
+) -> Result<[u64; 2]> {
     ensure!(!peers.is_empty(), "no peers selected for lane progress");
     let mut minimum = [u64::MAX; 2];
     let mut expected_records = [None, None];
-    for peer in peers {
+    let observations = poll_lane_participants(peers, |(_, client)| {
+        client.with_request_deadline(deadline).get_sumeragi_lanes()
+    });
+    for ((peer, _), statuses) in peers.iter().zip(observations) {
         let key = peer
             .bls_public_key()
             .ok_or_else(|| eyre!("missing BLS key"))?;
-        let statuses = peer.client().client().get_sumeragi_lanes()?;
+        let statuses = statuses.wrap_err_with(|| format!("reading lanes on {}", peer.id()))?;
         ensure!(statuses.len() == LANES.len(), "unexpected lane population");
         for (ordinal, lane) in LANES.into_iter().enumerate() {
             let status = statuses
                 .iter()
                 .find(|status| status.record.lane == lane)
                 .ok_or_else(|| eyre!("missing lane {lane}"))?;
-            let instance = status
-                .instance
-                .as_ref()
-                .ok_or_else(|| eyre!("lane is not running"))?;
+            let instance = status.instance.as_ref().ok_or_else(|| {
+                eyre!(
+                    "peer {} is not running lane {lane} active from global height {}",
+                    peer.id(),
+                    status.record.active_from
+                )
+            })?;
             ensure!(instance.halted.is_none(), "lane {lane} halted");
             let expected = network.committee_validators()
                 [ordinal * MEMBERS..(ordinal + 1) * MEMBERS]
@@ -211,7 +222,9 @@ fn ready_frontiers(network: &Network, peers: &[&NetworkPeer]) -> Result<[u64; 2]
             ensure!(
                 *expected_records[ordinal].get_or_insert_with(|| status.record.clone())
                     == status.record,
-                "peers disagree on lane {lane} incarnation or certified frontier"
+                "peer {} disagrees on lane {lane} incarnation or certified frontier (height {})",
+                peer.id(),
+                status.record.merged.height
             );
             minimum[ordinal] = minimum[ordinal].min(status.record.merged.height);
         }
@@ -229,28 +242,121 @@ fn wait_frontiers_with_stopped(
     at_least: [u64; 2],
     stopped: &[NetworkPeer],
 ) -> Result<[u64; 2]> {
+    let deadline = Instant::now() + network.sync_timeout();
     let peers: Vec<_> = network
         .all_peers()
         .filter(|peer| !stopped.iter().any(|stopped| stopped.id() == peer.id()))
+        .map(|peer| (peer, peer.client().client().clone()))
         .collect();
     ensure!(!peers.is_empty(), "no peers selected for lane progress");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        match ready_frontiers(network, &peers) {
-            Ok(frontiers)
-                if frontiers
-                    .iter()
-                    .zip(at_least)
-                    .all(|(actual, required)| *actual >= required) =>
-            {
-                return Ok(frontiers);
+    poll_frontiers(
+        at_least,
+        deadline,
+        |until| ready_frontiers(network, &peers, until),
+        Instant::now,
+        std::thread::sleep,
+    )
+}
+
+/// Bound each concurrent sweep independently. A late reply cannot satisfy the
+/// barrier, and an expired final request must not replace the last observation.
+fn poll_frontiers(
+    required: [u64; 2],
+    deadline: Instant,
+    mut probe: impl FnMut(Instant) -> Result<[u64; 2]>,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+) -> Result<[u64; 2]> {
+    let mut last = None;
+    let mut last_error = None;
+    let mut start = now();
+    while start < deadline {
+        let until = deadline.min(start + Duration::from_secs(15));
+        match probe(until) {
+            Ok(frontiers) => {
+                if now() < until && frontiers.iter().zip(required).all(|(&a, b)| a >= b) {
+                    return Ok(frontiers);
+                }
+                last = Some(frontiers);
             }
-            observation if Instant::now() >= deadline => {
-                bail!("disjoint lane progress failed: {observation:?}; required {at_least:?}")
-            }
-            _ => std::thread::sleep(Duration::from_millis(200)),
+            Err(error) => last_error = Some(error),
         }
+        sleep(Duration::from_secs(1).min(deadline.saturating_duration_since(now())));
+        start = now();
     }
+    bail!(
+        "disjoint lane progress failed: required {required:?}, last frontiers {last:?}, last error {last_error:?}"
+    )
+}
+
+#[test]
+fn frontier_sweeps_retry_with_fresh_deadlines_and_retain_progress() -> Result<()> {
+    use std::cell::Cell;
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let sleep = |delay| clock.set(clock.get() + delay);
+    let mut deadlines = Vec::new();
+    let reached = poll_frontiers(
+        [1, 1],
+        start + Duration::from_secs(30),
+        |until| {
+            deadlines.push(until);
+            if deadlines.len() == 1 {
+                clock.set(until);
+                bail!("blocked peer");
+            }
+            Ok([1, 2])
+        },
+        || clock.get(),
+        sleep,
+    )?;
+    assert_eq!(reached, [1, 2]);
+    assert_eq!(
+        deadlines,
+        [
+            start + Duration::from_secs(15),
+            start + Duration::from_secs(30)
+        ]
+    );
+
+    let deadline = clock.get() + Duration::from_secs(2);
+    let mut calls = 0;
+    let error = poll_frontiers(
+        [1, 1],
+        deadline,
+        |until| {
+            assert_eq!(until, deadline);
+            calls += 1;
+            if calls == 1 {
+                return Ok([1, 0]);
+            }
+            bail!("peer still busy")
+        },
+        || clock.get(),
+        sleep,
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(calls, 2);
+    assert!(
+        error.contains("[1, 0]") && error.contains("peer still busy"),
+        "{error}"
+    );
+    let deadline = clock.get() + Duration::from_secs(1);
+    assert!(
+        poll_frontiers(
+            [1, 1],
+            deadline,
+            |until| {
+                clock.set(until);
+                Ok([1, 1])
+            },
+            || clock.get(),
+            sleep
+        )
+        .is_err()
+    );
+    Ok(())
 }
 
 fn lane_work_payload(
@@ -270,19 +376,14 @@ fn lane_work_payload(
         .into_payload()?)
 }
 
-fn submit_lane_work(
-    network: &Network,
-    ordinal: usize,
-    message: &str,
-    ttl: Duration,
-) -> Result<SignedTransaction> {
+fn submit_lane_work(network: &Network, ordinal: usize, message: &str) -> Result<SignedTransaction> {
     let (authority, key) = match ordinal {
         0 => (&*ALICE_ID, &*ALICE_KEYPAIR),
         1 => (&*BOB_ID, &*BOB_KEYPAIR),
         _ => bail!("unknown fixture lane"),
     };
     let client = running_peer(network)?.client_for(authority, key.private_key().clone());
-    let payload = lane_work_payload(network.network_id(), authority, message, ttl)?;
+    let payload = lane_work_payload(network.network_id(), authority, message, CARRIER_TTL)?;
     let quote = client
         .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })?;
     let transaction = sign_quoted_lane_work(payload, quote.intent, key.private_key())?;
@@ -298,7 +399,7 @@ fn submit_lane_work(
         LANES[ordinal],
         transaction.hash(),
         transaction.creation_time().as_millis(),
-        ttl.as_millis(),
+        CARRIER_TTL.as_millis(),
     );
     Ok(transaction)
 }
@@ -322,13 +423,21 @@ fn sign_quoted_lane_work(
 fn applied_on<'a>(
     peers: impl Iterator<Item = &'a NetworkPeer>,
     transaction: &SignedTransaction,
+    timeout: Duration,
 ) -> Result<u64> {
     let mut height = None;
+    let deadline = Instant::now() + timeout;
     for peer in peers {
-        let outcome = peer.client().wait_for_transaction_applied_local(
-            transaction.hash(),
-            iroha::client::TransactionWaitOptions::default(),
-        )?;
+        let outcome = peer
+            .client()
+            .wait_for_transaction_applied_local(
+                transaction.hash(),
+                iroha::client::TransactionWaitOptions {
+                    timeout: deadline.saturating_duration_since(Instant::now()),
+                    ..Default::default()
+                },
+            )
+            .wrap_err_with(|| format!("waiting for {} on {}", transaction.hash(), peer.id()))?;
         let observed = outcome
             .block_height
             .ok_or_else(|| eyre!("missing applied height on {}", peer.id()))?;
@@ -494,25 +603,20 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
                 && network.committee_validators().len() == 2 * MEMBERS,
             "global quorum must remain exactly four"
         );
+        wait_for_applied(&network, 1, Instant::now() + network.sync_timeout())?;
         register_account_everywhere(&network)?;
         register_account_everywhere(&network)?;
         wait_frontiers(&network, [0, 0])?;
         let baseline = paid_balances(&network)?;
-        let first = submit_lane_work(
-            &network,
-            0,
-            "first disjoint lane",
-            DEFAULT_TRANSACTION_TIME_TO_LIVE,
-        )?;
-        let second = submit_lane_work(
-            &network,
-            1,
-            "second disjoint lane",
-            DEFAULT_TRANSACTION_TIME_TO_LIVE,
-        )?;
+        let first = submit_lane_work(&network, 0, "first disjoint lane")?;
+        let second = submit_lane_work(&network, 1, "second disjoint lane")?;
+        // Start with exact local status on the ingress validator. Avoid repeated
+        // full-committee snapshots while these paid inputs are still in flight.
+        let applied_on_all =
+            |tx: &SignedTransaction| applied_on(network.all_peers(), tx, network.sync_timeout());
+        let first_height = applied_on_all(&first)?;
+        let second_height = applied_on_all(&second)?;
         let before = wait_frontiers(&network, [1, 1])?;
-        let first_height = applied_on(network.all_peers(), &first)?;
-        let second_height = applied_on(network.all_peers(), &second)?;
         for peer in &network.committee_validators()[..MEMBERS] {
             rt.block_on(stop_lane_peer(peer))?;
         }
@@ -520,25 +624,20 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             &network,
             0,
             "retained while its entire committee is stopped",
-            RESTART_CARRIER_TTL,
         )?;
-        let independent = submit_lane_work(
-            &network,
-            1,
-            "continues with the other lane stopped",
-            DEFAULT_TRANSACTION_TIME_TO_LIVE,
-        )?;
-        let after = wait_frontiers_with_stopped(
-            &network,
-            [before[0], before[1] + 1],
-            &network.committee_validators()[..MEMBERS],
-        )?;
+        let independent = submit_lane_work(&network, 1, "continues with the other lane stopped")?;
         let independent_height = applied_on(
             network
                 .validators()
                 .iter()
                 .chain(&network.committee_validators()[MEMBERS..]),
             &independent,
+            network.sync_timeout(),
+        )?;
+        let after = wait_frontiers_with_stopped(
+            &network,
+            [before[0], before[1] + 1],
+            &network.committee_validators()[..MEMBERS],
         )?;
         let mut settled = vec![
             (&first, first_height),
@@ -570,6 +669,15 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         )) {
             started?;
         }
+        // A restarted Torii listener can serve the pre-stop State while Kura
+        // catches up. Require every returning seat to install the independent
+        // payment before measuring progress on the original pending carrier.
+        wait_for_applied(
+            &network,
+            independent_height,
+            Instant::now() + network.sync_timeout(),
+        )?;
+        let stalled_height = applied_on_all(&stalled)?;
         let recovered = wait_frontiers(&network, [after[0] + 1, after[1]])?;
         // Finality is for the exact original pending carrier, with no replay submission.
         running_peer(&network)?
@@ -579,7 +687,6 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
                 stalled.hash(),
                 iroha::client::TransactionWaitOptions::default(),
             )?;
-        let stalled_height = applied_on(network.all_peers(), &stalled)?;
         settled.push((&stalled, stalled_height));
         let original_receipts = verify_paid_work(&network, &baseline, &settled)?;
         ensure!(
@@ -593,14 +700,14 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         for peer in network.all_peers() {
             rt.block_on(restart_peer(&network, peer))?;
         }
-        wait_for_committed(&network, height, Duration::from_secs(120))?;
+        wait_for_applied(&network, height, Instant::now() + network.sync_timeout())?;
         ensure!(
             wait_frontiers(&network, recovered)? == recovered,
             "restart changed a certified lane frontier"
         );
         for &(transaction, original_height) in &settled {
             ensure!(
-                applied_on(network.all_peers(), transaction)? == original_height,
+                applied_on_all(transaction)? == original_height,
                 "restart moved original paid application"
             );
         }
@@ -608,21 +715,11 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             verify_paid_work(&network, &baseline, &settled)? == original_receipts,
             "restart changed the original certified fee receipts"
         );
-        let new_first = submit_lane_work(
-            &network,
-            0,
-            "first lane after all-seat restart",
-            DEFAULT_TRANSACTION_TIME_TO_LIVE,
-        )?;
-        let new_second = submit_lane_work(
-            &network,
-            1,
-            "second lane after all-seat restart",
-            DEFAULT_TRANSACTION_TIME_TO_LIVE,
-        )?;
+        let new_first = submit_lane_work(&network, 0, "first lane after all-seat restart")?;
+        let new_second = submit_lane_work(&network, 1, "second lane after all-seat restart")?;
+        settled.push((&new_first, applied_on_all(&new_first)?));
+        settled.push((&new_second, applied_on_all(&new_second)?));
         wait_frontiers(&network, [recovered[0] + 1, recovered[1] + 1])?;
-        settled.push((&new_first, applied_on(network.all_peers(), &new_first)?));
-        settled.push((&new_second, applied_on(network.all_peers(), &new_second)?));
         verify_paid_work(&network, &baseline, &settled)?;
         for stopped in rt.block_on(futures_util::future::join_all(
             network.all_peers().map(stop_lane_peer),
@@ -732,7 +829,7 @@ fn disjoint_original_genesis_funds_both_authorities_under_exact_paid_policy() {
     let rescue_ms = 2 * u128::from(lanes[0].anchor_freshness) * DISJOINT_CADENCE.as_millis();
     assert!(
         rescue_ms
-            > RESTART_CARRIER_TTL
+            > CARRIER_TTL
                 .max(DEFAULT_TRANSACTION_TIME_TO_LIVE)
                 .as_millis()
     );
@@ -766,7 +863,7 @@ fn lane_quote_signing_preserves_payload_and_rejects_payer_or_gas_changes() -> Re
     let fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
     for (authority, key) in [(&*ALICE_ID, &*ALICE_KEYPAIR), (&*BOB_ID, &*BOB_KEYPAIR)] {
         let ttl = if authority == &*ALICE_ID {
-            RESTART_CARRIER_TTL
+            CARRIER_TTL
         } else {
             DEFAULT_TRANSACTION_TIME_TO_LIVE
         };

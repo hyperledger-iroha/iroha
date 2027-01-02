@@ -52,6 +52,16 @@ containing `iroha_core` use the qualified CI image after the host provisions
 16 GiB of additional swap. One selected execution job enforces the data-model
 compile-unit budget even when the selection omits the model itself.
 
+When the execution archive includes `iroha_core_zk`, `ci/privacy_test_partitions.py`
+optimizes the slow individual proof test and its dependencies in the test profile.
+Doctests, discovery and archive creation use the same settings with debug
+assertions and overflow checks enabled. Every runnable test still needs one receipt.
+
+The Kotodama performance job builds the baseline query benchmark once with
+`cargo bench --no-run`. The `--measure-query-artifact` command in
+`scripts/kotodama_baseline_rustc.py` runs that verified executable and checks
+the compiler inputs and binary again before recording the measurement receipt.
+
 Both jobs in `formal_lean.yml` compile `iroha_core` on GitHub-hosted Linux.
 They reserve the same 16 GiB of additional swap before restoring caches and
 limit Cargo to two parallel jobs. The swap helper requires 24 GiB of free
@@ -74,6 +84,16 @@ Its `irohad/test-network-private-settlement-route-control` feature is compiled s
 `target/ci-binaries/private-settlement-route-control`; shipping artifacts use
 `target/ci-binaries/shipping`. Staging preserves both distinct daemon files.
 Cargo's `CARGO_BIN_EXE_*` supplies sibling binaries for other package tests.
+
+When the binary-free node selection includes `iroha_core`, three jobs divide
+the full test inventory by exact name using the same packages and features.
+Each job verifies its exact filters against the complete test list for every
+compiled target and requires at least one runnable test. The first job runs
+Clippy and rustdoc over all supported features in the selection. It also
+builds the selected packages, compiles examples and runs doctests.
+To replay a slice, use the job's comma-separated package list and slice number
+(1, 2 or 3), for example
+`python3 scripts/rust_ci.py run --packages iroha_core,iroha_torii --checks clippy,build,test,doc --node-slice 1`.
 
 The PR splits `integration_tests` across hosted runners with one test thread
 per runner. The `integration` job owns Clippy, build, docs, default test

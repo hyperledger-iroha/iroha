@@ -355,17 +355,6 @@ fn skip_version_1(reader: &mut Reader<'_>) -> Option<()> {
 }
 
 impl<'a> Transaction<'a> {
-    /// Read a legacy or version-0 transaction, or `None` inside for one of version 1.
-    fn read_any(reader: &mut Reader<'a>) -> Option<Option<Self>> {
-        let mut ahead = *reader;
-        if ahead.u8()? != VERSION_1 {
-            return Self::read(reader).map(Some);
-        }
-        skip_version_1(&mut ahead)?;
-        *reader = ahead;
-        Some(None)
-    }
-
     /// Read a legacy or version-0 transaction.
     fn read(reader: &mut Reader<'a>) -> Option<Self> {
         let signatures = reader.u8()?;
@@ -478,7 +467,16 @@ pub(crate) fn transactions(batch: &[u8]) -> impl Iterator<Item = Positioned<'_>>
         if let Some((index, count)) = current
             && u64::from(index) < count
         {
-            let transaction = Transaction::read_any(&mut reader)?;
+            // A complete version-1 transaction still occupies a position.
+            // A parse failure in any format ends the batch.
+            let mut ahead = reader;
+            let transaction = if ahead.u8()? == VERSION_1 {
+                skip_version_1(&mut ahead)?;
+                reader = ahead;
+                None
+            } else {
+                Some(Transaction::read(&mut reader)?)
+            };
             current = Some((index.checked_add(1)?, count));
             return Some(Positioned {
                 entry,

@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 476,
-  "covered": 476
+  "registered": 477,
+  "covered": 477
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4259,
+  "proved": 4268,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -47887,7 +47887,9 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for SetKeyValue<Account>",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) const ENROLL:",
+    "crates/iroha_core/src/governance/application_poll.rs::const PREFIX:",
     "crates/iroha_core/src/governance/application_poll.rs::const LIMIT:",
+    "crates/iroha_core/src/governance/application_poll.rs::const MAX_STORED_POLL_BYTES:",
     "crates/iroha_core/src/governance/application_poll.rs::const TOTAL_SEATS:",
     "crates/iroha_core/src/governance/application_poll.rs::const ACCOUNT_SEATS:",
     "crates/iroha_core/src/governance/application_poll.rs::const DAY:",
@@ -52428,7 +52430,170 @@
    "kind": "Runtime",
    "model": "Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap",
    "rust": [
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn execute_admitted(",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleTairaParliamentBootstrapV1",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
+    "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn validate_context(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn scoped_plan(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn plan_record_matches(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn verify(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn is_deployment(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn names(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn decision(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn may_schedule(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn retained_lapsed(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_taira_2536_parliament_deployment(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_2536_decision(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_core/src/runtime/change_set.rs::impl EngineRule {",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_under<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn due_records(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn project_ordered_records<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn successor_at_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
+    "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Crypto) (index : List Nat) (who : Iroha.AccountId)\n  (cert : Iroha.Isi.Runtime.ChangeSets.Certificate) (w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State),\n  (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run w = Except.ok ((), w') ↔\n    w.fam.boundary = some (Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap, cert.plan) ∧\n      Iroha.Isi.Runtime.ChangeSets.Enactable c index cert.changeSet w.fam ∧\n        c.framed cert = true ∧\n          w' =\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                Iroha.Isi.Runtime.ChangeSets.tairaAfter Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap cert\n                  w.fam }",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Runtime.ChangeSets.Crypto) (index : List Nat) (who : Iroha.AccountId)\n  (cert : Iroha.Isi.Runtime.ChangeSets.Certificate),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert)",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert : Iroha.Isi.Runtime.ChangeSets.Certificate} {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run w = Except.ok ((), w') →\n    w.fam.boundary = some (Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap, cert.plan)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_from_signed",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert : Iroha.Isi.Runtime.ChangeSets.Certificate} {w after : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  w.fam.boundary = none →\n    (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run\n          { ledger := w.ledger, authz := w.authz,\n            fam :=\n              Iroha.Isi.Runtime.ChangeSets.arm c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap who cert\n                w.fam } =\n        Except.ok ((), after) →\n      w.fam.globalScope = true ∧\n        w.fam.registeredAccount cert.runtimeProposer = true ∧\n          c.certified Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap cert = true ∧\n            Iroha.Isi.Runtime.ChangeSets.deploys c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap who cert\n                  w.fam =\n                true ∧\n              ∀ (sender : Iroha.AccountId) (later : Iroha.Isi.Runtime.ChangeSets.Certificate),\n                Iroha.Isi.Runtime.ChangeSets.arm c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap sender\n                    later\n                    (have __src := after.fam;\n                    { network := __src.network, height := __src.height, nowMs := __src.nowMs,\n                      committee := __src.committee, selection := __src.selection, bindings := __src.bindings,\n                      records := __src.records, containments := __src.containments, childEntry := __src.childEntry,\n                      ordinary := __src.ordinary, childService := __src.childService, identity := __src.identity,\n                      foundation := __src.foundation, admin := __src.admin, taira := __src.taira, chain := __src.chain,\n                      roster := __src.roster, boundary := none, receipts := __src.receipts,\n                      globalScope := __src.globalScope, registeredAccount := __src.registeredAccount,\n                      operator := __src.operator }) =\n                  have __src := after.fam;\n                  { network := __src.network, height := __src.height, nowMs := __src.nowMs,\n                    committee := __src.committee, selection := __src.selection, bindings := __src.bindings,\n                    records := __src.records, containments := __src.containments, childEntry := __src.childEntry,\n                    ordinary := __src.ordinary, childService := __src.childService, identity := __src.identity,\n                    foundation := __src.foundation, admin := __src.admin, taira := __src.taira, chain := __src.chain,\n                    roster := __src.roster, boundary := none, receipts := __src.receipts,\n                    globalScope := __src.globalScope, registeredAccount := __src.registeredAccount,\n                    operator := __src.operator }",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_by_operator",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert : Iroha.Isi.Runtime.ChangeSets.Certificate} {w after : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  w.fam.boundary = none →\n    w.fam.taira = false →\n      (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                Iroha.Isi.Runtime.ChangeSets.arm c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap who cert\n                  w.fam } =\n          Except.ok ((), after) →\n        w.fam.operator = some who ∧\n          cert.runtimeProposer = who ∧\n            cert.authorization = c.operatorRule ∧\n              c.certified Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap cert = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.recorded_refuses_operator_rule",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert : Iroha.Isi.Runtime.ChangeSets.Certificate} {w after : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  w.fam.boundary = none →\n    w.fam.operator = none →\n      (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                Iroha.Isi.Runtime.ChangeSets.arm c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap who cert\n                  w.fam } =\n          Except.ok ((), after) →\n        cert.authorization ≠ c.operatorRule",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_replaces_lapsed",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert old : Iroha.Isi.Runtime.ChangeSets.Certificate} {w after : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  w.fam.boundary = none →\n    w.fam.receipts Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap = some old →\n      (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run\n            { ledger := w.ledger, authz := w.authz,\n              fam :=\n                Iroha.Isi.Runtime.ChangeSets.arm c Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap who cert\n                  w.fam } =\n          Except.ok ((), after) →\n        cert.authorization = c.operatorRule ∧\n          ∃ r h, w.fam.records old.changeSet.id = some r ∧ r.status = Iroha.Isi.Runtime.ChangeSets.Status.lapsed h",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.ChangeSets.bootstrap_records",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.ChangeSets.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {cert : Iroha.Isi.Runtime.ChangeSets.Certificate} {w w' : Iroha.World Iroha.Isi.Runtime.ChangeSets.State},\n  (Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap c index who cert).run w = Except.ok ((), w') →\n    w.fam.records cert.changeSet.id = none ∧\n      w'.fam.receipts Iroha.Isi.Runtime.ChangeSets.Activation.parliamentBootstrap = some cert ∧\n        ∃ r,\n          w'.fam.records cert.changeSet.id = some r ∧\n            r.status = Iroha.Isi.Runtime.ChangeSets.Status.scheduled ∧ r.changeSet = cert.changeSet",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.RuntimeChangeSet.bootstrap_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap Iroha.Isi.Witness.RuntimeChangeSet.crypto [] { id := 1 }\n        Iroha.Isi.Witness.RuntimeChangeSet.certificate).succeeds\n    Iroha.Isi.Witness.RuntimeChangeSet.bootstrapWorld =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.runtime.taira_parliament_bootstrap.schedule_compact.v1",
+   "kind": "Runtime",
+   "model": "Iroha.Isi.Runtime.ChangeSets.scheduleBootstrap",
+   "rust": [
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleCompactTairaParliamentBootstrapV1",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn execute_admitted(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::pub fn unpack_unverified(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn expand(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn common_prefix(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn pack(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs::fn visit_lists(",
     "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
     "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
     "crates/iroha_core/src/runtime/taira_activation.rs::fn sole_instruction(",

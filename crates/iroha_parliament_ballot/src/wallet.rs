@@ -33,7 +33,6 @@
 mod credential;
 mod disclosure;
 mod job;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod local;
 mod prepare;
 

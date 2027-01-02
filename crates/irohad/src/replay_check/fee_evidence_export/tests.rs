@@ -1,7 +1,7 @@
 //! The trust source and evidence source each replay the original signed blocks independently.
 
 use super::*;
-use crate::replay_check::tests::{replay_certified_fixture, store_config, tree};
+use crate::replay_check::tests::{replay_certified_fixture, run_taira_case, store_config, tree};
 use clap::Parser as _;
 use iroha_core::{
     query::native_receipts::{fee_evidence_window_proof, fee_evidence_window_proof_bounded},
@@ -342,6 +342,10 @@ fn one_replay_exports_consecutive_windows_of_one_anchor_in_order() {
 /// this test ends at the anchor and exports no fee window.
 #[test]
 fn the_original_taira_network_opens_its_anchor_above_the_archive() {
+    run_taira_case(check_original_taira_anchor);
+}
+
+fn check_original_taira_anchor() {
     let store = AdoptedTairaStore::new(3, 3);
     store.use_fixture_committee_for_checkpoints();
     let cut = store.last_archived();

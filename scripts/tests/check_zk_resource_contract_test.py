@@ -570,7 +570,9 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
             "BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::DecodeUnavailable(") in selected
     assert "other => BallotBudgetErrorV1::Unavailable(" in selected
     assert ("            reservations: ballot.max_verification_reservations_per_block,\n"
+            "            applications: 0,\n"
             "            bytes: ballot.max_verifier_input_bytes_per_block,\n") in budget
+    assert "budget.charge_application(bytes, has_parliament())?;" in budget
     assert re.search(
         r"self\s*\.reservations\s*\.checked_sub\(1\)\s*\.ok_or\(BallotBudgetErrorV1::Reservations \{",
         budget,
@@ -604,13 +606,19 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
                    for record in CONTRACT["completeness"]["excluded"])
     queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in queue_source
-    # Proof work shares one pool, which starts nothing above the configured concurrency.
-    assert "self.ballot_verifiers" in queue_source
-    assert ".verify(admitted, envelope, &self.ballot_bounds, now_ms)" in queue_source
+    # Both classes must reserve against their own limit and the queue-wide limit.
+    queue = CHECKER["normalize"](queue_source)
+    assert "self.ballot_verifiers.verify( admitted, envelope, (&self.ballot_bounds, &class), now_ms, )" in queue
+    assert "self.ballot_verifiers.with_application_slot( (&self.ballot_bounds, &class), now_ms," in queue
     pool_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in pool_source
-    assert "if self.active.len() >= bounds.verifier_concurrency.get()" in pool_source
-    assert "if !pool.reserve(bounds, priority, now) {" in pool_source
+    pools = CHECKER["normalize"](pool_source)
+    assert ("let aggregate_ready = self.parliament.active.len() + self.applications.active.len() "
+            "< total.verifier_concurrency.get() && rate.take(") in pools
+    assert "if !T::select(self).reserve_if(class, priority, now, aggregate_ready) {" in pools
+    assert "if !aggregate_ready || self.active.len() >= bounds.verifier_concurrency.get()" in pools
+    assert "if !pool.reserve::<Cached>((total, bounds), priority, now) {" in pools
+    assert "if !pools.reserve::<ApplicationRefusal>((total, bounds), priority, now) {" in pools
     relation_ids = {item["id"] for item in CONTRACT["relations"]}
     for item in CONTRACT["declared"]:
         assert item["status"] == "not_implemented"
@@ -5297,21 +5305,28 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert holders[key][0]["exprs"][key[1]] == expr, key
         assert excluded_terms[key] == part_of, key
         assert holders[key][1].startswith(reason), key
-    # A Solana event record has a fixed layout: a burn extends the shared head, and the
-    # largest record extends the burn.
-    solana = "crates/iroha_sccp/src/solana/record.rs"
-    events = {
-        (solana, "HEAD"): ("8 + 32 + 8", "BURN"),
-        (solana, "BURN"): ("HEAD + 32", "MAX_RECORD_BYTES"),
+    # The safety record inspector compares the Sumeragi limit. The conservative
+    # import scan also reaches the same name in configuration.
+    record_limits = {
+        "crates/iroha_sumeragi/src/safety.rs": "1 << 20",
+        "crates/iroha_config/src/parameters/defaults.rs": "3_310",
     }
-    for key, (expr, user) in events.items():
-        assert holders[key][0]["exprs"][key[1]] == expr, key
-        assert excluded_terms[key] == [f"{solana}: {user}"], key
-        assert holders[key][1].startswith("Fixed layout of the Solana program's event records"), key
+    assert {path for path, names in imported.items() if "MAX_RECORD_BYTES" in names} == set(record_limits)
+    for path, expr in record_limits.items():
+        assert holders[path, "MAX_RECORD_BYTES"][0]["exprs"]["MAX_RECORD_BYTES"] == expr
+    # Each poll history page carries two receipts. Roster pages begin after
+    # the maximum number of receipt pages for the full enrollment limit.
+    history = "crates/iroha_core/src/governance/application_poll/history.rs"
+    page = (history, "PAGE")
+    holder, reason = holders[page]
+    assert holder["exprs"] == {"PAGE": "2", "ROSTER_PAGE": "LIMIT / PAGE"}
+    assert excluded_terms[page] == [f"{history}: ROSTER_PAGE"]
+    assert bound(CONTRACT, "proof.application_poll_max_seats")["value"] == 100
+    assert reason.startswith("The public history reader returns two receipts per page")
     # Every other term retains the general term classification.
     dedicated = {
         geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload,
-        *por_terms, *signatures, *geometry, *events,
+        *por_terms, *signatures, *geometry, page,
     }
     for key in excluded_terms:
         if key[0] == keys:

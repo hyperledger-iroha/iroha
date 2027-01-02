@@ -910,7 +910,6 @@ version = "0.1.0"
 dependencies = [
  "fastpq_isi",
  "fastpq_prover",
- "fastpq_xmss_gkr",
  "fastpq_xmss_kernel",
  "fiat_shamir_prover",
  "iroha_measurement",
@@ -1695,18 +1694,14 @@ dependencies = [
 name = "iroha_zkp_halo2"
 version = "2.0.0-rc.2.0"
 dependencies = [
- "fastpq_isi",
  "halo2curves",
  "hex",
- "iroha_crypto",
- "iroha_fhe",
  "iroha_zkp_poseidon",
  "norito",
  "parking_lot",
  "rayon",
  "thiserror",
  "tiny-keccak",
- "zeroize",
 ]
 
 [[package]]

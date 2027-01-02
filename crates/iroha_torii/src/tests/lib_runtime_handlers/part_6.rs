@@ -339,6 +339,14 @@ async fn finality_proof_routes_require_heavy_query_admission() {
         )
         .await
         .expect_err("finality proof must acquire heavy admission"),
+        xmss_finality::proof(
+            State(app.clone()),
+            axum::extract::Path((2, 2)),
+            HeaderMap::new(),
+            crate::loopback_connect_info(),
+        )
+        .await
+        .expect_err("archived XMSS proof must acquire heavy admission"),
         handler_bridge_finality_bundle(
             State(app),
             axum::extract::Path(1),

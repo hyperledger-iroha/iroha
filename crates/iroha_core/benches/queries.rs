@@ -1140,7 +1140,7 @@ fn bench_find_asset_defs_iter(c: &mut Criterion) {
         })
     });
 }
-fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
+fn build_state_with_triggers() -> State {
     use iroha_core::block::BlockBuilder;
     use iroha_data_model::{
         events::time::{ExecutionTime, TimeEventFilter},
@@ -1149,9 +1149,17 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
     let kura = iroha_core::kura::Kura::blank_kura_for_testing();
     let _guard = RUNTIME.enter();
     let query_handle = LiveQueryStore::start_test();
-    // Start with an empty world and then register domain/account to act as authority
-    // Use `new_for_testing` to provide a telemetry instance when required
-    let state = State::new_for_testing(World::default(), kura, query_handle);
+    // Both 10k scans need active rows. Only 4,096 time triggers may be
+    // registered, so keep a fixed mix and fill the rest with by-call actions.
+    const ROWS: usize = 10_000;
+    const TIME_ROWS: usize = 4_000;
+    // The isolated fixture has no authenticated genesis policy for registering
+    // accounts. Seed the trigger owner in the initial world like the asset fixtures.
+    let authority_id = bench_account("authority");
+    let authority = Account::new(authority_id.clone()).build(&authority_id);
+    let domain = Domain::new(bench_domain_id()).build(&authority_id);
+    let world = World::with([domain], [authority], []);
+    let state = State::new_for_testing(world, kura, query_handle);
     fn dummy_accepted_transaction(network_id: NetworkId) -> AcceptedTransaction<'static> {
         use std::{borrow::Cow, time::Duration};
         let keypair = KeyPair::random();
@@ -1167,7 +1175,7 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
             .sign(keypair.private_key());
         AcceptedTransaction::new_unchecked(Cow::Owned(tx))
     }
-    // Create a header for a block to stage registrations
+    // Create a header for a block to stage trigger registrations
     let latest = state
         .view()
         .latest_block()
@@ -1180,17 +1188,8 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
         .header();
     let mut state_block = state.block(header);
     let mut stx = state_block.transaction();
-    // Authority
-    let domain_id = bench_domain_id();
-    let authority_id = bench_account("authority");
-    Register::domain(Domain::new(domain_id.clone()))
-        .execute(&authority_id, &mut stx)
-        .expect("register domain");
-    Register::account(Account::new(authority_id.clone()))
-        .execute(&authority_id, &mut stx)
-        .expect("register account");
     // Time triggers (PreCommit), minimal action body
-    for i in 0..n_time {
+    for i in 0..TIME_ROWS {
         let trig_id: TriggerId = format!("time_{}", i).parse().unwrap();
         let t = Trigger::new(
             trig_id,
@@ -1208,7 +1207,7 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
     }
     // By-call triggers (no-op)
     use iroha_data_model::events::execute_trigger::ExecuteTriggerEventFilter;
-    for i in 0..n_by_call {
+    for i in 0..(ROWS - TIME_ROWS) {
         let trig_id: TriggerId = format!("call_{}", i).parse().unwrap();
         let t = Trigger::new(
             trig_id.clone(),
@@ -1226,10 +1225,26 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
     }
     stx.apply();
     state_block.commit_world_overlay_for_testing().unwrap();
+    // Verify the advertised cardinality before either query is timed.
+    {
+        let view = state.view();
+        assert_eq!(
+            ValidQuery::execute(FindTriggers, CompoundPredicate::PASS, &view)
+                .expect("read registered triggers")
+                .count(),
+            ROWS
+        );
+        assert_eq!(
+            ValidQuery::execute(FindActiveTriggerIds, CompoundPredicate::PASS, &view)
+                .expect("read active triggers")
+                .count(),
+            ROWS
+        );
+    }
     state
 }
 fn bench_find_triggers_iter(c: &mut Criterion) {
-    let state = build_state_with_triggers(5_000, 5_000);
+    let state = build_state_with_triggers();
     c.bench_function("find_triggers_iter_10k", |b| {
         b.iter(|| {
             let v = state.view();
@@ -1241,7 +1256,7 @@ fn bench_find_triggers_iter(c: &mut Criterion) {
     });
 }
 fn bench_find_active_trigger_ids_iter(c: &mut Criterion) {
-    let state = build_state_with_triggers(10_000, 0);
+    let state = build_state_with_triggers();
     c.bench_function("find_active_trigger_ids_iter_10k", |b| {
         b.iter(|| {
             let v = state.view();

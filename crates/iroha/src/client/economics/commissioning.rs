@@ -698,6 +698,10 @@ mod tests {
         order.title_until -= 1;
         assert!(!fits(&order));
         order.title_until += 1;
+        order.schedule[1].earliest = order.quote_until;
+        assert!(!fits(&order));
+        order.schedule[1].earliest += 1;
+        assert!(fits(&order));
         let other = order.schedule[1].id;
         let terms = order.schedule[0].settlement.as_mut().unwrap();
         terms.claim = other;

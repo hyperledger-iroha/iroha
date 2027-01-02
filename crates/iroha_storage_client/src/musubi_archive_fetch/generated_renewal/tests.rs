@@ -253,7 +253,7 @@ fn cancellation_rejects_late_success_and_preserves_classified_failure() {
         owner.poll();
         assert_eq!(
             producer.join().unwrap(),
-            response.and(Err::<(), _>(cancelled()))
+            response.and_then(|_| Err::<(), _>(cancelled()))
         );
     }
 }

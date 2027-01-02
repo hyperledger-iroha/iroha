@@ -348,10 +348,6 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "full": (
             "model-primitives",
             "dep:halo2curves",
-            "dep:fastpq_isi",
-            "dep:iroha_fhe",
-            "dep:zeroize",
-            "dep:iroha_crypto",
             "dep:tiny-keccak",
             "dep:thiserror",
             "dep:norito",

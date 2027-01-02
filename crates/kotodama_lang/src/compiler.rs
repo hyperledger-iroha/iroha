@@ -99,6 +99,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
+    sync::Arc,
 };
 const LITERAL_SHIFT_REG: u8 = 26;
 /// Default trace bound written into the header of a ZK-mode Kotodama V1 artifact.
@@ -202,27 +203,27 @@ struct CompilationArtifacts {
     contract_interface: EmbeddedContractInterfaceV1,
 }
 struct LoweredCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ir_program: ir::Program,
     executable_roots: BTreeSet<String>,
     source_name: Option<String>,
 }
 struct SsaCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ssa_program: crate::ssa::Program,
     executable_roots: BTreeSet<String>,
     source_name: Option<String>,
 }
 struct PreparedCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ssa_program: crate::ssa::Program,
     source_name: Option<String>,
 }
 struct CodegenCompilation {
-    typed: TypedProgram,
+    typed: Arc<TypedProgram>,
     state_descriptors: Vec<EmbeddedStateDescriptor>,
     ir_program: ir::Program,
     source_name: Option<String>,
@@ -3122,9 +3123,10 @@ impl Compiler {
     }
     fn lower_typed_program(
         &self,
-        typed: TypedProgram,
+        typed: impl Into<Arc<TypedProgram>>,
         source_name: Option<&str>,
     ) -> Result<LoweredCompilation, DiagnosticBundle> {
+        let typed = typed.into();
         let incompatible = match (self.opts.host_policy, self.opts.mode) {
             (crate::SyscallPolicy::AbiV1Oracle, _) => {
                 Some("the candidate oracle profile is unavailable for artifact publication")
@@ -8641,15 +8643,41 @@ impl Compiler {
             &state_descriptors,
             include_hints,
         )?;
-        // The descriptors now own the information needed from the typed HIR and IR.
-        // Release their bodies and lookup tables before encoding the artifact.
-        drop((
-            ir_prog,
-            typed.items,
-            typed.hir_nodes,
-            typed.states,
-            typed.triggers,
-        ));
+        // An ordinary build owns the last reference and can release the HIR
+        // before encoding. A retained benchmark phase may still share it. In
+        // that case copy only the interface and source map, never the bodies.
+        drop(ir_prog);
+        let (
+            seiyaku_name,
+            permissions,
+            events,
+            message_entries,
+            error_types,
+            enum_types,
+            error_messages,
+            source_files,
+        ) = match Arc::try_unwrap(typed) {
+            Ok(program) => (
+                program.unit.name,
+                program.permissions,
+                program.events,
+                program.message_entries,
+                program.error_types,
+                program.enum_types,
+                program.error_messages,
+                program.source_files,
+            ),
+            Err(program) => (
+                program.unit.name.clone(),
+                program.permissions.clone(),
+                program.events.clone(),
+                program.message_entries.clone(),
+                program.error_types.clone(),
+                program.enum_types.clone(),
+                program.error_messages.clone(),
+                program.source_files.clone(),
+            ),
+        };
         let feature_bits = if meta.mode & metadata::mode::ZK != 0 {
             CONTRACT_FEATURE_BIT_ZK
         } else {
@@ -8657,18 +8685,18 @@ impl Compiler {
         };
         let contract_interface = EmbeddedContractInterfaceV1 {
             callables,
-            seiyaku_name: typed.unit.name,
+            seiyaku_name,
             compiler_fingerprint: COMPILER_FINGERPRINT.to_owned(),
             abi_hash: profile.abi_hash(),
             features_bitmap: feature_bits,
             access_set_hints,
-            permissions: typed.permissions,
-            events: typed.events,
-            kotoba: build_message_entries(typed.message_entries),
+            permissions,
+            events,
+            kotoba: build_message_entries(message_entries),
             entrypoints: entrypoint_descriptors,
-            error_types: typed.error_types,
-            enum_types: typed.enum_types,
-            error_messages: typed.error_messages,
+            error_types,
+            enum_types,
+            error_messages,
             states: state_descriptors,
         };
         // Production contracts use `[header | CNTR | LTLB? | code]`; local
@@ -8748,7 +8776,7 @@ impl Compiler {
             statement_seeds,
             code_len,
             source_name.as_deref(),
-            &typed.source_files,
+            &source_files,
             hint_diagnostics,
         );
         Ok(CompilationArtifacts {
@@ -8784,11 +8812,12 @@ impl Compiler {
         source_name: &str,
     ) -> Result<crate::session::CompileOutput, DiagnosticBundle> {
         let mut lowered = self.lower_typed_program(program, Some(source_name))?;
-        lowered.typed.items.retain(|item| {
+        let typed = Arc::make_mut(&mut lowered.typed);
+        typed.items.retain(|item| {
             let TypedItem::Function(function) = item;
             function.modifiers.kind == FunctionKind::Private
         });
-        lowered.typed.triggers.clear();
+        typed.triggers.clear();
         lowered.executable_roots = executable_ir_roots(&lowered.typed, true);
         self.compile_lowered_program(lowered, Some(source_name))
     }

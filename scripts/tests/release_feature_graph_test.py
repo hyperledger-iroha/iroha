@@ -1234,6 +1234,7 @@ def test_feature_graph_queries_all_targets(monkeypatch, tmp_path: Path) -> None:
     for name, value in hostile.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("CARGO_TARGET_DIR", "/tmp/reviewed-target-dir")
+    monkeypatch.setenv("CARGO_TERM_COLOR", "always")
 
     def fake_run(command, **kwargs):
         commands.append(command)
@@ -1258,6 +1259,8 @@ def test_feature_graph_queries_all_targets(monkeypatch, tmp_path: Path) -> None:
             "cargo",
             "tree",
             "--locked",
+            "--color",
+            "never",
             "--target",
             "all",
             "--package",

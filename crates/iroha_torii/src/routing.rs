@@ -48762,47 +48762,56 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
 ) -> Result<Response> {
     let endpoint = endpoint.clone();
     run_history_rollup(move || {
-    if params.market_id.trim().is_empty() {
-        return Err(Error::AppQueryValidation {
-            code: "invalid_market_id",
-            message: "market_id must not be empty for /v1/contracts/rollups/uranai/markets/history"
-                .to_owned(),
-        });
-    }
-    let target = resolve_rollup_contract_target(&endpoint, state.as_ref(), params.contract_address.as_deref(), params.contract_alias.as_deref(), "uranai::markets.universal")?;
-    params.contract_address = Some(target.contract_address.to_string());
-    let cap = app_query_page_cap(&state);
-    let pagination = enforce_app_pagination(
-        params.limit,
-        params.offset,
-        cap,
-        ENDPOINT_CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY,
-    )?;
-    let count_mode = app_count_mode(
-        params.count_mode.as_deref(),
-        ENDPOINT_CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY,
-    );
-    let index = contract_event_index_snapshot(&state)?;
-    let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
-    let visibility_reads = &visibility_owner;
-    let response = collection_sources::with_history_start(&state, infallible_pretty_json_response(
-        &uranai_market_history_rollup_to_json_value(
-            index.as_ref(),
-            &params,
-            pagination,
-            count_mode,
-            |projection| {
-                contract_event_projection_is_visible(
-                    visibility_reads,
-                    &visibility,
-                    projection,
-                )
-            },
-        ),
-        "{}",
-    ));
-    visibility_owner.finish()?;
-    Ok(response)
+        if params.market_id.trim().is_empty() {
+            return Err(Error::AppQueryValidation {
+                code: "invalid_market_id",
+                message:
+                    "market_id must not be empty for /v1/contracts/rollups/uranai/markets/history"
+                        .to_owned(),
+            });
+        }
+        let target = resolve_rollup_contract_target(
+            &endpoint,
+            state.as_ref(),
+            params.contract_address.as_deref(),
+            params.contract_alias.as_deref(),
+            "uranai::markets.universal",
+        )?;
+        params.contract_address = Some(target.contract_address.to_string());
+        let cap = app_query_page_cap(&state);
+        let pagination = enforce_app_pagination(
+            params.limit,
+            params.offset,
+            cap,
+            ENDPOINT_CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY,
+        )?;
+        let count_mode = app_count_mode(
+            params.count_mode.as_deref(),
+            ENDPOINT_CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY,
+        );
+        let index = contract_event_index_snapshot(&state)?;
+        let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
+        let response = collection_sources::with_history_start(
+            &state,
+            infallible_pretty_json_response(
+                &uranai_market_history_rollup_to_json_value(
+                    index.as_ref(),
+                    &params,
+                    pagination,
+                    count_mode,
+                    |projection| {
+                        contract_event_projection_is_visible(
+                            &visibility_owner,
+                            &visibility,
+                            projection,
+                        )
+                    },
+                ),
+                "{}",
+            ),
+        );
+        visibility_owner.finish()?;
+        Ok(response)
     })
     .await
 }
@@ -48813,41 +48822,37 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
     _telemetry: MaybeTelemetry,
 ) -> Result<Response> {
     run_history_rollup(move || {
-    let cap = app_query_page_cap(&state);
-    let pagination = enforce_app_pagination(
-        params.limit,
-        params.offset,
-        cap,
-        ENDPOINT_CONTRACTS_ROLLUPS_TRADER_ACTIVITY,
-    )?;
-    let count_mode = app_count_mode(
-        params.count_mode.as_deref(),
-        ENDPOINT_CONTRACTS_ROLLUPS_TRADER_ACTIVITY,
-    );
-    let index = contract_event_index_snapshot(&state)?;
-    let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
-    let visibility_reads = &visibility_owner;
-    let response = {
-    let (items, total) = collect_trader_activity_page(
-        index.as_ref(),
-        &params,
-        pagination,
-        |projection| {
-            contract_event_projection_is_visible(visibility_reads, &visibility, projection)
-        },
-    );
-    let page = page_result_from_counted_items(items, total, params.offset, count_mode);
-    let mut top = Map::new();
-    top.insert("ok".into(), Value::Bool(true));
-    top.insert(
-        "items".into(),
-        Value::Array(contract_event_projections_to_json(&page.items)),
-    );
-    insert_page_metadata(&mut top, &page, count_mode);
-    collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}"))
-    };
-    visibility_owner.finish()?;
-    Ok(response)
+        let cap = app_query_page_cap(&state);
+        let pagination = enforce_app_pagination(
+            params.limit,
+            params.offset,
+            cap,
+            ENDPOINT_CONTRACTS_ROLLUPS_TRADER_ACTIVITY,
+        )?;
+        let count_mode = app_count_mode(
+            params.count_mode.as_deref(),
+            ENDPOINT_CONTRACTS_ROLLUPS_TRADER_ACTIVITY,
+        );
+        let index = contract_event_index_snapshot(&state)?;
+        let visibility_owner = HistoryVisibilityReads::for_index(&state, &index)?;
+        let (items, total) =
+            collect_trader_activity_page(index.as_ref(), &params, pagination, |projection| {
+                contract_event_projection_is_visible(&visibility_owner, &visibility, projection)
+            });
+        let page = page_result_from_counted_items(items, total, params.offset, count_mode);
+        let mut top = Map::new();
+        top.insert("ok".into(), Value::Bool(true));
+        top.insert(
+            "items".into(),
+            Value::Array(contract_event_projections_to_json(&page.items)),
+        );
+        insert_page_metadata(&mut top, &page, count_mode);
+        let response = collection_sources::with_history_start(
+            &state,
+            infallible_pretty_json_response(&Value::Object(top), "{}"),
+        );
+        visibility_owner.finish()?;
+        Ok(response)
     })
     .await
 }

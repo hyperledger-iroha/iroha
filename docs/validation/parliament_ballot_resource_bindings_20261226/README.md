@@ -11,6 +11,11 @@ closure with the shared derive syntax crate, and the current 211-package
 closure. The last change includes the resolved JSON and URL dependencies
 and a Windows dependency edge bringing in the 0.52 target family. Package
 membership alone cannot establish which providers reached a binary.
+Excluding the standalone XMSS experiment leaves the 211-package closure
+unchanged. SCCP token registration adds an instruction ID and gas check
+outside the ballot path. The platform guard on the secret file helper leaves
+the worker's field layout and registration encoding unchanged.
+
 The workspace now uses a local Apple Blocks dependency for Metal.
 That patch and the lockfile edits to the CLI, Core and adoption importer leave the
 211-package proof dependency closure unchanged.
@@ -202,6 +207,15 @@ registration rates and proof debit stay independent of those shared prices.
 The staking meter adds charges for individual staking instruction types.
 It returns no price for credential registration, which still reaches the
 same proof charge and payload calculation.
+
+The staking capacity constant and the charges for Orchard and Ironwood
+submissions leave the registration meter unchanged. The signerless ballot
+entrypoint now accepts either the Parliament or application poll family.
+Signed credential registration keeps its own admission rules. The new
+compact Parliament bootstrap instruction has a separate wire ID. The
+bootstrap authorization and BLS helper exports leave the ballot fields
+unchanged. The reconstructed accounting report differs only in eleven
+source digests.
 
 The game meter branches on concrete game instructions. It returns no
 charge for a Parliament credential, which still reaches the registration

@@ -824,7 +824,7 @@ state_test! { sync musubi_v1_world_defaults_and_domain_generation_are_determinis
     block.commit();
     assert_eq!(world.view().musubi_domain_ownership_generation(&domain), 2);
 }
-state_test! { sync musubi_resolver_checkpoints_are_sparse_block_final_and_reorg_safe
+state_test! { large_stack musubi_resolver_checkpoints_are_sparse_block_final_and_reorg_safe
     let state = blank_test_state();
     let genesis = crate::block::reserve_block_for_tests().initialize(empty_signed_block_after(None, 1));
     store_block_for_state_commit(&state.kura, &genesis);

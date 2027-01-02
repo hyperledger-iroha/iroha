@@ -149,7 +149,7 @@ jobs:
           for test_file in test/packageSurface.test.js \
             test/canonicalRequest.browser.package.test.js test/classedRace.browser.package.test.js \
             test/gameProofWorker.browser.package.test.js test/ivmArtifact.package.test.js \
-            test/privacyX509.package.test.js test/transactionCodec.package.test.js test/packageTypes.test.js
+            test/transactionCodec.package.test.js test/packageTypes.test.js
           do
             node --test "$test_file"
           done
@@ -178,9 +178,10 @@ jobs:
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
           export IROHA_JS_NATIVE_BUILD_PROFILE=release
           export IROHA_JS_CARGO_LOCKFILE_PATH="$GITHUB_WORKSPACE/Cargo.lock"
-          export IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
-          export RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
-          export RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
+          IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
+          RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
+          RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
+          export IROHA_JS_CARGO_PATH RUSTC RUSTDOC
           npm run build:native --prefix javascript/iroha_js
           npm run test:pack-install --prefix javascript/iroha_js -- --native-kotodama
 
@@ -309,11 +310,8 @@ jobs:
           cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/frozen-query-build.jsonl"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-query-artifact \
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --measure-query-artifact \
             "$RUNNER_TEMP/frozen-query-build.jsonl" "$RUNNER_TEMP/frozen-query-artifact.json"
-          cargo bench --locked --jobs 1 --message-format=json-render-diagnostics -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline base > "$RUNNER_TEMP/frozen-query-measurement.log"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-query \
-            "$RUNNER_TEMP/frozen-query-measurement.log" "$RUNNER_TEMP/frozen-query-artifact.json"
 
       # Criterion writes a `new` sample even while saving the named `base`.
       # Delete those current slots so a benchmark omitted by the candidate

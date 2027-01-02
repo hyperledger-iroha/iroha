@@ -73,6 +73,20 @@ fn pin_registration(
         .expect("original registration boundary")
 }
 
+// Opening::compare requires a stopped State. Retain each commissioned seat's
+// actual execution and wait for its workers to release it before taking a cut.
+fn stop_for_review(validators: Vec<Validator>) -> Vec<Arc<State>> {
+    let states = validators
+        .iter()
+        .map(|validator| Arc::clone(&validator.state))
+        .collect::<Vec<_>>();
+    shutdown(validators);
+    for state in &states {
+        await_sole_owner(state, "the commissioned genesis State");
+    }
+    states
+}
+
 fn payment(chain: &NodeTestChain, validators: &[Validator], amount: u32) {
     let asset = defaults::nexus::fees::genesis_policy().fee_asset_id;
     let hash = submit_instruction(
@@ -149,7 +163,6 @@ fn four_validators_preserve_state_across_new_genesis() {
     );
     let tip = validators[0].state.view().native_execution_tip().unwrap();
     assert_eq!(tip.height(), 3);
-    let root = world_root(&validators[0].state).unwrap();
     for node in &validators {
         let view = node.state.view();
         assert_eq!(view.native_execution_tip(), Some(tip));
@@ -165,7 +178,7 @@ fn four_validators_preserve_state_across_new_genesis() {
         drop(view);
         assert_eq!(balance(&node.state), Quantity::from(1_000_731_u32));
     }
-    shutdown(validators);
+    let root = world_root(&stop_for_review(validators)[0]).unwrap();
     assert_same_certified_blocks(&disks, 3);
     let frames = disks
         .iter()
@@ -277,27 +290,27 @@ fn four_validators_preserve_state_across_new_genesis() {
     let commissioned = stored_disks(&next);
     let states = commissioned.iter().map(|disk| empty(&next, disk)).collect();
     let validators = start_all_with_states(&next, &commissioned, true, states);
-    for (index, validator) in validators.iter().enumerate() {
+    for (index, state) in stop_for_review(validators).into_iter().enumerate() {
         assert_eq!(
-            validator.state.verify_world_state_accumulator().unwrap(),
+            state.verify_world_state_accumulator().unwrap(),
             roots[index]
         );
         assert_eq!(
-            openings[index]
-                .compare(&validator.state, owner)
-                .unwrap()
-                .digest(),
+            openings[index].compare(&state, owner).unwrap().digest(),
             reviews[index].digest()
         );
     }
+    // Commissioning installed the safety records. Resume those same seats
+    // without asserting key freshness a second time.
+    let commissioned = commissioned.into_iter().map(reopen).collect::<Vec<_>>();
+    let states = commissioned.iter().map(|disk| empty(&next, disk)).collect();
+    let validators = start_all_with_states(&next, &commissioned, false, states);
     payment(&next, &validators, 19);
     let successor = validators[0].state.view().native_execution_tip().unwrap();
-    let successor_root = validators[0]
-        .state
+    assert_eq!(successor.height(), 2);
+    let successor_root = stop_for_review(validators)[0]
         .verify_world_state_accumulator()
         .unwrap();
-    assert_eq!(successor.height(), 2);
-    shutdown(validators);
     assert_same_certified_blocks(&commissioned, 2);
 
     // Keep each seat's own body store and safety records. The restarted
@@ -318,12 +331,10 @@ fn four_validators_preserve_state_across_new_genesis() {
     }
     payment(&next, &validators, 7);
     let final_tip = validators[0].state.view().native_execution_tip().unwrap();
-    let final_root = validators[0]
-        .state
+    assert_eq!(final_tip.height(), 3);
+    let final_root = stop_for_review(validators)[0]
         .verify_world_state_accumulator()
         .unwrap();
-    assert_eq!(final_tip.height(), 3);
-    shutdown(validators);
     assert_same_certified_blocks(&resumed, 3);
     for (index, disk) in resumed.into_iter().enumerate() {
         let bytes = persisted_frames(&disk.kura, 3);
@@ -411,14 +422,14 @@ fn four_npos_validators_preserve_deployment_and_funded_lock() {
     let deployed = program.deploy(&old, &validators);
     deployed.invoke(&old, &validators, false);
     let tip = validators[0].state.view().native_execution_tip().unwrap();
-    let root = world_root(&validators[0].state).unwrap();
     assert_eq!(tip.height(), 3);
-    for validator in &validators {
-        assert_eq!(validator.state.view().native_execution_tip(), Some(tip));
-        assert_eq!(world_root(&validator.state).unwrap(), root);
-        obligation::check(&validator.state, false);
+    let states = stop_for_review(validators);
+    let root = world_root(&states[0]).unwrap();
+    for state in states {
+        assert_eq!(state.view().native_execution_tip(), Some(tip));
+        assert_eq!(world_root(&state).unwrap(), root);
+        obligation::check(&state, false);
     }
-    shutdown(validators);
     assert_same_certified_blocks(&disks, 3);
     let frames = disks
         .iter()
@@ -531,19 +542,22 @@ fn four_npos_validators_preserve_deployment_and_funded_lock() {
     }
     let commissioned = stored_disks(&next);
     let validators = npos::start_all(&next, &commissioned, true, |i| world(&openings[i]));
-    for (i, node) in validators.iter().enumerate() {
-        assert_eq!(world_root(&node.state).unwrap(), roots[i]);
+    for (i, state) in stop_for_review(validators).into_iter().enumerate() {
+        assert_eq!(world_root(&state).unwrap(), roots[i]);
         openings[i]
-            .compare(&node.state, owner)
+            .compare(&state, owner)
             .unwrap()
             .verify(&signatures)
             .unwrap();
     }
+    drop(openings);
+    let commissioned = commissioned.into_iter().map(reopen).collect::<Vec<_>>();
+    let openings = recover();
+    let validators = npos::start_all(&next, &commissioned, false, |i| world(&openings[i]));
     payment(&next, &validators, 19);
     let successor = validators[0].state.view().native_execution_tip().unwrap();
-    let successor_root = world_root(&validators[0].state).unwrap();
     assert_eq!(successor.height(), 2);
-    shutdown(validators);
+    let successor_root = world_root(&stop_for_review(validators)[0]).unwrap();
     assert_same_certified_blocks(&commissioned, 2);
     drop(openings);
 
@@ -559,12 +573,11 @@ fn four_npos_validators_preserve_deployment_and_funded_lock() {
     deployed.invoke(&next, &validators, true);
     let call = validators[0].state.view().native_execution_tip().unwrap();
     let call_root = world_root(&validators[0].state).unwrap();
+    assert_eq!(call.height(), 3);
     obligation::settle(&next, &validators);
     let final_tip = validators[0].state.view().native_execution_tip().unwrap();
-    let final_root = world_root(&validators[0].state).unwrap();
-    assert_eq!(call.height(), 3);
     assert_eq!(final_tip.height(), 4);
-    shutdown(validators);
+    let final_root = world_root(&stop_for_review(validators)[0]).unwrap();
     assert_same_certified_blocks(&resumed, 4);
     drop(openings);
     let openings = recover();

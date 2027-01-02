@@ -244,6 +244,23 @@ mod adopted_history_http {
         let response = send(&fixture, "/v1/contracts/rollups/trader/activity", None).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(history_start(&response), start);
+        let page = json(response).await;
+        assert_eq!(page["ok"].as_bool(), Some(true));
+        assert!(page["items"].as_array().is_some());
+        fixture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn market_history_rejects_a_blank_market_before_contract_lookup() {
+        let (_chain, fixture) = ordinary();
+        let (status, code, _) = refused(
+            &fixture,
+            "/v1/contracts/rollups/uranai/markets/history?market_id=%20",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "invalid_market_id");
         fixture.shutdown().await;
     }
 

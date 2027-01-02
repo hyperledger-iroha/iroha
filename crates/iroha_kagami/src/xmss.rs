@@ -1,5 +1,6 @@
 //! Local-only key creation before the final genesis signature.
 use std::{
+    collections::BTreeMap,
     io::{BufWriter, Write},
     path::PathBuf,
 };
@@ -42,7 +43,7 @@ impl<T: Write> RunArgs<T> for Command {
         let public =
             ValidatorV1::enroll_with_threads(&issuer_dir, &key, tree_depth, threads as usize)?;
         // Ordered fields match the strict canonical JSON accepted by genesis sign.
-        let row = std::collections::BTreeMap::from([
+        let row = BTreeMap::from([
             ("validator", validator_public_key),
             ("xmss_key_hex", hex::encode(public)),
         ]);
@@ -54,7 +55,7 @@ impl<T: Write> RunArgs<T> for Command {
 
 #[cfg(test)]
 mod tests {
-    use super::Command;
+    use super::*;
     use clap::Parser;
 
     #[derive(Parser)]
@@ -90,5 +91,36 @@ mod tests {
         assert_eq!(parse(&["--threads", "64"]).unwrap(), 64);
         assert!(parse(&["--threads", "0"]).is_err());
         assert!(parse(&["--threads", "65"]).is_err());
+    }
+
+    #[test]
+    fn enrollment_prints_one_canonical_public_genesis_row() {
+        let root = tempfile::tempdir().unwrap();
+        let issuer_dir = root.path().canonicalize().unwrap().join("issuer");
+        let pair =
+            iroha_crypto::KeyPair::try_from_seed(vec![77; 32], iroha_crypto::Algorithm::MlDsa)
+                .unwrap();
+        let key = pair.public_key();
+        let validator = key.try_to_multihash_string().unwrap();
+        let mut writer = BufWriter::new(Vec::new());
+        Command::Enroll {
+            issuer_dir: issuer_dir.clone(),
+            validator_public_key: validator.clone(),
+            tree_depth: 4,
+            threads: 2,
+        }
+        .run(&mut writer)
+        .unwrap();
+
+        let issuer = ValidatorV1::open(&issuer_dir, key).unwrap();
+        let expected = BTreeMap::from([
+            (String::from("validator"), validator),
+            (
+                String::from("xmss_key_hex"),
+                hex::encode(issuer.credential()),
+            ),
+        ]);
+        let line = norito::json::to_json(&expected).unwrap();
+        assert_eq!(writer.get_ref(), format!("{line}\n").as_bytes());
     }
 }

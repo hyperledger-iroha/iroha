@@ -312,11 +312,11 @@ fn signing_generation<'a>(
 /// # Errors
 /// Unavailable when a record is malformed, ranges overlap or none covers `height`; else the
 /// error of `check`.
-pub(crate) fn governing_generation<'a>(
-    world: &'a (impl WorldReadOnly + ?Sized),
+pub(crate) fn governing_generation(
+    world: &(impl WorldReadOnly + ?Sized),
     height: u64,
     mut check: impl FnMut() -> Result<()>,
-) -> Result<&'a RetainedSccpGeneration> {
+) -> Result<&RetainedSccpGeneration> {
     let mut selected = None;
     for (number, record) in store::committee_generations::iter(world) {
         check()?;

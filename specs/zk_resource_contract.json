@@ -10113,6 +10113,148 @@
       ]
     },
     {
+      "id": "proof.application_poll_max_seats",
+      "group": "proof",
+      "what": "Maximum enrolled commitments in an application poll. The roster also bounds the number of accepted ballots.",
+      "unit": "count",
+      "value": 100,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_core/src/governance/application_poll.rs",
+        "symbol": "LIMIT",
+        "kind": "const",
+        "expr": "100"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "contains": "if self.seats.len() >= LIMIT"
+        },
+        {
+          "stage": "storage",
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "contains": "seats.len() > LIMIT"
+        },
+        {
+          "stage": "storage",
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "contains": "entries.len() > seats.len()"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_parliament_ballot/src/application.rs",
+          "contains": "!(3..=100).contains(&roster.len())"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "contains": "if poll.entries.len() >= poll.seats.len() {"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "name": "poll_storage_and_enrollment_limits_are_enforced"
+        }
+      ]
+    },
+    {
+      "id": "proof.application_poll_max_stored_bytes",
+      "group": "proof",
+      "what": "Maximum canonical Norito record size before decoding the stored poll roster, ballot entries and counts. The committed block carries each ballot envelope separately.",
+      "unit": "bytes",
+      "value": 131072,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_core/src/governance/application_poll.rs",
+        "symbol": "MAX_STORED_POLL_BYTES",
+        "kind": "const",
+        "expr": "128 * 1024"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "storage",
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "contains": "if bytes.len() > MAX_STORED_POLL_BYTES {"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "contains": "let poll = Poll::decode(session, bytes)?;"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "contains": "Poll::decode(session, bytes).map_err(|()| reject(\"invalid application poll state\"))?"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "name": "poll_storage_and_enrollment_limits_are_enforced"
+        }
+      ]
+    },
+    {
+      "id": "proof.application_poll_context_bytes",
+      "group": "proof",
+      "what": "Fixed verifier-input charge added to each application ballot envelope against the shared block budget. It reserves one 128-byte commitment per possible seat plus the 64-byte scope, regardless of actual enrollment.",
+      "unit": "bytes",
+      "value": 12864,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_core/src/governance/application_poll.rs",
+        "symbol": "CONTEXT_BYTES",
+        "kind": "const",
+        "expr": "128 * LIMIT as u64 + 64"
+      },
+      "refs": {
+        "LIMIT": "proof.application_poll_max_seats"
+      },
+      "enforcement": [
+        {
+          "stage": "proposer",
+          "path": "crates/iroha_core/src/queue/anonymous_ballots.rs",
+          "contains": "u64::try_from(envelope.as_bytes().len()) .unwrap_or(u64::MAX) .saturating_add(application_poll::CONTEXT_BYTES)"
+        },
+        {
+          "stage": "proposer",
+          "path": "crates/iroha_core/src/queue/anonymous_ballots.rs",
+          "contains": "budget .charge_application(bytes, BallotAdmission::of(world) == BallotAdmission::Mixed) .is_ok()"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs",
+          "contains": "u64::try_from(envelope.as_bytes().len()) .unwrap_or(u64::MAX) .saturating_add(crate::governance::application_poll::CONTEXT_BYTES)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs",
+          "contains": "budget.charge_application(bytes, has_parliament())?;"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs",
+          "name": "application_poll_context_bytes_bound_block_admission"
+        },
+        {
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs",
+          "name": "mixed_block_reserves_parliament_even_when_polls_arrive_first"
+        },
+        {
+          "path": "crates/iroha_core/src/governance/application_poll.rs",
+          "name": "browser_ballot_is_accepted_once_and_publicly_replayable"
+        }
+      ]
+    },
+    {
       "id": "proof.config_preverify_budget_bytes",
       "group": "proof",
       "what": "Byte budget of pre-verification work (0 = unlimited); a proof above it is refused with PreverifyBudgetExceeded.",
@@ -15069,7 +15211,7 @@
       "group": "proof",
       "status": "not_implemented",
       "what": "The wire, verifier-work and output bounds of the Parliament anonymous ballot on the node path: the envelope (262,144 bytes) and entrypoint wire (263,168 bytes) of one anonymous input; the verifier input of one verification call (425,984 bytes); the committed per-block ballot verification reservations and verifier-input bytes of parliament_ballot_v1 (default 2 and 851,968, at most 8 and 3,407,872); the registration-proof reservations and verifier-input bytes per block (1 and 425,984); and the governance block-start output partition (1 MiB and 256 rows per block, rows of at most 256 KiB, 1 KiB and 16 KiB).",
-      "today": "The data model defines and validates these values, and TransactionEntrypoint carries the bounded canonical anonymous-ballot envelope with its permitted outcomes. Core executes the ballot on a root whose committed selection installs the anonymous Parliament family: the queue's ballot partition and block execution verify each ballot with the typed iroha_parliament_ballot crate against the board World keeps for its scope, and block validation and the proposer's offer charge every ballot input one verification reservation and its verifier-input bytes (the canonical envelope and the canonical authenticated context) against the parliament_ballot_v1 value the block's parent commits (BallotBlockBudgetV1, check_block_ballot_budget). The queue partition's node-local bounds and Torii's ballot ingress bounds are iroha_config sections of their own; they are back-pressure and no part of this budget. Core range-checks the committed value where it reads it (committed_ballot_parameters). Open against the requirements below: no value is yet a listed bound with its node site and a test at the bound and one over, and the validation of the committed budgets when genesis or SetParameter installs parliament_ballot_v1, their relation to block.max_transactions and to the block wire and execution-output bounds they reserve from and the registration-proof reservations per block are not recorded here. Core refuses an anonymous-ballot entrypoint frame above the 263,168-byte wire bound when it accepts the entrypoint (check_anonymous_ballot_entrypoint_wire_len_v1, AcceptedTransaction::anonymous_ballot_wire_within_cap). ExecutionOutputV1 carries governance block-start rows in their own partition (1,048,576 complete row bytes in 256 rows), which Core reserves before the block-start pass mutates and against which every block result is validated; the rows count towards no execution-row limit. The compared schema constants remain excluded with pinned values (completeness.excluded, the anonymous-ballot record).",
+      "today": "The data model defines and validates these values, and TransactionEntrypoint carries the bounded canonical anonymous-ballot envelope with its permitted outcomes. The queue's ballot partition and block execution verify each ballot with the typed iroha_parliament_ballot crate against the board or application poll in committed State. On mixed roots Core limits application ballots to half the guaranteed worst-case slots, rounded down. Block validation and the proposer's offer charge each ballot one verification reservation and its verifier-input bytes (the canonical envelope plus the canonical authenticated context for Parliament or the fixed proof.application_poll_context_bytes charge for application polls) against the parliament_ballot_v1 value the block's parent commits (BallotBlockBudgetV1, check_block_ballot_budget). The queue partition's node-local bounds and Torii's ballot ingress bounds are iroha_config sections of their own; they are back-pressure and no part of this budget. Core range-checks the committed value where it reads it (committed_ballot_parameters). Open against the requirements below: no value is yet a listed bound with its node site and a test at the bound and one over, and the validation of the committed budgets when genesis or SetParameter installs parliament_ballot_v1, their relation to block.max_transactions and to the block wire and execution-output bounds they reserve from and the registration-proof reservations per block are not recorded here. Core refuses an anonymous-ballot entrypoint frame above the 263,168-byte wire bound when it accepts the entrypoint (check_anonymous_ballot_entrypoint_wire_len_v1, AcceptedTransaction::anonymous_ballot_wire_within_cap). ExecutionOutputV1 carries governance block-start rows in their own partition (1,048,576 complete row bytes in 256 rows), which Core reserves before the block-start pass mutates and against which every block result is validated; the rows count towards no execution-row limit. The compared schema constants remain excluded with pinned values (completeness.excluded, the anonymous-ballot record).",
       "requires": [
         "Each value is a listed bound with the node site where admission, block validation or the governance block-start pass compares it, and a test at the bound and one over.",
         "The committed per-block budgets are validated when genesis or SetParameter installs parliament_ballot_v1 and are related to block.max_transactions and to the block wire and execution-output bounds they reserve from.",
@@ -18511,7 +18653,7 @@
       },
       {
         "path": "crates/iroha_config/src/parameters/defaults.rs",
-        "reason": "The offline safety record inspector in crates/iroha_core/src/sumeragi/records.rs checks file lengths against iroha_sumeragi::safety::MAX_RECORD_BYTES. The import scan also finds the identically named configuration constant for the largest canonical ILS1 issuer record. The configuration parser uses it to size the issuer’s local store. It sets no limit on safety records, transactions or blocks.",
+        "reason": "The offline safety record inspector in crates/iroha_core/src/sumeragi/records.rs checks file lengths against iroha_sumeragi::safety::MAX_RECORD_BYTES. The import scan also finds the identically named configuration constant for the largest canonical ILS1 issuer record. The configuration parser uses it to size the issuer\u2019s local store. It sets no limit on safety records, transactions or blocks.",
         "symbols": [
           "MAX_RECORD_BYTES"
         ],
@@ -30495,6 +30637,20 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap/compact.rs",
+        "reason": "The compact Taira Parliament bootstrap record travels inside the ordinary transaction and instruction limits. Its transport caps the packed frame at 1 MiB and each indexed table at 65,536 entries. Both unique and expanded lists have a budget of one reference per 32 bytes of the 8 MiB certificate limit. Admission still checks the expanded certificate under the original governance rules.",
+        "symbols": [
+          "PACKED_LIMIT",
+          "MAX_REFERENCES",
+          "TABLE_LIMIT"
+        ],
+        "exprs": {
+          "PACKED_LIMIT": "1024 * 1024",
+          "MAX_REFERENCES": "LIMIT / 32",
+          "TABLE_LIMIT": "u16::MAX as usize + 1"
+        }
+      },
+      {
         "path": "crates/iroha_core_zk/src/bin/kagemusha_wallet_artifacts/inspect_spartan_bundle.rs",
         "reason": "The offline Spartan bundle inspector and manifest tool read the public profile JSON through Original::open. The file reader accepts 4,096 bytes and rejects a larger extent before decoding the profile.",
         "symbols": [
@@ -31495,16 +31651,6 @@
         ],
         "exprs": {
           "MAX_OPERATION_BYTES": "32_768"
-        }
-      },
-      {
-        "path": "crates/iroha_core/src/governance/application_poll.rs",
-        "reason": "An application poll holds up to 100 seats. This caps enrollment and the stored roster. For a ballot in this scope, Core charges the envelope plus 12,864 context bytes (128 bytes per possible seat plus 64 bytes) against the committed per-block budget in proof.anonymous_ballot_verifier_budget.",
-        "symbols": [
-          "LIMIT"
-        ],
-        "exprs": {
-          "LIMIT": "100"
         }
       },
       {
@@ -37405,12 +37551,11 @@
           ]
         },
         {
-          "reason": "Core decodes at most 128 KiB for one stored application poll. Both scope lookup and the casting window require at least three enrolled seats. These rules constrain the poll record and participation. The ballot envelope and per-block verifier budget retain their separate limits.",
+          "reason": "Both scope lookup and the casting window require at least three enrolled seats. The roster ceiling is proof.application_poll_max_seats.",
           "files": [
             {
               "path": "crates/iroha_core/src/governance/application_poll.rs",
               "sites": {
-                "bytes.len() > 128 * 1024": 1,
                 "self.seats.len() >= 3": 1,
                 "poll.seats.len() >= 3": 1
               }

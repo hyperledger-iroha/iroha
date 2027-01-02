@@ -20,13 +20,13 @@ from pathlib import Path
 CATALOG = Path("crates/iroha_telemetry/src/metrics/catalog_v2.tsv")
 SOURCE = Path("crates/iroha_telemetry/src/metrics.rs")
 HEADER = "# iroha-telemetry-metric-catalog-v2"
-CATALOG_BYTES = 91_101
-CATALOG_SHA256 = "d12313da7218b8144cc40be814c622321179454450b0fd40936fd352399aa314"
-CATALOG_BLAKE3 = "f91723068552640495dc9926945dd7b8e5b7efeec7a25559e1f722ad6ffcbeea"
-ROWS = 666
-REGISTERED = 633
-LEDGER_BYTES = 198_074
-LEDGER_SHA256 = "b5ec692adae23c36293a7e1762b77dde09382d180f4c2b5949f1b5a82ee6a958"
+CATALOG_BYTES = 91_383
+CATALOG_SHA256 = "aa6e5e64007697b589f97788bbc7624f0f342d96b0f6ba493007dc0e07789eef"
+CATALOG_BLAKE3 = "fdf0aec2921e6148e14fce0547fbcffa5a0d15ceed85a699fac1d1d36d77be73"
+ROWS = 668
+REGISTERED = 635
+LEDGER_BYTES = 198_630
+LEDGER_SHA256 = "77e62797fe959875d301bc12985de229b6e652b6d32fe7617cfb44541567ccf6"
 DSL_MACROS_TOKENS_SHA256 = "b3ad59602eaeb1d685353d0403594fed447953e7d308b9f04a73142cbe628873"
 FACTORY_TOKENS_SHA256 = "41a07ee3fc3e40d3c0d18b7dd9200f5a11d75f1e3fe1bf074fe36b380be8c19f"
 SUFFIX_TOKENS_SHA256 = "f4f80f55c7d9abcfec0cfe322525122e1d21e580bb6277b78f8b105a562998a0"
@@ -41,7 +41,7 @@ METHOD_COUNTS = {
     "histogram_with_buckets": 19,
     "int_counter": 30,
     "int_counter_vec": 180,
-    "int_gauge": 13,
+    "int_gauge": 15,
     "int_gauge_vec": 24,
 }
 

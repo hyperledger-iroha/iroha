@@ -570,9 +570,15 @@ async fn exercise(network: &SerializedNetwork, action: Action) -> Result<()> {
     replay::verify_payments(network, payments, artifact.as_ref(), action).await
 }
 
-#[tokio::test]
-async fn paid_progress_and_escrow_settle_on_four_validators() -> Result<()> {
-    let context = stringify!(paid_progress_and_escrow_settle_on_four_validators);
+#[test]
+fn paid_progress_and_escrow_settle_on_four_validators() -> Result<()> {
+    super::run_escrow_test(
+        stringify!(paid_progress_and_escrow_settle_on_four_validators),
+        run_paid_progress_and_escrow,
+    )
+}
+
+async fn run_paid_progress_and_escrow(context: &str) -> Result<()> {
     Box::pin(run_paid_fixture(context, Action::Release)).await?;
     Box::pin(run_paid_fixture(
         &format!("{context}::refund"),

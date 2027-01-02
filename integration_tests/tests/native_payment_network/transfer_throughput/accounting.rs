@@ -285,7 +285,9 @@ mod tests {
                 .enumerate()
                 .skip(schedule.offer_tps)
                 .map(|(i, row)| match row {
-                    Outcome::Applied(time) => time.checked_sub(schedule.arrival(i)).unwrap(),
+                    Outcome::Applied(time) => time
+                        .checked_sub(schedule.arrival(i))
+                        .expect("fixture application must follow its scheduled arrival"),
                     Outcome::Missing | Outcome::Rejected => Duration::MAX,
                 })
                 .collect();

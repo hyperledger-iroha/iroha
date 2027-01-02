@@ -58,7 +58,8 @@ impl Scratch {
     // number of leaves staged together changes.
     fn leaves(&mut self, pp: &PublicParam, seed: &SecretKey, first: u32, out: &mut [Digest]) {
         let input = &mut self.input[..GROUP * SECRET_INPUT];
-        for (i, slot) in input.chunks_exact_mut(SECRET_INPUT).enumerate() {
+        let (slots, _) = input.as_chunks_mut::<SECRET_INPUT>();
+        for (i, slot) in slots.iter_mut().enumerate() {
             slot[..PUBLIC_PARAM_LEN].copy_from_slice(pp);
             slot[PUBLIC_PARAM_LEN..PREFIX_LEN].copy_from_slice(&adrs(
                 ADRS_WOTS_PRF,
@@ -71,12 +72,9 @@ impl Scratch {
         keccak256::shake256_many(input, SECRET_INPUT, &mut self.chains, V * N);
         wipe(input);
         for step in 0..CHAIN_LEN - 1 {
-            for (i, (slot, value)) in self
-                .input
-                .chunks_exact_mut(CHAIN_INPUT)
-                .zip(self.chains.chunks_exact(N))
-                .enumerate()
-            {
+            let (slots, _) = self.input.as_chunks_mut::<CHAIN_INPUT>();
+            let (values, _) = self.chains.as_chunks::<N>();
+            for (i, (slot, value)) in slots.iter_mut().zip(values).enumerate() {
                 slot[..PUBLIC_PARAM_LEN].copy_from_slice(pp);
                 slot[PUBLIC_PARAM_LEN..PREFIX_LEN].copy_from_slice(&chain_adrs(
                     first + (i / V) as u32,
@@ -86,27 +84,24 @@ impl Scratch {
                 slot[PREFIX_LEN..].copy_from_slice(value);
             }
             keccak256::hash_many(&self.input, CHAIN_INPUT, &mut self.digests);
-            for (chain, digest) in self
-                .chains
-                .chunks_exact_mut(N)
-                .zip(self.digests.chunks_exact(keccak256::OUT_LEN))
-            {
+            let (chains, _) = self.chains.as_chunks_mut::<N>();
+            let (digests, _) = self.digests.as_chunks::<{ keccak256::OUT_LEN }>();
+            for (chain, digest) in chains.iter_mut().zip(digests) {
                 chain.copy_from_slice(&digest[..N]);
             }
         }
         let input = &mut self.input[..GROUP * LEAF_INPUT];
-        for (i, (slot, ends)) in input
-            .chunks_exact_mut(LEAF_INPUT)
-            .zip(self.chains.chunks_exact(V * N))
-            .enumerate()
-        {
+        let (slots, _) = input.as_chunks_mut::<LEAF_INPUT>();
+        let (chains, _) = self.chains.as_chunks::<{ V * N }>();
+        for (i, (slot, ends)) in slots.iter_mut().zip(chains).enumerate() {
             slot[..PUBLIC_PARAM_LEN].copy_from_slice(pp);
             slot[PUBLIC_PARAM_LEN..PREFIX_LEN].copy_from_slice(&wots_pk_adrs(first + i as u32));
             slot[PREFIX_LEN..].copy_from_slice(ends);
         }
         let digests = &mut self.digests[..GROUP * keccak256::OUT_LEN];
         keccak256::hash_many(input, LEAF_INPUT, digests);
-        for (leaf, digest) in out.iter_mut().zip(digests.chunks_exact(keccak256::OUT_LEN)) {
+        let (digests, _) = digests.as_chunks::<{ keccak256::OUT_LEN }>();
+        for (leaf, digest) in out.iter_mut().zip(digests) {
             leaf.copy_from_slice(&digest[..N]);
         }
     }
@@ -136,7 +131,8 @@ fn fill(pp: &PublicParam, seed: &SecretKey, start: usize, targets: &mut [Digest]
     let mut leaves = vec![[0; N]; LEAVES];
     for (i, target) in targets.iter_mut().enumerate() {
         let first = ((start + i) * LEAVES) as u32;
-        for (j, group) in leaves.chunks_exact_mut(GROUP).enumerate() {
+        let (groups, _) = leaves.as_chunks_mut::<GROUP>();
+        for (j, group) in groups.iter_mut().enumerate() {
             work.leaves(pp, seed, first + (j * GROUP) as u32, group);
         }
         *target = reduce(&mut leaves, pp, first, 0);

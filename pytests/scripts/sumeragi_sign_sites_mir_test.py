@@ -35,7 +35,8 @@ def replace_in_item(mir, header, old, new):
 
 
 ANSWER_PROBE = "::answer_probe(_1: &mut Core, _2: &types::PublicKey, _3: u64)"
-SEND_PROPOSAL = "::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>)"
+SEND_PROPOSAL = ("::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>, "
+                 "_5: std::option::Option<Box<TimeoutCert>>)")
 BUILD_TIMEOUT = "::build_timeout(_1: &mut Core, _2: Me, _3: u64, _4: std::option::Option<Qc>)"
 RECORD_VOTE = "::record_vote(_1: &mut Core, _2: Me, _3: VoteKind, _4: (Hash32, Hash32))"
 RETRANSMIT_TICK = "::retransmit_tick(_1: &mut Core)"
@@ -105,9 +106,9 @@ def test_inventory(gate, reducer_mir):
      "votes::record_vote signs Prepare over vote_preimage"),
     # (3) build_timeout signs the bytes of another builder.
     (BUILD_TIMEOUT, "_8 = tmo_preimage(", "_8 = echo_preimage(", "signs Timeout over echo_preimage"),
-    # (3) send_proposal signs a buffer that is mutated after it is built.
-    (SEND_PROPOSAL, "    bb21: {\n        _49 = copy _35;", "    bb21: {\n        _999 = &mut _17;\n        _49 = copy _35;",
-     "mutably or raw borrowed"),
+    # (3) Mutably borrow the proposal preimage just before the immutable signing borrow.
+    (SEND_PROPOSAL, "_59 = &_20;", "_999 = &mut _20;\n        _59 = &_20;",
+     "propose::send_proposal: _20 mutably or raw borrowed"),
     # (3) answer_probe's preimage operand has two definitions.
     (ANSWER_PROBE, "_56 = &_42;", "_56 = &_42;\n        _56 = &_43;", "has 2 definitions"),
     # (4) A new trait-object signing call in an unlisted function.

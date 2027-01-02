@@ -236,6 +236,12 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         LocalDeferral: [AllocationDeferred],
         OutsideInvocation: [DecodeError, ExceededMaxCycles, PermissionDenied],
     ),
+    // The executor binds the receipt before the call. Only GET_PUBLIC_INPUT
+    // consumes it and can reject the caller or fail to encode the quantity.
+    producer!(
+        "crates/iroha_core/src/executor/signed_vault_deposit.rs",
+        SyscallTrap: [NoritoInvalid, PermissionDenied],
+    ),
     producer!(
         "crates/iroha_core/src/pipeline/overlay.rs",
         PrepareRejection: [MaxCyclesWithoutZk],

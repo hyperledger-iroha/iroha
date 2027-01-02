@@ -223,8 +223,10 @@ mod tests {
     fn sharing_the_original_signing_lease_preserves_refusal_and_last_reader_credit() {
         crate::sumeragi::threads::sumeragi_thread_builder("funded-signing-lease")
             .spawn(|| {
-                let payment = queued_payment();
+                // Pin before setup so retired fixture State generations cannot
+                // refund the measured pool while we account for the signing lease.
                 let _pin = crossbeam_epoch::pin();
+                let payment = queued_payment();
                 let queue = &payment.queue;
                 let state = payment.chain.state();
                 let view = state.view();

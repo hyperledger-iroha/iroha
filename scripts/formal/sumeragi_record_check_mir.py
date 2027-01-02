@@ -868,7 +868,8 @@ def decode_program(lib):
 
 CALLEES = {
     "SafetyRecord::decode": "read_record",
-    "SafetyRecord::check_consistency": ["record_round_certificates_verify", "decode"],
+    # pair_commit checks a borrowed record before pairing an already signed Commit.
+    "SafetyRecord::check_consistency": ["record_round_certificates_verify", "pair_commit", "decode"],
     "read_record": "restore",
     "recommit_candidate": "restore",
     "check_recommit": "restore",

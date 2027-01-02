@@ -110,6 +110,8 @@ def _validate_collection_query_policy(source: str, invocation: str) -> None:
         "application_api::ASSETS_DEFINITIONS_QUERY_POST",
         "application_api::NFTS_QUERY_POST",
         "application_api::RWAS_QUERY_POST",
+        "application_api::SUBSCRIPTIONS_PLANS_QUERY_POST",
+        "application_api::SUBSCRIPTIONS_QUERY_POST",
         "application_api::ACCOUNTS_BY_ACCOUNT_ID_TRANSACTIONS_QUERY_POST",
         "application_api::ACCOUNTS_BY_ACCOUNT_ID_ASSETS_QUERY_POST",
         "telemetry::ASSET_HOLDERS_QUERY",
@@ -193,6 +195,8 @@ class RouteCatalogAuthenticationSourceTest(unittest.TestCase):
         for original, replacement in (
             ("DATASPACE_READ,", "EMPTY_POLICY,"),
             ("application_api::NFTS_QUERY_POST,", ""),
+            ("application_api::SUBSCRIPTIONS_PLANS_QUERY_POST,", ""),
+            ("application_api::SUBSCRIPTIONS_QUERY_POST,", ""),
             ("..ACCOUNT_AUTHENTICATED", "..EMPTY_POLICY"),
             ("RouteEffect::ExpensiveCompute", "RouteEffect::ReadOnly"),
             ("AuthenticationPolicy::CanonicalSignedBody", "AuthenticationPolicy::ToriiDefault"),

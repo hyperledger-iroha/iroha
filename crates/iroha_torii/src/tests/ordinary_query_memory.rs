@@ -812,14 +812,14 @@ mod ordinary_query_memory_tests {
             .expect("worker entered");
         worker.abort();
         assert_eq!(pool.available_bytes(), 8);
-        release_tx.send(()).expect("release detached worker");
-        for _ in 0..100 {
-            if pool.available_bytes() == 16 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("detached blocking worker did not release its reservation");
+        release_tx.send(()).expect("release blocking worker");
+        // A running spawn_blocking task cannot be aborted. Await its exit
+        // instead of assuming a fixed number of yields schedules the worker.
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
+            .await
+            .expect("blocking worker exited after release")
+            .expect("running blocking worker finished normally");
+        assert_eq!(pool.available_bytes(), 16);
     }
     #[cfg(feature = "connect")]
     #[tokio::test]

@@ -1214,14 +1214,20 @@ mod tests {
         let other = key(2);
         let mut corrupt = native_record(I, &active, 5);
         *corrupt.last_mut().unwrap() ^= 1;
-        let check = |reason| {
+        let check = |instance: Hash32, key: &PublicKey, reason: &str| {
             let error = inspect_safety_records(&dir, &I, &active).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("invalid Sumeragi safety record"));
-            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid Sumeragi safety record {}/{}: {reason}",
+                    hex::encode(instance.0),
+                    FileRecordStore::record_name(key)
+                )
+            );
         };
         store.write(&I, &active, &corrupt).unwrap();
-        check("Checksum");
+        check(I, &active, "Checksum");
         store
             .write(
                 &I,
@@ -1229,24 +1235,24 @@ mod tests {
                 &vec![0; iroha_sumeragi::safety::MAX_RECORD_BYTES + 1],
             )
             .unwrap();
-        check("TooLarge");
+        check(I, &active, "TooLarge");
         store
             .write(&I, &active, &native_record(I, &other, 5))
             .unwrap();
-        check("WrongKey");
+        check(I, &active, "WrongKey");
         store
             .write(&I, &active, &native_record(I, &active, 5))
             .unwrap();
         store
             .write(&J, &other, &native_record(I, &other, 5))
             .unwrap();
-        check("WrongInstance");
+        check(J, &other, "WrongInstance");
         store
             .write(&J, &other, &native_record(J, &active, 5))
             .unwrap();
-        check("WrongKey");
+        check(J, &other, "WrongKey");
         store.write(&J, &other, &corrupt).unwrap();
-        check("Checksum");
+        check(J, &other, "Checksum");
     }
 
     #[cfg(unix)]

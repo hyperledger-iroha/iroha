@@ -239,6 +239,11 @@ fn a_transaction_of_version_1_is_passed_over() {
             .collect::<Vec<_>>(),
         places
     );
+    assert_eq!(found[0].transaction, None);
+    assert_eq!(found[1].end - found[0].end, old.len());
+    assert_eq!(found[2].transaction, None);
+    assert_eq!(found[2].end - found[1].end, new.len());
+    assert_eq!(found[3].end, block.len());
     for ((entry, index), known) in places.into_iter().zip([false, true, false, true]) {
         let transaction = transaction_at(&block, entry, index);
         assert_eq!(transaction.is_some(), known);

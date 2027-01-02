@@ -873,28 +873,33 @@ impl<T: Copy> OwnedAllocation<T> {
 }
 
 impl OwnedAllocation<u8> {
-    pub(crate) fn try_zeroed(len: usize) -> Result<Self, std::collections::TryReserveError> {
+    /// Request one exact zeroed allocation. The allocator can leave untouched
+    /// VM pages demand-zero instead of dirtying the whole image at creation.
+    pub(crate) fn try_zeroed(len: usize) -> Result<Self, crate::error::ExecutionDeferral> {
         Self::try_zeroed_with_budget(len, &current_budget())
     }
 
     fn try_zeroed_with_budget(
         len: usize,
         budget: &MemoryBudget,
-    ) -> Result<Self, std::collections::TryReserveError> {
-        let mut reservation = budget.reserve(len);
-        let mut values = Vec::new();
-        values.try_reserve_exact(len)?;
-        let vec_bytes = values.capacity();
-        reservation.set_known_bytes(vec_bytes);
-        values.resize(len, 0);
-        // Account for a possible second allocation before Box conversion.
-        reservation.set_known_bytes(
-            vec_bytes
-                .checked_add(len)
-                .expect("two addressable allocations fit host address space"),
-        );
-        let values = values.into_boxed_slice();
-        reservation.set_known_bytes(len);
+    ) -> Result<Self, crate::error::ExecutionDeferral> {
+        use crate::error::ExecutionDeferral::AllocationUnavailable;
+
+        let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| AllocationUnavailable)?;
+        let reservation = budget.reserve(layout.size());
+        let values = if len == 0 {
+            Box::default()
+        } else {
+            // SAFETY: the checked layout is nonempty and the reservation above
+            // covers the entire request. A null result refunds it on return.
+            let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
+            if pointer.is_null() {
+                return Err(AllocationUnavailable);
+            }
+            // SAFETY: the global allocator initialized all len bytes. The slice
+            // has exactly the requested layout and the Box is its sole owner.
+            unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, len)) }
+        };
         Ok(Self {
             values,
             reservation,
@@ -1328,17 +1333,21 @@ mod tests {
     }
 
     #[test]
-    fn zeroed_allocation_prepays_vec_box_overlap_and_refunds_on_error() {
+    fn zeroed_allocation_charges_one_exact_layout_and_refunds_on_error() {
         let budget = MemoryBudget::new(4_096);
-        let owner = OwnedAllocation::try_zeroed_with_budget(64, &budget).expect("small allocation");
-        assert_eq!(owner.reservation.bytes(), 64);
-        assert_eq!(budget.stats().active_bytes, 64);
-        assert!(budget.stats().peak_reserved_bytes >= 128);
-        drop(owner);
-        assert_eq!(budget.stats().active_bytes, 0);
-
+        for len in [0, 1, 64, 4095] {
+            let owner = OwnedAllocation::try_zeroed_with_budget(len, &budget).unwrap();
+            assert_eq!(owner.len(), len);
+            assert!(owner.iter().all(|byte| *byte == 0));
+            assert_eq!(owner.reservation.bytes(), len);
+            assert_eq!(budget.stats().active_bytes, len);
+            assert_eq!(budget.stats().peak_reserved_bytes, len);
+            drop(owner);
+            assert_eq!(budget.stats().active_bytes, 0);
+        }
         assert!(OwnedAllocation::try_zeroed_with_budget(isize::MAX as usize + 1, &budget).is_err());
         assert_eq!(budget.stats().active_bytes, 0);
+        assert_eq!(budget.stats().peak_reserved_bytes, 4095);
     }
 
     #[test]

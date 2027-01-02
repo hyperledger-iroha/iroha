@@ -238,41 +238,43 @@ mod tests {
 
     #[test]
     fn ordinary_source_joins_the_original_opening_tape_and_exact_transfer() {
-        certified_transfer(DataSpaceId::UNIVERSAL, Scenario::Source);
+        run_certified_transfer(DataSpaceId::UNIVERSAL, Scenario::Source);
     }
 
     #[test]
     fn axt_certified_source_authorizes_standalone_remote_spends_once() {
-        certified_transfer(DataSpaceId::UNIVERSAL, Scenario::Overlay);
+        run_certified_transfer(DataSpaceId::UNIVERSAL, Scenario::Overlay);
     }
 
-    fn governed_transfer(scenario: Scenario) {
+    // All scenarios construct the full certified transfer fixture. Its debug
+    // stack frame can exceed the libtest worker stack even on the universal path.
+    fn run_certified_transfer(home: DataSpaceId, scenario: Scenario) {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(move || certified_transfer(DataSpaceId::new(119), scenario))
-            .expect("spawn governed transfer fixture")
+            .spawn(move || certified_transfer(home, scenario))
+            .expect("spawn certified transfer fixture")
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
     }
 
     #[test]
     fn axt_governed_activation_authorizes_standalone_remote_spends_once() {
-        governed_transfer(Scenario::Overlay);
+        run_certified_transfer(DataSpaceId::new(119), Scenario::Overlay);
     }
 
     #[test]
     fn axt_governed_contract_rejects_unverified_claim() {
-        governed_transfer(Scenario::InvalidCall);
+        run_certified_transfer(DataSpaceId::new(119), Scenario::InvalidCall);
     }
 
     #[test]
     fn axt_governed_signed_contract_redeems_once_after_restart() {
-        governed_transfer(Scenario::SignedCall);
+        run_certified_transfer(DataSpaceId::new(119), Scenario::SignedCall);
     }
 
     #[test]
     fn axt_governed_signed_pair_redeems_atomically_once_after_restart() {
-        governed_transfer(Scenario::SignedPair);
+        run_certified_transfer(DataSpaceId::new(119), Scenario::SignedPair);
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]

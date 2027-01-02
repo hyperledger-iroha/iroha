@@ -1,6 +1,6 @@
 //! Tests covering Torii transaction history pagination and filters.
 use eyre::{Result, WrapErr, bail, ensure, eyre};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::future::try_join_all;
 use integration_tests::{sandbox, sync::run_on_dedicated_thread};
 use iroha::{
     blocking::Client,
@@ -82,8 +82,11 @@ fn client_has_rejected_and_accepted_txs_should_return_tx_history() -> Result<()>
         } else {
             &mint_not_existed_asset
         };
-        let transaction =
-            _rt.block_on(quoted_transaction(&client, vec![mint_asset.clone().into()]))?;
+        let transaction = _rt.block_on(quoted_transaction(
+            &client,
+            vec![mint_asset.clone().into()],
+            None,
+        ))?;
         let succeeded = i % 2 == 0;
         expected.push((
             transaction.hash_as_entrypoint(),
@@ -159,6 +162,7 @@ struct HistoryRow {
 async fn quoted_transaction(
     client: &Client,
     instructions: Vec<InstructionBox>,
+    creation_time_ms: Option<u64>,
 ) -> Result<SignedTransaction> {
     let account = client.account_client();
     let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
@@ -166,6 +170,9 @@ async fn quoted_transaction(
         FeePaymentIntent::authority(Vec::new(), None),
         Metadata::default(),
     ))?;
+    if let Some(created) = creation_time_ms {
+        payload.creation_time_ms = created;
+    }
     let quote = account
         .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
         .await?;
@@ -295,28 +302,6 @@ async fn submit_entrypoint_once_maybe_rejected(
         status,
         body: response_body,
     })
-}
-async fn submit_entrypoints_round_robin(
-    http: &reqwest::Client,
-    clients: &[Client],
-    entrypoints: Vec<TransactionEntrypoint>,
-    timeout: Duration,
-    parallelism: usize,
-) -> Result<Vec<HashOf<TransactionEntrypoint>>> {
-    ensure!(
-        !clients.is_empty(),
-        "entrypoint submission requires at least one peer client"
-    );
-    let parallelism = parallelism.max(1).min(clients.len());
-    stream::iter(entrypoints.into_iter().enumerate())
-        .map(|(index, entrypoint)| {
-            let http = http.clone();
-            let client = clients[index % clients.len()].clone();
-            async move { submit_entrypoint(&http, &client, entrypoint, timeout).await }
-        })
-        .buffer_unordered(parallelism)
-        .try_collect()
-        .await
 }
 async fn wait_for_entrypoint_applied(
     client: &Client,
@@ -508,22 +493,23 @@ async fn advance_to_height(network: &Network, target: u64) -> Result<()> {
             Ok(_) => {}
             Err(error) if is_retryable_queue_pressure(&error) => {
                 last_tick_error = Some(error.to_string());
+                sleep(Duration::from_secs(1)).await;
             }
             Err(error) => {
                 return Err(error);
             }
         }
-        sleep(Duration::from_secs(1)).await;
     }
 }
 async fn sealed_entrypoints_for_instructions(
     client: &Client,
     instructions: Vec<InstructionBox>,
     salt: [u8; 32],
+    creation_time_ms: Option<u64>,
     reveal_after_height: u64,
     reveal_deadline_height: u64,
 ) -> Result<(Hash, TransactionEntrypoint, TransactionEntrypoint)> {
-    let inner_tx = quoted_transaction(client, instructions).await?;
+    let inner_tx = quoted_transaction(client, instructions, creation_time_ms).await?;
     let commitment_hash = compute_sealed_transaction_commitment(
         client.client().network_id(),
         &inner_tx,
@@ -635,6 +621,7 @@ async fn sealed_commitment_reveal_gossips_and_explorer_lookup_uses_entrypoint_ha
             .into(),
         ],
         [0xC3; 32],
+        None,
         reveal_after_height,
         reveal_deadline_height,
     )
@@ -718,10 +705,27 @@ fn explorer_detail_requires_the_exact_canonical_entrypoint_hash() -> Result<()> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<()> {
+    const MARKERS: u8 = 4;
+    const DRIFT_MS: u64 = 20_000;
+    // All marker reveals and the mint enter through one validator. Reserve
+    // one ingress job per reveal so none waits for an earlier HTTP response.
     let Some(network) = sandbox::start_network_async_or_skip(
         NetworkBuilder::new()
             .with_min_peers(4)
-            .with_block_cadence(Duration::from_secs(10))
+            .with_config_layer(|layer| {
+                layer.write(
+                    [
+                        "torii",
+                        "transaction_ingress",
+                        "max_concurrent_compute_jobs",
+                    ],
+                    i64::from(MARKERS) + 1,
+                );
+            })
+            .with_block_cadence(Duration::from_secs(4))
+            .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
+                SumeragiParameter::MaxClockDriftMs(DRIFT_MS),
+            )))
             .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
                 SumeragiParameter::PayloadRetryIntervalMs(nonzero!(10_000_u64)),
             )))
@@ -764,15 +768,29 @@ async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<
     })
     .await?;
     let starting_height = sealed_reveal_starting_height(&client).await?;
-    let reveal_after_height = starting_height + 3;
+    // A commitment is invalid at or after its reveal height. Even if the
+    // proposer selects only one per block, all four markers, the mint and
+    // the expiry case must be able to settle before the window opens.
+    let commitments = u64::from(MARKERS) + 2;
+    let reveal_after_height = starting_height + commitments + 1;
     let reveal_deadline_height = starting_height + 30;
     let timeout = network.sync_timeout();
     let status_timeout = timeout.max(Duration::from_secs(90));
+    // CT3 excludes future inputs from proposal selection. Give the five inner
+    // transactions one creation time before quoting, signing and committing.
+    // The commitments themselves carry no creation time and can settle first.
+    let now_ms = || -> Result<u64> {
+        Ok(u64::try_from(
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+        )?)
+    };
+    let reveal_time_ms = now_ms()?
+        .checked_add(60_000)
+        .ok_or_else(|| eyre!("reveal time overflow"))?;
     let mut commitment_entrypoints = Vec::new();
     let mut reveal_entrypoints = Vec::new();
     let mut marker_keys = Vec::new();
-    let primary_submit_clients = vec![client.clone(); peer_clients.len()];
-    for idx in 0..4_u8 {
+    for idx in 0..MARKERS {
         let marker = format!("sealed_batch_marker_{idx}").parse::<Name>()?;
         let (_, commitment, reveal) = sealed_entrypoints_for_instructions(
             &client,
@@ -785,6 +803,7 @@ async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<
                 .into(),
             ],
             [0x80 + idx; 32],
+            Some(reveal_time_ms),
             reveal_after_height,
             reveal_deadline_height,
         )
@@ -798,6 +817,7 @@ async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<
         &client,
         vec![Mint::asset_quantity(mint_amount.clone(), asset_id.clone()).into()],
         [0xA5; 32],
+        Some(reveal_time_ms),
         reveal_after_height,
         reveal_deadline_height,
     )
@@ -818,33 +838,56 @@ async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<
             .into(),
         ],
         [0xE1; 32],
+        None,
         expired_reveal_height,
         expired_deadline_height,
     )
     .await?;
     commitment_entrypoints.push(expired_commitment);
-    let commitment_hashes = submit_entrypoints_round_robin(
-        &http,
-        &primary_submit_clients,
-        commitment_entrypoints,
-        timeout,
-        1,
-    )
-    .await
-    .wrap_err("submitting sealed commitment batch")?;
+    let mut commitment_hashes = Vec::new();
+    for commitment in commitment_entrypoints {
+        commitment_hashes.push(
+            submit_entrypoint(&http, &client, commitment, timeout)
+                .await
+                .wrap_err("submitting sealed commitment batch")?,
+        );
+    }
+    ensure!(
+        u64::try_from(commitment_hashes.len())? == commitments,
+        "sealed commitment count changed"
+    );
     for hash in commitment_hashes {
-        wait_for_entrypoint_applied(&client, hash, status_timeout).await?;
+        let height = wait_for_entrypoint_applied(&client, hash, status_timeout).await?;
+        ensure!(
+            height.is_some_and(|h| h < reveal_after_height),
+            "sealed commitment {hash} must be applied before height {reveal_after_height}, got {height:?}"
+        );
     }
     advance_to_height(&network, reveal_after_height).await?;
-    let reveal_hashes = submit_entrypoints_round_robin(
-        &http,
-        &primary_submit_clients,
-        reveal_entrypoints.clone(),
-        timeout,
-        primary_submit_clients.len(),
+    // Submit inside the signed drift allowance, leaving time to gossip the
+    // whole batch before any proposer can select even its first member.
+    let submit_at_ms = reveal_time_ms - DRIFT_MS * 3 / 4;
+    sleep(Duration::from_millis(
+        submit_at_ms.saturating_sub(now_ms()?),
+    ))
+    .await;
+    ensure!(
+        reveal_entrypoints
+            .iter()
+            .all(|entry| entry.creation_time_ms() == Some(reveal_time_ms)),
+        "sealed reveals lost their shared creation time"
+    );
+    let reveal_hashes = try_join_all(
+        reveal_entrypoints
+            .into_iter()
+            .map(|reveal| submit_entrypoint(&http, &client, reveal, timeout)),
     )
     .await
     .wrap_err("submitting same-block sealed reveal batch")?;
+    ensure!(
+        now_ms()? < reveal_time_ms,
+        "sealed reveals missed their common proposal window"
+    );
     let mut reveal_heights = Vec::new();
     for hash in &reveal_hashes {
         let height = wait_for_entrypoint_applied(&client, *hash, status_timeout)

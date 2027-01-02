@@ -1,17 +1,27 @@
 //! Seat-bound operations for a paired validator.
 //! Callers retain the original reservation through either backend's refusal.
+//! Production pairs an existing Commit. First signatures stay in tests and the
+//! simulator until the compiled signing model covers their call sites (§13 of
+//! `specs/sumeragi_pq_finality.md`).
 
+#[cfg(any(test, feature = "sim"))]
 use iroha_allocation::AllocationBudget;
 
-use super::{HybridProposalAuthority, HybridProposalEvidence, HybridVerifier};
+use super::HybridVerifier;
+#[cfg(any(test, feature = "sim"))]
+use super::{HybridProposalAuthority, HybridProposalEvidence};
 use crate::{
     crypto::{Signer, SigningError},
-    message::{ProposalMessage, VoteKind},
+    message::VoteKind,
     pq::{PqSignature, PqSigner},
+    types::{EpochId, Hash32, Signature, ValidatorIndex},
+};
+#[cfg(any(test, feature = "sim"))]
+use crate::{
+    message::ProposalMessage,
     preimage,
     prepare_admission::{ExecutionAdmission, PrepareSigningRequest},
     proposal_admission::{ProposalAdmission, ProposalSigningRequest},
-    types::{EpochId, Hash32, Signature, ValidatorIndex},
 };
 
 /// A local key pair bound to one seat of an externally authenticated height.
@@ -122,6 +132,7 @@ impl<'a> HybridSigner<'a> {
     /// # Errors
     /// Refuses foreign sources or certified exceptions. Preserves the original
     /// application or backend refusal without returning either signature.
+    #[cfg(any(test, feature = "sim"))]
     pub fn sign_prepare(
         &self,
         request: &PrepareSigningRequest,
@@ -152,6 +163,7 @@ impl<'a> HybridSigner<'a> {
     /// # Errors
     /// Refuses a foreign source, a certified reproposal, wrong leader, missing
     /// evidence or a classical attachment commitment. Propagates local refusal.
+    #[cfg(any(test, feature = "sim"))]
     pub fn sign_proposal(
         &self,
         request: &ProposalSigningRequest,

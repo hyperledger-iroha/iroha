@@ -2926,6 +2926,29 @@ mod tests {
         );
     }
     #[test]
+    fn manifest_bounds_admit_mldsa_peer_ids_without_widening_account_literals() {
+        let keys = iroha_crypto::KeyPair::from_seed(vec![7; 32], iroha_crypto::Algorithm::MlDsa);
+        let peer = PeerId::from(keys.public_key().clone()).to_string();
+        assert_eq!(
+            peer.len(),
+            2 * (2 + 2 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+        );
+        let validate = |validator: String, peer_id: String| {
+            LaneManifestRegistry::validate_manifest_source_bounds(&NativeLaneManifestV1 {
+                validators: Some(vec![NativeLaneValidatorBindingV1 {
+                    validator: Some(validator),
+                    peer_id: Some(peer_id),
+                    ..NativeLaneValidatorBindingV1::default()
+                }]),
+                ..NativeLaneManifestV1::default()
+            })
+        };
+        let alice = account_id_literal(&ALICE_ID);
+        validate(alice.clone(), peer.clone()).expect("a full ML-DSA-65 consensus peer fits");
+        assert!(validate(alice, "0".repeat(MANIFEST_SOURCE_MAX_PEER_BYTES_V1 + 1)).is_err());
+        assert!(validate("x".repeat(MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1 + 1), peer).is_err());
+    }
+    #[test]
     fn manifest_shape_and_aggregate_budgets_reject_overflow() {
         let mut manifest = NativeLaneManifestV1 {
             validators: Some(vec![

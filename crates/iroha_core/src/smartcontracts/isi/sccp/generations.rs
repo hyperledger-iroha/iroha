@@ -569,7 +569,10 @@ pub(super) fn draft<'a>(
             };
             let elected = next.peers[seat]
                 .and_then(|peer| member_for_peer(stx, peer, height.saturating_add(1)));
-            elected != recorded && (elected.is_some() || inputs.is_boundary())
+            if elected == recorded {
+                return false;
+            }
+            elected.is_some() || inputs.is_boundary()
         });
     if key || beat || owner {
         let id = current

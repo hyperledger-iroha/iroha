@@ -56,6 +56,14 @@ pub struct DeploymentSlot {
     binding: Binding,
 }
 
+impl Drop for DeploymentSlot {
+    fn drop(&mut self) {
+        // A forked child can briefly retain a duplicate until exec. Release this
+        // owner's lock before the next command attempts to enter the same slot.
+        let _ = self.lock.unlock();
+    }
+}
+
 /// Exact inputs already verified by the compiler owner before slot recovery.
 #[derive(Clone, Copy)]
 pub struct RetryRequest<'a> {
@@ -520,6 +528,26 @@ impl DeploymentSlot {
         self.write_state(&Publication::Active { journal: id })?;
         Ok(journal)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn slot_releases_lock_while_a_duplicate_is_open() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("private/slot");
+    let owner = DeploymentSlot::open(&path)?;
+    let inherited = owner.lock.try_clone()?;
+    assert!(DeploymentSlot::open_read(&path).is_err());
+    drop(owner);
+    let resumed = DeploymentSlot::open_read(&path)?;
+    assert_eq!(
+        resumed.lock_snapshot,
+        FileSnapshot::private_journal(&inherited)?
+    );
+    drop(inherited);
+    assert!(DeploymentSlot::open_read(&path).is_err());
+    assert_eq!(resumed.read_state()?, Publication::Empty);
+    Ok(())
 }
 
 #[cfg(test)]

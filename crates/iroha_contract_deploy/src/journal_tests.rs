@@ -27,6 +27,28 @@ fn journal_roundtrip_is_immutable_and_exclusively_locked() -> Result<()> {
 
 #[test]
 #[cfg(unix)]
+fn journal_releases_lock_while_a_duplicate_is_open() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("journal");
+    let plan = vec!["original"];
+    let owner = Journal::persist_plan(&path, &plan)?;
+    // Model a descriptor inherited by an unrelated child before exec.
+    let inherited = owner.lock.try_clone()?;
+    assert!(Journal::open(&path, false).is_err());
+    drop(owner);
+    let resumed = Journal::open(&path, false)?;
+    assert_eq!(
+        FileIdentity::of(&resumed.lock)?,
+        FileIdentity::of(&inherited)?
+    );
+    drop(inherited);
+    assert!(Journal::open(&path, false).is_err());
+    resumed.require_exact("plan.json", &plan)?;
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn journal_rejects_symlink_hardlink_and_nonprivate_records() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("journal");

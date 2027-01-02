@@ -359,9 +359,15 @@ test("SCCP set_outbound_transfer_limit takes a positive amount or null, which re
 });
 
 test("SCCP profile activation cannot reactivate the genesis version", () => {
-  const value = actionFixture("activate_light_client_profile");
-  value.payload.proposal.actions[0].payload.version = 1;
-  assert.throws(() => normalizeGovernanceProposalWireV1(value), /at least 2/u);
+  const action = "activate_light_client_profile";
+  for (const network of sourceChains) {
+    const payload = actionPayload(action, network);
+    const value = actionFixture(action, payload);
+    value.payload.proposal.base_revisions[0].subject = subject("light_client", network);
+    assert.deepEqual(normalizeGovernanceProposalWireV1(value), value, network);
+    payload.version = 1;
+    assert.throws(() => normalizeGovernanceProposalWireV1(value), /at least 2/u, network);
+  }
 });
 
 test("SCCP progress attestations use exact frozen or generation records", () => {

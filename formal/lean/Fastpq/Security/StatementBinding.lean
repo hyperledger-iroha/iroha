@@ -33,7 +33,10 @@ The natural-number label names its exact bytes before sponge absorption. -/
 -- Rust: crates/fastpq_isi/src/params.rs::const FASTPQ_CATALOG_V1:
 -- Rust: crates/fastpq_isi/src/compact_challenge.rs::const QUERY_CANDIDATES:
 -- Rust: crates/norito/src/core.rs::fn write_byte_slice(
+-- Rust: crates/norito/src/core.rs::fn write_entry_count(
 -- Rust: crates/norito/src/core.rs::fn write_sequence_slice<
+-- Rust: crates/norito/src/core.rs::macro_rules! impl_le_scalar {
+-- Rust: crates/norito/src/core.rs::macro_rules! scalar_slice_writer {
 -- Rust: crates/norito/src/core/scalar_sequence.rs::fn encode<
 -- Rust: crates/norito/src/core/scalar_sequence.rs::fn write_blocks<
 -- Rust: crates/norito_derive/src/lib.rs::fn u8_array_len(
@@ -155,8 +158,9 @@ private theorem limbs_eq {xs ys : List UInt32} (h : limbs xs = limbs ys) : xs = 
       rw [le32 a, ih b]
 
 /-- The Norito derive emits one compact field length for a literal
-[u8; 32] member and writes its bytes directly. The generic array writer
-still frames each element in the update and geometry arrays. -/
+[u8; 32] member and writes its bytes directly. Both update and geometry
+arrays omit the count. The batched geometry writer still frames each
+four-byte little-endian word individually. -/
 def digest (d : Digest) := limbs (List.ofFn d)
 
 private theorem ofFn_eq {n : Nat} {x y : Fin n → UInt32}

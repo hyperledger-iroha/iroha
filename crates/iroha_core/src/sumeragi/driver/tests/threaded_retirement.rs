@@ -968,6 +968,18 @@ impl Drop for StopStartupSyncOnDrop<'_> {
 
 #[test]
 fn native_lane_startup_sync_does_not_block_other_lane_transaction_delivery() {
+    // Constructing the two-lane chain and replaying its signed startup frame
+    // together exceed libtest's default stack in unoptimized builds.
+    std::thread::Builder::new()
+        .name("native-lane-startup-fixture".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(check_native_lane_startup_sync)
+        .expect("spawn the lane startup fixture")
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+fn check_native_lane_startup_sync() {
     let (handle, fakes, entered, progressed, original_opening, joined) =
         crate::sumeragi::lanes::registry::observe_startup_sync_for_test(|fixture| {
             let runner = fixture.runner;

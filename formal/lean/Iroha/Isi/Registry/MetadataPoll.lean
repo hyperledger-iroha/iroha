@@ -498,7 +498,9 @@ theorem issuer_token_enrolls (w : World State) (a d : AccountId) (domain : Nat) 
 isi "iroha.set_key_value" / "Account" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for SetKeyValue<Account>",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) const ENROLL:",
+    "crates/iroha_core/src/governance/application_poll.rs::const PREFIX:",
     "crates/iroha_core/src/governance/application_poll.rs::const LIMIT:",
+    "crates/iroha_core/src/governance/application_poll.rs::const MAX_STORED_POLL_BYTES:",
     "crates/iroha_core/src/governance/application_poll.rs::const TOTAL_SEATS:",
     "crates/iroha_core/src/governance/application_poll.rs::const ACCOUNT_SEATS:",
     "crates/iroha_core/src/governance/application_poll.rs::const DAY:",

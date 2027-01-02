@@ -18,7 +18,7 @@ MODEL = Path("scripts/check_parliament_ballot_resource_accounting.py")
 PRODUCTS = Path("scripts/parliament_ballot_field_products.py")  # Imported by the model.
 # The batched VOLE hash uses the same challenge and byte lengths. Field
 # batching and inline encryption do not add sponge calls to this schedule.
-REVIEWED_SOURCE_SHA256 = "c7911d333d32a22986dba24b9af9c585fc6046b0e4a0409bd94c2974713c0b9b"
+REVIEWED_SOURCE_SHA256 = "a5c937ee6256aaea39036b20c8c5408a8b61a24843d01350371f04151e307851"
 ALLOWANCE = 65_536
 MAX_ATTEMPTS = 1 << 20
 ROWS = {"candidate": (33, 8, 704), "comparator": (22, 6, 696)}

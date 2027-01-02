@@ -413,36 +413,50 @@ fn assert_refused(journal: &AdoptedJournal, refused: u64, expected: &str) {
     }
 }
 
+/// Building the signed journal and walking it together exceeds libtest's stack in debug builds.
+/// Keep the whole fixture on a Sumeragi worker, including construction of the original archive.
+fn run_epoch_case(test: fn()) {
+    crate::sumeragi::threads::sumeragi_thread_builder("taira-epoch-change")
+        .spawn(test)
+        .expect("spawn Taira epoch change fixture")
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
 #[test]
 fn a_restart_walks_over_the_first_epoch_change_after_a() {
-    let mut suffix = Suffix::with_change(|_| {});
-    suffix.ordinary(6);
-    let journal = AdoptedJournal::store(suffix);
-    let [first, next] = &journal.epochs[..] else {
-        panic!("one epoch change");
-    };
-    assert_ne!(next, first);
-    assert_eq!(next.committee, first.committee);
-    assert_eq!(next.authorization.first_height, CHANGE + 1);
-    // The last start before the change, the one at it, the first after it, and a later one.
-    assert_walks(
-        &journal,
-        [CHANGE - 1, CHANGE, CHANGE + 1, journal.last() - 1],
-    );
+    run_epoch_case(|| {
+        let mut suffix = Suffix::with_change(|_| {});
+        suffix.ordinary(6);
+        let journal = AdoptedJournal::store(suffix);
+        let [first, next] = &journal.epochs[..] else {
+            panic!("one epoch change");
+        };
+        assert_ne!(next, first);
+        assert_eq!(next.committee, first.committee);
+        assert_eq!(next.authorization.first_height, CHANGE + 1);
+        // The last start before the change, the one at it, the first after it, and a later one.
+        assert_walks(
+            &journal,
+            [CHANGE - 1, CHANGE, CHANGE + 1, journal.last() - 1],
+        );
+    });
 }
 
 #[test]
 fn a_restart_refuses_an_epoch_change_that_its_pulse_did_not_select() {
-    // The committee signed this change with a full quorum. Only its leader seed is not the one
-    // that the certified pulse at 9 gives.
-    let mut suffix = Suffix::with_change(|change| change.next.leader_seed[0] ^= 1);
-    suffix.ordinary(6);
-    let journal = AdoptedJournal::store(suffix);
-    assert_refused(
-        &journal,
-        CHANGE,
-        "boundary leader seed differs from certified fresh pulse",
-    );
+    run_epoch_case(|| {
+        // The committee signed this change with a full quorum. Only its leader seed is not the one
+        // that the certified pulse at 9 gives.
+        let mut suffix = Suffix::with_change(|change| change.next.leader_seed[0] ^= 1);
+        suffix.ordinary(6);
+        let journal = AdoptedJournal::store(suffix);
+        assert_refused(
+            &journal,
+            CHANGE,
+            "boundary leader seed differs from certified fresh pulse",
+        );
+    });
 }
 
 /// The walk keeps only the last decisions, but block 20 must settle the choice of block 10. So a
@@ -450,21 +464,23 @@ fn a_restart_refuses_an_epoch_change_that_its_pulse_did_not_select() {
 /// each of its epoch changes.
 #[test]
 fn a_restart_walks_over_the_first_block_of_new_members() {
-    let mut suffix = Suffix::with_change(|_| {});
-    suffix.rotate(1..=7);
-    suffix.ordinary(3);
-    let journal = AdoptedJournal::store(suffix);
-    let [_, before, new] = &journal.epochs[..] else {
-        panic!("two epoch changes");
-    };
-    let chosen = journal.changes[0].preparation.as_ref().unwrap();
-    assert_eq!(new.committee, chosen.committee);
-    assert_eq!((before.committee.len(), new.committee.len()), (4, 7));
-    assert_eq!(new.authorization.first_height, ROTATION + 1);
-    assert_walks(
-        &journal,
-        [ROTATION - 1, ROTATION, ROTATION + 1, journal.last() - 1],
-    );
+    run_epoch_case(|| {
+        let mut suffix = Suffix::with_change(|_| {});
+        suffix.rotate(1..=7);
+        suffix.ordinary(3);
+        let journal = AdoptedJournal::store(suffix);
+        let [_, before, new] = &journal.epochs[..] else {
+            panic!("two epoch changes");
+        };
+        let chosen = journal.changes[0].preparation.as_ref().unwrap();
+        assert_eq!(new.committee, chosen.committee);
+        assert_eq!((before.committee.len(), new.committee.len()), (4, 7));
+        assert_eq!(new.authorization.first_height, ROTATION + 1);
+        assert_walks(
+            &journal,
+            [ROTATION - 1, ROTATION, ROTATION + 1, journal.last() - 1],
+        );
+    });
 }
 
 /// If the chosen seats are not ready in time, the four seats in office stay and the block at the
@@ -472,29 +488,31 @@ fn a_restart_walks_over_the_first_block_of_new_members() {
 /// ended in this way, so its first one after A can end so too.
 #[test]
 fn a_restart_walks_over_a_change_that_cancels_the_choice() {
-    let mut suffix = Suffix::with_change(|_| {});
-    suffix.settle(Suffix::cancelled);
-    suffix.ordinary(3);
-    let journal = AdoptedJournal::store(suffix);
-    let [_, before, after] = &journal.epochs[..] else {
-        panic!("two epoch changes");
-    };
-    let chosen = journal.changes[0].preparation.as_ref().unwrap();
-    assert_ne!(chosen.committee, before.committee);
-    assert_eq!(after.committee, before.committee);
-    assert_eq!(
-        after.authorization.decision,
-        ValidatorEpochDecisionV1::RetainAndCancel
-    );
-    assert_eq!(
-        after.authorization.transition_id,
-        chosen.transition_id().unwrap()
-    );
-    assert_eq!(after.authorization.first_height, ROTATION + 1);
-    assert_walks(
-        &journal,
-        [ROTATION - 1, ROTATION, ROTATION + 1, journal.last() - 1],
-    );
+    run_epoch_case(|| {
+        let mut suffix = Suffix::with_change(|_| {});
+        suffix.settle(Suffix::cancelled);
+        suffix.ordinary(3);
+        let journal = AdoptedJournal::store(suffix);
+        let [_, before, after] = &journal.epochs[..] else {
+            panic!("two epoch changes");
+        };
+        let chosen = journal.changes[0].preparation.as_ref().unwrap();
+        assert_ne!(chosen.committee, before.committee);
+        assert_eq!(after.committee, before.committee);
+        assert_eq!(
+            after.authorization.decision,
+            ValidatorEpochDecisionV1::RetainAndCancel
+        );
+        assert_eq!(
+            after.authorization.transition_id,
+            chosen.transition_id().unwrap()
+        );
+        assert_eq!(after.authorization.first_height, ROTATION + 1);
+        assert_walks(
+            &journal,
+            [ROTATION - 1, ROTATION, ROTATION + 1, journal.last() - 1],
+        );
+    });
 }
 
 /// The four seats that leave office at 20 could still sign blocks. Here they do, as if block 20
@@ -502,33 +520,37 @@ fn a_restart_walks_over_a_change_that_cancels_the_choice() {
 /// four. Only block 20 says that seven other seats are in office.
 #[test]
 fn a_restart_refuses_the_seats_that_left_office() {
-    let mut suffix = Suffix::with_change(|_| {});
-    let mut own = None;
-    suffix.settle(|suffix, pulse| {
-        own = Some(suffix.cancelled(pulse));
-        suffix.activated(pulse, &keys(1..=7))
+    run_epoch_case(|| {
+        let mut suffix = Suffix::with_change(|_| {});
+        let mut own = None;
+        suffix.settle(|suffix, pulse| {
+            own = Some(suffix.cancelled(pulse));
+            suffix.activated(pulse, &keys(1..=7))
+        });
+        suffix.author.continue_in(own.unwrap());
+        suffix.ordinary(3);
+        let journal = AdoptedJournal::store(suffix);
+        assert_refused(
+            &journal,
+            ROTATION + 1,
+            "successor changes its authenticated epoch or parameter slots",
+        );
     });
-    suffix.author.continue_in(own.unwrap());
-    suffix.ordinary(3);
-    let journal = AdoptedJournal::store(suffix);
-    assert_refused(
-        &journal,
-        ROTATION + 1,
-        "successor changes its authenticated epoch or parameter slots",
-    );
 }
 
 #[test]
 fn a_restart_refuses_members_that_the_choosing_block_did_not_name() {
-    // The four seats in office signed this change with a full quorum, and the seven new seats are
-    // valid in themselves. Only block 10 chose another one in place of the last key.
-    let mut suffix = Suffix::with_change(|_| {});
-    suffix.rotate((1..=6).chain([8]));
-    suffix.ordinary(3);
-    let journal = AdoptedJournal::store(suffix);
-    assert_refused(
-        &journal,
-        ROTATION,
-        "activation changes the frozen version, generation, credentials or beacon session",
-    );
+    run_epoch_case(|| {
+        // The four seats in office signed this change with a full quorum, and the seven new seats are
+        // valid in themselves. Only block 10 chose another one in place of the last key.
+        let mut suffix = Suffix::with_change(|_| {});
+        suffix.rotate((1..=6).chain([8]));
+        suffix.ordinary(3);
+        let journal = AdoptedJournal::store(suffix);
+        assert_refused(
+            &journal,
+            ROTATION,
+            "activation changes the frozen version, generation, credentials or beacon session",
+        );
+    });
 }

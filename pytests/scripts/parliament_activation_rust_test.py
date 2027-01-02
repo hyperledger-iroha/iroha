@@ -83,6 +83,7 @@ def test_source_decision_changes_translation(gate, name, before, after):
     ("activate", SPONSORSHIP_CHECK, SPONSORSHIP_CHECK.replace("&*wtx", "&*other")),
     ("activate", SPONSORSHIP_CHECK, SPONSORSHIP_CHECK.replace("record.change_set.effective_height", "height")),
     ("activate", "soracloud_service_permission::check_transition", "other::check_transition"),
+    ("activate", "vault_deposit_query::validate_transition", "other::validate_transition"),
     ("activate", "sorafs_reliability::check_transition(&*wtx, &current, &applied.selection, now_ms)",
      "sorafs_reliability::check_transition(&*wtx, &current, &applied.selection, 0)"),
     ("activate", "Ok(index) => index,", "Ok(_) => std::collections::BTreeMap::new(),"),
@@ -121,21 +122,6 @@ def test_missing_effect_fails_translation(gate, name, before, after):
     items = mutate(gate.read_items(), name, before, after)
     with pytest.raises(subprocess.CalledProcessError):
         gate.generate(items)
-
-
-def test_private_sponsorship_must_check_the_successor_and_lapse_on_refusal(gate):
-    items = gate.read_items()
-    body = items["activate"]
-    start = body.index(f"if let Err(reason) = super::{SPONSORSHIP_CHECK}")
-    guard = body[start:body.index("}", start) + 1]
-    assert "n .privateSponsorship &&" in gate.generate(items)
-    for replacement in (
-        "",
-        guard.replace("&applied.selection", "&current"),
-        guard.replace("return false;", "return true;"),
-    ):
-        with pytest.raises(subprocess.CalledProcessError):
-            gate.generate(mutate(items, "activate", guard, replacement))
 
 
 def test_vault_deposit_must_check_the_scheduled_transition_and_lapse_on_refusal(gate):
@@ -195,6 +181,7 @@ def test_private_sponsorship_is_a_required_native_lapse_guard(gate):
     assert body.index("ReleaseSupport::Supported") < body.index(consent) < start
     assert start < body.index("super::catalog::private_settlement_padding::check_transition(")
     assert guard.count("return false;") == 1
+    assert "n .privateSponsorship &&" in gate.generate(items)
     missing = body.replace(guard, "")
     for changed in (
         missing,

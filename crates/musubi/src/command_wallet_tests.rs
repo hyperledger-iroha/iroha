@@ -208,11 +208,15 @@ fn wallet_setup_discovers_without_account_and_missing_policy_never_prepares_a_cl
         "allowed_signing": ["ed25519"],
     });
     let body = norito::json::to_vec(&capabilities).unwrap();
+    // Wallet creation persists the store between the two requests. Start each
+    // accept deadline only when its CLI command is ready to run.
+    let (start, ready) = std::sync::mpsc::sync_channel(0);
     let server = thread::spawn(move || {
         for (route, status, body) in [
             ("/v1/accounts/capabilities", "200 OK", body),
             ("/v1/accounts/faucet/policy", "404 Not Found", Vec::new()),
         ] {
+            ready.recv().expect("wallet command started");
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut stream = loop {
                 match listener.accept() {
@@ -249,6 +253,7 @@ fn wallet_setup_discovers_without_account_and_missing_policy_never_prepares_a_cl
     });
     let temporary = TempDir::new().unwrap();
     let directory = temporary.path().join("wallets");
+    start.send(()).expect("capabilities server ready");
     let create = invoke([
         OsString::from("musubi"),
         "wallet".into(),
@@ -263,6 +268,7 @@ fn wallet_setup_discovers_without_account_and_missing_policy_never_prepares_a_cl
     .unwrap();
     assert_eq!(create.exit_code(), 0, "{}", create.stderr());
     assert!(create.stdout().contains("Created default"));
+    start.send(()).expect("policy server ready");
     let fund = invoke([
         OsString::from("musubi"),
         "wallet".into(),

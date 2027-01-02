@@ -3108,8 +3108,10 @@ pub fn validate_proof_shape_v1(
     layout: &AggregateProofLayoutV1,
 ) -> Result<(), AggregateStarkErrorV1> {
     layout.validate(parameters)?;
-    if proof.version != parameters.proof_version
-        || proof.trace_groups.len() != layout.trace_groups.len()
+    if proof.version != parameters.proof_version {
+        return Err(AggregateStarkErrorV1::InvalidProofShape);
+    }
+    if proof.trace_groups.len() != layout.trace_groups.len()
         || proof.composition_roots.len() != parameters.security_lanes
         || proof.composition_frontiers.len() != parameters.security_lanes
         || proof.fri_mask_roots.len() != parameters.security_lanes
@@ -7387,6 +7389,18 @@ mod tests {
         validate_proof_shape_v1(&proof, PARAMETERS, layout).expect("valid codec shape");
         proof
     }
+    #[test]
+    fn proof_shape_requires_the_configured_proof_version() {
+        let (layout, proof) = fixture();
+        validate_proof_shape_v1(proof, PARAMETERS, layout).expect("matching proof version");
+        let mut mismatched = proof.clone();
+        mismatched.version = PARAMETERS.proof_version.wrapping_add(1);
+        assert_eq!(
+            validate_proof_shape_v1(&mismatched, PARAMETERS, layout),
+            Err(AggregateStarkErrorV1::InvalidProofShape)
+        );
+    }
+
     #[test]
     fn fixed_wire_length_preserves_distinct_minimal_frontier_shapes() {
         let (layout, template) = fixture();

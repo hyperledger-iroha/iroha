@@ -223,3 +223,30 @@ fn included_semantic_diagnostics_keep_native_ranges_and_source_text() {
         assert!(rendered.contains(fragment), "{rendered}");
     }
 }
+
+#[test]
+fn editor_and_compiler_keep_the_same_list_facts_and_recover_after_errors() {
+    let source =
+        "seiyaku Shared { fn main() -> int { let List<int, 3> values = [2, 3, 5]; values.len() } }";
+    let fragment = "fn twice(int _ value) -> int { value + value }";
+    let context = SemanticContext::new();
+    let invalid = shared_program(&source.replace("values.len()", "false"), fragment);
+    let (failed, _, partial) = context.analyze_editor(&invalid, BTreeMap::new(), BTreeMap::new());
+    assert!(failed.is_err());
+    assert!(partial.iter().any(
+        |node| node.id.source == SourceId(11) && node.ty == Type::List(Box::new(Type::Int), 3)
+    ));
+    let valid = shared_program(source, fragment);
+    let (checked, _, facts) = context.analyze_editor(&valid, BTreeMap::new(), BTreeMap::new());
+    let typed = checked.expect("editor recovers after a return type mismatch");
+    assert_eq!(facts, typed.hir_nodes.values().cloned().collect::<Vec<_>>());
+    assert_eq!(
+        context.analyze_resolved(&valid).unwrap().hir_nodes,
+        typed.hir_nodes
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|node| node.id.source == SourceId(11) && node.target.is_some())
+    );
+}

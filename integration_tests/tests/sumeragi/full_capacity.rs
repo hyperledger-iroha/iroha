@@ -9,6 +9,7 @@ use super::{
 };
 use iroha_core::sumeragi::test_chain::f40::{FRESH_SLOTS, Inventory, Source, prefix::populate};
 use iroha_data_model::transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder};
+use iroha_sumeragi::safety::{RecordState, read_record};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 use partition::Partition;
 use std::{borrow::Cow, collections::BTreeSet, path::PathBuf};
@@ -184,6 +185,13 @@ fn four_full_validators_heal_and_restart() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let signing_records: Vec<_> = devices
+            .iter()
+            .map(|device| {
+                let path = device.records.record_path(&source.instance, &device.key);
+                (device.key.clone(), path)
+            })
+            .collect();
         let (_, input) = registration(network)?;
         let inventories = std::thread::scope(|scope| -> Result<_> {
             std::thread::Builder::new()
@@ -289,6 +297,28 @@ fn four_full_validators_heal_and_restart() -> Result<()> {
                 .ok_or_else(|| eyre!("missing CommitQC at height {at}"))?
                 .signers
                 .count_ones();
+        }
+        // The standby validator can apply H4 without voting. Leave the daemons
+        // running for an idle timeout if necessary so every seat has persisted
+        // a signature at H4 or later. Read the atomically published records here
+        // and still verify each installation and its final record after shutdown.
+        let deadline = Instant::now() + network.sync_timeout();
+        for ((key, path), peer) in signing_records.iter().zip(peers) {
+            loop {
+                let state = RecordState::Present(std::fs::read(path)?);
+                let record = read_record(&*source.crypto, &source.instance, key, &state)?
+                    .ok_or_else(|| eyre!("missing signing record on {}", peer.id()))?;
+                if record.height >= 4 {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "signing history stalled at height {} on {} after H4",
+                    record.height,
+                    peer.id()
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
         rt.block_on(network.shutdown());
         // A validator writes its record only to sign. The quorum certifies H4 without waiting

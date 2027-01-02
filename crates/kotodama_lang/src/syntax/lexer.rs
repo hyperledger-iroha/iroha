@@ -533,11 +533,28 @@ impl<'source> Scanner<'source> {
             })
     }
     fn punctuation(&mut self) -> Option<SyntaxKind> {
-        for &(spelling, kind) in V1_PUNCTUATION_KINDS {
+        // Index the generated table by leading byte. Prepending entries in
+        // reverse preserves longest-first matching for every shared prefix.
+        const COUNT: usize = V1_PUNCTUATION_KINDS.len();
+        static INDEX: ([usize; 256], [usize; COUNT]) = {
+            let mut first = [COUNT; 256];
+            let mut next = [COUNT; COUNT];
+            let mut i = COUNT;
+            while i > 0 {
+                i -= 1;
+                let byte = V1_PUNCTUATION_KINDS[i].0.as_bytes()[0] as usize;
+                next[i] = first[byte];
+                first[byte] = i;
+            }
+            (first, next)
+        };
+        let mut i = INDEX.0[usize::from(*self.rest().as_bytes().first()?)];
+        while let Some(&(spelling, kind)) = V1_PUNCTUATION_KINDS.get(i) {
             if self.starts_with(spelling) {
                 self.pos += spelling.len();
                 return Some(kind);
             }
+            i = INDEX.1[i];
         }
         // Preserve the scanner's progress guarantee for invalid input.
         self.bump();
@@ -953,6 +970,10 @@ fn deceptive_character_diagnostics(
     capacity: usize,
 ) -> (Vec<Diagnostic>, usize) {
     let text = source.text();
+    // None of the prohibited Unicode controls has an ASCII encoding.
+    if text.is_ascii() {
+        return (Vec::new(), 0);
+    }
     let mut diagnostics = Vec::new();
     let mut omitted = 0_usize;
     for (offset, character) in text.char_indices() {
@@ -1277,6 +1298,39 @@ mod tests {
                 .contains("`*/`")
         );
     }
+    #[test]
+    fn punctuation_index_preserves_longest_match_and_invalid_input_progress() {
+        for &left in V1_OPERATORS {
+            for &right in V1_OPERATORS {
+                let text = format!("{left}{right}");
+                let &(spelling, expected) = V1_PUNCTUATION_KINDS
+                    .iter()
+                    .find(|(candidate, _)| text.starts_with(*candidate))
+                    .expect("a concatenation always has a valid prefix");
+                let source = SourceFile::new(SourceId(0), "pair.ko", &text);
+                let mut scanner = super::Scanner::new(&source);
+                assert_eq!(scanner.punctuation(), Some(expected), "{text}");
+                assert_eq!(scanner.pos, spelling.len(), "{text}");
+            }
+        }
+        for text in ["@", "＆", "&", "|"] {
+            let source = SourceFile::new(SourceId(0), "invalid.ko", text);
+            let mut scanner = super::Scanner::new(&source);
+            assert_eq!(scanner.punctuation(), None);
+            assert_eq!(scanner.pos, text.len());
+        }
+    }
+
+    #[test]
+    fn ascii_fast_path_excludes_only_text_without_deceptive_characters() {
+        assert!((0..=127_u8).all(|byte| super::deceptive_character(char::from(byte)).is_none()));
+        for (text, expected) in [("// ascii\n", 0), ("// ascii\u{202e}\n", 1)] {
+            let source = SourceFile::new(SourceId(0), "comment.ko", text);
+            let result = lex(&source, FrontendBudget::v1());
+            assert_eq!(result.diagnostics.len(), expected);
+        }
+    }
+
     #[test]
     fn normative_operator_table_drives_the_lossless_scanner() {
         assert_eq!(V1_OPERATORS.len(), V1_PUNCTUATION_KINDS.len());

@@ -829,7 +829,9 @@ inductive Support | refusal | missing | supported
   deriving DecidableEq
 
 /-- Named observations at their exact call sites in the release-specific filter. The SoraFS
-flag represents the pair of returned results matching `(Ok(false), Ok(true))`. -/
+flag represents the pair of returned results matching `(Ok(false), Ok(true))`.
+`vaultDeposit` observes successful transition validation for this catalog, scheduled
+change set, predecessor and applied successor. An error there lapses the change. -/
 inductive NativeCheck where
 {native_labels}
   deriving DecidableEq

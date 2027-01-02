@@ -667,8 +667,16 @@ async fn open_mirrored_stream(
     Ok((stream, first, second))
 }
 
-#[tokio::test]
-async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+#[test]
+fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(taikai_two_operators_recover_from_surviving_custody_after_ingress_loss),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        check_surviving_custody,
+    )
+}
+
+async fn check_surviving_custody() -> Result<()> {
     let Some(network) =
         start_network_async_or_skip(streaming_network()?, "taikai_two_operators").await?
     else {
@@ -1346,11 +1354,17 @@ async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
+#[test]
+fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        check_paid_pin_restart,
+    )
+}
+
+async fn check_paid_pin_restart() -> Result<()> {
     let builder = streaming_network()?;
-    // Leave room for synchronous genesis validation on the ordinary libtest
-    // stack while this scenario also owns the peer restart and pin evidence.
     let Some(network) =
         Box::pin(start_network_async_or_skip(builder, "taikai_pin_restart")).await?
     else {
@@ -1444,15 +1458,24 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     for path in live_pin_paths(&spool, &late_scope) {
         assert!(
             !path.try_exists()?,
-            "unexpected late pin evidence at {path:?}"
+            "unexpected late pin evidence at {}",
+            path.display()
         );
     }
     network.shutdown_and_release().await;
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+#[test]
+fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(taikai_full_spool_retries_the_same_fragment_after_finalized_expiry),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        check_full_spool_retry,
+    )
+}
+
+async fn check_full_spool_retry() -> Result<()> {
     // A fragment of one short data shard and two parity shards charges about 30 blocks, 20 of
     // them for its evidence. Paid streams get three quarters of the budget, which hold two
     // fragments but never a third.
@@ -1510,7 +1533,11 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
                     "{reason}"
                 );
                 for path in previous.iter().flat_map(|(_, receipt)| paths(receipt)) {
-                    assert!(path.try_exists()?, "lost before finality: {path:?}");
+                    assert!(
+                        path.try_exists()?,
+                        "lost before finality: {}",
+                        path.display()
+                    );
                 }
             }
             let client = network.client();
@@ -1544,18 +1571,33 @@ async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() ->
             }
             let (signed, receipt, _) = confirm_live_fragment(&network, fragment).await?;
             for path in paths(&receipt) {
-                assert!(path.try_exists()?, "missing live ticket: {path:?}");
+                assert!(
+                    path.try_exists()?,
+                    "missing live ticket: {}",
+                    path.display()
+                );
             }
             live.push((signed, receipt));
         }
         for (expired, receipt) in &previous {
+            for path in paths(receipt) {
+                assert!(
+                    !path.try_exists()?,
+                    "expired ticket remains: {}",
+                    path.display()
+                );
+            }
             // The sequence stays used after its receipt is gone.
             let rejected = post_ingest(&network, expired).await?;
             assert_eq!(rejected.status(), StatusCode::CONFLICT);
             let reason = rejected.text().await?;
             assert!(reason.contains("has expired"), "{reason}");
             for path in paths(receipt) {
-                assert!(!path.try_exists()?, "expired ticket returned: {path:?}");
+                assert!(
+                    !path.try_exists()?,
+                    "expired ticket returned: {}",
+                    path.display()
+                );
             }
         }
         previous = live;

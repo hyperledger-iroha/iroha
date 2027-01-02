@@ -1207,12 +1207,17 @@ impl CloneValue {
     }
 }
 
-fn take_clone_children(values: &mut Vec<CloneValue>, count: usize) -> Vec<CloneValue> {
+// Children occupy the suffix in source order. Drain it in place so each
+// provenance wrapper can reuse the traversal buffer without a temporary Vec.
+fn take_clone_children(
+    values: &mut Vec<CloneValue>,
+    count: usize,
+) -> std::vec::Drain<'_, CloneValue> {
     let start = values
         .len()
         .checked_sub(count)
         .expect("AST clone traversal visited every child before its parent");
-    values.split_off(start)
+    values.drain(start..)
 }
 
 // Type capacities contain expressions and typed lets contain annotations. Both
@@ -1262,7 +1267,7 @@ fn build_type_clone(builder: CloneType<'_>, values: &mut Vec<CloneValue>) {
         CloneType::Generic(_, count) | CloneType::Tuple(count) => count,
         CloneType::Source(..) | CloneType::Resolved(..) | CloneType::ConstExpression => 1,
     };
-    let mut children = take_clone_children(values, count).into_iter();
+    let mut children = take_clone_children(values, count);
     let ty = match builder {
         CloneType::Source(node, source) => TypeExpr::Source {
             node,
@@ -1286,6 +1291,7 @@ fn build_type_clone(builder: CloneType<'_>, values: &mut Vec<CloneValue>) {
         }
     };
     debug_assert!(children.next().is_none());
+    drop(children);
     values.push(CloneValue::Type(ty));
 }
 
@@ -1737,7 +1743,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     CloneExpr::Quantified { binders, .. } => 1 + binders.len(),
                     CloneExpr::SpecCall { argument_count, .. } => *argument_count,
                 };
-                let mut children = take_clone_children(&mut values, child_count).into_iter();
+                let mut children = take_clone_children(&mut values, child_count);
                 let expression = match builder {
                     CloneExpr::Source(node, source) => Expr::Source {
                         node,
@@ -1879,6 +1885,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     },
                 };
                 debug_assert!(children.next().is_none());
+                drop(children);
                 values.push(CloneValue::Expr(expression));
             }
             CloneTask::BuildStatement(builder) => {
@@ -1913,7 +1920,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                         invariant_count, ..
                     } => 2 + invariant_count,
                 };
-                let mut children = take_clone_children(&mut values, child_count).into_iter();
+                let mut children = take_clone_children(&mut values, child_count);
                 let statement = match builder {
                     CloneStatement::Source(node, source) => Statement::Source {
                         node,
@@ -2002,6 +2009,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     CloneStatement::Prove => Statement::Prove(children.next().unwrap().into_expr()),
                 };
                 debug_assert!(children.next().is_none());
+                drop(children);
                 values.push(CloneValue::Statement(statement));
             }
             CloneTask::BuildBlock {
@@ -2009,8 +2017,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                 has_tail,
             } => {
                 let mut children =
-                    take_clone_children(&mut values, statement_count + usize::from(has_tail))
-                        .into_iter();
+                    take_clone_children(&mut values, statement_count + usize::from(has_tail));
                 let statements = children
                     .by_ref()
                     .take(statement_count)
@@ -2018,6 +2025,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     .collect();
                 let tail = has_tail.then(|| Box::new(children.next().unwrap().into_expr()));
                 debug_assert!(children.next().is_none());
+                drop(children);
                 values.push(CloneValue::Block(Block { statements, tail }));
             }
         }
@@ -4228,22 +4236,22 @@ mod provenance_tests {
         let expressions: Vec<_> = (0..16_384)
             .map(|_| Expr::IntLiteral(BigInt::one()))
             .collect();
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_expressions = expressions.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
-        crate::session::reset_compiler_worker_spawn_count();
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(expressions, cloned_expressions);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
         let statements: Vec<_> = (0..16_384)
             .map(|_| Statement::Expr(Expr::IntLiteral(BigInt::one())))
             .collect();
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_statements = statements.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
-        crate::session::reset_compiler_worker_spawn_count();
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(statements, cloned_statements);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
         let items: Vec<_> = (0..16_384)
             .map(|index| {
@@ -4254,12 +4262,12 @@ mod provenance_tests {
                 })
             })
             .collect();
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned_items = items.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
-        crate::session::reset_compiler_worker_spawn_count();
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(items, cloned_items);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
         let function = Function {
             name: "wide".to_owned(),
@@ -4294,17 +4302,17 @@ mod provenance_tests {
             location: SourceLocation { line: 1, column: 1 },
         };
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned = function.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(function, cloned);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         assert!(format!("{function:?}").contains("Function"));
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
         let program = Program {
             unit: SourceUnit {
@@ -4318,12 +4326,12 @@ mod provenance_tests {
             test_target: None,
             fixtures: Vec::new(),
         };
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned = program.clone();
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
-        crate::session::reset_compiler_worker_spawn_count();
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
+        crate::session::reset_compiler_worker_handoff_count();
         assert_eq!(program, cloned);
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
     }
 
     #[test]
@@ -4388,12 +4396,12 @@ mod provenance_tests {
                     };
                 }
 
-                crate::session::reset_compiler_worker_spawn_count();
+                crate::session::reset_compiler_worker_handoff_count();
                 let cloned_expression = expression.clone();
                 let cloned_statement = statement.clone();
                 assert_eq!(expression, cloned_expression);
                 assert_eq!(statement, cloned_statement);
-                assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+                assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
 
                 for (expression, statement) in [
                     (expression, statement),
@@ -4446,11 +4454,11 @@ mod provenance_tests {
             };
         }
 
-        crate::session::reset_compiler_worker_spawn_count();
+        crate::session::reset_compiler_worker_handoff_count();
         let cloned = ty.clone();
         assert_eq!(ty, cloned);
         assert!(!format!("{ty:?}").is_empty());
-        assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+        assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         drop_type_iterative(ty);
         drop_type_iterative(cloned);
     }

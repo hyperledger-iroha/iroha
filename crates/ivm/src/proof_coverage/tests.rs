@@ -1553,6 +1553,14 @@ fn carrier_origins_keep_post_run_verdicts_and_local_refusals_out_of_execution_tr
     for variant in ["NoritoInvalid", "PermissionDenied"] {
         assert_eq!(
             origins(
+                "crates/iroha_core/src/executor/signed_vault_deposit.rs",
+                variant,
+            ),
+            vec![TrapOrigin::SyscallTrap],
+            "signed vault deposit {variant}",
+        );
+        assert_eq!(
+            origins(
                 "crates/iroha_core/src/smartcontracts/ivm/host/generic_carrier.rs",
                 variant,
             ),

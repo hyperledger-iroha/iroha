@@ -34,18 +34,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "fastpq_xmss_gkr"
-version = "0.1.0"
-dependencies = [
- "fastpq_xmss_kernel",
- "fiat_shamir_prover",
- "parallel",
- "primitives",
- "tracing",
- "verifier",
-]
-
-[[package]]
 name = "fastpq_xmss_kernel"
 version = "0.1.0"
 
@@ -53,7 +41,6 @@ version = "0.1.0"
 name = "fastpq_xmss_receiver"
 version = "0.1.0"
 dependencies = [
- "fastpq_xmss_gkr",
  "fastpq_xmss_kernel",
  "fiat_shamir_prover",
  "keccak256",

@@ -3,10 +3,12 @@
 //! stopped Taira store, because that needs a real archive, snapshot and commissioning files.
 
 use super::*;
-use crate::replay_check::tests::{replay_certified_fixture, store_config, tree};
+use crate::replay_check::tests::{replay_certified_fixture, run_taira_case, store_config, tree};
 use clap::Parser as _;
 use iroha_core::sumeragi::{
-    certified_chain::AdoptedTairaStore, finality::build_proof, test_chain::TestChainConfig,
+    certified_chain::AdoptedTairaStore,
+    finality::{ProofError, build_proof},
+    test_chain::TestChainConfig,
 };
 use iroha_data_model::sumeragi_finality::{TairaCheckpointSummaryV1, pq::TAIRA_CHAIN_ID_V1};
 
@@ -39,6 +41,10 @@ fn private_parent(root: &Path) -> PrivateDirectory {
 
 #[test]
 fn a_written_checkpoint_loads_and_admits_the_next_block() {
+    run_taira_case(check_checkpoint_roundtrip);
+}
+
+fn check_checkpoint_roundtrip() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);
     let network = NetworkId::from_genesis_hash(store.hash(1));
@@ -103,6 +109,10 @@ fn a_written_checkpoint_loads_and_admits_the_next_block() {
 
 #[test]
 fn the_publisher_computes_the_printed_facts_from_the_file_alone() {
+    run_taira_case(check_published_checkpoint_facts);
+}
+
+fn check_published_checkpoint_facts() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);
     let boundary = *store.kura().taira_encoding_boundary().unwrap();
@@ -154,6 +164,10 @@ fn the_publisher_computes_the_printed_facts_from_the_file_alone() {
 
 #[test]
 fn a_height_outside_the_current_blocks_has_no_checkpoint() {
+    run_taira_case(check_checkpoint_height_bounds);
+}
+
+fn check_checkpoint_height_bounds() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);
     let refused = |height: u64| prepare(&matched, height, "refused.nrt").err().unwrap();
@@ -170,6 +184,10 @@ fn a_height_outside_the_current_blocks_has_no_checkpoint() {
 
 #[test]
 fn only_a_complete_matched_replay_of_the_original_network_is_exported() {
+    run_taira_case(check_export_replay_requirements);
+}
+
+fn check_export_replay_requirements() {
     let (store, report) = adopted();
     let height = store.last_archived() + 1;
     let tip = report.replayed_to;
@@ -210,12 +228,24 @@ fn only_a_complete_matched_replay_of_the_original_network_is_exported() {
         tip_height: chain.height(),
         genesis_hash: chain.genesis().hash(),
     };
+    // Core requires an audited archive before the exporter can read its boundary.
+    assert!(state.kura().taira_encoding_boundary().is_none());
     let error = prepare(&ordinary, 2, "refused.nrt").err().unwrap();
-    assert!(error.contains("no audited archive"), "{error}");
+    let core_error = build_taira_checkpoint(&state.view(), 2).unwrap_err();
+    assert!(
+        matches!(&core_error, ProofError::Portable(reason)
+            if reason.0 == "this node has no audited archive of the original Taira network"),
+        "{core_error}"
+    );
+    assert_eq!(error, core_error.to_string());
 }
 
 #[test]
 fn an_existing_output_is_never_replaced() {
+    run_taira_case(check_checkpoint_no_overwrite);
+}
+
+fn check_checkpoint_no_overwrite() {
     let (store, report) = adopted();
     let matched = replayed(&store, &report);
     let dir = tempfile::tempdir().unwrap();

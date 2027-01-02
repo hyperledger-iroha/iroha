@@ -376,10 +376,8 @@ fn committed_certificate_allocator_refusal_retains_original_slot_and_retries() {
     let owners = read.retained_certificate_owners_for_test().unwrap();
     // The decoder reserves the exact signer bitmap of this committee.
     let bitmap = iroha_sumeragi::types::Bitmap::new(scheduled.epoch.committee.len());
-    let (result, refused) =
-        refuse_one_layout_during(std::alloc::Layout::for_value(bitmap.as_bytes()), || {
-            read.poll()
-        });
+    let layout = std::alloc::Layout::for_value(bitmap.as_bytes());
+    let (result, refused) = refuse_one_layout_during(layout, || read.poll());
     assert!(
         refused,
         "actual certificate bitmap must reach the fallible allocator"
@@ -392,6 +390,7 @@ fn committed_certificate_allocator_refusal_retains_original_slot_and_retries() {
     let (body, qc) = read.poll().unwrap();
     assert_eq!(body.source().height(), 2);
     assert_eq!(qc.height, 2);
+    assert_eq!(std::alloc::Layout::for_value(qc.signers.as_bytes()), layout);
     drop((body, qc));
     assert_eq!(budget.reserved_bytes(), 0);
 }

@@ -33,6 +33,7 @@ pub(crate) const ENROLL: &str = "app_poll_register_v1";
 // 64-hex contract owner segment, so no deployed contract can own these keys.
 const PREFIX: &str = "sc/application_poll_v1/";
 const LIMIT: usize = 100;
+const MAX_STORED_POLL_BYTES: usize = 128 * 1024;
 pub(crate) const CONTEXT_BYTES: u64 = 128 * LIMIT as u64 + 64;
 type Id = [u8; 32];
 // One successful, fee-paying enrollment reserves a complete future entry.
@@ -169,7 +170,7 @@ pub(crate) struct Poll {
 
 impl Poll {
     fn decode(session: Id, bytes: &[u8]) -> Result<Self, ()> {
-        if bytes.len() > 128 * 1024 {
+        if bytes.len() > MAX_STORED_POLL_BYTES {
             return Err(());
         }
         let ((opens, closes, bits), seats, entries, counts): Stored =
@@ -788,5 +789,52 @@ mod tests {
         assert!(b.decided(&NullifierV1::new([9; 128]), 20));
         board.counts[1] = 1;
         assert!(Poll::decode(board.session, &board.encode().unwrap()).is_err());
+    }
+
+    #[test]
+    fn poll_storage_and_enrollment_limits_are_enforced() {
+        let mut poll = Poll {
+            session: [1; 32],
+            opens: 10,
+            closes: 20,
+            bits: 22,
+            seats: Vec::new(),
+            entries: Vec::new(),
+            counts: [0; 3],
+        };
+        for i in 1..=100_u8 {
+            poll.register(9, u64::from(i), [i; 32], [i; 128]).unwrap();
+        }
+        assert!(poll.register(9, 101, [101; 32], [101; 128]).is_err());
+        assert_eq!(poll.seats.len(), LIMIT);
+
+        poll.entries = (1..=100_u8)
+            .map(|i| ([i; 128], (i - 1) % 3, [i; 32], 101, u32::from(i)))
+            .collect();
+        poll.counts = [34, 33, 33];
+        let stored = poll.encode().unwrap();
+        assert!(stored.len() <= MAX_STORED_POLL_BYTES);
+        let restored = Poll::decode(poll.session, &stored).unwrap();
+        assert_eq!(restored.seats, poll.seats);
+        assert_eq!(restored.entries, poll.entries);
+        assert_eq!(restored.counts, poll.counts);
+        assert_eq!(restored.encode().unwrap(), stored);
+
+        // An otherwise valid roster of 101 must fail independently of the byte limit.
+        poll.seats.push(([101; 32], [101; 128], 101));
+        let overfull = poll.encode().unwrap();
+        assert!(overfull.len() <= MAX_STORED_POLL_BYTES);
+        assert!(Poll::decode(poll.session, &overfull).is_err());
+
+        // A well-framed oversized record must fail before Norito allocates the roster.
+        poll.seats.resize(1_024, ([102; 32], [102; 128], 102));
+        let oversized = poll.encode().unwrap();
+        assert!(oversized.len() > MAX_STORED_POLL_BYTES);
+        let (result, usage) = norito::core::with_decode_limits_measured(
+            norito::canonical_decode_limits(oversized.len()),
+            || Poll::decode(poll.session, &oversized),
+        );
+        assert!(result.is_err());
+        assert_eq!(usage.total_allocated_bytes(), 0);
     }
 }

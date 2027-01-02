@@ -9449,12 +9449,15 @@
    "component": "iroha and iroha_cli",
    "role": "consumer",
    "tasks": ["R.3", "R.7", "C.3"],
-   "summary": "Rust client and Taira CLI for the public affine challenge. The Rust client also signs BFV ciphertext requests and verifies signed receipts against the supplied program and configured genesis.",
+   "summary": "The Taira CLI uses the Rust client for the public affine challenge. The deployment scripts check the reported network, profile and output. The Rust client also signs BFV ciphertext requests and verifies signed receipts against the supplied program and configured genesis.",
    "files": [
     {"path": "crates/iroha/src/client.rs", "patterns": ["bfv", "ram_lfe"]},
     {"path": "crates/iroha/src/client/taira_affine.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha/src/client/taira_bfv.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
-    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]}
+    {"path": "crates/iroha_cli/src/taira.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_cli/src/taira_verify_public.rs", "patterns": ["ram_lfe"]},
+    {"path": "scripts/taira_deploy_host.py", "patterns": ["ram_lfe"]},
+    {"path": "scripts/tests/taira_kusd/test_later_runs.py", "patterns": ["ram_lfe"], "test_only": true}
    ]
   },
   {
@@ -9489,18 +9492,15 @@
   {
    "id": "deploy.taira_fhe_governor",
    "role": "consumer",
-   "summary": "Genesis seating that grants one account the scoped permission to govern one Taira FHE policy, and the deployment scripts that pass its public key.",
+   "summary": "Genesis seating grants one account permission to govern one Taira FHE policy. The founding script passes the SCCP operator's public key and checks the scoped grant.",
    "component": "iroha_cli",
    "tasks": ["C.6", "C.7", "C.9"],
    "files": [
     {"path": "crates/iroha_cli/src/deployment_genesis_fixture.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_cli/src/taira_parliament_seating.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_cli/src/taira_parliament_seating_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
-    {"path": "scripts/deploy_taira.py", "patterns": ["fhe"]},
-    {"path": "scripts/taira_deploy_genesis.py", "patterns": ["fhe"]},
-    {"path": "scripts/taira_deploy_host.py", "patterns": ["fhe"]},
-    {"path": "scripts/tests/deploy_taira_test.py", "patterns": ["fhe"], "test_only": true},
-    {"path": "scripts/tests/taira_deploy_genesis_test.py", "patterns": ["fhe"], "test_only": true}
+    {"path": "scripts/taira_deploy_genesis.py", "patterns": ["bfv", "fhe"]},
+    {"path": "scripts/tests/taira_kusd/test_founding.py", "patterns": ["bfv", "fhe"], "test_only": true}
    ]
   },
   {
@@ -9843,11 +9843,13 @@
     {"path": ".github/workflows/platform_native.yml", "patterns": ["fhe", "rns"]},
     {"path": "scripts/taira_release.py", "patterns": ["bfv"]},
     {"path": "scripts/tests/taira_deploy_build_test.py", "patterns": ["bfv"], "test_only": true},
+    {"path": "scripts/tests/taira_kusd/test_own_paths.py", "patterns": ["ram_lfe"], "test_only": true},
     {"path": "scripts/tests/zk_resource_harness_public_delivery_test.py", "patterns": ["bgv", "fhe"], "test_only": true},
     {"path": ".github/workflows/pr.yml", "patterns": ["bgv", "fhe"]},
     {"path": ".oss-scanner/Dockerfile", "patterns": ["fhe"]},
     {"path": "Makefile", "patterns": ["bgv", "fhe", "rns"]},
     {"path": "generated-files.toml", "patterns": ["bgv", "fhe"]},
+    {"path": "pytests/scripts/check_cargo_feature_hygiene_test.py", "patterns": ["fhe"], "test_only": true},
     {"path": "pytests/scripts/workspace_release_gate_test.py", "patterns": ["fhe"], "test_only": true},
     {"path": "scripts/check_cargo_feature_hygiene.py", "patterns": ["bfv", "fhe", "ntt"]},
     {"path": "scripts/check_release_feature_graph.py", "patterns": ["bfv"]},
@@ -10197,6 +10199,17 @@
    "tasks": [],
    "summary": "Two mangled OnceLock vtable symbols for transaction entrypoint hashes contain the RNS substring. The dispatch writer checker performs no residue arithmetic.",
    "files": [{"path": "scripts/formal/fastpq_dispatch_writer.py", "patterns": ["rns"], "evidence": "__RNSNvYNCINvMs0_NtNt"}]
+  },
+  {
+   "id": "formal.kagemusha_mobile_route",
+   "component": "experiments/kagemusha-pq/mobile/route/formal",
+   "role": "tooling",
+   "tasks": [],
+   "summary": "The mobile routing experiment owns the NttDiagonal Lean model and the script that replays it. Both are confined to the experiment.",
+   "files": [
+    {"path": "experiments/kagemusha-pq/mobile/route/formal/NttDiagonal.lean", "patterns": ["ntt"]},
+    {"path": "experiments/kagemusha-pq/mobile/route/formal/replay.sh", "patterns": ["ntt"]}
+   ]
   },
   {
    "id": "formal.isi_models",
