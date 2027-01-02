@@ -640,9 +640,10 @@ fn ironwood_payment_and_bridge_departure_share_a_block() {
         // usable until two weeks after its newest committee. These blocks are of 2027.
         let now = transaction.block_unix_timestamp_ms();
         let mut client = exposure_client(route);
-        client.head.latest_set_id = (1..)
-            .find(|period| ETHEREUM_MAINNET.period_end_ms(*period).unwrap() > now)
-            .unwrap();
+        let period = iroha_sccp::sync_committee_period_at_slot(ETHEREUM_MAINNET.slot_at_ms(now));
+        assert!(ETHEREUM_MAINNET.period_start_ms(period).unwrap() <= now);
+        assert!(now < ETHEREUM_MAINNET.period_end_ms(period).unwrap());
+        client.head.latest_set_id = period;
         store::light_clients::insert(&mut transaction, route, client).expect("fresh light client");
         departure
             .execute(&ALICE_ID, &mut transaction)

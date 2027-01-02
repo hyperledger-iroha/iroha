@@ -112,9 +112,19 @@ impl VerifyPublic {
         eprintln!("Verified public contract {}", json::to_json(&contract)?);
         let token = exercise_token(&client, &config, domain, signers)
             .wrap_err("ordinary token lifecycle")?;
+        eprintln!(
+            "Verified public SCCP registration {}",
+            json::to_json(&token)?
+        );
+        // Reuse the registered issuer. This public challenge contains no private inputs.
+        let affine = client
+            .client()
+            .post_taira_ram_lfe_affine(rand::random())
+            .wrap_err("ordinary RAM-LFE affine evaluation")?;
         let report = norito::json!({
             "network_id": (self.network_id.to_string()),
             "account": (config.account.to_string()),
+            "ram_lfe_affine": (json::to_value(&affine)?),
             "token": token,
             "contract": contract
         });
@@ -286,6 +296,7 @@ fn exercise_token(
         .as_object_mut()
         .ok_or_else(|| eyre!("missing token results"))?;
     fields.insert("sccp".to_owned(), Value::from(hash.to_string()));
+    fields.insert("registered_by".to_owned(), Value::from(account.to_string()));
     fields.insert(
         "registration_height".to_owned(),
         Value::from(receipt.registered_at_height),
@@ -496,6 +507,7 @@ mod tests {
         let domain = DomainId::parse_fully_qualified("ordinary.universal").unwrap();
         assert!(exercise_token(&client, &config, domain, signers).is_err());
         assert!(exercise_contract(&client, "ordinary").is_err());
+        assert!(client.client().post_taira_ram_lfe_affine([1; 32]).is_err());
         let mut output = Vec::new();
         let command = VerifyPublic {
             network_id: network(1),

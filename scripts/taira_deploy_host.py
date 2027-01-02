@@ -556,8 +556,63 @@ def installation(network_id, ports, renderer_sha256):
     return {"action": "adopt", "deployment": base, **evidence}
 
 
-def verify_running(network_id, ports, renderer_sha256, commit, digests):
-    """Prove a repeat deployment is already current, including its companion programs."""
+def validate_public_receipt(report, network_id, algorithms):
+    """Bind the native Applied receipts to every algorithm the validators admit."""
+    guest.need(isinstance(algorithms, list) and algorithms and all(isinstance(a, str) and a for a in algorithms)
+               and len(set(algorithms)) == len(algorithms), "missing or repeated public signing algorithms")
+    guest.need(isinstance(report, dict) and report.get("network_id") == network_id and report.get("account"),
+               "public verification used the wrong network or omitted its account")
+    token, contract = report.get("token"), report.get("contract")
+    guest.need(isinstance(token, dict) and token.get("definition")
+               and isinstance(token.get("registered_by"), str) and token["registered_by"]
+               and token["registered_by"] != report["account"]
+               and type(token.get("registration_height")) is int and token["registration_height"] > 0
+               and isinstance(token.get("transfers"), dict) and set(token["transfers"]) == set(algorithms),
+               "incomplete token, SCCP or signing evidence")
+    guest.need(isinstance(contract, dict) and contract.get("address") and type(contract.get("read")) is int
+               and contract["read"] > 0, "missing contract state readback")
+    hashes = [*token["transfers"].values(), token.get("create"), token.get("mint"), token.get("sccp"),
+              contract.get("deploy"), contract.get("call")]
+    guest.need(all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes)
+               and len(set(hashes)) == len(hashes),
+               "missing or reused public transaction hash")
+    affine = report.get("ram_lfe_affine")
+    guest.need(isinstance(affine, dict) and affine.get("network_id") == network_id
+               and affine.get("production_qualified") is False
+               and all(isinstance(affine.get(k), str) and re.fullmatch("[0-9a-f]{64}", affine[k])
+                       for k in ("challenge", "profile_identity"))
+               and isinstance(affine.get("output"), list) and len(affine["output"]) == 32
+               and all(type(v) is int and 0 <= v <= 256 for v in affine["output"])
+               and type(affine.get("output_level")) is int and affine["output_level"] >= 0
+               and type(affine.get("galois_applications")) is int and affine["galois_applications"] > 0,
+               "missing or invalid public RAM-LFE affine result")
+
+
+def verify_public(cli, network_id, algorithms):
+    """Use the verified Linux CLI without a client file, signing key, or inherited credentials."""
+    guest.need(network_id not in (guest.ORIGINAL_TAIRA, guest.REPLACEABLE_TAIRA),
+               "refusing a public exercise on a retired Taira network")
+    for i, role in enumerate(ROLES):
+        caps = guest.public_get(i, "/v1/accounts/capabilities")
+        names = caps.get("allowed_signing")
+        guest.need(caps.get("network_id") == network_id and caps.get("network_prefix") == 369
+                   and isinstance(names, list) and names and all(isinstance(a, str) and a for a in names)
+                   and sorted(algorithms) == sorted(names),
+                   f"public account policy differs on {role}")
+    # stderr goes to the controller's private verify.stderr, including the failed operation.
+    # Never retry a write after an ambiguous reply. A new run uses entirely new accounts.
+    child = subprocess.run([str(cli), "taira", "verify-public", "--network-id", network_id,
+                            "--public-root", guest.public_origin(network_id)],
+                           cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           env={"LC_ALL": "C", "PATH": guest.ENV["PATH"]}, timeout=900, check=True)
+    guest.need(len(child.stdout) <= 65_536, "public verification receipt exceeds bound")
+    report = json.loads(child.stdout)
+    validate_public_receipt(report, network_id, algorithms)
+    return {"algorithms": algorithms, "public_nexus": report}
+
+
+def verify_running(network_id, ports, renderer_sha256, commit, digests, algorithms=None):
+    """Verify the release under lock before any ordinary-user activity."""
     request = {"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}
     with guest.deployment_locks(request):
         observed = installation(network_id, ports, renderer_sha256)
@@ -592,7 +647,10 @@ def verify_running(network_id, ports, renderer_sha256, commit, digests):
             guest.public_identity(i, expected_commit=commit, minimum_height=deployment["replay_floor"])
             guest.public_probe(i, "/readyz")
             guest.need(state == guest.systemd(unit), f"{role} changed during verification")
-        return {"commit": commit, "network_id": network_id, "verified": True}
+        result = {"commit": commit, "network_id": network_id, "verified": True}
+        if algorithms is not None:
+            result.update(verify_public(directories[0] / "iroha", network_id, algorithms))
+        return result
 
 
 def inspect_host(network_id, ports, renderer_sha256, commit, commission=None, resume=None, reconcile=False):

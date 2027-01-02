@@ -4,10 +4,10 @@
 make deploy-taira
 ```
 
-Updating or repeating an installed release submits no transactions. A fresh
-installation submits the onboarding, funding and canary transactions of the signed
-reset. The separate [public verification](#public-nexus-verification) also writes
-to the testnet. For a local preview use `python3 -B scripts/deploy_taira.py --plan-only`.
+Every run on an installed release, including a repeat, performs
+[public verification](#public-nexus-verification) with fresh accounts and spends
+test XOR. The separate first installation submits the onboarding, funding and
+canary transactions of the signed reset. For a local preview use `python3 -B scripts/deploy_taira.py --plan-only`.
 For read-only diagnostics use `iroha taira doctor`.
 
 Run `make deploy-taira TAIRA_PRESERVE_LEDGER=1` to require an existing
@@ -84,12 +84,18 @@ use the same [public founding recipe](../../crates/iroha_core/src/runtime/catalo
 including SCCP accounting, TON and Solana verification, citizen referenda and
 permissionless token registration. A bridge operator controls test route governance.
 Ordinary token creation, registration and calls require no such role.
+Each validator starts the FASTPQ producer with one worker and the normal
+source and storage limits. Check proof progress separately from transaction finality.
 
-After a fresh installation or repeat, the controller
-checks the programs and four live validators and records the result in the private
-attempt's `verify.json`. A compatible update checks them in its own guest apply.
-No run includes the paid [native exercise](../../crates/iroha_cli/src/taira_verify_public.rs).
-Start it separately with the `iroha` program of the installed release:
+After a compatible update or a repeat, `make deploy-taira` verifies all four
+validators and the installed binaries, checks the signing policy on every seat
+and runs the [native exercise](../../crates/iroha_cli/src/taira_verify_public.rs)
+under the deployment lock. The command writes the evidence to the private
+attempt's `verify.json` before marking the deployment complete. The first
+commissioning ceremony and recovery pin the network before opening it to
+ordinary users. Run the command on the pinned release after commissioning.
+
+To repeat just the public exercise use the installed release's CLI.
 
 ```sh
 iroha taira verify-public --network-id NETWORK_ID --public-root PUBLIC_ORIGIN
@@ -109,6 +115,11 @@ operator account.
    to its issuer.
 5. Verify the SCCP service and have a non-issuer register the token for 10 XOR
    plus fees. Read back the signer, definition and registration height.
+6. Reuse the funded issuer to sign a random public RAM-LFE affine challenge.
+   The SDK checks the BGV profile, all 32 outputs, the output level and the
+   Galois application count. The result records `production_qualified=false`.
+   This check covers only the public affine endpoint. It provides no proof of
+   remote execution or SoraCloud FHE job completion.
 
 The controller can reuse the exact service renderer from a prior private
 deployment attempt when its digest matches the installed configuration.
@@ -1013,7 +1024,8 @@ before any validator stops.
 
 The updater preserves validator signing custody, committed configuration and
 ledger state. This lower-level updater submits no transactions.
-[Public verification](#public-nexus-verification) is a separate command. Scheduling epochs retain the incumbent
+The deployment controller runs [public verification](#public-nexus-verification) after the update.
+Scheduling epochs retain the incumbent
 authenticated authority. Helpers that run as separate services still need their
 own configuration, permissions and credentials. See the
 [Taira deployment notes](../../configs/soranexus/taira/README.md#update-an-existing-testnet).

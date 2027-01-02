@@ -27,6 +27,21 @@ DIGESTS = {name: '%064x' % i for i, (name, _) in enumerate(h.guest.UPDATE_BINARI
 UPDATE = 'update-' + '1' * 32
 
 
+def verified(commit, network):
+    """Include distinct native receipts for all mandatory public operations."""
+    algorithms = list(d.founding.SIGNING_ALGORITHMS)
+    transfers = {name: f"{i:064x}" for i, name in enumerate(algorithms, 10)}
+    return dict(commit=commit, network_id=network, verified=True, algorithms=algorithms,
+                public_nexus=dict(network_id=network, account="new-wallet",
+                                  ram_lfe_affine=dict(network_id=network, challenge="a"*64, profile_identity="b"*64,
+                                                      output=list(range(32)), output_level=0, galois_applications=22,
+                                                      production_qualified=False),
+                                  token=dict(definition="asset", transfers=transfers, registration_height=34,
+                                             registered_by="another-wallet",
+                                             create="1"*64, mint="2"*64, sccp="3"*64),
+                                  contract=dict(address="contract", read=8, deploy="4"*64, call="5"*64)))
+
+
 def installed(network=NEW):
     """The record that the host reports for a completed first installation."""
     return dict(schema='taira.runtime-deployment.v2', provider='ovh', network_id=network,
@@ -91,14 +106,65 @@ class TestController(Case):
 
     def test_same_release_is_only_verified(self):
         self.head.return_value = (OLD, self.profile['signer'])
-        self.run_with({'action': 'adopt', 'deployment': installed()}, dict(commit=OLD, network_id=NEW, verified=True))
+        self.run_with({'action': 'adopt', 'deployment': installed()}, verified(OLD, NEW))
         self.assertEqual(self.asked(), ['inspect_host', 'verify_running'])
         inspection, verification = (call.args[4:] for call in self.remote.call_args_list)
         self.assertEqual(inspection, (NEW, PORTS, RENDERER, OLD, None, None))
-        self.assertEqual(verification, (NEW, PORTS, RENDERER, OLD, DIGESTS))
+        self.assertEqual(verification, (NEW, PORTS, RENDERER, OLD, DIGESTS, list(d.founding.SIGNING_ALGORITHMS)))
         done, = self.state.glob('attempt-*/completed.json')
         self.assertEqual(d.read(done), dict(commit=OLD, network_id=NEW, fresh_genesis=False))
         self.assertEqual(d.read(self.anchor), {'network_id': NEW})
+
+    def test_incomplete_paid_exercise_keeps_anchor_without_completion(self):
+        self.head.return_value = (OLD, self.profile['signer'])
+        for drop in ("sccp", "transfers", "registration_height", "registered_by"):
+            result = verified(OLD, NEW)
+            del result["public_nexus"]["token"][drop]
+            with self.subTest(drop), self.assertRaises(RuntimeError):
+                self.run_with({"action": "adopt", "deployment": installed()}, result)
+            self.assert_pinned_and_unfinished()
+        result = verified(OLD, NEW)
+        result["public_nexus"]["token"]["sccp"] = result["public_nexus"]["contract"]["call"]
+        with self.assertRaisesRegex(RuntimeError, "reused"):
+            self.run_with({"action": "adopt", "deployment": installed()}, result)
+        self.assert_pinned_and_unfinished()
+
+    def test_exercise_requires_nonissuer_and_checked_affine_result(self):
+        result = verified(OLD, NEW)
+        report = result["public_nexus"]
+        report["token"]["registered_by"] = report["account"]
+        with self.assertRaisesRegex(RuntimeError, "SCCP"):
+            h.validate_public_receipt(report, NEW, result["algorithms"])
+        for change in (None, {"network_id": OTHER}, {"production_qualified": True}, {"output": [0] * 31},
+                       {"output": [257] * 32}, {"challenge": "bad"}, {"galois_applications": 0}):
+            report = verified(OLD, NEW)["public_nexus"]
+            if change is None:
+                del report["ram_lfe_affine"]
+            else:
+                report["ram_lfe_affine"].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "RAM-LFE"):
+                h.validate_public_receipt(report, NEW, result["algorithms"])
+
+    def test_public_exercise_uses_fresh_credentials_and_all_four_policies(self):
+        result = verified(OLD, NEW)
+        names = result["algorithms"]
+        policy = dict(network_id=NEW, network_prefix=369, allowed_signing=names)
+        read = self.on(h.guest, "public_get", return_value=policy)
+        run = self.on(h.subprocess, "run")
+        run.return_value.stdout = json.dumps(result["public_nexus"]).encode()
+        self.assertEqual(h.verify_public(Path("/installed/iroha"), NEW, names)["public_nexus"],
+                         result["public_nexus"])
+        self.assertEqual([c.args for c in read.call_args_list], [(i, "/v1/accounts/capabilities") for i in range(4)])
+        self.assertEqual(run.call_args.args[0], ["/installed/iroha", "taira", "verify-public", "--network-id",
+                                                NEW, "--public-root", "https://taira.sora.org:9445"])
+        self.assertEqual(set(run.call_args.kwargs["env"]), {"PATH", "LC_ALL"})
+        run.reset_mock()
+        read.side_effect = [policy] * 3 + [dict(policy, allowed_signing=names[:-1])]
+        with self.assertRaisesRegex(RuntimeError, "policy differs"):
+            h.verify_public(Path("/installed/iroha"), NEW, names)
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            h.verify_public(Path("/installed/iroha"), h.guest.REPLACEABLE_TAIRA, names)
+        run.assert_not_called()
 
     def test_unproved_repeat_is_not_reported_as_complete(self):
         self.head.return_value = (OLD, self.profile['signer'])
@@ -132,8 +198,8 @@ class TestController(Case):
 
     def test_other_release_goes_through_the_updater(self):
         phases = self.updater()
-        self.run_with({'action': 'adopt', 'deployment': installed()})
-        self.assertEqual((phases, self.asked()), (['observe', 'update'], ['inspect_host']))
+        self.run_with({'action': 'adopt', 'deployment': installed()}, verified(REV, NEW))
+        self.assertEqual((phases, self.asked()), (['observe', 'update'], ['inspect_host', 'verify_running']))
         done, = self.state.glob('attempt-*/completed.json')
         self.assertEqual(d.read(done), dict(commit=REV, network_id=NEW, fresh_genesis=False))
         self.assertEqual(d.read(self.anchor), {'network_id': NEW})

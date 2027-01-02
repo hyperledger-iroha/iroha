@@ -49,7 +49,6 @@ def frame(name, header=b'NRT0' + bytes(36), length=None):
 
 
 FHE = dict(schema_version=1, service_name='taira_fhe_check', policy_name='taira_bfv_exact_lift')
-PRODUCER = dict(on=dict(worker_threads=1), still=dict(worker_threads=1, max_source_entries=1, max_source_statements=1))
 
 
 # Kagami writes the module and no default.
@@ -279,14 +278,13 @@ class TestFounding(TestCase):
 
         line, = re.findall(r'^OUTBOUND_KEYS = (.*)$', Path(g.__file__).read_text(), re.M)
         outbound = literal_eval(line)
-        for form in PRODUCER:
-            with patch.multiple(g, OUTBOUND_KEYS=outbound, FASTPQ_FORM=form):
-                written = g._settings(Path('/run'), g.SLUGS[0])
-            for table, settings in written.items():
-                body = fields('Root', *table.split('.'))
-                for name in settings:
-                    with self.subTest(table, name=name):
-                        self.assertRegex(body, rf'\n    pub {name}: ')
+        with patch.object(g, 'OUTBOUND_KEYS', outbound):
+            written = g._settings(Path('/run'), g.SLUGS[0])
+        for table, settings in written.items():
+            body = fields('Root', *table.split('.'))
+            for name in settings:
+                with self.subTest(table, name=name):
+                    self.assertRegex(body, rf'\n    pub {name}: ')
         # The generator and the seating command must mean the same folder and file.
         made = (crates / 'iroha_deploy/src/sora_network.rs').read_text().split('fn sccp_outbound_dir(', 1)[1].split('\n}\n', 1)[0]
         for name in ('"peer{peer_index}"', '"sccp-outbound"'):
@@ -306,7 +304,7 @@ class TestFounding(TestCase):
                 source_storage_budget_bytes=3 * 2**30, stream_storage_budget_bytes=3 * 2**29, manifest_store_dir='local'))
             outbound = f'{self.output}/outbound/{role}'
             self.assertEqual(tomllib.loads(after)['sumeragi'], dict(role='validator', xmss_issuer_dir=issuer, sccp_fixture_dir=outbound))
-            self.assertEqual(tomllib.loads(after)['zk'], dict(fastpq=dict(producer=PRODUCER['on'])))
+            self.assertEqual(tomllib.loads(after)['zk'], dict(fastpq=dict(producer=dict(worker_threads=1))))
             self.assertEqual(tomllib.loads(after)['queue'], dict(capacity=1024, capacity_per_user=256, transaction_time_to_live_ms=600000))
             self.assertEqual(after.replace('[queue]\ncapacity = 1024\ncapacity_per_user = 256\n', '[queue]\ncapacity = 20000\ncapacity_per_user = 20000\n').removesuffix('\n[zk.fastpq.producer]\nworker_threads = 1\n' + DEFAULT).replace('[torii]\nquery_fanout_max_retained_bytes = 2560000000\nattachments_global_max_bytes = 268435456\nzk_prover_reports_max_bytes = 67108864\n', '[torii]\n')
                              .replace('[torii.da_ingest]\nsource_storage_budget_bytes = 3221225472\nstream_storage_budget_bytes = 1610612736\n', '[torii.da_ingest]\n')
@@ -357,19 +355,17 @@ class TestFounding(TestCase):
                 with self.subTest(message, place=place), self.assertRaisesRegex(ValueError, rf'peer{named}\.toml ' + re.escape(message)):
                     self.found(manifest(RECIPE), sign=signed)
 
-    def test_one_constant_says_whether_the_validators_make_fastpq_proofs(self):
-        self.assertEqual(g.FASTPQ_FORM, 'on')
+    def test_all_four_validators_prove_with_the_normal_source_limits(self):
         table = '[zk.fastpq.producer]\n'
-        for form, lines in PRODUCER.items():
-            with self.subTest(form), patch.object(g, 'FASTPQ_FORM', form), patch.dict(os.environ, FASTPQ_FORM='other'):
-                # Kagami writes no such table today. One that it writes later keeps what it says.
-                self.found(manifest(RECIPE), configs=[
-                    config(), config(more='[zk.fastpq]\nproof_sidecar_queue_cap = 9\n'), config(more=table), config(more=table + 'poll_interval_ms = 9\n')])
-                self.assertEqual([tomllib.loads(text)['zk']['fastpq'] for text in self.configs], [
-                    dict(producer=lines), dict(proof_sidecar_queue_cap=9, producer=lines), dict(producer=lines), dict(producer=dict(lines, poll_interval_ms=9))])
-                for name in lines:
-                    with self.assertRaisesRegex(ValueError, r'peer1\.toml must have one table zk\.fastpq\.producer '):
-                        self.found(manifest(RECIPE), configs=[config(), config(more=f'{table}{name} = 1\n'), config(), config()])
+        lines = dict(worker_threads=1)
+        # Kagami writes no such table today. One that it writes later keeps what it says.
+        self.found(manifest(RECIPE), configs=[
+            config(), config(more='[zk.fastpq]\nproof_sidecar_queue_cap = 9\n'), config(more=table), config(more=table + 'poll_interval_ms = 9\n')])
+        self.assertEqual([tomllib.loads(text)['zk']['fastpq'] for text in self.configs], [
+            dict(producer=lines), dict(proof_sidecar_queue_cap=9, producer=lines), dict(producer=lines), dict(producer=dict(lines, poll_interval_ms=9))])
+        for name in lines:
+            with self.assertRaisesRegex(ValueError, r'peer1\.toml must have one table zk\.fastpq\.producer '):
+                self.found(manifest(RECIPE), configs=[config(), config(more=f'{table}{name} = 1\n'), config(), config()])
 
     def test_a_config_that_cannot_take_the_read_pool_stops_the_founding(self):
         table = '[torii]\naddress = "local"\n'
