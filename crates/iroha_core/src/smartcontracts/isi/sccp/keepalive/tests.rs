@@ -210,7 +210,7 @@ fn keepalive_k3_k5_require_standalone_ed25519_due_time_and_empty_fee() {
 
 #[test]
 fn keepalive_k4_proposes_only_a_direct_carrier_of_the_exact_shape() {
-    use iroha_data_model::transaction::{SealedTransactionReveal, TransactionBuilder};
+    use iroha_data_model::transaction::{TransactionBuilder, signed::SealedTransactionReveal};
 
     let key = iroha_crypto::KeyPair::try_from_seed(vec![4; 32], Algorithm::Ed25519).unwrap();
     let signed = |metadata| {
