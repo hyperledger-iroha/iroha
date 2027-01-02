@@ -115,6 +115,11 @@ operator account.
    to its issuer.
 5. Verify the SCCP service and have a non-issuer register the token for 10 XOR
    plus fees. Read back the signer, definition and registration height.
+6. Reuse the funded issuer to sign a random public RAM-LFE affine challenge.
+   The SDK checks the BGV profile, all 32 outputs, the output level and the
+   Galois application count. The result records `production_qualified=false`.
+   This check covers only the public affine endpoint. It provides no proof of
+   remote execution or SoraCloud FHE job completion.
 
 The controller can reuse the exact service renderer from a prior private
 deployment attempt when its digest matches the installed configuration.

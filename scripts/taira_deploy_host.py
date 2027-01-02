@@ -564,6 +564,8 @@ def validate_public_receipt(report, network_id, algorithms):
                "public verification used the wrong network or omitted its account")
     token, contract = report.get("token"), report.get("contract")
     guest.need(isinstance(token, dict) and token.get("definition")
+               and isinstance(token.get("registered_by"), str) and token["registered_by"]
+               and token["registered_by"] != report["account"]
                and type(token.get("registration_height")) is int and token["registration_height"] > 0
                and isinstance(token.get("transfers"), dict) and set(token["transfers"]) == set(algorithms),
                "incomplete token, SCCP or signing evidence")
@@ -574,6 +576,16 @@ def validate_public_receipt(report, network_id, algorithms):
     guest.need(all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes)
                and len(set(hashes)) == len(hashes),
                "missing or reused public transaction hash")
+    affine = report.get("ram_lfe_affine")
+    guest.need(isinstance(affine, dict) and affine.get("network_id") == network_id
+               and affine.get("production_qualified") is False
+               and all(isinstance(affine.get(k), str) and re.fullmatch("[0-9a-f]{64}", affine[k])
+                       for k in ("challenge", "profile_identity"))
+               and isinstance(affine.get("output"), list) and len(affine["output"]) == 32
+               and all(type(v) is int and 0 <= v <= 256 for v in affine["output"])
+               and type(affine.get("output_level")) is int and affine["output_level"] >= 0
+               and type(affine.get("galois_applications")) is int and affine["galois_applications"] > 0,
+               "missing or invalid public RAM-LFE affine result")
 
 
 def verify_public(cli, network_id, algorithms):

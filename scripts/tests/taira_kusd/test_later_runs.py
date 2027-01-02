@@ -33,7 +33,11 @@ def verified(commit, network):
     transfers = {name: f"{i:064x}" for i, name in enumerate(algorithms, 10)}
     return dict(commit=commit, network_id=network, verified=True, algorithms=algorithms,
                 public_nexus=dict(network_id=network, account="new-wallet",
+                                  ram_lfe_affine=dict(network_id=network, challenge="a"*64, profile_identity="b"*64,
+                                                      output=list(range(32)), output_level=0, galois_applications=22,
+                                                      production_qualified=False),
                                   token=dict(definition="asset", transfers=transfers, registration_height=34,
+                                             registered_by="another-wallet",
                                              create="1"*64, mint="2"*64, sccp="3"*64),
                                   contract=dict(address="contract", read=8, deploy="4"*64, call="5"*64)))
 
@@ -113,7 +117,7 @@ class TestController(Case):
 
     def test_incomplete_paid_exercise_keeps_anchor_without_completion(self):
         self.head.return_value = (OLD, self.profile['signer'])
-        for drop in ("sccp", "transfers", "registration_height"):
+        for drop in ("sccp", "transfers", "registration_height", "registered_by"):
             result = verified(OLD, NEW)
             del result["public_nexus"]["token"][drop]
             with self.subTest(drop), self.assertRaises(RuntimeError):
@@ -124,6 +128,22 @@ class TestController(Case):
         with self.assertRaisesRegex(RuntimeError, "reused"):
             self.run_with({"action": "adopt", "deployment": installed()}, result)
         self.assert_pinned_and_unfinished()
+
+    def test_exercise_requires_nonissuer_and_checked_affine_result(self):
+        result = verified(OLD, NEW)
+        report = result["public_nexus"]
+        report["token"]["registered_by"] = report["account"]
+        with self.assertRaisesRegex(RuntimeError, "SCCP"):
+            h.validate_public_receipt(report, NEW, result["algorithms"])
+        for change in (None, {"network_id": OTHER}, {"production_qualified": True}, {"output": [0] * 31},
+                       {"output": [257] * 32}, {"challenge": "bad"}, {"galois_applications": 0}):
+            report = verified(OLD, NEW)["public_nexus"]
+            if change is None:
+                del report["ram_lfe_affine"]
+            else:
+                report["ram_lfe_affine"].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "RAM-LFE"):
+                h.validate_public_receipt(report, NEW, result["algorithms"])
 
     def test_public_exercise_uses_fresh_credentials_and_all_four_policies(self):
         result = verified(OLD, NEW)
