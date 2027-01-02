@@ -853,7 +853,7 @@ mod tests {
             .vault_deposit_queries
             .get(&root.services_profile)
             .filter(|vault| root.active.contains(vault))
-            .map_or("none".to_owned(), |vault| hex::encode(vault.0));
+            .map_or_else(|| "none".to_owned(), |vault| hex::encode(vault.0));
         println!("selection_id_hex={}", hex::encode(root.id().unwrap().0));
         println!("services_profile={}", hex::encode(root.services_profile.0));
         println!("signed_vault_deposit={vault}");

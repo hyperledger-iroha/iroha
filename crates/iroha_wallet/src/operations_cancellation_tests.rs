@@ -51,7 +51,7 @@ fn bootstrap_polling_keeps_the_original_signal_and_shortest_deadline() {
         .with_bootstrap_cancellation(Arc::clone(&signal))
         .unwrap();
     assert_eq!(ordinary.submission_poll_cap(), None);
-    let shorter = deadline - Duration::from_secs(10);
+    let shorter = deadline.checked_sub(Duration::from_secs(10)).unwrap();
     let bounded = bootstrap
         .with_deadline(shorter)
         .unwrap()

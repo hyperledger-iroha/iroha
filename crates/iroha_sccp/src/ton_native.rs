@@ -5166,9 +5166,9 @@ mod tests {
         (arena.boc(block), arena.hash(new))
     }
 
-    fn opened_state_hash(block: &[u8]) -> Option<Option<H256>> {
+    fn opened_block(block: &[u8]) -> Option<TonParsedBlock> {
         let (boc, computed, root) = parse_canonical_single_root_boc(block)?;
-        Some(ton_parse_block(&boc, &computed, root)?.new_state_hash)
+        ton_parse_block(&boc, &computed, root)
     }
 
     #[test]
@@ -5180,7 +5180,11 @@ mod tests {
             (3, COMPACT),
         ] {
             let (block, new_state) = state_update_block(flags, update, None);
-            assert_eq!(opened_state_hash(&block), Some(Some(new_state)), "{flags}");
+            assert_eq!(
+                opened_block(&block).unwrap().new_state_hash,
+                Some(new_state),
+                "{flags}"
+            );
             assert_eq!(ton_header_key_block_v1(&block), Some((8, false, 0)));
         }
         for (flags, update) in [
@@ -5193,7 +5197,7 @@ mod tests {
             (0x83, COMPACT),
         ] {
             let (block, _) = state_update_block(flags, update, None);
-            assert_eq!(opened_state_hash(&block), None, "{flags}");
+            assert!(opened_block(&block).is_none(), "{flags}");
         }
     }
 
@@ -5203,7 +5207,10 @@ mod tests {
         // The old state's hash is carried, not opened.
         let (block, new_state) =
             state_update_block(3, compact(4, Some((1, 1)), StateProofCell::New), None);
-        assert_eq!(opened_state_hash(&block), Some(Some(new_state)));
+        assert_eq!(
+            opened_block(&block).unwrap().new_state_hash,
+            Some(new_state)
+        );
         for (name, update) in [
             ("tag", compact(2, None, StateProofCell::New)),
             ("new hash", compact(4, Some((33, 1)), StateProofCell::New)),
@@ -5217,7 +5224,7 @@ mod tests {
             ("bare state", compact(4, None, StateProofCell::Bare)),
         ] {
             let (block, _) = state_update_block(3, update, None);
-            assert_eq!(opened_state_hash(&block), None, "{name}");
+            assert!(opened_block(&block).is_none(), "{name}");
         }
     }
 

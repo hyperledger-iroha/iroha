@@ -384,10 +384,15 @@ pub fn read_final(
             .ok_or(OutboundErrorV1::Source("height out of range"))
     };
     let (from, to) = (position(first)?, position(last)?);
-    if first < 2 || first > last || to.get() - from.get() >= MAX_BATCH || to.get() > view.height() {
+    if first < 2 || first > last {
         return Err(OutboundErrorV1::Source("height out of range"));
     }
-    let mut receipts = Vec::with_capacity(to.get() - from.get() + 1);
+    let end = to.get();
+    let count = end - from.get() + 1;
+    if count > MAX_BATCH || end > view.height() {
+        return Err(OutboundErrorV1::Source("height out of range"));
+    }
+    let mut receipts = Vec::with_capacity(count);
     let mut failure = None;
     view.canonical_history()
         .visit_executed_backwards_from_checkpoints(
@@ -411,7 +416,7 @@ pub fn read_final(
     if let Some(error) = failure {
         return Err(error);
     }
-    if receipts.len() != to.get() - from.get() + 1 {
+    if receipts.len() != count {
         return Err(OutboundErrorV1::Source("incomplete history walk"));
     }
     receipts.reverse();

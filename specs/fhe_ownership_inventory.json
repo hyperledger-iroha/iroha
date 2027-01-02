@@ -9489,18 +9489,15 @@
   {
    "id": "deploy.taira_fhe_governor",
    "role": "consumer",
-   "summary": "Genesis seating that grants one account the scoped permission to govern one Taira FHE policy, and the deployment scripts that pass its public key.",
+   "summary": "Genesis seating grants one account permission to govern one Taira FHE policy. The founding script passes the SCCP operator's public key and checks the scoped grant.",
    "component": "iroha_cli",
    "tasks": ["C.6", "C.7", "C.9"],
    "files": [
     {"path": "crates/iroha_cli/src/deployment_genesis_fixture.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_cli/src/taira_parliament_seating.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_cli/src/taira_parliament_seating_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
-    {"path": "scripts/deploy_taira.py", "patterns": ["fhe"]},
-    {"path": "scripts/taira_deploy_genesis.py", "patterns": ["fhe"]},
-    {"path": "scripts/taira_deploy_host.py", "patterns": ["fhe"]},
-    {"path": "scripts/tests/deploy_taira_test.py", "patterns": ["fhe"], "test_only": true},
-    {"path": "scripts/tests/taira_deploy_genesis_test.py", "patterns": ["fhe"], "test_only": true}
+    {"path": "scripts/taira_deploy_genesis.py", "patterns": ["bfv", "fhe"]},
+    {"path": "scripts/tests/taira_kusd/test_founding.py", "patterns": ["bfv", "fhe"], "test_only": true}
    ]
   },
   {
@@ -9843,6 +9840,7 @@
     {"path": ".github/workflows/platform_native.yml", "patterns": ["fhe", "rns"]},
     {"path": "scripts/taira_release.py", "patterns": ["bfv"]},
     {"path": "scripts/tests/taira_deploy_build_test.py", "patterns": ["bfv"], "test_only": true},
+    {"path": "scripts/tests/taira_kusd/test_own_paths.py", "patterns": ["ram_lfe"], "test_only": true},
     {"path": "scripts/tests/zk_resource_harness_public_delivery_test.py", "patterns": ["bgv", "fhe"], "test_only": true},
     {"path": ".github/workflows/pr.yml", "patterns": ["bgv", "fhe"]},
     {"path": ".oss-scanner/Dockerfile", "patterns": ["fhe"]},

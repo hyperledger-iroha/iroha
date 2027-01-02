@@ -149,7 +149,6 @@ fn one_record_decode_leaves_the_rest_of_a_shared_pool_to_others() {
     let source = source_with_account();
     let pool = AllocationBudget::new(1 << 30);
     let owner = RetainedSccpGeneration::decode_canonical(&source.encode(), &pool)
-        .ok()
         .expect("the record decodes within its canonical bound");
     assert_eq!(&*owner, &source);
     assert!(

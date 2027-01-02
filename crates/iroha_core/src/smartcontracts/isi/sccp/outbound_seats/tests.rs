@@ -62,7 +62,7 @@ fn judge(
     match stx.prepare_parameter_change(&Parameter::Custom(parameter), None, None) {
         Ok(_) => Ok(()),
         Err(ParameterChangeError::Invalid(reason)) => Err(reason),
-        Err(_) => panic!("a verdict, not a local refusal"),
+        Err(error) => panic!("expected a verdict, got a local refusal ({error})"),
     }
 }
 

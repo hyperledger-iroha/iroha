@@ -18653,7 +18653,7 @@
       },
       {
         "path": "crates/iroha_config/src/parameters/defaults.rs",
-        "reason": "The offline safety record inspector in crates/iroha_core/src/sumeragi/records.rs checks file lengths against iroha_sumeragi::safety::MAX_RECORD_BYTES. The import scan also finds the identically named configuration constant for the largest canonical ILS1 issuer record. The configuration parser uses it to size the issuer’s local store. It sets no limit on safety records, transactions or blocks.",
+        "reason": "The offline safety record inspector in crates/iroha_core/src/sumeragi/records.rs checks file lengths against iroha_sumeragi::safety::MAX_RECORD_BYTES. The import scan also finds the identically named configuration constant for the largest canonical ILS1 issuer record. The configuration parser uses it to size the issuer\u2019s local store. It sets no limit on safety records, transactions or blocks.",
         "symbols": [
           "MAX_RECORD_BYTES"
         ],

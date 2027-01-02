@@ -82,19 +82,25 @@ class CsharpTestRunnerTests(unittest.TestCase):
 
     def test_launchers_use_canonical_runner_and_execute_requested_filters(self) -> None:
         version = json.loads((REPO_ROOT / "csharp/global.json").read_text())["sdk"]["version"]
+        project = "tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj"
+        privacy_classes = (
+            "Hyperledger.Iroha.Sdk.Tests.PrivacyNativeTests",
+            "Hyperledger.Iroha.Sdk.Tests.PrivacyExact12CapabilityManifestV1Tests",
+            "Hyperledger.Iroha.Sdk.Tests.PrivacyExact12FixtureCodecV1Tests",
+            "Hyperledger.Iroha.Sdk.Tests.VerifyingKeyBackendTagTests",
+        )
         for privacy in (False, True):
             with self.subTest(privacy=privacy):
                 result, calls = self.run_launcher(privacy, version)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                tests = calls[1:]
-                self.assertEqual(len(tests), 5 if privacy else 1)
-                for call in tests:
+                flag = "--filter-class" if privacy else "--filter-method"
+                filters = privacy_classes if privacy else ("*RegisterSoraFsPinManifestAsync*",)
+                self.assertEqual(
+                    [call["args"] for call in calls],
+                    [["--version"]] + [["test", "--project", project, "--", flag, name] for name in filters],
+                )
+                for call in calls:
                     self.assertEqual(call["pin"]["sdk"]["version"], version)
-                    self.assertIn("--filter-class" if privacy else "--filter-method", call["args"])
-                if privacy:
-                    self.assertIn("Hyperledger.Iroha.Sdk.Tests.PrivacyNativeTests", tests[0]["args"])
-                else:
-                    self.assertIn("*RegisterSoraFsPinManifestAsync*", tests[0]["args"])
 
     def test_launchers_reject_retired_sdk_before_testing(self) -> None:
         for privacy in (False, True):

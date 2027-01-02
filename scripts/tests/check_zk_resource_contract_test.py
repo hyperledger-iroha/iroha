@@ -570,7 +570,9 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
             "BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::DecodeUnavailable(") in selected
     assert "other => BallotBudgetErrorV1::Unavailable(" in selected
     assert ("            reservations: ballot.max_verification_reservations_per_block,\n"
+            "            applications: 0,\n"
             "            bytes: ballot.max_verifier_input_bytes_per_block,\n") in budget
+    assert "budget.charge_application(bytes, has_parliament())?;" in budget
     assert re.search(
         r"self\s*\.reservations\s*\.checked_sub\(1\)\s*\.ok_or\(BallotBudgetErrorV1::Reservations \{",
         budget,
@@ -604,13 +606,19 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
                    for record in CONTRACT["completeness"]["excluded"])
     queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in queue_source
-    # Proof work shares one pool, which starts nothing above the configured concurrency.
-    assert "self.ballot_verifiers" in queue_source
-    assert ".verify(admitted, envelope, &self.ballot_bounds, now_ms)" in queue_source
+    # Both classes must reserve against their own limit and the queue-wide limit.
+    queue = CHECKER["normalize"](queue_source)
+    assert "self.ballot_verifiers.verify( admitted, envelope, (&self.ballot_bounds, &class), now_ms, )" in queue
+    assert "self.ballot_verifiers.with_application_slot( (&self.ballot_bounds, &class), now_ms," in queue
     pool_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in pool_source
-    assert "if self.active.len() >= bounds.verifier_concurrency.get()" in pool_source
-    assert "if !pool.reserve(bounds, priority, now) {" in pool_source
+    pools = CHECKER["normalize"](pool_source)
+    assert ("let aggregate_ready = self.parliament.active.len() + self.applications.active.len() "
+            "< total.verifier_concurrency.get() && rate.take(") in pools
+    assert "if !T::select(self).reserve_if(class, priority, now, aggregate_ready) {" in pools
+    assert "if !aggregate_ready || self.active.len() >= bounds.verifier_concurrency.get()" in pools
+    assert "if !pool.reserve::<Cached>((total, bounds), priority, now) {" in pools
+    assert "if !pools.reserve::<ApplicationRefusal>((total, bounds), priority, now) {" in pools
     relation_ids = {item["id"] for item in CONTRACT["relations"]}
     for item in CONTRACT["declared"]:
         assert item["status"] == "not_implemented"

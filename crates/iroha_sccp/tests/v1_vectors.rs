@@ -197,7 +197,7 @@ fn direction_payload(
     index: u64,
 ) -> SccpTransferPayloadV1 {
     let bound = source.amount_bound().or_else(|| target.amount_bound());
-    let amount = bound.map_or(1_500_000_000 + u128::from(index), |bound| bound - 1);
+    let amount = bound.map_or_else(|| 1_500_000_000 + u128::from(index), |bound| bound - 1);
     if source == SccpNetworkV1::SoraTaira {
         // Core records these exact testnet vectors from an account that can hold the asset.
         let sender = if target.source_chain() == SccpNetworkV1::TonTestnet
