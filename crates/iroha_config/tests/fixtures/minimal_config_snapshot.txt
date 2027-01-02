@@ -787,6 +787,7 @@ Root {
             max_observers: None,
         },
         records_dir: "./storage-sumeragi-records",
+        xmss_issuer_dir: None,
         installation_log: "./storage-sumeragi-installation.log",
         retired_keys: [],
     },

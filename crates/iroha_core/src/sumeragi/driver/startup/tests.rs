@@ -1045,6 +1045,12 @@ fn pending_transfer_retains_original_startup_charge_until_worker_join() {
     let receiving = startup_observed(|| pending.original_join_wait_entered_for_test());
     let after = owners.budget.reserved_bytes();
     let still_blocked = owners.executor.waiting() == 1;
+    // Queue Stop before the executor can send its build completion on the
+    // same input channel. Otherwise the fake store can retain a paid body
+    // after all startup workers have joined.
+    if let Some(original) = running.as_mut() {
+        original.request_shutdown();
+    }
     drop(release);
     if let Some(original) = running {
         original.shutdown();

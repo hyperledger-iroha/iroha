@@ -836,7 +836,7 @@
     "schema_version": 1
   },
   "baseline": {
-    "manifest_fingerprint": "sha256:1d42812d2912cab5af1ede4c9482fec4c78b457e5de055607251c671956322e3",
+    "manifest_fingerprint": "sha256:1d710adbeedc0eb79c2ef62034ade5444fea1058cd1a3baf57d62626bc1001bc",
     "refresh_command": "python3 scripts/check_dependency_budget.py --config ci/dependency_budget.json --write-baseline"
   },
   "denied_required_packages": [
@@ -863,9 +863,9 @@
     "iroha-cli-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1217,
-        "declared_external_dependency_edges": 684,
-        "declared_external_packages": 160,
+        "declared_dependency_edges": 1218,
+        "declared_external_dependency_edges": 685,
+        "declared_external_packages": 161,
         "declared_local_packages": 106,
         "declared_path_packages": 7,
         "declared_workspace_packages": 99,
@@ -943,9 +943,9 @@
     "iroha3d-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1213,
-        "declared_external_dependency_edges": 693,
-        "declared_external_packages": 168,
+        "declared_dependency_edges": 1214,
+        "declared_external_dependency_edges": 694,
+        "declared_external_packages": 169,
         "declared_local_packages": 103,
         "declared_path_packages": 7,
         "declared_workspace_packages": 96,
@@ -963,9 +963,9 @@
     "workspace-all-targets": {
       "include_root_dev_dependencies": true,
       "limits": {
-        "declared_dependency_edges": 2420,
-        "declared_external_dependency_edges": 1252,
-        "declared_external_packages": 209,
+        "declared_dependency_edges": 2421,
+        "declared_external_dependency_edges": 1253,
+        "declared_external_packages": 210,
         "declared_local_packages": 154,
         "declared_path_packages": 7,
         "declared_workspace_packages": 147,

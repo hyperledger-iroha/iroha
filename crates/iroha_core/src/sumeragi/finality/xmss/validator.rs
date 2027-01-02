@@ -106,7 +106,25 @@ impl ValidatorV1 {
     /// # Errors
     /// Requires a new private directory, an ML-DSA identity and a supported tree.
     pub fn enroll(path: &Path, validator: &PublicKey, depth: u32) -> io::Result<[u8; 40]> {
-        if !(2..=32).contains(&depth)
+        Self::enroll_with_threads(path, validator, depth, 1)
+    }
+
+    /// Generate one new enrollment using at most `threads` tree builders.
+    /// Only the original caller creates and publishes private custody.
+    ///
+    /// # Errors
+    /// As for [`Self::enroll`]. Invalid worker counts are rejected before
+    /// opening the directory. Worker failures prevent publication.
+    pub fn enroll_with_threads(
+        path: &Path,
+        validator: &PublicKey,
+        depth: u32,
+        threads: usize,
+    ) -> io::Result<[u8; 40]> {
+        use fastpq_xmss_receiver::enrollment::{MAX_ENROLLMENT_THREADS, enrollment_key};
+
+        if !(1..=MAX_ENROLLMENT_THREADS).contains(&threads)
+            || !(2..=32).contains(&depth)
             || validator.try_algorithm().ok() != Some(iroha_crypto::Algorithm::MlDsa)
         {
             return Err(invalid());
@@ -120,7 +138,7 @@ impl ValidatorV1 {
         owner.try_lock().map_err(io::Error::from)?;
         dir.require_same_lock(LOCK, &owner)?;
         let seed = Zeroizing::new(rand::random::<[u8; 32]>());
-        let key = ValidatorKey::pruned(&seed, depth).ok_or_else(invalid)?;
+        let key = enrollment_key(&seed, depth, threads)?;
         let public = key.public_key().to_bytes();
         dir.write_atomic(SEED, seed.as_slice(), PublishMode::CreateNew)?;
         dir.write_atomic(CACHE, &key.cache_to_bytes(), PublishMode::CreateNew)?;
@@ -438,7 +456,11 @@ mod tests {
         let path = dir.path().join("private");
         let pair = iroha_crypto::KeyPair::from_seed(vec![77; 32], iroha_crypto::Algorithm::MlDsa);
         let pk = pair.public_key();
-        let key = ValidatorV1::enroll(&path, pk, 4).unwrap();
+        for workers in [0, 65] {
+            assert!(ValidatorV1::enroll_with_threads(&path, pk, 4, workers).is_err());
+            assert!(!path.exists());
+        }
+        let key = ValidatorV1::enroll_with_threads(&path, pk, 4, 4).unwrap();
         let cached = ValidatorV1::open_checked(&path, pk, Some(&key)).unwrap();
         assert_eq!(cached.credential(), key);
         drop(cached);

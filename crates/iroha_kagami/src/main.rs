@@ -528,6 +528,35 @@ mod tests {
     fn checked_in_markdown_help_matches_generated_help() {
         let generated = iroha_cli_docs::render_markdown(Cli::command());
         let checked_in = include_str!("../CommandLineHelp.md");
+        // The release profile adds one command tree. Check the entire rendering
+        // in both profiles while sharing the default command reference.
+        #[cfg(feature = "xmss-finality")]
+        let checked_in = {
+            let mut reference = checked_in.to_owned();
+            for (anchor, addition) in [
+                (
+                    "* [`kagami keys`",
+                    concat!(
+                        "* [`kagami xmss`↴](#kagami-xmss)\n",
+                        "* [`kagami xmss enroll`↴](#kagami-xmss-enroll)\n",
+                    ),
+                ),
+                (
+                    "* `keys` —",
+                    "* `xmss` — Enroll a local XMSS validator before signing genesis\n",
+                ),
+                (
+                    "## `kagami keys`",
+                    concat!(include_str!("../XmssCommandLineHelp.md"), "\n\n\n"),
+                ),
+            ] {
+                let offset = reference
+                    .find(anchor)
+                    .expect("keys follows the XMSS command");
+                reference.insert_str(offset, addition);
+            }
+            reference
+        };
         assert_eq!(generated, checked_in);
     }
 }

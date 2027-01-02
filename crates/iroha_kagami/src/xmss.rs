@@ -22,6 +22,9 @@ pub enum Command {
         /// Last covered block is 2^(depth - 1).
         #[arg(long, value_parser = clap::value_parser!(u32).range(2..=32))]
         tree_depth: u32,
+        /// Maximum key generation workers for this validator.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+        threads: u32,
     },
 }
 
@@ -31,13 +34,15 @@ impl<T: Write> RunArgs<T> for Command {
             issuer_dir,
             validator_public_key,
             tree_depth,
+            threads,
         } = self;
         let key: PublicKey = validator_public_key.parse()?;
         if !issuer_dir.is_absolute() || key.try_to_multihash_string()? != validator_public_key {
             color_eyre::eyre::bail!("expected absolute issuer path and canonical validator key");
         }
-        let public = ValidatorV1::enroll(&issuer_dir, &key, tree_depth)?;
-        // Emit the same sorted string map that genesis registration re-encodes.
+        let public =
+            ValidatorV1::enroll_with_threads(&issuer_dir, &key, tree_depth, threads as usize)?;
+        // Ordered fields match the strict canonical JSON accepted by genesis sign.
         let row = BTreeMap::from([
             ("validator", validator_public_key),
             ("xmss_key_hex", hex::encode(public)),
@@ -51,6 +56,42 @@ impl<T: Write> RunArgs<T> for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Args {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[test]
+    fn enrollment_worker_limit_is_explicit_and_bounded() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(
+                [
+                    "xmss",
+                    "enroll",
+                    "--issuer-dir",
+                    "/test",
+                    "--validator-public-key",
+                    "test",
+                    "--tree-depth",
+                    "27",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+            .map(|args| {
+                let Command::Enroll { threads, .. } = args.command;
+                threads
+            })
+        };
+        assert_eq!(parse(&[]).unwrap(), 1);
+        assert_eq!(parse(&["--threads", "4"]).unwrap(), 4);
+        assert_eq!(parse(&["--threads", "64"]).unwrap(), 64);
+        assert!(parse(&["--threads", "0"]).is_err());
+        assert!(parse(&["--threads", "65"]).is_err());
+    }
 
     #[test]
     fn enrollment_prints_one_canonical_public_genesis_row() {
@@ -66,6 +107,7 @@ mod tests {
             issuer_dir: issuer_dir.clone(),
             validator_public_key: validator.clone(),
             tree_depth: 4,
+            threads: 2,
         }
         .run(&mut writer)
         .unwrap();

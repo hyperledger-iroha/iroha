@@ -50,7 +50,8 @@ cargo build --bin kagami --features "gost,sm"
 
 ## Help
 
-- Full generated CLI reference: [CommandLineHelp.md](CommandLineHelp.md)
+- The [default command reference](CommandLineHelp.md) covers the standard build.
+  Builds with `xmss-finality` also include [XMSS enrollment](XmssCommandLineHelp.md).
 - Regenerate CLI help from the repository root with `scripts/tests/consistency.sh --update cli-help`.
   Its guarded producer stages successful output before replacing each snapshot.
 

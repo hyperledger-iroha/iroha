@@ -43,6 +43,7 @@ version = "0.1.0"
 dependencies = [
  "fastpq_xmss_kernel",
  "fiat_shamir_prover",
+ "keccak256",
  "keccak_gkr",
  "lean_xmss",
  "parallel",
