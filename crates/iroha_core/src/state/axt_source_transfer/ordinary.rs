@@ -642,7 +642,15 @@ mod tests {
                 })
                 .expect("prove the exported source call");
             let file = encode_axt_issuance_v1(&issuance).unwrap();
-            let decoded: AxtUnsignedIssuanceV1 = norito::decode_canonical(&file).unwrap();
+            // This fixture already fills a third of a test stack. Decode as a caller does, with
+            // an ordinary stack of its own.
+            let decoded: AxtUnsignedIssuanceV1 = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| norito::decode_canonical(&file))
+                    .join()
+                    .expect("decode on an ordinary stack")
+            })
+            .unwrap();
             assert_eq!(decoded, issuance);
             if combined {
                 // The proof covers the terms, so any later change to them is refused.

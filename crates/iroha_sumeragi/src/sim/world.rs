@@ -196,8 +196,11 @@ pub struct Replica {
     /// Durable safety-record files of this instance per key (part of the machine's record
     /// store; never backed up or restored).
     pub records: BTreeMap<PublicKey, Durable>,
-    /// Durable body store.
+    /// Body store. A change is durable once a later safety record of this replica is (§12.3 O2).
     pub bodies: BTreeMap<Hash32, AvailableBody>,
+    /// Changes of `bodies` since the last durable record, oldest first: a stored body (`None`)
+    /// or a released one with its original.
+    unfenced: Vec<(Hash32, Option<AvailableBody>)>,
     /// Durable block store (Kura), consecutive heights from `g + 1`.
     pub store: Vec<(AvailableBody, Qc)>,
     /// Busy until (virtual CPU).
@@ -404,6 +407,7 @@ pub struct World {
     script: Vec<Option<Fault>>,
     churn: Option<Churn>,
     io_kill: Option<IoKill>,
+    keep_unfenced_bodies: bool,
     /// Write completions per machine so far.
     pub io_completions: Vec<u64>,
     workload: Option<Workload>,
@@ -426,6 +430,15 @@ pub struct World {
     pub verbose: bool,
     /// Source of `Init.nonce` values (seeded from the PRNG).
     nonce_source: std::cell::Cell<u64>,
+}
+
+impl Replica {
+    /// A completed `StoreBody`: ordered before every later record of this replica.
+    fn store_body(&mut self, bh: Hash32, block: AvailableBody) {
+        if block.header().height > self.applied.0 && self.bodies.insert(bh, block).is_none() {
+            self.unfenced.push((bh, None));
+        }
+    }
 }
 
 /// A fresh random 128-bit store id.
@@ -606,6 +619,7 @@ impl World {
                     acquisitions: BTreeMap::new(),
                     records: BTreeMap::new(),
                     bodies: BTreeMap::new(),
+                    unfenced: Vec::new(),
                     store: Vec::new(),
                     busy_until: 0,
                     cpu_carry_us: 0,
@@ -680,6 +694,7 @@ impl World {
             script: Vec::new(),
             churn: sc.churn,
             io_kill: sc.io_kill,
+            keep_unfenced_bodies: sc.keep_unfenced_bodies,
             io_completions: vec![0; machines_n],
             workload: sc.workload,
             amx: None,
@@ -1787,13 +1802,11 @@ impl World {
                             bytes,
                         },
                     );
+                    rep.unfenced.clear();
                 }
                 Write::Body(block) => {
-                    let rep = &mut self.replicas[r];
-                    if block.header().height > rep.applied.0 {
-                        let bh = block.hash(&self.hasher);
-                        rep.bodies.insert(bh, *block);
-                    }
+                    let bh = block.hash(&self.hasher);
+                    self.replicas[r].store_body(bh, *block);
                 }
                 Write::Commit(entry) => {
                     let (block, qc) = *entry;
@@ -2285,20 +2298,24 @@ impl World {
                 };
                 let key = durable.record.key.clone();
                 self.replicas[r].records.insert(key, durable);
+                self.replicas[r].unfenced.clear();
             }
             OwnedWrite::Body(block) => {
-                if block.header().height > self.replicas[r].applied.0 {
-                    let bh = block.hash(&self.hasher);
-                    self.replicas[r].bodies.insert(bh, *block);
-                }
+                let bh = block.hash(&self.hasher);
+                self.replicas[r].store_body(bh, *block);
             }
             OwnedWrite::Release(height, hashes) => {
-                let before = self.replicas[r].bodies.len();
-                self.replicas[r]
-                    .bodies
-                    .retain(|bh, body| body.header().height != height || !hashes.contains(bh));
-                let released = before - self.replicas[r].bodies.len();
-                self.stats.released_bodies += u64::try_from(released).unwrap_or(u64::MAX);
+                let rep = &mut self.replicas[r];
+                for bh in hashes {
+                    if let Some(body) = rep.bodies.remove(&bh) {
+                        if body.header().height == height {
+                            rep.unfenced.push((bh, Some(body)));
+                            self.stats.released_bodies += 1;
+                        } else {
+                            rep.bodies.insert(bh, body);
+                        }
+                    }
+                }
             }
             OwnedWrite::Append(entry) => {
                 let height = entry.0.header().height;
@@ -2556,7 +2573,8 @@ impl World {
         self.schedule(self.now + down, Ev::Restart(m));
     }
 
-    /// Crash machine `m`: every volatile state and non-durable write is lost.
+    /// Crash machine `m`: every volatile state and non-durable write is lost, by default with the
+    /// body-store changes that no durable record covers.
     pub fn crash(&mut self, m: usize) {
         if !self.machines[m].up {
             return;
@@ -2572,6 +2590,16 @@ impl World {
             rep.host.crash();
             rep.acquisitions.clear();
             rep.io.clear();
+            // Undo the ordered body-store changes that no durable record covers, newest first.
+            for (bh, released) in rep.unfenced.drain(..).rev() {
+                if self.keep_unfenced_bodies {
+                    continue;
+                }
+                match released {
+                    Some(body) => rep.bodies.insert(bh, body),
+                    None => rep.bodies.remove(&bh),
+                };
+            }
             rep.exec.clear();
             rep.nic.clear();
             rep.txs.clear();

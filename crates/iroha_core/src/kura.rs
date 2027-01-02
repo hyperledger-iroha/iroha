@@ -2897,18 +2897,33 @@ impl Kura {
         let canonical_directory = if relative.as_os_str().is_empty() {
             canonical_root
         } else {
-            let canonical_directory = std::fs::canonicalize(expected_directory)
-                .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
-            if canonical_directory != canonical_root.join(relative) {
-                return Err(Error::IO(
+            // The directory itself was checked above. If every ancestor below the root is a direct
+            // directory too, the path below the resolved root is already canonical.
+            let indirect = || {
+                Error::IO(
                     std::io::Error::new(
                         ErrorKind::InvalidData,
                         "sidecar directory contains a symlink or escapes the Kura root",
                     ),
                     expected_directory.to_path_buf(),
-                ));
+                )
+            };
+            let mut ancestor = store_root.to_path_buf();
+            let mut names = relative.components().peekable();
+            while let Some(name) = names.next() {
+                if !matches!(name, std::path::Component::Normal(_)) {
+                    return Err(indirect());
+                }
+                ancestor.push(name);
+                if names.peek().is_some() {
+                    let metadata = secure_file_metadata::from_path(&ancestor)
+                        .map_err(|error| Error::IO(error, ancestor.clone()))?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(indirect());
+                    }
+                }
             }
-            canonical_directory
+            canonical_root.join(relative)
         };
         let after = secure_file_metadata::from_path(expected_directory)
             .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
@@ -2996,9 +3011,23 @@ impl Kura {
                 path.to_path_buf(),
             ));
         }
-        let canonical_path =
-            std::fs::canonicalize(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        if canonical_path.parent() != Some(canonical_directory) {
+        // The entry is no link, so it is inside the canonical directory exactly if the parent it was
+        // found through is still that directory.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "sidecar path is not an immediate child of its expected directory",
+                ),
+                path.to_path_buf(),
+            ));
+        };
+        let parent = secure_file_metadata::from_path(parent)
+            .map_err(|err| Error::IO(err, path.to_path_buf()))?;
+        if parent.file_type().is_symlink()
+            || !parent.is_dir()
+            || !Self::sidecar_directory_binding_unchanged(directory_metadata, &parent)
+        {
             return Err(Error::IO(
                 std::io::Error::new(
                     ErrorKind::InvalidData,
@@ -3008,7 +3037,7 @@ impl Kura {
             ));
         }
         Ok(Some(StableSidecarMetadata {
-            canonical_path,
+            canonical_path: canonical_directory.join(name),
             file: metadata,
             directory: directory_metadata.clone(),
         }))
@@ -10066,6 +10095,17 @@ impl BlockStore {
                         temporary_path,
                     ));
                 }
+                // As for a fresh temporary: neither its bytes nor the block files it names may
+                // follow the rename. A barrier may never reach the device for a file that has
+                // nothing left to write, so this is a durable sync.
+                #[cfg(test)]
+                COMMIT_MARKER_STAGE_SYNCS.with(|count| count.set(count.get() + 1));
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(cfg!(windows))
+                    .open(&temporary_path)
+                    .and_then(|staged| staged.sync_all())
+                    .map_err(|error| Error::IO(error, temporary_path.clone()))?;
                 None
             }
             Err(error) => return Err(Error::IO(error, temporary_path)),
@@ -10546,9 +10586,8 @@ impl BlockStore {
         self.fsync.clear();
         Ok(())
     }
-    /// Sync the journals, the index last, so that the commit marker only advances after
-    /// data, hashes and index. A pending marker makes them durable with its own final sync;
-    /// without one they sync by themselves.
+    /// Sync all three journals before the commit marker, whose staged file orders them before
+    /// its name and whose final sync makes them durable; without a marker they sync by themselves.
     fn sync_journals(&mut self) -> Result<()> {
         self.sync_target(FsyncTarget::Data, Self::ensure_data_file)?;
         self.sync_target(FsyncTarget::Hashes, Self::ensure_hashes_file)?;

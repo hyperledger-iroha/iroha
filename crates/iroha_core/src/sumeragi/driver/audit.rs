@@ -15,6 +15,11 @@
 //!   `sumeragi record durable` supplies signing evidence.
 //! - `sumeragi global proposal attempt` (DEBUG) records one builder call, including
 //!   refusals. A local attempt has no certified identity or signing authority.
+//! - `sumeragi body store completed` (DEBUG) records service time and outcome of each body
+//!   publication, retirement and lock-superseded release attempt of the persistence worker,
+//!   which runs its writes one at a time. A publication lies inside the body's
+//!   `sumeragi persistence attempt`: never add the two. Its `ok` means completed, not durable;
+//!   the attempt of the record that names the body carries the flush.
 //!
 //! Hashes and keys are lowercase hex. `signed` lists the durable signing state at
 //! `height` (`-` when empty), comma-separated:
@@ -277,6 +282,54 @@ impl WorkerTiming {
             phase = %self.phase, certified = self.certified, outcome = %outcome,
             elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
             "sumeragi block worker completed"
+        );
+    }
+}
+
+/// Time one body-store write only when per-block audit logging is enabled.
+///
+/// Dropping it logs the attempt, so an early error and an unwind are timed as well.
+pub(in crate::sumeragi) struct StoreTiming {
+    write: &'static str,
+    instance: Hash32,
+    height: u64,
+    succeeded: bool,
+    started: Instant,
+}
+
+impl StoreTiming {
+    pub(in crate::sumeragi) fn start(
+        write: &'static str,
+        instance: Hash32,
+        height: u64,
+    ) -> Option<Self> {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return None;
+        }
+        Some(Self {
+            write,
+            instance,
+            height,
+            succeeded: false,
+            started: Instant::now(),
+        })
+    }
+
+    /// Log a successful attempt; every other end of the attempt is retried.
+    pub(in crate::sumeragi) fn succeeded(timing: Option<Self>) {
+        if let Some(mut timing) = timing {
+            timing.succeeded = true;
+        }
+    }
+}
+
+impl Drop for StoreTiming {
+    fn drop(&mut self) {
+        iroha_logger::debug!(
+            instance = %self.instance, height = self.height, write = %self.write,
+            outcome = %if self.succeeded { "ok" } else { "retry" },
+            elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "sumeragi body store completed"
         );
     }
 }
@@ -762,6 +815,89 @@ mod tests {
                 ("publish", "ok", "true"),
             ]
         );
+    }
+
+    /// Every attempt of the body store logs its outcome, a refused one included. With DEBUG
+    /// off a store takes no time stamp and logs nothing.
+    #[test]
+    fn body_store_attempts_are_timed_only_at_debug() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::sumeragi::{
+            bodies::{BodyLimits, FileBodyStore},
+            body_record::tests::fixture,
+            crypto::BlsCrypto,
+            driver::traits::BodyStore as _,
+            records::{Faults, FsStep},
+        };
+
+        #[derive(Default)]
+        struct RefuseDirSync(AtomicBool);
+        impl Faults for RefuseDirSync {
+            fn before(&self, step: FsStep, _path: &std::path::Path) -> std::io::Result<()> {
+                if step == FsStep::SyncDir && self.0.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::other("directory sync refused"));
+                }
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (body, source, budget) = fixture(1025);
+        let faults = Arc::new(RefuseDirSync::default());
+        let store = FileBodyStore::open_with_faults(
+            root.path(),
+            &source.instance(),
+            Arc::new(BlsCrypto::new()),
+            BodyLimits::default(),
+            budget,
+            faults.clone(),
+        )
+        .unwrap();
+        let (height, hash) = (source.height(), source.block_hash());
+        let lines = Capture::matching(
+            || {
+                faults.0.store(true, Ordering::SeqCst);
+                assert!(store.put(&hash, &body).is_err());
+                assert!(store.prune_through(0).is_err());
+                faults.0.store(false, Ordering::SeqCst);
+                store.put(&hash, &body).unwrap();
+                store.release(height, &[hash]).unwrap();
+                store.release(height + 1, &[hash]).unwrap();
+                store.prune_through(height).unwrap();
+            },
+            |line| line.message == "sumeragi body store completed",
+        );
+        let attempts: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                assert_eq!(line.level, "DEBUG");
+                assert_eq!(
+                    line.field("instance"),
+                    Some(source.instance().to_string().as_str())
+                );
+                assert!(line.field("elapsed_us").unwrap().parse::<u64>().is_ok());
+                (
+                    line.field("write").unwrap(),
+                    line.field("height").unwrap().parse::<u64>().unwrap(),
+                    line.field("outcome").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                ("body", height, "retry"),
+                ("prune", 0, "retry"),
+                ("body", height, "ok"),
+                ("release", height, "ok"),
+                ("release", height + 1, "ok"),
+                ("prune", height, "ok"),
+            ]
+        );
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            assert!(StoreTiming::start("body", source.instance(), height).is_none());
+        });
     }
 
     #[test]

@@ -12843,6 +12843,7 @@
     {"path": "crates/iroha_sccp/tests/reference_support/bls_support.rs", "purpose": "Independent SCCP BLS KeyGen reference using HKDF-SHA-256."},
     {"path": "scripts/sccp_reference/bls_sig.py", "purpose": "Independent SCCP BLS KeyGen reference using HKDF-SHA-256."},
     {"path": "Cargo.lock", "purpose": "Lock entry of the hkdf crate."},
+    {"path": "experiments/fastpq-xmss/Cargo.lock", "purpose": "The standalone FASTPQ XMSS experiment records the hkdf crate in its lockfile."},
     {"path": "experiments/kagemusha-spartan/Cargo.lock", "purpose": "Lock entry of the hkdf crate in the standalone Spartan experiment's lockfile."},
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "purpose": "Confidential key hierarchy and note or memo key derivation."},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "purpose": "Confidential key hierarchy and note or memo key derivation."},
@@ -16142,13 +16143,14 @@
    "component": "iroha_torii",
    "role": "consumer",
    "tasks": ["C.6", "C.7", "C.9"],
-   "summary": "Torii SoraCloud FHE routes and OpenAPI contract tests.",
+   "summary": "Torii SoraCloud FHE routes, shared status responses and OpenAPI contract tests.",
    "files": [
     {"path": "crates/iroha_torii/src/openapi/tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_torii/src/openapi/tests/finality_app_contracts.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_torii/src/openapi/tests/soracloud_lease_contracts.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_torii/src/soracloud.rs", "patterns": ["fhe"], "cfg": ["feature = \"app_api\""]},
-    {"path": "crates/iroha_torii/src/sorafs/api.rs", "patterns": ["fhe"], "cfg": ["feature = \"app_api\""]}
+    {"path": "crates/iroha_torii/src/sorafs/api.rs", "patterns": ["fhe"], "cfg": ["feature = \"app_api\""]},
+    {"path": "crates/iroha_torii_shared/src/soracloud_status.rs", "patterns": ["fhe"]}
    ]
   },
   {
@@ -16610,6 +16612,7 @@
    "files": [
     {"path": "Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "Cargo.toml", "patterns": ["bfv", "bgv", "fhe"]},
+    {"path": "experiments/fastpq-xmss/Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "experiments/kagemusha-spartan/Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "ci/rust_lanes.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_core_privacy/Cargo.toml", "patterns": ["fhe"]},

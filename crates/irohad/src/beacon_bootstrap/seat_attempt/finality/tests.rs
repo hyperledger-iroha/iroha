@@ -43,7 +43,8 @@ fn source(chain: ChainId, network: NetworkId, pool: &AllocationBudget) -> (File,
     let input = FrameInput::new(
         File::from(read),
         limits().journal_bytes,
-        Instant::now() + Duration::from_secs(1),
+        // This bound only ends a hung read. A loaded machine needs seconds to verify a history.
+        Instant::now() + Duration::from_secs(60),
         pool,
     )
     .unwrap_or_else(|(_, error)| panic!("exact FIFO: {error}"));

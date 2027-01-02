@@ -447,7 +447,7 @@ def test_changed_decision_rejected(gate, live, lean, key, original, changed):
 
 def test_premature_rename_rejected(gate, live, lean):
     tail = live[0]["fileOrder"]
-    segment = "fs::rename(&temp, &target)?;"
+    segment = "takeover.publish(&temp, &target)?;"
     moved = replace_one(tail, segment, "")
     moved = replace_one(moved, "file.write_all(tail)?;", segment + "file.write_all(tail)?;")
     with pytest.raises(ValueError, match="Rust items differ"):

@@ -103,7 +103,7 @@ def RegistryCall.evaluate (call : RegistryCall) (auth : AccountId) (s : Registry
     (label : AccountId → Option Retail.Alias) : List LedgerEvent × Except Err RegistryResult :=
   let ctx : Context := ⟨2, 1, s.limit⟩
   let base : World Account.State := ⟨ledger, authz, ⟨ctx, fun a => s.fields .account a.id⟩⟩
-  let typed : World Retail.State := ⟨ledger, authz, ⟨base.fam,
+  let retail : Retail.State := ⟨base.fam,
     { Iroha.Isi.Witness.Registry.retailTables with
       time := ordinaryTimeMs
       captureHeight := 2
@@ -112,7 +112,9 @@ def RegistryCall.evaluate (call : RegistryCall) (auth : AccountId) (s : Registry
       codec := { Iroha.Isi.Witness.Registry.retailCodec with
         domain := fun n _ => n.toNat?
         boolValue := decodeBool
-        accountDigest := (·.id) } }⟩⟩
+        accountDigest := (·.id) } }⟩
+  let typed : World Poll.State := ⟨ledger, authz, ⟨retail,
+    { Iroha.Isi.Witness.Registry.pollTables false with now := ordinaryTimeMs }⟩⟩
   let obj : World Objects.State := ⟨ledger, authz, ⟨ctx, domainOwner, definitionOwner,
     fun | .domain n => s.fields .domain n | .definition d => s.fields .definition d.id,
     decodeAllowlist⟩⟩
@@ -128,7 +130,8 @@ def RegistryCall.evaluate (call : RegistryCall) (auth : AccountId) (s : Registry
     | .account, n => x.metadata ⟨n⟩
     | other, n => s.fields other n
   match call.kind, call.value with
-  | .account, some v => eval (Retail.exec auth ⟨id⟩ k v) typed (fun w => accountFields w.base) (fun _ => active)
+  | .account, some v =>
+    eval (Poll.exec auth ⟨id⟩ k v) typed (fun w => accountFields w.base.base) (fun _ => active)
   | .account, none => eval (Account.remove auth ⟨id⟩ k) base accountFields (fun _ => active)
   | .trigger, v =>
     let p := match v with | some x => Trigger.Set.run auth id k x | none => Trigger.Remove.run auth id k

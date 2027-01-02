@@ -4982,7 +4982,8 @@ list hold the evidence.
     rule, and (b) would make query verification read State.
   - The implementation and both specifications describe (a). A change to (b) requires an owner decision.
   - Meanwhile: everything.
-- **Item 33, attribution of a Torii batch refusal (low).**
+- **Item 33, attribution of a Torii batch refusal (low).** Decided by the
+  owner on 2027-01-02: (b). The change lands after the registration merge.
   - Question: whether a batch refused before dispatch names the refused input.
   - Facts: `/v1/pipeline/transactions/batch` checks every input before it
     dispatches any. The first refusal there fails the whole batch with that
@@ -4994,10 +4995,11 @@ list hold the evidence.
   - Options: (a) leave it for the first release; (b) add the index to a
     refusal before dispatch, with its status and code unchanged; (c) return
     207 for these refusals too, which changes the route's contract.
-  - Recommended: (b). It is a public API addition and requires an owner
-    decision.
+  - To add: a response header with the zero-based position of the input that
+    stopped the batch, and a Rust client accessor for it. A refusal of the
+    whole request (size, envelope, token, rate or capacity) names no input.
   - Blocks: nothing in the series.
-  - Meanwhile: the batch route keeps today's semantics.
+  - Until it lands: the batch route keeps today's semantics.
 - **Item 34, the retired-schema genesis test.** Resolved with (c). Preserve
   the original signed block as evidence and remove its test and benchmark
   readers. The current certified genesis tests schema binding.
@@ -5442,9 +5444,9 @@ Decisions and open items in detail
     returns 207 with ordered hashes, statuses and codes, which the Rust client
     exposes through `TransactionBatchAdmissionError::outcomes()`. Section
     5.3's batch rule holds for the refused input, whose own verdict keeps its
-    precedence. Open: whether a refusal before dispatch also names its input,
-    which adds to the public API. Owner question, low. The question list
-    above gives the options.
+    precedence. Decided 2027-01-02: a refusal before dispatch will also name
+    its input's position, with its status and code unchanged. This lands after
+    the registration merge. The question list above gives the details.
 34. **Resolved with (c).** The original Taira genesis remains signed historical
     evidence. Its retired transaction layout prevents the current decoder
     from reaching the predecessor check. The first-release rule retires that

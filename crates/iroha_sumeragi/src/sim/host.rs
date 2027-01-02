@@ -706,18 +706,25 @@ mod tests {
     }
 
     /// A failed lock-superseded release (§7.4 body durability) preserves the body. Kill the retry
-    /// on each side of durability and compare the restarted store with the uninterrupted write.
+    /// on each side of its completion and compare the restarted store with the uninterrupted
+    /// write. No later record covers the release, so the crash may also undo it.
     #[test]
     fn owned_release_waits_for_durability() {
         use crate::sim::scenario::IoKill;
 
-        for kill in [None, Some(true), Some(false)] {
+        for (kill, keep_unfenced_bodies) in [
+            (None, false),
+            (Some(true), false),
+            (Some(false), false),
+            (Some(false), true),
+        ] {
             let mut sc = Scenario::base("release", 0, 4);
             sc.workload = None;
             sc.prebuilt = 1;
             // SR46 requires the certifiers to hold this history. The three peers
             // certify it while the restarted machine 0 still owns only the body.
             sc.prebuilt_holders = vec![1, 2, 3];
+            sc.keep_unfenced_bodies = keep_unfenced_bodies;
             sc.io_kill = kill.map(|before_durable| IoKill {
                 machine: 0,
                 nth: 2,
@@ -759,9 +766,13 @@ mod tests {
             assert_eq!(world.stats.crashes, 1 + u64::from(kill.is_some()));
             assert!(world.machines[0].up);
             assert_eq!(world.io_completions[0], 2);
-            let lost = kill == Some(true);
-            assert_eq!(world.replicas[0].bodies.contains_key(&hash), lost);
-            assert_eq!(world.stats.released_bodies, u64::from(!lost));
+            let completed = kill != Some(true);
+            let undone = kill == Some(false) && !keep_unfenced_bodies;
+            assert_eq!(
+                world.replicas[0].bodies.contains_key(&hash),
+                !completed || undone
+            );
+            assert_eq!(world.stats.released_bodies, u64::from(completed));
             if kill.is_some() {
                 assert_eq!(state.borrow().done.len(), 1, "no completion across a kill");
             } else {

@@ -150,7 +150,7 @@ Every validator's files (paths are `[sumeragi]` keys; the defaults are siblings 
 
 | Path | Contents | Backup |
 |---|---|---|
-| `records_dir` (default `<store dir>-sumeragi-records`) | one safety record per `(instance, key)`: `<instance hex>/<H(key) hex>.record`, and the random 128-bit store id in `store_id` | **never** backed up, restored, copied or moved with a key |
+| `records_dir` (default `<store dir>-sumeragi-records`) | one safety record per `(instance, key)`: `<instance hex>/<H(key) hex>.record`, beside it the previous one as `<H(key) hex>.record.tmp`, which no start reads, and the random 128-bit store id in `store_id` | **never** backed up, restored, copied or moved with a key |
 | `installation_log` (default `<store dir>-sumeragi-installation.log`, outside `records_dir`) | append-only: one entry per key (generated or imported) and per `(instance, key)` ever started, each with a fresh store id | with the key store |
 | `[kura] store_dir` and its sibling `<store dir>-sumeragi-bodies` | committed blocks with their CommitQCs; bodies of accepted, unapplied blocks | optional |
 
