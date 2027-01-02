@@ -9858,6 +9858,23 @@
     }
    },
    {
+    "id": "governance.application_poll.page",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Read up to two ordered receipts and their accepted ballot frames from one committed history cut of a threshold application poll.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_page("},
+    "handler_calls": [
+     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn application_poll_evidence("}
+    ],
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
     "id": "governance.application_poll.read",
     "method": "GET",
     "path": "/v1/gov/anonymous-ballots/polls/{session}",
@@ -9869,6 +9886,23 @@
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
     "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
+    "id": "governance.application_poll.submit",
+    "method": "POST",
+    "path": "/v1/gov/anonymous-ballots/polls",
+    "surface": "public",
+    "effect": "mutation",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Submit a signerless ballot for a sealed threshold application poll through the shared anonymous ballot ingress and queue.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_submit("},
+    "handler_calls": [
+     {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn submit_ballot("}
+    ],
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls",
     "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
    },
    {
@@ -13387,7 +13421,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 9, "sha2_256": 2},
+    "census": {"blake2b": 9, "iroha_hash": 9, "sha2_256": 4},
     "native": [
      {
       "role": "governance hash scheme",
@@ -13406,6 +13440,12 @@
       "algorithm": "SHA-256 over the concatenated parts",
       "path": "crates/iroha_core/src/governance/application_poll.rs",
       "symbol": "fn digest(parts: &[&[u8]]) -> Id {"
+     },
+     {
+      "role": "threshold application poll result root over ordered receipts",
+      "algorithm": "SHA-256 with the iroha.app.poll.result.v1 domain",
+      "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+      "symbol": "fn result_root(poll: &Poll, rows: &[Receipt]) -> Id {"
      }
     ],
     "in_circuit": {"none": "No ballot or tally circuit is qualified; the standalone relations are refused."}

@@ -499,7 +499,7 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                                      "gap/orbit.rs", "gap/verify.rs", "gap/joint.rs",
                                      "gap/block_mask.rs", "gap/linear_form.rs", "gap/middle.rs",
                                      "gap/image.rs", "gap/inverse.rs", "gap/scalar.rs", "gap/shift.rs",
-                                     "gap/functional.rs", "gap/span.rs", "gap/tiled.rs",
+                                     "gap/functional.rs", "gap/span.rs", "gap/single.rs", "gap/tiled.rs",
                                      "support.rs", "hiding.rs",
                                      "sha_gates.rs", "source.rs"):
                             write_new(folder / name, source(routing / Path(name).name))

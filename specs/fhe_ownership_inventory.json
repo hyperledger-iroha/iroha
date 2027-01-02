@@ -16933,6 +16933,17 @@
    "files": [{"path": "scripts/formal/fastpq_dispatch_writer.py", "patterns": ["rns"], "evidence": "__RNSNvYNCINvMs0_NtNt"}]
   },
   {
+   "id": "formal.kagemusha_mobile_route",
+   "component": "experiments/kagemusha-pq/mobile/route/formal",
+   "role": "tooling",
+   "tasks": [],
+   "summary": "The mobile routing experiment owns the NttDiagonal Lean model and the script that replays it. Both are confined to the experiment.",
+   "files": [
+    {"path": "experiments/kagemusha-pq/mobile/route/formal/NttDiagonal.lean", "patterns": ["ntt"]},
+    {"path": "experiments/kagemusha-pq/mobile/route/formal/replay.sh", "patterns": ["ntt"]}
+   ]
+  },
+  {
    "id": "formal.isi_models",
    "component": "formal/lean",
    "role": "consumer",

@@ -17433,6 +17433,16 @@
         ]
       },
       {
+        "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator/collection.rs",
+        "reason": "The XMSS collector limits reads and writes of its local published-prefix progress record to 1 MiB. It uses this record to resume proof publication after finality. Native replay still verifies decisions from signed genesis.",
+        "symbols": [
+          "MAX_PROGRESS"
+        ],
+        "exprs": {
+          "MAX_PROGRESS": "1024 * 1024"
+        }
+      },
+      {
         "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator.rs",
         "reason": "Opening an XMSS key bounds the private custody record and the optional key cache separately. These local files have no role in ledger admission.",
         "symbols": [
@@ -31154,8 +31164,17 @@
         }
       },
       {
-        "reason": "Milliseconds per day for economic windows, daily limits and offline test vectors. This unit conversion does not constrain proof or carrier size.",
+        "reason": "Milliseconds per day for application poll schedules, economic windows, daily limits and offline test vectors. This unit conversion does not constrain proof or carrier size.",
         "files": [
+          {
+            "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+            "symbols": [
+              "DAY_MS"
+            ],
+            "exprs": {
+              "DAY_MS": "86_400_000"
+            }
+          },
           {
             "path": "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs",
             "symbols": [
@@ -37062,12 +37081,12 @@
           ]
         },
         {
-          "reason": "The local collector requests at most 64 missing validator shares per retry round. Later rounds can fetch the remaining shares. This bounds network work after a block has committed.",
+          "reason": "The local XMSS collector requests at most 64 missing validator shares per retry round. It rotates the starting offset so one silent peer cannot starve later requests. This bounds network work after a block has committed.",
           "files": [
             {
               "path": "crates/iroha_core/src/sumeragi/finality/xmss/live.rs",
               "sites": {
-                "self.collector.missing().take(64)": 1
+                "self.collector.missing().skip(self.retry_offset).take(64)": 1
               }
             }
           ]
@@ -37822,6 +37841,29 @@
               "path": "crates/iroha_core/src/kura.rs",
               "sites": {
                 "after >= 70": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Threshold poll enrollment requires voting to open within 30 days of the block timestamp and close within 90 days of opening. These rules decide eligibility by ledger time and set no proof size or work budget.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+              "sites": {
+                "opens - now <= 30 * DAY_MS": 1,
+                "closes - opens <= 90 * DAY_MS": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The read-only poll history API serves pages 0 through 49 with at most two committed ballot frames per page. This index range covers the 100 ballots allowed by proof.application_poll_max_seats and affects only queries.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/application_poll/history.rs",
+              "sites": {
+                "page >= 50": 1
               }
             }
           ]

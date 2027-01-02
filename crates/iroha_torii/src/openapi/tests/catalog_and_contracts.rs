@@ -776,7 +776,7 @@ fn openapi_operations_equal_the_enabled_catalog_projection() {
     ))]
     assert_eq!(
         expected.len(),
-        682,
+        685,
         "unexpected catalog operation count for the full Torii documentation profile"
     );
     let spec = generate_spec();

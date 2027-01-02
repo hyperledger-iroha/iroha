@@ -379,6 +379,8 @@ test_install_reload_copies_and_reloads() {
     --soracloud-alias-route solswap-indexer.sora=127.0.0.1:8788 \
     --sorafs-site cid-one:digest=taira-validator-1 \
     --sorafs-site cid-two:digest=taira-validator-2 \
+    --uranai-site-cid cid-first \
+    --uranai-site-cid cid-second \
     --taira-mlkem-loopback-port 18971 \
     --explorer-root /srv/taira/explorer \
     --public-upstream-validator taira-validator-2 \
@@ -398,6 +400,7 @@ from pathlib import Path
 args = Path(sys.argv[1]).read_text().splitlines()
 sites = [args[i + 1] for i, arg in enumerate(args) if arg == "--sorafs-site"]
 assert sites == ["cid-one:digest=taira-validator-1", "cid-two:digest=taira-validator-2"]
+assert [args[i + 1] for i, arg in enumerate(args) if arg == "--uranai-site-cid"] == ["cid-first", "cid-second"]
 for option, value in (("--explorer-root", "/srv/taira/explorer"),
                       ("--taira-mlkem-loopback-port", "18971"),
                       ("--public-upstream-validator", "taira-validator-2")):

@@ -100,6 +100,19 @@ pub(super) fn prepared_committee_ready(
     complete_custody
 }
 
+/// A signed V1 XMSS roster is indexed by the original ordered validator
+/// identities. Session refreshes can replace credentials without changing seats.
+pub(super) fn same_poll_seats(
+    original: &[ValidatorCommitteeMemberV1],
+    next: &[ValidatorCommitteeMemberV1],
+) -> bool {
+    !original.is_empty()
+        && original
+            .iter()
+            .map(|member| member.validator.public_key())
+            .eq(next.iter().map(|member| member.validator.public_key()))
+}
+
 /// Read selection from the authenticated eligibility cut and custody from B−1.
 /// Later B transactions cannot change this result.
 /// No credential renewal is needed to retain the current generation. Invalid public proof or
@@ -232,7 +245,15 @@ pub(super) fn boundary_inputs<'a>(
             // The target must qualify before the draw and keep its custody
             // through the opening. Mandatory slashing may remove that custody
             // at B−1. Cancel that attempt without stalling B or reranking E+2.
-            let ready = prepared_committee_ready(&source, transition)
+            // The foundation binds the first committee. Every accepted
+            // handoff keeps those identities until a newer roster protocol.
+            let fixed_seats = crate::runtime::catalog::single_rebind::threshold_poll_owner(
+                world.runtime_selection(),
+            )
+            .map_err(|error| error.to_string())?;
+            let ready = (!fixed_seats
+                || same_poll_seats(&current.committee, &preparation.committee))
+                && prepared_committee_ready(&source, transition)
                 && (draw.is_none()
                     || prepared_committee_ready(
                         &CheckedElectionView::new(world, policy, original_budget)?,

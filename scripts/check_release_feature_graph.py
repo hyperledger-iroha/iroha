@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "8faad7334534dd84ceb84f6ab3f6c4c0971ee94c77d2502e5f53a9055f81f222"
+    "0fcec8b67668d95001a14a7e06b5f29ab1f7d7270d6c8149d742f2afc938ac15"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -242,6 +242,8 @@ TAIRA_DOCKER_FEATURES = (
     "iroha_torii/zk-proof-tags",
     "irohad/telegram-alerts",
     "irohad/profiling-endpoint",
+    "irohad/xmss-finality",
+    "iroha_kagami/xmss-finality",
 )
 REQUIRED_FEATURES = {
     "irohad": (
@@ -476,6 +478,8 @@ def trusted_release_surface_paths(repo: Path) -> tuple[Path, ...]:
             # packages. Also bind the direct four-validator acceptance cases,
             # their harness roots and the helpers used to observe finality.
             ":(top,literal)artifacts/poseidon/constants.ron",
+            # The XMSS receiver's library path and modules sit outside its package.
+            ":(top,glob)experiments/fastpq-xmss/src/**",
             # External production dependencies and embedded acceptance inputs.
             ":(top,glob)experiments/kagemusha-spartan/src/**",
             ":(top,literal)experiments/kagemusha-spartan/fixtures/credential-source-vectors.txt",

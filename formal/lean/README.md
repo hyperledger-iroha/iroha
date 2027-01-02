@@ -472,7 +472,7 @@ Block start also stops, without lapsing the row, when the successor does not fit
 
 The positive fixture exercises a successful schedule and activation. Its controls cover allocation refusal, missing validator support and separate lapses for failed SCCP verifier or accounting checks. Verifier retention applies to every successor. Only a release that supports the successor can assess its SCCP accounting through the local catalog. `sccp_missing_release_stops` demonstrates the final block refusal when the staged selection remains unsupported.
 
-The translation pins the SoraCloud, private sponsorship, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents.
+The translation pins the SoraCloud, signed vault deposit, private sponsorship, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents.
 
 The G3 source check follows the change-set, attempt and receipt fields through their typed
 `WorldMap` bindings. It matches the deferred map's journal creation, insertion and in-place
@@ -5839,9 +5839,15 @@ NPoS. The threshold owner requires NPoS, a bootstrap or installed threshold beac
 nonempty committee in which every seat uses ML-DSA. The `mark_used_once` theorem proves
 that a successful strict registration consumes the transaction-local authorization.
 A refusal returns no successor state.
-The model checks the registration window, capacity and seat uniqueness. Only the selected
-poll changes in persistent storage. Runtime selection, the executor's authorization for this
-exact instruction, the ready epoch's fields, typed decoding, digests and encoding are inputs.
+
+The `registration_window` theorem covers the threshold lookup on every enrollment.
+Threshold polls must open after the block timestamp and within 30 days of it. They must
+close after opening and within 90 days of it. The witnesses check both inclusive limits,
+one millisecond beyond each and a closing time at the maximum timestamp.
+All owners check the stored board's opening time, capacity and seat uniqueness. Only the
+selected poll changes in persistent storage. Runtime selection, the executor's authorization
+for this exact instruction, the ready epoch's fields, typed decoding, digests and encoding
+are inputs.
 The `one_seat` theorem rules out repeat enrollment for the same session. The witnesses
 in `Witness/RegistryAccountSet.lean` exercise all three owners' admission rules, including
 refusals for an unresolved owner, a missing executor mark or an ineligible schedule.

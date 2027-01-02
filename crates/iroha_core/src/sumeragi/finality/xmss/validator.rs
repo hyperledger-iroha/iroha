@@ -237,20 +237,35 @@ impl ValidatorV1 {
         }
         let public = self.key.public_key();
         if height == self.state.last {
-            if self.state.message != message || self.state.signature.len() != SIG_SIZE {
+            if self.state.message != message {
                 return Err(invalid());
             }
         } else {
+            // A crash may leave the exact reserved message without a signature.
+            // Never advance past it or authorize a different message at this leaf.
+            if self.state.last != 0 && self.state.signature.is_empty() {
+                return Err(invalid());
+            }
             let mut next = self.state.clone();
             next.network = Some(network);
             next.last = height;
             next.message = message;
             next.signature.clear();
-            // If either write fails, an uncertain leaf can never be retried.
+            // Commit the complete identity before entering the signing library.
             next.store(&self.directory, PublishMode::Replace)?;
             self.directory.require_same_lock(LOCK, &self.owner)?;
             self.state = next;
-            let signature = sign_at_index(&self.key, &message, index);
+        }
+        if self.state.signature.is_empty() {
+            // Native replay has matched network, epoch, seat, height and all
+            // message bytes. The pinned signer derives the same deterministic
+            // randomizer from the same seed, index and message on restart.
+            self.directory.sync()?;
+            self.directory.require_same_lock(LOCK, &self.owner)?;
+            if SigningStateV1::read(&self.directory)? != self.state {
+                return Err(invalid());
+            }
+            let signature = sign_at_index(&self.key, &self.state.message, index);
             if signature.leaf_index() != index || !verify_at_index(&public, &message, &signature) {
                 return Err(invalid());
             }
@@ -348,7 +363,21 @@ pub fn publish_batch(
     let network = roster.network_id();
     let first = tips[0].height();
     let last = tips.last().ok_or_else(invalid)?.height();
-    publish_verified(root, network, first, last, &batch, shares)
+    publish_verified(root, network, first, last, &batch, shares, None)
+}
+
+fn append_archive(
+    owner: Option<&crate::kura::Kura>,
+    directory: &PrivateDirectory,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if let Some(kura) = owner {
+        return kura.write_xmss_entry(directory, name, bytes);
+    }
+    // Standalone fixture publishers have no serving Kura instance.
+    directory.write_atomic(name, bytes, PublishMode::CreateNew)?;
+    directory.sync()
 }
 
 fn publish_verified(
@@ -358,6 +387,7 @@ fn publish_verified(
     last: u64,
     batch: &Batch,
     shares: &[AttestationV1],
+    owner: Option<&crate::kura::Kura>,
 ) -> io::Result<()> {
     let name = super::proof_name(network, first, last)?;
     if shares.len() != batch.attestations().count() {
@@ -383,7 +413,7 @@ fn publish_verified(
         return Err(invalid());
     }
     let archive = PrivateDirectory::open_or_create(&root.join(super::DIRECTORY))?;
-    match archive.write_atomic(name, &bytes, PublishMode::CreateNew) {
+    match append_archive(owner, &archive, &name, &bytes) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let existing = super::read_proof(root, network, first, last)?;
             if !batch.verify(&existing) {
@@ -479,6 +509,25 @@ mod tests {
             drop(signer);
             let mut restarted = ValidatorV1::open(path, pk).unwrap();
             assert!(share == restarted.attest(roster, CHAIN, &tips[0]).unwrap());
+            // Simulate a stop after durable reservation, including the case
+            // where deterministic signing ran but persistence did not finish.
+            let mut pending = restarted.state.clone();
+            pending.signature.clear();
+            pending
+                .store(&restarted.directory, PublishMode::Replace)
+                .unwrap();
+            drop(restarted);
+            let mut resumed = ValidatorV1::open_checked(path, pk, Some(&keys[i])).unwrap();
+            assert!(resumed.attest(roster, "wrong", &tips[0]).is_err());
+            assert!(share == resumed.attest(roster, CHAIN, &tips[0]).unwrap());
+            pending.message[0] ^= 1;
+            pending
+                .store(&resumed.directory, PublishMode::Replace)
+                .unwrap();
+            drop(resumed);
+            let mut different = ValidatorV1::open_checked(path, pk, Some(&keys[i])).unwrap();
+            assert!(different.attest(roster, CHAIN, &tips[0]).is_err());
+            assert!(different.state.signature.is_empty());
             shares.push(share);
         }
         shares.reverse();

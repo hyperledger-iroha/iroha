@@ -6813,7 +6813,7 @@
    ],
    "sites": [
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs", "unavailable", "unavailable", 19],
-    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable", 10]
+    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable", 11]
    ]
   },
   {

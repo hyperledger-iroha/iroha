@@ -11277,6 +11277,7 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
 /// literal contents).
 fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     const POLL: &str = "crates/iroha_core/src/governance/application_poll.rs";
+    const HISTORY: &str = "crates/iroha_core/src/governance/application_poll/history.rs";
     const MLDSA: &str = "crates/iroha_core/src/governance/application_poll/mldsa.rs";
     const EXECUTOR: &str = "crates/iroha_core/src/executor.rs";
     const INPUT: &str = "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs";
@@ -11317,7 +11318,8 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
         "{REVIEW}"
     );
 
-    // The module reaches no other table and writes three rows, each under a key of its own.
+    // The module writes three rows under its own prefix. The Parliament board is
+    // consulted only to keep its scopes separate from the application route.
     let module = compact(POLL);
     let (module, _) = module
         .split_once("#[cfg(test)]")
@@ -11325,6 +11327,7 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     assert_eq!(
         members(module, "tx."),
         names(&[
+            "block_height",
             "block_unix_timestamp_ms",
             "direct_mldsa_poll_enrollment",
             "network_id",
@@ -11341,9 +11344,32 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     );
     assert_eq!(
         members(module, "world."),
-        names(&["runtime_selection", "smart_contract_state"]),
+        names(&[
+            "parliament_anonymous_boards",
+            "runtime_selection",
+            "smart_contract_state"
+        ]),
         "{REVIEW}"
     );
+    assert_eq!(module.matches("parliament_anonymous_boards").count(), 1);
+    assert!(module.contains("world.parliament_anonymous_boards().get(scope).is_none()"));
+    let history = compact(HISTORY);
+    let (history, _) = history
+        .split_once("#[cfg(test)]")
+        .expect("history tests last");
+    assert_eq!(
+        members(history, "world."),
+        names(&["smart_contract_state"]),
+        "{REVIEW}"
+    );
+    assert_eq!(
+        members(history, "smart_contract_state()."),
+        names(&["get"]),
+        "{REVIEW}"
+    );
+    assert!(!history.contains("smart_contract_state."), "{REVIEW}");
+    assert_eq!(members(history, "history."), names(&["block"]), "{REVIEW}");
+    assert!(!history.contains("StateTransaction"), "{REVIEW}");
     // The rules of the ML-DSA owner only read: the selected owner and the schedule of this height.
     let rules = compact(MLDSA);
     let (rules, _) = rules
@@ -11456,7 +11482,7 @@ fn assert_application_poll_custody(node_sources: &[(String, String)]) {
     assert!(
         input.contains(
             "iftx.world.parliament_anonymous_boards.get(&decoded.ballot.scope).is_none()\
-             {returncrate::governance::application_poll::execute(tx,&decoded);}"
+             {returncrate::governance::application_poll::execute(tx,&decoded,input_index);}"
         ),
         "{REVIEW}"
     );

@@ -5177,8 +5177,9 @@ fn is_anonymous_ballot_submission_route(request: &axum::http::Request<Body>) -> 
 }
 
 fn is_anonymous_ballot_submission_metadata(route: &MatchedRouteMetadata) -> bool {
-    route.stable_route_id()
-        == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()
+    let id = route.stable_route_id();
+    id == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()
+        || id == route_catalog::runtime_governance::GOV_APPLICATION_POLL_SUBMIT.stable_route_id()
 }
 
 fn is_public_sorafs_gateway_metadata(route: &MatchedRouteMetadata) -> bool {
@@ -30745,14 +30746,34 @@ async fn handler_gov_application_poll_read(
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(session): AxPath<String>,
 ) -> Result<Response, Error> {
+    application_poll_evidence(app, headers, remote, session, None).await
+}
+
+#[cfg(feature = "app_api")]
+async fn handler_gov_application_poll_page(
+    State(app): State<SharedAppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    AxPath((session, page)): AxPath<(String, u8)>,
+) -> Result<Response, Error> {
+    application_poll_evidence(app, headers, remote, session, Some(page)).await
+}
+
+#[cfg(feature = "app_api")]
+async fn application_poll_evidence(
+    app: SharedAppState,
+    headers: axum::http::HeaderMap,
+    remote: std::net::SocketAddr,
+    session: String,
+    page: Option<u8>,
+) -> Result<Response, Error> {
     use iroha_core::state::StateReadOnly as _;
-    check_access(
-        &app,
-        &headers,
-        Some(remote.ip()),
-        "v1/gov/anonymous-ballots/polls/{session}",
-    )
-    .await?;
+    let endpoint = if page.is_some() {
+        "v1/gov/anonymous-ballots/polls/{session}/pages/{page}"
+    } else {
+        "v1/gov/anonymous-ballots/polls/{session}"
+    };
+    check_access(&app, &headers, Some(remote.ip()), endpoint).await?;
     let mut id = [0; 32];
     if session.len() != 64
         || session.bytes().any(|b| b.is_ascii_uppercase())
@@ -30779,12 +30800,21 @@ async fn handler_gov_application_poll_read(
         let now = view
             .authenticated_query_ledger_time_ms()
             .ok_or_else(unavailable)?;
-        let value = iroha_core::governance::application_poll::project(
-            view.world(),
-            id,
-            now,
-            view.height() as u64,
-        )
+        let height = view.height() as u64;
+        let value = if let Some(page) = page {
+            let history = view
+                .canonical_history()
+                .with_frame_pool(app.endpoint_execution.budget());
+            iroha_core::governance::application_poll::project_page(
+                view.world(),
+                &history,
+                id,
+                height,
+                page,
+            )
+        } else {
+            iroha_core::governance::application_poll::project(view.world(), id, now, height)
+        }
         .map_err(|_| unavailable())?;
         let mut response = JsonBody(value).into_response();
         response.headers_mut().insert(
@@ -30921,6 +30951,23 @@ async fn handler_gov_anonymous_ballot_submit(
     State(app): State<SharedAppState>,
     request: axum::http::Request<Body>,
 ) -> Result<Response, Error> {
+    submit_ballot(app, request, false).await
+}
+
+#[cfg(feature = "app_api")]
+async fn handler_gov_application_poll_submit(
+    State(app): State<SharedAppState>,
+    request: axum::http::Request<Body>,
+) -> Result<Response, Error> {
+    submit_ballot(app, request, true).await
+}
+
+#[cfg(feature = "app_api")]
+async fn submit_ballot(
+    app: SharedAppState,
+    request: axum::http::Request<Body>,
+    application: bool,
+) -> Result<Response, Error> {
     let format = early_rejection_response_format(request.headers());
     let throttled = || Error::ProofRateLimited {
         endpoint: ANONYMOUS_BALLOT_INGRESS_ENDPOINT,
@@ -31005,6 +31052,21 @@ async fn handler_gov_anonymous_ballot_submit(
                     }
                     Err(_) => return Ok(AnonymousBallotIngressOutcome::Malformed),
                 };
+            if application {
+                let decoded = match envelope.envelope() {
+                    Ok(value) => value,
+                    Err(AnonymousBallotCodecErrorV1::DecodeUnavailable(_)) => {
+                        return Ok(AnonymousBallotIngressOutcome::Unavailable);
+                    }
+                    Err(_) => return Ok(AnonymousBallotIngressOutcome::Malformed),
+                };
+                if !iroha_core::governance::application_poll::is_threshold_ballot(
+                    worker_app.state.query_view().world(),
+                    &decoded.ballot.scope,
+                ) {
+                    return Ok(AnonymousBallotIngressOutcome::Malformed);
+                }
+            }
             let accepted = routing::accept_transaction_for_ingress(
                 &worker_app.state,
                 TransactionEntrypoint::AnonymousBallot(envelope),
@@ -41233,6 +41295,8 @@ impl Torii {
                 GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT => canonical_account_post(gov::anonymous_drafts::credential, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_BALLOT_SUBMIT => limited_unauthenticated_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);
                 GOV_ANONYMOUS_BALLOT_POLL_READ => public_get(handler_gov_application_poll_read);
+                GOV_APPLICATION_POLL_PAGE => public_get(handler_gov_application_poll_page);
+                GOV_APPLICATION_POLL_SUBMIT => limited_unauthenticated_post(handler_gov_application_poll_submit, anonymous_ballot_body_limit);
                 GOV_ANONYMOUS_BALLOT_BOARD_READ => public_get(handler_gov_anonymous_ballot_board_read);
                 GOV_ANONYMOUS_BALLOT_ATTEMPT_READ => public_get(handler_gov_anonymous_parliament_attempt_read);
                 VALIDATION_FEE_CURRENT_POLICY_PROOF => canonical_account_post(validation_fee_api::handler_current_policy_proof, app_state, runtime_governance_body_limit);

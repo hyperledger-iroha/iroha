@@ -193,6 +193,8 @@ pub struct ReleaseCatalog {
     keyed_genesis: Option<KeyedGenesisFoundation>,
     /// What the release adds after the baseline, in activation order.
     pub additions: Vec<AdditionDefinitions>,
+    /// Exact signed-deposit query compiled for each execution services profile.
+    pub(super) vault_deposit_queries: BTreeMap<DefinitionId, DefinitionId>,
     /// Standalone signing-key owners by services profile, each with its exact predecessor
     /// storage. The ordered owner in `additions` still describes the game-inclusive path.
     signing_key_compositions: BTreeMap<DefinitionId, (Vec<DefinitionId>, AdditionDefinitions)>,
@@ -737,6 +739,7 @@ impl ReleaseCatalog {
             keyed_storage: Vec::new(),
             keyed_genesis: None,
             additions: Vec::new(),
+            vault_deposit_queries: BTreeMap::new(),
             signing_key_compositions: BTreeMap::new(),
             cell_installers: BTreeMap::new(),
             migrations: BTreeMap::new(),
@@ -1165,6 +1168,7 @@ impl ReleaseCatalog {
         catalog.compile_stock_replay()?;
         catalog.compile_sccp_addition(additions::SCCP_TOKEN_REGISTRATION)?;
         catalog.publish_migrations(migrations)?;
+        super::vault_deposit_query::compile(&mut catalog)?;
         catalog.publish_sccp_profiles(
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
         )?;
@@ -1720,6 +1724,33 @@ impl ReleaseCatalog {
                 qualification,
             );
         }
+        if module == super::vault_deposit_query::MODULE {
+            if Self::is_2536_draft(network) {
+                self.check_2536_wallet_predecessor(
+                    current,
+                    network,
+                    effective_height,
+                    qualification,
+                )?;
+            }
+            let change = super::vault_deposit_query::activation(
+                self,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            )?;
+            if Self::is_2536_draft(network) {
+                super::vault_deposit_query::validate_installation(self, current, &change).map_err(
+                    |reason| CatalogError::Addition {
+                        module: module.into(),
+                        reason: reason.into(),
+                    },
+                )?;
+            }
+            return Ok(change);
+        }
         if module == additions::PARLIAMENT_ANONYMOUS.module {
             return self.draft_parliament_anonymous(
                 current,
@@ -2068,6 +2099,150 @@ impl ReleaseCatalog {
             .apply(current, published)
             .map_err(|error| fail(error.to_string()))?;
         Ok(change_set)
+    }
+
+    /// Draft inputs supply only the genesis identity. Restrict drafts for that
+    /// genesis even outside the live deployment. All certificate readers still
+    /// check the actual chain and network independently.
+    fn is_2536_draft(network: NetworkId) -> bool {
+        iroha_data_model::runtime::taira_parliament_bootstrap::is_taira_2536_parliament_deployment(
+            &super::sorafs_repair::TAIRA_CHAIN.into(),
+            network,
+        )
+    }
+
+    /// The signed query must follow both independently governed activations.
+    /// Account signing keys alone do not demonstrate Parliament activation.
+    /// Rebuild the entire expected selection rather than trusting a wire label.
+    fn check_2536_wallet_predecessor(
+        &self,
+        current: &RootSelectionV1,
+        network: NetworkId,
+        effective_height: u64,
+        qualification: [u8; 32],
+    ) -> Result<(), CatalogError> {
+        use iroha_data_model::runtime::definition::RestrictionV1;
+        let invalid = || CatalogError::Addition {
+            module: super::vault_deposit_query::MODULE.into(),
+            reason: "Taira 2536 requires Parliament followed by signing keys".into(),
+        };
+        // Installing the signing wire introduces no height restriction. The
+        // last possible earlier height suffices to reconstruct its selection.
+        let key_height = effective_height.checked_sub(1).ok_or_else(invalid)?;
+        let height = current
+            .restrictions
+            .iter()
+            .find_map(|r| match r.restriction {
+                RestrictionV1::AdmissionClosed(h) if h > 0 && h < key_height => Some(h),
+                _ => None,
+            })
+            .ok_or_else(invalid)?;
+        let parliament = self
+            .draft_parliament_anonymous(
+                &self.baseline,
+                &self.definitions,
+                network,
+                height,
+                qualification,
+            )?
+            .apply(&self.baseline, &self.definitions)
+            .map_err(|_| invalid())?
+            .selection;
+        let keys = self
+            .activation(
+                additions::ACCOUNT_SIGNING_KEYS.module,
+                &parliament,
+                &self.definitions,
+                network,
+                key_height,
+                qualification,
+            )?
+            .apply(&parliament, &self.definitions)
+            .map_err(|_| invalid())?
+            .selection;
+        if &keys == current {
+            return Ok(());
+        }
+        // The keyless referendum has its own governed activation. It installs
+        // two tables without a height restriction. Never accept an ordinary
+        // referendum, partial installation or a merely matching storage digest.
+        let signing_height = key_height.checked_sub(1).ok_or_else(invalid)?;
+        if signing_height <= height {
+            return Err(invalid());
+        }
+        let prior = self
+            .activation(
+                additions::ACCOUNT_SIGNING_KEYS.module,
+                &parliament,
+                &self.definitions,
+                network,
+                signing_height,
+                qualification,
+            )?
+            .apply(&parliament, &self.definitions)
+            .map_err(|_| invalid())?
+            .selection;
+        if prior != keys {
+            return Err(invalid());
+        }
+        let referenda = self
+            .activation(
+                additions::CITIZEN_REFERENDA_KEYLESS.module,
+                &prior,
+                &self.definitions,
+                network,
+                key_height,
+                qualification,
+            )?
+            .apply(&prior, &self.definitions)
+            .map_err(|_| invalid())?
+            .selection;
+        if &referenda == current {
+            return Ok(());
+        }
+        // The owner-authorized SoraFS repair may precede this query. It adds one sealed
+        // handler and its kernel over the keyless root, with no height restriction.
+        // Rebuild that exact selection. Any other successor is still refused.
+        let repaired =
+            self.repaired_2536_selection(&referenda, network, key_height, qualification)?;
+        if &repaired != current {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Rebuild the sole Taira 2536 repair successor. The repair refuses a published kernel,
+    /// so hide this release's own copy, as the live root does before that boundary.
+    pub(super) fn repaired_2536_selection(
+        &self,
+        keyless: &RootSelectionV1,
+        network: NetworkId,
+        height: u64,
+        qualification: [u8; 32],
+    ) -> Result<RootSelectionV1, CatalogError> {
+        struct Unrepaired<'a> {
+            definitions: &'a BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+            kernel: DefinitionId,
+        }
+        impl DefinitionLookup for Unrepaired<'_> {
+            fn definition(&self, id: &DefinitionId) -> Option<&DefinitionDescriptorV1> {
+                (*id != self.kernel)
+                    .then(|| self.definitions.get(id))
+                    .flatten()
+            }
+        }
+        let published = Unrepaired {
+            definitions: &self.definitions,
+            kernel: Self::sorafs_repair_kernel_descriptor().id()?,
+        };
+        Ok(self
+            .sorafs_repair_activation(keyless, &published, network, height, qualification)?
+            .apply(keyless, &published)
+            .map_err(|error| CatalogError::Addition {
+                module: additions::SORAFS_REPAIR.module.into(),
+                reason: error.to_string(),
+            })?
+            .selection)
     }
 
     fn sorafs_repair_kernel_descriptor() -> DefinitionDescriptorV1 {

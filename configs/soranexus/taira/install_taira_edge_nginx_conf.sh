@@ -210,6 +210,7 @@ Usage: install_taira_edge_nginx_conf.sh [--roster PATH] [--output PATH]
                                        [--explorer-root PATH]
                                        [--taira-mlkem-loopback-port PORT]
                                        [--sorafs-site CID:SHA256=SLUG[,SLUG...]]
+                                       [--uranai-site-cid CID]
                                        [--soracloud-alias-route ALIAS=HOST:PORT]
                                        [--require-alias ALIAS]
                                        [--install] [--reload]
@@ -222,6 +223,7 @@ copy it into nginx and do not reload nginx. The validator is pinned to
 edge host after reviewing the rendered config.
 Supply each site and alias on every render. Site routing probes the selected
 origins even in a dry run. The Connect relay must already listen on its port.
+Pass --uranai-site-cid for each approved Uranai browser origin before publication.
 
 For the current Solswap indexer edge binding:
   sudo bash configs/soranexus/taira/install_taira_edge_nginx_conf.sh \
@@ -260,7 +262,7 @@ while [[ $# -gt 0 ]]; do
       TARGET_CONF="$2"
       shift 2
       ;;
-    --soracloud-alias-route|--sorafs-site|--taira-mlkem-loopback-port|--public-upstream-validator|--explorer-root)
+    --soracloud-alias-route|--sorafs-site|--uranai-site-cid|--taira-mlkem-loopback-port|--public-upstream-validator|--explorer-root)
       [[ $# -ge 2 && -n "${2:-}" && "$2" != -* ]] || {
         echo "missing value for $1" >&2
         exit 1

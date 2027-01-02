@@ -6,6 +6,7 @@ compares both returned worlds and local refusals, including failure of the activ
 installers before the caller may commit the block transaction. -/
 
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::pub fn activate_due(
+-- Rust: crates/iroha_core/src/runtime/vault_deposit_query.rs::pub(super) fn validate_transition(
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle.rs::fn apply_with_identities(
 
 namespace ParliamentUpgrade.ActivationRust
@@ -215,6 +216,17 @@ theorem activation_checked_ballot_capacity {b id r s x row}
   rw [activated] at settled
   have checked := (Upgrade.activated_iff.mp settled).1.checked
   cases hs : x.support <;> cases hp : x.native .ballotCapacity <;>
+    simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
+
+/-- Activation requires the signed vault deposit transition check to have succeeded.
+The reservation and first-installation policy are supplied by the native validator. -/
+theorem activation_checked_vault_deposit_query {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated) :
+    x.native .vaultDepositQuery = true := by
+  have settled := completed_row ok
+  rw [activated] at settled
+  have checked := (Upgrade.activated_iff.mp settled).1.checked
+  cases hs : x.support <;> cases hp : x.native .vaultDepositQuery <;>
     simp [checks, releaseCheck, hs, nativePass, hp] at checked ⊢
 
 /-- Every activation passed the private sponsorship check on the predecessor

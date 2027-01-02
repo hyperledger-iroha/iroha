@@ -202,6 +202,7 @@ def test_read_index_folds_reject_raw_thread_workers(
         "crates/iroha_core/src/executor/fee_sponsor_multisig.rs",
         "crates/iroha_core/src/executor/fee_sponsor_multisig_tests.rs",
         "crates/iroha_core/src/executor/private_sponsor_tests.rs",
+        "crates/iroha_core/src/executor/signed_vault_deposit.rs",
         "crates/iroha_core/src/executor/swap_output.rs",
     ),
 )

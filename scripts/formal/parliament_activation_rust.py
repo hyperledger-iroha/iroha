@@ -519,6 +519,8 @@ def native_checks():
     guards.append("n .sccpAccounting")
     check("soracloud", "let Err(reason) = super::soracloud_service_permission::check_transition("
           "&*wtx, &current, &applied.selection,)", "n .soracloud")
+    check("vaultDepositQuery", "let Err(reason) = super::vault_deposit_query::validate_transition("
+          "catalog, &record.change_set, &current, &applied.selection,)", "n .vaultDepositQuery")
     parts.append(bindings)
     names.extend(["scopeBefore", "scopeAfter", "keyed", "revokeBefore", "revokeAfter"])
     guards.append("(!n .scopeAfter || n .keyed)")
@@ -590,6 +592,7 @@ def check_module_wiring():
         ("crates/iroha_core/src/runtime.rs", "pub(crate) mod change_set;"),
         ("crates/iroha_core/src/runtime.rs", "pub(crate) mod obligations;"),
         ("crates/iroha_core/src/runtime.rs", "pub(crate) mod native_amx_capture;"),
+        ("crates/iroha_core/src/runtime.rs", "pub(crate) mod vault_deposit_query;"),
         ("crates/iroha_core/src/runtime.rs", "pub mod catalog;"),
         ("crates/iroha_core/src/runtime/catalog.rs", "pub(crate) mod private_sponsorship;"),
         ("crates/iroha_data_model/src/lib.rs", "pub mod runtime;"),
@@ -826,7 +829,9 @@ inductive Support | refusal | missing | supported
   deriving DecidableEq
 
 /-- Named observations at their exact call sites in the release-specific filter. The SoraFS
-flag represents the pair of returned results matching `(Ok(false), Ok(true))`. -/
+flag represents the pair of returned results matching `(Ok(false), Ok(true))`.
+`vaultDepositQuery` observes successful transition validation for this catalog, scheduled
+change set, predecessor and applied successor. An error there lapses the change. -/
 inductive NativeCheck where
 {native_labels}
   deriving DecidableEq
