@@ -149,7 +149,7 @@ jobs:
           for test_file in test/packageSurface.test.js \
             test/canonicalRequest.browser.package.test.js test/classedRace.browser.package.test.js \
             test/gameProofWorker.browser.package.test.js test/ivmArtifact.package.test.js \
-            test/privacyX509.package.test.js test/transactionCodec.package.test.js test/packageTypes.test.js
+            test/transactionCodec.package.test.js test/packageTypes.test.js
           do
             node --test "$test_file"
           done

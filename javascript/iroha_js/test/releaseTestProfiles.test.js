@@ -165,6 +165,15 @@ test("retired browser verifier surface cannot return", () => {
   }
 });
 
+test("the Windows publication job names existing SDK tests", () => {
+  const workflow = readRepositoryFile(".github/workflows/kotodama_perf.yml");
+  const files = workflow.match(/\btest\/[\w./-]+\.test\.js\b/gu) ?? [];
+  assert.ok(files.includes("test/packageSurface.test.js"));
+  for (const file of files) {
+    assert.ok(existsSync(path.join(SDK_DIRECTORY, file)), `missing SDK test: ${file}`);
+  }
+});
+
 test("release workflows require platform provenance, heavy, and SoraFS native lanes", () => {
   const kotodamaWorkflow = readRepositoryFile(".github/workflows/kotodama_perf.yml");
   for (const required of [
