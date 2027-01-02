@@ -5699,14 +5699,16 @@ def test_retired_parliament_release_exposure_baseline_and_entrypoint() -> None:
 
 
 def test_anonymous_ballot_public_route_baseline_and_entrypoint() -> None:
-    """The anonymous family has one public route; pinning it qualifies nothing."""
+    """Check the public submission and evidence surfaces independently of live qualification."""
     guard.require_anonymous_ballot_public_route()
     assert [row[1:3] for row in guard.ANONYMOUS_BALLOT_PUBLIC_ROUTES] == [
         ("governance.anonymous_ballot.submit", "/v1/gov/anonymous-ballots"),
+        ("governance.application_poll.submit", "/v1/gov/anonymous-ballots/polls"),
     ]
     assert [row[1:3] for row in guard.ANONYMOUS_BALLOT_PUBLIC_READS] == [
         ("governance.anonymous_ballot.board.read", "/v1/gov/anonymous-ballots/boards/{scope}"),
         ("governance.application_poll.read", "/v1/gov/anonymous-ballots/polls/{session}"),
+        ("governance.application_poll.page", "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}"),
         ("governance.anonymous_ballot.attempt.read",
          "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}"),
     ]
@@ -5722,12 +5724,23 @@ def test_anonymous_ballot_public_route_baseline_and_entrypoint() -> None:
 _BALLOT_CATALOG = "crates/iroha_torii_shared/src/route_catalog.rs"
 _BALLOT_TORII = "crates/iroha_torii/src/lib.rs"
 _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
+_POLL_HISTORY = "crates/iroha_core/src/governance/application_poll/history.rs"
 
 
 @pytest.mark.parametrize("path,original,replacement,message", (
     # The descriptor: admission class, credential, effect, path and the exact route set.
-    (_BALLOT_CATALOG, "AdmissionPolicy::AnonymousBallotProof,\n    )",
-     "AdmissionPolicy::AuthenticatedAccount,\n    )", "SUBMIT descriptor changed"),
+    (_BALLOT_CATALOG, '"governance.anonymous_ballot.submit",\n        HttpMethod::Post,',
+     '"governance.anonymous_ballot.submit",\n        HttpMethod::Get,', "SUBMIT descriptor changed"),
+    (_BALLOT_CATALOG, '"governance.application_poll.submit",\n        HttpMethod::Post,',
+     '"governance.application_poll.submit",\n        HttpMethod::Get,', "POLL_SUBMIT descriptor changed"),
+    (_BALLOT_CATALOG, '"/v1/gov/anonymous-ballots",\n        ApiSurface::Public,\n        Listener::Torii,\n'
+     "        RouteEffect::Mutation,\n        AdmissionPolicy::AnonymousBallotProof,",
+     '"/v1/gov/anonymous-ballots",\n        ApiSurface::Public,\n        Listener::Torii,\n'
+     "        RouteEffect::Mutation,\n        AdmissionPolicy::AuthenticatedAccount,", "SUBMIT descriptor changed"),
+    (_BALLOT_CATALOG, '"/v1/gov/anonymous-ballots/polls",\n        ApiSurface::Public,\n        Listener::Torii,\n'
+     "        RouteEffect::Mutation,\n        AdmissionPolicy::AnonymousBallotProof,",
+     '"/v1/gov/anonymous-ballots/polls",\n        ApiSurface::Public,\n        Listener::Torii,\n'
+     "        RouteEffect::Mutation,\n        AdmissionPolicy::Public,", "POLL_SUBMIT descriptor changed"),
     (_BALLOT_CATALOG, '"/v1/gov/anonymous-ballots",', '"/v1/gov/anonymous-ballots/{nullifier}",',
      "route path set changed"),
     (_BALLOT_CATALOG, "    pub const GOV_ANONYMOUS_BALLOT_SUBMIT: RouteDescriptor",
@@ -5738,6 +5751,15 @@ _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
     (_BALLOT_TORII, "limited_unauthenticated_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);",
      "limited_public_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);",
      "SUBMIT mount changed"),
+    (_BALLOT_TORII, "limited_unauthenticated_post(handler_gov_application_poll_submit, anonymous_ballot_body_limit);",
+     "limited_public_post(handler_gov_application_poll_submit, anonymous_ballot_body_limit);",
+     "POLL_SUBMIT mount changed"),
+    (_BALLOT_TORII, "submit_ballot(app, request, true).await",
+     "submit_ballot(app, request, false).await", "POLL_SUBMIT submission wrapper changed"),
+    (_BALLOT_TORII, "submit_ballot(app, request, false).await",
+     "let _ = request.headers(); submit_ballot(app, request, false).await", "SUBMIT submission wrapper changed"),
+    (_BALLOT_TORII, "if !iroha_core::governance::application_poll::is_threshold_ballot(",
+     "if iroha_core::governance::application_poll::is_threshold_ballot(", "submit_ballot must contain"),
     (_BALLOT_TORII, "    let format = early_rejection_response_format(request.headers());\n    let throttled = ||",
      "    let format = early_rejection_response_format(request.headers());\n"
      "    let _ = validate_api_token(app.as_ref(), request.headers());\n    let throttled = ||",
@@ -5759,11 +5781,13 @@ _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
     # The listener-token exemption is exact and never applies on a private root.
     (_BALLOT_TORII, "if !app.is_private_root() && is_anonymous_ballot_submission_route(&req) {",
      "if is_anonymous_ballot_submission_route(&req) {", "listener-token exemption changed"),
-    (_BALLOT_TORII, "        == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()\n}",
-     "        != route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()\n}",
+    (_BALLOT_TORII, "id == route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()",
+     "id != route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT.stable_route_id()",
      "route predicate changed"),
-    # The whole-record reads: public read-only GETs that take one path parameter and nothing
-    # that selects a credential, an assignment or a nullifier.
+    (_BALLOT_TORII, "id == route_catalog::runtime_governance::GOV_APPLICATION_POLL_SUBMIT.stable_route_id()",
+     "id == route_catalog::runtime_governance::GOV_APPLICATION_POLL_PAGE.stable_route_id()",
+     "route predicate changed"),
+    # Public GETs can select a whole board, an attempt, a poll or one bounded page.
     (_BALLOT_CATALOG, '"/v1/gov/anonymous-ballots/boards/{scope}",',
      '"/v1/gov/anonymous-ballots/boards/{scope}/{nullifier}",', "route path set changed"),
     (_BALLOT_TORII, "public_get(handler_gov_anonymous_ballot_board_read);",
@@ -5772,10 +5796,32 @@ _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
      '"/v1/gov/anonymous-ballots/polls/{session}/{account}",', "route path set changed"),
     (_BALLOT_TORII, "public_get(handler_gov_application_poll_read);",
      "public_post(handler_gov_application_poll_read);", "POLL_READ mount changed"),
+    (_BALLOT_CATALOG, '"/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",',
+     '"/v1/gov/anonymous-ballots/polls/{session}/pages/{nullifier}",', "route path set changed"),
+    (_BALLOT_TORII, "public_get(handler_gov_application_poll_page);",
+     "public_post(handler_gov_application_poll_page);", "POLL_PAGE mount changed"),
+    (_BALLOT_TORII, "application_poll_evidence(app, headers, remote, session, Some(page)).await",
+     "application_poll_evidence(app, headers, remote, session, Some(0)).await",
+     "POLL_PAGE requires only the original public path parameters"),
+    (_BALLOT_TORII, "AxPath(session): AxPath<String>,\n) -> Result<Response, Error> {\n    application_poll_evidence(",
+     "AxPath(session): AxPath<String>, Query(id): Query<String>,\n) -> Result<Response, Error> {\n    application_poll_evidence(",
+     "POLL_READ requires only the original public path parameters"),
     (_BALLOT_TORII, "Arc::clone(&app.anonymous_ballot_ingress_inflight)",
      "Arc::clone(&app.transaction_ingress_compute_inflight)", "application poll must read one committed session"),
     ("crates/iroha_core/src/governance/application_poll.rs", "hex::encode(seat.1)",
      "hex::encode(seat.0)", "application poll must project bounded public records"),
+    (_POLL_HISTORY, "const PAGE_SIZE: usize = 2;", "const PAGE_SIZE: usize = 100;",
+     "application poll requires bounded canonical evidence"),
+    (_POLL_HISTORY, ".map(|(_, seat)| Value::String(hex::encode(seat)))",
+     ".map(|(authority, _)| Value::String(hex::encode(authority)))",
+     "application poll requires bounded canonical evidence"),
+    (_POLL_HISTORY, "rows.sort_unstable_by_key(|row| (row.height, row.position))",
+     "rows.sort_unstable_by_key(|row| (row.position, row.height))",
+     "application poll requires bounded canonical evidence"),
+    (_POLL_HISTORY, "block.network_entrypoint_at(position)", "block.network_entrypoint_at(0)",
+     "application poll requires bounded canonical evidence"),
+    (_POLL_HISTORY, "digest(&[frame.as_bytes()]) != self.hash", "false",
+     "application poll requires bounded canonical evidence"),
     (_BALLOT_GOV, "pub fn handle_gov_anonymous_ballot_board_read(\n    state: &iroha_core::state::State,\n    scope: &str,\n)",
      "pub fn handle_gov_anonymous_ballot_board_read(\n    state: &iroha_core::state::State,\n    scope: &str,\n    nullifier: &str,\n)",
      "takes more than its one public path parameter"),

@@ -151,7 +151,10 @@ impl ReleaseCatalog {
             owners.citizen_referenda,
         ) && matches(
             self.single_rebinds.get(&(
-                match owners.application_polls.and_then(|id| self.native_module(&id)) {
+                match owners
+                    .application_polls
+                    .and_then(|id| self.native_module(&id))
+                {
                     Some(module) if module == additions::MLDSA_APPLICATION_POLLS.module => {
                         additions::MLDSA_APPLICATION_POLLS.module
                     }

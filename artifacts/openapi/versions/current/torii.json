@@ -74173,7 +74173,17 @@
             }
           },
           "404": {
-            "description": "The asset definition has no registered bond record that this caller may read."
+            "description": "The asset definition has no registered bond record that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -74295,7 +74305,17 @@
             }
           },
           "404": {
-            "description": "The asset definition has no registered bond record that this caller may read."
+            "description": "The asset definition has no registered bond record that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -75324,7 +75344,17 @@
             }
           },
           "404": {
-            "description": "No such asset definition that this caller may read."
+            "description": "No such asset definition that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -108673,7 +108703,17 @@
             }
           },
           "400": {
-            "description": "Invalid native selector or query."
+            "description": "Invalid native selector or query.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -108772,10 +108812,30 @@
             }
           },
           "400": {
-            "description": "Invalid native selector or query."
+            "description": "Invalid native selector or query.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "The exact native record is absent; the response body is empty."
+            "description": "The exact native record is absent; the response body is empty.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -145837,7 +145897,17 @@
             }
           },
           "404": {
-            "description": "No such subscription that this caller may read."
+            "description": "No such subscription that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -147464,6 +147534,197 @@
           "stableRouteId": "sumeragi.status.stream_sse"
         },
         "x-iroha-tool-effect": "operator"
+      }
+    },
+    "/v1/sumeragi/xmss/{first}/{last}": {
+      "get": {
+        "description": "Returns the completed FASTPQ-XMSS proof for the exact inclusive interval of committed block heights. The interval must contain between 1 and 256 heights. A request never triggers proof generation.",
+        "operationId": "sumeragiXmssProof",
+        "parameters": [
+          {
+            "description": "First block height, inclusive.",
+            "in": "path",
+            "name": "first",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "maximum": 2147483648,
+              "minimum": 2,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Final block height, from first through first + 255 inclusive.",
+            "in": "path",
+            "name": "last",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "maximum": 2147483648,
+              "minimum": 2,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "maxLength": 1048576,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Archived proof bytes for the requested interval.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Prevents storage of the response.",
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A height is invalid or the requested interval is reversed or too long."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Torii requires an API token and could not authenticate the request."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No completed proof is available for this interval, or the last height exceeds the committed tip (xmss_proof_unavailable).",
+            "headers": {
+              "X-Iroha-Reject-Code": {
+                "description": "The requested interval has no available proof.",
+                "required": true,
+                "schema": {
+                  "const": "xmss_proof_unavailable",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The request exceeds query admission, rate or proof egress limits."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The archive reader failed or the proof exceeds the configured response limit."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The authenticated root scope is unavailable."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Fetch a precomputed XMSS proof for a committed block interval.",
+        "tags": [
+          "Sumeragi"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "sumeragi.xmss_proof.read"
+        },
+        "x-iroha-tool-effect": "read"
       }
     },
     "/v1/taikai/streams/{transaction}/fragments": {

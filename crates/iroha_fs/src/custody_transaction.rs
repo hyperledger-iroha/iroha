@@ -86,3 +86,14 @@ impl PrivateDirectory {
         platform::custody_transaction::join(&self.inner)
     }
 }
+
+impl OwnerDirectory {
+    /// Join this directory, as a custody root, to the calling thread's custody transaction, as
+    /// [`PrivateDirectory::join_custody_transaction`] does.
+    ///
+    /// # Errors
+    /// Refuses changed or unsafe custody at the entry observation.
+    pub fn join_custody_transaction(&self) -> io::Result<()> {
+        platform::custody_transaction::join(&self.inner)
+    }
+}

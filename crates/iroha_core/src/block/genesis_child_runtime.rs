@@ -111,11 +111,9 @@ fn original_genesis_read<T>(
 
     // Only the original JSON decoder error belongs to this decode scope. Preserve the
     // other typed failures for the same genesis classifier used by startup and replay.
-    norito::core::classify_decode_attempt(|| {
-        match read() {
-            Err(GenesisReadError::Json(original)) => Err(original.into_core_error()),
-            result => Ok(result),
-        }
+    norito::core::classify_decode_attempt(|| match read() {
+        Err(GenesisReadError::Json(original)) => Err(original.into_core_error()),
+        result => Ok(result),
     })
     .map_err(decoding)?
     .map_err(|error| {

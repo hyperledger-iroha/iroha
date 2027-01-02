@@ -1332,6 +1332,17 @@ orderbook, reputation and reserve events. The installer accepts
 running Connect relay. Supply every binding on each render. Site verification
 contacts the selected origins even without `--install`.
 
+After commissioning, stage Uranai browser access in a separate edge update
+before its first publication. Verify the prepared package locally and pass
+`--uranai-site-cid CID` for each approved release you intend to keep. Compare
+the resulting HTTPS origin with the build's `gateway_origin`. This option
+permits the exact origin on public Torii without probing the unpublished site.
+It also disables access logging and retries for ballot submissions and forwards
+only the host, media type and HTTP framing with the ballot. The TLS edge can
+still observe the client address and timing. Check the complete configuration
+and retained routes before reload, then run Uranai's publication dry run.
+Use `--sorafs-site` separately to select serving replicas once a site exists.
+
 The edge renderer's `--validator-listeners-only` scope emits only the four peer
 upstreams and TLS listeners. It requires explicit `--validator-listen-address`
 IP literals and existing `--tls-certificate` / `--tls-certificate-key` paths;

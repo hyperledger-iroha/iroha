@@ -200,10 +200,10 @@ pub mod lifecycle {
 }
 /// Canonical first-release Taira deployment policy shared by generators and launchers.
 pub mod taira {
-    /// Complete ordinary producer artifact, including the 16-child carrier,
+    /// Complete ordinary producer artifact, including the 32-child genesis carrier,
     /// the original statement and its outer Norito framing.
     pub const FASTPQ_PROOF_SIDECAR_MAX_BYTES: crate::base::util::Bytes =
-        crate::base::util::Bytes(8 * 1024 * 1024);
+        crate::base::util::Bytes(16 * 1024 * 1024);
     /// Taira retains both source and producer records across validator restarts.
     /// These are local storage quotas, independent of proof and wire admission.
     pub const FASTPQ_ARTIFACT_POLICY: crate::parameters::actual::KuraFastpqArtifactPolicy =

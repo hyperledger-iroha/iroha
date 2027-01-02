@@ -73,7 +73,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         fi; \
         if [ "${CONFIG_PROFILE}" = "taira" ]; then \
             set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}" \
-                --features "iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint" \
+                --features "iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint,irohad/xmss-finality,iroha_kagami/xmss-finality" \
                 -p irohad -p iroha_cli -p sorafs_node -p iroha_kagami -p iroha_torii; \
         else \
             set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}"; \

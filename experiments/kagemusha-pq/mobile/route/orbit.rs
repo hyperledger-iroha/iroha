@@ -235,6 +235,7 @@ pub(super) fn constrain(
     active: BoolTarget,
     packet: image::Targets,
     occupied: usize,
+    seal: [Target; 8],
     out: &mut Vec<Target>,
 ) -> (X, Rows) {
     for &c in DOMAIN {
@@ -281,6 +282,7 @@ pub(super) fn constrain(
     );
     let binding = from_fn(|_| fs.get_challenge(b));
     let function = scalar::functional::Inputs {
+        seal,
         occupied,
         binding,
         ends: z,
@@ -393,7 +395,14 @@ mod tests {
         let query = narrow::Query::derive(&[F::ZERO; P + 28], &s, [F::TWO; 8], seed)?;
         let image = query.make_image(&s, &Residues(expected), &pad, &coins)?;
         let native = narrow::Frame {
-            functional: scalar::functional::derive(&query, &s, &image, &coins, 467_075),
+            functional: scalar::functional::derive(
+                &query,
+                &s,
+                &image,
+                &coins,
+                467_075,
+                [F::TWO; 8],
+            ),
             query,
             shifts: shift::Public {
                 inner: [F::ZERO; 8],
@@ -439,7 +448,20 @@ mod tests {
                 "changed public functional"
             );
         }
-        for i in narrow::START..wire.len() {
+        // The seal is an input. Altering it changes the derived equation.
+        // It cannot establish the missing authentication on its own.
+        for i in wire.len() - 8..wire.len() {
+            let mut bad = wire.clone();
+            bad[i] += F::ONE;
+            let changed = generate_partial_witness::<F, Config, 2>(
+                assign(expected, &bad[narrow::START..])?,
+                &data.prover_only,
+                &data.common,
+            )?;
+            let z = narrow::START - 24;
+            ensure!(changed.get_targets(&out[z..z + 4]) != wire[z..z + 4]);
+        }
+        for i in narrow::START..wire.len() - 8 {
             let mut bad = wire.clone();
             bad[i] += F::ONE;
             ensure!(

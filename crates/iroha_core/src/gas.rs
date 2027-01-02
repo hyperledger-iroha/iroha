@@ -3173,9 +3173,11 @@ mod tests {
         }
         assert_eq!(
             I::all().len(),
-            13,
+            14,
             "the complete current SCCP instruction surface"
         );
+        // Registration pays its fee with one transfer.
+        assert_eq!(gas(I::register_token().into()), BASE_SCCP + BASE_TRANSFER);
         assert_eq!(gas(I::initialize().into()), BASE_SCCP);
         let mut forgery = dm_isi::sccp::SubmitSccpForgeryEvidenceV1 {
             qc: [0; 116],

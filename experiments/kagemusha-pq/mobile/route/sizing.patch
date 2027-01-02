@@ -484,7 +484,7 @@
  const MASKS: usize = D * R + W;
  const RAW: usize = 48 + MASKS * 16;
 +// BaseSum uses 48 bits in the test route. The SHA gate checks
-+// 48 Boolean inputs, two mode flags, exclusivity and one output.
++// 47 Boolean inputs, two ternary selectors and two partial sums.
  const LIMIT: usize = 41;
 +const ROUTE_LIMIT: usize = 52;
  const _: () = assert!(RAW == 2816);

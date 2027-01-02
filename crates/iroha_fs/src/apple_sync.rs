@@ -7,17 +7,23 @@
 //! persisted when it returns. Apple SSDs implement the barrier. An ordered sync records its device;
 //! [`fence`] flushes each device with ordered syncs since its last fence once. [`commit`] does the
 //! same for the syncs of one closure on one thread.
+//!
+//! `fsync` alone hands I/O to the drive, which may persist it in any order until the next barrier
+//! or flush of that device orders or persists it. A barrier drains the drive's queue and costs
+//! about half a flush, fsync(2) almost nothing. A [`deferred`] sync is that fsync(2), recorded
+//! like an ordered one.
 #![allow(
     unsafe_code,
     reason = "F_BARRIERFSYNC is reached through fcntl, which rustix does not wrap"
 )]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fs::File,
     io,
     os::{fd::AsRawFd as _, unix::fs::MetadataExt as _},
+    path::Path,
     sync::{Mutex, PoisonError},
 };
 
@@ -28,7 +34,7 @@ unsafe extern "C" {
     fn fcntl(descriptor: i32, command: i32, ...) -> i32;
 }
 
-/// One device with ordered syncs: a retained descriptor to flush it and its sync epochs.
+/// One device with unflushed syncs: a retained descriptor to flush it and its sync epochs.
 struct Device {
     file: File,
     directory: bool,
@@ -41,8 +47,13 @@ static DEVICES: Mutex<BTreeMap<u64, Device>> = Mutex::new(BTreeMap::new());
 std::thread_local! {
     /// The commit this thread is running: one descriptor per device its syncs wrote to.
     static COMMIT: RefCell<Option<BTreeMap<u64, File>>> = const { RefCell::new(None) };
+    /// Whether this thread's syncs are [`deferred`] ones ([`defer`]).
+    static DEFERRED: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     pub(super) static COMMIT_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Steps that a commit ordered with a barrier.
+    #[cfg(test)]
+    pub(super) static COMMIT_BARRIERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn barrier(file: &File) -> io::Result<()> {
@@ -86,7 +97,22 @@ fn barrier_or_flush(file: &File) -> io::Result<()> {
 /// Order `file`'s data and metadata before any later I/O on its device without waiting for
 /// media, and record the device for the next [`fence`].
 pub(super) fn ordered(file: &File) -> io::Result<()> {
-    barrier(file)?;
+    barrier_or_flush(file)?;
+    record(file)
+}
+
+/// Hand `file`'s data and metadata to its device, for a later barrier there to order and for the
+/// [`commit`] this thread is running, or the next [`fence`], to persist.
+pub(super) fn deferred(file: &File) -> io::Result<()> {
+    rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?;
+    if COMMIT.with_borrow(Option::is_some) {
+        return join_commit(file);
+    }
+    record(file)
+}
+
+/// Record the device of `file` for the next [`fence`].
+fn record(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     let mut devices = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
     match devices.get_mut(&metadata.dev()) {
@@ -113,14 +139,23 @@ pub(super) fn ordered(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Persist every ordered sync made so far: one `F_FULLFSYNC` per device with ordered syncs since
-/// its last fence. Returns the number of devices flushed.
+/// Persist every ordered or deferred sync made so far: one `F_FULLFSYNC` per device with such
+/// syncs since its last fence. Returns the number of devices flushed.
 pub(super) fn fence() -> io::Result<u64> {
+    flush_pending(None)
+}
+
+/// [`fence`] every device but the one that holds `path`.
+pub(super) fn fence_others(path: &Path) -> io::Result<u64> {
+    flush_pending(Some(std::fs::metadata(path)?.dev()))
+}
+
+fn flush_pending(except: Option<u64>) -> io::Result<u64> {
     let mut pending = Vec::new();
     {
         let devices = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
         for (id, device) in devices.iter() {
-            if device.ordered != device.fenced {
+            if device.ordered != device.fenced && Some(*id) != except {
                 pending.push((*id, device.file.try_clone()?, device.ordered));
             }
         }
@@ -139,12 +174,23 @@ pub(super) fn fence() -> io::Result<u64> {
     Ok(flushed)
 }
 
-/// Make `file` durable, or order it and leave the flush to the [`commit`] this thread is running.
+/// Make `file` durable, or order it and leave the flush to the [`commit`] this thread is running,
+/// or leave both to later syncs inside [`defer`].
 pub(super) fn sync(file: &File) -> io::Result<()> {
+    if DEFERRED.get() {
+        return deferred(file);
+    }
     if COMMIT.with_borrow(Option::is_none) {
         return file.sync_all();
     }
+    #[cfg(test)]
+    COMMIT_BARRIERS.set(COMMIT_BARRIERS.get() + 1);
     barrier_or_flush(file)?;
+    join_commit(file)
+}
+
+/// Leave the flush of `file`'s device to the [`commit`] this thread is running.
+fn join_commit(file: &File) -> io::Result<()> {
     let device = file.metadata()?.dev();
     let file = file.try_clone()?;
     COMMIT.with_borrow_mut(|commit| {
@@ -154,6 +200,27 @@ pub(super) fn sync(file: &File) -> io::Result<()> {
             .insert(device, file);
     });
     Ok(())
+}
+
+/// Restores this thread's choice of deferred syncs, also when the work unwinds.
+struct Syncs(bool);
+
+impl Syncs {
+    fn set(deferred: bool) -> Self {
+        Self(DEFERRED.replace(deferred))
+    }
+}
+
+impl Drop for Syncs {
+    fn drop(&mut self) {
+        DEFERRED.set(self.0);
+    }
+}
+
+/// Run `work` with this thread's syncs [`deferred`].
+pub(super) fn defer<T>(work: impl FnOnce() -> T) -> T {
+    let _syncs = Syncs::set(true);
+    work()
 }
 
 /// Ends the outermost commit of this thread, also when its work unwinds.
@@ -184,12 +251,15 @@ pub(super) fn commit<T, E>(
     work: impl FnOnce() -> Result<T, E>,
     flush_error: impl FnOnce(io::Error) -> E,
 ) -> Result<T, E> {
+    // A commit orders its own steps, wherever it runs.
+    let syncs = Syncs::set(false);
     if COMMIT.with_borrow(Option::is_some) {
         return work();
     }
     COMMIT.set(Some(BTreeMap::new()));
     let commit = Commit;
     let result = work();
+    drop(syncs);
     let flushed = Commit::flush();
     drop(commit);
     // A partial write can leave earlier publications with uncertain durability.
@@ -198,6 +268,26 @@ pub(super) fn commit<T, E>(
     let value = result?;
     flushed?;
     Ok(value)
+}
+
+/// Add a pending device, as a sync on another volume would; false if it is known.
+#[cfg(test)]
+pub(super) fn register(id: u64, file: File) -> bool {
+    let device = Device {
+        file,
+        directory: true,
+        ordered: 1,
+        fenced: 0,
+    };
+    let mut devices = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
+    devices.insert(id, device).is_none()
+}
+
+/// Remove a device added by [`register`].
+#[cfg(test)]
+pub(super) fn forget(id: u64) {
+    let mut devices = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
+    devices.remove(&id);
 }
 
 #[test]

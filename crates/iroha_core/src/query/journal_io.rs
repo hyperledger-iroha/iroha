@@ -82,6 +82,14 @@ impl JournalParent {
         self.file.sync_all()?;
         self.verify()
     }
+
+    /// [`sync_all`](Self::sync_all), leaving the device flush to a later durable sync
+    /// ([`iroha_fs::sync_file_deferred`]).
+    pub(super) fn sync_deferred(&self) -> io::Result<()> {
+        self.verify()?;
+        iroha_fs::sync_file_deferred(&self.file)?;
+        self.verify()
+    }
 }
 
 /// Open the actual parent with platform directory semantics and verified identity.

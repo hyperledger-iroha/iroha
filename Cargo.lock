@@ -2775,6 +2775,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastpq_xmss_gkr"
+version = "0.1.0"
+dependencies = [
+ "fastpq_xmss_kernel",
+ "fiat_shamir_prover",
+ "parallel",
+ "primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
 name = "fastpq_xmss_kernel"
 version = "0.1.0"
 
@@ -2782,9 +2794,10 @@ version = "0.1.0"
 name = "fastpq_xmss_receiver"
 version = "0.1.0"
 dependencies = [
+ "fastpq_xmss_gkr",
  "fastpq_xmss_kernel",
  "fiat_shamir_prover",
- "keccak_gkr",
+ "keccak256",
  "lean_xmss",
  "parallel",
  "pcs",
@@ -6552,19 +6565,6 @@ dependencies = [
 name = "keccak256"
 version = "0.1.0"
 source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
-
-[[package]]
-name = "keccak_gkr"
-version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
-dependencies = [
- "fiat_shamir_prover",
- "parallel",
- "pcs",
- "primitives",
- "tracing",
- "verifier",
-]
 
 [[package]]
 name = "kem"

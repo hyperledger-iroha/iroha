@@ -1,6 +1,6 @@
 //! Two sumchecks bind hidden chain choices, index bits and carries to the
-//! Keccak commitments. The verifier builds one local circuit, works over
-//! logarithmically many coordinates and checks at most two domains.
+//! virtual Keccak trace. The verifier builds one local circuit and checks
+//! one input and output claim at the same point over all rows.
 
 #[cfg(feature = "prover")]
 mod byte_dot;
@@ -11,7 +11,7 @@ mod votes;
 
 #[cfg(feature = "prover")]
 use super::DEPTH;
-use super::{LOCAL, Layout, STRIDE, domains};
+use super::{LOCAL, Layout, STRIDE};
 use circuit::{CHALLENGES, Circuit, MIX_LOG};
 use fastpq_prover::XmssRelation;
 use fastpq_xmss_kernel::{E, Transcript, VerifierError, WiringClaims};
@@ -42,12 +42,13 @@ pub(super) fn prove(
     air: &XmssRelation,
     layout: &Layout,
     x: &[State],
-) -> Vec<OutputClaim> {
+) -> OutputClaim {
     let depth = layout.depth;
     let circuit = Circuit::new(air, &ps.sample_vec(CHALLENGES), depth);
     let alpha = ps.sample_vec(depth);
     let mut y = x.to_vec();
-    // Only the final committed domain can contain zero padding.
+    // Expand only the physically present rows here. The column fold
+    // accounts for the virtual suffix at the same padding value.
     let mut padding = [0; 25];
     keccak_f(&mut padding);
     y.par_iter_mut().for_each(|state| {
@@ -66,7 +67,7 @@ pub(super) fn verify(
     tr: &mut Transcript<'_>,
     air: &XmssRelation,
     layout: &Layout,
-) -> Result<Vec<WiringClaims>, VerifierError> {
+) -> Result<WiringClaims, VerifierError> {
     let depth = layout.depth;
     let sample =
         |tr: &mut Transcript<'_>, n| (0..n).map(|_| decode(tr.sample())).collect::<Vec<_>>();

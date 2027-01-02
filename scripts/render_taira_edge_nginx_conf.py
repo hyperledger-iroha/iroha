@@ -1061,7 +1061,7 @@ def _require_canonical_render_inputs(
         seen_alias_upstream_names.add(route.upstream_name)
 
 
-def _sorafs_site_identity(cid: str, sha256: str, suffix: str) -> str:
+def _sorafs_site_hostname(cid: str, suffix: str) -> str:
     """Only the canonical CIDv1 DagCBOR BLAKE3-256 layout is routable."""
     if not re.fullmatch(r"b[a-z2-7]{58}", cid):
         raise ValueError("SoraFS site requires a canonical CID")
@@ -1070,9 +1070,14 @@ def _sorafs_site_identity(cid: str, sha256: str, suffix: str) -> str:
         "b" + base64.b32encode(raw).decode().rstrip("=").lower() != cid
     ):
         raise ValueError("SoraFS site requires a canonical CID")
+    return _require_canonical_dns_name(f"{cid}.{suffix}", "SoraFS site hostname")
+
+
+def _sorafs_site_identity(cid: str, sha256: str, suffix: str) -> str:
+    hostname = _sorafs_site_hostname(cid, suffix)
     if not re.fullmatch("[0-9a-f]{64}", sha256):
         raise ValueError("SoraFS site requires the expected index.html SHA-256")
-    return _require_canonical_dns_name(f"{cid}.{suffix}", "SoraFS site hostname")
+    return hostname
 
 
 def probe_sorafs_site(
@@ -1194,6 +1199,7 @@ def render_edge_nginx_conf(
     *,
     soracloud_alias_routes: list[SoracloudAliasRoute] | None = None,
     sorafs_sites: list[str] | None = None,
+    uranai_site_cids: list[str] | None = None,
     public_host: str = DEFAULT_PUBLIC_HOST,
     public_upstream_validator: str | None = None,
     taira_mlkem_loopback_port: int | None = None,
@@ -1226,6 +1232,17 @@ def render_edge_nginx_conf(
         (cid_host_suffix, "SoraFS CID host suffix"),
     ):
         _require_canonical_dns_name(hostname, context)
+    # Browser access must be staged before the first public upload. Selecting
+    # serving replicas for a CID never grants permission to use Torii from it.
+    cors_origins = PUBLIC_TORII_CORS_ORIGINS.copy()
+    if uranai_site_cids:
+        if public_host != DEFAULT_PUBLIC_HOST or cid_host_suffix != DEFAULT_CID_HOST_SUFFIX:
+            raise ValueError("Uranai requires the Taira public and SoraFS hostnames")
+        for cid in uranai_site_cids:
+            origin = "https://" + _sorafs_site_hostname(cid, cid_host_suffix)
+            if origin in cors_origins:
+                raise ValueError("duplicate Uranai browser origin")
+            cors_origins.append(origin)
     if public_upstream_validator is None:
         public_upstream_validator = validators[0].slug
     _require_canonical_slug(public_upstream_validator, "public upstream validator")
@@ -1280,7 +1297,7 @@ def render_edge_nginx_conf(
         "",
         "map $http_origin $taira_public_torii_cors_origin {",
         '  default "";',
-        *[f'  "{origin}" $http_origin;' for origin in PUBLIC_TORII_CORS_ORIGINS],
+        *[f'  "{origin}" $http_origin;' for origin in cors_origins],
         "}",
         "",
     ]
@@ -1355,6 +1372,23 @@ def render_edge_nginx_conf(
         ]
     )
     lines.extend(_render_public_torii_cors_server_lines())
+    if uranai_site_cids:
+        # The signerless handler limits all submissions together. Forward the
+        # frame once, without IP, browser, cookie or account headers.
+        lines.extend([
+            "  location = /v1/gov/anonymous-ballots/polls {",
+            "    access_log off;",
+            "    proxy_pass http://taira_public_edge_upstream;",
+            "    proxy_http_version 1.1;",
+            "    proxy_pass_request_headers off;",
+            "    proxy_set_header Host $host;",
+            "    proxy_set_header Content-Type $content_type;",
+            "    proxy_next_upstream off;",
+            "    proxy_cache off;",
+            "    proxy_buffering off;",
+            "  }",
+            "",
+        ])
     if taira_mlkem_loopback_port is not None:
         if public_host != DEFAULT_PUBLIC_HOST:
             raise ValueError("Taira ML-KEM requires the exact Taira public hostname")
@@ -1553,6 +1587,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", help="nginx config output path (required for rendering)")
     parser.add_argument("--sorafs-site", action="append", default=[], metavar="CID:SHA256=SLUG[,SLUG...]",
                         help="Probe selected roster origins and route anonymous reads for this CID")
+    parser.add_argument("--uranai-site-cid", action="append", default=[], metavar="CID",
+                        help="Allow an exact Uranai SoraFS browser origin and forward ballots once. "
+                             "Repeat for each approved CID. Does not contact or publish the site.")
     parser.add_argument("--verify-sorafs-site", metavar="CID:SHA256",
                         help="Verify a public HTTPS site entry document instead of rendering")
     scopes = parser.add_mutually_exclusive_group()
@@ -1614,14 +1651,14 @@ def main(argv: list[str] | None = None) -> int:
         limited_scope = (args.validator_listeners_only or args.validator_verification_listeners_only
                          or args.private_backend_listeners_only)
         if args.verify_sorafs_site is not None:
-            if args.output or args.roster or args.sorafs_site or limited_scope:
+            if args.output or args.roster or args.sorafs_site or args.uranai_site_cid or limited_scope:
                 raise ValueError("public SoraFS verification does not render routes")
             cid, _, sha256 = args.verify_sorafs_site.partition(":")
             started = time.monotonic()
             probe_sorafs_site(cid, sha256, args.cid_host_suffix)
             print(f"verified {cid}.{args.cid_host_suffix} GET / in {(time.monotonic()-started)*1000:.1f} ms")
             return 0
-        if limited_scope and args.sorafs_site:
+        if limited_scope and (args.sorafs_site or args.uranai_site_cid):
             raise ValueError("SoraFS sites require the shared public edge")
         if not args.roster or not args.output:
             raise ValueError("rendering requires --roster and --output")
@@ -1682,6 +1719,7 @@ def main(argv: list[str] | None = None) -> int:
                 validators,
                 soracloud_alias_routes=soracloud_alias_routes,
                 sorafs_sites=args.sorafs_site,
+                uranai_site_cids=args.uranai_site_cid,
                 public_host=args.public_host,
                 public_upstream_validator=args.public_upstream_validator,
                 taira_mlkem_loopback_port=args.taira_mlkem_loopback_port,

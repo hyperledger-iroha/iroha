@@ -573,22 +573,33 @@ impl NativeContextArchive {
             self.replay_barrier.owed.store(true, Ordering::Release);
             return self.recheck_namespace();
         }
-        publish_record(
-            &self.directory,
-            original.height,
-            original.carrier_hash,
-            original.bytes.as_slice(),
+        // A barrier on each staged file orders everything before it ahead of that file's name.
+        // The names need none of their own: the flush that ends this commit, or the caller's,
+        // makes all of them durable together.
+        iroha_fs::durable_commit(
+            || {
+                iroha_fs::defer_syncs(|| {
+                    publish_record(
+                        &self.directory,
+                        original.height,
+                        original.carrier_hash,
+                        original.bytes.as_slice(),
+                    )?;
+                    if let Some(intents) = &original.prepared_intents
+                        && !cfg!(all(test, sumeragi_core_mutation = "HC183"))
+                    {
+                        publish_named_record(
+                            &self.directory,
+                            &RecordName::intent(original.height, original.carrier_hash, false),
+                            &RecordName::intent(original.height, original.carrier_hash, true),
+                            intents.as_slice(),
+                        )?;
+                    }
+                    Ok(())
+                })
+            },
+            |error| error,
         )?;
-        if let Some(intents) = &original.prepared_intents
-            && !cfg!(all(test, sumeragi_core_mutation = "HC183"))
-        {
-            publish_named_record(
-                &self.directory,
-                &RecordName::intent(original.height, original.carrier_hash, false),
-                &RecordName::intent(original.height, original.carrier_hash, true),
-                intents.as_slice(),
-            )?;
-        }
         self.recheck_namespace()?;
         Ok(())
     }
@@ -926,8 +937,9 @@ fn publish_record(
     for piece in packed::shared_pieces(bytes, layout) {
         publish_shared_piece(directory, piece)?;
     }
-    // Every shared piece is durable before a record can reference it.
-    directory.sync_all()?;
+    // Every shared piece persists before a record can reference it: the barrier on the staged
+    // record orders this sync before its name.
+    sync_directory(directory)?;
     publish_stored(
         directory,
         &target,
@@ -935,6 +947,14 @@ fn publish_record(
         &packed::Stored::new(bytes, layout),
         bytes,
     )
+}
+#[cfg(unix)]
+fn sync_directory(directory: &File) -> io::Result<()> {
+    iroha_fs::sync_file(directory)
+}
+#[cfg(windows)]
+fn sync_directory(directory: &ArchiveDirectory) -> io::Result<()> {
+    directory.sync_all()
 }
 /// Publish a content-addressed piece, or recheck one that an earlier record already published.
 #[cfg(any(unix, windows))]

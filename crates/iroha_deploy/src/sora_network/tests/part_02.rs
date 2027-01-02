@@ -2152,7 +2152,10 @@ fn localnet_genesis_signing_rejects_incomplete_duplicate_and_invalid_pop_rosters
     let mut duplicate = peers
         .iter()
         .map(|peer| {
-            GenesisTopologyEntry::new(PeerId::new(peer.public_key.clone()), peer.consensus_pop.clone())
+            GenesisTopologyEntry::new(
+                PeerId::new(peer.public_key.clone()),
+                peer.consensus_pop.clone(),
+            )
         })
         .collect::<Vec<_>>();
     duplicate[1] = duplicate[0].clone();

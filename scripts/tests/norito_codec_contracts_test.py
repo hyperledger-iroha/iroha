@@ -135,7 +135,12 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.validate_encoding, GATE.ENCODER, "end_after", "end <= self.bytes.len()", "true", "encoding.frame_in_place_commits_written_extent"),
             (GATE.validate_encoding, GATE.ENCODER, "end_after", "self.used = usize::MAX;", "", "encoding.frame_in_place_commits_written_extent"),
             (GATE.validate_encoding, GATE.ENCODER, "finish_in_place_frame", ".rotate_right(head_len)", ".rotate_right(0)", "encoding.frame_in_place_commits_written_extent"),
-            (GATE.validate_encoding, GATE.CORE, "serialize_to_writer_exact", "if exact.rejected_write()", "if false", "encoding.public_exact_checks_output"),
+            (GATE.validate_encoding, GATE.ENCODER, "with_exact_length", "if self.rejected_write", "if false", "encoding.public_exact_checks_output"),
+            (GATE.validate_encoding, GATE.ENCODER, "with_exact_length", "if scope.encoder.rejected_write", "if false", "encoding.public_exact_checks_output"),
+            (GATE.validate_encoding, GATE.ENCODER, "with_exact_length", "self.written.checked_add(expected_len)", "Some(expected_len)", "encoding.public_exact_checks_output"),
+            (GATE.validate_encoding, GATE.ENCODER, "with_exact_length", "limit.min(expected_end)", "expected_end", "encoding.public_exact_checks_output"),
+            (GATE.validate_encoding, GATE.ENCODER, "with_exact_length", "result?;", "let _ = result;", "encoding.public_exact_checks_output"),
+            (GATE.validate_encoding, GATE.ENCODER, "with_exact_length", "scope.encoder.written == expected_end", "true", "encoding.public_exact_checks_output"),
             (GATE.validate_encoding, GATE.FRAMES, "write_frame_with_prefix", "encoded_frame_len(value)?", "0", "encoding.frame_owned_measurement"),
             (GATE.validate_encoding, GATE.FRAMES, None, "return Err(Error::ChecksumMismatch);", "return Ok(());", "encoding.frame_rejects:ChecksumMismatch"),
             (GATE.validate_encoding, GATE.FRAMES, None, "serialize_result?;", "let _ = serialize_result;", "encoding.frame_preserves_child_error"),
@@ -224,7 +229,10 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.ENCODER, roles["buffer_constructor"].name, "EncoderSink::Buffer(buffer)", "EncoderSink::Writer(buffer)", "encoding.buffer_constructor_destination"),
             (GATE.ENCODER, roles["byte_sink_constructor"].name, "Self::for_buffer(&mut sink.buf)", "Self::new(sink)", "encoding.byte_sink_uses_buffer"),
             (GATE.CORE, "write_counted_payload", f"writer.{roles['exact_scope'].name}(measured_len, |writer| {{\n            let _work = encode_work::ValueGuard::enter()?;\n            value.serialize(writer)\n        }})", "value.serialize(writer)", "encoding.measured_emission_uses_scope"),
-            (GATE.CORE, "serialize_to_writer_exact", "serialize_to_writer(value, &mut exact)", "Ok(())", "encoding.public_exact_checks_output"),
+            (GATE.CORE, "serialize_to_writer_exact", "value.serialize(encoder)", "Ok(())", "encoding.public_exact_checks_output"),
+            (GATE.CORE, "serialize_to_writer_exact", "expected_len, |encoder|", "0, |encoder|", "encoding.public_exact_checks_output"),
+            (GATE.CORE, "serialize_to_writer_exact", "Encoder::new(writer).with_exact_length(expected_len, |encoder| value.serialize(encoder))", "serialize_to_writer(value, writer)", "encoding.public_exact_checks_output"),
+            (GATE.ENCODER, None, "EncoderSink::Writer(writer))", "EncoderSink::Counting(writer))", "encoding.public_exact_checks_output"),
         )
         for path, owner, old, new, diagnostic in cases:
             with self.subTest(owner=owner, diagnostic=diagnostic):

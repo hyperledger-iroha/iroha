@@ -40,7 +40,7 @@
 //! resource funding and whole-node qualification remain tracked in `specs/sumeragi_goals.md`.
 
 pub mod acquisition;
-mod audit;
+pub(super) mod audit;
 pub(in crate::sumeragi) use audit::{ProposalStage, ProposalTiming};
 pub mod barrier;
 pub mod custody;

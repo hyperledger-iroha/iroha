@@ -22,6 +22,10 @@ use crate::{
     unit_test_support::release_registration,
 };
 
+#[cfg(unix)]
+#[path = "crash_tests.rs"]
+mod crash_tests;
+
 fn fixture_slots(limit: Option<u64>) -> Semaphore {
     // Two independent stores can each pin the full macOS temporary-directory
     // ancestry and a lock. Include read jobs, operation locks and nested scans,
@@ -444,6 +448,42 @@ fn body_store_lock_replacement_and_hardlinks_refuse_original_operations() {
     fs::remove_file(&original).unwrap();
     store.put(&source.block_hash(), &body).unwrap();
     assert_eq!(restored(&store, &source, &budget), body);
+}
+
+/// The complete ancestry is checked when an operation starts and before its result leaves. The
+/// steps in between check only what they use below it, so their number does not depend on it.
+#[cfg(unix)]
+#[test]
+fn a_store_operation_walks_its_ancestry_at_its_boundaries() {
+    let root = test_root();
+    let (body, source, budget) = fixture(1025);
+    let store = open(root.path(), &source, &budget);
+    let complete = u64::try_from(store.dir.components().count()).unwrap();
+    let opens = |operation: &dyn Fn()| {
+        let before = iroha_fs::CustodyWorkV1::current_thread();
+        operation();
+        iroha_fs::CustodyWorkV1::current_thread()
+            .since(before)
+            .ancestry_opens
+    };
+    let put = || store.put(&source.block_hash(), &body).unwrap();
+    let operations: [(&str, &dyn Fn()); 4] = [
+        ("put", &put),
+        ("repeated put", &put),
+        ("release", &|| {
+            store
+                .release(source.height(), &[source.block_hash()])
+                .unwrap();
+        }),
+        ("prune", &|| store.prune_through(source.height()).unwrap()),
+    ];
+    for (name, operation) in operations {
+        let opens = opens(operation);
+        assert!(
+            (2 * complete..=2 * complete + 6).contains(&opens),
+            "{name}: {opens} opens for an ancestry of {complete}"
+        );
+    }
 }
 
 #[cfg(unix)]

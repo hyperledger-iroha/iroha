@@ -111,7 +111,8 @@ fn poll_keys() -> Vec<lean_xmss::LeanXmssExpandedSecretKey> {
         .map(|seat| {
             let mut seed = [0; 32];
             primitives::hash::shake256(&[b"public-poll-test/", &[seat], run.as_bytes()], &mut seed);
-            lean_xmss::LeanXmssExpandedSecretKey::pruned(&seed, 4).unwrap()
+            // Exercise two actual enrollment subtrees before signing genesis.
+            fastpq_xmss_receiver::enrollment::enrollment_key(&seed, 11, 2).unwrap()
         })
         .collect()
 }
@@ -165,4 +166,53 @@ fn replay_export() {
     let proof = b.prove(&sigs).unwrap();
     assert!(b.verify(&proof));
     std::fs::write(dir.join("poll-proof.bin"), proof).unwrap();
+
+    // The release check needs 2..=2 and the poll opens at 3. Prove each
+    // exact prefix with the original shares, without signing any leaf twice.
+    for (length, name) in [(1, "poll-startup.bin"), (2, "poll-opening.bin")] {
+        let mut prefix = Batch::new(&keys).unwrap();
+        for row in &rows[..length] {
+            prefix
+                .push(
+                    row[5..].try_into().unwrap(),
+                    u32::from_be_bytes(row[1..5].try_into().unwrap()),
+                )
+                .unwrap();
+        }
+        let bytes = prefix
+            .prove(&sigs[..prefix.attestations().count()])
+            .unwrap();
+        assert!(prefix.verify(&bytes));
+        assert!(!b.verify(&bytes));
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+#[cfg(feature = "prover")]
+#[test]
+fn receiver_checks_one_reduction_across_both_keccak_windows() {
+    use lean_xmss::{LeanXmssExpandedSecretKey as Secret, sign};
+
+    parallel::set_num_threads(1);
+    let secrets: Vec<_> = (11..=14)
+        .map(|seat| Secret::pruned(&[seat; 32], 5).unwrap())
+        .collect();
+    let keys: Vec<_> = secrets.iter().map(|s| s.public_key().to_bytes()).collect();
+    let mut batch = Batch::new(&keys).unwrap();
+    let mut receiver = Batch::new(&keys).unwrap();
+    // 39 votes place the tail inside the head's last quarter.
+    for height in 2..=14 {
+        let mask = 15 ^ (1 << (height % 4));
+        batch.push(&vote(height), mask).unwrap();
+        receiver.push(&vote(height), mask).unwrap();
+    }
+    let signatures: Vec<_> = batch
+        .attestations()
+        .map(|(seat, index, msg)| sign(&secrets[seat], &msg, index))
+        .collect();
+    let proof = batch.prove(&signatures).unwrap();
+    assert!(receiver.verify(&proof));
+    assert!(!receiver.verify(&proof[..proof.len() - 32]));
+    receiver.push(&vote(15), 7).unwrap();
+    assert!(!receiver.verify(&proof));
 }

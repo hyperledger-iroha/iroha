@@ -170,6 +170,23 @@ class Controller(unittest.TestCase):
                 deploy.routes(dict(self.profile, edge_user=edge))
         self.remote.assert_not_called()
 
+    def test_retained_renderer_uses_only_exact_local_evidence(self):
+        previous = self.state / ("attempt-" + "a"*24)
+        previous.mkdir(mode=0o700)
+        path = previous / "taira_validator_unit.py"
+        source = b"retained signed renderer"
+        record = dict(renderer_sha256=deploy.update.sha(source), config_release=OLD)
+        deploy.retry.write_public_bytes(path, source)
+        with patch.object(subprocess, "check_output", return_value=b"other") as git:
+            self.assertEqual(deploy.retained_renderer(record, self.state), source)
+            git.assert_not_called()
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(RuntimeError, "retained renderer"):
+                deploy.retained_renderer(record, self.state)
+            git.assert_called_once()
+            git.return_value = source
+            self.assertEqual(deploy.retained_renderer(record, self.state), source)
+
     def test_catalog8_requires_owner_transition(self):
         self.remote.return_value = {"action": "catalog8-occupied"}
         with self.assertRaisesRegex(RuntimeError, "BPNG catalog8"):

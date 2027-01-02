@@ -106,8 +106,10 @@ pub trait RecordStore: Send + Sync {
     /// # Errors
     /// A read failure (the driver does not start).
     fn load(&self, instance: &Hash32, key: &PublicKey) -> io::Result<RecordState>;
-    /// Atomically and durably replace the record of `(instance, key)` (temp file, fsync,
-    /// rename, directory fsync).
+    /// Atomically and durably replace the record of `(instance, key)`: a complete temp file
+    /// takes the record's name, by an exchange of the two names where the platform can, and the
+    /// directory is synced. Every body write that completed before is durable before the new
+    /// record can be, on whatever device the bodies are.
     ///
     /// # Errors
     /// A write failure; nothing was replaced (the driver retries, never skips).
@@ -143,19 +145,22 @@ pub trait RecordStore: Send + Sync {
 /// Durable store of block bodies the core accepted and that are not applied yet (§7.4 body
 /// durability), keyed by `(height, block_hash)`.
 pub trait BodyStore: BodyReader {
-    /// Durably store `block` (hash `block_hash`).
+    /// Store `block` (hash `block_hash`). The body precedes every later write of the node: it is
+    /// durable no later than the next safety record that [`RecordStore::write`] completes. By
+    /// itself its completion permits no effect (`specs/sumeragi.md` §12.3 O2).
     ///
     /// # Errors
     /// A write failure (the driver retries, never skips).
     fn put(&self, block_hash: &Hash32, block: &AvailableBody) -> io::Result<()>;
-    /// Drop every body at or below `height` (applied heights live in the block store).
+    /// Drop every body at or below `height` (applied heights live in the block store). Ordered
+    /// like [`put`](Self::put): a crash before the next safety record may undo it.
     ///
     /// # Errors
     /// A write failure (retried like a store).
     fn prune_through(&self, height: u64) -> io::Result<()>;
     /// The lock-superseded release (§7.4 body durability): drop the stored bodies `hashes` of the
     /// unapplied `height`; a body that is not stored is ignored. A store without a limit may keep
-    /// them: its ledger counts nothing.
+    /// them: its ledger counts nothing. Ordered like [`put`](Self::put).
     ///
     /// # Errors
     /// A write failure (retried like a store).

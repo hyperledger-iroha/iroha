@@ -38,6 +38,27 @@ fn keys(count: usize) -> Vec<KeyPair> {
     keys
 }
 
+#[test]
+fn threshold_poll_seats_preserve_signed_validator_order() {
+    use iroha_data_model::sumeragi_finality::{
+        authenticated_genesis, test_fixtures::NativeFinalityFixture,
+    };
+
+    let fixture = NativeFinalityFixture::start_mldsa_npos("poll-seats");
+    let (epoch, _) = authenticated_genesis(fixture.genesis())
+        .unwrap()
+        .into_parts();
+    let original = &epoch.committee;
+    assert!(plan::same_poll_seats(original, original));
+    assert!(!plan::same_poll_seats(&[], &[]));
+    assert!(!plan::same_poll_seats(original, &original[1..]));
+    let mut changed = original.clone();
+    changed.swap(0, 1);
+    assert!(!plan::same_poll_seats(original, &changed));
+    changed[0] = original[0].clone();
+    assert!(!plan::same_poll_seats(original, &changed));
+}
+
 // These source tests seed canonical ledger rows directly; they do not claim full transaction
 // execution/finality. Every reserve, asset, real key and proof is independently checked by the
 // same production source reader. Boundary rollback/publication is exercised by its owner tests.

@@ -3263,7 +3263,33 @@ pub mod runtime_governance {
     )
     .with_feature_gate(FeatureGate::Feature("app_api"))
     .with_projections(RouteProjections::OPENAPI_AND_SDK);
-    /// Read every commitment and accepted proof for an application poll at one height.
+    /// Submit a canonical signerless application ballot under the global ingress limits.
+    pub const GOV_APPLICATION_POLL_SUBMIT: RouteDescriptor = RouteDescriptor::new(
+        "governance.application_poll.submit",
+        HttpMethod::Post,
+        "/v1/gov/anonymous-ballots/polls",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::Mutation,
+        AdmissionPolicy::AnonymousBallotProof,
+    )
+    .with_authentication(AuthenticationPolicy::Unauthenticated)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::NONE)
+    .with_cors_options(true);
+    /// Read a bounded, ordered page of accepted frames from canonical block history.
+    pub const GOV_APPLICATION_POLL_PAGE: RouteDescriptor = RouteDescriptor::new(
+        "governance.application_poll.page",
+        HttpMethod::Get,
+        "/v1/gov/anonymous-ballots/polls/{session}/pages/{page}",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::NONE);
+    /// Read the public commitments and accepted receipts at one height.
     pub const GOV_ANONYMOUS_BALLOT_POLL_READ: RouteDescriptor = RouteDescriptor::new(
         "governance.application_poll.read",
         HttpMethod::Get,
@@ -3526,6 +3552,8 @@ pub mod runtime_governance {
         GOV_ANONYMOUS_BALLOT_SUBMIT,
         GOV_ANONYMOUS_BALLOT_BOARD_READ,
         GOV_ANONYMOUS_BALLOT_POLL_READ,
+        GOV_APPLICATION_POLL_SUBMIT,
+        GOV_APPLICATION_POLL_PAGE,
         GOV_ANONYMOUS_BALLOT_ATTEMPT_READ,
         VALIDATION_FEE_CURRENT_POLICY_PROOF,
         VALIDATION_FEE_RETAIL_QUOTE,

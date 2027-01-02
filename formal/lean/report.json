@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4235,
+  "proved": 4237,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -47690,6 +47690,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for SetKeyValue<Account>",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) const ENROLL: &str",
+    "crates/iroha_core/src/governance/application_poll.rs::const PREFIX:",
     "crates/iroha_core/src/governance/application_poll.rs::const LIMIT: usize",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/governance/application_poll.rs::fn available(",
@@ -47701,10 +47702,16 @@
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(super) fn required(",
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(crate) fn direct_enrollment(",
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::fn eligible_epoch(",
+    "crates/iroha_core/src/governance/application_poll/mldsa.rs::fn eligible_threshold_epoch(",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::pub fn validator_algorithm(",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::fn committee_algorithm(",
     "crates/iroha_core/src/governance/application_poll/mldsa.rs::pub(super) fn eligible_schedule(",
     "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub fn application_polls_enabled(",
     "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn mldsa_poll_owner(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn threshold_poll_owner(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const MLDSA_THRESHOLD_POLLS: Addition",
     "crates/iroha_core/src/tx.rs::pub(crate) fn anonymous_ballot_entrypoint_installed(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn parliament_anonymous_installed(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_account_metadata(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
@@ -47782,7 +47789,7 @@
      "id": "Iroha.Isi.Registry.Metadata.Poll.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a d : Iroha.AccountId) (k v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State},\n  (Iroha.Isi.Registry.Metadata.Poll.exec a d k v).run w = Except.ok ((), w') →\n    (Iroha.Isi.Registry.Metadata.Poll.taken w k = true →\n        a = d ∧\n          w.fam.polls.ballots = true ∧\n            (w.fam.polls.strict = true → w.fam.polls.direct = true ∧ w.fam.polls.schedule = true)) ∧\n      (Iroha.Isi.Registry.Metadata.Poll.taken w k = false →\n        (k ≠ Iroha.Isi.Registry.Metadata.Account.enrollment →\n            w.fam.base.base.ctx.genesis = true ∨\n              a = d ∨\n                w.ledger.account a = true ∧\n                  w.authz.holds a { name := \"CanModifyAccountMetadata\", scope := [d.id] } = true) ∧\n          (k = Iroha.Isi.Registry.Metadata.Account.enrollment →\n            a ≠ d ∧\n              ∃ domain,\n                Iroha.Isi.Registry.Metadata.Retail.issuerDomain w.fam.base.retail d = some domain ∧\n                  Iroha.Isi.Registry.Metadata.Retail.isIssuer w.fam.base.retail w.authz a domain = true))",
+     "title": "∀ (a d : Iroha.AccountId) (k v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State},\n  (Iroha.Isi.Registry.Metadata.Poll.exec a d k v).run w = Except.ok ((), w') →\n    (Iroha.Isi.Registry.Metadata.Poll.taken w k = true →\n        a = d ∧\n          w.fam.polls.ballots = true ∧\n            (w.fam.polls.strict = some false ∨\n              w.fam.polls.strict = some true ∧ w.fam.polls.direct = true ∧ w.fam.polls.schedule = true)) ∧\n      (Iroha.Isi.Registry.Metadata.Poll.taken w k = false →\n        (k ≠ Iroha.Isi.Registry.Metadata.Account.enrollment →\n            w.fam.base.base.ctx.genesis = true ∨\n              a = d ∨\n                w.ledger.account a = true ∧\n                  w.authz.holds a { name := \"CanModifyAccountMetadata\", scope := [d.id] } = true) ∧\n          (k = Iroha.Isi.Registry.Metadata.Account.enrollment →\n            a ≠ d ∧\n              ∃ domain,\n                Iroha.Isi.Registry.Metadata.Retail.issuerDomain w.fam.base.retail d = some domain ∧\n                  Iroha.Isi.Registry.Metadata.Retail.isIssuer w.fam.base.retail w.authz a domain = true))",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -47894,7 +47901,21 @@
      "id": "Iroha.Isi.Registry.Metadata.Poll.mark_used_once",
      "kind": "property",
      "status": "proved",
-     "title": "∀ (a a' d d' : Iroha.AccountId) (v v' : String) {w w' w'' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State},\n  w.fam.polls.enabled = true →\n    w.fam.polls.strict = true →\n      (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n          Except.ok ((), w') →\n        (Iroha.Isi.Registry.Metadata.Poll.exec a' d' Iroha.Isi.Registry.Metadata.Poll.enrollKey v').run w' ≠\n          Except.ok ((), w'')",
+     "title": "∀ (a a' d d' : Iroha.AccountId) (v v' : String) {w w' w'' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State},\n  w.fam.polls.enabled = true →\n    w.fam.polls.strict = some true →\n      (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n          Except.ok ((), w') →\n        (Iroha.Isi.Registry.Metadata.Poll.exec a' d' Iroha.Isi.Registry.Metadata.Poll.enrollKey v').run w' ≠\n          Except.ok ((), w'')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Metadata.Poll.strict_schedule",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State},\n  w.fam.polls.enabled = true →\n    w.fam.polls.strict = some true →\n      (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n          Except.ok ((), w') →\n        ∃ e,\n          w.fam.polls.epoch = some e ∧\n            e.sameNetwork = true ∧\n              (w.fam.polls.threshold = some false ∧\n                  e.mldsa.head? = some true ∧\n                    (e.npos = false ∨ e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.pqV1) ∨\n                w.fam.polls.threshold = some true ∧\n                  e.npos = true ∧\n                    (e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.bootstrap ∨\n                        e.beacon = Iroha.Isi.Registry.Metadata.Poll.Beacon.installed) ∧\n                      e.mldsa ≠ [] ∧ ∀ (seat : Bool), seat ∈ e.mldsa → seat = true)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -52610,6 +52631,12 @@
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::pub const XMSS_PARAMETER_ID_V1:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::const WIDTH:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::const MAX_SEATS:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::fn validate(",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::pub fn decode_xmss_parameter_v1(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
@@ -52734,6 +52761,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat} {old : Iroha.Isi.Runtime.Parameters.FeePolicy}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  w.fam.noHistory = false →\n    (w.fam.custom Iroha.Isi.Runtime.Parameters.feesId).bind e.fee = some old →\n      (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.feesId p).run w = Except.ok ((), w') →\n        e.fee p = some old",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_xmss_genesis",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.xmssId p).run w = Except.ok ((), w') →\n    w.fam.height = 1 ∧\n      e.policyOk Iroha.Isi.Runtime.Parameters.xmssId p = true ∧\n        w'.fam.custom Iroha.Isi.Runtime.Parameters.xmssId = some p",
      "location": null,
      "axioms": [
       "Classical.choice",

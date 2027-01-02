@@ -68,13 +68,13 @@ theorem crossing (axes : List Nat) (ha : valid axes) (k : Nat)
   omega
 
 /-- Fixed private classes, support additions and the 29 offset words. -/
-def count : Nat := 467075 + 456 + 29
+def count : Nat := 493655 + 456 + 29
 
 /-- Remaining communication after the 192 bytes of masked cubics. -/
 def available : Nat := 498 - 192
 
 theorem dimensions :
-    count = 467560 ∧ 2^18 < count ∧ count ≤ 2^19 ∧ available = 306 := by
+    count = 494140 ∧ 2^18 < count ∧ count ≤ 2^19 ∧ available = 306 := by
   decide
 
 theorem floor38 (axes : List Nat) (ha : valid axes) (fits : count ≤ capacity axes) :

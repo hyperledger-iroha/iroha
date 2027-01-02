@@ -798,7 +798,7 @@ def test_taira_profile_includes_every_native_release_binary_and_package() -> Non
         assert [args[i + 1] for i, value in enumerate(args) if value == "--bin"] == binaries
         features = ["external-software-signer-bin"]
         if profile == "taira":
-            features.append("iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint")
+            features.append("iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint,irohad/xmss-finality,iroha_kagami/xmss-finality")
         if "iroha3d_pq" in binaries:
             features.append("irohad/pq-launcher-bin")
         if "iroha-stock" in binaries:

@@ -1,0 +1,18 @@
+[package]
+name = "fastpq_xmss_gkr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Compact Keccak GKR prover for the experimental FASTPQ XMSS relation"
+
+[dependencies]
+fastpq_xmss_kernel = { path = "../kernel" }
+tracing = { version = "0.1.26", default-features = false, features = ["std"] }
+fiat_shamir_prover = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+parallel = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+primitives = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+verifier = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+
+[dev-dependencies]
+keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }

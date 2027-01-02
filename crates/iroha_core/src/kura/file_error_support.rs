@@ -122,13 +122,14 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
         file.sync_all()
     }
 }
-/// Order a canonical block file before the commit marker, whose final directory sync on the same
-/// device makes both durable. Apple needs one cache flush for that; elsewhere this is the file's
-/// own durable data sync.
+/// Hand a canonical block file to its device before the commit marker is staged there. On Apple
+/// the barrier on the staged marker orders every such file before the marker's name, and the
+/// marker's final directory sync makes all of them durable; elsewhere this is the file's own
+/// durable data sync.
 fn order_before_marker(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
-        iroha_fs::sync_file_before_rename(file)
+        iroha_fs::sync_file_deferred(file)
     }
     #[cfg(not(target_vendor = "apple"))]
     {

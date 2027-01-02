@@ -106,7 +106,25 @@ impl ValidatorV1 {
     /// # Errors
     /// Requires a new private directory, an ML-DSA identity and a supported tree.
     pub fn enroll(path: &Path, validator: &PublicKey, depth: u32) -> io::Result<[u8; 40]> {
-        if !(2..=32).contains(&depth)
+        Self::enroll_with_threads(path, validator, depth, 1)
+    }
+
+    /// Generate one new enrollment using at most `threads` tree builders.
+    /// Only the original caller creates and publishes private custody.
+    ///
+    /// # Errors
+    /// As for [`Self::enroll`]. Invalid worker counts are rejected before
+    /// opening the directory. Worker failures prevent publication.
+    pub fn enroll_with_threads(
+        path: &Path,
+        validator: &PublicKey,
+        depth: u32,
+        threads: usize,
+    ) -> io::Result<[u8; 40]> {
+        use fastpq_xmss_receiver::enrollment::{MAX_ENROLLMENT_THREADS, enrollment_key};
+
+        if !(1..=MAX_ENROLLMENT_THREADS).contains(&threads)
+            || !(2..=32).contains(&depth)
             || validator.try_algorithm().ok() != Some(iroha_crypto::Algorithm::MlDsa)
         {
             return Err(invalid());
@@ -120,7 +138,7 @@ impl ValidatorV1 {
         owner.try_lock().map_err(io::Error::from)?;
         dir.require_same_lock(LOCK, &owner)?;
         let seed = Zeroizing::new(rand::random::<[u8; 32]>());
-        let key = ValidatorKey::pruned(&seed, depth).ok_or_else(invalid)?;
+        let key = enrollment_key(&seed, depth, threads)?;
         let public = key.public_key().to_bytes();
         dir.write_atomic(SEED, seed.as_slice(), PublishMode::CreateNew)?;
         dir.write_atomic(CACHE, &key.cache_to_bytes(), PublishMode::CreateNew)?;
@@ -237,20 +255,35 @@ impl ValidatorV1 {
         }
         let public = self.key.public_key();
         if height == self.state.last {
-            if self.state.message != message || self.state.signature.len() != SIG_SIZE {
+            if self.state.message != message {
                 return Err(invalid());
             }
         } else {
+            // A crash may leave the exact reserved message without a signature.
+            // Never advance past it or authorize a different message at this leaf.
+            if self.state.last != 0 && self.state.signature.is_empty() {
+                return Err(invalid());
+            }
             let mut next = self.state.clone();
             next.network = Some(network);
             next.last = height;
             next.message = message;
             next.signature.clear();
-            // If either write fails, an uncertain leaf can never be retried.
+            // Commit the complete identity before entering the signing library.
             next.store(&self.directory, PublishMode::Replace)?;
             self.directory.require_same_lock(LOCK, &self.owner)?;
             self.state = next;
-            let signature = sign_at_index(&self.key, &message, index);
+        }
+        if self.state.signature.is_empty() {
+            // Native replay has matched network, epoch, seat, height and all
+            // message bytes. The pinned signer derives the same deterministic
+            // randomizer from the same seed, index and message on restart.
+            self.directory.sync()?;
+            self.directory.require_same_lock(LOCK, &self.owner)?;
+            if SigningStateV1::read(&self.directory)? != self.state {
+                return Err(invalid());
+            }
+            let signature = sign_at_index(&self.key, &self.state.message, index);
             if signature.leaf_index() != index || !verify_at_index(&public, &message, &signature) {
                 return Err(invalid());
             }
@@ -348,7 +381,21 @@ pub fn publish_batch(
     let network = roster.network_id();
     let first = tips[0].height();
     let last = tips.last().ok_or_else(invalid)?.height();
-    publish_verified(root, network, first, last, &batch, shares)
+    publish_verified(root, network, first, last, &batch, shares, None)
+}
+
+fn append_archive(
+    owner: Option<&crate::kura::Kura>,
+    directory: &PrivateDirectory,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if let Some(kura) = owner {
+        return kura.write_xmss_entry(directory, name, bytes);
+    }
+    // Standalone fixture publishers have no serving Kura instance.
+    directory.write_atomic(name, bytes, PublishMode::CreateNew)?;
+    directory.sync()
 }
 
 fn publish_verified(
@@ -358,6 +405,7 @@ fn publish_verified(
     last: u64,
     batch: &Batch,
     shares: &[AttestationV1],
+    owner: Option<&crate::kura::Kura>,
 ) -> io::Result<()> {
     let name = super::proof_name(network, first, last)?;
     if shares.len() != batch.attestations().count() {
@@ -383,7 +431,7 @@ fn publish_verified(
         return Err(invalid());
     }
     let archive = PrivateDirectory::open_or_create(&root.join(super::DIRECTORY))?;
-    match archive.write_atomic(name, &bytes, PublishMode::CreateNew) {
+    match append_archive(owner, &archive, &name, &bytes) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let existing = super::read_proof(root, network, first, last)?;
             if !batch.verify(&existing) {
@@ -408,7 +456,11 @@ mod tests {
         let path = dir.path().join("private");
         let pair = iroha_crypto::KeyPair::from_seed(vec![77; 32], iroha_crypto::Algorithm::MlDsa);
         let pk = pair.public_key();
-        let key = ValidatorV1::enroll(&path, pk, 4).unwrap();
+        for workers in [0, 65] {
+            assert!(ValidatorV1::enroll_with_threads(&path, pk, 4, workers).is_err());
+            assert!(!path.exists());
+        }
+        let key = ValidatorV1::enroll_with_threads(&path, pk, 4, 4).unwrap();
         let cached = ValidatorV1::open_checked(&path, pk, Some(&key)).unwrap();
         assert_eq!(cached.credential(), key);
         drop(cached);
@@ -479,6 +531,25 @@ mod tests {
             drop(signer);
             let mut restarted = ValidatorV1::open(path, pk).unwrap();
             assert!(share == restarted.attest(roster, CHAIN, &tips[0]).unwrap());
+            // Simulate a stop after durable reservation, including the case
+            // where deterministic signing ran but persistence did not finish.
+            let mut pending = restarted.state.clone();
+            pending.signature.clear();
+            pending
+                .store(&restarted.directory, PublishMode::Replace)
+                .unwrap();
+            drop(restarted);
+            let mut resumed = ValidatorV1::open_checked(path, pk, Some(&keys[i])).unwrap();
+            assert!(resumed.attest(roster, "wrong", &tips[0]).is_err());
+            assert!(share == resumed.attest(roster, CHAIN, &tips[0]).unwrap());
+            pending.message[0] ^= 1;
+            pending
+                .store(&resumed.directory, PublishMode::Replace)
+                .unwrap();
+            drop(resumed);
+            let mut different = ValidatorV1::open_checked(path, pk, Some(&keys[i])).unwrap();
+            assert!(different.attest(roster, CHAIN, &tips[0]).is_err());
+            assert!(different.state.signature.is_empty());
             shares.push(share);
         }
         shares.reverse();

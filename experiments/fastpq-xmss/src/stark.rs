@@ -1,8 +1,10 @@
 //! Dedicated XMSS STARK. A prepared statement binds an ordered Commit batch.
 //! The proof has no per-signature fields. Two sumchecks link private XMSS
-//! verification to one or two Keccak domains with one batched WHIR opening.
+//! verification to one Keccak reduction and one compact WHIR opening.
 
 mod domains;
+#[cfg(feature = "prover")]
+mod gkr;
 mod public;
 mod wiring;
 #[cfg(feature = "prover")]
@@ -42,7 +44,7 @@ const ADDERS: [(usize, usize); 7] = [(80, 2), (40, 3), (20, 4), (10, 5), (5, 6),
 const CARRIES: usize = 232;
 
 pub(crate) const MAX_PROOF_BYTES: usize = 1 << 20;
-const DOMAIN: &[u8] = b"iroha:fastpq:xmss-160:batch80-gkr12-whir4:v1";
+const DOMAIN: &[u8] = b"iroha:fastpq:xmss-160:joint80-gkr12-whir4:v1";
 
 /// Bind the entire independently prepared routing description before the
 /// commitment. Widths are fixed-size public data, never prover advice.
@@ -108,7 +110,7 @@ impl Layout {
     }
 
     /// Wiring spans a virtual cube. Each Keccak domain covers a
-    /// disjoint aligned subcube. The unused suffix has zero projections.
+    /// disjoint aligned subcube. The unused suffix runs Keccak on zero.
     fn log_n(&self) -> usize {
         self.written().max(2 * STRIDE).next_power_of_two().ilog2() as usize
     }
@@ -203,57 +205,31 @@ fn prove_states(statement: &Statement, inputs: &[[u64; 25]]) -> Option<Vec<u8>> 
         Digest(primitives::hash::hash(DOMAIN)).words(),
         Digest(binding(statement)).words(),
     );
-    let stack = StackLayout::new(&layout.domain_logs())?;
+    let logs = layout.domain_logs();
+    let stack = StackLayout::new(&logs)?;
     let config = verifier::derive_config(stack.log, RATE_LOG).ok()?;
-    let mut blocks = Vec::with_capacity(layout.domains.len());
-    let mut start = 0;
-    for &size in &layout.domains {
-        let shape = Shape::new(size, DEPTH);
-        let mut storage = primitives::uninit_vec::<F64>(1 << shape.stack_log());
-        let end = (start + size).min(layout.written());
-        let witness = Witness::generate(shape, &inputs[start..end], &mut storage);
-        // SAFETY: the pinned generator initializes the entire block,
-        // including spare slots and zero padding of the last domain.
-        let block = unsafe { primitives::assume_init_vec(storage) };
-        blocks.push((shape, witness, block));
-        start += size;
-    }
-    // The head is already in stack order. Preserve the tail's local view
-    // for its GKR, including any head words that fall in its spare slots.
-    let mut committed = std::mem::take(&mut blocks[0].2);
-    if let Some((_, _, tail)) = blocks.get_mut(1) {
-        committed.resize(1 << stack.log, F64(0));
-        stack.place_tail(&mut committed, tail);
-    }
-    let held = &committed[..stack.words()];
+    let shape = Shape::new(1 << layout.log_n(), DEPTH);
+    let mut storage = primitives::uninit_vec::<F64>(1 << shape.stack_log());
+    // Generate only the written prefix. The pinned prover reuses a single
+    // zero-input witness block for all complete padding blocks.
+    let witness = Witness::generate(shape, &inputs[..layout.written()], &mut storage);
+    // SAFETY: the generator initializes the entire slot-major block,
+    // including spare slots and every padded instance.
+    let mut block = unsafe { primitives::assume_init_vec(storage) };
+    let compact = layout
+        .domains
+        .get(1)
+        .map(|&tail| gkr::compact(&stack, shape, &mut block, tail));
+    let held = &compact.as_deref().unwrap_or(&block)[..stack.words()];
     let (commitment, data) = pcs::whir::commit(held, stack.log, RATE_LOG);
     ps.add_root(&commitment.root);
     let ood = pcs::ood::ood_sample(&mut ps, held, stack.log);
-    let claims = wiring::prove(&mut ps, &air, &layout, &inputs);
+    let claim = wiring::prove(&mut ps, &air, &layout, &inputs);
     drop(inputs);
-    if claims.len() != blocks.len() {
-        return None;
-    }
-    // Bind every set of 64 slices before sampling the shared ring map.
-    // All lifted points refer to the whole stack at offset zero.
-    let mut ring = pcs::stack_open::RingSwitchOpen {
-        offset: 0,
-        claims: Vec::with_capacity(blocks.len()),
-    };
-    for (i, ((shape, witness, block), claim)) in blocks.into_iter().zip(claims).enumerate() {
-        let local = if i == 0 {
-            &committed[..1 << shape.stack_log()]
-        } else {
-            &block
-        };
-        let opening = witness.prove(&mut ps, local, &claim);
-        for mut claim in opening.into_pcs_claims(0).claims {
-            let mut point = claim.suffix_point.into_iter().map(wiring::encode).collect();
-            stack.lift(i, &mut point);
-            claim.suffix_point = point.into_iter().map(wiring::decode).collect();
-            ring.claims.push(claim);
-        }
-    }
+    let reduction = witness.prove(&mut ps, &block, &claim);
+    drop(witness);
+    let ring = gkr::opening(&mut ps, &stack, &logs, &block, reduction)?;
+    let mut committed = compact.unwrap_or(block);
     committed.truncate(stack.words());
     pcs::stack_open::open_batch_mixed_whir_stacked(
         &mut ps,

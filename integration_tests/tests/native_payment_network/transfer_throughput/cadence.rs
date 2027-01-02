@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(QUEUE_CAPACITY, 493_000);
         assert_eq!(SLOTS, 20_000);
         assert_eq!(RESPONSE_LIMIT, 43_253_760);
-        assert!(RESPONSE_LIMIT < iroha::client::SUMERAGI_FINALITY_RESPONSE_MAX_BYTES);
+        const { assert!(RESPONSE_LIMIT < iroha::client::SUMERAGI_FINALITY_RESPONSE_MAX_BYTES) };
         assert!(
             u64::try_from(RESPONSE_LIMIT).unwrap()
                 <= iroha_config::parameters::defaults::torii::TORII_PROXY_MAX_INNER_BODY_BYTES_V1
