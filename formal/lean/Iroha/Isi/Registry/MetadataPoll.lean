@@ -15,9 +15,9 @@ branch is an invariant violation. Casting a ballot is not an instruction and has
 
 Both ML-DSA owners accept an enrollment only as the sole instruction of a transaction that an
 ML-DSA account signed itself, on an eligible schedule for this network. The threshold owner is
-fixed at genesis. It also bounds the requested registration and voting periods. The executor
-marks the signed instruction before it runs. An enrollment uses the mark up, so that no nested
-call can enroll with it. -/
+fixed at genesis and limits both the registration lead time and the casting period.
+The executor marks the signed instruction before it runs. An enrollment uses
+the mark up, so that no nested call can enroll with it. -/
 namespace Iroha.Isi.Registry.Metadata.Poll
 
 def enrollKey := "app_poll_register_v1"
@@ -184,21 +184,18 @@ def seated (t : Tables) (d : AccountId) (r : Request) : Tables :=
 
 def requested (t : Tables) (v : String) : Option Request := (t.codec.text v).bind t.codec.request
 
-/-- Milliseconds in one protocol day. -/
-def dayMs : Nat := 86_400_000
-
-/-- The handler resolves the threshold owner even outside strict mode. It checks the decoded
-request before looking up any existing board. Strict time order makes the native subtractions
-exact, including when the closing time is the largest representable timestamp. -/
-def registrationWindow (t : Tables) (r : Request) : Bool :=
+/-- The foundation lookup must succeed for every owner. The threshold owner checks the
+requested times before loading the board. Strict ordering makes both differences exact. -/
+def windowAllows (t : Tables) (r : Request) : Bool :=
   t.threshold == some false || (t.threshold == some true &&
     decide (t.now < r.opens ∧ r.opens < r.closes ∧
-      r.opens.toNat - t.now.toNat ≤ 30 * dayMs ∧ r.closes.toNat - r.opens.toNat ≤ 90 * dayMs))
+      r.opens.toNat - t.now.toNat ≤ 30 * 86_400_000 ∧
+      r.closes.toNat - r.opens.toNat ≤ 90 * 86_400_000))
 
 def boardGuards (t : Tables) (d : AccountId) (r : Request) : Guards :=
   let b := board t r
-  [(registrationWindow t r, .policy),
-   ((t.boards r.session).decodable, .policy), (decide (t.now < b.opens), .policy),
+  [(windowAllows t r, .policy), ((t.boards r.session).decodable, .policy),
+   (decide (t.now < b.opens), .policy),
    (decide (b.opens < b.closes), .policy), (b.entries.isEmpty, .policy),
    (decide (b.seats.length < limit), .policy), (r.commitment != 0, .policy),
    (b.seats.all (fun s => s.holder != t.codec.holder d && s.commitment != r.commitment), .policy),
@@ -333,19 +330,19 @@ theorem strict_schedule (a d v) {w w' : World State} (on : w.fam.polls.enabled =
 
 /-! ### Enrollment -/
 
-/-- Every successful enrollment resolves the owner. For a threshold poll the requested opening
-is at most 30 days ahead and the voting period lasts at most 90 days. -/
+/-- A successful enrollment resolved the foundation. Threshold voting opens within
+30 days of this block and lasts at most 90 days, even for a pre-existing board. -/
 theorem registration_window (a d v) {w w' : World State} {r : Request}
     (on : w.fam.polls.enabled = true) (h : (exec a d enrollKey v).run w = .ok ((), w'))
     (named : requested w.fam.polls v = some r) :
-    w.fam.polls.threshold = some false ∨
-      (w.fam.polls.threshold = some true ∧ w.fam.polls.now < r.opens ∧ r.opens < r.closes ∧
-       r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * dayMs ∧
-       r.closes.toNat - r.opens.toNat ≤ 90 * dayMs) := by
+    w.fam.polls.threshold = some false ∨ (w.fam.polls.threshold = some true ∧
+      w.fam.polls.now < r.opens ∧ r.opens < r.closes ∧
+      r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * 86_400_000 ∧
+      r.closes.toNat - r.opens.toNat ≤ 90 * 86_400_000) := by
   have branch : taken w enrollKey = true := by simp [taken, on]
   have g := ((ok_iff _ _ _ _ _ _).1 h).1
   rw [guards, if_pos branch] at g
-  simpa [registrationWindow] using g (registrationWindow w.fam.polls r, .policy)
+  simpa [windowAllows] using g (windowAllows w.fam.polls r, .policy)
     (by simp [enrollGuards, named, boardGuards])
 
 /-- The exact result of a successful enrollment: one new seat for the signer on a board that has
@@ -615,10 +612,10 @@ isi "iroha.set_key_value" / "Account" where
     "crates/iroha_core/src/governance/application_poll.rs::const MAX_STORED_POLL_BYTES:",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/governance/application_poll.rs::fn available(",
-    "crates/iroha_core/src/governance/application_poll.rs::fn threshold(",
-    "crates/iroha_core/src/governance/application_poll/history.rs::const DAY_MS:",
-    "crates/iroha_core/src/governance/application_poll/history.rs::pub(super) fn valid_window(",
     "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn enroll(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn threshold(",
+    "crates/iroha_core/src/governance/application_poll/history.rs::const DAY_MS: u64",
+    "crates/iroha_core/src/governance/application_poll/history.rs::pub(super) fn valid_window(",
     "crates/iroha_core/src/governance/application_poll.rs::fn registration(",
     "crates/iroha_core/src/governance/application_poll.rs::fn digest(",
     "crates/iroha_core/src/governance/application_poll.rs::fn key(",
@@ -684,7 +681,8 @@ isi "iroha.set_key_value" / "Account" where
   effects := [within]
   authority := [authority]
   invariant := [boards_valid, preserves_board, preserves_record, already_enrolled]
-  property := [enrolls, fresh_seat, one_seat, mark_used_once, strict_schedule, registration_window, closed_at_opening,
+  property := [enrolls, registration_window, fresh_seat, one_seat, mark_used_once,
+    strict_schedule, closed_at_opening,
     outside, first_enrollment, wrong_issuer_refused, issuer_token_enrolls]
 
 end Iroha.Isi.Registry.Metadata.Poll

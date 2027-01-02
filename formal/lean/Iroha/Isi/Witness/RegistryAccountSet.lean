@@ -37,6 +37,13 @@ theorem poll_enrollment_succeeds :
     (Poll.exec alice alice Poll.enrollKey "ballot").succeeds (accountSetWorld true) = true := by
   decide +kernel
 
+/-- An ordinary enrollment still needs the separate foundation lookup to succeed. -/
+theorem poll_enrollment_requires_foundation :
+    let w := accountSetWorld true
+    (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
+      {w with fam := {w.fam with polls := {w.fam.polls with threshold := none}}} = false := by
+  decide +kernel
+
 def pollEpoch : Poll.Epoch := ⟨true, true, .pqV1, [true, true, true, true]⟩
 
 /-- The standard ML-DSA owner on a PQ schedule, with or without the executor's mark. -/
@@ -81,6 +88,26 @@ theorem threshold_poll_admission :
     admits true {boot with mldsa := [true, false, true, true]} = false ∧
     admits false boot = false ∧
     admits false {boot with npos := false} = true := by
+  decide +kernel
+
+/-- Block time is 5 ms. Check both inclusive limits and the first millisecond outside
+each, then check that the ordinary ML-DSA owner still accepts the longer window. -/
+theorem threshold_poll_window_boundaries :
+    let w := strictPollWorld true
+    let admits := fun (threshold : Bool) (opens closes : UInt64) =>
+      let codec := {pollCodec with request := fun _ => some ⟨7, opens, closes, 3⟩}
+      let epoch := if threshold then {pollEpoch with beacon := .bootstrap} else pollEpoch
+      (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
+        {w with fam := {w.fam with polls := {w.fam.polls with
+          threshold := some threshold, epoch := some epoch, codec}}}
+    let opens : UInt64 := 5 + 30 * 86_400_000
+    let closes : UInt64 := opens + 90 * 86_400_000
+    admits true opens closes = true ∧
+    admits true (opens + 1) closes = false ∧
+    admits true opens (closes + 1) = false ∧
+    admits true 5 6 = false ∧
+    admits true 6 6 = false ∧
+    admits false opens (closes + 1) = true := by
   decide +kernel
 
 /-- The threshold owner includes both upper bounds and rejects an extra millisecond on either

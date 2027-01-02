@@ -2033,6 +2033,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor/attachment_direct.rs",
     "crates/iroha_core/src/executor/executable_source.rs",
     "crates/iroha_core/src/executor/signed_source_observation.rs",
+    "crates/iroha_core/src/executor/signed_vault_deposit.rs",
     "crates/iroha_core/src/executor/swap_output.rs",
     "crates/iroha_core/src/executor/root_scope/tests/decode_refusal.rs",
     "crates/iroha_core/src/executor/root_scope/tests/multisig_calls.rs",
