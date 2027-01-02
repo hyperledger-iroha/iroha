@@ -4,8 +4,8 @@
 The first invocation remembers the approved build signer, tools and SSH paths
 in a private directory outside Git. Later invocations need no options. Taira
 can initialize vacant seats. Incompatible occupied seats require a separately
-certified full-State transition and retain their original signed history. One
-named network can be replaced under the owner's recorded exception.
+certified full-State transition and retain their original signed history. Each
+ordinary deployment spends test XOR through freshly generated accounts.
 """
 from __future__ import annotations
 
@@ -235,7 +235,7 @@ print(json.dumps(result))
         os.fchmod(err.fileno(), 0o600)
         with repeat_progress(log):
             child = subprocess.run(argv, input=code.encode(), stdout=out, stderr=err,
-                                   timeout={"inspect_host": 600, "ready": 900, "verify_running": 900}.get(function))
+                                   timeout={"inspect_host": 600, "ready": 900, "verify_running": 1200}.get(function))
     need(child.returncode == 0, f"{name} failed. Check {log} and the retained host attempt")
     response = read(result)
     need(response != {"action": "reset-pending"},
@@ -470,12 +470,24 @@ def initialize(candidate, profile, transport, attempt, replacement=None, *, comm
     return accept_replacement(attempt, operation, replacement, result)
 
 
-def verify_installed(transport, attempt, network, inputs, candidate):
-    """Prove all four running validators, their programs and AppArmor labels against this release."""
+def verify_installed(transport, attempt, network, inputs, candidate, *, commissioning=False):
+    """The initial ceremony proves the seats before opening the faucet to users."""
+    algorithms = list(founding.SIGNING_ALGORITHMS)
+    if not commissioning:
+        progress("Verifying ordinary accounts, tokens, paid SCCP registration and contracts on public Taira")
+    public = () if commissioning else (algorithms,)
     verified = remote(transport, attempt, "verify", "verify_running", network, *inputs,
-                      candidate.commit, candidate.digests)
-    need(verified == {"commit": candidate.commit, "network_id": network, "verified": True},
-         "the running Taira release does not match this deployment")
+                      candidate.commit, candidate.digests, *public)
+    identity = {"commit": candidate.commit, "network_id": network, "verified": True}
+    need(isinstance(verified, dict) and all(verified.get(k) == v for k, v in identity.items())
+         and verified.get("verified") is True, "the running Taira release does not match this deployment")
+    if commissioning:
+        need(verified == identity, "unexpected activity during commissioning")
+        return
+    need(verified.get("algorithms") == algorithms, "missing public signing evidence")
+    host.validate_public_receipt(verified.get("public_nexus"), network, algorithms)
+    progress(f"Verified {len(algorithms)} signing algorithms, token issuance and transfers, "
+             f"SCCP registration and contract state. Receipts in {attempt / 'verify.json'}")
 
 
 def deploy(args):
@@ -591,7 +603,7 @@ def deploy(args):
         verify_installed(transport, attempt, network, inputs, candidate)
         fresh = True
     elif not fresh and record["current"]["commit"] == commit:
-        verify_installed(transport, attempt, network, inputs, candidate)
+        verify_installed(transport, attempt, network, inputs, candidate, commissioning=resume is not None)
         if resume is not None:
             again = remote(transport, attempt, "recovered", "inspect_host", None, *inputs, commit, commission, resume)
             need(again["commissioning"] == observed["commissioning"], "recovery proof changed")
@@ -602,10 +614,11 @@ def deploy(args):
         need(decision is None,
              "Incompatible occupied Taira history requires a certified full-State genesis. "
              "Retain all four stores and the existing network anchor.")
+        verify_installed(transport, attempt, network, inputs, candidate)
     else:
         network = initialize(candidate, profile, transport, attempt, commission=commission)
         need(network not in (host.guest.ORIGINAL_TAIRA, host.guest.REPLACEABLE_TAIRA), "unexpected incumbent")
-        verify_installed(transport, attempt, network, inputs, candidate)
+        verify_installed(transport, attempt, network, inputs, candidate, commissioning=True)
         again = remote(transport, attempt, "installed", "inspect_host", None, *inputs, commit, commission, read(marker))
         need(again["commissioning"]["network_id"] == network, "new ledger proof changed")
         retry.write_public(anchor, {"network_id": network})
@@ -663,6 +676,8 @@ def main():
             return
         else:
             print("Keep compatible history. Initialize vacant seats only. Stop on incompatible history.")
+        if args.commission_sha256 is None:
+            print("Verify public signers, issuance, paid SCCP registration and contracts with new test accounts.")
         print("Preserve the full State and original BPNG history. Never resubmit payments.")
         return
     os.umask(0o077)

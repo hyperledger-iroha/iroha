@@ -215,6 +215,8 @@ DATASPACES = {"dpn": 9884542487407331249, "is2": 9700280040122529948, "public": 
               "cbsi": 6983892400042691068, "is": 6647857470246403404, "bpng": 8648377547929788715}
 # What Kagami leaves to the defaults of the program, by table of a validator config.
 VALIDATOR_SETTINGS = {
+    # Prove every block from genesis with one worker and the daemon's normal source and store limits.
+    "zk.fastpq.producer": {"worker_threads": 1},
     # The most memory, in bytes, that the reads of one validator may hold together. Then the most disk space for files
     # that strangers attach and for reports of provers, where the defaults are 1 GiB and 256 MiB.
     "torii": {"query_fanout_max_retained_bytes": 2_560_000_000, "attachments_global_max_bytes": 268_435_456,
@@ -236,15 +238,6 @@ REPLACED_SETTINGS = {
 }
 # Kagami writes no header line for these tables. Of the second it writes only the modules.
 TABLES_WITHOUT_HEADER = ("zk.fastpq.producer", "nexus.governance")
-# Which form of the producer of the FASTPQ proofs this release founds: "on" or "still". A measurement with optimized
-# programs decides before the founding, because a validator has one processor for everything, its votes included.
-FASTPQ_FORM = "on"
-# "on" proves with one thread, and the limits are those of the program. "still" proves nothing: block 1 holds more than
-# one of both, and the producer does not repeat this refusal before the next start of the program.
-FASTPQ_PRODUCER = {
-    "on": {"worker_threads": 1},
-    "still": {"worker_threads": 1, "max_source_entries": 1, "max_source_statements": 1},
-}
 # The instructions that genesis stores as a native frame and not as readable JSON. A frame could hide a grant, so every
 # other one is refused.
 NATIVE_INSTRUCTIONS = (
@@ -1016,7 +1009,7 @@ def _table(config: dict, name: str) -> dict:
 
 def _settings(output: Path, role: str) -> dict:
     """The settings above, the FASTPQ producer, and the places of the one-time keys and the SCCP key of this validator."""
-    return {**VALIDATOR_SETTINGS, **REPLACED_SETTINGS, "zk.fastpq.producer": FASTPQ_PRODUCER[FASTPQ_FORM],
+    return {**VALIDATOR_SETTINGS, **REPLACED_SETTINGS,
             "sumeragi": {"xmss_issuer_dir": str(_issuer(output, role)), OUTBOUND_KEYS[1]: str(_outbound(output, role))}}
 
 

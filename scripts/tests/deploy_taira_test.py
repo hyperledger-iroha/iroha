@@ -21,6 +21,7 @@ import taira_deploy_host as host
 import taira_kusd_commission as dual
 import taira_validator_unit as units
 from tests.taira_kusd import test_commission as reviewed
+from tests.taira_kusd.test_later_runs import verified
 
 # The separate network. Neither older network is admitted.
 ORIGINAL = deploy.constants.NETWORK_ID
@@ -262,6 +263,7 @@ class Controller(unittest.TestCase):
             successor = deploy.update.successor_deployment(plan, b"plan", path)
             deploy.retry.write_public(path / "next-deployment.json", successor)
         self.local.side_effect = child
+        self.remote.side_effect = [self.remote.return_value, verified(REV, NETWORK)]
         deploy.deploy(self.args)
         self.assertEqual(phases, ["observe", "update"])
         self.build.assert_called_once()
@@ -708,10 +710,10 @@ class Controller(unittest.TestCase):
         self.pinned()
         self.head.return_value = (OLD, self.profile["signer"])
         self.build.return_value = deploy.build.Release(OLD, self.candidate.result, {}, DIGESTS)
-        self.remote.side_effect = [self.remote.return_value, dict(commit=OLD, network_id=NETWORK, verified=True)]
+        self.remote.side_effect = [self.remote.return_value, verified(OLD, NETWORK)]
         deploy.deploy(self.args)
         self.assertEqual(self.remote.call_args.args[3], "verify_running")
-        self.assertEqual(self.remote.call_args.args[-1], DIGESTS)
+        self.assertEqual(self.remote.call_args.args[-2:], (DIGESTS, list(deploy.founding.SIGNING_ALGORITHMS)))
         self.local.assert_not_called()
 
     def test_dry_run_requires_no_host_keys_build_or_ssh(self):
