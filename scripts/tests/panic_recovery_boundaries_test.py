@@ -198,6 +198,7 @@ def test_read_index_folds_reject_raw_thread_workers(relative: str) -> None:
         "crates/iroha_core/src/executor/fee_sponsor_multisig.rs",
         "crates/iroha_core/src/executor/fee_sponsor_multisig_tests.rs",
         "crates/iroha_core/src/executor/private_sponsor_tests.rs",
+        "crates/iroha_core/src/executor/signed_vault_deposit.rs",
         "crates/iroha_core/src/executor/swap_output.rs",
     ),
 )
@@ -2028,6 +2029,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor/attachment_direct.rs",
     "crates/iroha_core/src/executor/executable_source.rs",
     "crates/iroha_core/src/executor/signed_source_observation.rs",
+    "crates/iroha_core/src/executor/signed_vault_deposit.rs",
     "crates/iroha_core/src/executor/swap_output.rs",
     "crates/iroha_core/src/executor/root_scope/tests/decode_refusal.rs",
     "crates/iroha_core/src/executor/root_scope/tests/multisig_calls.rs",
