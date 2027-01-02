@@ -920,6 +920,39 @@ fn native_foreground_needs_seven_signed_waits_and_keeps_replay_and_cleanup_separ
 }
 
 #[test]
+fn native_gateway_readiness_checks_the_exact_entrypoint_in_both_views() {
+    use iroha_data_model::transaction::TransactionEntrypoint;
+
+    let fixture = Fixture::new();
+    let (_dir, config) = credentials();
+    let queue = queue();
+    let runtime = fixture.runtime(&config, queue.clone());
+    let driver = NativeDriver::start(fixture, queue);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256);
+    let original = request();
+    runtime.admit(&original, deadline).unwrap();
+    let records = driver.committed.lock().unwrap().clone();
+    assert_eq!(driver.finish(), 2);
+    assert_eq!(records.len(), 2);
+    // The fixture commits each gateway mutation and its Check in separate certified blocks.
+    let state = &runtime.state;
+    let hash = TransactionEntrypoint::External(records[0].clone()).hash();
+    let height = state.committed_entrypoint_height(&hash).unwrap();
+    {
+        let view = state.query_view();
+        assert!(NativeTransactions::entrypoint_visible(&view, height, &records[0]).unwrap());
+        assert!(!NativeTransactions::entrypoint_visible(&view, height, &records[1]).unwrap());
+    }
+    norito::core::with_decode_limits_scope(limits, || {
+        let view = state.view();
+        assert!(NativeTransactions::entrypoint_visible(&view, height, &records[0]).unwrap());
+        assert!(!NativeTransactions::entrypoint_visible(&view, height, &records[1]).unwrap());
+    });
+    assert_eq!(runtime.transactions.sign_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn native_gateway_queue_timeout_retains_only_one_exact_original_envelope() {
     let fixture = Fixture::new();
     let (_dir, config) = credentials();

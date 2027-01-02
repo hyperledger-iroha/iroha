@@ -24,12 +24,11 @@ use iroha_torii_shared::FeeQuoteResponse;
 #[cfg(test)]
 use iroha_version::codec::{DecodeVersioned as _, EncodeVersioned as _};
 use norito::json::{JsonDeserialize, JsonSerialize, Value};
-#[cfg(test)]
-use std::time::Duration;
 use std::{
     collections::BTreeMap,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[path = "operations_preparation.rs"]
@@ -295,12 +294,24 @@ impl OperationExpectation<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FinalityPolling {
+    Automatic,
+    GeneratedBootstrap,
+}
+
+#[derive(Clone)]
+struct DispatchBinding {
+    signal: Arc<AtomicBool>,
+    polling: FinalityPolling,
+}
+
 /// Account-authorized shared native wallet operations.
 pub struct AccountService {
     config: Config,
     client: Client,
     deadline: Option<std::time::Instant>,
-    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancellation: Option<DispatchBinding>,
 }
 impl AccountService {
     /// Bind a native client to one exact configured network, account and signing key.
@@ -325,18 +336,43 @@ impl AccountService {
     ///
     /// # Errors
     /// Refuses replacing an existing cancellation binding with a different signal.
-    pub fn with_cancellation(
+    pub fn with_cancellation(self, cancellation: Arc<AtomicBool>) -> Result<Self> {
+        self.bind_cancellation(cancellation, FinalityPolling::Automatic)
+    }
+    /// Bind a generated local service bootstrap to its cancellation signal and cap the
+    /// SDK's base polling interval at 50 ms. A longer Torii `Retry-After` still applies.
+    /// Cancellation guards dispatch. The wait retains its absolute deadline and configured
+    /// timeout. The signed operation and reconciliation rules stay unchanged. Deadline
+    /// views and repeat bindings of the same signal retain the cap.
+    ///
+    /// # Errors
+    /// Refuses replacing an existing cancellation binding with a different signal.
+    pub fn with_bootstrap_cancellation(self, cancellation: Arc<AtomicBool>) -> Result<Self> {
+        self.bind_cancellation(cancellation, FinalityPolling::GeneratedBootstrap)
+    }
+    fn bind_cancellation(
         mut self,
-        cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        signal: Arc<AtomicBool>,
+        polling: FinalityPolling,
     ) -> Result<Self> {
-        eyre::ensure!(
-            self.cancellation
-                .as_ref()
-                .is_none_or(|original| std::sync::Arc::ptr_eq(original, &cancellation)),
-            "wallet cancellation signal cannot be replaced"
-        );
-        self.cancellation = Some(cancellation);
+        if let Some(binding) = &mut self.cancellation {
+            eyre::ensure!(
+                Arc::ptr_eq(&binding.signal, &signal),
+                "wallet cancellation signal cannot be replaced"
+            );
+            if matches!(polling, FinalityPolling::GeneratedBootstrap) {
+                binding.polling = polling;
+            }
+        } else {
+            self.cancellation = Some(DispatchBinding { signal, polling });
+        }
         Ok(self)
+    }
+    fn submission_poll_cap(&self) -> Option<Duration> {
+        match self.cancellation.as_ref()?.polling {
+            FinalityPolling::Automatic => None,
+            FinalityPolling::GeneratedBootstrap => Some(Duration::from_millis(50)),
+        }
     }
     /// Read this account's exact XOR balance without preparing a transaction.
     ///
@@ -498,7 +534,7 @@ impl AccountService {
         if self
             .cancellation
             .as_ref()
-            .is_some_and(|signal| signal.load(std::sync::atomic::Ordering::Acquire))
+            .is_some_and(|binding| binding.signal.load(std::sync::atomic::Ordering::Acquire))
         {
             eyre::bail!("wallet operation cancelled");
         }
@@ -604,7 +640,12 @@ impl AccountService {
             // it never grants a replacement dispatch on recovery.
             self.ensure_deadline()?;
             // The marker is durable before the only dispatch. Its existence permanently prevents replay.
-            let _submission = self.client.submit_transaction_and_wait(&transaction);
+            let _submission = match self.submission_poll_cap() {
+                Some(cap) => self
+                    .client
+                    .submit_transaction_and_wait_with_poll_cap(&transaction, cap),
+                None => self.client.submit_transaction_and_wait(&transaction),
+            };
             let after =
                 observe_transaction(self.client.client(), &transaction).unwrap_or(Observation {
                     status: OperationStatus::Pending,

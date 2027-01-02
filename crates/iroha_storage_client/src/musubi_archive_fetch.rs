@@ -22,6 +22,8 @@ mod dns;
 use account_registry::{AccountRegistryV1, ProviderCredentialV1, account_request_headers};
 pub use account_registry::{MusubiArchiveDiscoveryErrorV1, MusubiArchiveProviderDiscoveryV1};
 mod bounded_stream;
+mod generated_renewal;
+pub use generated_renewal::{GeneratedReadbackRenewalV1, GeneratedReadbackV1};
 mod json_preflight;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use iroha::{
@@ -140,6 +142,7 @@ pub struct MusubiArchiveRuntimeErrorV1 {
     integrity_surface: Option<MusubiArchiveRuntimeIntegritySurfaceV1>,
     account_token_pending: bool,
     request_timed_out: bool,
+    http_status: Option<u16>,
 }
 impl MusubiArchiveRuntimeErrorV1 {
     const fn new(
@@ -153,6 +156,7 @@ impl MusubiArchiveRuntimeErrorV1 {
             integrity_surface,
             account_token_pending: false,
             request_timed_out: false,
+            http_status: None,
         }
     }
     /// The authenticated account-token endpoint acknowledged this exact paid operation.
@@ -167,7 +171,16 @@ impl MusubiArchiveRuntimeErrorV1 {
         self.request_timed_out
     }
 
+    /// Numeric response status retained at the HTTP failure boundary.
+    /// A chunk request failure with a status reached the body reader. An absent
+    /// status is never evidence that a gateway did not admit the request.
+    #[must_use]
+    pub const fn http_status(self) -> Option<u16> {
+        self.http_status
+    }
+
     fn with_http_status(mut self, status: StatusCode) -> Self {
+        self.http_status = Some(status.as_u16());
         self.request_timed_out |= matches!(
             status,
             StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
@@ -258,6 +271,7 @@ struct PreparedPlanV1 {
 #[derive(Clone)]
 struct GatewaySessionFactoryV1 {
     token_collection: AccountTokenCollection,
+    renewal: Option<Arc<generated_renewal::Gate>>,
     runtime: ProviderRuntimeV1,
     network_id: NetworkId,
     pin_manifest: ManifestDigest,
@@ -451,6 +465,15 @@ impl AuthenticatedMusubiArchiveFetchClientV1 {
         self.network_id
     }
 
+    /// Return the existing per-request timeout only for an original generated-local
+    /// account readback. This is a scheduling bound, never provider authorization.
+    #[must_use]
+    pub fn generated_readback_timeout(&self) -> Option<Duration> {
+        let registry = self.account_registry.as_ref()?;
+        (registry.local_transports.is_some() && self.managed_build_deadline.is_none())
+            .then_some(self.request_timeout)
+    }
+
     /// Resolve one canonical HTTPS root without exposing runtime credentials or fetching data.
     ///
     /// Account mode performs fresh native discovery and joins any generated-local original
@@ -598,7 +621,10 @@ impl AuthenticatedMusubiArchiveFetchClientV1 {
             provider,
             commitment,
             plan,
-            Some(paid_operation_id),
+            Some(generated_renewal::PaidRequest {
+                operation: paid_operation_id,
+                renewal: None,
+            }),
         )
     }
     fn open_car(
@@ -607,7 +633,7 @@ impl AuthenticatedMusubiArchiveFetchClientV1 {
         provider: ProviderId,
         commitment: &MusubiArchiveCommitmentV1,
         plan: &CarBuildPlan,
-        paid_operation_id: Option<[u8; 32]>,
+        paid: Option<generated_renewal::PaidRequest>,
     ) -> Result<Box<dyn Read + Send + 'static>, MusubiArchiveRuntimeErrorV1> {
         self.stream_failure = None;
         // Account the caller-retained allocation before cloning it into the worker. Exact plan
@@ -632,8 +658,8 @@ impl AuthenticatedMusubiArchiveFetchClientV1 {
             .max()
             .filter(|length| *length != 0)
             .ok_or_else(|| integrity("MUSUBI_ARCHIVE_PLAN_RESPONSE_INVALID"))?;
-        let token_collection = match (paid_operation_id, self.managed_build_deadline) {
-            (Some(operation), _) => AccountTokenCollection::Publication(operation),
+        let token_collection = match (&paid, self.managed_build_deadline) {
+            (Some(request), _) => AccountTokenCollection::Publication(request.operation),
             (None, Some(deadline)) => {
                 if runtime.local_transport.is_none()
                     || !matches!(&runtime.credential, ProviderCredentialV1::Account { .. })
@@ -653,6 +679,7 @@ impl AuthenticatedMusubiArchiveFetchClientV1 {
         };
         let sessions = GatewaySessionFactoryV1 {
             token_collection,
+            renewal: paid.and_then(|request| request.renewal),
             runtime: runtime.clone(),
             network_id: self.network_id,
             pin_manifest: *pin_manifest,
@@ -746,17 +773,23 @@ impl AccountTokenCollection {
 
 impl GatewaySessionFactoryV1 {
     fn open(&self, chunk: usize) -> Result<GatewaySessionV1, MusubiArchiveRuntimeErrorV1> {
-        let token = self.token_collection.collect(|operation, deadline| {
-            mint_stream_token_for_operation(
-                &self.runtime,
-                &self.network_id,
-                &self.pin_manifest,
-                &self.client_id,
-                self.max_chunk_bytes,
-                operation.map(|id| (id, chunk as u64)),
-                deadline.map(|end| (end, self.request_timeout)),
-            )
-        })?;
+        let token = generated_renewal::collect_session(
+            self.token_collection,
+            chunk,
+            self.renewal.as_deref(),
+            self.request_timeout,
+            |operation, limit| {
+                mint_stream_token_for_operation(
+                    &self.runtime,
+                    &self.network_id,
+                    &self.pin_manifest,
+                    &self.client_id,
+                    self.max_chunk_bytes,
+                    operation,
+                    limit,
+                )
+            },
+        )?;
         let StreamTokenEvidenceV1 {
             encoded,
             verifying_key_hex,
@@ -1252,7 +1285,7 @@ fn mint_stream_token_for_operation(
     client_id: &str,
     max_chunk_bytes: u64,
     paid_operation: Option<([u8; 32], u64)>,
-    build_deadline: Option<(Instant, Duration)>,
+    limit: Option<generated_renewal::RequestLimit<'_>>,
 ) -> Result<StreamTokenEvidenceV1, MusubiArchiveRuntimeErrorV1> {
     if max_chunk_bytes == 0 || max_chunk_bytes > u64::try_from(MAX_STREAM_CHUNK_BYTES).unwrap_or(0)
     {
@@ -1335,8 +1368,8 @@ fn mint_stream_token_for_operation(
             request.headers(auth)
         }
     };
-    let request = if let Some((deadline, http_limit)) = build_deadline {
-        request.timeout(build_time_remaining(deadline)?.min(http_limit))
+    let request = if let Some(limit) = limit {
+        request.timeout(limit.remaining()?)
     } else {
         request
     };
@@ -1646,7 +1679,7 @@ impl Read for GatewayPayloadReaderV1 {
     }
 }
 fn classify_gateway_fetch_error(error: &GatewayFetchError) -> MusubiArchiveRuntimeErrorV1 {
-    match error {
+    let mut classified = match error {
         GatewayFetchError::Request { source, .. } => {
             http_transport_failure("MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED", source)
         }
@@ -1702,7 +1735,23 @@ fn classify_gateway_fetch_error(error: &GatewayFetchError) -> MusubiArchiveRunti
         | GatewayFetchError::UnexpectedStatus { .. } => {
             permanent("MUSUBI_ARCHIVE_CHUNK_REQUEST_REJECTED")
         }
+    };
+    // Preserve the existing failure class and timeout bit. A status describes the
+    // observed HTTP response only and conveys no admission or retry authority.
+    match error {
+        GatewayFetchError::RateLimited { .. } => {
+            classified.http_status = Some(StatusCode::TOO_MANY_REQUESTS.as_u16());
+        }
+        GatewayFetchError::UnexpectedStatus { status, .. }
+        | GatewayFetchError::CacheVersionMismatch { status, .. } => {
+            classified.http_status = Some(status.as_u16());
+        }
+        GatewayFetchError::PolicyBlocked { evidence, .. } => {
+            classified.http_status = Some(evidence.observed_status.as_u16());
+        }
+        _ => {}
     }
+    classified
 }
 impl GatewayPayloadReaderV1 {
     fn ensure_session(&mut self) -> io::Result<bool> {
@@ -2110,6 +2159,7 @@ fn read_json_response(
         ));
     }
     read_bounded_json_body(response, maximum, integrity_surface)
+        .map_err(|error| error.with_http_status(status))
 }
 
 fn read_bounded_json_body(
@@ -2176,7 +2226,8 @@ fn http_status_error(status: StatusCode, prefix: &'static str) -> MusubiArchiveR
             "MUSUBI_ARCHIVE_PLAN" => "MUSUBI_ARCHIVE_PLAN_UNAVAILABLE",
             "MUSUBI_ARCHIVE_TOKEN" => "MUSUBI_ARCHIVE_TOKEN_UNAVAILABLE",
             _ => "MUSUBI_ARCHIVE_PROVIDER_UNAVAILABLE",
-        });
+        })
+        .with_http_status(status);
     }
     if matches!(
         status,
@@ -2202,6 +2253,7 @@ fn http_status_error(status: StatusCode, prefix: &'static str) -> MusubiArchiveR
         "MUSUBI_ARCHIVE_TOKEN" => "MUSUBI_ARCHIVE_TOKEN_REJECTED",
         _ => "MUSUBI_ARCHIVE_PROVIDER_REJECTED",
     })
+    .with_http_status(status)
 }
 fn enforce_plan_memory_bound(plan: &CarBuildPlan) -> Result<(), MusubiArchiveRuntimeErrorV1> {
     let chunk_bytes = plan
@@ -3066,6 +3118,25 @@ operator_private_key_file = "provider.key"
         );
     }
     #[test]
+    fn token_http_status_cannot_acknowledge_a_paid_request() {
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let error = http_status_error(status, "MUSUBI_ARCHIVE_TOKEN");
+            assert_eq!(error.http_status(), Some(status.as_u16()));
+            assert_eq!(
+                error.request_timed_out(),
+                status == StatusCode::GATEWAY_TIMEOUT
+            );
+            assert!(!error.is_account_token_pending());
+        }
+    }
+
+    #[test]
     fn gateway_stream_failures_keep_retry_and_integrity_classes() {
         let rate_limited = classify_gateway_fetch_error(&GatewayFetchError::RateLimited {
             provider: "redacted-provider".to_owned(),
@@ -3077,6 +3148,8 @@ operator_private_key_file = "provider.key"
         );
         assert_eq!(rate_limited.code(), "MUSUBI_ARCHIVE_CHUNK_RETRYABLE");
         assert_eq!(rate_limited.integrity_surface(), None);
+        assert_eq!(rate_limited.http_status(), Some(429));
+        assert!(!rate_limited.request_timed_out());
         assert!(!format!("{rate_limited:?}").contains("redacted-provider"));
         let retryable_error = classify_gateway_fetch_error(&GatewayFetchError::UnexpectedStatus {
             provider: "redacted-provider".to_owned(),
@@ -3127,6 +3200,7 @@ operator_private_key_file = "provider.key"
                 });
                 assert_eq!(error.class(), MusubiArchiveRuntimeFailureClassV1::Retryable);
                 assert_eq!(error.code(), "MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED");
+                assert_eq!(error.http_status(), Some(status.as_u16()));
                 assert_eq!(
                     error.request_timed_out(),
                     upstream_timed_out || kind == io::ErrorKind::TimedOut
@@ -3278,6 +3352,7 @@ operator_private_key_file = "provider.key"
             source: transport,
         });
         assert_eq!(timeout.code(), "MUSUBI_ARCHIVE_CHUNK_REQUEST_FAILED");
+        assert_eq!(timeout.http_status(), None);
         assert!(timeout.request_timed_out());
         for (status, code, timed_out) in [
             (
@@ -3307,6 +3382,7 @@ operator_private_key_file = "provider.key"
             });
             assert_eq!(error.code(), code);
             assert_eq!(error.request_timed_out(), timed_out);
+            assert_eq!(error.http_status(), Some(status.as_u16()));
             assert!(!format!("{error:?}").contains("private"));
         }
     }

@@ -89,6 +89,13 @@ pub(in crate::managed) enum Scope {
     Renewal { provider: ProviderId, sequence: u64 },
 }
 impl Scope {
+    fn uses_bootstrap_polling(self) -> bool {
+        match self {
+            Self::Bootstrap(_) => true,
+            Self::Renewal { .. } => false,
+        }
+    }
+
     pub(in crate::managed) fn check(self, purpose: Purpose) -> Result<()> {
         let allowed = match (self, purpose) {
             (
@@ -365,9 +372,14 @@ pub(in crate::managed) trait DispatchAuthorization: sealed::Sealed {
         self.lease().origin()
     }
     fn bind_account(&self, account: AccountService) -> Result<AccountService> {
-        account
-            .with_cancellation(Arc::clone(&self.lease().cancelled))
-            .map_err(|_| invalid("generated wallet cancellation binding changed"))
+        let lease = self.lease();
+        let signal = Arc::clone(&lease.cancelled);
+        if lease.scope.uses_bootstrap_polling() {
+            account.with_bootstrap_cancellation(signal)
+        } else {
+            account.with_cancellation(signal)
+        }
+        .map_err(|_| invalid("generated wallet cancellation binding changed"))
     }
     fn terms(&self, deadline: Instant, exclusive_ceiling: Option<u64>) -> Result<Terms> {
         self.check(self.purpose(), deadline)?;

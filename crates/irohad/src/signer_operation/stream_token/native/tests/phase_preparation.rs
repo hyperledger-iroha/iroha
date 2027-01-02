@@ -564,3 +564,88 @@ fn submitted_stream_token_complete_requires_its_exact_execution_before_the_next_
         Err(SignerOperationErrorV1::ReservationConflict)
     ));
 }
+
+#[test]
+fn observer_preparation_uses_one_fresh_floor_per_phase_and_preserves_scoped_work() {
+    let mut case = OperationCase::reserved();
+    case.complete();
+    let operation = case.reviewed.request.operation_id;
+    for after_commit in [true, false] {
+        let current = case.source.capture(operation).unwrap();
+        let row = current.operation.unwrap().operation;
+        let prepare = || {
+            capture_counts::measure(|| {
+                let mut captured = CapturedPhaseV1::capture(&case.source, operation).unwrap();
+                let observed = captured.take_row().unwrap();
+                assert_eq!(observed, row);
+                assert!(captured.take_row().is_none());
+                let reviewed = observed.operation.reviewed;
+                let phase = if after_commit {
+                    Phase::AfterCommit(observed)
+                } else {
+                    Phase::BeforeRelease(observed)
+                };
+                captured.into_observer_check(&reviewed, phase).unwrap()
+            })
+        };
+        let (ordinary, reads) = prepare();
+        assert_eq!(reads, [current.floor.height]);
+        let bound = 64 * 1024 * 1024;
+        let limits = norito::DecodeLimits::new(bound, bound, bound, bound, 64);
+        let (scoped, scoped_reads) = norito::core::with_decode_limits_scope(limits, prepare);
+        assert_eq!(scoped_reads, [current.floor.height, current.floor.height]);
+        for prepared in [&ordinary, &scoped] {
+            let Action::Check(check) = &prepared.instruction().request.action else {
+                panic!("expected observer Check")
+            };
+            assert_eq!(check.floor, current.floor);
+            assert_eq!(check.reviewed, case.reviewed);
+            assert_eq!(
+                check.phase,
+                if after_commit {
+                    Phase::AfterCommit(row.clone())
+                } else {
+                    Phase::BeforeRelease(row.clone())
+                }
+            );
+        }
+        drop(case.finalize(ordinary));
+    }
+}
+
+#[test]
+fn observer_preparation_recaptures_after_an_intervening_certified_check() {
+    let mut case = OperationCase::reserved();
+    case.complete();
+    let operation = case.reviewed.request.operation_id;
+    let preceding = case
+        .source
+        .prepare_committed_check(
+            &case.commit_request(),
+            SignerCommittedObservationPhaseV1::AfterCommit,
+        )
+        .unwrap();
+    let signed = case
+        .source
+        .transactions
+        .sign(preceding.instruction(), true, preceding.deadline())
+        .unwrap();
+    let previous = case.source.capture(operation).unwrap().floor;
+    let (next, reads) = capture_counts::measure(|| {
+        let mut captured = CapturedPhaseV1::capture(&case.source, operation).unwrap();
+        let row = captured.take_row().unwrap();
+        let reviewed = row.operation.reviewed;
+        assert!(case.fixture.commit_signed(signed, now_ms()));
+        captured
+            .into_observer_check(&reviewed, Phase::BeforeRelease(row))
+            .unwrap()
+    });
+    let current = case.source.capture(operation).unwrap().floor;
+    assert_eq!(current.height, previous.height + 1);
+    assert_eq!(reads, [previous.height, current.height]);
+    let Action::Check(check) = &next.instruction().request.action else {
+        panic!("expected observer Check")
+    };
+    assert_eq!(check.floor, current);
+    drop(case.finalize(next));
+}

@@ -184,13 +184,26 @@ impl NativeStreamTokenObserverV1 {
         request: &SignerStreamTokenObservationRequestV1,
         anchor: sorafs_manifest::signer::custody::SignerCustodyAnchorV1,
     ) -> Result<(), AttemptError> {
-        // This fresh original view retires before a caller can wait on any refusal.
+        // Each attempt needs a fresh World and block journal from the same generation.
+        // Floor validation has no transaction membership lookup. A scoped decoder keeps
+        // the original acquisition path. Both views retire before any local wait.
         let source = &self.source;
-        let view = source.state.view();
+        if norito::core::decode_limits_active() {
+            return Self::validate_floor_at(&source.state.view(), &source.binding, request, anchor);
+        }
+        Self::validate_floor_at(&source.state.query_view(), &source.binding, request, anchor)
+    }
+
+    fn validate_floor_at(
+        view: &impl StateReadOnly,
+        binding: &SignerCustodyBindingV1,
+        request: &SignerStreamTokenObservationRequestV1,
+        anchor: sorafs_manifest::signer::custody::SignerCustodyAnchorV1,
+    ) -> Result<(), AttemptError> {
         let floor =
             iroha_core::query::stream_token_custody::read_stream_token_custody_control_at_v1(
-                &view,
-                &source.binding,
+                view,
+                binding,
                 request.minimum_anchor.height,
             )
             .map_err(|_| AttemptError::Terminal(Error::Refused))?
@@ -199,7 +212,7 @@ impl NativeStreamTokenObserverV1 {
             return Err(AttemptError::Terminal(Error::Refused));
         }
         iroha_core::query::signer_finality::verify_signer_finality_v1(
-            &view,
+            view,
             floor.anchor.height,
             floor.anchor.block_hash,
         )
@@ -216,5 +229,67 @@ fn evidence_call_error(
         Error::Unavailable
     } else {
         rejected
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+    use iroha_core::query::stream_token_authority::test_fixture::StreamTokenRuntimeTestFixtureV1 as Fixture;
+    use sorafs_manifest::signer::stream_token_evidence::SignerStreamTokenObservationExpectedV1;
+
+    #[test]
+    fn observer_floor_requires_the_same_custody_and_durable_qc_in_both_views() {
+        const NOW: u64 = 1_700_000_000_000;
+        let fixture = Fixture::new_at(NOW);
+        let binding = &fixture.policy.binding;
+        let anchor = capture_stream_token_authority_v1(&fixture.state.view(), binding, [0; 32])
+            .unwrap()
+            .anchor;
+        let expected = SignerStreamTokenObservationExpectedV1::current(
+            binding,
+            ObservationPhase::BeforeAdmission,
+            [31; 32],
+            anchor,
+            NOW,
+        )
+        .unwrap();
+        let request = expected.request();
+        let check = |request: &SignerStreamTokenObservationRequestV1, current| {
+            [
+                NativeStreamTokenObserverV1::validate_floor_at(
+                    &fixture.state.view(),
+                    binding,
+                    request,
+                    current,
+                ),
+                NativeStreamTokenObserverV1::validate_floor_at(
+                    &fixture.state.query_view(),
+                    binding,
+                    request,
+                    current,
+                ),
+            ]
+        };
+        for result in check(request, anchor) {
+            assert!(result.is_ok());
+        }
+        let mut forged = request.clone();
+        forged.minimum_anchor.state_digest[0] ^= 1;
+        let mut behind = anchor;
+        behind.height -= 1;
+        for result in check(&forged, anchor)
+            .into_iter()
+            .chain(check(request, behind))
+        {
+            assert!(matches!(
+                result,
+                Err(AttemptError::Terminal(Error::Refused))
+            ));
+        }
+        fixture.remove_finality_for_test(anchor.height).unwrap();
+        for result in check(request, anchor) {
+            assert!(matches!(result, Err(AttemptError::Native(_))));
+        }
     }
 }

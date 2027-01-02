@@ -203,6 +203,35 @@ impl PrivateDispatchV1 for ServiceDispatchV1 {
     }
 }
 
+// All connection and physical dispatch clones share this outer owner. Its fallback runs
+// only on terminal errors or cancellation, when the runner cannot await a normal drain.
+struct IngressDispatchOwnerV1(Option<Arc<dyn PrivateDispatchV1>>);
+impl PrivateDispatchV1 for IngressDispatchOwnerV1 {
+    fn handle(
+        &self,
+        request: OwnedHttpRequestV1,
+    ) -> Result<MusubiPublicationPrivateHttpResponseV1, MusubiPublicationPrivateIngressErrorV1>
+    {
+        self.0
+            .as_ref()
+            .expect("dispatch remains owned until all calls drain")
+            .handle(request)
+    }
+}
+impl Drop for IngressDispatchOwnerV1 {
+    fn drop(&mut self) {
+        if let Some(dispatch) = self.0.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            // The last owner may be an aborted connection. Do not wait on a runtime
+            // worker or delay reporting a terminal error to the supervisor.
+            drop(crate::panic_recovery::spawn_blocking_recoverable(
+                move || drop(dispatch),
+            ));
+        }
+    }
+}
+
 #[derive(Default)]
 struct ActiveDispatchesV1 {
     count: AtomicUsize,
@@ -259,6 +288,7 @@ impl MusubiPublicationPrivateTlsRunnerV1 {
             dispatch,
             active_dispatches,
         } = *self;
+        let dispatch = Arc::new(IngressDispatchOwnerV1(Some(dispatch)));
         let listener = AsyncTcpListener::from_std(listener)
             .map_err(|_| MusubiPublicationPrivateIngressErrorV1::Unavailable)?;
         let acceptor = TlsAcceptor::from(tls);
@@ -277,10 +307,19 @@ impl MusubiPublicationPrivateTlsRunnerV1 {
                     active_dispatches.wait_for_drain().await;
                     // Every physical failure is queued before its active lease is released.
                     // Requested shutdown must not erase a failure observed during that drain.
-                    return match fatal_rx.try_recv() {
+                    let outcome = match fatal_rx.try_recv() {
                         Ok(error) => Err(error),
                         Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => Ok(()),
                     };
+                    // The service may still own a bounded CAR reader whose destructor
+                    // cancels and joins its producer. Await release off the async worker.
+                    let mut owner = Arc::into_inner(dispatch)
+                        .expect("joined connections and drained calls released their dispatches");
+                    let service = owner.0.take();
+                    crate::panic_recovery::join_recoverable(
+                        crate::panic_recovery::spawn_blocking_recoverable(move || drop(service)),
+                    ).await.map_err(|_| MusubiPublicationPrivateIngressErrorV1::Unqualified)?;
+                    return outcome;
                 }
                 Some(error) = fatal_rx.recv() => return Err(error),
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -296,7 +335,7 @@ impl MusubiPublicationPrivateTlsRunnerV1 {
                         continue;
                     };
                     let acceptor = acceptor.clone();
-                    let dispatch = Arc::clone(&dispatch);
+                    let dispatch: Arc<dyn PrivateDispatchV1> = dispatch.clone();
                     let active_dispatches = Arc::clone(&active_dispatches);
                     let fatal_tx = fatal_tx.clone();
                     let shutdown = shutdown.clone();
@@ -1045,6 +1084,108 @@ mod tests {
                 .expect("runner task")
                 .is_ok()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_awaits_blocking_final_dispatch_drop_and_abort_keeps_it_off_runtime() {
+        use std::sync::mpsc;
+        use tokio::sync::oneshot;
+
+        struct BlockingDropV1 {
+            runtime: std::thread::ThreadId,
+            entered: Option<oneshot::Sender<std::thread::ThreadId>>,
+            release: Mutex<mpsc::Receiver<()>>,
+            finished: Option<oneshot::Sender<()>>,
+        }
+        impl PrivateDispatchV1 for BlockingDropV1 {
+            fn handle(
+                &self,
+                _request: OwnedHttpRequestV1,
+            ) -> Result<
+                MusubiPublicationPrivateHttpResponseV1,
+                MusubiPublicationPrivateIngressErrorV1,
+            > {
+                unreachable!("idle ingress")
+            }
+        }
+        impl Drop for BlockingDropV1 {
+            fn drop(&mut self) {
+                let worker = std::thread::current().id();
+                let _ = self.entered.take().expect("one drop").send(worker);
+                // Fail the thread assertion instead of deadlocking on an inline drop.
+                if worker != self.runtime {
+                    let _ = self.release.get_mut().expect("release lock").recv();
+                }
+                let _ = self.finished.take().expect("one drop").send(());
+            }
+        }
+
+        for cancel in [false, true] {
+            let (server, _) = tls_identity();
+            let builder = MusubiPublicationPrivateTlsIngressBuilderV1::new(settings(), server)
+                .expect("prebind private TLS listener");
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (finished_tx, mut finished_rx) = oneshot::channel();
+            let runtime = std::thread::current().id();
+            let runner = MusubiPublicationPrivateTlsRunnerV1 {
+                settings: builder.settings,
+                listener: builder.listener,
+                tls: builder.tls,
+                dispatch: Arc::new(BlockingDropV1 {
+                    runtime,
+                    entered: Some(entered_tx),
+                    release: Mutex::new(release_rx),
+                    finished: Some(finished_tx),
+                }),
+                active_dispatches: Arc::new(ActiveDispatchesV1::default()),
+            };
+            let shutdown = ShutdownSignal::new();
+            let mut run = Box::new(runner).serve(shutdown.clone());
+            let wait = Duration::from_secs(5);
+            if cancel {
+                // Poll through listener setup, then cancel the live runner.
+                tokio::select! {
+                    biased;
+                    _ = &mut run => panic!("idle runner exited"),
+                    () = std::future::ready(()) => {}
+                }
+                drop(run);
+                let worker = tokio::time::timeout(wait, entered_rx)
+                    .await
+                    .expect("release started")
+                    .expect("release signal");
+                assert_ne!(worker, runtime);
+                release_tx.send(()).expect("release service drop");
+                tokio::time::timeout(Duration::from_secs(5), finished_rx)
+                    .await
+                    .expect("cancelled runner releases service")
+                    .expect("released signal");
+            } else {
+                shutdown.send();
+                let worker = tokio::select! {
+                    biased;
+                    _ = &mut run => panic!("shutdown returned before the final drop"),
+                    started = tokio::time::timeout(wait, entered_rx) =>
+                        started.expect("release started").expect("release signal"),
+                };
+                assert_ne!(worker, runtime);
+                // While the drop is blocked, the runner must still be pending.
+                tokio::select! {
+                    biased;
+                    _ = &mut run => panic!("shutdown did not await release"),
+                    () = std::future::ready(()) => {}
+                }
+                release_tx.send(()).expect("release service drop");
+                assert_eq!(
+                    tokio::time::timeout(wait, run)
+                        .await
+                        .expect("drained shutdown"),
+                    Ok(())
+                );
+                assert_eq!(finished_rx.try_recv(), Ok(()), "release preceded return");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

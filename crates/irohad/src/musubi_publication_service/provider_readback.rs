@@ -22,8 +22,8 @@ use iroha_musubi_service::{
     MusubiProviderReadbackResponseV1, MusubiPublicationServiceBackendErrorV1,
 };
 use iroha_storage_client::musubi_archive_fetch::{
-    AuthenticatedMusubiArchiveFetchClientV1, MusubiArchiveRuntimeErrorV1,
-    MusubiArchiveRuntimeFailureClassV1,
+    AuthenticatedMusubiArchiveFetchClientV1, GeneratedReadbackRenewalV1,
+    MusubiArchiveRuntimeErrorV1, MusubiArchiveRuntimeFailureClassV1,
 };
 use sorafs_car::{CarBuildPlan, musubi::MusubiBundleVerifierV1};
 use sorafs_manifest::provider_advert::{
@@ -36,7 +36,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod paid;
+
 type SharedProviderAdvertsV1 = Arc<tokio::sync::RwLock<iroha_torii::sorafs::ProviderAdvertCache>>;
+
+enum ReadMode {
+    Inline,
+    GeneratedWorker,
+}
+
+type SourceReader = (
+    Box<dyn std::io::Read + Send>,
+    Option<GeneratedReadbackRenewalV1>,
+);
 
 trait AuthenticatedReadbackSourceV1: Send {
     fn network_id(&self) -> NetworkId;
@@ -53,7 +65,8 @@ trait AuthenticatedReadbackSourceV1: Send {
         commitment: &MusubiArchiveCommitmentV1,
         plan: &CarBuildPlan,
         paid_operation_id: [u8; 32],
-    ) -> Result<Box<dyn std::io::Read + Send + 'static>, MusubiArchiveRuntimeErrorV1>;
+        mode: ReadMode,
+    ) -> Result<SourceReader, MusubiArchiveRuntimeErrorV1>;
     fn take_stream_failure(&mut self) -> Option<MusubiArchiveRuntimeErrorV1>;
 }
 impl AuthenticatedReadbackSourceV1 for AuthenticatedMusubiArchiveFetchClientV1 {
@@ -80,7 +93,18 @@ impl AuthenticatedReadbackSourceV1 for AuthenticatedMusubiArchiveFetchClientV1 {
         commitment: &MusubiArchiveCommitmentV1,
         plan: &CarBuildPlan,
         paid_operation_id: [u8; 32],
-    ) -> Result<Box<dyn std::io::Read + Send + 'static>, MusubiArchiveRuntimeErrorV1> {
+        mode: ReadMode,
+    ) -> Result<SourceReader, MusubiArchiveRuntimeErrorV1> {
+        if matches!(mode, ReadMode::GeneratedWorker) {
+            let opened = self.open_generated_readback(
+                pin_manifest,
+                provider,
+                commitment,
+                plan,
+                paid_operation_id,
+            )?;
+            return Ok((opened.reader, Some(opened.renewal)));
+        }
         AuthenticatedMusubiArchiveFetchClientV1::open_authenticated_car_for_readback(
             self,
             pin_manifest,
@@ -89,6 +113,7 @@ impl AuthenticatedReadbackSourceV1 for AuthenticatedMusubiArchiveFetchClientV1 {
             plan,
             paid_operation_id,
         )
+        .map(|reader| (reader, None))
     }
     fn take_stream_failure(&mut self) -> Option<MusubiArchiveRuntimeErrorV1> {
         AuthenticatedMusubiArchiveFetchClientV1::take_stream_failure(self)
@@ -128,7 +153,9 @@ impl<S: AuthenticatedReadbackSourceV1> ReadbackCoreV1<S> {
         request: &MusubiProviderReadbackRequestV1,
         plan: &CarBuildPlan,
     ) -> Result<MusubiProviderReadbackResponseV1, MusubiPublicationServiceBackendErrorV1> {
-        let car = read_complete_car(&mut self.source, request, plan)?;
+        let (opened, _) = open_car(&mut self.source, request, plan, ReadMode::Inline)?;
+        let bytes = opened.drain(|| false);
+        let car = finish_car(&mut self.source, bytes)?;
         verify_complete_readback(request, plan, &car)
     }
 }
@@ -139,6 +166,8 @@ impl<S: AuthenticatedReadbackSourceV1> ReadbackCoreV1<S> {
 /// private publication factory must retain this backend as the service's readback dependency;
 /// stock startup does not create or activate that factory.
 pub struct MusubiPublicationAuthenticatedProviderReadbackV1 {
+    // Join the bounded transfer before releasing the source and its callback custody.
+    paid: paid::PaidReadback,
     core: ReadbackCoreV1<AuthenticatedMusubiArchiveFetchClientV1>,
     finalized_reader: MusubiPublicationFinalizedArchiveRegistrationReaderV1,
     adverts: SharedProviderAdvertsV1,
@@ -162,6 +191,7 @@ impl MusubiPublicationAuthenticatedProviderReadbackV1 {
         adverts: SharedProviderAdvertsV1,
     ) -> Result<Self, MusubiPublicationServiceBackendErrorV1> {
         Ok(Self {
+            paid: paid::PaidReadback::default(),
             core: ReadbackCoreV1::new(context.network_id(), client)?,
             finalized_reader: context.finalized_archive_registration_reader(),
             adverts,
@@ -223,17 +253,43 @@ impl MusubiProviderReadbackBackendV1 for MusubiPublicationAuthenticatedProviderR
         request: &MusubiProviderReadbackRequestV1,
     ) -> Result<(), MusubiPublicationServiceBackendErrorV1> {
         self.verify_registered_target(request)?;
-        let origin = self
-            .core
-            .source
-            .resolve_provider_gateway_origin(request.provider)
-            .map_err(|error| backend_error("provider_origin", error))?;
+        let client = &self.core.source;
+        let origin = match self.paid.renewal()? {
+            Some(renewal) => renewal.resolve_current_origin(client, request.provider),
+            None => client.resolve_provider_gateway_origin(request.provider),
+        }
+        .map_err(|error| backend_error("provider_origin", error))?;
         Self::verify_advert(&self.adverts, request.provider, &origin)
     }
     fn readback_provider(
         &mut self,
         request: &MusubiProviderReadbackRequestV1,
     ) -> Result<MusubiProviderReadbackResponseV1, MusubiPublicationServiceBackendErrorV1> {
+        let generated = self.core.source.generated_readback_timeout();
+        let priority = self.paid.take_priority(request);
+        if let Some(grace) = generated
+            && (self.paid.has_transfer() || self.paid.reserved(request, grace))
+        {
+            self.verify_current_target(request).inspect_err(|error| {
+                if *error == MusubiPublicationServiceBackendErrorV1::Permanent {
+                    self.paid.reject_target(request);
+                }
+            })?;
+            if norito::core::decode_limits_active() {
+                return Err(MusubiPublicationServiceBackendErrorV1::Retryable);
+            }
+            if let Some(response) = self.paid.take_verified(request, grace) {
+                return Ok(response);
+            }
+            if self.paid.reserved(request, grace) {
+                return Err(MusubiPublicationServiceBackendErrorV1::Retryable);
+            }
+            if let Some(result) = self.paid.collect(&mut self.core, request, grace) {
+                let response = result?;
+                let validation = self.verify_current_target(request);
+                return self.paid.after_validation(request, response, validation);
+            }
+        }
         let response = if norito::core::decode_limits_active() {
             // Both original discoveries debit the current caller's finite decoder.
             self.verify_current_target(request)?;
@@ -247,6 +303,9 @@ impl MusubiProviderReadbackBackendV1 for MusubiPublicationAuthenticatedProviderR
                 |origin| Self::verify_advert(&self.adverts, request.provider, origin),
                 |error| backend_error("plan", error),
             )?;
+            if generated.is_some() {
+                return self.paid.start(&mut self.core, request, plan, priority);
+            }
             self.core.readback_with_plan(request, &plan)?
         };
         self.verify_current_target(request)?;
@@ -310,11 +369,22 @@ fn torii_gateway_origin_matches(
         })
 }
 
-fn read_complete_car<S: AuthenticatedReadbackSourceV1>(
+struct OpenCar {
+    reader: Box<dyn std::io::Read + Send + 'static>,
+    car: Vec<u8>,
+}
+
+enum CarBytes {
+    Incomplete,
+    Complete(Vec<u8>, std::io::Result<usize>),
+}
+
+fn open_car<S: AuthenticatedReadbackSourceV1>(
     source: &mut S,
     request: &MusubiProviderReadbackRequestV1,
     plan: &CarBuildPlan,
-) -> Result<Vec<u8>, MusubiPublicationServiceBackendErrorV1> {
+    mode: ReadMode,
+) -> Result<(OpenCar, Option<GeneratedReadbackRenewalV1>), MusubiPublicationServiceBackendErrorV1> {
     let size = usize::try_from(request.commitment.car_size)
         .map_err(|_| MusubiPublicationServiceBackendErrorV1::Permanent)?;
     if size == 0 || request.commitment.car_size > MUSUBI_MAX_CAR_BYTES_V1 {
@@ -324,17 +394,45 @@ fn read_complete_car<S: AuthenticatedReadbackSourceV1>(
     car.try_reserve_exact(size)
         .map_err(|_| MusubiPublicationServiceBackendErrorV1::Retryable)?;
     car.resize(size, 0);
-    let mut reader = source
+    let (reader, renewal) = source
         .open_authenticated_car(
             &request.location.pin_manifest,
             request.provider,
             &request.commitment,
             plan,
             request.operation_id,
+            mode,
         )
         .map_err(|error| backend_error("open_car", error))?;
-    if reader.read_exact(&mut car).is_err() {
-        drop(reader);
+    Ok((OpenCar { reader, car }, renewal))
+}
+
+impl OpenCar {
+    fn drain(mut self, cancelled: impl Fn() -> bool) -> CarBytes {
+        let mut tail = &mut self.car[..];
+        while !tail.is_empty() {
+            if cancelled() {
+                return CarBytes::Incomplete;
+            }
+            match self.reader.read(tail) {
+                Ok(0) => return CarBytes::Incomplete,
+                Ok(size) => tail = &mut tail[size..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return CarBytes::Incomplete,
+            }
+        }
+        if cancelled() {
+            return CarBytes::Incomplete;
+        }
+        CarBytes::Complete(self.car, self.reader.read(&mut [0u8; 1]))
+    }
+}
+
+fn finish_car<S: AuthenticatedReadbackSourceV1>(
+    source: &mut S,
+    bytes: CarBytes,
+) -> Result<Vec<u8>, MusubiPublicationServiceBackendErrorV1> {
+    let CarBytes::Complete(car, extra) = bytes else {
         // A closed stream without a classified transport result may be a network interruption.
         // It cannot become a permanent provider-content verdict from partial bytes alone.
         return Err(source.take_stream_failure().map_or_else(
@@ -348,10 +446,7 @@ fn read_complete_car<S: AuthenticatedReadbackSourceV1>(
             },
             |error| backend_error("read_car", error),
         ));
-    }
-    let mut tail = [0u8; 1];
-    let extra = reader.read(&mut tail);
-    drop(reader);
+    };
     if let Some(error) = source.take_stream_failure() {
         return Err(backend_error("read_car", error));
     }
@@ -400,6 +495,7 @@ fn backend_error(
         stage,
         reason = error.code(),
         request_timed_out = error.request_timed_out(),
+        http_status = ?error.http_status(),
         "Musubi authenticated provider readback failed"
     );
     match error.class() {
@@ -431,6 +527,8 @@ mod tests {
     use iroha_musubi_service::seed_test_support::fixture;
     use std::io::Cursor;
 
+    mod paid_tests;
+
     struct FixtureSourceV1 {
         network_id: NetworkId,
         expected_manifest: ManifestDigest,
@@ -440,6 +538,7 @@ mod tests {
         car: Vec<u8>,
         plan_calls: usize,
         car_calls: usize,
+        delayed: Option<Box<dyn std::io::Read + Send>>,
     }
     impl AuthenticatedReadbackSourceV1 for FixtureSourceV1 {
         fn network_id(&self) -> NetworkId {
@@ -464,14 +563,18 @@ mod tests {
             commitment: &MusubiArchiveCommitmentV1,
             plan: &CarBuildPlan,
             paid_operation_id: [u8; 32],
-        ) -> Result<Box<dyn std::io::Read + Send + 'static>, MusubiArchiveRuntimeErrorV1> {
+            _mode: ReadMode,
+        ) -> Result<SourceReader, MusubiArchiveRuntimeErrorV1> {
             assert_eq!(*pin_manifest, self.expected_manifest);
             assert_eq!(provider, self.expected_provider);
             assert_eq!(*commitment, self.expected_commitment);
             assert_eq!(*plan, self.plan);
             assert_eq!(paid_operation_id, [0x41; 32]);
             self.car_calls += 1;
-            Ok(Box::new(Cursor::new(self.car.clone())))
+            if let Some(reader) = self.delayed.take() {
+                return Ok((reader, None));
+            }
+            Ok((Box::new(Cursor::new(self.car.clone())), None))
         }
         fn take_stream_failure(&mut self) -> Option<MusubiArchiveRuntimeErrorV1> {
             None
@@ -554,6 +657,7 @@ mod tests {
             car,
             plan_calls: 0,
             car_calls: 0,
+            delayed: None,
         };
         (request, source)
     }

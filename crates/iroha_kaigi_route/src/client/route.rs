@@ -558,19 +558,39 @@ impl KaigiRoute {
 
     /// Leave the channel in good order.
     ///
-    /// Queued records and the close code go out first. The circuit stays until the relay has
-    /// passed them on, and [`RouteLimits::close`] bounds all of this. Other calls fail from here
-    /// on.
+    /// The first call waits for queued records and the close code to pass through the relay.
+    /// If that call is cancelled or [`RouteLimits::close`] expires, it ends the circuit and
+    /// queued records may be lost. Repeated calls return immediately without interrupting the
+    /// first. New sends and receives fail once closing begins.
     pub async fn close(&self) {
-        let Some(writer) = self.writer.lock().take() else {
-            return;
+        // Keep ownership across both waits. The caller may cancel while the queue is full
+        // or while the relay still owes an answer, and keep the route alive afterwards.
+        struct Closing<'a> {
+            circuit: &'a Circuit,
+            writer: JoinHandle<()>,
+        }
+        impl Drop for Closing<'_> {
+            fn drop(&mut self) {
+                self.writer.abort();
+                self.circuit.close();
+            }
+        }
+        let mut closing = {
+            let mut slot = self.writer.lock();
+            let Some(writer) = slot.take() else {
+                return;
+            };
+            let _ = self.ended.set(Ending::Local(Close::Left));
+            Closing {
+                circuit: &self.circuit,
+                writer,
+            }
         };
-        let _ = self.ended.set(Ending::Local(Close::Left));
         let write = async {
             if let Ok(left) = record(Kind::Close, &[Close::Left as u8])
                 && self.records.send(left).await.is_ok()
             {
-                let _ = writer.await;
+                let _ = (&mut closing.writer).await;
             }
         };
         // The relay reads in order and answers a close code with its own. If the circuit ended
@@ -583,7 +603,6 @@ impl KaigiRoute {
             ) {}
         };
         let _ = timeout(self.limits.close, async { tokio::join!(write, answer) }).await;
-        self.circuit.close();
     }
 }
 
@@ -676,5 +695,253 @@ impl Opening<'_> {
             label,
             peers,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn strict_partial_receive_and_cancelled_send_release_workers_and_reuse_the_last_seat() {
+        use crate::{
+            client::tests::relay::{Behaviour, TestRelay},
+            hub::{HubLimits, HubStatus},
+            tests::{Issuer, hub::TestHub, random_key, soon},
+        };
+        use iroha_data_model::soranet::kaigi_route::{
+            KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1, KaigiRoutePathV1,
+        };
+        use std::sync::Arc;
+        use tokio::task::yield_now;
+
+        let limits = HubLimits {
+            max_sessions: 2,
+            ..HubLimits::default()
+        };
+        let hub = Arc::new(TestHub::start(limits).await);
+        let issuer = Issuer::new(&hub.identity, 2);
+        let relay = TestRelay::identity().serve(Behaviour::Strict(Arc::clone(&hub)));
+        let target = relay.target().with_strict_constant_rate().unwrap();
+        let mut listener = hub.join(&issuer, |_| {}).await;
+        let baseline = HubStatus {
+            channels: 1,
+            sessions: 1,
+            queued_bytes: 0,
+        };
+        for (marker, abandon) in [(1, true), (2, true), (3, false)] {
+            let holder = random_key();
+            let route = KaigiRoute::connect(
+                &target,
+                hub.identity.public_key(),
+                issuer.grant.clone(),
+                issuer.ticket(relay.relay.relay_id(), &holder, |_| {}),
+                holder,
+                RouteLimits::default(),
+            )
+            .await
+            .expect("strict member in the remaining seat");
+            let label = route.label();
+            assert_eq!(route.binding.path, KaigiRoutePathV1::StrictExit(1));
+            assert_eq!(
+                listener.link.next_frame().await,
+                Frame::PeerJoined { label }
+            );
+            assert_eq!(hub.hub.status().sessions, 2);
+            let writer = route.writer.lock().as_ref().unwrap().abort_handle();
+            let datagrams = route.circuit.datagram_worker();
+
+            // A maximum frame cannot fit in the strict duplex pipe. On this runtime
+            // no worker refills it during a single poll of the receiver.
+            let payload = vec![marker; KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1];
+            listener
+                .payload(Class::Control, Some(label), &payload)
+                .await;
+            soon(async {
+                loop {
+                    assert!(route.recv().now_or_never().is_none());
+                    {
+                        let reader = route
+                            .reader
+                            .try_lock()
+                            .expect("receive released the reader");
+                        if let Some((Kind::Frame, body)) = &reader.body
+                            && reader.filled > 0
+                        {
+                            assert!(reader.filled < body.len());
+                            break;
+                        }
+                    }
+                    yield_now().await;
+                }
+            })
+            .await;
+
+            // Fill the one-record queue, then cancel the waiting send. Nothing
+            // else runs between enqueue, the cancelled poll and an abandoned drop.
+            route
+                .send(Class::Control, None, vec![marker])
+                .await
+                .unwrap();
+            assert_eq!(route.records.capacity(), 0);
+            assert!(
+                route
+                    .send(Class::Control, None, vec![0xff])
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(!writer.is_finished() && !datagrams.is_finished());
+            if !abandon {
+                assert_eq!(
+                    soon(route.recv()).await.unwrap(),
+                    RouteEvent::Payload {
+                        class: Class::Control,
+                        from: listener.label,
+                        payload
+                    }
+                );
+                listener.deliver(Class::Control, label, &[marker]).await;
+                soon(route.close()).await;
+            }
+            drop(route);
+            // Neither an abandoned send nor a cancelled one may precede the departure.
+            assert_eq!(listener.link.next_frame().await, Frame::PeerLeft { label });
+            soon(async {
+                while !writer.is_finished()
+                    || !datagrams.is_finished()
+                    || hub.hub.status() != baseline
+                {
+                    yield_now().await;
+                }
+            })
+            .await;
+        }
+        assert_eq!(relay.circuits(), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_the_first_close_ends_the_retained_route_and_repeated_closes_are_harmless() {
+        use crate::{
+            client::tests::relay::{Behaviour, TestRelay},
+            hub::HubLimits,
+            tests::{Issuer, hub::TestHub, random_key, soon},
+        };
+        use std::{pin::pin, sync::Arc};
+        use tokio::sync::Notify;
+
+        let hub = Arc::new(TestHub::start(HubLimits::default()).await);
+        let issuer = Issuer::new(&hub.identity, 16);
+        // Hold the bridge after the join proof. It cannot read or acknowledge a close.
+        let relay = TestRelay::identity().serve(Behaviour::BridgeLater(
+            Arc::clone(&hub),
+            Arc::new(Notify::new()),
+        ));
+        let mut listener = hub.join(&issuer, |_| {}).await;
+        for full in [false, true] {
+            let holder = random_key();
+            let route = KaigiRoute::connect(
+                &relay.target(),
+                hub.identity.public_key(),
+                issuer.grant.clone(),
+                issuer.ticket(relay.relay.relay_id(), &holder, |_| {}),
+                holder,
+                RouteLimits::default(),
+            )
+            .await
+            .expect("member");
+            let label = route.label();
+            assert_eq!(
+                listener.link.next_frame().await,
+                Frame::PeerJoined { label }
+            );
+            let writer = route.writer.lock().as_ref().unwrap().abort_handle();
+            // The spawned writer cannot run between filling its queue and dropping the
+            // first close. Exercise both waiting for a slot and waiting after enqueue.
+            tokio::task::yield_now().await;
+            if full {
+                route.send(Class::Control, None, vec![1]).await.unwrap();
+            }
+            assert_eq!(route.records.capacity(), usize::from(!full));
+            {
+                let mut first = pin!(route.close());
+                assert!(first.as_mut().now_or_never().is_none());
+                assert_eq!(route.records.capacity(), 0);
+                assert!(route.close().now_or_never().is_some());
+                assert!(
+                    route.circuit.is_open(),
+                    "another close interrupted the first"
+                );
+            }
+            assert!(
+                !route.circuit.is_open(),
+                "cancelled close left the circuit open"
+            );
+            assert!(route.close().now_or_never().is_some());
+            soon(route.records.closed()).await;
+            assert_eq!(listener.link.next_frame().await, Frame::PeerLeft { label });
+            assert!(writer.is_finished());
+            assert!(matches!(
+                route.recv().await,
+                Err(RouteError::Closed(Close::Left))
+            ));
+            assert!(matches!(
+                route.send(Class::Control, None, vec![2]).await,
+                Err(RouteError::Closed(Close::Left))
+            ));
+        }
+        assert_eq!(relay.circuits(), 2);
+    }
+
+    #[tokio::test]
+    async fn strict_writer_bounds_a_slow_reader_and_closes_after_accepted_frames() {
+        let (app, relay) = tokio::io::duplex(7);
+        let exit = Exit::strict([9; 32], app);
+        let mut peer = Records::new(Box::new(relay));
+        let (tx, queue) = mpsc::channel(QUEUED_RECORDS);
+        let mut worker = std::pin::pin!(write(exit.writer, queue));
+        let frame = |byte| {
+            Frame::Send {
+                class: Class::Media,
+                to: Some(2),
+                payload: vec![byte; 128],
+            }
+            .encode_wire()
+            .unwrap()
+        };
+        let first = frame(1);
+        let second = frame(2);
+        tx.try_send(record(Kind::Frame, &first).unwrap()).unwrap();
+        assert!(worker.as_mut().now_or_never().is_none());
+        assert!(peer.next().now_or_never().is_none());
+
+        // One record is in flight, one waits and a cancelled third send
+        // cannot take the next place or delay the orderly close.
+        tx.try_send(record(Kind::Frame, &second).unwrap()).unwrap();
+        assert!(worker.as_mut().now_or_never().is_none());
+        assert_eq!(tx.capacity(), 0);
+        assert!(
+            tx.send(record(Kind::Frame, &frame(3)).unwrap())
+                .now_or_never()
+                .is_none()
+        );
+
+        let close = [Close::Left as u8];
+        let drain = async {
+            assert_eq!(peer.next().await.unwrap(), (Kind::Frame, first));
+            assert_eq!(peer.next().await.unwrap(), (Kind::Frame, second));
+            assert_eq!(peer.next().await.unwrap(), (Kind::Close, close.to_vec()));
+            assert!(matches!(
+                peer.next().await,
+                Err(RouteError::Closed(Close::Unavailable))
+            ));
+            assert!(peer.body.is_none());
+            assert_eq!(peer.filled, 0, "no partial record follows the close");
+        };
+        let send_close = tx.send(record(Kind::Close, &close).unwrap());
+        let ((), (), sent) =
+            crate::tests::soon(async { tokio::join!(worker, drain, send_close) }).await;
+        sent.unwrap();
+        assert!(tx.is_closed());
     }
 }

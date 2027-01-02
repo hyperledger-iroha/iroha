@@ -6249,7 +6249,7 @@ where
 }
 /// GET /v1/bridge/finality/attestation/{height|latest} — Challenge-bound
 /// node-signed finality proof for the exact durable state tip plus its
-/// committed genesis. `height = None` selects `latest`: the durable tip of the
+/// committed genesis. The latest selector uses the durable tip of the
 /// same immutable view that produces the proof (at least 1, so an empty ledger
 /// still reports a valid selector), so it never names a height it did not sign.
 /// Exact requested/applied/status height races return a selector-bound HTTP 503;
@@ -6262,7 +6262,7 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
         Option<iroha_core::sumeragi::node::NodeHandle>,
         iroha_crypto::Hash,
     ),
-    height: Option<u64>,
+    selector: crate::bridge_attestation::Selector,
     challenge: [u8; 32],
     signer: KeyPair,
     format: crate::utils::ResponseFormat,
@@ -6278,34 +6278,36 @@ pub(crate) async fn handle_v1_bridge_finality_attestation(
             // A queued proof can outlive its original tip or its consensus driver.
             // Acquire the immutable view before sampling status: publication can
             // also delay view acquisition after the worker starts.
-            let view = state.view();
-            let restart_required = driver.as_ref().is_some_and(NodeHandle::restart_required);
-            let status = driver.as_ref().and_then(NodeHandle::status_dto);
-            if let Some(reason) =
-                crate::bridge_attestation::startup_failure(restart_required, status.as_ref())
-            {
-                let failure_height = height.unwrap_or_else(|| {
-                    status
-                        .as_ref()
-                        .map_or(1, |status| status.committed_height.max(1))
-                });
-                return Ok(Observation::StartupFailure(
-                    crate::bridge_attestation::failure_response(
-                        reason,
-                        challenge,
-                        failure_height,
-                        None,
-                        format,
-                    ),
-                ));
-            }
-            let status = status.expect("startup classification requires an initialized status");
+            let (view, status, height) = match crate::bridge_attestation::capture_tip(
+                selector,
+                || {
+                    let view = state.view();
+                    let published = u64::try_from(view.height()).unwrap_or(u64::MAX);
+                    let restart_required =
+                        driver.as_ref().is_some_and(NodeHandle::restart_required);
+                    let status = driver.as_ref().and_then(NodeHandle::status_dto);
+                    (view, published, restart_required, status)
+                },
+                std::time::Instant::now,
+                std::thread::sleep,
+            ) {
+                Ok(tip) => tip,
+                Err((reason, failure_height)) => {
+                    return Ok(Observation::StartupFailure(
+                        crate::bridge_attestation::failure_response(
+                            reason,
+                            challenge,
+                            failure_height,
+                            None,
+                            format,
+                        ),
+                    ));
+                }
+            };
             let identity = driver
                 .as_ref()
                 .expect("initialized current driver")
                 .identity();
-            let height =
-                height.unwrap_or_else(|| u64::try_from(view.height()).unwrap_or(u64::MAX).max(1));
             let status_height = status.committed_height;
             let network_id = *view.network_id();
             let node_id = identity.node_id.clone();

@@ -8,7 +8,7 @@ use sorafs_manifest::deal::XorQuantity;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -355,6 +355,45 @@ fn held_journal_rejects_changed_request_and_fees_then_dispatches_original_once()
     assert_eq!(std::fs::read(path.join("operation.json")).unwrap(), before);
     assert_eq!(transport.submissions.load(Ordering::SeqCst), 1);
     assert_eq!(transport.quotes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn bootstrap_polling_preserves_one_ambiguous_reserve_dispatch_and_its_signed_journal() {
+    let (service, transport) = service();
+    let request = request(&service.config, current_unix_ms().unwrap());
+    let service = service
+        .with_bootstrap_cancellation(Arc::new(AtomicBool::new(false)))
+        .unwrap()
+        .with_deadline(request.options.deadline)
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("bootstrap-policy");
+    service
+        .prepare_initial_reserve_policy(&request, &path)
+        .unwrap();
+    let signed = std::fs::read(path.join("operation.json")).unwrap();
+    *transport.journal.lock().unwrap() = Some(path.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            service
+                .submit_initial_reserve_policy(&path, &request)
+                .unwrap()
+                .status,
+            OperationStatus::Pending
+        );
+    }
+    assert_eq!(
+        service
+            .resume_initial_reserve_policy(&path, &request)
+            .unwrap()
+            .status,
+        OperationStatus::Pending
+    );
+    assert_eq!(std::fs::read(path.join("operation.json")).unwrap(), signed);
+    assert!(path.join("submission.json").is_file());
+    assert!(!path.join("applied.json").exists());
+    assert_eq!(transport.quotes.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.submissions.load(Ordering::SeqCst), 1);
 }
 
 #[test]

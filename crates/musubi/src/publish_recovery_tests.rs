@@ -2487,3 +2487,197 @@ fn acknowledged_readback_only_reports_pending_while_an_independent_quorum_is_pos
     ));
     assert_eq!(store.load(operation).unwrap().readbacks.len(), 2);
 }
+
+#[test]
+fn acknowledged_readback_pair_resumes_without_partial_receipts_or_extra_attempts() {
+    let temp = tempdir().expect("state root");
+    let store = PublicationJournalStore::open(temp.path()).expect("journal store");
+    let engine = PublicationEngine::new(&store);
+    let (request, broker) = request();
+    let operation = engine
+        .begin_detached(request.clone())
+        .expect("persist request");
+    assert_eq!(operation, request.operation_id());
+    let source = BytesSource(b"canonical-car".to_vec());
+    let mut backend = CompleteBackend {
+        broker,
+        replication_pending_once: false,
+        finality_pending_once: false,
+        substitute_readback: false,
+        substitute_all_readbacks: false,
+        readback_backend_failures: Vec::new(),
+        readback_providers: Vec::new(),
+        submissions: 0,
+    };
+    for _ in 0..7 {
+        let step = engine.advance_once(operation, &source, &mut backend);
+        assert!(matches!(step, Ok(PublicationAdvanceV1::Progressed(_))));
+    }
+    let before = store.load(operation).expect("pre-readback journal");
+    assert_eq!(before.operation_id, operation);
+    assert_eq!(before.request, request);
+    assert_eq!(before.phase, PublicationPhaseV1::Readback);
+    assert!(before.readbacks.is_empty());
+    assert!(before.release_submission_attempts.is_empty());
+    assert!(before.submission.is_none());
+    assert!(backend.readback_providers.is_empty());
+
+    let first = ProviderId::new([1; 32]);
+    let second = ProviderId::new([2; 32]);
+    let third = ProviderId::new([3; 32]);
+    let pending = PublicationBackendError::pending_native_operation();
+    let retry = PublicationBackendError::retryable("READBACK_PROVIDER_TIMEOUT");
+    // A retryable failure leaves room to try C. Once A and B both acknowledge,
+    // neither an outstanding job nor a single valid receipt warrants opening C.
+    for (failures, calls) in [
+        (
+            vec![
+                (first, pending.clone()),
+                (second, retry.clone()),
+                (third, retry),
+            ],
+            vec![first, second, third],
+        ),
+        (
+            vec![(first, pending.clone()), (second, pending.clone())],
+            vec![first, second],
+        ),
+        (vec![(second, pending.clone())], vec![first, second]),
+    ] {
+        backend.readback_backend_failures = failures;
+        let result = engine.resume(operation, &source, &mut backend);
+        assert!(matches!(result, Err(PublicationError::Backend(error)) if error == pending));
+        assert_eq!(std::mem::take(&mut backend.readback_providers), calls);
+        assert_eq!(store.load(operation).expect("pending journal"), before);
+        assert_eq!(backend.submissions, 0);
+    }
+
+    backend.readback_backend_failures.clear();
+    let PublicationAdvanceV1::Complete(result) = engine
+        .resume(operation, &source, &mut backend)
+        .expect("both readbacks succeed")
+    else {
+        panic!("both verified receipts should allow publication");
+    };
+    assert_eq!(backend.readback_providers, [first, second]);
+    assert_eq!(backend.submissions, 1);
+    assert_eq!(result.operation_id, operation);
+    assert_eq!(result.submission.operation_id, operation);
+    let completed = store.load(operation).expect("completed journal");
+    completed.validate().expect("valid completed journal");
+    assert_eq!(completed.operation_id, operation);
+    assert_eq!(completed.request, request);
+    assert_eq!(completed.result().as_ref(), Some(&result));
+    let [attempt] = completed.release_submission_attempts.as_slice() else {
+        panic!("expected a single release intent");
+    };
+    assert_eq!(attempt.intent.operation_id, operation);
+    let [a, b] = completed.readbacks.as_slice() else {
+        panic!("expected exactly two receipts");
+    };
+    assert_eq!([a.provider, b.provider], [first, second]);
+    assert_eq!(
+        engine
+            .resume(operation, &source, &mut backend)
+            .expect("completed replay"),
+        PublicationAdvanceV1::Complete(result)
+    );
+    assert_eq!(store.load(operation).expect("replayed journal"), completed);
+    assert_eq!(backend.readback_providers, [first, second]);
+    assert_eq!(backend.submissions, 1);
+}
+
+#[test]
+fn mixed_readback_refusals_preserve_an_attainable_quorum_in_every_provider_order() {
+    let temp = tempdir().expect("state root");
+    let store = PublicationJournalStore::open(temp.path()).expect("journal store");
+    let engine = PublicationEngine::new(&store);
+    let (request, broker) = request();
+    let operation = engine.begin_detached(request).unwrap();
+    let source = BytesSource(b"canonical-car".to_vec());
+    let mut backend = CompleteBackend {
+        broker,
+        replication_pending_once: false,
+        finality_pending_once: false,
+        substitute_readback: false,
+        substitute_all_readbacks: false,
+        readback_backend_failures: Vec::new(),
+        readback_providers: Vec::new(),
+        submissions: 0,
+    };
+    for _ in 0..7 {
+        assert!(matches!(
+            engine.advance_once(operation, &source, &mut backend),
+            Ok(PublicationAdvanceV1::Progressed(_))
+        ));
+    }
+    let before = store.load(operation).unwrap();
+    assert_eq!(before.phase, PublicationPhaseV1::Readback);
+    assert!(before.readbacks.is_empty());
+    assert!(before.release_submission_attempts.is_empty());
+    let providers = [1, 2, 3].map(|id| ProviderId::new([id; 32]));
+    let mut scan = |outcomes: [Option<&PublicationBackendError>; 3],
+                    expected: &PublicationBackendError,
+                    corrupt_first: bool| {
+        backend.substitute_readback = corrupt_first;
+        backend.readback_backend_failures = providers
+            .into_iter()
+            .zip(outcomes)
+            .filter_map(|(provider, error)| error.cloned().map(|error| (provider, error)))
+            .collect();
+        let result = engine.resume(operation, &source, &mut backend);
+        let Err(PublicationError::Backend(error)) = result else {
+            panic!("fewer than two valid providers must preserve the backend failure");
+        };
+        assert_eq!(&error, expected, "provider outcomes {outcomes:?}");
+        assert_eq!(std::mem::take(&mut backend.readback_providers), providers);
+        assert_eq!(backend.submissions, 0);
+        assert_eq!(store.load(operation).unwrap(), before);
+    };
+    let ack = PublicationBackendError::pending_native_operation();
+    // Even a matching public code cannot turn ordinary capacity pressure into progress.
+    let busy = PublicationBackendError::retryable(ack.code());
+    let denied = PublicationBackendError::permanent("READBACK_AUTHENTICATION_FAILED");
+    let (waiting, retry, refused) = (Some(&ack), Some(&busy), Some(&denied));
+    for (outcomes, expected) in [
+        ([retry, None, refused], &busy),
+        ([retry, retry, refused], &busy),
+        ([waiting, retry, refused], &ack),
+        ([refused, refused, None], &denied),
+        ([refused, refused, retry], &denied),
+        ([refused, refused, waiting], &denied),
+    ] {
+        for order in [
+            [0_usize, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            scan(order.map(|index| outcomes[index]), expected, false);
+        }
+    }
+    // Substituted evidence cannot count toward a future quorum.
+    scan([None, retry, refused], &denied, true);
+    scan([None, waiting, refused], &denied, true);
+    let timeout = PublicationBackendError::retryable("READBACK_PROVIDER_TIMEOUT");
+    scan([Some(&timeout), refused, retry], &timeout, false);
+    scan([refused, retry, Some(&timeout)], &busy, false);
+
+    // The refused provider remains unavailable. Both other providers now verify.
+    backend.readback_backend_failures = vec![(providers[0], denied)];
+    let result = engine.resume(operation, &source, &mut backend).unwrap();
+    assert!(matches!(result, PublicationAdvanceV1::Complete(_)));
+    assert_eq!(backend.submissions, 1);
+    assert_eq!(backend.readback_providers, providers);
+    let journal = store.load(operation).unwrap();
+    journal.validate().unwrap();
+    let [second, third] = journal.readbacks.as_slice() else {
+        panic!("exactly two verified readbacks");
+    };
+    assert_eq!(
+        [second.provider, third.provider],
+        [providers[1], providers[2]]
+    );
+}

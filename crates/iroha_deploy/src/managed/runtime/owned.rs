@@ -576,13 +576,13 @@ impl OwnedGateway {
     /// One callback-free observation of the three providers of an exact shared launch.
     /// Only the inactive decoder path uses this round. Full aggregate material and interval
     /// validation bracket all original provider projections and direct-child observations;
-    /// no validation result survives this call or crosses a startup effect.
+    /// only the original plan inputs are returned, never a live validation verdict.
     pub(super) fn validate_shared_round(
         prepared: &PreparedLocalnet,
         live: &[Self; 3],
         budget: &activation::Budget,
         mut reads: Option<&mut CatalogLaunchReads<'_>>,
-    ) -> std::result::Result<(), super::progress::Failure> {
+    ) -> std::result::Result<[RetainedProviderServicePlan; 3], super::progress::Failure> {
         let plans = budget.call(|_| {
             live[0]
                 .original_provider_plans(prepared)?
@@ -641,7 +641,7 @@ impl OwnedGateway {
             Ok(result)
         })??;
         budget.check()?;
-        Ok(())
+        Ok(plans)
     }
 
     pub(super) fn provider(&self) -> ProviderId {

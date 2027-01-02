@@ -19,6 +19,39 @@ fn fixture() -> (tempfile::TempDir, PreparedLocalnet) {
     (temporary, prepared)
 }
 #[test]
+fn bootstrap_wallet_binding_keeps_the_issued_signal_and_refuses_substitution() {
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, prepared) = fixture();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut owner = ManagedServiceBootstrap::open(&prepared).unwrap();
+    let mut peers = UnavailablePeers::start(&prepared);
+    let authorization = owner
+        .authorize_generated_startup(deadline, Arc::clone(&cancelled))
+        .unwrap()
+        .unwrap();
+    let child = authorization.child(Purpose::ReservePolicy).unwrap();
+    let account =
+        || iroha_wallet::operations::AccountService::new(owner.authority.config.clone()).unwrap();
+    let bound = child
+        .bind_account(account())
+        .unwrap()
+        .with_deadline(deadline)
+        .unwrap()
+        .with_cancellation(Arc::clone(&cancelled))
+        .unwrap();
+    let foreign = Arc::new(AtomicBool::new(false));
+    assert!(bound.with_cancellation(Arc::clone(&foreign)).is_err());
+    assert!(
+        child
+            .bind_account(account().with_cancellation(foreign).unwrap())
+            .is_err()
+    );
+    assert!(peers.requests.lock().unwrap().is_empty());
+    peers.finish();
+}
+
+#[test]
 fn epochs_are_actual_finite_new_starts_with_one_exact_unsigned_replacement_claim() {
     let _resources = crate::managed::native_test_guard();
     let (_temporary, prepared) = fixture();

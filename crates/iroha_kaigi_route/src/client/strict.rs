@@ -225,6 +225,94 @@ async fn deliver(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancelling_partial_delivery_releases_the_entire_strict_window() {
+        use futures::FutureExt as _;
+        use iroha_crypto::{
+            SessionKey,
+            soranet::{constant_rate::TickKind, record::RecordEndpoint},
+        };
+        use iroha_data_model::soranet::kaigi_route::{
+            KaigiHubFrameV1 as Frame, KaigiRouteRecordKindV1 as Kind,
+        };
+
+        let pair = |endpoint| {
+            let layer = RecordLayer::new(SessionKey::new(vec![17; 32]), endpoint).unwrap();
+            codec(&layer).unwrap()
+        };
+        let (mut tx, mut back) = pair(RecordEndpoint::Relay);
+        let (mut reply, mut rx) = pair(RecordEndpoint::Client);
+        let mut feedback = || {
+            let (cell, _) = reply.seal_tick(|_| MuxFrame::cover()).unwrap();
+            assert!(back.open(&cell.encode()).unwrap().is_empty());
+        };
+        let body = Frame::PeerJoined { label: 7 }.encode_wire().unwrap();
+        let mut wire = Kind::Frame.header(body.len()).unwrap().to_vec();
+        wire.extend_from_slice(&body);
+
+        // A whole window of fragments of a single padded record. The first
+        // cannot fit through the pipe until the consumer reads again.
+        let window = CONSTANT_RATE_DELIVERY_WINDOW;
+        let (incoming, queue) = mpsc::channel(window + CONSTANT_RATE_RESET_ALLOWANCE);
+        let fragment = |i: usize, open| {
+            let flags = MuxFlags::new(if open { MuxFlags::OPEN } else { 0 }).unwrap();
+            let bytes = &wire[i * wire.len() / window..(i + 1) * wire.len() / window];
+            MuxFrame::new(
+                MuxChannel::Exit,
+                CellClass::Bulk,
+                LANE,
+                flags,
+                bytes.to_vec(),
+            )
+            .unwrap()
+        };
+        for i in 0..window {
+            let (cell, kind) = tx.seal_tick(|_| fragment(i, i == 0)).unwrap();
+            assert_eq!(kind, TickKind::Data);
+            let mut ready = rx.open(&cell.encode()).unwrap();
+            assert_eq!(ready.len(), 1);
+            incoming.try_send(ready.pop().unwrap()).unwrap();
+            feedback();
+        }
+        assert_eq!(incoming.capacity(), CONSTANT_RATE_RESET_ALLOWANCE);
+        let (mut app, bridge) = tokio::io::duplex(1);
+        let (_, sink) = tokio::io::split(bridge);
+        {
+            let mut worker = std::pin::pin!(deliver(queue, sink));
+            assert!(worker.as_mut().now_or_never().is_none());
+            assert_eq!(incoming.capacity(), CONSTANT_RATE_RESET_ALLOWANCE + 1);
+            feedback();
+            let (cell, kind) = tx
+                .seal_tick(|credit| {
+                    assert_eq!(credit, SendCredit::ResetOnly);
+                    MuxFrame::cover()
+                })
+                .unwrap();
+            assert_eq!(kind, TickKind::Cover);
+            assert!(rx.open(&cell.encode()).unwrap().is_empty());
+            // Drop the pending write and the queued deliveries together.
+        }
+        assert!(incoming.is_closed());
+        let mut partial = Vec::new();
+        crate::tests::soon(app.read_to_end(&mut partial))
+            .await
+            .unwrap();
+        assert_eq!(partial, &wire[..1]);
+
+        // Probe the sender's entire credit after just one feedback cell. No
+        // further receipts can hide a leaked slot in either the pipe or queue.
+        feedback();
+        for i in 0..window {
+            let (_, kind) = tx
+                .seal_tick(|credit| {
+                    assert_eq!(credit, SendCredit::Any);
+                    fragment(i, false)
+                })
+                .unwrap();
+            assert_eq!(kind, TickKind::Data);
+        }
+    }
+
     #[test]
     fn late_slots_expire_instead_of_bursting() {
         let start = Instant::now();

@@ -28,11 +28,9 @@ pub(super) fn observe(
     if expected != binding_digest {
         return Err(Error::Refused);
     }
-    let current = observer
-        .source
-        .capture(operation_id)
-        .map_err(|_| Error::Unavailable)?;
-    let row = current.operation.ok_or(Error::Refused)?.operation;
+    let mut captured =
+        CapturedPhaseV1::capture(&observer.source, operation_id).map_err(|_| Error::Unavailable)?;
+    let row = captured.take_row().ok_or(Error::Refused)?;
     let reviewed = row.operation.reviewed;
     if reviewed.request.signing_payload_digest != signing_payload_digest
         || reviewed.request.signing_payload_size != signing_payload_size
@@ -44,9 +42,8 @@ pub(super) fn observe(
         ObservationPhase::BeforeRelease => Phase::BeforeRelease(row),
         _ => return Err(Error::Refused),
     };
-    let prepared = observer
-        .source
-        .prepare_check(&reviewed, phase)
+    let prepared = captured
+        .into_observer_check(&reviewed, phase)
         .map_err(|_| Error::Unavailable)?;
     // Capture this exact prepared owner's absolute lifetime before it is consumed.
     let deadline = prepared.deadline();

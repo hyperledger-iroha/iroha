@@ -22,6 +22,11 @@ impl<'source> CapturedPhaseV1<'source> {
         })
     }
 
+    /// Consume the row once. The observer still has to match its authenticated subject.
+    pub(super) fn take_row(&mut self) -> Option<StreamTokenNativeOperationV1> {
+        self.current.operation.take().map(|record| record.operation)
+    }
+
     /// Take this capture's exact operation once, preserving the original local claim checks.
     pub(super) fn take_operation(
         &mut self,
@@ -29,11 +34,8 @@ impl<'source> CapturedPhaseV1<'source> {
         reservation: Option<SignerOperationReservationV1>,
     ) -> Result<StreamTokenNativeOperationV1, SignerOperationErrorV1> {
         let row = self
-            .current
-            .operation
-            .take()
-            .ok_or(SignerOperationErrorV1::StateUnavailable)?
-            .operation;
+            .take_row()
+            .ok_or(SignerOperationErrorV1::StateUnavailable)?;
         if row.operation.reviewed.intent != *request.intent()
             || row.operation.reviewed.intent.digest().ok() != Some(request.intent_digest())
             || row.operation.reviewed.request.original_custody
@@ -66,6 +68,35 @@ impl<'source> CapturedPhaseV1<'source> {
                 action,
             },
         })
+    }
+
+    /// Select and prepare a single completed observer Check at one certified floor.
+    /// A journal comparison detects changes only. It cannot authorize a signature or
+    /// replace the independent, post-execution proof of the entire lineage.
+    pub(super) fn into_observer_check(
+        self,
+        reviewed: &StreamTokenReviewedV1,
+        phase: Phase,
+    ) -> Result<PreparedStreamTokenCheckV1, SignerOperationErrorV1> {
+        let floor = self.current.floor;
+        // Keep both full physical captures for a scoped caller. On contention, or if
+        // publication advanced during subject validation, prepare from a fresh capture.
+        let unchanged = !norito::core::decode_limits_active()
+            && self
+                .source
+                .state
+                .try_published_block_hashes()
+                .is_ok_and(|hashes| {
+                    u64::try_from(hashes.len()).ok() == Some(floor.height)
+                        && hashes
+                            .last()
+                            .is_some_and(|hash| *hash.as_ref() == floor.block_hash)
+                });
+        if unchanged {
+            self.into_check(reviewed, phase)
+        } else {
+            self.source.prepare_check(reviewed, phase)
+        }
     }
 
     /// Consume the same capture into one fresh round; nothing survives for a later phase.

@@ -272,7 +272,13 @@ independently before verifying the proof.
 about the node's durable tip. The request carries a fresh nonzero challenge in
 exactly one `X-Iroha-Finality-Challenge` header (64 lowercase hexadecimal
 characters). The requested height must be the node's durable tip; `latest`
-selects the tip of the State view that builds the statement.
+selects the tip of the State view that builds the statement. On `latest`, when State has
+published the committed block and the driver reports the preceding nonzero
+applied height, the admitted worker can wait for that one acknowledgement.
+It drops the view before each pause and schedules at most 255 ms of waits
+within the original query and route deadlines. It must acquire a fresh view
+and check the driver again before attempting the proof. Fixed heights and
+the failure contract are unchanged.
 
 `SumeragiFinalityAttestation` is `{ body, signature }`. The body carries the
 challenge, the genesis-derived network id, the node's BLS `PeerId` and its

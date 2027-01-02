@@ -7,6 +7,8 @@ use iroha_fs::{PrivateDirectory, PublishMode};
 use norito::core::DecodeBudgetContext;
 use std::cell::RefCell;
 
+mod discovery_tests;
+
 #[derive(Default, Debug)]
 struct Trace {
     revisions: usize,
@@ -401,6 +403,7 @@ fn gateway_round_validates_one_exact_launch_with_all_original_provider_checks() 
         observed.revisions, 2,
         "full aggregate entry and full aggregate exit"
     );
+    assert_eq!(observed.scoped_revisions, 2);
     assert_eq!(observed.providers, [0, 1, 2]);
     assert_eq!(observed.exit_material, Some(true));
     assert_eq!(
@@ -472,6 +475,35 @@ fn gateway_round_refuses_mixed_launch_order_foreign_generation_and_stopped_child
     assert!(fixture.processes.children.is_empty());
     assert!(grouped(&mut fixture, &budget()).is_err());
     assert!(!fixture.gateways[0].launch.active.load(Ordering::Acquire));
+}
+
+#[test]
+fn activation_imports_cannot_hide_a_changed_revision_between_entry_and_exit() {
+    let _resources = crate::managed::native_test_guard();
+    let mut fixture = fixture();
+    let path = fixture.gateways[0]
+        .launch
+        .revision
+        .peer(3)
+        .unwrap()
+        .path()
+        .to_owned();
+    let original = std::fs::read(&path).unwrap();
+    let changed = path.clone();
+    on(At::Entry, move || {
+        std::fs::write(changed, b"changed activation revision").unwrap();
+    });
+    let (result, checks) = trace(|| grouped(&mut fixture, &budget()));
+    assert!(result.is_err());
+    assert_eq!((checks.revisions, checks.scoped_revisions), (2, 2));
+    assert_eq!(checks.exit_material, Some(false));
+    assert_eq!(checks.running.len(), 9);
+    std::fs::write(path, original).unwrap();
+    let (result, checks) = trace(|| grouped(&mut fixture, &budget()));
+    result.unwrap();
+    assert_eq!((checks.revisions, checks.scoped_revisions), (2, 2));
+    assert_eq!(checks.exit_material, Some(true));
+    fixture.processes.stop().unwrap();
 }
 
 #[test]
@@ -552,6 +584,7 @@ fn gateway_round_keeps_original_active_decode_admission_and_error_recipe() {
         assert_eq!(actual, expected);
         assert_eq!(actual_trace.revisions, expected_trace.revisions);
         assert_eq!(actual_trace.running, expected_trace.running);
+        assert_eq!(actual_trace.scoped_revisions, 0);
         assert_eq!(
             actual_trace.exit_material, None,
             "active path never enters grouped admission"

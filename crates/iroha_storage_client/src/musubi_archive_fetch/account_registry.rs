@@ -612,6 +612,13 @@ mod tests {
             ordinary.build_client().unwrap().managed_build_deadline,
             None
         );
+        assert_eq!(
+            ordinary
+                .build_client()
+                .unwrap()
+                .generated_readback_timeout(),
+            Some(timeout)
+        );
         let deadline = Instant::now() + Duration::from_secs(60);
         let managed = PreparedMusubiArchiveFetchConfigV1::from_generated_local_build_registry(
             cfg.clone(),
@@ -626,6 +633,10 @@ mod tests {
             Some(deadline)
         );
         assert_eq!(managed.request_timeout, timeout);
+        assert_eq!(
+            managed.build_client().unwrap().generated_readback_timeout(),
+            None
+        );
         assert!(
             PreparedMusubiArchiveFetchConfigV1::from_generated_local_build_registry(
                 cfg.clone(),
@@ -1032,6 +1043,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prepared.network_id(), config().network_id);
+        assert!(
+            prepared
+                .build_client()
+                .unwrap()
+                .generated_readback_timeout()
+                .is_none()
+        );
         assert!(prepared.generated_local_registry_identity().is_none());
         let mut client = prepared.build_client().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);

@@ -270,3 +270,72 @@ fn observation_signature_binds_exact_encoded_body_and_observer_key() {
             .is_err()
     );
 }
+
+#[test]
+fn current_observer_proves_an_earlier_floor_in_ordinary_and_metered_reads() {
+    use iroha_core::query::stream_token_custody::read_stream_token_custody_control_at_v1;
+
+    let (_directory, fixture, queue, observer, completed) = completed_case();
+    let tip = completed.minimum_anchor;
+    let binding = &observer.source.binding;
+    let floor =
+        read_stream_token_custody_control_at_v1(&fixture.state.view(), binding, tip.height - 1)
+            .unwrap()
+            .unwrap()
+            .anchor;
+    for phase in [
+        SignerStreamTokenObservationPhaseV1::BeforeAdmission,
+        SignerStreamTokenObservationPhaseV1::BeforeProvider,
+    ] {
+        for metered in [false, true] {
+            let challenge = match (phase, metered) {
+                (SignerStreamTokenObservationPhaseV1::BeforeAdmission, false) => [61; 32],
+                (SignerStreamTokenObservationPhaseV1::BeforeAdmission, true) => [62; 32],
+                (_, false) => [63; 32],
+                (_, true) => [64; 32],
+            };
+            let expected = SignerStreamTokenObservationExpectedV1::current(
+                binding,
+                phase,
+                challenge,
+                floor,
+                now_ms(),
+            )
+            .unwrap();
+            let request = expected.request();
+            let read = || {
+                assert_eq!(norito::core::decode_limits_active(), metered);
+                let reply = observer.observe(request).unwrap();
+                let mut forged = request.clone();
+                forged.minimum_anchor.block_hash[0] ^= 1;
+                assert!(matches!(
+                    observer.observe(&forged),
+                    Err(StreamTokenSignerCallErrorV1::Refused)
+                ));
+                reply
+            };
+            let reply = if metered {
+                let ceiling = 64 * 1024 * 1024;
+                norito::core::with_decode_limits_scope(
+                    norito::DecodeLimits::new(ceiling, ceiling, ceiling, ceiling, 64),
+                    read,
+                )
+            } else {
+                read()
+            };
+            let (_, bytes) = reply.current_evidence().unwrap();
+            let observation = SignerStreamTokenStateObservationV1::decode_canonical(bytes).unwrap();
+            assert_eq!(observation.body.current_anchor, tip);
+            assert_eq!(observation.body.request_digest, request.digest().unwrap());
+            assert_eq!(observation.body.phase, phase);
+            Signature::try_from_bytes(&observation.signature)
+                .unwrap()
+                .verify(
+                    &observer.trust.public_key,
+                    &observation.body.signing_payload().unwrap(),
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(queue.queued_len(), 0);
+}
