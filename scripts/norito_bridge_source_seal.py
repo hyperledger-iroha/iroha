@@ -463,6 +463,12 @@ _REVIEWED_PUBLIC_FIXTURE_INPUTS = frozenset({
     "crates/iroha_plonk/src/pcs/ipa/parameters/vesta-k12.params",
     "crates/iroha_plonk/src/pcs/ipa/parameters/vesta-k14.params",
     "crates/iroha_plonk/src/pcs/ipa/parameters/vesta-k16.params",
+    # Native instruction identifiers embedded by iroha_core/src/runtime/catalog/build_memo/compiled.rs.
+    "crates/iroha_core/src/runtime/catalog/build_memo/native_ids.nrt.zst",
+    # Public safety records written before exclusion witnesses, with test keys only.
+    # Their README states the origin and each digest.
+    "crates/iroha_sumeragi/src/safety/before_exclusion/fixtures/bls-idle.record",
+    "crates/iroha_sumeragi/src/safety/before_exclusion/fixtures/fake-full.record",
     # Public safety records of the predecessor release, written with test keys. The
     # current code cannot write them; their README states the origin and each digest.
     "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-fresh-next.record",
