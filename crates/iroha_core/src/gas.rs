@@ -3179,7 +3179,6 @@ mod tests {
         // Registration pays its fee with one transfer.
         assert_eq!(gas(I::register_token().into()), BASE_SCCP + BASE_TRANSFER);
         assert_eq!(gas(I::initialize().into()), BASE_SCCP);
-        assert_eq!(gas(I::register_token().into()), BASE_SCCP + BASE_TRANSFER);
         let mut forgery = dm_isi::sccp::SubmitSccpForgeryEvidenceV1 {
             qc: [0; 116],
             header: [0; 221],

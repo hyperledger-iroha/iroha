@@ -47874,7 +47874,7 @@
      "id": "Iroha.Isi.Registry.Metadata.Poll.registration_window",
      "kind": "property",
      "status": "proved",
-     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State}\n  {r : Iroha.Isi.Registry.Metadata.Poll.Request},\n  w.fam.polls.enabled = true →\n    (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n        Except.ok ((), w') →\n      Iroha.Isi.Registry.Metadata.Poll.requested w.fam.polls v = some r →\n        w.fam.polls.threshold = some false ∨\n          w.fam.polls.threshold = some true ∧\n            w.fam.polls.now < r.opens ∧\n              r.opens < r.closes ∧\n                r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * 86400000 ∧ r.closes.toNat - r.opens.toNat ≤ 90 * 86400000",
+     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Poll.State}\n  {r : Iroha.Isi.Registry.Metadata.Poll.Request},\n  w.fam.polls.enabled = true →\n    (Iroha.Isi.Registry.Metadata.Poll.exec a d Iroha.Isi.Registry.Metadata.Poll.enrollKey v).run w =\n        Except.ok ((), w') →\n      Iroha.Isi.Registry.Metadata.Poll.requested w.fam.polls v = some r →\n        w.fam.polls.threshold = some false ∨\n          w.fam.polls.threshold = some true ∧\n            w.fam.polls.now < r.opens ∧\n              r.opens < r.closes ∧\n                r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * Iroha.Isi.Registry.Metadata.Poll.dayMs ∧\n                  r.closes.toNat - r.opens.toNat ≤ 90 * Iroha.Isi.Registry.Metadata.Poll.dayMs",
      "location": null,
      "axioms": [
       "Classical.choice",

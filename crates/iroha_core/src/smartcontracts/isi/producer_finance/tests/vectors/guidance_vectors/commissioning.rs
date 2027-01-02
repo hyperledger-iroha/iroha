@@ -44,6 +44,15 @@ fn draw_with(
 }
 
 #[test]
+fn g03_commissioning_uses_the_title_of_the_certified_application() {
+    let (ledger, mut order) = draw(true, false);
+    let book = &ledger.replay.book;
+    assert_eq!(book.requires_commissioning(&order), Ok(true));
+    order.title[0] ^= 1;
+    assert_eq!(book.requires_commissioning(&order), Err(R::Evidence));
+}
+
+#[test]
 fn g03_commissioning_survives_restore_and_suspension_without_moving_cash() {
     let (mut l, c) = draw(true, false);
     let id = c.order;

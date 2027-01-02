@@ -681,25 +681,32 @@ mod tests {
     }
 
     #[test]
-    fn commissioning_checks_the_title_window_and_the_claim_named_by_the_import() {
+    fn commissioning_checks_title_coverage_and_the_exact_claim() {
         let (_, mut order, _, view) = plant_with_import();
-        let status = view.status.unwrap();
+        let status = view.status.as_ref().unwrap();
         let review_at = order.review_at().unwrap();
-        let valid = |order: &CommitmentV1| {
-            schedule_supports_position(order, &status, view.height, review_at)
+        let fits = |order: &CommitmentV1| {
+            schedule_supports_position(order, status, view.height, review_at)
         };
-        assert!(valid(&order));
-        order.schedule[1].deadline = order.title_until;
-        assert!(valid(&order));
-        order.schedule[1].deadline += 1;
-        assert!(!valid(&order));
-        order.schedule[1].deadline = order.title_until;
+        order.title_until = order
+            .schedule
+            .iter()
+            .map(|draw| draw.deadline)
+            .max()
+            .unwrap();
+        assert!(fits(&order));
+        order.title_until -= 1;
+        assert!(!fits(&order));
+        order.title_until += 1;
         order.schedule[1].earliest = order.quote_until;
-        assert!(!valid(&order));
+        assert!(!fits(&order));
         order.schedule[1].earliest += 1;
-        assert!(valid(&order));
-        order.schedule[0].settlement.as_mut().unwrap().claim = order.schedule[1].id;
-        assert!(!valid(&order));
+        assert!(fits(&order));
+        let other = order.schedule[1].id;
+        let terms = order.schedule[0].settlement.as_mut().unwrap();
+        terms.claim = other;
+        assert!(terms.validate().is_ok());
+        assert!(!fits(&order));
     }
 
     #[test]

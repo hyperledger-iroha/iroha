@@ -11,6 +11,11 @@ closure with the shared derive syntax crate, and the current 211-package
 closure. The last change includes the resolved JSON and URL dependencies
 and a Windows dependency edge bringing in the 0.52 target family. Package
 membership alone cannot establish which providers reached a binary.
+Excluding the standalone XMSS experiment leaves the 211-package closure
+unchanged. SCCP token registration adds an instruction ID and gas check
+outside the ballot path. The platform guard on the secret file helper leaves
+the worker's field layout and registration encoding unchanged.
+
 The workspace now uses a local Apple Blocks dependency for Metal.
 That patch and the lockfile edits to the CLI, Core and adoption importer leave the
 211-package proof dependency closure unchanged.

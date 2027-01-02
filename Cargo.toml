@@ -2,9 +2,7 @@
 edition = "2024"
 rust-version = "1.99.1"
 version = "2.0.0-rc.2.0"
-authors = [
-  "Hyperledger Iroha contributors <https://github.com/hyperledger-iroha/iroha/graphs/contributors>",
-]
+authors = ["Hyperledger Iroha contributors <https://github.com/hyperledger-iroha/iroha/graphs/contributors>"]
 
 description = "Deterministic Byzantine-fault-tolerant ledger for Hyperledger Iroha 3"
 repository = "https://github.com/hyperledger-iroha/iroha"
@@ -17,11 +15,11 @@ categories = ["cryptography::cryptocurrencies"]
 
 [workspace.metadata]
 docker_bins = [
-  "iroha",
-  "iroha3d",
-  "sorafs_governance_dag",
-  "kagami",
-  "attachment_sanitizer",
+    "iroha",
+    "iroha3d",
+    "sorafs_governance_dag",
+    "kagami",
+    "attachment_sanitizer",
 ]
 
 [workspace.dependencies]
@@ -117,15 +115,10 @@ kotodama_toolchain = { path = "crates/kotodama_toolchain" }
 sorafs_car = { path = "crates/sorafs_car" }
 sorafs_chunker = { path = "crates/sorafs_chunker" }
 sorafs_manifest = { path = "crates/sorafs_manifest", features = ["pqc"] }
-sorafs_orchestrator = { path = "crates/sorafs_orchestrator", default-features = false, features = [
-  "cli-orchestrator",
-] }
+sorafs_orchestrator = { path = "crates/sorafs_orchestrator", default-features = false, features = ["cli-orchestrator"] }
 soranet_pq = { path = "crates/soranet_pq" }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["zeroize"] }
-ml-kem = { version = "0.3.3", default-features = false, features = [
-  "zeroize",
-  "hazmat",
-] }
+ml-kem = { version = "0.3.3", default-features = false, features = ["zeroize", "hazmat"] }
 soranet_incentives = { path = "crates/soranet_incentives" }
 
 # Registry constraints follow maintained upstream APIs; Cargo.lock records the
@@ -141,18 +134,10 @@ futures = { version = "0.3.31", default-features = false }
 tokio = "1.54.1"
 tokio-tungstenite = "0.30.0"
 tokio-util = "0.7.17"
-tokio-rustls = { version = "0.26.4", default-features = false, features = [
-  "aws-lc-rs",
-] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws-lc-rs"] }
 # Prefer hybrid X25519 + ML-KEM-768 for TLS 1.3 key exchange.
-rustls = { version = "0.23.46", default-features = false, features = [
-  "std",
-  "prefer-post-quantum",
-] }
-quinn = { version = "0.11.12", default-features = false, features = [
-  "rustls-aws-lc-rs",
-  "runtime-tokio",
-] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "prefer-post-quantum"] }
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
 tungstenite = "0.30.0"
 parking_lot = { version = "0.13.0" }
 blake3 = "1.8.2"
@@ -188,13 +173,7 @@ async-trait = "0.1.89"
 getset = "0.1.6"
 hex-literal = "1.1.0"
 
-rand = { version = "0.10.3", default-features = false, features = [
-  "alloc",
-  "sys_rng",
-  "std",
-  "std_rng",
-  "thread_rng",
-] }
+rand = { version = "0.10.3", default-features = false, features = ["alloc", "sys_rng", "std", "std_rng", "thread_rng"] }
 rand_core = { version = "0.10.1" }
 # Operating-system entropy for the seeds of `iroha_fhe::bgv`.
 getrandom = "0.4.3"
@@ -211,21 +190,10 @@ dashmap = { version = "6.1.0" }
 rustc-hash = "2.1.1"
 
 toml = "1.1.8"
-toml_edit = { version = "0.25.11", default-features = false, features = [
-  "parse",
-] }
-zstd = { version = "0.14.3", default-features = false, features = [
-  "arrays",
-  "legacy",
-] }
-zeroize = { version = "1.8.2", default-features = false, features = [
-  "alloc",
-  "std",
-] }
-time = { version = "0.3.44", default-features = false, features = [
-  "formatting",
-  "parsing",
-] }
+toml_edit = { version = "0.25.11", default-features = false, features = ["parse"] }
+zstd = { version = "0.14.3", default-features = false, features = ["arrays", "legacy"] }
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
+time = { version = "0.3.44", default-features = false, features = ["formatting", "parsing"] }
 
 tiny-keccak = { version = "2.0.2", features = ["sha3"] }
 scrypt = { version = "0.12.0", default-features = false, features = ["alloc"] }
@@ -290,34 +258,34 @@ rust.unknown_lints = "warn"
 rust.single_use_lifetimes = "warn"
 rust.unsafe_op_in_unsafe_fn = "deny"
 rust.unexpected_cfgs = { level = "warn", check-cfg = [
-  'cfg(verus_only)',
-  # Tracked upstream issue: https://github.com/hyperledger-iroha/iroha/issues/3102
-  'cfg(feature, values("adaptive-telemetry"))',
-  'cfg(feature, values("adaptive-telemetry-log"))',
-  'cfg(feature, values("bench-internal"))',
-  'cfg(feature, values("bfv-accel"))',
-  'cfg(feature, values("columnar"))',
-  'cfg(feature, values("compression"))',
-  'cfg(feature, values("crc-key-hash"))',
-  'cfg(feature, values("cuda-stage1"))',
-  'cfg(feature, values("gpu-compression"))',
-  'cfg(feature, values("iroha-core-tests"))',
-  'cfg(feature, values("json"))',
-  'cfg(feature, values("json-std-io"))',
-  'cfg(feature, values("local-quic-proxy"))',
-  'cfg(feature, values("metal-stage1"))',
-  'cfg(feature, values("parallel-stage1"))',
-  'cfg(feature, values("parallel-stage1-rayon"))',
-  'cfg(feature, values("schema-structural"))',
-  'cfg(feature, values("sm"))',
-  'cfg(target_feature, values("neon", "pmull"))',
-  'cfg(feature, values("simd-accel"))',
-  'cfg(feature, values("simdutf8-validate"))',
-  'cfg(feature, values("stage1-validate"))',
-  'cfg(feature, values("transparent_api"))',
-  'cfg(feature, values("trybuild-tests"))',
-  # It is set by `cargo-llvm-cov`
-  'cfg(coverage)',
+    'cfg(verus_only)',
+    # Tracked upstream issue: https://github.com/hyperledger-iroha/iroha/issues/3102
+    'cfg(feature, values("adaptive-telemetry"))',
+    'cfg(feature, values("adaptive-telemetry-log"))',
+    'cfg(feature, values("bench-internal"))',
+    'cfg(feature, values("bfv-accel"))',
+    'cfg(feature, values("columnar"))',
+    'cfg(feature, values("compression"))',
+    'cfg(feature, values("crc-key-hash"))',
+    'cfg(feature, values("cuda-stage1"))',
+    'cfg(feature, values("gpu-compression"))',
+    'cfg(feature, values("iroha-core-tests"))',
+    'cfg(feature, values("json"))',
+    'cfg(feature, values("json-std-io"))',
+    'cfg(feature, values("local-quic-proxy"))',
+    'cfg(feature, values("metal-stage1"))',
+    'cfg(feature, values("parallel-stage1"))',
+    'cfg(feature, values("parallel-stage1-rayon"))',
+    'cfg(feature, values("schema-structural"))',
+    'cfg(feature, values("sm"))',
+    'cfg(target_feature, values("neon", "pmull"))',
+    'cfg(feature, values("simd-accel"))',
+    'cfg(feature, values("simdutf8-validate"))',
+    'cfg(feature, values("stage1-validate"))',
+    'cfg(feature, values("transparent_api"))',
+    'cfg(feature, values("trybuild-tests"))',
+    # It is set by `cargo-llvm-cov`
+    'cfg(coverage)'
 ] }
 
 # pedantic
@@ -508,69 +476,69 @@ resolver = "2"
 # This path dependency retains its independently managed experiment workspace.
 exclude = ["experiments/kagemusha-spartan", "experiments/fastpq-xmss"]
 default-members = [
-  "crates/irohad/bins",
-  "crates/iroha_cli/bins",
-  "crates/iroha_core_privacy",
-  "crates/iroha_core_timed_ovn",
-  "crates/norito",
-  "crates/norito_derive",
-  "crates/norito_derive_syntax",
-  "crates/iroha_primitives",
-  "crates/iroha_crypto",
-  "crates/iroha_model_base",
-  "crates/iroha_data_model",
-  "crates/iroha_config_base",
-  "crates/iroha_config",
-  "crates/iroha_logger",
-  "crates/iroha_p2p",
-  "crates/iroha_panic_hook",
-  "crates/iroha_core_zk",
-  "crates/iroha_world_tables",
-  "crates/iroha_core",
-  "crates/iroha_torii_shared",
-  "crates/iroha_torii",
-  "crates/iroha",
-  "crates/iroha_payment",
-  "crates/irohad",
-  "crates/iroha_cli",
-  "crates/iroha_kagami",
-  "crates/ivm",
-  "crates/ivm_abi",
-  "crates/kotodama_lang",
-  "crates/kotodama_surface",
-  "crates/kotodama_toolchain",
+    "crates/irohad/bins",
+    "crates/iroha_cli/bins",
+    "crates/iroha_core_privacy",
+    "crates/iroha_core_timed_ovn",
+    "crates/norito",
+    "crates/norito_derive",
+    "crates/norito_derive_syntax",
+    "crates/iroha_primitives",
+    "crates/iroha_crypto",
+    "crates/iroha_model_base",
+    "crates/iroha_data_model",
+    "crates/iroha_config_base",
+    "crates/iroha_config",
+    "crates/iroha_logger",
+    "crates/iroha_p2p",
+    "crates/iroha_panic_hook",
+    "crates/iroha_core_zk",
+    "crates/iroha_world_tables",
+    "crates/iroha_core",
+    "crates/iroha_torii_shared",
+    "crates/iroha_torii",
+    "crates/iroha",
+    "crates/iroha_payment",
+    "crates/irohad",
+    "crates/iroha_cli",
+    "crates/iroha_kagami",
+    "crates/ivm",
+    "crates/ivm_abi",
+    "crates/kotodama_lang",
+    "crates/kotodama_surface",
+    "crates/kotodama_toolchain",
 ]
 members = [
-  ".oss-scanner/build-features",
-  "crates/irohad/bins",
-  "crates/iroha_cli/bins",
-  "crates/*",
-  "crates/norito/accelerators/jsonstage1_cuda",
-  "crates/norito/accelerators/jsonstage1_metal",
-  "vendor/concread",
-  "vendor/bytes",
-  "vendor/http-body-util",
-  "vendor/axum-core",
-  "vendor/find_cuda_helper",
-  "vendor/cust_raw",
-  "vendor/aes",
-  "mochi/mochi-core",
-  "mochi/mochi-integration",
-  "mochi/mochi-ui-egui",
-  "data_model/samples/*",
-  "integration_tests",
-  "python/iroha_python/iroha_python_rs",
-  "xtask",
-  "tools/soranet-handshake-harness",
-  "tools/soranet-puzzle-service",
-  "tools/sora-vpn-helper",
-  "tools/sora-vpn-backend",
-  "tools/soranet-relay",
-  "tools/norito_codegen_exporter",
-  "tools/iroha_native_source_delivery",
-  "tools/soradns-resolver",
-  "tools/telemetry-schema-diff",
-  "tools/kotlin-fixture-gen",
+    ".oss-scanner/build-features",
+    "crates/irohad/bins",
+    "crates/iroha_cli/bins",
+    "crates/*",
+    "crates/norito/accelerators/jsonstage1_cuda",
+    "crates/norito/accelerators/jsonstage1_metal",
+    "vendor/concread",
+    "vendor/bytes",
+    "vendor/http-body-util",
+    "vendor/axum-core",
+    "vendor/find_cuda_helper",
+    "vendor/cust_raw",
+    "vendor/aes",
+    "mochi/mochi-core",
+    "mochi/mochi-integration",
+    "mochi/mochi-ui-egui",
+    "data_model/samples/*",
+    "integration_tests",
+    "python/iroha_python/iroha_python_rs",
+    "xtask",
+    "tools/soranet-handshake-harness",
+    "tools/soranet-puzzle-service",
+    "tools/sora-vpn-helper",
+    "tools/sora-vpn-backend",
+    "tools/soranet-relay",
+    "tools/norito_codegen_exporter",
+    "tools/iroha_native_source_delivery",
+    "tools/soradns-resolver",
+    "tools/telemetry-schema-diff",
+    "tools/kotlin-fixture-gen"
 ]
 
 [profile.dev]

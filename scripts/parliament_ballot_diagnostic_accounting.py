@@ -60,7 +60,7 @@ NETWORK_INPUTS = {
 REFUSAL_INPUTS = {
     "crates/norito/src/core/budget_scope.rs": "e45eae078352932939a099151f0fc4f290463deecb8a7c44b0aa082a6999460a",
     "crates/iroha_parliament_ballot/src/ballot.rs": "0e207b40b1c5cb5d8bdbab599d902ecdc6c42bee9dac582735dba4b129d4bfd6",
-    "scripts/parliament_ballot_workspace_accounting.py": "ba4287f255e78c717fecaf07f1c4737d973b39b45557575179561ddf0bc27909",
+    "scripts/parliament_ballot_workspace_accounting.py": "59fc1a79c489949b66d9a384aa3584a8a75a7a48dc8d9f2179e95a863d5c19b2",
 }
 DISPLAY_PACKAGES = {
     "thiserror": "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e",

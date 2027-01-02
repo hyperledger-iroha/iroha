@@ -90,53 +90,31 @@ theorem threshold_poll_admission :
     admits false {boot with npos := false} = true := by
   decide +kernel
 
-/-- Block time is 5 ms. Check both inclusive limits and the first millisecond outside
-each, then check that the ordinary ML-DSA owner still accepts the longer window. -/
+/-- The threshold owner accepts both inclusive limits and rejects a one-millisecond excess
+on either interval. A request may close at the last timestamp. Ordinary and standard
+ML-DSA owners accept longer windows when the owner lookup succeeds. -/
 theorem threshold_poll_window_boundaries :
-    let w := strictPollWorld true
-    let admits := fun (threshold : Bool) (opens closes : UInt64) =>
+    let w := accountSetWorld true
+    let threshold := { (strictPollWorld true).fam.polls with
+      threshold := some true, epoch := some {pollEpoch with beacon := .bootstrap} }
+    let admits := fun (t : Poll.Tables) (opens closes : UInt64) =>
       let codec := {pollCodec with request := fun _ => some ⟨7, opens, closes, 3⟩}
-      let epoch := if threshold then {pollEpoch with beacon := .bootstrap} else pollEpoch
       (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
-        {w with fam := {w.fam with polls := {w.fam.polls with
-          threshold := some threshold, epoch := some epoch, codec}}}
+        {w with fam := {w.fam with polls := {t with codec}}}
     let opens : UInt64 := 5 + 30 * 86_400_000
     let closes : UInt64 := opens + 90 * 86_400_000
-    admits true opens closes = true ∧
-    admits true (opens + 1) closes = false ∧
-    admits true opens (closes + 1) = false ∧
-    admits true 5 6 = false ∧
-    admits true 6 6 = false ∧
-    admits false opens (closes + 1) = true := by
-  decide +kernel
-
-/-- The threshold owner includes both upper bounds and rejects an extra millisecond on either
-interval. A request can close at the maximum timestamp without wrapping. -/
-theorem threshold_poll_window :
-    let w := strictPollWorld true
-    let admits := fun (now opens closes : UInt64) =>
-      let codec := {pollCodec with request := fun _ => some ⟨7, opens, closes, 3⟩}
-      (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
-        {w with fam := {w.fam with polls := {w.fam.polls with
-          now, codec, threshold := some true, epoch := some {pollEpoch with beacon := .bootstrap}}}}
-    let day : UInt64 := 86_400_000
-    let last : UInt64 := 18_446_744_073_709_551_615
-    admits 0 (30 * day) (120 * day) = true ∧
-    admits 0 (30 * day + 1) (120 * day) = false ∧
-    admits 0 (30 * day) (120 * day + 1) = false ∧
-    admits 1 1 2 = false ∧ admits 1 3 3 = false ∧
-    admits last 0 1 = false ∧ admits (last - 2) (last - 1) last = true := by
-  decide +kernel
-
-/-- Even the ordinary owner must resolve the threshold lookup. Its schedule has no 30-day cap. -/
-theorem ordinary_poll_window :
-    let w := accountSetWorld true
-    let opens := w.fam.polls.now + 30 * 86_400_000 + 1
-    let admits := fun (owner : Option Bool) =>
-      let codec := {pollCodec with request := fun _ => some ⟨7, opens, opens + 1, 3⟩}
-      (Poll.exec alice alice Poll.enrollKey "ballot").succeeds
-        {w with fam := {w.fam with polls := {w.fam.polls with codec, threshold := owner}}}
-    admits (some false) = true ∧ admits none = false := by
+    let last := UInt64.ofNat (2^64 - 1)
+    admits threshold opens closes = true ∧
+    admits threshold (opens + 1) closes = false ∧
+    admits threshold opens (closes + 1) = false ∧
+    admits threshold threshold.now (threshold.now + 1) = false ∧
+    admits threshold opens opens = false ∧
+    admits {threshold with now := last} 0 1 = false ∧
+    admits {threshold with now := last - 2} (last - 1) last = true ∧
+    admits w.fam.polls (opens + 1) (opens + 2) = true ∧
+    admits {w.fam.polls with threshold := none} (opens + 1) (opens + 2) = false ∧
+    admits w.fam.polls (opens + 1) (closes + 2) = true ∧
+    admits (strictPollWorld true).fam.polls opens (closes + 1) = true := by
   decide +kernel
 
 /-- Without the poll addition the same key is ordinary metadata, for any value. -/

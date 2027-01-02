@@ -184,13 +184,15 @@ def seated (t : Tables) (d : AccountId) (r : Request) : Tables :=
 
 def requested (t : Tables) (v : String) : Option Request := (t.codec.text v).bind t.codec.request
 
+def dayMs : Nat := 86_400_000
+
 /-- The foundation lookup must succeed for every owner. The threshold owner checks the
 requested times before loading the board. Strict ordering makes both differences exact. -/
 def windowAllows (t : Tables) (r : Request) : Bool :=
   t.threshold == some false || (t.threshold == some true &&
     decide (t.now < r.opens ∧ r.opens < r.closes ∧
-      r.opens.toNat - t.now.toNat ≤ 30 * 86_400_000 ∧
-      r.closes.toNat - r.opens.toNat ≤ 90 * 86_400_000))
+      r.opens.toNat - t.now.toNat ≤ 30 * dayMs ∧
+      r.closes.toNat - r.opens.toNat ≤ 90 * dayMs))
 
 def boardGuards (t : Tables) (d : AccountId) (r : Request) : Guards :=
   let b := board t r
@@ -337,8 +339,8 @@ theorem registration_window (a d v) {w w' : World State} {r : Request}
     (named : requested w.fam.polls v = some r) :
     w.fam.polls.threshold = some false ∨ (w.fam.polls.threshold = some true ∧
       w.fam.polls.now < r.opens ∧ r.opens < r.closes ∧
-      r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * 86_400_000 ∧
-      r.closes.toNat - r.opens.toNat ≤ 90 * 86_400_000) := by
+      r.opens.toNat - w.fam.polls.now.toNat ≤ 30 * dayMs ∧
+      r.closes.toNat - r.opens.toNat ≤ 90 * dayMs) := by
   have branch : taken w enrollKey = true := by simp [taken, on]
   have g := ((ok_iff _ _ _ _ _ _).1 h).1
   rw [guards, if_pos branch] at g
@@ -682,7 +684,7 @@ isi "iroha.set_key_value" / "Account" where
   authority := [authority]
   invariant := [boards_valid, preserves_board, preserves_record, already_enrolled]
   property := [enrolls, registration_window, fresh_seat, one_seat, mark_used_once,
-    strict_schedule, closed_at_opening,
-    outside, first_enrollment, wrong_issuer_refused, issuer_token_enrolls]
+    strict_schedule, closed_at_opening, outside, first_enrollment, wrong_issuer_refused,
+    issuer_token_enrolls]
 
 end Iroha.Isi.Registry.Metadata.Poll

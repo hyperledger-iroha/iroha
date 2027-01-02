@@ -65,7 +65,9 @@ Symbols 7 and 8 are the lifecycle and native AMX implementations after projectio
 the AXT source receipt service. The service has no instruction of its own.
 Symbol 9 represents the shared Ironwood implementation identified by
 `BootstrapPrivacyIronwoodPoolV1`, the sole owner of the local Time and Ironwood marker.
-The trigger lifecycle selection publishes neither projected AXT owner. -/
+The trigger lifecycle selection publishes neither projected AXT owner.
+`compile_global_foundations` can resolve the active vault deposit query for a services
+profile. No signed recipe names that module or uses it as an owner. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
