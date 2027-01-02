@@ -967,8 +967,10 @@ the live store need capacity for retained source and producer records. On
 individual records above 15 MB.
 
 The background FASTPQ producer budgets one proof segment and two tree updates
-per balance change, up to 16 changes in a single bootstrap entry. Taira defaults
-to 8 MiB for `zk.fastpq.proof_sidecar_max_bytes`. An explicit value, including
+per balance change. The current bootstrap admits 16 changes per entry. Public
+Taira's retained genesis also requires recovery of a single 32-change entry
+for citizen funding and bonding. Its complete proof exceeds 15 MB. Taira
+defaults to 16 MiB for `zk.fastpq.proof_sidecar_max_bytes`. An explicit value, including
 one inherited from another file, takes precedence. The smaller of this limit
 and Kura's record limit bounds each output. The producer authenticates historical
 inputs against the applied block even when a later block is already on disk.
