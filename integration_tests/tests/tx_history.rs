@@ -768,7 +768,11 @@ async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<
     })
     .await?;
     let starting_height = sealed_reveal_starting_height(&client).await?;
-    let reveal_after_height = starting_height + 3;
+    // A commitment is invalid at or after its reveal height. Even if the
+    // proposer selects only one per block, all four markers, the mint and
+    // the expiry case must be able to settle before the window opens.
+    let commitments = u64::from(MARKERS) + 2;
+    let reveal_after_height = starting_height + commitments + 1;
     let reveal_deadline_height = starting_height + 30;
     let timeout = network.sync_timeout();
     let status_timeout = timeout.max(Duration::from_secs(90));
@@ -848,8 +852,16 @@ async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<
                 .wrap_err("submitting sealed commitment batch")?,
         );
     }
+    ensure!(
+        u64::try_from(commitment_hashes.len())? == commitments,
+        "sealed commitment count changed"
+    );
     for hash in commitment_hashes {
-        wait_for_entrypoint_applied(&client, hash, status_timeout).await?;
+        let height = wait_for_entrypoint_applied(&client, hash, status_timeout).await?;
+        ensure!(
+            height.is_some_and(|h| h < reveal_after_height),
+            "sealed commitment {hash} must be applied before height {reveal_after_height}, got {height:?}"
+        );
     }
     advance_to_height(&network, reveal_after_height).await?;
     // Submit inside the signed drift allowance, leaving time to gossip the
