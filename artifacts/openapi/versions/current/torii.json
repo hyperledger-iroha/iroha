@@ -74173,7 +74173,17 @@
             }
           },
           "404": {
-            "description": "The asset definition has no registered bond record that this caller may read."
+            "description": "The asset definition has no registered bond record that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -74295,7 +74305,17 @@
             }
           },
           "404": {
-            "description": "The asset definition has no registered bond record that this caller may read."
+            "description": "The asset definition has no registered bond record that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -75324,7 +75344,17 @@
             }
           },
           "404": {
-            "description": "No such asset definition that this caller may read."
+            "description": "No such asset definition that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -108673,7 +108703,17 @@
             }
           },
           "400": {
-            "description": "Invalid native selector or query."
+            "description": "Invalid native selector or query.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -108772,10 +108812,30 @@
             }
           },
           "400": {
-            "description": "Invalid native selector or query."
+            "description": "Invalid native selector or query.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "The exact native record is absent; the response body is empty."
+            "description": "The exact native record is absent; the response body is empty.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -145837,7 +145897,17 @@
             }
           },
           "404": {
-            "description": "No such subscription that this caller may read."
+            "description": "No such subscription that this caller may read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [

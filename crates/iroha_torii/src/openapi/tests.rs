@@ -3123,6 +3123,7 @@ fn static_account_operations_publish_exact_auth_and_private_responses() {
 }
 #[test]
 fn compiled_private_cache_contract_follows_the_route_catalog() {
+    let authored = canonical_document();
     let document = generate_spec();
     for route in RouteCatalog::new(CATALOGED_ROUTES)
         .project(
@@ -3142,6 +3143,12 @@ fn compiled_private_cache_contract_follows_the_route_catalog() {
             .and_then(Value::as_object)
             .unwrap_or_else(|| panic!("{method} {path} responses"));
         assert!(!responses.is_empty(), "{method} {path} responses");
+        let original = openapi_operation(&authored, &path, method);
+        assert_eq!(
+            original.get("responses").and_then(Value::as_object),
+            Some(responses),
+            "{method} {path} must declare its cache policy even on error responses",
+        );
         for (status, response) in responses {
             assert_eq!(
                 response["headers"]["Cache-Control"]["schema"]["const"].as_str(),
