@@ -539,8 +539,7 @@ function normalizeSccpActionPayload(action, value, network, context) {
       break;
     case "activate_light_client_profile":
       result.version = sccpUint32(record.version, `${context}.version`);
-      // Solana has no light-client profile from genesis, so its first one is version 1.
-      if (result.version < 2 && !isSolanaNetwork(network.network)) {
+      if (result.version < 2) {
         throw new TypeError(`${context}.version must be at least 2; version 1 is active from genesis`);
       }
       result.profile_hash = byteArray(record.profile_hash, 32, `${context}.profile_hash`, {
