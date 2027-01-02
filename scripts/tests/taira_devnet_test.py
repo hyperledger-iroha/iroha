@@ -6534,6 +6534,7 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertIn("--locked", command)
         self.assertEqual(command[command.index("--features") + 1].split(","), [
             "iroha_torii/zk-proof-tags", "irohad/telegram-alerts", "irohad/profiling-endpoint",
+            "irohad/xmss-finality", "iroha_kagami/xmss-finality",
         ])
 
         for retired in ("--no-build", "--bin-dir"):

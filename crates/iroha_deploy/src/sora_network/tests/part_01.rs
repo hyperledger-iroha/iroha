@@ -243,7 +243,12 @@ fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
         .expect("signed BLS registrations are the sole genesis validator authority");
     let mut expected = peers
         .iter()
-        .map(|peer| (PeerId::new(peer.public_key.clone()), peer.consensus_pop.clone()))
+        .map(|peer| {
+            (
+                PeerId::new(peer.public_key.clone()),
+                peer.consensus_pop.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     expected.sort_by(|left, right| left.0.cmp(&right.0));
     assert_eq!(epoch.committee.len(), 4);
@@ -622,6 +627,11 @@ fn generated_taira_mldsa_roster_authenticates_all_four_seats_before_seating() {
         Algorithm::MlDsa,
     )
     .expect("prepare ML-DSA-65 seats");
+    assert!(!output.join("start.sh").exists());
+    assert!(!output.join("stop.sh").exists());
+    let guide = fs::read_to_string(output.join("README.md")).unwrap();
+    assert!(guide.contains("Provisional Taira seats"));
+    assert!(!guide.contains("start.sh"));
     let signed = read_signed_genesis(&output.join("genesis.signed.nrt")).unwrap();
     let voters =
         iroha_core::sumeragi::schedule::genesis_validators(&iroha_genesis::GenesisBlock(signed))

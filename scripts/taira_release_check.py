@@ -1350,6 +1350,8 @@ SHIPPING_FEATURES = (
     "iroha_torii/zk-proof-tags",
     "irohad/telegram-alerts",
     "irohad/profiling-endpoint",
+    "irohad/xmss-finality",
+    "iroha_kagami/xmss-finality",
 )
 HARNESS_TARGETS = {
     'norito-exact-field': ('native retained canonical sequence custody', 'exact_field_streaming_allocations', 'test', ['-p', 'norito', '--test', 'exact_field_streaming_allocations']),

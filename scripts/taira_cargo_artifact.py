@@ -30,6 +30,8 @@ TAIRA_NODE_FEATURES = (
     "iroha_torii/zk-proof-tags",
     "irohad/telegram-alerts",
     "irohad/profiling-endpoint",
+    "irohad/xmss-finality",
+    "iroha_kagami/xmss-finality",
 )
 
 # Build, capture and retained evidence must cover the same executables. Torii

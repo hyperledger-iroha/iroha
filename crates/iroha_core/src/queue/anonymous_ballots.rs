@@ -443,6 +443,11 @@ impl Queue {
                 Err(Verification::Local(_)) => return Err(refuse(unavailable(), tx)),
                 Err(Verification::Invalid(_)) => return Err(refuse(invalid(), tx)),
             };
+            match application_poll::required_stamp(view.world()) {
+                Ok(bits) if priority.1 >= bits => {}
+                Ok(_) => return Err(refuse(invalid(), tx)),
+                Err(()) => return Err(refuse(unavailable(), tx)),
+            }
             // Avoid an HTTP oracle for accepted versus pending nullifiers. As
             // with Parliament, check the work stamp before probing either set.
             if poll.decided(&nf, now_ms) {

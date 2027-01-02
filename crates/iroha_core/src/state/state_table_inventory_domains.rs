@@ -63,7 +63,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Record,
         reason: "Application poll session and ballot scope identifiers bind a single descriptor and its sealed public roster.",
-        literals: &[r"iroha.app.poll.v1", r"uranai.taira.sealed.v1"],
+        literals: &[
+            r"iroha.app.poll.result.v1",
+            r"iroha.app.poll.v1",
+            r"uranai.taira.sealed.v1",
+        ],
     },
     OtherDomains {
         usage: Use::Name,
@@ -140,6 +144,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[
             r"iroha:runtime:axt:source-receipts:v1:keyed-state-ordered-effects-ordinary-write-expired-family-pruning",
         ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Module name of the governed query that exposes a root's own signed vault deposit receipt and global balance.",
+        literals: &[r"iroha.runtime.signed_vault_deposit.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The signed vault deposit query's reference closure binds its read-only own-balance capability; it hashes no State content.",
+        literals: &[r"authenticated-root-own-global-balance-v1"],
     },
     OtherDomains {
         usage: Use::Name,

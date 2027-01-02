@@ -36,8 +36,11 @@ impl<T: Write> RunArgs<T> for Command {
             color_eyre::eyre::bail!("expected absolute issuer path and canonical validator key");
         }
         let public = ValidatorV1::enroll(&issuer_dir, &key, tree_depth)?;
-        let row =
-            norito::json!({"validator": validator_public_key, "xmss_key_hex": hex::encode(public)});
+        // Ordered fields match the strict canonical JSON accepted by genesis sign.
+        let row = std::collections::BTreeMap::from([
+            ("validator", validator_public_key),
+            ("xmss_key_hex", hex::encode(public)),
+        ]);
         writeln!(writer, "{}", norito::json::to_json(&row)?)?;
         writer.flush()?;
         Ok(())

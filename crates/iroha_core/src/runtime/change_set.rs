@@ -358,6 +358,8 @@ where
 /// The original scheduled and target publications retained for selection-aware support.
 #[derive(Debug)]
 pub(super) struct SuccessorProjection {
+    /// The exact predecessor after applying all earlier scheduled records.
+    pub(super) previous: RootSelectionV1,
     pub(super) spartan_cutover: bool,
     pub(super) selection: RootSelectionV1,
     staged: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
@@ -477,6 +479,7 @@ where
     check_transition_support(change_set, judged, &meets, &applied, &lookup)?;
     let projection = SuccessorProjection {
         spartan_cutover: spartan_cutover(&meets, &applied, &lookup),
+        previous: meets,
         selection: applied.selection,
         staged,
         added: applied.published,
@@ -484,7 +487,7 @@ where
     // Keep the same immutable publications in a borrowed layered lookup. No second complete
     // descriptor map is constructed just to check the admitted successor.
     if super::ironwood::enabled_with_definitions(
-        &meets,
+        &projection.previous,
         &Staged {
             published,
             added: &projection.staged,
@@ -918,6 +921,12 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }
+                    if let Err(reason) = super::vault_deposit_query::validate_transition(
+                        catalog, &record.change_set, &current, &applied.selection,
+                    ) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
                     let scoped_before = super::state_scope_permission::selected(&current);
                     let scoped_after = super::state_scope_permission::selected(&applied.selection);
                     if scoped_after && !super::keyed_state::selected(&applied.selection) {
@@ -1212,6 +1221,14 @@ pub fn lapse_reason(
         // Unsupported selection and interrupted support checks stop the node. The actual
         // activation reports that stop without converting it into a ledger lapse.
         Ok(super::attestation::ReleaseSupport::Missing(_)) | Err(_) => return None,
+    }
+    if let Err(reason) = super::vault_deposit_query::validate_transition(
+        catalog,
+        &record.change_set,
+        &current,
+        &applied.selection,
+    ) {
+        return Some(reason.to_owned());
     }
     if let Some(reason) =
         crate::governance::parliament_anonymous::ballot_capacity::installation_lapse(

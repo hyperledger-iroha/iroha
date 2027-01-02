@@ -22,7 +22,23 @@ use iroha_parliament_ballot::{
 use mv::storage::StorageReadOnly;
 use sha2::{Digest, Sha256};
 
+mod history;
 pub(crate) mod mldsa;
+pub use history::project_page;
+
+fn threshold(world: &impl WorldReadOnly) -> Result<bool, ()> {
+    crate::runtime::catalog::single_rebind::threshold_poll_owner(world.runtime_selection())
+        .map_err(|_| ())
+}
+
+/// Admission and execution use the same work policy for the signed owner.
+pub(crate) fn required_stamp(world: &impl WorldReadOnly) -> Result<u32, ()> {
+    Ok(if threshold(world)? {
+        u32::from(history::STAMP_BITS)
+    } else {
+        application::STAMP_BITS
+    })
+}
 
 /// Self-only SetKeyValue selector for the public enrollment transaction.
 pub(crate) const ENROLL: &str = "app_poll_register_v1";
@@ -171,6 +187,15 @@ impl Poll {
     }
 }
 
+/// Whether a public submission names a sealed application board on the
+/// threshold foundation. Parliament retains precedence on any scope collision.
+/// The caller must still admit the complete ballot through the normal queue.
+pub fn is_threshold_ballot(world: &impl WorldReadOnly, scope: &Scope) -> bool {
+    threshold(world) == Ok(true)
+        && world.parliament_anonymous_boards().get(scope).is_none()
+        && matches!(lookup(world, scope), Ok(Some(_)))
+}
+
 /// A poll never supplants a Parliament scope. The caller always checks the
 /// dedicated Parliament table first. A corrupt board is a local refusal.
 pub(crate) fn lookup(world: &impl WorldReadOnly, scope: &Scope) -> Result<Option<Poll>, ()> {
@@ -225,6 +250,13 @@ pub(crate) fn enroll(
         return Err(reject("invalid application poll enrollment"));
     }
     let (session, opens, closes, commitment) = registration(&tx.network_id, &payload);
+    if threshold(&tx.world).map_err(|()| reject("invalid poll foundation"))?
+        && !history::valid_window(tx.block_unix_timestamp_ms(), opens, closes)
+    {
+        return Err(reject(
+            "application poll outside registration or duration limits",
+        ));
+    }
     let path = key(&session);
     let mut poll = match tx.world.smart_contract_state.get(&path) {
         Some(bytes) => {
@@ -267,6 +299,7 @@ fn classify(error: ProofError) -> Failure {
 pub(crate) fn execute(
     tx: &mut StateTransaction<'_, '_>,
     envelope: &Envelope,
+    input_index: u32,
 ) -> Result<Outcome, Failure> {
     let ballot = &envelope.ballot;
     let mut poll = lookup(&tx.world, &ballot.scope)
@@ -275,7 +308,10 @@ pub(crate) fn execute(
     if mldsa::required(&tx.world).map_err(|()| refusal())? && !mldsa::eligible_schedule(tx) {
         return Err(Failure::BlockInvalid(Invalid::UnknownScope));
     }
-    application::precheck(&tx.network_id, envelope).map_err(classify)?;
+    let (_, work) = application::precheck(&tx.network_id, envelope).map_err(classify)?;
+    if work < required_stamp(&tx.world).map_err(|()| refusal())? {
+        return Err(Failure::BlockInvalid(Invalid::InsufficientStamp));
+    }
     poll.verify(envelope).map_err(classify)?;
     let now = tx.block_unix_timestamp_ms();
     if !poll.open(now) {
@@ -288,31 +324,39 @@ pub(crate) fn execute(
         return Err(Failure::BlockInvalid(Invalid::ProofRejected));
     }
     let choice = ballot.vote.proof_code();
-    let record = [
-        &[choice][..],
-        ballot.nullifier.as_bytes(),
-        ballot.auth_v.as_bytes(),
-        ballot.proof.as_bytes(),
-    ]
-    .concat();
-    let hash = digest(&[&record]);
+    let frame = envelope.encode_canonical_bounded().map_err(|_| refusal())?;
+    let (hash, evidence) = if threshold(&tx.world).map_err(|()| refusal())? {
+        let location =
+            norito::encode_canonical(&(tx.block_height(), input_index)).map_err(|_| refusal())?;
+        (digest(&[&frame]), location)
+    } else {
+        // Preserve the historical v1 record digest and storage layout.
+        (
+            digest(&[
+                &[choice],
+                ballot.nullifier.as_bytes(),
+                ballot.auth_v.as_bytes(),
+                ballot.proof.as_bytes(),
+            ]),
+            frame,
+        )
+    };
     poll.entries
         .push((*ballot.nullifier.as_bytes(), choice, hash));
     poll.entries.sort_unstable_by_key(|row| row.0);
     poll.counts[usize::from(choice)] += 1;
     let stored = poll.encode().map_err(|()| refusal())?;
-    let frame = envelope.encode_canonical_bounded().map_err(|_| refusal())?;
     tx.world
         .smart_contract_state
-        .insert(proof_key(&poll.session, &hash), frame);
+        .insert(proof_key(&poll.session, &hash), evidence);
     tx.world
         .smart_contract_state
         .insert(key(&poll.session), stored);
     Ok(Outcome::Accepted)
 }
 
-/// The complete public poll at one committed state cut. The projection has no
-/// account, receipt or individual nullifier filter. Clients can verify all proofs.
+/// Public poll at a committed state cut, with no account or receipt filter.
+/// The threshold owner exposes proof frames separately through [`project_page`].
 /// # Errors
 /// Refuses an unavailable service, corrupt record or missing proof.
 pub fn project(
@@ -335,6 +379,10 @@ pub fn project(
         return Ok(Value::Object(result));
     };
     let poll = Poll::decode(session, bytes).map_err(|()| "corrupt application poll")?;
+    if threshold(world).map_err(|()| "invalid poll foundation")? {
+        result.insert("poll".into(), history::summary(world, &poll, height)?);
+        return Ok(Value::Object(result));
+    }
     let seats: Vec<_> = poll
         .seats
         .iter()
@@ -376,6 +424,10 @@ pub fn project(
     result.insert("poll".into(), Value::Object(body));
     Ok(Value::Object(result))
 }
+
+#[cfg(test)]
+#[cfg(all(feature = "xmss-finality", feature = "iroha-core-tests"))]
+mod interop;
 
 #[cfg(test)]
 mod tests {
