@@ -523,7 +523,6 @@ def test_transaction_wait_signatures_remove_scope_and_success_statuses() -> None
         "submit_instructions_and_wait",
         "call_contract_batch_and_wait",
         "call_contract_and_wait",
-        "submit_signed_privacy_zk_x509_identity_presentation_action_v1",
     )
     for method_name in wait_methods:
         parameters = inspect.signature(getattr(ToriiClient, method_name)).parameters

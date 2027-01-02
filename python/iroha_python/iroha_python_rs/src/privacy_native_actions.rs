@@ -8,7 +8,6 @@
 use core::{fmt, num::NonZeroU32, time::Duration};
 use iroha_core_privacy::{
     privacy_engines::{
-        ZK_X509_CREDENTIAL_PROOF_MAX_BYTES_V1,
         anonymous_pgc::{
             AnonymousPgcParametersV1, AnonymousPgcPoolInvariantV1, TwistedElGamalCiphertextV1,
             TwistedElGamalPublicKeyV1, add_ciphertexts,
@@ -40,30 +39,16 @@ use iroha_core_privacy::{
             OrchardSpendProverInputV1, authorize_ironwood_bundle_v1, authorize_orchard_bundle_v1,
             prepare_ironwood_bundle_v1, prepare_orchard_bundle_v1,
         },
-        p256::{DeviceSigningKeyV1, SecretScalarV1, TranscriptBindingV1},
+        p256::{SecretScalarV1, TranscriptBindingV1},
         pq_masp::{
             PqMaspInputWitnessV1, PqMaspOutputWitnessV1, PqMaspWitnessV1,
             derive_pq_masp_authorization_key_digest_from_secret_v1,
             derive_pq_masp_note_encryption_keys_digest_v1, encrypt_pq_masp_note_v1,
             prove_pq_masp_v1,
         },
-        vega::{
-            VegaPrivacyActionPublicInputV1, VegaPrivacyActionTransactionContextV1,
-            VegaPrivacyActionWitnessMaterialV1, build_signed_vega_privacy_action_v1,
-        },
         verange::{
             VeRangeBitLengthV1, VeRangeParametersV1, VeRangeType1BatchStatementV1, commit,
             prove_batch,
-        },
-        zk_ams::{
-            ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1, ZK_AMS_RING_SIZES_V1,
-            ZkAmsBatchCredentialWitnessV1, ZkAmsPrivacyActionGovernanceV1,
-            ZkAmsPrivacyActionTransactionContextV1, ZkAmsSeedSecretV1,
-            prepare_zk_ams_batch_admission_transaction_intent_v1,
-            prepare_zk_ams_provision_account_transaction_intent_v1,
-            prove_zk_ams_batch_admission_v1, sign_zk_ams_provision_statement_v1,
-            zk_ams_generator_digest_v1, zk_ams_key_image_v1, zk_ams_registry_transition_root_v1,
-            zk_ams_seed_public_key_v1,
         },
     },
     privacy_profiles::{CompiledPrivacyProfileV1, compiled_privacy_profile_v1},
@@ -79,22 +64,19 @@ use iroha_data_model::{
         AnonymousPgcKOutOfNStatementV1, BootleLanternAttributeValueV1,
         BootleLanternDisclosedAttributeV1, BootleLanternIssuerPolicyV1,
         IrohaBootleLanternAnoncredStatementV1, IrohaIvmPrivateNoteStarkStatementV1,
-        IrohaZkAmsProofV1, IrohaZkAmsStatementV1, MoneroFcmpPlusPlusStatementV1,
-        OrchardHalo2ActionsStatementV1, PqMaspStarkStatementV1, PrivacyActionDigestV1,
-        PrivacyConsensusLimitsV1, PrivacyFcmpInputPublicV1, PrivacyFcmpKeyImageV1,
-        PrivacyFcmpOutputTupleV1, PrivacyFcmpTreeRootV1, PrivacyNamespaceScopeV1,
-        PrivacyNativeConsensusBindingV1, PrivacyNoteEncryptionKeyDigestV1, PrivacyOrchardActionV1,
-        PrivacyP256CiphertextV1, PrivacyP256PointV1, PrivacyPgcAccountBootstrapDigestV1,
-        PrivacyPgcAccountV1, PrivacyPgcBootstrapProofDigestV1, PrivacyPolicyIdV1, PrivacyPoolIdV1,
+        IrohaZkAmsStatementV1, MoneroFcmpPlusPlusStatementV1, OrchardHalo2ActionsStatementV1,
+        PqMaspStarkStatementV1, PrivacyActionDigestV1, PrivacyConsensusLimitsV1,
+        PrivacyFcmpInputPublicV1, PrivacyFcmpKeyImageV1, PrivacyFcmpOutputTupleV1,
+        PrivacyFcmpTreeRootV1, PrivacyNamespaceScopeV1, PrivacyNativeConsensusBindingV1,
+        PrivacyNoteEncryptionKeyDigestV1, PrivacyOrchardActionV1, PrivacyP256CiphertextV1,
+        PrivacyP256PointV1, PrivacyPgcAccountBootstrapDigestV1, PrivacyPgcAccountV1,
+        PrivacyPgcBootstrapProofDigestV1, PrivacyPolicyIdV1, PrivacyPoolIdV1,
         PrivacyPoolNamespaceV1, PrivacyPqAuthorizationProfileV1, PrivacyPqNoteEncryptionProfileV1,
         PrivacyProofBytesV1, PrivacyRootV1, PrivacyRuntimeNamespaceV1,
         PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProofV1, PrivacyRuntimeProtocolIdV1,
         PrivacyRuntimeStatementV1, PrivacyStatementContextV1, PrivacyStatementDigestV1,
         PrivacyTransactionIntentDigestV1, PrivacyValueBalanceDirectionV1, PrivacyValueBalanceV1,
-        PrivacyVeRangeBitLengthV1, PrivacyZkAmsActionV1, PrivacyZkAmsAdmissionAnchorV1,
-        PrivacyZkAmsBatchAdmissionV1, PrivacyZkAmsKeyImageV1, PrivacyZkAmsPersonhoodCredentialV1,
-        PrivacyZkAmsProvisionAccountV1, PrivacyZkAmsSeedPublicKeyV1,
-        VeRangeTransparentRangeStatementV1,
+        PrivacyVeRangeBitLengthV1, PrivacyZkAmsActionV1, VeRangeTransparentRangeStatementV1,
     },
     transaction::{
         Executable, ExecutableBatchItem, FeePaymentIntent, SignedTransaction, TransactionBuilder,
@@ -104,7 +86,6 @@ use iroha_data_model::{
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::topology::DataSpaceId;
 use iroha_version::codec::EncodeVersioned;
-use iroha_zkp_halo2::vega::ZkAmsMaskedProverConfigV1;
 use rand::rngs::SysRng;
 use zeroize::Zeroizing;
 use zk_ace_prover::{
@@ -121,11 +102,6 @@ pub const PRIVACY_NATIVE_ACTION_MAX_DISPATCH_REQUEST_BYTES_V1: usize = 1024 * 10
 /// wallet must never spend prover work constructing a response that the target
 /// network will reject solely for its canonical wire size.
 pub const PRIVACY_NATIVE_ACTION_MAX_SIGNED_TRANSACTION_BYTES_V1: usize = 10 * 1024 * 1024;
-/// Exact maximum X5S1 proof returned by the profile-owned worker.
-///
-/// Public proof bytes cross their own boundary and are not wallet-local secret
-/// bundles. The complete signed transaction is bounded separately.
-pub const PRIVACY_ZK_X509_MAX_PROOF_BYTES_V1: usize = ZK_X509_CREDENTIAL_PROOF_MAX_BYTES_V1;
 /// Parse the sole canonical public spelling of a transparent balance scope.
 ///
 /// `dataspace:0` is intentionally unrepresentable because dataspace zero is
@@ -184,9 +160,8 @@ pub struct PrivacyNativeActionCapabilityV1 {
 }
 /// Complete retained native-adapter registry.
 ///
-/// Every exact-v1 protocol appears exactly once. ZK-X509 uses its dedicated
-/// fixed-capacity profile-owned worker request rather than the generic secret
-/// wallet bundle, but it is still a first-class typed action here.
+/// Every exact-v1 protocol appears exactly once. ZK-AMS, Vega and ZK-X509 have
+/// no native prover: their rows only let this module inspect a signed action.
 pub const PRIVACY_NATIVE_ACTION_CAPABILITIES_V1: [PrivacyNativeActionCapabilityV1; 12] = [
     PrivacyNativeActionCapabilityV1 {
         protocol_id: PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1,
@@ -338,59 +313,6 @@ pub struct VeRangeActionRequestV1 {
     pub values: Vec<u64>,
     /// Canonical nonzero openings aligned with `values`.
     pub blindings: Vec<SecretScalarV1>,
-}
-/// Secret material for one canonical ZK-AMS admission anchor.
-pub struct ZkAmsAdmissionCredentialRequestV1 {
-    /// Exact canonical personhood credential.
-    pub credential: PrivacyZkAmsPersonhoodCredentialV1,
-    /// Canonical low-s ES256 issuer signature.
-    pub issuer_signature: Zeroizing<[u8; 64]>,
-    /// Secret opening of the credential seed public key.
-    pub seed_secret: ZkAmsSeedSecretV1,
-}
-/// One canonical ordered ZK-AMS admission batch.
-pub struct ZkAmsBatchAdmissionActionRequestV1 {
-    /// Exact authoritative issuer, registry, and policy records.
-    pub governance: ZkAmsPrivacyActionGovernanceV1,
-    /// Current authoritative account-registry root.
-    pub account_registry_root: PrivacyRootV1,
-    /// Epoch of the current account-registry root.
-    pub account_registry_root_epoch: u64,
-    /// One to eight ordered credentials and their private openings.
-    pub credentials: Vec<ZkAmsAdmissionCredentialRequestV1>,
-}
-/// One canonical anonymous ZK-AMS account-provisioning request.
-pub struct ZkAmsProvisionAccountActionRequestV1 {
-    /// Exact authoritative issuer, registry, and policy records.
-    pub governance: ZkAmsPrivacyActionGovernanceV1,
-    /// Current authoritative account-registry root.
-    pub account_registry_root: PrivacyRootV1,
-    /// Epoch of the current account-registry root.
-    pub account_registry_root_epoch: u64,
-    /// Complete admitted seed-key ring in strict canonical order.
-    pub admitted_seed_key_ring: Vec<PrivacyZkAmsSeedPublicKeyV1>,
-    /// Account created by successful anonymous provisioning.
-    pub account_id: AccountId,
-    /// Wallet-local opening whose public member determines the signer index.
-    pub seed_secret: ZkAmsSeedSecretV1,
-}
-/// Closed first-release ZK-AMS action.
-pub enum ZkAmsActionRequestV1 {
-    /// Ordered credential admission and root transition.
-    BatchAdmission(ZkAmsBatchAdmissionActionRequestV1),
-    /// Anonymous account provisioning.
-    ProvisionAccount(ZkAmsProvisionAccountActionRequestV1),
-}
-/// One canonical Vega mDL predicate presentation.
-pub struct VegaCredentialPresentationActionRequestV1 {
-    /// Public governed issuer record, predicate, challenge, and session.
-    pub input: VegaPrivacyActionPublicInputV1,
-    /// Exact private ISO 18013-5 document material.
-    pub witness_material: VegaPrivacyActionWitnessMaterialV1,
-    /// Holder device ES256 signing key; `H_dev` is derived inside the builder.
-    pub device_signing_key: DeviceSigningKeyV1,
-    /// Trusted block time used by the closed presentation-validity policy.
-    pub trusted_block_timestamp_ms: u64,
 }
 /// One canonical Jindo polynomial-evaluation action.
 pub struct JindoPolynomialEvaluationActionRequestV1 {
@@ -652,10 +574,6 @@ pub enum PrivacyNativeActionRequestV1 {
     AnonymousPgc(AnonymousPgcPaymentActionRequestV1),
     /// VeRange transparent-setup range relation.
     VeRange(VeRangeActionRequestV1),
-    /// ZK-AMS admission or provisioning action.
-    ZkAms(ZkAmsActionRequestV1),
-    /// Vega mDL credential presentation.
-    Vega(VegaCredentialPresentationActionRequestV1),
     /// Jindo polynomial-evaluation relation.
     Jindo(JindoPolynomialEvaluationActionRequestV1),
     /// Bootle/Lantern anonymous-credential presentation.
@@ -679,8 +597,6 @@ impl PrivacyNativeActionRequestV1 {
             Self::ZkAce(_) => PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1,
             Self::AnonymousPgc(_) => PrivacyRuntimeProtocolIdV1::AnonymousPgcKOutOfNV1,
             Self::VeRange(_) => PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1,
-            Self::ZkAms(_) => PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
-            Self::Vega(_) => PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1,
             Self::Jindo(_) => PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
             Self::BootleLantern(_) => PrivacyRuntimeProtocolIdV1::IrohaBootleLanternAnoncredV1,
             Self::Orchard(_) => PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1,
@@ -1227,38 +1143,6 @@ pub fn build_signed_jindo_polynomial_evaluation_action_v1(
         PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1,
     )
 }
-/// Build and sign one canonical Vega mDL predicate presentation.
-pub fn build_signed_vega_credential_presentation_action_v1(
-    context: PrivacyActionTransactionContextV1,
-    request: VegaCredentialPresentationActionRequestV1,
-    canonical_genesis_hash: [u8; 32],
-    private_key: &PrivateKey,
-) -> Result<SignedPrivacyActionV1, PrivacyNativeActionErrorV1> {
-    validate_action_preflight(&context, canonical_genesis_hash, private_key)?;
-    let native_context = VegaPrivacyActionTransactionContextV1 {
-        network_id: context.network_id,
-        authority: context.authority,
-        creation_time: context.creation_time,
-        time_to_live: context.time_to_live,
-        nonce: context.nonce,
-        fee_payment: context.fee_payment,
-        metadata: context.metadata,
-    };
-    let signed = build_signed_vega_privacy_action_v1(
-        &native_context,
-        request.input,
-        request.witness_material,
-        &request.device_signing_key,
-        canonical_genesis_hash,
-        request.trusted_block_timestamp_ms,
-        private_key,
-    )
-    .map_err(|_| PrivacyNativeActionErrorV1::at("vega-building"))?;
-    wrap_canonical_signed_transaction_v1(
-        signed.into_signed_transaction(),
-        PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1,
-    )
-}
 /// Build and sign one canonical VeRange transparent-setup range action.
 pub fn build_signed_verange_action_v1(
     context: PrivacyActionTransactionContextV1,
@@ -1410,218 +1294,6 @@ pub fn build_signed_bootle_lantern_presentation_action_v1(
         PrivacyRuntimeProofV1::IrohaBootleLanternAnoncredV1(PrivacyProofBytesV1::new(proof)),
         private_key,
     )
-}
-fn zk_ams_transaction_context(
-    context: &PrivacyActionTransactionContextV1,
-) -> ZkAmsPrivacyActionTransactionContextV1 {
-    ZkAmsPrivacyActionTransactionContextV1 {
-        network_id: context.network_id,
-        authority: context.authority.clone(),
-        creation_time: context.creation_time,
-        time_to_live: context.time_to_live,
-        nonce: context.nonce,
-        fee_payment: context.fee_payment.clone(),
-        metadata: context.metadata.clone(),
-    }
-}
-fn zk_ams_transcript_binding<'a>(
-    context: &'a PrivacyActionTransactionContextV1,
-    profile: CompiledPrivacyProfileV1,
-    canonical_genesis_hash: [u8; 32],
-    statement_digest: PrivacyStatementDigestV1,
-) -> TranscriptBindingV1<'a> {
-    TranscriptBindingV1 {
-        network_id: context.network_id.as_bytes(),
-        genesis_hash: canonical_genesis_hash,
-        action_index: 0,
-        statement_digest: *statement_digest.as_bytes(),
-        parameter_id: *profile.parameter_id.as_bytes(),
-        parameter_digest: *profile.parameter_digest.as_bytes(),
-        verifier_digest: *profile.verifier_digest.as_bytes(),
-        statement_schema_digest: *profile.statement_schema_digest.as_bytes(),
-        engine_manifest_digest: *profile.engine_manifest_digest.as_bytes(),
-        generator_digest: zk_ams_generator_digest_v1(),
-    }
-}
-/// Build and sign one canonical ordered ZK-AMS credential-admission batch.
-pub fn build_signed_zk_ams_batch_admission_action_v1(
-    context: PrivacyActionTransactionContextV1,
-    request: ZkAmsBatchAdmissionActionRequestV1,
-    canonical_genesis_hash: [u8; 32],
-    private_key: &PrivateKey,
-) -> Result<SignedPrivacyActionV1, PrivacyNativeActionErrorV1> {
-    validate_action_preflight(&context, canonical_genesis_hash, private_key)?;
-    if request.account_registry_root_epoch == 0
-        || request.credentials.is_empty()
-        || request.credentials.len() > ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1
-    {
-        return Err(PrivacyNativeActionErrorV1::at("zk-ams-admission-shape"));
-    }
-    let next_epoch = request
-        .account_registry_root_epoch
-        .checked_add(1)
-        .ok_or_else(|| PrivacyNativeActionErrorV1::at("zk-ams-successor-epoch"))?;
-    let anchors = request
-        .credentials
-        .iter()
-        .map(|credential| PrivacyZkAmsAdmissionAnchorV1 {
-            phc_hash: credential.credential.digest(),
-            seed_public_key: credential.credential.seed_public_key,
-        })
-        .collect::<Vec<_>>();
-    let batch_size = u32::try_from(anchors.len())
-        .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-batch-size"))?;
-    let mut next_root = request.account_registry_root;
-    for (index, anchor) in anchors.iter().copied().enumerate() {
-        next_root = zk_ams_registry_transition_root_v1(
-            request.governance.registry_id,
-            next_root,
-            request.account_registry_root_epoch,
-            next_epoch,
-            batch_size,
-            u32::try_from(index)
-                .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-anchor-index"))?,
-            anchor,
-        );
-    }
-    let action = PrivacyZkAmsBatchAdmissionV1 {
-        account_registry_root: request.account_registry_root,
-        account_registry_root_epoch: request.account_registry_root_epoch,
-        next_account_registry_root: next_root,
-        next_account_registry_root_epoch: next_epoch,
-        anchors,
-    };
-    let native_context = zk_ams_transaction_context(&context);
-    let statement = prepare_zk_ams_batch_admission_transaction_intent_v1(
-        &native_context,
-        request.governance,
-        action,
-    )
-    .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-admission-intent"))?;
-    let profile = compiled_profile(PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1)?;
-    let typed_statement = PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement.clone());
-    let statement_digest = typed_statement
-        .digest()
-        .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-admission-statement-digest"))?;
-    let binding =
-        zk_ams_transcript_binding(&context, profile, canonical_genesis_hash, statement_digest);
-    let witnesses = request
-        .credentials
-        .iter()
-        .map(|credential| {
-            ZkAmsBatchCredentialWitnessV1::new(
-                &credential.credential,
-                &credential.issuer_signature,
-                &credential.seed_secret,
-            )
-        })
-        .collect::<Vec<_>>();
-    let config = ZkAmsMaskedProverConfigV1::new(1)
-        .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-admission-config"))?;
-    let proof =
-        prove_zk_ams_batch_admission_v1(&statement, &binding, &witnesses, config, &mut SysRng)
-            .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-admission-proving"))?;
-    finalize(
-        &context,
-        profile,
-        typed_statement,
-        PrivacyRuntimeProofV1::IrohaZkAmsV1(IrohaZkAmsProofV1::MaskedRelaxedSpartanBatchAdmission(
-            PrivacyProofBytesV1::new(proof),
-        )),
-        private_key,
-    )
-}
-/// Build and sign one canonical anonymous ZK-AMS account provisioning.
-pub fn build_signed_zk_ams_provision_account_action_v1(
-    context: PrivacyActionTransactionContextV1,
-    request: ZkAmsProvisionAccountActionRequestV1,
-    canonical_genesis_hash: [u8; 32],
-    private_key: &PrivateKey,
-) -> Result<SignedPrivacyActionV1, PrivacyNativeActionErrorV1> {
-    validate_action_preflight(&context, canonical_genesis_hash, private_key)?;
-    if request.account_registry_root_epoch == 0
-        || !ZK_AMS_RING_SIZES_V1.contains(&request.admitted_seed_key_ring.len())
-        || request
-            .admitted_seed_key_ring
-            .windows(2)
-            .any(|pair| pair[0] >= pair[1])
-    {
-        return Err(PrivacyNativeActionErrorV1::at("zk-ams-provision-shape"));
-    }
-    let signer_public_key =
-        PrivacyZkAmsSeedPublicKeyV1::new(zk_ams_seed_public_key_v1(&request.seed_secret));
-    let signer_index = request
-        .admitted_seed_key_ring
-        .binary_search(&signer_public_key)
-        .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-provision-signer"))?;
-    let key_image = PrivacyZkAmsKeyImageV1::new(
-        zk_ams_key_image_v1(&request.seed_secret)
-            .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-provision-key-image"))?,
-    );
-    let action = PrivacyZkAmsProvisionAccountV1 {
-        account_registry_root: request.account_registry_root,
-        account_registry_root_epoch: request.account_registry_root_epoch,
-        admitted_seed_key_ring: request.admitted_seed_key_ring,
-        account_id: request.account_id,
-        key_image,
-    };
-    let native_context = zk_ams_transaction_context(&context);
-    let statement = prepare_zk_ams_provision_account_transaction_intent_v1(
-        &native_context,
-        request.governance,
-        action,
-    )
-    .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-provision-intent"))?;
-    let profile = compiled_profile(PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1)?;
-    let typed_statement = PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement.clone());
-    let statement_digest = typed_statement
-        .digest()
-        .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-provision-statement-digest"))?;
-    let binding =
-        zk_ams_transcript_binding(&context, profile, canonical_genesis_hash, statement_digest);
-    let proof = sign_zk_ams_provision_statement_v1(
-        &statement,
-        &binding,
-        signer_index,
-        &request.seed_secret,
-        &mut SysRng,
-    )
-    .map_err(|_| PrivacyNativeActionErrorV1::at("zk-ams-provision-proving"))?;
-    finalize(
-        &context,
-        profile,
-        typed_statement,
-        PrivacyRuntimeProofV1::IrohaZkAmsV1(IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(
-            PrivacyProofBytesV1::new(proof),
-        )),
-        private_key,
-    )
-}
-/// Build and sign one of the two canonical ZK-AMS action kinds.
-pub fn build_signed_zk_ams_action_v1(
-    context: PrivacyActionTransactionContextV1,
-    request: ZkAmsActionRequestV1,
-    canonical_genesis_hash: [u8; 32],
-    private_key: &PrivateKey,
-) -> Result<SignedPrivacyActionV1, PrivacyNativeActionErrorV1> {
-    match request {
-        ZkAmsActionRequestV1::BatchAdmission(request) => {
-            build_signed_zk_ams_batch_admission_action_v1(
-                context,
-                request,
-                canonical_genesis_hash,
-                private_key,
-            )
-        }
-        ZkAmsActionRequestV1::ProvisionAccount(request) => {
-            build_signed_zk_ams_provision_account_action_v1(
-                context,
-                request,
-                canonical_genesis_hash,
-                private_key,
-            )
-        }
-    }
 }
 fn pgc_ciphertext(ciphertext: TwistedElGamalCiphertextV1) -> PrivacyP256CiphertextV1 {
     PrivacyP256CiphertextV1 {
@@ -2419,17 +2091,6 @@ pub fn build_signed_privacy_native_action_v1(
         PrivacyNativeActionRequestV1::VeRange(request) => {
             build_signed_verange_action_v1(context, request, canonical_genesis_hash, private_key)
         }
-        PrivacyNativeActionRequestV1::ZkAms(request) => {
-            build_signed_zk_ams_action_v1(context, request, canonical_genesis_hash, private_key)
-        }
-        PrivacyNativeActionRequestV1::Vega(request) => {
-            build_signed_vega_credential_presentation_action_v1(
-                context,
-                request,
-                canonical_genesis_hash,
-                private_key,
-            )
-        }
         PrivacyNativeActionRequestV1::Jindo(request) => {
             build_signed_jindo_polynomial_evaluation_action_v1(
                 context,
@@ -2967,7 +2628,7 @@ mod tests {
         }
     }
     #[test]
-    fn retained_capability_keys_are_unique_and_x509_is_profile_owned_but_first_class() {
+    fn retained_capability_keys_are_unique_and_include_x509() {
         let protocols = PRIVACY_NATIVE_ACTION_CAPABILITIES_V1
             .iter()
             .map(|row| row.protocol_id.canonical_label())
@@ -3015,10 +2676,6 @@ mod tests {
             assert!(
                 PRIVACY_NATIVE_ACTION_MAX_DISPATCH_REQUEST_BYTES_V1
                     < PRIVACY_NATIVE_ACTION_MAX_SECRET_BUNDLE_BYTES_V1
-            );
-            assert!(
-                PRIVACY_ZK_X509_MAX_PROOF_BYTES_V1
-                    < PRIVACY_NATIVE_ACTION_MAX_SIGNED_TRANSACTION_BYTES_V1
             );
             assert!(
                 PRIVACY_NATIVE_ACTION_MAX_SECRET_BUNDLE_BYTES_V1

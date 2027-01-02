@@ -1969,7 +1969,6 @@ cat > "$PUBLISH_MANIFEST" <<EOF
   "bridge_header_sha256": "$HEADER_HASH",
   "required_symbols": [
     "connect_norito_bridge_abi_version",
-    "connect_norito_zk_x509_prepare_ownership_signing_v1",
     "connect_norito_parliament_wallet_revision_v1",
     "connect_norito_parliament_wallet_register_v1",
     "connect_norito_parliament_wallet_registration_frame_v1",

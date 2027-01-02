@@ -258,7 +258,9 @@ pub fn sample_record() -> MeasurementRecord {
                 unit: Unit::Bytes,
                 value: 9_437_184,
                 provenance_kind: ProvenanceKind::ProtocolConstant,
-                provenance: "zk_x509/profile.rs:ZK_X509_MAX_PROOF_BYTES_V1".to_owned(),
+                provenance:
+                    "iroha_data_model/src/privacy.rs:TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1"
+                        .to_owned(),
             },
             DeclaredQuantity {
                 classification: Classification::LocalScheduling,

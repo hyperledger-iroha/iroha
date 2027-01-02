@@ -13,10 +13,6 @@ name = "iroha_zkp_halo2"
 path = "src/lib.rs"
 
 [dependencies]
-fastpq_isi = { path = "../fastpq_isi", optional = true }
-iroha_fhe = { path = "../iroha_fhe", default-features = false, optional = true }
-zeroize = { workspace = true, optional = true }
-iroha_crypto = { workspace = true, default-features = false, optional = true }
 tiny-keccak = { workspace = true, optional = true }
 thiserror = { workspace = true, default-features = false, optional = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"], optional = true }
@@ -39,10 +35,6 @@ model-primitives = ["dep:iroha_zkp_poseidon"]
 full = [
     "model-primitives",
     "dep:halo2curves",
-    "dep:fastpq_isi",
-    "dep:iroha_fhe",
-    "dep:zeroize",
-    "dep:iroha_crypto",
     "dep:tiny-keccak",
     "dep:thiserror",
     "dep:norito",
@@ -60,19 +52,9 @@ harness = false
 required-features = ["full"]
 
 [[test]]
-name = "vega_engine_reachability"
-path = "tests/vega_engine_reachability.rs"
-required-features = ["full"]
-
-[[test]]
 name = "ipa_minimum_dimension"
 path = "tests/ipa_minimum_dimension.rs"
 required-features = ["full"]
-
-[[bench]]
-name = "vega_secret_msm_timing"
-harness = false
-required-features = ["bench"]
 
 [lints.clippy]
 # Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the

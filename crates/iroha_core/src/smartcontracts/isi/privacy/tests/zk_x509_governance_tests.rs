@@ -589,76 +589,6 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_without_protocol_regist
     records.revoke_anchor_and_reject_terminal_rotation(&state, TEST_BLOCK_HEIGHT + 4);
 }
 
-fn x509_statement_for_snapshot(
-    snapshot: &crate::privacy_state::PrivacyZkX509AuthoritativeStateV1,
-) -> iroha_data_model::privacy::IrohaZkX509StarkP256StatementV1 {
-    use iroha_data_model::privacy::{
-        IrohaZkX509StarkP256StatementV1, PrivacyAttributeDigestV1, PrivacyCertificateKeyDigestV1,
-        PrivacyChallengeV1, PrivacyEngineManifestDigestV1, PrivacyNullifierV1,
-        PrivacyParameterDigestV1, PrivacyParameterIdV1, PrivacyStatementContextV1,
-        PrivacyStatementSchemaDigestV1, PrivacyTransactionIntentDigestV1, PrivacyVerifierDigestV1,
-        PrivacyZkX509DisclosedAttributeV1,
-    };
-
-    let anchor = snapshot.trust_anchor();
-    let policy = snapshot.certificate_policy();
-    let crl = snapshot.crl_record();
-    IrohaZkX509StarkP256StatementV1 {
-        context: PrivacyStatementContextV1 {
-            network_id: test_network_id(),
-            action_index: 0,
-            transaction_intent_digest: PrivacyTransactionIntentDigestV1::new([0x91; 32]),
-            parameter_id: PrivacyParameterIdV1::new([0x92; 32]),
-            parameter_digest: PrivacyParameterDigestV1::new([0x93; 32]),
-            verifier_digest: PrivacyVerifierDigestV1::new([0x94; 32]),
-            statement_schema_digest: PrivacyStatementSchemaDigestV1::new([0x95; 32]),
-            engine_manifest_digest: PrivacyEngineManifestDigestV1::new([0x96; 32]),
-        },
-        trust_anchor_id: anchor.trust_anchor_id,
-        certificate_policy_id: policy.policy_id,
-        trust_anchor_record_digest: anchor.record_digest,
-        trust_anchor_record_epoch: anchor.record_epoch,
-        certificate_policy_record_digest: policy.record_digest,
-        certificate_policy_record_epoch: policy.record_epoch,
-        crl_record_digest: crl.record_digest,
-        crl_record_epoch: crl.record_epoch,
-        subject_public_key_digest: PrivacyCertificateKeyDigestV1::new([0x97; 32]),
-        ca_membership_root: snapshot.ca_membership_root(),
-        ca_membership_root_epoch: snapshot.ca_membership_root_epoch(),
-        key_usage: policy.required_key_usage,
-        extended_key_usages: policy.required_extended_key_usages.clone(),
-        disclosed_attributes: policy
-            .required_disclosed_attribute_indices
-            .iter()
-            .map(|index| PrivacyZkX509DisclosedAttributeV1 {
-                index: *index,
-                attribute_digest: PrivacyAttributeDigestV1::new([index.wrapping_add(1); 32]),
-            })
-            .collect(),
-        // Fixed public window common to both existing signed CRL fixtures. Do
-        // not regenerate it from successor times when checking a stale attempt.
-        presentation_not_before_unix_seconds: 1_800_000_000,
-        presentation_not_after_unix_seconds: 1_800_000_001,
-        wallet_account: iroha_test_samples::ALICE_ID.clone(),
-        wallet_challenge: PrivacyChallengeV1::new([0x98; 32]),
-        certificate_nullifier: PrivacyNullifierV1::new([0x99; 32]),
-    }
-}
-
-fn assert_x509_snapshot_accepts_its_statement(
-    snapshot: &crate::privacy_state::PrivacyZkX509AuthoritativeStateV1,
-) -> iroha_data_model::privacy::IrohaZkX509StarkP256StatementV1 {
-    let statement = x509_statement_for_snapshot(snapshot);
-    crate::privacy_state::validate_privacy_zk_x509_statement_state_v1(
-        &statement,
-        snapshot,
-        1_800_000_000_000,
-        &iroha_data_model::privacy::PrivacyConsensusLimitsV1::taira_default(),
-    )
-    .expect("new statement binds the exact ordered authoritative snapshot");
-    statement
-}
-
 fn temporal_snapshot(
     transaction: &StateTransaction<'_, '_>,
 ) -> crate::privacy_state::PrivacyZkX509AuthoritativeStateV1 {
@@ -707,7 +637,7 @@ fn check_temporal_event_order(order: [u8; 3], first_block_events: usize) {
         PrivacyZkX509RecordLifecycleV1::Active,
     );
     let mut seen = [false; 3];
-    let mut prior_statements = Vec::new();
+    let mut prior_selections = Vec::new();
     let mut expected_current = None;
     // The admission ceiling permits two privacy actions per block. Exercise
     // each same-block pair and its adjacent-block boundary without raising it.
@@ -717,14 +647,13 @@ fn check_temporal_event_order(order: [u8; 3], first_block_events: usize) {
         for &event in events {
             let mut transaction = block.transaction();
             let before = temporal_snapshot(&transaction);
-            let original = assert_x509_snapshot_accepts_its_statement(&before);
             if let Some(expected) = &expected_current {
                 assert_eq!(
-                    &original, expected,
+                    &before, expected,
                     "the next transaction retains the exact preceding State, including across blocks"
                 );
             }
-            prior_statements.push(original);
+            prior_selections.push(before);
             match event {
                 0 => RotatePrivacyZkX509TrustAnchorV1::new(
                     records.anchor_origin.record_digest,
@@ -767,20 +696,12 @@ fn check_temporal_event_order(order: [u8; 3], first_block_events: usize) {
                     records.crl_origin
                 }
             );
-            let current = assert_x509_snapshot_accepts_its_statement(&after);
-            for original in &prior_statements {
-                assert_ne!(original, &current);
-                let error = crate::privacy_state::validate_privacy_zk_x509_statement_state_v1(
-                    original,
-                    &after,
-                    1_800_000_000_000,
-                    &iroha_data_model::privacy::PrivacyConsensusLimitsV1::taira_default(),
-                )
-                .expect_err("every superseded original statement remains invalid");
-                assert!(error.contains("stale or substituted"), "{error}");
-            }
+            assert!(
+                !prior_selections.contains(&after),
+                "every superseded selection stays superseded"
+            );
             assert_eq!(transaction.privacy_budget_for_testing().0, 1);
-            expected_current = Some(current);
+            expected_current = Some(after);
             // Transaction application preserves actual order inside this block.
             transaction.apply();
         }
@@ -791,7 +712,7 @@ fn check_temporal_event_order(order: [u8; 3], first_block_events: usize) {
             .expect("commit admitted governance event block");
     }
     assert_eq!(seen, [true; 3]);
-    assert_eq!(prior_statements.len(), 3);
+    assert_eq!(prior_selections.len(), 3);
 }
 
 #[test]
@@ -819,7 +740,6 @@ fn zk_x509_failed_crl_publications_leave_the_exact_current_selection() {
     let mut block = state.block(test_header_at(TEST_BLOCK_HEIGHT + 2));
     let mut transaction = block.transaction();
     let before = temporal_snapshot(&transaction);
-    let original = assert_x509_snapshot_accepts_its_statement(&before);
     let current_key =
         PrivacyCommitmentKeyV1::zk_x509_crl_current(x509_trust_anchor_id(), x509_policy_id())
             .unwrap();
@@ -858,13 +778,6 @@ fn zk_x509_failed_crl_publications_leave_the_exact_current_selection() {
             proof_managed_state_snapshot(&transaction, current_key),
             state_before
         );
-        crate::privacy_state::validate_privacy_zk_x509_statement_state_v1(
-            &original,
-            &before,
-            1_800_000_000_000,
-            &iroha_data_model::privacy::PrivacyConsensusLimitsV1::taira_default(),
-        )
-        .expect("failed publication did not supersede the original");
     }
 }
 
@@ -882,17 +795,9 @@ fn zk_x509_expired_crl_revocation_is_immediate_without_older_fallback() {
         0,
     ));
     let mut transaction = block.transaction();
-    let before = temporal_snapshot(&transaction);
-    let original = assert_x509_snapshot_accepts_its_statement(&before);
-    assert!(
-        crate::privacy_state::validate_privacy_zk_x509_statement_state_v1(
-            &original,
-            &before,
-            1_800_000_500_000,
-            &iroha_data_model::privacy::PrivacyConsensusLimitsV1::taira_default(),
-        )
-        .is_err(),
-        "a quiet chain cannot extend a previously observed window"
+    assert_eq!(
+        temporal_snapshot(&transaction).crl_record(),
+        records.crl_origin
     );
     let revoked = x509_crl(
         2,

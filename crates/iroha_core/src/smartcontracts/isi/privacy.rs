@@ -14,7 +14,7 @@ use crate::privacy_verifier::VerifiedProofManagedPoolLedgerEffectTestPartsV1;
 use crate::{
     privacy_engines::{
         anonymous_pgc::bootstrap::MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1, p256::CompressedPointV1,
-        proof_managed_pool_initial_root_v1, zk_ams::zk_ams_registry_transition_root_v1,
+        proof_managed_pool_initial_root_v1,
     },
     privacy_state::{
         PrivacyCommitmentKeyV1, PrivacyNullifierKeyV1, PrivacyOrchardPoolStateV1,
@@ -27,11 +27,10 @@ use crate::{
         derive_privacy_pgc_account_state_root_v1, load_privacy_bootle_lantern_issuer_policy_v1,
         load_privacy_orchard_pool_snapshot_v1, load_privacy_pgc_pool_snapshot_v1,
         load_privacy_proof_managed_pool_snapshot_v1, load_privacy_vega_issuer_v1,
-        load_privacy_zk_ace_policy_v1, load_privacy_zk_ams_registry_snapshot_v1,
-        load_privacy_zk_x509_authoritative_state_v1, load_privacy_zk_x509_certificate_policy_v1,
-        load_privacy_zk_x509_trust_anchor_v1, plan_privacy_root_history_update_v1,
-        privacy_bootle_lantern_issuer_policy_count_v1, privacy_public_reserve_owner_v1,
-        privacy_vega_issuer_record_count_v1, privacy_vega_issuer_registry_facts_v1,
+        load_privacy_zk_ace_policy_v1, load_privacy_zk_x509_authoritative_state_v1,
+        load_privacy_zk_x509_certificate_policy_v1, load_privacy_zk_x509_trust_anchor_v1,
+        plan_privacy_root_history_update_v1, privacy_bootle_lantern_issuer_policy_count_v1,
+        privacy_public_reserve_owner_v1, privacy_vega_issuer_registry_facts_v1,
         privacy_zk_ace_policy_count_v1, privacy_zk_x509_ca_namespace_v1,
         privacy_zk_x509_crl_lineage_count_v1, privacy_zk_x509_governance_record_counts_v1,
         proof_managed_pool_root_role_v1, resolve_admitted_privacy_protocol_v1,
@@ -44,10 +43,8 @@ use crate::{
         PrivacyAnonymousPgcStateFailureCodeV1, PrivacyBootleLanternStateFailureCodeV1,
         PrivacyFcmpStateFailureCodeV1, PrivacyIvmPrivateNoteStateFailureCodeV1,
         PrivacyOrchardStateFailureCodeV1, PrivacyPgcVerificationStateV1,
-        PrivacyPqMaspStateFailureCodeV1, PrivacyVegaStateFailureCodeV1,
-        PrivacyVerificationContextFailureCodeV1, PrivacyVerificationContextV1,
-        PrivacyVerificationErrorV1, PrivacyZkX509StateFailureCodeV1,
-        PrivacyZkX509VerificationStateV1, VerifiedPrivacyLedgerEffectsV1,
+        PrivacyPqMaspStateFailureCodeV1, PrivacyVerificationContextFailureCodeV1,
+        PrivacyVerificationContextV1, PrivacyVerificationErrorV1, VerifiedPrivacyLedgerEffectsV1,
         VerifiedProofManagedPoolLedgerEffectV1, VerifiedProofManagedPoolTransitionV1,
         verify_privacy_envelope_v1,
     },
@@ -76,7 +73,7 @@ use iroha_data_model::{
         },
     },
     permission::Permission,
-    prelude::{Account, AccountId, Quantity, Register},
+    prelude::{AccountId, Quantity},
     privacy::{
         BOOTLE_LANTERN_MAX_ISSUER_POLICIES_V1, BootleLanternIssuerPolicyLifecycleV1,
         BootleLanternIssuerPolicyV1, IrohaBootleLanternAnoncredStatementV1,
@@ -89,7 +86,7 @@ use iroha_data_model::{
         PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
         PrivacyRuntimeRootPublicationV1, PrivacyRuntimeStatementV1, PrivacyStatementDigestV1,
         PrivacyValueBalanceDirectionV1, PrivacyVegaIssuerRecordV1, PrivacyZkAcePolicyLifecycleV1,
-        PrivacyZkAmsActionV1, PrivacyZkX509CrlRecordV1, PrivacyZkX509PresentationBoundsV1,
+        PrivacyZkX509CrlRecordV1, PrivacyZkX509PresentationBoundsV1,
         PrivacyZkX509RecordLifecycleV1, PrivacyZkX509TrustAnchorRecordV1,
         TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1,
         VEGA_MAX_ISSUER_RECORD_REVISIONS_PER_LINEAGE_V1, VEGA_MAX_ISSUER_RECORDS_V1,
@@ -100,8 +97,7 @@ use iroha_data_model::{
         validate_zk_ace_policy_rotation_v1, validate_zk_x509_certificate_policy_revocation_v1,
         validate_zk_x509_certificate_policy_rotation_v1, validate_zk_x509_crl_revocation_v1,
         validate_zk_x509_crl_rotation_v1, validate_zk_x509_trust_anchor_revocation_v1,
-        validate_zk_x509_trust_anchor_rotation_v1, zk_ams_issuer_policy_record_digest_v1,
-        zk_ams_registry_record_digest_v1,
+        validate_zk_x509_trust_anchor_rotation_v1,
     },
 };
 use iroha_executor_data_model::permission::governance::CanEnactGovernance;
@@ -145,14 +141,6 @@ fn privacy_verification_error(
 ) -> crate::execution_attempt::ExecutionAttemptError<Error> {
     use crate::execution_attempt::ExecutionAttemptError;
     let error = match error {
-        PrivacyVerificationErrorV1::AttachedZkX509(source) => {
-            if let iroha_data_model::isi::privacy::PrivacyZkX509RequestErrorV1::Attachment(
-                iroha_data_model::transaction::signed_attachments::SignedAttachmentErrorV1::LocalResource(original),
-            ) = source.as_ref() {
-                return ExecutionAttemptError::Deferred(original.clone().into());
-            }
-            PrivacyVerificationErrorV1::AttachedZkX509(source)
-        }
         PrivacyVerificationErrorV1::AnonymousPgcRoot { code, source } => {
             return pgc_root_attempt_error(source, |source| {
                 Error::InvariantViolation(
@@ -203,9 +191,6 @@ fn privacy_verification_error(
             PrivacyBootleLanternStateFailureCodeV1::MissingTrustedPolicy
                 | PrivacyBootleLanternStateFailureCodeV1::InvalidTrustedPolicy
         ),
-        PrivacyVerificationErrorV1::VegaState(detail) => {
-            detail.code == PrivacyVegaStateFailureCodeV1::InvalidTrustedIssuer
-        }
         PrivacyVerificationErrorV1::FcmpState(detail) => matches!(
             detail.code,
             PrivacyFcmpStateFailureCodeV1::MissingTrustedState
@@ -231,19 +216,12 @@ fn privacy_verification_error(
                 | PrivacyPqMaspStateFailureCodeV1::CurrentRootNotRetained
                 | PrivacyPqMaspStateFailureCodeV1::SuccessorDerivation
         ),
-        PrivacyVerificationErrorV1::ZkX509State(detail) => {
-            detail.code == PrivacyZkX509StateFailureCodeV1::MissingTrustedState
-        }
         // A native verifier that returns the effect of another role is an internal fault.
         PrivacyVerificationErrorV1::EffectRoleMismatch(_) => true,
         PrivacyVerificationErrorV1::UnsupportedOperation(_)
         | PrivacyVerificationErrorV1::Envelope(_)
-        | PrivacyVerificationErrorV1::AttachedZkX509(_)
         | PrivacyVerificationErrorV1::NativeVeRange(_)
-        | PrivacyVerificationErrorV1::NativeVega(_)
         | PrivacyVerificationErrorV1::NativeJindo(_)
-        | PrivacyVerificationErrorV1::NativeZkAms(_)
-        | PrivacyVerificationErrorV1::NativeZkX509(_)
         | PrivacyVerificationErrorV1::NativeOrchard(_)
         | PrivacyVerificationErrorV1::NativeAnonymousPgc(_)
         | PrivacyVerificationErrorV1::NativeBootleLantern(_)
@@ -3752,32 +3730,6 @@ fn load_active_bootle_lantern_policy_v1(
     }
     Ok(policy)
 }
-fn load_vega_issuer_for_statement_v1(
-    statement: &iroha_data_model::privacy::VegaExistingCredentialStatementV1,
-    commitments: &impl StorageReadOnly<PrivacyCommitmentKeyV1, PrivacyStateItemRecordV1>,
-) -> Result<Option<PrivacyVegaIssuerRecordV1>, Error> {
-    privacy_vega_issuer_record_count_v1(commitments).map_err(|error| {
-        Error::InvariantViolation(
-            format!("trusted Vega issuer registry failed validation: {error}").into(),
-        )
-    })?;
-    if commitments
-        .range(PrivacyCommitmentKeyV1::vega_issuer_lineage_range(
-            statement.issuer_id,
-        ))
-        .next()
-        .is_none()
-    {
-        return Ok(None);
-    }
-    load_privacy_vega_issuer_v1(statement.issuer_id, commitments)
-        .map(Some)
-        .map_err(|error| {
-            Error::InvariantViolation(
-                format!("trusted Vega issuer state failed validation: {error}").into(),
-            )
-        })
-}
 impl Execute for SubmitPrivacyProofV1 {
     fn execute(
         self,
@@ -4352,247 +4304,6 @@ impl PreparedPrivacySubmissionV1 {
         } else {
             None
         };
-        let zk_ams_snapshot = if let PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement) =
-            &self.envelope.statement
-        {
-            let namespace = PrivacyRuntimeNamespaceV1::from_statement(&self.envelope.statement);
-            let snapshot = load_privacy_zk_ams_registry_snapshot_v1(
-                namespace,
-                state_transaction
-                    .world
-                    .privacy_consensus_policy
-                    .get()
-                    .current_limits
-                    .retained_root_count,
-                &state_transaction.world.privacy_commitments,
-                &state_transaction.world.privacy_roots,
-                &state_transaction.world.privacy_root_heads,
-            )
-            .map_err(|error| {
-                Error::InvariantViolation(
-                    format!("trusted ZK-AMS registry state failed validation: {error}").into(),
-                )
-            })?;
-            if snapshot.retained_current_root()
-                != Some((snapshot.current_epoch(), snapshot.current_root()))
-            {
-                return Err(Error::InvariantViolation(
-                    "trusted ZK-AMS current root is not retained".into(),
-                ));
-            }
-            let expected_issuer_record = zk_ams_issuer_policy_record_digest_v1(
-                statement.issuer_id,
-                statement.policy_id,
-                statement.issuer_public_key,
-                statement.policy_digest,
-            );
-            if statement.issuer_policy_record_digest != expected_issuer_record
-                || expected_issuer_record != snapshot.issuer_policy_record_digest()
-            {
-                return Err(invalid_privacy_parameter(
-                    "ZK-AMS statement issuer key/policy does not match governed state",
-                ));
-            }
-            let expected_registry_record = zk_ams_registry_record_digest_v1(
-                statement.issuer_id,
-                statement.registry_id,
-                statement.policy_id,
-                expected_issuer_record,
-                statement.policy_digest,
-                snapshot.current_root(),
-                snapshot.current_epoch(),
-            );
-            if statement.registry_record_digest != expected_registry_record {
-                return Err(invalid_privacy_parameter(
-                    "ZK-AMS statement registry record does not match the authoritative head",
-                ));
-            }
-            match &statement.action {
-                PrivacyZkAmsActionV1::BatchAdmission(batch) => {
-                    if batch.account_registry_root != snapshot.current_root()
-                        || batch.account_registry_root_epoch != snapshot.current_epoch()
-                    {
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS batch admission references a stale or future registry head",
-                        ));
-                    }
-                    let expected_next_epoch =
-                        snapshot.current_epoch().checked_add(1).ok_or_else(|| {
-                            Error::InvariantViolation("ZK-AMS registry epoch overflow".into())
-                        })?;
-                    if batch.next_account_registry_root_epoch != expected_next_epoch {
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS batch admission does not advance exactly one epoch",
-                        ));
-                    }
-                    let batch_size = u32::try_from(batch.anchors.len()).map_err(|_| {
-                        invalid_privacy_parameter("ZK-AMS batch anchor count cannot be represented")
-                    })?;
-                    let mut computed_root = snapshot.current_root();
-                    for (index, anchor) in batch.anchors.iter().copied().enumerate() {
-                        let anchor_index = u32::try_from(index).map_err(|_| {
-                            invalid_privacy_parameter(
-                                "ZK-AMS batch anchor index cannot be represented",
-                            )
-                        })?;
-                        computed_root = zk_ams_registry_transition_root_v1(
-                            statement.registry_id,
-                            computed_root,
-                            snapshot.current_epoch(),
-                            expected_next_epoch,
-                            batch_size,
-                            anchor_index,
-                            anchor,
-                        );
-                        let phc_key =
-                            PrivacyCommitmentKeyV1::zk_ams_phc(namespace, anchor.phc_hash)
-                                .map_err(invalid_privacy_parameter)?;
-                        if let Some(record) =
-                            state_transaction.world.privacy_commitments.get(&phc_key)
-                        {
-                            record.validate().map_err(|error| {
-                                Error::InvariantViolation(
-                                    format!("persisted ZK-AMS PHC provenance is invalid: {error}")
-                                        .into(),
-                                )
-                            })?;
-                            if !matches!(
-                                record,
-                                PrivacyStateItemRecordV1::ZkAmsVerifiedProof {
-                                    bootstrap_digest,
-                                    ..
-                                } if *bootstrap_digest == snapshot.bootstrap_digest()
-                            ) {
-                                return Err(Error::InvariantViolation(
-                                    "persisted ZK-AMS PHC has cross-bootstrap provenance".into(),
-                                ));
-                            }
-                            return Err(invalid_privacy_parameter(
-                                "ZK-AMS PHC hash was already admitted",
-                            ));
-                        }
-                        let seed_key = PrivacyCommitmentKeyV1::zk_ams_seed_key(
-                            namespace,
-                            anchor.seed_public_key,
-                        )
-                        .map_err(invalid_privacy_parameter)?;
-                        if let Some(record) =
-                            state_transaction.world.privacy_commitments.get(&seed_key)
-                        {
-                            record.validate().map_err(|error| {
-                                Error::InvariantViolation(
-                                    format!(
-                                        "persisted ZK-AMS seed-key provenance is invalid: {error}"
-                                    )
-                                    .into(),
-                                )
-                            })?;
-                            if !matches!(
-                                record,
-                                PrivacyStateItemRecordV1::ZkAmsVerifiedProof {
-                                    bootstrap_digest,
-                                    ..
-                                } if *bootstrap_digest == snapshot.bootstrap_digest()
-                            ) {
-                                return Err(Error::InvariantViolation(
-                                    "persisted ZK-AMS seed key has cross-bootstrap provenance"
-                                        .into(),
-                                ));
-                            }
-                            return Err(invalid_privacy_parameter(
-                                "ZK-AMS seed key was already admitted",
-                            ));
-                        }
-                    }
-                    if computed_root != batch.next_account_registry_root {
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS batch successor root is not the canonical ordered transition",
-                        ));
-                    }
-                }
-                PrivacyZkAmsActionV1::ProvisionAccount(provision) => {
-                    if provision.account_registry_root != snapshot.current_root()
-                        || provision.account_registry_root_epoch != snapshot.current_epoch()
-                    {
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS provisioning references a stale or future registry head",
-                        ));
-                    }
-                    for seed_public_key in &provision.admitted_seed_key_ring {
-                        let seed_key =
-                            PrivacyCommitmentKeyV1::zk_ams_seed_key(namespace, *seed_public_key)
-                                .map_err(invalid_privacy_parameter)?;
-                        let record = state_transaction
-                            .world
-                            .privacy_commitments
-                            .get(&seed_key)
-                            .ok_or_else(|| {
-                                invalid_privacy_parameter(
-                                    "ZK-AMS provisioning ring contains an unadmitted seed key",
-                                )
-                            })?;
-                        record.validate().map_err(|error| {
-                            Error::InvariantViolation(
-                                format!("persisted ZK-AMS seed-key provenance is invalid: {error}")
-                                    .into(),
-                            )
-                        })?;
-                        if !matches!(
-                            record,
-                            PrivacyStateItemRecordV1::ZkAmsVerifiedProof {
-                                bootstrap_digest,
-                                ..
-                            } if *bootstrap_digest == snapshot.bootstrap_digest()
-                        ) {
-                            return Err(Error::InvariantViolation(
-                                "persisted ZK-AMS seed key has cross-bootstrap provenance".into(),
-                            ));
-                        }
-                    }
-                    let image_key =
-                        PrivacyNullifierKeyV1::zk_ams_key_image(namespace, provision.key_image)
-                            .map_err(invalid_privacy_parameter)?;
-                    if let Some(record) = state_transaction.world.privacy_nullifiers.get(&image_key)
-                    {
-                        record.validate().map_err(|error| {
-                            Error::InvariantViolation(
-                                format!(
-                                    "persisted ZK-AMS key-image provenance is invalid: {error}"
-                                )
-                                .into(),
-                            )
-                        })?;
-                        if !matches!(
-                            record,
-                            PrivacyStateItemRecordV1::ZkAmsVerifiedProof {
-                                bootstrap_digest,
-                                ..
-                            } if *bootstrap_digest == snapshot.bootstrap_digest()
-                        ) {
-                            return Err(Error::InvariantViolation(
-                                "persisted ZK-AMS key image has cross-bootstrap provenance".into(),
-                            ));
-                        }
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS provisioning key image was already consumed",
-                        ));
-                    }
-                    if state_transaction
-                        .world
-                        .accounts
-                        .get(&provision.account_id)
-                        .is_some()
-                    {
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS provisioning target account already exists",
-                        ));
-                    }
-                }
-            }
-            Some(snapshot)
-        } else {
-            None
-        };
         let bootle_lantern_policy =
             if let PrivacyRuntimeStatementV1::IrohaBootleLanternAnoncredV1(statement) =
                 &self.envelope.statement
@@ -4601,17 +4312,6 @@ impl PreparedPrivacySubmissionV1 {
                     statement,
                     &state_transaction.world.privacy_commitments,
                 )?)
-            } else {
-                None
-            };
-        let vega_issuer_record =
-            if let PrivacyRuntimeStatementV1::VegaExistingCredentialZkV1(statement) =
-                &self.envelope.statement
-            {
-                load_vega_issuer_for_statement_v1(
-                    statement,
-                    &state_transaction.world.privacy_commitments,
-                )?
             } else {
                 None
             };
@@ -4778,9 +4478,7 @@ impl PreparedPrivacySubmissionV1 {
                 pgc_state: pgc_verification_state,
                 orchard_state: orchard_snapshot.as_ref(),
                 proof_managed_state: proof_managed_snapshot.as_ref(),
-                zk_x509_state: None,
                 bootle_lantern_policy: bootle_lantern_policy.as_ref(),
-                vega_issuer_record: vega_issuer_record.as_ref(),
             },
         )
         .map_err(|error| {
@@ -4799,9 +4497,6 @@ impl PreparedPrivacySubmissionV1 {
         match effects.into_ledger() {
             VerifiedPrivacyLedgerEffectsV1::None => state_transaction
                 .reserve_privacy_action(expected_action_index, encoded_action_bytes),
-            VerifiedPrivacyLedgerEffectsV1::ZkX509Certificate(_) => Err(Error::InvariantViolation(
-                "generic privacy submission returned a retired X.509 effect".into(),
-            )),
             VerifiedPrivacyLedgerEffectsV1::OrchardActions(effect) => {
                 let snapshot = orchard_snapshot.as_ref().ok_or_else(|| {
                     Error::InvariantViolation(
@@ -5515,361 +5210,6 @@ impl PreparedPrivacySubmissionV1 {
                     .insert(replay_key, replay_record);
                 Ok(())
             }
-            VerifiedPrivacyLedgerEffectsV1::ZkAmsBatchAdmission(effect) => {
-                let snapshot = zk_ams_snapshot.as_ref().ok_or_else(|| {
-                    Error::InvariantViolation(
-                        "native ZK-AMS batch effect has no trusted registry snapshot".into(),
-                    )
-                })?;
-                let PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement) = &self.envelope.statement
-                else {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS batch effect has a different statement type".into(),
-                    ));
-                };
-                let PrivacyZkAmsActionV1::BatchAdmission(batch) = &statement.action else {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS batch effect has a provisioning statement".into(),
-                    ));
-                };
-                let expected_next_epoch =
-                    snapshot.current_epoch().checked_add(1).ok_or_else(|| {
-                        Error::InvariantViolation("ZK-AMS registry epoch overflow".into())
-                    })?;
-                if effect.issuer_id != statement.issuer_id
-                    || effect.policy_id != statement.policy_id
-                    || effect.policy_digest != statement.policy_digest
-                    || effect.issuer_policy_record_digest != snapshot.issuer_policy_record_digest()
-                    || effect.registry_id != statement.registry_id
-                    || effect.registry_record_digest != statement.registry_record_digest
-                    || effect.current_root != snapshot.current_root()
-                    || effect.current_epoch != snapshot.current_epoch()
-                    || effect.next_root != batch.next_account_registry_root
-                    || effect.next_epoch != expected_next_epoch
-                    || effect.anchors != batch.anchors
-                {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS batch effect is inconsistent with trusted state or its statement"
-                            .into(),
-                    ));
-                }
-                let expected_registry_record = zk_ams_registry_record_digest_v1(
-                    effect.issuer_id,
-                    effect.registry_id,
-                    effect.policy_id,
-                    effect.issuer_policy_record_digest,
-                    effect.policy_digest,
-                    snapshot.current_root(),
-                    snapshot.current_epoch(),
-                );
-                if expected_registry_record != effect.registry_record_digest {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS batch effect carries a non-authoritative registry record"
-                            .into(),
-                    ));
-                }
-                let batch_size = u32::try_from(effect.anchors.len()).map_err(|_| {
-                    Error::InvariantViolation(
-                        "verified ZK-AMS anchor count cannot be represented".into(),
-                    )
-                })?;
-                let mut computed_next_root = snapshot.current_root();
-                let mut item_keys = Vec::with_capacity(effect.anchors.len().saturating_mul(2));
-                let mut seen_item_keys = BTreeSet::new();
-                for (index, anchor) in effect.anchors.iter().copied().enumerate() {
-                    let anchor_index = u32::try_from(index).map_err(|_| {
-                        Error::InvariantViolation(
-                            "verified ZK-AMS anchor index cannot be represented".into(),
-                        )
-                    })?;
-                    computed_next_root = zk_ams_registry_transition_root_v1(
-                        effect.registry_id,
-                        computed_next_root,
-                        snapshot.current_epoch(),
-                        expected_next_epoch,
-                        batch_size,
-                        anchor_index,
-                        anchor,
-                    );
-                    let phc_key =
-                        PrivacyCommitmentKeyV1::zk_ams_phc(snapshot.namespace(), anchor.phc_hash)
-                            .map_err(|error| {
-                            Error::InvariantViolation(
-                                format!("verified ZK-AMS PHC key is invalid: {error}").into(),
-                            )
-                        })?;
-                    let seed_key = PrivacyCommitmentKeyV1::zk_ams_seed_key(
-                        snapshot.namespace(),
-                        anchor.seed_public_key,
-                    )
-                    .map_err(|error| {
-                        Error::InvariantViolation(
-                            format!("verified ZK-AMS seed key is invalid: {error}").into(),
-                        )
-                    })?;
-                    if !seen_item_keys.insert(phc_key) || !seen_item_keys.insert(seed_key) {
-                        return Err(Error::InvariantViolation(
-                            "verified ZK-AMS batch contains duplicate typed state keys".into(),
-                        ));
-                    }
-                    if state_transaction
-                        .world
-                        .privacy_commitments
-                        .get(&phc_key)
-                        .is_some()
-                        || state_transaction
-                            .world
-                            .privacy_commitments
-                            .get(&seed_key)
-                            .is_some()
-                    {
-                        return Err(invalid_privacy_parameter(
-                            "verified ZK-AMS batch attempts to re-admit existing state",
-                        ));
-                    }
-                    item_keys.push(phc_key);
-                    item_keys.push(seed_key);
-                }
-                if computed_next_root != effect.next_root {
-                    return Err(Error::InvariantViolation(
-                        "verified ZK-AMS successor root is inconsistent".into(),
-                    ));
-                }
-                let item_provenance = PrivacyStateItemRecordV1::zk_ams_verified_proof(
-                    snapshot.bootstrap_digest(),
-                    self.envelope.statement_digest,
-                    state_transaction.block_height(),
-                    expected_action_index,
-                )
-                .map_err(invalid_privacy_parameter)?;
-                let root_provenance = PrivacyRootProvenanceV1::zk_ams_registry_successor(
-                    snapshot.bootstrap_digest(),
-                    self.envelope.statement_digest,
-                    state_transaction.block_height(),
-                    expected_action_index,
-                    snapshot.current_epoch(),
-                    snapshot.current_root(),
-                )
-                .map_err(invalid_privacy_parameter)?;
-                let root_key = PrivacyRootKeyV1::new(
-                    snapshot.namespace(),
-                    PrivacyRootRoleV1::AccountRegistry,
-                    expected_next_epoch,
-                    computed_next_root,
-                )
-                .map_err(invalid_privacy_parameter)?;
-                let head_key = PrivacyRootHeadKeyV1::new(
-                    snapshot.namespace(),
-                    PrivacyRootRoleV1::AccountRegistry,
-                )
-                .map_err(invalid_privacy_parameter)?;
-                let removals = plan_privacy_root_history_update_v1(
-                    &state_transaction.world.privacy_roots,
-                    &[root_key],
-                    state_transaction
-                        .world
-                        .privacy_consensus_policy
-                        .get()
-                        .admission_retained_root_count(),
-                )
-                .map_err(|error| {
-                    invalid_privacy_parameter(format!(
-                        "ZK-AMS AccountRegistry successor rejected: {error}"
-                    ))
-                })?;
-                let retention_anchor = removals
-                    .last()
-                    .map(|key| PrivacyRootRetentionAnchorV1::new(key.epoch(), key.root()))
-                    .transpose()
-                    .map_err(invalid_privacy_parameter)?
-                    .or_else(|| snapshot.retention_anchor());
-                let root_head = PrivacyRootHeadRecordV1::new(
-                    expected_next_epoch,
-                    computed_next_root,
-                    root_provenance.clone(),
-                    retention_anchor,
-                    planned_privacy_root_count_v1(
-                        state_transaction.world.privacy_root_heads.get(&head_key),
-                        removals.len(),
-                    )?,
-                )
-                .map_err(invalid_privacy_parameter)?;
-                state_transaction
-                    .reserve_privacy_action(expected_action_index, encoded_action_bytes)?;
-                for key in removals {
-                    state_transaction.world.privacy_roots.remove(key);
-                }
-                for key in item_keys {
-                    state_transaction
-                        .world
-                        .privacy_commitments
-                        .insert(key, item_provenance.clone());
-                }
-                state_transaction
-                    .world
-                    .privacy_roots
-                    .insert(root_key, root_provenance);
-                state_transaction
-                    .world
-                    .privacy_root_heads
-                    .insert(head_key, root_head);
-                Ok(())
-            }
-            VerifiedPrivacyLedgerEffectsV1::ZkAmsProvisionAccount(effect) => {
-                let snapshot = zk_ams_snapshot.as_ref().ok_or_else(|| {
-                    Error::InvariantViolation(
-                        "native ZK-AMS provisioning effect has no trusted registry snapshot".into(),
-                    )
-                })?;
-                let PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement) = &self.envelope.statement
-                else {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS provisioning effect has a different statement type".into(),
-                    ));
-                };
-                let PrivacyZkAmsActionV1::ProvisionAccount(provision) = &statement.action else {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS provisioning effect has a batch statement".into(),
-                    ));
-                };
-                if effect.issuer_id != statement.issuer_id
-                    || effect.policy_id != statement.policy_id
-                    || effect.policy_digest != statement.policy_digest
-                    || effect.issuer_policy_record_digest != snapshot.issuer_policy_record_digest()
-                    || effect.registry_id != statement.registry_id
-                    || effect.registry_record_digest != statement.registry_record_digest
-                    || effect.current_root != snapshot.current_root()
-                    || effect.current_epoch != snapshot.current_epoch()
-                    || effect.ring != provision.admitted_seed_key_ring
-                    || effect.account_id != provision.account_id
-                    || effect.key_image != provision.key_image
-                {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS provisioning effect is inconsistent with trusted state or its statement"
-                            .into(),
-                    ));
-                }
-                let expected_registry_record = zk_ams_registry_record_digest_v1(
-                    effect.issuer_id,
-                    effect.registry_id,
-                    effect.policy_id,
-                    effect.issuer_policy_record_digest,
-                    effect.policy_digest,
-                    snapshot.current_root(),
-                    snapshot.current_epoch(),
-                );
-                if expected_registry_record != effect.registry_record_digest {
-                    return Err(Error::InvariantViolation(
-                        "native ZK-AMS provisioning effect carries a non-authoritative registry record"
-                            .into(),
-                    ));
-                }
-                for seed_public_key in &effect.ring {
-                    let seed_key = PrivacyCommitmentKeyV1::zk_ams_seed_key(
-                        snapshot.namespace(),
-                        *seed_public_key,
-                    )
-                    .map_err(|error| {
-                        Error::InvariantViolation(
-                            format!("verified ZK-AMS ring key is invalid: {error}").into(),
-                        )
-                    })?;
-                    let record = state_transaction
-                        .world
-                        .privacy_commitments
-                        .get(&seed_key)
-                        .ok_or_else(|| {
-                            invalid_privacy_parameter(
-                                "verified ZK-AMS ring contains an unadmitted seed key",
-                            )
-                        })?;
-                    record.validate().map_err(|error| {
-                        Error::InvariantViolation(
-                            format!("persisted ZK-AMS ring provenance is invalid: {error}").into(),
-                        )
-                    })?;
-                    if !matches!(
-                        record,
-                        PrivacyStateItemRecordV1::ZkAmsVerifiedProof {
-                            bootstrap_digest,
-                            ..
-                        } if *bootstrap_digest == snapshot.bootstrap_digest()
-                    ) {
-                        return Err(Error::InvariantViolation(
-                            "verified ZK-AMS ring contains cross-bootstrap state".into(),
-                        ));
-                    }
-                }
-                let image_key =
-                    PrivacyNullifierKeyV1::zk_ams_key_image(snapshot.namespace(), effect.key_image)
-                        .map_err(|error| {
-                            Error::InvariantViolation(
-                                format!("verified ZK-AMS key image is invalid: {error}").into(),
-                            )
-                        })?;
-                if state_transaction
-                    .world
-                    .privacy_nullifiers
-                    .get(&image_key)
-                    .is_some()
-                {
-                    return Err(invalid_privacy_parameter(
-                        "verified ZK-AMS provisioning key image was already consumed",
-                    ));
-                }
-                if state_transaction
-                    .world
-                    .accounts
-                    .get(&effect.account_id)
-                    .is_some()
-                {
-                    return Err(invalid_privacy_parameter(
-                        "verified ZK-AMS provisioning target account already exists",
-                    ));
-                }
-                // A provisioned target is a fresh single-key account
-                // (`specs/account_id_commitment.md` section 7.3): a multisig or protocol
-                // target is refused before any state change, and a single-key target passes
-                // the clear-curve check. No record is read.
-                match effect.account_id.class() {
-                    iroha_data_model::account::AccountClass::Multisig => {
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS provisioning target must not be multisig",
-                        ));
-                    }
-                    iroha_data_model::account::AccountClass::Protocol => {
-                        return Err(invalid_privacy_parameter(
-                            "ZK-AMS provisioning target must not be a protocol account",
-                        ));
-                    }
-                    iroha_data_model::account::AccountClass::SingleKey => {
-                        super::account_admission::ensure_clear_curve_admitted(
-                            &effect.account_id,
-                            state_transaction.crypto_admission_policy().map_err(|message| {
-                                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
-                                    message.into(),
-                                )
-                            })?,
-                        )?;
-                    }
-                }
-                let item_provenance = PrivacyStateItemRecordV1::zk_ams_verified_proof(
-                    snapshot.bootstrap_digest(),
-                    self.envelope.statement_digest,
-                    state_transaction.block_height(),
-                    expected_action_index,
-                )
-                .map_err(invalid_privacy_parameter)?;
-                state_transaction
-                    .reserve_privacy_action(expected_action_index, encoded_action_bytes)?;
-                Register::account(Account::new(effect.account_id.clone()))
-                    .execute(authority, state_transaction)?;
-                state_transaction
-                    .world
-                    .privacy_nullifiers
-                    .insert(image_key, item_provenance);
-                Ok(())
-            }
             VerifiedPrivacyLedgerEffectsV1::AnonymousPgcPayment(effect) => {
                 let snapshot = pgc_snapshot.as_ref().ok_or_else(|| {
                     Error::InvariantViolation(
@@ -6063,10 +5403,7 @@ mod tests {
             pq_masp::relation::test_fixtures::valid_fixture as pq_masp_fixture,
         },
         privacy_profiles::{CompiledPrivacyProfileErrorV1, compiled_privacy_profile_v1},
-        privacy_verifier::{
-            FcmpRuntimeFixtureForTest, ZkAmsRuntimeFixtureForTest, fcmp_runtime_fixture_for_test,
-            zk_ams_runtime_fixture_for_test,
-        },
+        privacy_verifier::{FcmpRuntimeFixtureForTest, fcmp_runtime_fixture_for_test},
         query::store::LiveQueryStore,
         state::{State, StateReadOnly, World},
     };
@@ -8550,268 +7887,6 @@ mod tests {
                     protocol_id,
                 }
             )
-        );
-    }
-    #[test]
-    #[ignore = "release gate: generates and verifies a full masked ZK-AMS batch proof"]
-    fn zk_ams_submit_commits_batch_successor_then_provisions_once() {
-        let fixture: ZkAmsRuntimeFixtureForTest = zk_ams_runtime_fixture_for_test();
-        let namespace = fixture.bootstrap.namespace();
-        let bootstrap_digest = fixture.bootstrap.digest();
-        let bootstrap_provenance =
-            PrivacyRootProvenanceV1::zk_ams_registry_bootstrap(bootstrap_digest, 2)
-                .expect("ZK-AMS bootstrap root provenance");
-        let prestate_provenance = PrivacyRootProvenanceV1::zk_ams_registry_successor(
-            bootstrap_digest,
-            fixture.prestate_statement_digest,
-            2,
-            0,
-            fixture.bootstrap.initial_registry_epoch,
-            fixture.bootstrap.initial_registry_root,
-        )
-        .expect("ZK-AMS prestate successor provenance");
-        let prestate_item = PrivacyStateItemRecordV1::zk_ams_verified_proof(
-            bootstrap_digest,
-            fixture.prestate_statement_digest,
-            2,
-            0,
-        )
-        .expect("ZK-AMS prestate item provenance");
-        let issuer_record_key = PrivacyCommitmentKeyV1::zk_ams_issuer_policy_record(
-            namespace,
-            fixture.bootstrap.issuer_policy_record_digest(),
-        )
-        .expect("ZK-AMS issuer record key");
-        let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
-        world.privacy_commitments.insert(
-            issuer_record_key,
-            PrivacyStateItemRecordV1::zk_ams_governance(bootstrap_digest, 2)
-                .expect("ZK-AMS issuer governance record"),
-        );
-        for anchor in &fixture.prestate_anchors {
-            world.privacy_commitments.insert(
-                PrivacyCommitmentKeyV1::zk_ams_phc(namespace, anchor.phc_hash)
-                    .expect("ZK-AMS prestate PHC key"),
-                prestate_item.clone(),
-            );
-            world.privacy_commitments.insert(
-                PrivacyCommitmentKeyV1::zk_ams_seed_key(namespace, anchor.seed_public_key)
-                    .expect("ZK-AMS prestate seed key"),
-                prestate_item.clone(),
-            );
-        }
-        world.privacy_roots.insert(
-            PrivacyRootKeyV1::new(
-                namespace,
-                PrivacyRootRoleV1::AccountRegistry,
-                fixture.bootstrap.initial_registry_epoch,
-                fixture.bootstrap.initial_registry_root,
-            )
-            .expect("ZK-AMS bootstrap root key"),
-            bootstrap_provenance,
-        );
-        world.privacy_roots.insert(
-            PrivacyRootKeyV1::new(
-                namespace,
-                PrivacyRootRoleV1::AccountRegistry,
-                fixture.current_epoch,
-                fixture.current_root,
-            )
-            .expect("ZK-AMS prestate root key"),
-            prestate_provenance.clone(),
-        );
-        let head_key = PrivacyRootHeadKeyV1::new(namespace, PrivacyRootRoleV1::AccountRegistry)
-            .expect("ZK-AMS root-head key");
-        world.privacy_root_heads.insert(
-            head_key,
-            PrivacyRootHeadRecordV1::new(
-                fixture.current_epoch,
-                fixture.current_root,
-                prestate_provenance,
-                None,
-                2,
-            )
-            .expect("ZK-AMS prestate root head"),
-        );
-        let mut state = State::new_with_chain_and_network_id_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            TEST_CHAIN_ID.into(),
-            fixture.network_id,
-        );
-        install_synthetic_privacy_genesis_hash(&mut state, fixture.genesis_hash);
-        let header = BlockHeader::new(
-            NonZeroU64::new(fixture.current_height).expect("non-zero ZK-AMS height"),
-            None,
-            None,
-            fixture.block_timestamp_ms,
-            0,
-        );
-        let mut block = state.block(header);
-        let mut transaction = block.transaction();
-        let batch_instruction = SubmitPrivacyProofV1::new(
-            (fixture.batch_envelope.clone())
-                .try_into()
-                .expect("frozen Exact12 test input"),
-        );
-        bind_submit_privacy_instruction(&mut transaction, &batch_instruction);
-        batch_instruction
-            .execute(&ALICE_ID, &mut transaction)
-            .expect("native ZK-AMS batch state transition");
-        let PrivacyRuntimeStatementV1::IrohaZkAmsV1(batch_statement) =
-            &fixture.batch_envelope.statement
-        else {
-            unreachable!("ZK-AMS batch fixture")
-        };
-        let PrivacyZkAmsActionV1::BatchAdmission(batch) = &batch_statement.action else {
-            unreachable!("ZK-AMS batch action")
-        };
-        // ZK-AMS v1 binds every proof to the sole action index zero, so the
-        // ordered batch and provisioning actions belong to distinct transactions.
-        let head_after_batch = transaction
-            .world
-            .privacy_root_heads
-            .get(&head_key)
-            .expect("ZK-AMS successor root head");
-        assert_eq!(
-            (head_after_batch.epoch(), head_after_batch.root()),
-            (
-                batch.next_account_registry_root_epoch,
-                batch.next_account_registry_root
-            )
-        );
-        for anchor in &batch.anchors {
-            assert!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(
-                        &PrivacyCommitmentKeyV1::zk_ams_seed_key(
-                            namespace,
-                            anchor.seed_public_key,
-                        )
-                        .expect("admitted ZK-AMS seed key")
-                    )
-                    .is_some()
-            );
-        }
-        transaction.apply();
-        let provision_instruction = SubmitPrivacyProofV1::new(
-            (fixture.provision_envelope.clone())
-                .try_into()
-                .expect("frozen Exact12 test input"),
-        );
-        let PrivacyRuntimeStatementV1::IrohaZkAmsV1(provision_statement) =
-            &fixture.provision_envelope.statement
-        else {
-            unreachable!("ZK-AMS provision fixture")
-        };
-        let PrivacyZkAmsActionV1::ProvisionAccount(provision) = &provision_statement.action else {
-            unreachable!("ZK-AMS provision action")
-        };
-        let key_image_key = PrivacyNullifierKeyV1::zk_ams_key_image(namespace, provision.key_image)
-            .expect("ZK-AMS key-image key");
-        let mut transaction = block.transaction();
-        let committed_head = transaction
-            .world
-            .privacy_root_heads
-            .get(&head_key)
-            .expect("committed ZK-AMS successor root head");
-        assert_eq!(
-            (committed_head.epoch(), committed_head.root()),
-            (
-                provision.account_registry_root_epoch,
-                provision.account_registry_root
-            ),
-            "provisioning transaction must inherit the admitted batch successor"
-        );
-        bind_submit_privacy_instruction(&mut transaction, &provision_instruction);
-        provision_instruction
-            .clone()
-            .execute(&ALICE_ID, &mut transaction)
-            .expect("native ZK-AMS provisioning transition");
-        assert!(
-            transaction
-                .world
-                .accounts
-                .get(&provision.account_id)
-                .is_some(),
-            "ZK-AMS provisioning must create the proof-bound account"
-        );
-        assert!(
-            transaction
-                .world
-                .privacy_nullifiers
-                .get(&key_image_key)
-                .is_some(),
-            "ZK-AMS provisioning must persist the replay key image"
-        );
-        transaction.apply();
-        block
-            .commit_world_overlay_for_testing()
-            .expect("commit ZK-AMS batch and provisioning transactions");
-        let replay_height = fixture
-            .current_height
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .expect("next non-zero ZK-AMS height");
-        let replay_timestamp_ms = fixture
-            .block_timestamp_ms
-            .checked_add(1)
-            .expect("next ZK-AMS block timestamp");
-        let replay_header = BlockHeader::new(replay_height, None, None, replay_timestamp_ms, 0);
-        let mut replay_block = state.block(replay_header);
-        let mut transaction = replay_block.transaction();
-        assert!(
-            transaction
-                .world
-                .accounts
-                .get(&provision.account_id)
-                .is_some(),
-            "ZK-AMS provisioning account must survive the block commit"
-        );
-        let budget_before_replay = transaction.privacy_budget_for_testing();
-        let account_count_before_replay = transaction.world.accounts.iter().count();
-        let key_image_before_replay = transaction
-            .world
-            .privacy_nullifiers
-            .get(&key_image_key)
-            .cloned()
-            .expect("committed ZK-AMS replay key image");
-        let head_before_replay = transaction
-            .world
-            .privacy_root_heads
-            .get(&head_key)
-            .cloned()
-            .expect("committed ZK-AMS registry head");
-        bind_submit_privacy_instruction(&mut transaction, &provision_instruction);
-        let replay_error = provision_instruction
-            .execute(&ALICE_ID, &mut transaction)
-            .expect_err("ZK-AMS key-image replay must reject");
-        assert!(
-            smart_contract_parameter_message(&replay_error).contains("already consumed"),
-            "{replay_error:?}"
-        );
-        assert_eq!(
-            transaction.privacy_budget_for_testing(),
-            budget_before_replay,
-            "ZK-AMS replay rejection must not reserve budget"
-        );
-        assert_eq!(
-            transaction.world.accounts.iter().count(),
-            account_count_before_replay,
-            "ZK-AMS replay rejection must not create another account"
-        );
-        assert_eq!(
-            transaction.world.privacy_nullifiers.get(&key_image_key),
-            Some(&key_image_before_replay),
-            "ZK-AMS replay rejection must preserve key-image provenance"
-        );
-        assert_eq!(
-            transaction.world.privacy_root_heads.get(&head_key).cloned(),
-            Some(head_before_replay),
-            "ZK-AMS replay rejection must preserve the registry head"
         );
     }
     #[test]

@@ -21,9 +21,7 @@ fn role_sample_context(
         pgc_state: None,
         orchard_state: None,
         proof_managed_state: None,
-        zk_x509_state: None,
         bootle_lantern_policy: None,
-        vega_issuer_record: None,
     }
 }
 
@@ -45,10 +43,7 @@ fn verifier_arm_of(error: &PrivacyVerificationErrorV1) -> Option<PrivacyRuntimeP
     Some(match error {
         Error::NativeVeRange(_) => Protocol::VeRangeTransparentRangeV1,
         Error::NativeJindo(_) => Protocol::IrohaJindoPolynomialCommitmentV1,
-        Error::VegaState(_) | Error::NativeVega(_) => Protocol::VegaExistingCredentialZkV1,
         Error::NativeZkAce(_) => Protocol::ZkAcePqAuthorizationV1,
-        Error::NativeZkAms(_) => Protocol::IrohaZkAmsV1,
-        Error::ZkX509State(_) | Error::NativeZkX509(_) => Protocol::IrohaZkX509StarkP256V1,
         Error::OrchardState(_) | Error::NativeOrchard(_) => Protocol::OrchardHalo2ActionsV1,
         Error::FcmpState(_) | Error::NativeFcmp(_) => Protocol::MoneroFcmpPlusPlusV1,
         Error::IvmPrivateNoteState(_) | Error::NativeIvmPrivateNote(_) => {
@@ -64,7 +59,6 @@ fn verifier_arm_of(error: &PrivacyVerificationErrorV1) -> Option<PrivacyRuntimeP
         Error::Context(_)
         | Error::CompiledProfile(_)
         | Error::Envelope(_)
-        | Error::AttachedZkX509(_)
         | Error::UnsupportedOperation(_)
         | Error::EffectRoleMismatch(_)
         | Error::CanonicalEncoding(_) => return None,
@@ -273,7 +267,8 @@ fn constructed_effects() -> Vec<(Option<PrivacyActionRoleV1>, VerifiedPrivacyLed
     let mut effects = vec![(None, VerifiedPrivacyLedgerEffectsV1::None)];
 
     let ace = role_sample(PrivacyActionRoleV1::ZkAceAuthorization);
-    let PrivacyRuntimeStatementV1::ZkAcePqAuthorizationV1(statement) = &ace.envelope.statement else {
+    let PrivacyRuntimeStatementV1::ZkAcePqAuthorizationV1(statement) = &ace.envelope.statement
+    else {
         unreachable!("ZK-ACE sample")
     };
     effects.push((
@@ -289,75 +284,6 @@ fn constructed_effects() -> Vec<(Option<PrivacyActionRoleV1>, VerifiedPrivacyLed
             public_balance_scope: statement.public_balance_scope,
             amount: statement.amount,
             replay_nullifier: statement.replay_nullifier,
-        }),
-    ));
-
-    for role in [
-        PrivacyActionRoleV1::ZkAmsBatchAdmission,
-        PrivacyActionRoleV1::ZkAmsProvisionAccount,
-    ] {
-        let sample = role_sample(role);
-        let PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement) = &sample.envelope.statement else {
-            unreachable!("ZK-AMS sample")
-        };
-        let effect = match &statement.action {
-            PrivacyZkAmsActionV1::BatchAdmission(batch) => {
-                VerifiedPrivacyLedgerEffectsV1::ZkAmsBatchAdmission(VerifiedZkAmsBatchAdmissionV1 {
-                    issuer_id: statement.issuer_id,
-                    policy_id: statement.policy_id,
-                    policy_digest: statement.policy_digest,
-                    issuer_policy_record_digest: statement.issuer_policy_record_digest,
-                    registry_id: statement.registry_id,
-                    registry_record_digest: statement.registry_record_digest,
-                    current_root: batch.account_registry_root,
-                    current_epoch: batch.account_registry_root_epoch,
-                    next_root: batch.next_account_registry_root,
-                    next_epoch: batch.next_account_registry_root_epoch,
-                    anchors: batch.anchors.clone(),
-                })
-            }
-            PrivacyZkAmsActionV1::ProvisionAccount(provision) => {
-                VerifiedPrivacyLedgerEffectsV1::ZkAmsProvisionAccount(
-                    VerifiedZkAmsProvisionAccountV1 {
-                        issuer_id: statement.issuer_id,
-                        policy_id: statement.policy_id,
-                        policy_digest: statement.policy_digest,
-                        issuer_policy_record_digest: statement.issuer_policy_record_digest,
-                        registry_id: statement.registry_id,
-                        registry_record_digest: statement.registry_record_digest,
-                        current_root: provision.account_registry_root,
-                        current_epoch: provision.account_registry_root_epoch,
-                        ring: provision.admitted_seed_key_ring.clone(),
-                        account_id: provision.account_id.clone(),
-                        key_image: provision.key_image,
-                    },
-                )
-            }
-        };
-        effects.push((Some(role), effect));
-    }
-
-    let x509 = role_sample(PrivacyActionRoleV1::ZkX509CertificatePresentation);
-    let PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement) = &x509.envelope.statement else {
-        unreachable!("ZK-X509 sample")
-    };
-    effects.push((
-        Some(PrivacyActionRoleV1::ZkX509CertificatePresentation),
-        VerifiedPrivacyLedgerEffectsV1::ZkX509Certificate(VerifiedZkX509CertificateEffectV1 {
-            namespace: PrivacyRuntimeNamespaceV1::from_statement(&x509.envelope.statement),
-            certificate_nullifier: statement.certificate_nullifier,
-            trust_anchor_record_digest:
-                iroha_data_model::privacy::PrivacyZkX509TrustAnchorRecordDigestV1::new([0x11; 32]),
-            trust_anchor_record_epoch: 1,
-            certificate_policy_record_digest:
-                iroha_data_model::privacy::PrivacyZkX509CertificatePolicyRecordDigestV1::new(
-                    [0x12; 32],
-                ),
-            certificate_policy_record_epoch: 1,
-            crl_record_digest: iroha_data_model::privacy::PrivacyZkX509CrlRecordDigestV1::new(
-                [0x13; 32],
-            ),
-            crl_record_epoch: 1,
         }),
     ));
 
@@ -447,9 +373,6 @@ fn sealed_effects_carry_only_the_effect_of_their_own_role() {
         owners,
         [
             PrivacyActionRoleV1::ZkAceAuthorization,
-            PrivacyActionRoleV1::ZkAmsBatchAdmission,
-            PrivacyActionRoleV1::ZkAmsProvisionAccount,
-            PrivacyActionRoleV1::ZkX509CertificatePresentation,
             PrivacyActionRoleV1::IvmPrivateNoteTransition,
             PrivacyActionRoleV1::PqMaspTransition,
         ]
@@ -526,8 +449,9 @@ fn verified_real_proofs_seal_the_role_of_their_envelope() {
 #[test]
 fn compiled_profile_matches_only_envelopes_bound_from_its_own_statements() {
     let (envelope, _, _) = valid_envelope();
-    let profile = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
-        .expect("compiled VeRange profile");
+    let profile =
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
+            .expect("compiled VeRange profile");
     assert!(profile.matches_envelope_v1(&envelope));
     // The fixture envelope is the canonical binding of its own statement and proof.
     assert_eq!(
@@ -551,7 +475,8 @@ fn compiled_profile_matches_only_envelopes_bound_from_its_own_statements() {
     let sample = role_sample(PrivacyActionRoleV1::VeRangeRange);
     assert_eq!(sample.envelope.protocol_id, profile.protocol_id);
     assert!(!profile.matches_envelope_v1(&sample.envelope));
-    let other = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1)
-        .expect("compiled Jindo profile");
+    let other =
+        compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1)
+            .expect("compiled Jindo profile");
     assert!(!other.matches_envelope_v1(&envelope));
 }

@@ -10,9 +10,7 @@ use crate::privacy_native_actions::{
     IvmPrivateNoteOutputRequestV1, JindoPolynomialEvaluationActionRequestV1,
     OrchardNoteActionRequestV1, PRIVACY_NATIVE_ACTION_MAX_SECRET_BUNDLE_BYTES_V1,
     PqMaspNoteActionRequestV1, PqMaspOutputRequestV1, PrivacyNativeActionRequestV1,
-    VeRangeActionRequestV1, VegaCredentialPresentationActionRequestV1,
-    ZkAceAuthorizationActionRequestV1, ZkAmsActionRequestV1, ZkAmsAdmissionCredentialRequestV1,
-    ZkAmsBatchAdmissionActionRequestV1, ZkAmsProvisionAccountActionRequestV1,
+    VeRangeActionRequestV1, ZkAceAuthorizationActionRequestV1,
     parse_canonical_public_balance_scope_v1, privacy_native_action_capability_for_protocol_v1,
 };
 use core::fmt;
@@ -28,26 +26,20 @@ use iroha_core_privacy::privacy_engines::{
     },
     jindo::JindoPrivacyActionWitnessV1,
     orchard::{OrchardChangeProverInputV1, OrchardSpendProverInputV1},
-    p256::{DeviceSigningKeyV1, SecretScalarV1},
+    p256::SecretScalarV1,
     pq_masp::{PqMaspInputWitnessV1, PqMaspNotePlaintextV1, PqMaspOutputWitnessV1},
-    vega::{VegaPrivacyActionPublicInputV1, VegaPrivacyActionWitnessMaterialV1},
     verange::VeRangeBitLengthV1,
     zk_ace::ZkAcePrivacyWitnessV1,
-    zk_ams::{ZkAmsPrivacyActionGovernanceV1, ZkAmsSeedSecretV1},
 };
 use iroha_crypto::{Algorithm, PrivateKey, PublicKey};
 use iroha_data_model::{
     asset::AssetDefinitionId,
     prelude::AccountId,
     privacy::{
-        BootleLanternIssuerPolicyV1, PrivacyAuthorizationKeyDigestV1, PrivacyChallengeV1,
-        PrivacyIssuerIdV1, PrivacyJindoFieldElementV1, PrivacyP256PointV1,
+        BootleLanternIssuerPolicyV1, PrivacyAuthorizationKeyDigestV1, PrivacyJindoFieldElementV1,
         PrivacyPgcAccountBootstrapDigestV1, PrivacyPgcAccountV1, PrivacyPgcBootstrapProofDigestV1,
-        PrivacyPolicyDigestV1, PrivacyPolicyIdV1, PrivacyPoolIdV1, PrivacyRecipientIdV1,
-        PrivacyRootV1, PrivacyRuntimeProtocolIdV1, PrivacySessionTranscriptDigestV1,
-        PrivacyVegaIssuerRecordV1, PrivacyVegaMdlDateV1, PrivacyZkAcePolicyRecordV1,
-        PrivacyZkAmsIssuerPolicyRecordDigestV1, PrivacyZkAmsPersonhoodCredentialV1,
-        PrivacyZkAmsRegistryIdV1, PrivacyZkAmsRegistryRecordDigestV1, PrivacyZkAmsSeedPublicKeyV1,
+        PrivacyPolicyIdV1, PrivacyPoolIdV1, PrivacyRecipientIdV1, PrivacyRootV1,
+        PrivacyRuntimeProtocolIdV1, PrivacyZkAcePolicyRecordV1,
     },
 };
 use sha2::{Digest as _, Sha256};
@@ -789,346 +781,6 @@ fn decode_verange_request_v1(
             bit_length,
             values,
             blindings,
-        },
-    ))
-}
-fn decode_zk_ams_governance_v1(
-    public: &mut norito::json::Map,
-) -> Result<ZkAmsPrivacyActionGovernanceV1, PrivacyWalletBundleErrorV1> {
-    Ok(ZkAmsPrivacyActionGovernanceV1 {
-        issuer_id: PrivacyIssuerIdV1::new(take_hex(
-            public,
-            "issuer_id_hex",
-            "zk-ams-issuer-id",
-            false,
-        )?),
-        issuer_public_key: PrivacyP256PointV1::new(take_hex(
-            public,
-            "issuer_public_key_hex",
-            "zk-ams-issuer-public-key",
-            false,
-        )?),
-        issuer_policy_record_digest: PrivacyZkAmsIssuerPolicyRecordDigestV1::new(take_hex(
-            public,
-            "issuer_policy_record_digest_hex",
-            "zk-ams-issuer-policy-record",
-            false,
-        )?),
-        registry_id: PrivacyZkAmsRegistryIdV1::new(take_hex(
-            public,
-            "registry_id_hex",
-            "zk-ams-registry-id",
-            false,
-        )?),
-        registry_record_digest: PrivacyZkAmsRegistryRecordDigestV1::new(take_hex(
-            public,
-            "registry_record_digest_hex",
-            "zk-ams-registry-record",
-            false,
-        )?),
-        policy_id: PrivacyPolicyIdV1::new(take_hex(
-            public,
-            "policy_id_hex",
-            "zk-ams-policy-id",
-            false,
-        )?),
-        policy_digest: PrivacyPolicyDigestV1::new(take_hex(
-            public,
-            "policy_digest_hex",
-            "zk-ams-policy-digest",
-            false,
-        )?),
-    })
-}
-fn decode_zk_ams_request_v1(
-    public_action: &[u8],
-    protocol_witness: &[u8],
-) -> Result<PrivacyNativeActionRequestV1, PrivacyWalletBundleErrorV1> {
-    const GOVERNANCE_FIELDS: &[&str] = &[
-        "account_registry_root_epoch",
-        "account_registry_root_hex",
-        "action",
-        "issuer_id_hex",
-        "issuer_policy_record_digest_hex",
-        "issuer_public_key_hex",
-        "policy_digest_hex",
-        "policy_id_hex",
-        "registry_id_hex",
-        "registry_record_digest_hex",
-    ];
-    const PROVISION_FIELDS: &[&str] = &[
-        "account_id",
-        "account_registry_root_epoch",
-        "account_registry_root_hex",
-        "action",
-        "admitted_seed_key_ring_hex",
-        "issuer_id_hex",
-        "issuer_policy_record_digest_hex",
-        "issuer_public_key_hex",
-        "policy_digest_hex",
-        "policy_id_hex",
-        "registry_id_hex",
-        "registry_record_digest_hex",
-    ];
-    let mut public = json_object(
-        public_action,
-        MAX_PUBLIC_ACTION_BYTES,
-        "zk-ams-public-action",
-    )?;
-    let action = take_text(&mut public, "action", 32, "zk-ams-action")?;
-    match action.as_str() {
-        "batch_admission" => {
-            if public.len() + 1 != GOVERNANCE_FIELDS.len()
-                || GOVERNANCE_FIELDS
-                    .iter()
-                    .filter(|field| **field != "action")
-                    .any(|field| !public.contains_key(*field))
-            {
-                return Err(PrivacyWalletBundleErrorV1::at("zk-ams-public-action"));
-            }
-            let governance = decode_zk_ams_governance_v1(&mut public)?;
-            let account_registry_root = PrivacyRootV1::new(take_hex(
-                &mut public,
-                "account_registry_root_hex",
-                "zk-ams-account-registry-root",
-                false,
-            )?);
-            let account_registry_root_epoch = take_u64(
-                &mut public,
-                "account_registry_root_epoch",
-                "zk-ams-account-registry-epoch",
-            )?;
-            let mut secret = secret_object(protocol_witness)?;
-            exact_fields(&secret.0, &["credentials"], "zk-ams-witness")?;
-            let credentials = take_array(&mut secret.0, "credentials", 1, 8, "zk-ams-credentials")?
-                .into_iter()
-                .map(|value| {
-                    let mut credential_object = value_object(
-                        value,
-                        &["credential", "issuer_signature_hex", "seed_secret_hex"],
-                        "zk-ams-credential",
-                    )?;
-                    let credential =
-                        norito::json::from_value::<PrivacyZkAmsPersonhoodCredentialV1>(take_value(
-                            &mut credential_object,
-                            "credential",
-                            "zk-ams-credential",
-                        )?)
-                        .map_err(|_| PrivacyWalletBundleErrorV1::at("zk-ams-credential"))?;
-                    let issuer_signature: Zeroizing<[u8; 64]> = Zeroizing::new(take_hex(
-                        &mut credential_object,
-                        "issuer_signature_hex",
-                        "zk-ams-issuer-signature",
-                        false,
-                    )?);
-                    let seed_secret = ZkAmsSeedSecretV1::from_bytes(take_hex(
-                        &mut credential_object,
-                        "seed_secret_hex",
-                        "zk-ams-seed-secret",
-                        false,
-                    )?)
-                    .map_err(|_| PrivacyWalletBundleErrorV1::at("zk-ams-seed-secret"))?;
-                    Ok(ZkAmsAdmissionCredentialRequestV1 {
-                        credential,
-                        issuer_signature,
-                        seed_secret,
-                    })
-                })
-                .collect::<Result<Vec<_>, PrivacyWalletBundleErrorV1>>()?;
-            Ok(PrivacyNativeActionRequestV1::ZkAms(
-                ZkAmsActionRequestV1::BatchAdmission(ZkAmsBatchAdmissionActionRequestV1 {
-                    governance,
-                    account_registry_root,
-                    account_registry_root_epoch,
-                    credentials,
-                }),
-            ))
-        }
-        "provision_account" => {
-            if public.len() + 1 != PROVISION_FIELDS.len()
-                || PROVISION_FIELDS
-                    .iter()
-                    .filter(|field| **field != "action")
-                    .any(|field| !public.contains_key(*field))
-            {
-                return Err(PrivacyWalletBundleErrorV1::at("zk-ams-public-action"));
-            }
-            let governance = decode_zk_ams_governance_v1(&mut public)?;
-            let account_registry_root = PrivacyRootV1::new(take_hex(
-                &mut public,
-                "account_registry_root_hex",
-                "zk-ams-account-registry-root",
-                false,
-            )?);
-            let account_registry_root_epoch = take_u64(
-                &mut public,
-                "account_registry_root_epoch",
-                "zk-ams-account-registry-epoch",
-            )?;
-            let account_id = account_id(
-                take_text(
-                    &mut public,
-                    "account_id",
-                    MAX_AUTHORITY_BYTES,
-                    "zk-ams-account-id",
-                )?,
-                "zk-ams-account-id",
-            )?;
-            let key_values = take_array(
-                &mut public,
-                "admitted_seed_key_ring_hex",
-                2,
-                64,
-                "zk-ams-seed-key-ring",
-            )?;
-            let mut admitted_seed_key_ring = Vec::with_capacity(key_values.len());
-            let mut previous = None;
-            for bytes in decode_fixed_hex_values(key_values, "zk-ams-seed-key-ring", false)? {
-                if previous.is_some_and(|prior| prior >= bytes) {
-                    return Err(PrivacyWalletBundleErrorV1::at("zk-ams-seed-key-ring"));
-                }
-                previous = Some(bytes);
-                admitted_seed_key_ring.push(PrivacyZkAmsSeedPublicKeyV1::new(bytes));
-            }
-            let mut secret = secret_object(protocol_witness)?;
-            exact_fields(&secret.0, &["seed_secret_hex"], "zk-ams-witness")?;
-            let seed_secret = ZkAmsSeedSecretV1::from_bytes(take_hex(
-                &mut secret.0,
-                "seed_secret_hex",
-                "zk-ams-seed-secret",
-                false,
-            )?)
-            .map_err(|_| PrivacyWalletBundleErrorV1::at("zk-ams-seed-secret"))?;
-            Ok(PrivacyNativeActionRequestV1::ZkAms(
-                ZkAmsActionRequestV1::ProvisionAccount(ZkAmsProvisionAccountActionRequestV1 {
-                    governance,
-                    account_registry_root,
-                    account_registry_root_epoch,
-                    admitted_seed_key_ring,
-                    account_id,
-                    seed_secret,
-                }),
-            ))
-        }
-        _ => Err(PrivacyWalletBundleErrorV1::at("zk-ams-action")),
-    }
-}
-fn decode_vega_request_v1(
-    public_action: &[u8],
-    protocol_witness: &[u8],
-) -> Result<PrivacyNativeActionRequestV1, PrivacyWalletBundleErrorV1> {
-    let mut public = json_object(public_action, MAX_PUBLIC_ACTION_BYTES, "vega-public-action")?;
-    exact_fields(
-        &public,
-        &[
-            "issuer_record",
-            "minimum_age_years",
-            "presentation_date",
-            "reader_challenge_hex",
-            "session_transcript_digest_hex",
-            "trusted_block_timestamp_ms",
-        ],
-        "vega-public-action",
-    )?;
-    let issuer_record = norito::json::from_value::<PrivacyVegaIssuerRecordV1>(take_value(
-        &mut public,
-        "issuer_record",
-        "vega-issuer-record",
-    )?)
-    .map_err(|_| PrivacyWalletBundleErrorV1::at("vega-issuer-record"))?;
-    let presentation_date = norito::json::from_value::<PrivacyVegaMdlDateV1>(take_value(
-        &mut public,
-        "presentation_date",
-        "vega-presentation-date",
-    )?)
-    .map_err(|_| PrivacyWalletBundleErrorV1::at("vega-presentation-date"))?;
-    let minimum_age_years = take_u8(&mut public, "minimum_age_years", "vega-minimum-age")?;
-    if minimum_age_years == 0 {
-        return Err(PrivacyWalletBundleErrorV1::at("vega-minimum-age"));
-    }
-    let input = VegaPrivacyActionPublicInputV1 {
-        issuer_record,
-        presentation_date,
-        minimum_age_years,
-        reader_challenge: PrivacyChallengeV1::new(take_hex(
-            &mut public,
-            "reader_challenge_hex",
-            "vega-reader-challenge",
-            false,
-        )?),
-        session_transcript_digest: PrivacySessionTranscriptDigestV1::new(take_hex(
-            &mut public,
-            "session_transcript_digest_hex",
-            "vega-session-transcript",
-            false,
-        )?),
-    };
-    let trusted_block_timestamp_ms = take_u64(
-        &mut public,
-        "trusted_block_timestamp_ms",
-        "vega-trusted-block-time",
-    )?;
-    let mut secret = secret_object(protocol_witness)?;
-    exact_fields(
-        &secret.0,
-        &[
-            "birth_date_issuer_signed_item_hex",
-            "device_signing_key_hex",
-            "issuer_authentication_sig_structure_hex",
-            "issuer_signature_hex",
-            "mobile_security_object_payload_hex",
-        ],
-        "vega-witness",
-    )?;
-    let issuer_authentication_sig_structure = take_hex_vec(
-        &mut secret.0,
-        "issuer_authentication_sig_structure_hex",
-        1,
-        65_536,
-        "vega-issuer-authentication",
-    )?;
-    let mobile_security_object_payload = take_hex_vec(
-        &mut secret.0,
-        "mobile_security_object_payload_hex",
-        1,
-        65_536,
-        "vega-mobile-security-object",
-    )?;
-    let birth_date_issuer_signed_item = take_hex_vec(
-        &mut secret.0,
-        "birth_date_issuer_signed_item_hex",
-        1,
-        65_536,
-        "vega-birth-date-item",
-    )?;
-    let issuer_signature: Zeroizing<[u8; 64]> = Zeroizing::new(take_hex(
-        &mut secret.0,
-        "issuer_signature_hex",
-        "vega-issuer-signature",
-        false,
-    )?);
-    let witness_material = VegaPrivacyActionWitnessMaterialV1::new(
-        Vec::from(issuer_authentication_sig_structure.as_slice()),
-        Vec::from(mobile_security_object_payload.as_slice()),
-        Vec::from(birth_date_issuer_signed_item.as_slice()),
-        issuer_signature.as_slice(),
-    )
-    .map_err(|_| PrivacyWalletBundleErrorV1::at("vega-witness"))?;
-    let mut device_key = Zeroizing::new(take_hex(
-        &mut secret.0,
-        "device_signing_key_hex",
-        "vega-device-signing-key",
-        false,
-    )?);
-    let device_signing_key = DeviceSigningKeyV1::from_bytes((&*device_key).into())
-        .map_err(|_| PrivacyWalletBundleErrorV1::at("vega-device-signing-key"))?;
-    device_key.zeroize();
-    Ok(PrivacyNativeActionRequestV1::Vega(
-        VegaCredentialPresentationActionRequestV1 {
-            input,
-            witness_material,
-            device_signing_key,
-            trusted_block_timestamp_ms,
         },
     ))
 }
@@ -2153,12 +1805,6 @@ fn decode_protocol_request_v1(
         PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1 => {
             decode_verange_request_v1(public_action, protocol_witness)
         }
-        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1 => {
-            decode_zk_ams_request_v1(public_action, protocol_witness)
-        }
-        PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => {
-            decode_vega_request_v1(public_action, protocol_witness)
-        }
         PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1 => {
             decode_jindo_request_v1(public_action, protocol_witness)
         }
@@ -2180,7 +1826,12 @@ fn decode_protocol_request_v1(
         PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => {
             decode_pq_masp_request_v1(public_action, protocol_witness)
         }
-        _ => Err(PrivacyWalletBundleErrorV1::at("unsupported-protocol")),
+        // No native prover exists for these credential protocols.
+        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
+        | PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1
+        | PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
+            Err(PrivacyWalletBundleErrorV1::at("unsupported-protocol"))
+        }
     }
 }
 #[cfg(test)]
@@ -2375,6 +2026,26 @@ mod tests {
             WITNESS.as_bytes(),
         );
         assert!(inspect_privacy_wallet_execution_bundle_v1(&unsupported).is_err());
+    }
+    #[test]
+    fn credential_protocols_without_a_native_prover_have_no_request_decoder() {
+        for protocol_id in [
+            PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
+            PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1,
+            PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1,
+        ] {
+            assert_eq!(
+                decode_protocol_request_v1(
+                    protocol_id,
+                    PUBLIC_ACTION.as_bytes(),
+                    WITNESS.as_bytes(),
+                )
+                .err()
+                .expect("no native prover")
+                .stage(),
+                "unsupported-protocol"
+            );
+        }
     }
     #[test]
     fn authority_key_public_action_and_operation_schema_cannot_be_substituted() {

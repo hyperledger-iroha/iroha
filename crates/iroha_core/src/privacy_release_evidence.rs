@@ -10,52 +10,22 @@
 pub mod kaigi;
 mod network_actions;
 mod retained_native;
-mod vega;
-mod zk_x509;
 pub use network_actions::{
     PrivacyReleaseAnonymousPgcNetworkActionV1, PrivacyReleaseBootleLanternNetworkActionV1,
     PrivacyReleaseFcmpNetworkActionV1, PrivacyReleaseIvmPrivateNoteNetworkActionV1,
     PrivacyReleaseJindoNetworkActionV1, PrivacyReleaseOrchardNetworkActionV1,
     PrivacyReleasePqMaspNetworkActionsV1, PrivacyReleaseTransactionContextV1,
-    PrivacyReleaseVeRangeNetworkActionV1, PrivacyReleaseVegaNetworkActionV1,
-    PrivacyReleaseZkAceNetworkActionV1, build_privacy_release_anonymous_pgc_network_action_v1,
+    PrivacyReleaseVeRangeNetworkActionV1, PrivacyReleaseZkAceNetworkActionV1,
+    build_privacy_release_anonymous_pgc_network_action_v1,
     build_privacy_release_bootle_lantern_network_action_v1,
     build_privacy_release_fcmp_network_action_v1,
     build_privacy_release_ivm_private_note_network_action_v1,
     build_privacy_release_jindo_network_action_v1, build_privacy_release_orchard_network_action_v1,
-    build_privacy_release_pq_masp_network_actions_v1, build_privacy_release_vega_network_action_v1,
+    build_privacy_release_pq_masp_network_actions_v1,
     build_privacy_release_verange_network_action_v1,
     build_privacy_release_zk_ace_network_action_v1,
 };
 use retained_native::{run_ivm_private_note_stage_v1, run_pq_masp_stage_v1};
-#[cfg(test)]
-use vega::{
-    VEGA_RELEASE_ACTION_INDEX_V1, VEGA_RELEASE_CREATION_TIME_MS_V1, VEGA_RELEASE_NONCE_V1,
-    VEGA_RELEASE_TRUSTED_TIMESTAMP_MS_V1, refresh_vega_device_authentication_digest_v1,
-    require_vega_release_production_native_rejection_v1, vega_release_fixture_v1,
-    vega_release_transaction_context_v1, verify_vega_release_production_envelope_v1,
-};
-use vega::{
-    VEGA_RELEASE_MC_MAX_CIRCUIT_VARIABLES_V1, VEGA_RELEASE_MC_RELAXED_SUMCHECK_ROUNDS_V1,
-    VEGA_RELEASE_MC_TOTAL_APP_CONSTRAINTS_V1, run_vega_stage_v1,
-};
-use zk_x509::run_zk_x509_stage_v1;
-pub use zk_x509::{
-    PrivacyReleaseZkX509NetworkActionsV1, PrivacyReleaseZkX509ResourceCertificateV1,
-    PrivacyReleaseZkX509ResourceEnvironmentV1, PrivacyReleaseZkX509ResourceObservationV1,
-    PrivacyReleaseZkX509ResourceProcessLimitsV1, PrivacyReleaseZkX509SemanticReplayV1,
-    build_privacy_release_zk_x509_network_actions_v1,
-    build_privacy_release_zk_x509_resource_certificate_v1,
-    build_privacy_release_zk_x509_semantic_replay_v1, privacy_release_expectation_capture_open_v1,
-    privacy_release_expectation_fixture_matches_v1, privacy_release_process_profile_v1,
-    privacy_release_zk_x509_resource_certificate_matches_source_v1,
-    privacy_release_zk_x509_resource_environment_v1,
-    validate_privacy_release_zk_x509_resource_capture_v1,
-};
-#[cfg(test)]
-use zk_x509::{
-    ZK_X509_RELEASE_PUBLIC_MATERIAL_DOMAIN_V1, zk_x509_release_public_statement_material_v1,
-};
 fn release_network_id_from_genesis_hash(hash: [u8; 32]) -> iroha_data_model::NetworkId {
     iroha_data_model::NetworkId::from_genesis_hash(iroha_crypto::HashOf::<
         iroha_data_model::block::BlockHeader,
@@ -124,12 +94,6 @@ use crate::privacy_engines::{
         pq_masp_release_fixture_v1, pq_masp_release_invalid_path_fixture_v1,
         pq_masp_release_successor_replay_fixture_v1, prove_pq_masp_v1_with_rng, verify_pq_masp_v1,
     },
-    vega::{
-        VEGA_MDL_PUBLIC_INPUT_COUNT_V1, VEGA_PRIVACY_ACTION_INDEX_V1, VegaMdlConsensusBindingV1,
-        VegaMdlWitnessV1, VegaPrivacyActionPublicInputV1, VegaPrivacyActionTransactionContextV1,
-        VegaPrivacyActionWitnessMaterialV1, derive_device_authentication_digest_v1,
-        prepare_vega_privacy_action_with_rng_v1, prove_mdl_figure9_v1, verify_mdl_figure9_v1,
-    },
     verange::{
         MAX_VERANGE_TYPE1_BATCH_COMMITMENTS_V1, MAX_VERANGE_TYPE1_BATCH_PROOF_BYTES_V1,
         VeRangeBitLengthV1, VeRangeParametersV1, VeRangeType1BatchStatementV1, commit, prove_batch,
@@ -143,46 +107,18 @@ use crate::privacy_engines::{
         FRI_ROUNDS as ZK_ACE_FRI_ROUNDS_V1, QUERY_COUNT as ZK_ACE_QUERY_COUNT_V1,
         TRACE_LOG2 as ZK_ACE_TRACE_LOG2_V1,
     },
-    zk_ams::{
-        MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1, MAX_ZK_AMS_LSAG_PROOF_BYTES_V1,
-        ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1, ZK_AMS_MAX_RING_SIZE_V1, ZK_AMS_MIN_RING_SIZE_V1,
-        ZK_AMS_PRIVACY_ACTION_INDEX_V1, ZkAmsBatchCredentialWitnessV1,
-        ZkAmsPreparedPrivacyActionV1, ZkAmsPrivacyActionEffectV1, ZkAmsPrivacyActionGovernanceV1,
-        ZkAmsPrivacyActionTransactionContextV1, ZkAmsSeedSecretV1,
-        prepare_zk_ams_batch_admission_privacy_action_with_rng_v1,
-        prepare_zk_ams_provision_account_transaction_intent_v1,
-        prepare_zk_ams_provision_privacy_action_with_rng_v1,
-        sign_prepared_zk_ams_privacy_action_v1,
-        validate_zk_ams_privacy_action_transaction_intent_v1, verify_zk_ams_batch_admission_v1,
-        verify_zk_ams_provision_statement_v1, zk_ams_batch_admission_adversarial_wires_v1,
-        zk_ams_generator_digest_v1, zk_ams_key_image_v1, zk_ams_registry_transition_root_v1,
-        zk_ams_seed_public_key_v1,
-    },
-    zk_x509::{
-        engine::{prove_zk_x509_credential_proof_v1_with_rng, verify_zk_x509_credential_proof_v1},
-        profile::{
-            ZK_X509_MAX_CHAIN_DEPTH_V1, ZK_X509_MAX_CRL_ENTRIES_V1,
-            ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1, ZK_X509_PROVER_ADDRESS_SPACE_CEILING_BYTES_V1,
-            ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1, ZK_X509_PROVER_TARGET_SECONDS_V1,
-        },
-        relation::release_fixture::{
-            ZkX509ReleaseResourceShapeV1, build_zk_x509_release_fixture_v1,
-        },
-    },
 };
 use crate::{
     privacy_profiles::{CompiledPrivacyProfileV1, compiled_privacy_profile_v1},
-    privacy_state::{PrivacyZkX509AuthoritativeStateV1, derive_privacy_pgc_account_state_root_v1},
+    privacy_state::derive_privacy_pgc_account_state_root_v1,
     privacy_verifier::{
-        PrivacyVerificationContextV1, PrivacyVerificationErrorV1, PrivacyZkX509VerificationStateV1,
-        VerifiedPrivacyLedgerEffectsV1, validate_vega_authoritative_issuer_binding_v1,
+        PrivacyVerificationContextV1, PrivacyVerificationErrorV1, VerifiedPrivacyLedgerEffectsV1,
         verify_privacy_envelope_v1,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use core::{
     fmt,
-    mem::size_of,
     num::{NonZeroU32, NonZeroU64},
     time::Duration,
 };
@@ -199,29 +135,17 @@ use iroha_data_model::{
         BOOTLE_LANTERN_ATTRIBUTE_COUNT_V1, BOOTLE_LANTERN_MAX_ALLOWED_VALUES_PER_ATTRIBUTE_V1,
         BOOTLE_LANTERN_MAX_DISCLOSED_ATTRIBUTES_V1, BootleLanternAllowedAttributeValuesV1,
         BootleLanternAttributeValueV1, BootleLanternDisclosedAttributeV1,
-        IrohaBootleLanternAnoncredStatementV1, IrohaZkAmsProofV1, IrohaZkAmsStatementV1,
-        IrohaZkX509StarkP256StatementV1, OrchardHalo2ActionsStatementV1, PrivacyChallengeV1,
-        PrivacyCompiledProfileSnapshotV1, PrivacyConsensusLimitsV1,
-        PrivacyCredentialDocumentTypeV1, PrivacyEngineIdV1, PrivacyIssuerIdV1,
+        IrohaBootleLanternAnoncredStatementV1, OrchardHalo2ActionsStatementV1,
+        PrivacyCompiledProfileSnapshotV1, PrivacyConsensusLimitsV1, PrivacyIssuerIdV1,
         PrivacyJindoFieldElementV1, PrivacyNamespaceScopeV1, PrivacyNativeConsensusBindingV1,
         PrivacyOrchardActionV1, PrivacyP256CiphertextV1, PrivacyP256PointV1, PrivacyParameterIdV1,
         PrivacyPgcAccountV1, PrivacyPgcBootstrapProofBytesV1, PrivacyPolicyDigestV1,
         PrivacyPolicyIdV1, PrivacyPoolIdV1, PrivacyPoolNamespaceV1, PrivacyProofBytesV1,
-        PrivacyProofSystemIdV1, PrivacyRootV1, PrivacyRuntimeNamespaceV1,
-        PrivacyRuntimePgcAccountBootstrapV1, PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProofV1,
-        PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1, PrivacyRuntimeStatementV1,
-        PrivacySessionTranscriptDigestV1, PrivacyStatementContextV1,
-        PrivacyTransactionIntentDigestV1, PrivacyValueBalanceDirectionV1, PrivacyValueBalanceV1,
-        PrivacyVegaIssuerRecordLifecycleV1, PrivacyVegaIssuerRecordV1, PrivacyVegaMdlDateV1,
-        PrivacyVegaMdlDigestAlgorithmV1, PrivacyVegaMdlNamespaceV1,
-        PrivacyVegaMdlSignatureAlgorithmV1, PrivacyZkAmsActionV1, PrivacyZkAmsAdmissionAnchorV1,
-        PrivacyZkAmsBatchAdmissionV1, PrivacyZkAmsCredentialNonceV1, PrivacyZkAmsKeyImageV1,
-        PrivacyZkAmsPersonhoodCredentialV1, PrivacyZkAmsProvisionAccountV1,
-        PrivacyZkAmsRegistryIdV1, PrivacyZkAmsRegistryRecordDigestV1, PrivacyZkAmsSeedPublicKeyV1,
-        PrivacyZkAmsSubjectCommitmentV1, TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1,
-        VegaExistingCredentialStatementV1, ZK_AMS_PHC_VERSION_V1,
-        ZK_X509_MAX_DISCLOSED_ATTRIBUTES_V1, ZkAcePqAuthorizationStatementV1,
-        zk_ams_issuer_policy_record_digest_v1, zk_ams_registry_record_digest_v1,
+        PrivacyRootV1, PrivacyRuntimeNamespaceV1, PrivacyRuntimePgcAccountBootstrapV1,
+        PrivacyRuntimeProofEnvelopeV1, PrivacyRuntimeProofV1, PrivacyRuntimeProtocolIdV1,
+        PrivacyRuntimeStatementV1, PrivacyStatementContextV1, PrivacyTransactionIntentDigestV1,
+        PrivacyValueBalanceDirectionV1, PrivacyValueBalanceV1,
+        TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1, ZkAcePqAuthorizationStatementV1,
     },
     transaction::{FeePaymentIntent, TransactionBuilder, TransactionPayload},
     zk::{ZkAcePrivacyPublicInputsV1, derive_zk_ace_privacy_authorization_digest},
@@ -229,10 +153,6 @@ use iroha_data_model::{
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
-use iroha_zkp_halo2::vega::{
-    MAX_VEGA_PROOF_BYTES_V1, VegaMdlProverConfigV1, ZkAmsMaskedProverConfigV1,
-    vega_mdl_proof_dimensions_v1,
-};
 use norito::{
     codec::{Decode, Encode},
     derive::{JsonDeserialize, JsonSerialize},
@@ -243,11 +163,6 @@ use orchard::{
     tree::MerkleHashOrchard,
     value::NoteValue,
 };
-use p256::ecdsa::{
-    Signature as P256Signature, SigningKey as P256SigningKey, signature::hazmat::PrehashSigner as _,
-};
-use p256::elliptic_curve::PrimeField as _;
-use rand::{SeedableRng as _, rngs::StdRng};
 
 use sha2::{Digest, Sha256};
 /// Evidence schema version. Any incompatible change requires a new version.
@@ -268,22 +183,6 @@ pub const PRIVACY_RELEASE_MAX_PROOF_ARTIFACTS_V1: usize = 2;
 /// There is one artifact per stage plus a second, state-lineage artifact for
 /// both positive/maximum anonymous-PGC stages and all four ZK-AMS stages.
 pub const PRIVACY_RELEASE_PROOF_ARTIFACT_COUNT_V1: usize = PRIVACY_RELEASE_STAGE_COUNT_V1 + 6;
-/// Canonical protocol-specific process profile for one isolated release stage.
-///
-/// Resident-set and virtual-address-space ceilings describe different
-/// operating-system bounds. A fixed profile carries both so the release runner
-/// cannot substitute a broader or narrower `RLIMIT_AS` containment limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrivacyReleaseProcessProfileV1 {
-    /// Protocol whose isolated stages must use this exact profile.
-    pub protocol_id: PrivacyRuntimeProtocolIdV1,
-    /// Exact wall-clock ceiling for one stage, in milliseconds.
-    pub elapsed_ceiling_millis: u64,
-    /// Exact resident-set high-water ceiling for one stage, in bytes.
-    pub peak_rss_ceiling_bytes: u64,
-    /// Exact virtual-address-space containment ceiling for one stage, in bytes.
-    pub address_space_ceiling_bytes: u64,
-}
 /// Failure to establish the one immutable release-evidence Rayon topology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrivacyReleaseRayonPoolErrorV1 {
@@ -778,8 +677,8 @@ impl PrivacyReleaseResourceFactsV1 {
 }
 /// Return the frozen resource facts for one implemented release stage.
 ///
-/// `None` is reserved for a protocol whose closed implementation does not define the selected
-/// stage. Every exact-12 first-release coordinate has a frozen resource profile.
+/// `None` means that no engine is compiled for the protocol: Ironwood is outside the exact-12
+/// schedule, and ZK-AMS, Vega and ZK-X509 keep only their on-chain identity.
 #[must_use]
 pub fn privacy_release_resource_facts_v1(
     protocol_id: PrivacyRuntimeProtocolIdV1,
@@ -787,7 +686,11 @@ pub fn privacy_release_resource_facts_v1(
 ) -> Option<PrivacyReleaseResourceFactsV1> {
     let maximum = case_kind == PrivacyReleaseCaseKindV1::MaximumShapeResource;
     let facts = match protocol_id {
-        PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1 => return None,
+        // No engine is compiled for these protocols, so there is no stage to size.
+        PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1
+        | PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
+        | PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1
+        | PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => return None,
         PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1 => PrivacyReleaseResourceFactsV1 {
             primary_units: ZK_ACE_RELEASE_TRACE_ROWS_V1,
             primary_ceiling: ZK_ACE_RELEASE_TRACE_ROWS_V1,
@@ -815,51 +718,6 @@ pub fn privacy_release_resource_facts_v1(
             secondary_ceiling: 64,
             relation_depth: if maximum { 8 } else { 6 },
             relation_depth_ceiling: 8,
-        },
-        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1 => {
-            let ring_size = if maximum {
-                ZK_AMS_MAX_RING_SIZE_V1
-            } else {
-                ZK_AMS_MIN_RING_SIZE_V1
-            };
-            let ring_size = u64::try_from(ring_size).ok()?;
-            let batch_ceiling = u64::try_from(ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1).ok()?;
-            PrivacyReleaseResourceFactsV1 {
-                primary_units: ring_size,
-                primary_ceiling: u64::try_from(ZK_AMS_MAX_RING_SIZE_V1).ok()?,
-                secondary_units: batch_ceiling,
-                secondary_ceiling: batch_ceiling,
-                relation_depth: ring_size,
-                relation_depth_ceiling: u64::try_from(ZK_AMS_MAX_RING_SIZE_V1).ok()?,
-            }
-        }
-        PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => PrivacyReleaseResourceFactsV1 {
-            primary_units: VEGA_RELEASE_MC_TOTAL_APP_CONSTRAINTS_V1,
-            primary_ceiling: VEGA_RELEASE_MC_TOTAL_APP_CONSTRAINTS_V1,
-            secondary_units: VEGA_RELEASE_MC_MAX_CIRCUIT_VARIABLES_V1,
-            secondary_ceiling: VEGA_RELEASE_MC_MAX_CIRCUIT_VARIABLES_V1,
-            relation_depth: VEGA_RELEASE_MC_RELAXED_SUMCHECK_ROUNDS_V1,
-            relation_depth_ceiling: VEGA_RELEASE_MC_RELAXED_SUMCHECK_ROUNDS_V1,
-        },
-        PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => PrivacyReleaseResourceFactsV1 {
-            primary_units: if maximum {
-                u64::try_from(ZK_X509_MAX_CHAIN_DEPTH_V1).ok()?
-            } else {
-                2
-            },
-            primary_ceiling: u64::try_from(ZK_X509_MAX_CHAIN_DEPTH_V1).ok()?,
-            secondary_units: if maximum {
-                u64::try_from(ZK_X509_MAX_DISCLOSED_ATTRIBUTES_V1).ok()?
-            } else {
-                1
-            },
-            secondary_ceiling: u64::try_from(ZK_X509_MAX_DISCLOSED_ATTRIBUTES_V1).ok()?,
-            relation_depth: if maximum {
-                u64::try_from(ZK_X509_MAX_CRL_ENTRIES_V1).ok()?
-            } else {
-                0
-            },
-            relation_depth_ceiling: u64::try_from(ZK_X509_MAX_CRL_ENTRIES_V1).ok()?,
         },
         PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1 => {
             let ring_degree = u64::try_from(JINDO_RING_DEGREE_V1).ok()?;
@@ -1184,15 +1042,6 @@ pub fn privacy_release_proof_artifact_ceiling_v1(
         (PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1, _, 0) => {
             u64::try_from(MAX_VERANGE_TYPE1_BATCH_PROOF_BYTES_V1).ok()
         }
-        (PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1, _, 0) => {
-            u64::try_from(MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1).ok()
-        }
-        (PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1, _, 1) => {
-            u64::try_from(MAX_ZK_AMS_LSAG_PROOF_BYTES_V1).ok()
-        }
-        (PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1, _, 0) => {
-            u64::try_from(MAX_VEGA_PROOF_BYTES_V1).ok()
-        }
         (PrivacyRuntimeProtocolIdV1::IrohaJindoPolynomialCommitmentV1, _, 0) => {
             u64::try_from(JINDO_NATIVE_PROOF_BYTES_V1).ok()
         }
@@ -1214,9 +1063,6 @@ pub fn privacy_release_proof_artifact_ceiling_v1(
         }
         (PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1, _, 0) => {
             Some(u64::from(ZK_ACE_PRIVACY_MAX_PROOF_BYTES_V1))
-        }
-        (PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1, _, 0) => {
-            Some(u64::from(ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1))
         }
         _ => None,
     }
@@ -1283,7 +1129,10 @@ pub fn run_privacy_release_stage_v1(
     case_kind: PrivacyReleaseCaseKindV1,
 ) -> Result<PrivacyReleaseStageEvidenceV1, PrivacyReleaseEvidenceErrorV1> {
     let material = match protocol_id {
-        PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1 => {
+        PrivacyRuntimeProtocolIdV1::IronwoodHalo2ActionsV1
+        | PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
+        | PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1
+        | PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => {
             return Err(PrivacyReleaseEvidenceErrorV1 {
                 protocol_id,
                 case_kind,
@@ -1324,13 +1173,6 @@ pub fn run_privacy_release_stage_v1(
                 }
             })?
         }
-        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1 => {
-            run_zk_ams_stage_v1(case_kind).map_err(|class| PrivacyReleaseEvidenceErrorV1 {
-                protocol_id,
-                case_kind,
-                class,
-            })?
-        }
         PrivacyRuntimeProtocolIdV1::ZkAcePqAuthorizationV1 => run_zk_ace_stage_v1(case_kind)
             .map_err(|class| PrivacyReleaseEvidenceErrorV1 {
                 protocol_id,
@@ -1359,18 +1201,6 @@ pub fn run_privacy_release_stage_v1(
                 class,
             })?
         }
-        PrivacyRuntimeProtocolIdV1::VegaExistingCredentialZkV1 => run_vega_stage_v1(case_kind)
-            .map_err(|class| PrivacyReleaseEvidenceErrorV1 {
-                protocol_id,
-                case_kind,
-                class,
-            })?,
-        PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1 => run_zk_x509_stage_v1(case_kind)
-            .map_err(|class| PrivacyReleaseEvidenceErrorV1 {
-                protocol_id,
-                case_kind,
-                class,
-            })?,
     };
     let expected_resources = privacy_release_resource_facts_v1(protocol_id, case_kind).ok_or(
         PrivacyReleaseEvidenceErrorV1 {
@@ -2879,1156 +2709,10 @@ iroha_core_privacy::privacy_engines::bootle_lantern::issuer::BootleLanternIssuan
         failure_class,
     })
 }
-const ZK_AMS_RELEASE_GENESIS_HASH_V1: [u8; 32] = [0x11; 32];
-const ZK_AMS_RELEASE_BLOCK_TIMESTAMP_MS_V1: u64 = 1_785_024_000_000;
-const ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1: u32 = ZK_AMS_PRIVACY_ACTION_INDEX_V1;
-const ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1: u32 = ZK_AMS_PRIVACY_ACTION_INDEX_V1;
-const ZK_AMS_RELEASE_ADMISSION_CREATION_TIME_MS_V1: u64 = ZK_AMS_RELEASE_BLOCK_TIMESTAMP_MS_V1 - 2;
-const ZK_AMS_RELEASE_PROVISION_CREATION_TIME_MS_V1: u64 = ZK_AMS_RELEASE_BLOCK_TIMESTAMP_MS_V1 - 1;
-const ZK_AMS_RELEASE_ADMISSION_NONCE_V1: u32 = 21;
-const ZK_AMS_RELEASE_PROVISION_NONCE_V1: u32 = 22;
-fn run_zk_ams_stage_v1(
-    case_kind: PrivacyReleaseCaseKindV1,
-) -> Result<StageMaterialV1, PrivacyReleaseEvidenceErrorClassV1> {
-    let maximum = case_kind == PrivacyReleaseCaseKindV1::MaximumShapeResource;
-    let ring_size = if maximum {
-        ZK_AMS_MAX_RING_SIZE_V1
-    } else {
-        ZK_AMS_MIN_RING_SIZE_V1
-    };
-    let ring = zk_ams_sorted_ring_v1(ring_size)?;
-    let admission =
-        zk_ams_admission_lineage_material_v1(&ring, ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1, case_kind)?;
-    let signer_index = if maximum { ring_size / 2 } else { 5 };
-    let signer_secret = &ring
-        .get(signer_index)
-        .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-        .1;
-    let key_image = zk_ams_key_image_v1(signer_secret)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let expected_statement = zk_ams_provision_statement_v1(
-        &ring,
-        key_image,
-        admission.next_root,
-        admission.next_epoch,
-        admission.next_registry_record_digest,
-    )?;
-    let governance = ZkAmsPrivacyActionGovernanceV1 {
-        issuer_id: expected_statement.issuer_id,
-        issuer_public_key: expected_statement.issuer_public_key,
-        issuer_policy_record_digest: expected_statement.issuer_policy_record_digest,
-        registry_id: expected_statement.registry_id,
-        registry_record_digest: expected_statement.registry_record_digest,
-        policy_id: expected_statement.policy_id,
-        policy_digest: expected_statement.policy_digest,
-    };
-    let PrivacyZkAmsActionV1::ProvisionAccount(provision_action) =
-        expected_statement.action.clone()
-    else {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    };
-    let provision_context = zk_ams_provision_transaction_context_v1()?;
-    let admission_intent = validate_zk_ams_privacy_action_transaction_intent_v1(
-        &zk_ams_admission_transaction_context_v1()?,
-        &admission.statement,
-    )
-    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    let provision_intent = validate_zk_ams_privacy_action_transaction_intent_v1(
-        &provision_context,
-        &expected_statement,
-    )
-    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    if admission_intent == provision_intent {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let mut random_source = EvidenceRng06::new(stage_seed_v1(
-        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
-        case_kind,
-    ));
-    let prepared = prepare_zk_ams_provision_privacy_action_with_rng_v1(
-        &provision_context,
-        governance,
-        provision_action,
-        signer_index,
-        signer_secret,
-        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        &mut random_source,
-    )
-    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::NativeProverRejected)?;
-    let (statement, provision_proof_bytes) = zk_ams_prepared_release_material_v1(
-        prepared,
-        ZkAmsPrivacyActionEffectV1::ProvisionAccount,
-    )?;
-    if statement != expected_statement {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let binding = zk_ams_binding_v1(&statement)?;
-    let provision_effect =
-        verify_zk_ams_provision_statement_v1(&statement, &binding, &provision_proof_bytes)
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::NativeVerifierRejected)?;
-    let authoritative_network_id =
-        release_network_id_from_genesis_hash(ZK_AMS_RELEASE_GENESIS_HASH_V1);
-    if statement.context.network_id != authoritative_network_id
-        || statement.context.action_index != ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    verify_zk_ams_release_production_envelope_v1(
-        &statement,
-        &provision_proof_bytes,
-        &authoritative_network_id,
-        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
-    )?;
-    let PrivacyZkAmsActionV1::ProvisionAccount(provision) = &statement.action else {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    };
-    if provision.admitted_seed_key_ring.len() != ring_size
-        || provision_effect.ring != provision.admitted_seed_key_ring
-        || provision_effect.key_image != provision.key_image
-        || provision.account_registry_root != admission.next_root
-        || provision.account_registry_root_epoch != admission.next_epoch
-        || statement.registry_record_digest != admission.next_registry_record_digest
-        || provision.admitted_seed_key_ring != admission.admitted_seed_key_ring
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let provision_original_material = zk_ams_statement_material_v1(&statement, &binding)?;
-    let secondary_units = u64::try_from(admission.anchor_count)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    let (public_statement_material, proof_artifacts, failure_class) = match case_kind {
-        PrivacyReleaseCaseKindV1::PositiveCanonicalEndToEnd
-        | PrivacyReleaseCaseKindV1::MaximumShapeResource => {
-            if provision.admitted_seed_key_ring.len() != ZK_AMS_MAX_RING_SIZE_V1 && maximum {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-            }
-            if admission.anchor_count != ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1 {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-            }
-            let public_statement_material = ordered_public_statement_material_v1(
-                PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
-                &[
-                    admission.public_statement_material.as_slice(),
-                    provision_original_material.as_slice(),
-                ],
-            )?;
-            (
-                public_statement_material,
-                zk_ams_release_proof_artifacts_v1(admission.proof, provision_proof_bytes),
-                PrivacyReleaseFailureClassV1::NotApplicable,
-            )
-        }
-        PrivacyReleaseCaseKindV1::PublicStatementBindingMutation => {
-            let mut mutated_admission = admission.statement.clone();
-            let PrivacyZkAmsActionV1::BatchAdmission(batch) = &mut mutated_admission.action else {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-            };
-            batch.next_account_registry_root = PrivacyRootV1::new([0x39; 32]);
-            let mutated_admission_binding = zk_ams_binding_v1(&mutated_admission)?;
-            if verify_zk_ams_batch_admission_v1(
-                &mutated_admission,
-                &mutated_admission_binding,
-                &admission.proof,
-            )
-            .is_ok()
-                || verify_zk_ams_release_production_envelope_v1(
-                    &mutated_admission,
-                    &admission.proof,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                )
-                .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::PublicStatementMutationAccepted);
-            }
-            let mut mutated_provision = statement.clone();
-            let PrivacyZkAmsActionV1::ProvisionAccount(provision) = &mut mutated_provision.action
-            else {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-            };
-            provision.account_registry_root = PrivacyRootV1::new([0x38; 32]);
-            let mutated_provision_binding = zk_ams_binding_v1(&mutated_provision)?;
-            if verify_zk_ams_provision_statement_v1(
-                &mutated_provision,
-                &mutated_provision_binding,
-                &provision_proof_bytes,
-            )
-            .is_ok()
-                || verify_zk_ams_release_production_envelope_v1(
-                    &mutated_provision,
-                    &provision_proof_bytes,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
-                )
-                .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::PublicStatementMutationAccepted);
-            }
-            let mut wrong_network = admission.statement.clone();
-            wrong_network.context.network_id = release_network_id_from_genesis_hash([0x12; 32]);
-            let wrong_network_binding = zk_ams_binding_v1(&wrong_network)?;
-            if verify_zk_ams_batch_admission_v1(
-                &wrong_network,
-                &wrong_network_binding,
-                &admission.proof,
-            )
-            .is_ok()
-                || verify_zk_ams_release_production_envelope_v1(
-                    &wrong_network,
-                    &admission.proof,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                )
-                .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::PublicStatementMutationAccepted);
-            }
-            let mut wrong_transaction = statement.clone();
-            wrong_transaction.context.transaction_intent_digest =
-                admission.statement.context.transaction_intent_digest;
-            let wrong_transaction_binding = zk_ams_binding_v1(&wrong_transaction)?;
-            if verify_zk_ams_provision_statement_v1(
-                &wrong_transaction,
-                &wrong_transaction_binding,
-                &provision_proof_bytes,
-            )
-            .is_ok()
-                || verify_zk_ams_release_production_envelope_v1(
-                    &wrong_transaction,
-                    &provision_proof_bytes,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
-                )
-                .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::PublicStatementMutationAccepted);
-            }
-            let mutated_admission_material =
-                zk_ams_statement_material_v1(&mutated_admission, &mutated_admission_binding)?;
-            let mutated_provision_material =
-                zk_ams_statement_material_v1(&mutated_provision, &mutated_provision_binding)?;
-            (
-                ordered_public_statement_material_v1(
-                    PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
-                    &[
-                        mutated_admission_material.as_slice(),
-                        mutated_provision_material.as_slice(),
-                    ],
-                )?,
-                zk_ams_release_proof_artifacts_v1(admission.proof, provision_proof_bytes),
-                PrivacyReleaseFailureClassV1::PublicStatementBindingRejected,
-            )
-        }
-        PrivacyReleaseCaseKindV1::ProofCorruptionAndTruncation => {
-            let admission_binding = zk_ams_binding_v1(&admission.statement)?;
-            let mut corrupt_batch_header = admission.proof.clone();
-            let first = corrupt_batch_header
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
-            if verify_zk_ams_batch_admission_v1(
-                &admission.statement,
-                &admission_binding,
-                &corrupt_batch_header,
-            )
-            .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
-            }
-            require_zk_ams_release_production_native_rejection_v1(
-                verify_zk_ams_release_production_envelope_v1(
-                    &admission.statement,
-                    &corrupt_batch_header,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                ),
-                PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-            )?;
-            let mut corrupt_batch_interior = admission.proof.clone();
-            let interior_index = corrupt_batch_interior.len() / 2;
-            let interior = corrupt_batch_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
-            if verify_zk_ams_batch_admission_v1(
-                &admission.statement,
-                &admission_binding,
-                &corrupt_batch_interior,
-            )
-            .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
-            }
-            require_zk_ams_release_production_native_rejection_v1(
-                verify_zk_ams_release_production_envelope_v1(
-                    &admission.statement,
-                    &corrupt_batch_interior,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                ),
-                PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-            )?;
-            let truncated_batch = admission
-                .proof
-                .get(..admission.proof.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            if verify_zk_ams_batch_admission_v1(
-                &admission.statement,
-                &admission_binding,
-                truncated_batch,
-            )
-            .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted);
-            }
-            require_zk_ams_release_production_native_rejection_v1(
-                verify_zk_ams_release_production_envelope_v1(
-                    &admission.statement,
-                    truncated_batch,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                ),
-                PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted,
-            )?;
-            for malformed_batch in zk_ams_batch_admission_adversarial_wires_v1(
-                &admission.proof,
-                admission.anchor_count,
-            )
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-            {
-                if verify_zk_ams_batch_admission_v1(
-                    &admission.statement,
-                    &admission_binding,
-                    &malformed_batch,
-                )
-                .is_ok()
-                {
-                    return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
-                }
-                require_zk_ams_release_production_native_rejection_v1(
-                    verify_zk_ams_release_production_envelope_v1(
-                        &admission.statement,
-                        &malformed_batch,
-                        &authoritative_network_id,
-                        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                        ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                    ),
-                    PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-                )?;
-            }
-            let submax_admission = zk_ams_admission_lineage_material_v1(
-                &ring,
-                ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1 - 1,
-                case_kind,
-            )?;
-            if submax_admission.anchor_count != ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1 - 1 {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-            }
-            let submax_binding = zk_ams_binding_v1(&submax_admission.statement)?;
-            let submax_malformed = zk_ams_batch_admission_adversarial_wires_v1(
-                &submax_admission.proof,
-                submax_admission.anchor_count,
-            )
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            if submax_malformed.len() != 5 {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-            }
-            for malformed_batch in submax_malformed {
-                if verify_zk_ams_batch_admission_v1(
-                    &submax_admission.statement,
-                    &submax_binding,
-                    &malformed_batch,
-                )
-                .is_ok()
-                {
-                    return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
-                }
-                require_zk_ams_release_production_native_rejection_v1(
-                    verify_zk_ams_release_production_envelope_v1(
-                        &submax_admission.statement,
-                        &malformed_batch,
-                        &authoritative_network_id,
-                        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                        ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                    ),
-                    PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-                )?;
-            }
-            let oversized_batch_len = usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
-                .expect("closed Taira proof-byte ceiling fits usize")
-                .checked_add(1)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            let mut oversized_batch = vec![0_u8; oversized_batch_len];
-            oversized_batch[0] = 1;
-            if verify_zk_ams_batch_admission_v1(
-                &admission.statement,
-                &admission_binding,
-                &oversized_batch,
-            )
-            .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
-            }
-            require_zk_ams_release_production_admission_rejection_v1(
-                verify_zk_ams_release_production_envelope_v1(
-                    &admission.statement,
-                    &oversized_batch,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-                ),
-                PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-            )?;
-            let mut corrupt_provision_header = provision_proof_bytes.clone();
-            let first = corrupt_provision_header
-                .first_mut()
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *first ^= 0x80;
-            if verify_zk_ams_provision_statement_v1(&statement, &binding, &corrupt_provision_header)
-                .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
-            }
-            require_zk_ams_release_production_native_rejection_v1(
-                verify_zk_ams_release_production_envelope_v1(
-                    &statement,
-                    &corrupt_provision_header,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
-                ),
-                PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-            )?;
-            let mut corrupt_provision_interior = provision_proof_bytes.clone();
-            let interior_index = corrupt_provision_interior.len() / 2;
-            let interior = corrupt_provision_interior
-                .get_mut(interior_index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            *interior ^= 0x01;
-            if verify_zk_ams_provision_statement_v1(
-                &statement,
-                &binding,
-                &corrupt_provision_interior,
-            )
-            .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted);
-            }
-            require_zk_ams_release_production_native_rejection_v1(
-                verify_zk_ams_release_production_envelope_v1(
-                    &statement,
-                    &corrupt_provision_interior,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
-                ),
-                PrivacyReleaseEvidenceErrorClassV1::ProofCorruptionAccepted,
-            )?;
-            let truncated_provision = provision_proof_bytes
-                .get(..provision_proof_bytes.len().saturating_sub(1))
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            if verify_zk_ams_provision_statement_v1(&statement, &binding, truncated_provision)
-                .is_ok()
-            {
-                return Err(PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted);
-            }
-            require_zk_ams_release_production_native_rejection_v1(
-                verify_zk_ams_release_production_envelope_v1(
-                    &statement,
-                    truncated_provision,
-                    &authoritative_network_id,
-                    ZK_AMS_RELEASE_GENESIS_HASH_V1,
-                    ZK_AMS_RELEASE_PROVISION_ACTION_INDEX_V1,
-                ),
-                PrivacyReleaseEvidenceErrorClassV1::ProofTruncationAccepted,
-            )?;
-            (
-                ordered_public_statement_material_v1(
-                    PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
-                    &[
-                        admission.public_statement_material.as_slice(),
-                        provision_original_material.as_slice(),
-                    ],
-                )?,
-                zk_ams_release_proof_artifacts_v1(admission.proof, provision_proof_bytes),
-                PrivacyReleaseFailureClassV1::CanonicalWireCorruptionAndTruncationRejected,
-            )
-        }
-    };
-    Ok(StageMaterialV1 {
-        public_statement_material,
-        proof_artifacts,
-        resources: PrivacyReleaseResourceFactsV1 {
-            primary_units: u64::try_from(ring_size)
-                .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?,
-            primary_ceiling: u64::try_from(ZK_AMS_MAX_RING_SIZE_V1)
-                .expect("closed ZK-AMS ring ceiling fits u64"),
-            secondary_units,
-            secondary_ceiling: u64::try_from(ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1)
-                .expect("closed ZK-AMS admission-batch ceiling fits u64"),
-            relation_depth: u64::try_from(ring_size)
-                .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?,
-            relation_depth_ceiling: u64::try_from(ZK_AMS_MAX_RING_SIZE_V1)
-                .expect("closed ZK-AMS cyclic-response ceiling fits u64"),
-        },
-        failure_class,
-    })
-}
-fn zk_ams_release_proof_artifacts_v1(
-    admission_proof: Vec<u8>,
-    provision_proof: Vec<u8>,
-) -> Vec<ProofArtifactMaterialV1> {
-    vec![
-        ProofArtifactMaterialV1 {
-            proof: admission_proof,
-            proof_bytes_ceiling: u64::try_from(MAX_ZK_AMS_BATCH_ADMISSION_PROOF_BYTES_V1)
-                .expect("closed ZK-AMS batch proof ceiling fits u64"),
-        },
-        ProofArtifactMaterialV1 {
-            proof: provision_proof,
-            proof_bytes_ceiling: u64::try_from(MAX_ZK_AMS_LSAG_PROOF_BYTES_V1)
-                .expect("closed ZK-AMS LSAG proof ceiling fits u64"),
-        },
-    ]
-}
-fn zk_ams_prepared_release_material_v1(
-    prepared: ZkAmsPreparedPrivacyActionV1,
-    expected_effect: ZkAmsPrivacyActionEffectV1,
-) -> Result<(IrohaZkAmsStatementV1, Vec<u8>), PrivacyReleaseEvidenceErrorClassV1> {
-    if prepared.effect() != expected_effect {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let expected_intent = prepared.transaction_intent_digest();
-    let expected_statement_digest = prepared.statement_digest();
-    let expected_envelope_hash = prepared.proof_envelope_hash();
-    let expected_statement_bytes = prepared.statement_bytes();
-    let expected_proof_bytes = prepared.proof_bytes();
-    let expected_envelope_bytes = prepared.encoded_proof_envelope_bytes();
-    let (statement, proof) = {
-        let (intent, submission) = prepared
-            .release_evidence_payload_v1()
-            .privacy_transaction_intent_binding_if_present_v1()
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-            .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-        let submission_envelope = submission.runtime_envelope();
-        if intent.as_bytes() != &expected_intent
-            || submission_envelope.statement_digest.as_bytes() != &expected_statement_digest
-        {
-            return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-        }
-        let PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement) = &submission_envelope.statement
-        else {
-            return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-        };
-        let proof = match (
-            &statement.action,
-            &submission_envelope.proof,
-            expected_effect,
-        ) {
-            (
-                PrivacyZkAmsActionV1::BatchAdmission(_),
-                PrivacyRuntimeProofV1::IrohaZkAmsV1(
-                    IrohaZkAmsProofV1::MaskedRelaxedSpartanBatchAdmission(proof),
-                ),
-                ZkAmsPrivacyActionEffectV1::BatchAdmission,
-            )
-            | (
-                PrivacyZkAmsActionV1::ProvisionAccount(_),
-                PrivacyRuntimeProofV1::IrohaZkAmsV1(
-                    IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(proof),
-                ),
-                ZkAmsPrivacyActionEffectV1::ProvisionAccount,
-            ) => proof.as_bytes(),
-            _ => return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant),
-        };
-        if u32::try_from(proof.len())
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-            != expected_proof_bytes
-            || u32::try_from(
-                submission_envelope
-                    .statement
-                    .canonical_wire_bytes_v1()
-                    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-                    .len(),
-            )
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-                != expected_statement_bytes
-        {
-            return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-        }
-        let encoded_envelope = submission_envelope
-            .canonical_wire_bytes_v1()
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-        if u32::try_from(encoded_envelope.len())
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-            != expected_envelope_bytes
-            || *Hash::new(&encoded_envelope).as_ref() != expected_envelope_hash
-        {
-            return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-        }
-        (statement.clone(), proof.to_vec())
-    };
-    let signer = KeyPair::try_from_seed(vec![39; 32], Algorithm::Ed25519)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let signed_action = sign_prepared_zk_ams_privacy_action_v1(prepared, signer.private_key())
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::NativeProverRejected)?;
-    signed_action
-        .signed_transaction()
-        .verify_signature()
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::NativeVerifierRejected)?;
-    let signed_transaction_bytes =
-        u32::try_from(norito::codec::encode_adaptive(signed_action.signed_transaction()).len())
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    if signed_action.effect() != expected_effect
-        || signed_action.transaction_intent_digest() != expected_intent
-        || signed_action.statement_digest() != expected_statement_digest
-        || signed_action.proof_envelope_hash() != expected_envelope_hash
-        || signed_action.statement_bytes() != expected_statement_bytes
-        || signed_action.proof_bytes() != expected_proof_bytes
-        || signed_action.encoded_proof_envelope_bytes() != expected_envelope_bytes
-        || signed_action.transaction_hash() != *signed_action.signed_transaction().hash().as_ref()
-        || signed_action.adaptive_signed_transaction_bytes() != signed_transaction_bytes
-        || signed_action.signed_transaction().attachments().is_some()
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let (signed_intent, signed_submission) = signed_action
-        .signed_transaction()
-        .payload()
-        .privacy_transaction_intent_binding_if_present_v1()
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-        .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    let signed_submission_envelope = signed_submission.runtime_envelope();
-    let PrivacyRuntimeStatementV1::IrohaZkAmsV1(signed_statement) =
-        &signed_submission_envelope.statement
-    else {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    };
-    if signed_intent.as_bytes() != &expected_intent
-        || signed_submission_envelope.statement_digest.as_bytes() != &expected_statement_digest
-        || signed_statement != &statement
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let signed_proof = match (
-        &signed_statement.action,
-        &signed_submission_envelope.proof,
-        expected_effect,
-    ) {
-        (
-            PrivacyZkAmsActionV1::BatchAdmission(_),
-            PrivacyRuntimeProofV1::IrohaZkAmsV1(
-                IrohaZkAmsProofV1::MaskedRelaxedSpartanBatchAdmission(proof),
-            ),
-            ZkAmsPrivacyActionEffectV1::BatchAdmission,
-        )
-        | (
-            PrivacyZkAmsActionV1::ProvisionAccount(_),
-            PrivacyRuntimeProofV1::IrohaZkAmsV1(
-                IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(proof),
-            ),
-            ZkAmsPrivacyActionEffectV1::ProvisionAccount,
-        ) => proof.as_bytes(),
-        _ => return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant),
-    };
-    let signed_envelope = signed_submission_envelope
-        .canonical_wire_bytes_v1()
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    if signed_proof != proof.as_slice()
-        || u32::try_from(signed_envelope.len())
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-            != expected_envelope_bytes
-        || *Hash::new(&signed_envelope).as_ref() != expected_envelope_hash
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    Ok((statement, proof))
-}
-struct ZkAmsAdmissionLineageMaterialV1 {
-    statement: IrohaZkAmsStatementV1,
-    public_statement_material: Vec<u8>,
-    proof: Vec<u8>,
-    anchor_count: usize,
-    next_root: PrivacyRootV1,
-    next_epoch: u64,
-    next_registry_record_digest: PrivacyZkAmsRegistryRecordDigestV1,
-    admitted_seed_key_ring: Vec<PrivacyZkAmsSeedPublicKeyV1>,
-}
-fn zk_ams_admission_lineage_material_v1(
-    ring: &[([u8; 32], ZkAmsSeedSecretV1)],
-    admission_batch_size: usize,
-    case_kind: PrivacyReleaseCaseKindV1,
-) -> Result<ZkAmsAdmissionLineageMaterialV1, PrivacyReleaseEvidenceErrorClassV1> {
-    if ring.len() < ZK_AMS_MIN_RING_SIZE_V1
-        || ring.len() > ZK_AMS_MAX_RING_SIZE_V1
-        || admission_batch_size == 0
-        || admission_batch_size > ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1
-        || ring.len() < admission_batch_size
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let issuer_signing_key = P256SigningKey::from_bytes((&[7_u8; 32]).into())
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let issuer_id = PrivacyIssuerIdV1::new([0x31; 32]);
-    let policy_id = PrivacyPolicyIdV1::new([0x35; 32]);
-    let registry_id = PrivacyZkAmsRegistryIdV1::new([0x33; 32]);
-    let issuer_public_key = zk_ams_issuer_key_v1()?;
-    let policy_digest = PrivacyPolicyDigestV1::new([0x36; 32]);
-    let issuer_policy_record_digest = zk_ams_issuer_policy_record_digest_v1(
-        issuer_id,
-        policy_id,
-        issuer_public_key,
-        policy_digest,
-    );
-    let credentials = ring
-        .iter()
-        .enumerate()
-        .map(|(index, (public, _))| {
-            let index = u8::try_from(index)
-                .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            let subject_byte = 0x41_u8
-                .checked_add(index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            let nonce_byte = 0x51_u8
-                .checked_add(index)
-                .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            Ok(PrivacyZkAmsPersonhoodCredentialV1 {
-                version: ZK_AMS_PHC_VERSION_V1,
-                issuer_id,
-                policy_id,
-                subject_commitment: PrivacyZkAmsSubjectCommitmentV1::new([subject_byte; 32]),
-                seed_public_key: PrivacyZkAmsSeedPublicKeyV1::new(*public),
-                credential_nonce: PrivacyZkAmsCredentialNonceV1::new([nonce_byte; 32]),
-            })
-        })
-        .collect::<Result<Vec<_>, PrivacyReleaseEvidenceErrorClassV1>>()?;
-    let all_anchors = credentials
-        .iter()
-        .map(|credential| PrivacyZkAmsAdmissionAnchorV1 {
-            phc_hash: credential.digest(),
-            seed_public_key: credential.seed_public_key,
-        })
-        .collect::<Vec<_>>();
-    let batch_start = ring
-        .len()
-        .checked_sub(admission_batch_size)
-        .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    let prestate_anchors = &all_anchors[..batch_start];
-    let anchors = &all_anchors[batch_start..];
-    let mut current_root = PrivacyRootV1::new([0x37; 32]);
-    let mut current_epoch = 1_u64;
-    for prior_batch in prestate_anchors.chunks(ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1) {
-        let next_epoch = current_epoch
-            .checked_add(1)
-            .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-        let batch_size = u32::try_from(prior_batch.len())
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-        current_root = prior_batch.iter().copied().enumerate().fold(
-            current_root,
-            |prior_root, (index, anchor)| {
-                zk_ams_registry_transition_root_v1(
-                    registry_id,
-                    prior_root,
-                    current_epoch,
-                    next_epoch,
-                    batch_size,
-                    u32::try_from(index).expect("closed ZK-AMS admission index fits u32"),
-                    anchor,
-                )
-            },
-        );
-        current_epoch = next_epoch;
-    }
-    let registry_record_digest = zk_ams_registry_record_digest_v1(
-        issuer_id,
-        registry_id,
-        policy_id,
-        issuer_policy_record_digest,
-        policy_digest,
-        current_root,
-        current_epoch,
-    );
-    let next_epoch = current_epoch
-        .checked_add(1)
-        .ok_or(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    let signatures = credentials[batch_start..]
-        .iter()
-        .map(|credential| {
-            let signature: P256Signature = issuer_signing_key
-                .sign_prehash(credential.digest().as_bytes())
-                .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-            let signature = signature.normalize_s();
-            Ok(<[u8; 64]>::from(signature.to_bytes()))
-        })
-        .collect::<Result<Vec<_>, PrivacyReleaseEvidenceErrorClassV1>>()?;
-    if anchors.len() != admission_batch_size || signatures.len() != admission_batch_size {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let batch_size = u32::try_from(anchors.len())
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    let next_root =
-        anchors
-            .iter()
-            .copied()
-            .enumerate()
-            .fold(current_root, |prior_root, (index, anchor)| {
-                zk_ams_registry_transition_root_v1(
-                    registry_id,
-                    prior_root,
-                    current_epoch,
-                    next_epoch,
-                    batch_size,
-                    u32::try_from(index).expect("closed ZK-AMS admission index fits u32"),
-                    anchor,
-                )
-            });
-    let governance = ZkAmsPrivacyActionGovernanceV1 {
-        issuer_id,
-        issuer_public_key,
-        issuer_policy_record_digest,
-        registry_id,
-        registry_record_digest,
-        policy_id,
-        policy_digest,
-    };
-    let action = PrivacyZkAmsBatchAdmissionV1 {
-        account_registry_root: current_root,
-        account_registry_root_epoch: current_epoch,
-        next_account_registry_root: next_root,
-        next_account_registry_root_epoch: next_epoch,
-        anchors: anchors.to_vec(),
-    };
-    let witnesses = credentials[batch_start..]
-        .iter()
-        .zip(&signatures)
-        .zip(&ring[batch_start..])
-        .map(|((credential, signature), (_, secret))| {
-            ZkAmsBatchCredentialWitnessV1::new(credential, signature, secret)
-        })
-        .collect::<Vec<_>>();
-    if witnesses.len() != admission_batch_size {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let config = ZkAmsMaskedProverConfigV1::new(1)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let mut proof_purpose = Vec::from(b"state-lineage-batch-admission-proof-size".as_slice());
-    proof_purpose.extend_from_slice(
-        &u32::try_from(admission_batch_size)
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-            .to_be_bytes(),
-    );
-    let mut random_source = EvidenceRng06::new(stage_purpose_seed_v1(
-        PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1,
-        case_kind,
-        &proof_purpose,
-    )?);
-    let prepared = prepare_zk_ams_batch_admission_privacy_action_with_rng_v1(
-        &zk_ams_admission_transaction_context_v1()?,
-        governance,
-        action,
-        &witnesses,
-        config,
-        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        &mut random_source,
-    )
-    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::NativeProverRejected)?;
-    let (statement, proof) =
-        zk_ams_prepared_release_material_v1(prepared, ZkAmsPrivacyActionEffectV1::BatchAdmission)?;
-    let binding = zk_ams_binding_v1(&statement)?;
-    let effect = verify_zk_ams_batch_admission_v1(&statement, &binding, &proof)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::NativeVerifierRejected)?;
-    let authoritative_network_id =
-        release_network_id_from_genesis_hash(ZK_AMS_RELEASE_GENESIS_HASH_V1);
-    if statement.context.network_id != authoritative_network_id
-        || statement.context.action_index != ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    verify_zk_ams_release_production_envelope_v1(
-        &statement,
-        &proof,
-        &authoritative_network_id,
-        ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        ZK_AMS_RELEASE_ADMISSION_ACTION_INDEX_V1,
-    )?;
-    if effect.issuer_id != issuer_id
-        || effect.policy_id != policy_id
-        || effect.registry_id != registry_id
-        || effect.current_root != current_root
-        || effect.current_epoch != current_epoch
-        || effect.next_root != next_root
-        || effect.next_epoch != next_epoch
-        || effect.anchors != anchors
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    let next_registry_record_digest = zk_ams_registry_record_digest_v1(
-        issuer_id,
-        registry_id,
-        policy_id,
-        issuer_policy_record_digest,
-        policy_digest,
-        next_root,
-        next_epoch,
-    );
-    let mut public_statement_material = zk_ams_statement_material_v1(&statement, &binding)?;
-    public_statement_material
-        .extend_from_slice(b"iroha.privacy.release.zk-ams.authoritative-prestate-lineage.v1");
-    public_statement_material.extend_from_slice(&1_u64.to_be_bytes());
-    public_statement_material.extend_from_slice(PrivacyRootV1::new([0x37; 32]).as_bytes());
-    public_statement_material.extend_from_slice(
-        &u32::try_from(prestate_anchors.len())
-            .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?
-            .to_be_bytes(),
-    );
-    for anchor in prestate_anchors {
-        public_statement_material.extend_from_slice(anchor.phc_hash.as_bytes());
-        public_statement_material.extend_from_slice(anchor.seed_public_key.as_bytes());
-    }
-    public_statement_material.extend_from_slice(&current_epoch.to_be_bytes());
-    public_statement_material.extend_from_slice(current_root.as_bytes());
-    let admitted_seed_key_ring = all_anchors
-        .iter()
-        .map(|anchor| anchor.seed_public_key)
-        .collect::<Vec<_>>();
-    if admitted_seed_key_ring
-        != ring
-            .iter()
-            .map(|(public, _)| PrivacyZkAmsSeedPublicKeyV1::new(*public))
-            .collect::<Vec<_>>()
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    Ok(ZkAmsAdmissionLineageMaterialV1 {
-        statement,
-        public_statement_material,
-        proof,
-        anchor_count: anchors.len(),
-        next_root,
-        next_epoch,
-        next_registry_record_digest,
-        admitted_seed_key_ring,
-    })
-}
-fn zk_ams_sorted_ring_v1(
-    size: usize,
-) -> Result<Vec<([u8; 32], ZkAmsSeedSecretV1)>, PrivacyReleaseEvidenceErrorClassV1> {
-    let mut ring = (1..=size)
-        .map(|index| {
-            let mut bytes = [0_u8; 32];
-            bytes[0] = u8::try_from(index)
-                .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-            let secret = ZkAmsSeedSecretV1::from_bytes(bytes)
-                .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-            Ok((zk_ams_seed_public_key_v1(&secret), secret))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    ring.sort_by_key(|(public, _)| *public);
-    Ok(ring)
-}
 fn privacy_release_account_v1(seed: u8) -> Result<AccountId, PrivacyReleaseEvidenceErrorClassV1> {
     let key_pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
         .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
     Ok(AccountId::new(key_pair.public_key().clone()))
-}
-fn zk_ams_release_transaction_context_v1(
-    creation_time_ms: u64,
-    nonce: u32,
-) -> Result<ZkAmsPrivacyActionTransactionContextV1, PrivacyReleaseEvidenceErrorClassV1> {
-    Ok(ZkAmsPrivacyActionTransactionContextV1 {
-        network_id: release_network_id_from_genesis_hash(ZK_AMS_RELEASE_GENESIS_HASH_V1),
-        authority: privacy_release_account_v1(39)?,
-        creation_time: Duration::from_millis(creation_time_ms),
-        time_to_live: Some(Duration::from_secs(60)),
-        nonce: NonZeroU32::new(nonce),
-        fee_payment: FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(5_000_000)),
-        metadata: Metadata::default(),
-    })
-}
-fn zk_ams_admission_transaction_context_v1()
--> Result<ZkAmsPrivacyActionTransactionContextV1, PrivacyReleaseEvidenceErrorClassV1> {
-    zk_ams_release_transaction_context_v1(
-        ZK_AMS_RELEASE_ADMISSION_CREATION_TIME_MS_V1,
-        ZK_AMS_RELEASE_ADMISSION_NONCE_V1,
-    )
-}
-fn zk_ams_provision_transaction_context_v1()
--> Result<ZkAmsPrivacyActionTransactionContextV1, PrivacyReleaseEvidenceErrorClassV1> {
-    zk_ams_release_transaction_context_v1(
-        ZK_AMS_RELEASE_PROVISION_CREATION_TIME_MS_V1,
-        ZK_AMS_RELEASE_PROVISION_NONCE_V1,
-    )
-}
-fn zk_ams_issuer_key_v1() -> Result<PrivacyP256PointV1, PrivacyReleaseEvidenceErrorClassV1> {
-    let signing_key = P256SigningKey::from_bytes((&[7_u8; 32]).into())
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let encoded = signing_key.verifying_key().to_sec1_point(true);
-    let bytes: [u8; 33] = encoded
-        .as_bytes()
-        .try_into()
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    Ok(PrivacyP256PointV1::new(bytes))
-}
-fn zk_ams_provision_statement_v1(
-    ring: &[([u8; 32], ZkAmsSeedSecretV1)],
-    key_image: [u8; 32],
-    registry_root: PrivacyRootV1,
-    registry_epoch: u64,
-    registry_record_digest: PrivacyZkAmsRegistryRecordDigestV1,
-) -> Result<IrohaZkAmsStatementV1, PrivacyReleaseEvidenceErrorClassV1> {
-    let issuer_id = PrivacyIssuerIdV1::new([0x31; 32]);
-    let policy_id = PrivacyPolicyIdV1::new([0x35; 32]);
-    let issuer_public_key = zk_ams_issuer_key_v1()?;
-    let policy_digest = PrivacyPolicyDigestV1::new([0x36; 32]);
-    let governance = ZkAmsPrivacyActionGovernanceV1 {
-        issuer_id,
-        issuer_public_key,
-        issuer_policy_record_digest: zk_ams_issuer_policy_record_digest_v1(
-            issuer_id,
-            policy_id,
-            issuer_public_key,
-            policy_digest,
-        ),
-        registry_id: PrivacyZkAmsRegistryIdV1::new([0x33; 32]),
-        registry_record_digest,
-        policy_id,
-        policy_digest,
-    };
-    let action = PrivacyZkAmsProvisionAccountV1 {
-        account_registry_root: registry_root,
-        account_registry_root_epoch: registry_epoch,
-        admitted_seed_key_ring: ring
-            .iter()
-            .map(|(public, _)| PrivacyZkAmsSeedPublicKeyV1::new(*public))
-            .collect(),
-        account_id: privacy_release_account_v1(40)?,
-        key_image: PrivacyZkAmsKeyImageV1::new(key_image),
-    };
-    prepare_zk_ams_provision_account_transaction_intent_v1(
-        &zk_ams_provision_transaction_context_v1()?,
-        governance,
-        action,
-    )
-    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)
-}
-fn zk_ams_binding_v1(
-    statement: &IrohaZkAmsStatementV1,
-) -> Result<TranscriptBindingV1<'_>, PrivacyReleaseEvidenceErrorClassV1> {
-    let statement_digest = PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement.clone())
-        .digest()
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    Ok(TranscriptBindingV1 {
-        network_id: statement.context.network_id.as_bytes(),
-        genesis_hash: ZK_AMS_RELEASE_GENESIS_HASH_V1,
-        action_index: statement.context.action_index,
-        statement_digest: *statement_digest.as_bytes(),
-        parameter_id: *statement.context.parameter_id.as_bytes(),
-        parameter_digest: *statement.context.parameter_digest.as_bytes(),
-        verifier_digest: *statement.context.verifier_digest.as_bytes(),
-        statement_schema_digest: *statement.context.statement_schema_digest.as_bytes(),
-        engine_manifest_digest: *statement.context.engine_manifest_digest.as_bytes(),
-        generator_digest: zk_ams_generator_digest_v1(),
-    })
-}
-fn require_zk_ams_release_production_native_rejection_v1(
-    result: Result<(), PrivacyReleaseEvidenceErrorClassV1>,
-    accepted_class: PrivacyReleaseEvidenceErrorClassV1,
-) -> Result<(), PrivacyReleaseEvidenceErrorClassV1> {
-    match result {
-        Err(PrivacyReleaseEvidenceErrorClassV1::NativeVerifierRejected) => Ok(()),
-        Ok(()) => Err(accepted_class),
-        Err(_) => Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant),
-    }
-}
-fn require_zk_ams_release_production_admission_rejection_v1(
-    result: Result<(), PrivacyReleaseEvidenceErrorClassV1>,
-    accepted_class: PrivacyReleaseEvidenceErrorClassV1,
-) -> Result<(), PrivacyReleaseEvidenceErrorClassV1> {
-    match result {
-        Err(PrivacyReleaseEvidenceErrorClassV1::ProductionEnvelopeRejected) => Ok(()),
-        Ok(()) => Err(accepted_class),
-        Err(_) => Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant),
-    }
-}
-fn verify_zk_ams_release_production_envelope_v1(
-    statement: &IrohaZkAmsStatementV1,
-    proof: &[u8],
-    authoritative_network_id: &NetworkId,
-    genesis_hash: [u8; 32],
-    authoritative_action_index: u32,
-) -> Result<(), PrivacyReleaseEvidenceErrorClassV1> {
-    let profile = compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1)
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::FixtureConstructionFailed)?;
-    let bindings: PrivacyCompiledProfileSnapshotV1 = profile.into();
-    let typed_statement = PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement.clone());
-    let statement_digest = typed_statement
-        .digest()
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    let proof_bytes = PrivacyProofBytesV1::new(proof.to_vec());
-    let action_proof = match &statement.action {
-        PrivacyZkAmsActionV1::BatchAdmission(_) => {
-            IrohaZkAmsProofV1::MaskedRelaxedSpartanBatchAdmission(proof_bytes)
-        }
-        PrivacyZkAmsActionV1::ProvisionAccount(_) => {
-            IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(proof_bytes)
-        }
-    };
-    let envelope = PrivacyRuntimeProofEnvelopeV1::bind_v1(
-        typed_statement,
-        PrivacyRuntimeProofV1::IrohaZkAmsV1(action_proof),
-    )
-    .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::ProductionEnvelopeRejected)?;
-    let limits = PrivacyConsensusLimitsV1::taira_default();
-    let effects = verify_privacy_envelope_v1(
-        &envelope,
-        &PrivacyVerificationContextV1 {
-            profile: &bindings,
-            protocol_limits: &bindings.protocol_limits,
-            consensus_limits: &limits,
-            network_id: authoritative_network_id,
-            genesis_hash,
-            current_height: 2,
-            expected_action_index: authoritative_action_index,
-            block_timestamp_ms: ZK_AMS_RELEASE_BLOCK_TIMESTAMP_MS_V1,
-            pgc_state: None,
-            orchard_state: None,
-            proof_managed_state: None,
-            zk_x509_state: None,
-            bootle_lantern_policy: None,
-            vega_issuer_record: None,
-        },
-    )
-    .map_err(|source| match source {
-        PrivacyVerificationErrorV1::NativeZkAms(_) => {
-            PrivacyReleaseEvidenceErrorClassV1::NativeVerifierRejected
-        }
-        _ => PrivacyReleaseEvidenceErrorClassV1::ProductionEnvelopeRejected,
-    })?;
-    if effects.protocol_id() != PrivacyRuntimeProtocolIdV1::IrohaZkAmsV1
-        || effects.statement_digest() != statement_digest
-        || effects.action_index() != authoritative_action_index
-        || effects.encoded_action_bytes() == 0
-    {
-        return Err(PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant);
-    }
-    Ok(())
-}
-fn zk_ams_statement_material_v1(
-    statement: &IrohaZkAmsStatementV1,
-    binding: &TranscriptBindingV1<'_>,
-) -> Result<Vec<u8>, PrivacyReleaseEvidenceErrorClassV1> {
-    let mut material = PrivacyRuntimeStatementV1::IrohaZkAmsV1(statement.clone())
-        .canonical_wire_bytes_v1()
-        .map_err(|_| PrivacyReleaseEvidenceErrorClassV1::EvidenceInvariant)?;
-    append_p256_binding_material_v1(&mut material, binding);
-    Ok(material)
 }
 const JINDO_RELEASE_GENESIS_HASH_V1: [u8; 32] = [0xa7; 32];
 const JINDO_RELEASE_ACTION_INDEX_V1: u32 = 0;
@@ -4337,9 +3021,7 @@ fn verify_jindo_release_production_envelope_v1(
             pgc_state: None,
             orchard_state: None,
             proof_managed_state: None,
-            zk_x509_state: None,
             bootle_lantern_policy: None,
-            vega_issuer_record: None,
         },
     )
     .map_err(|source| match source {

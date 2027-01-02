@@ -624,9 +624,6 @@ class RecordingBuilder:
     def set_creation_time_ms(self, value: int) -> None:
         self.operations.append(("time", value))
 
-    def bind_privacy_exact12_capability_manifest_v1(self, manifest: Any) -> None:
-        self.operations.append(("manifest", manifest))
-
     def sign(self, private_key: bytes) -> str:
         self.operations.append(("sign", private_key))
         return "signed"
@@ -637,36 +634,20 @@ def test_to_builder_is_a_pure_repeatable_snapshot(
 ) -> None:
     builders: list[RecordingBuilder] = []
 
-    class BoundManifest:
-        def __init__(self) -> None:
-            self.checked_networks: list[NetworkId] = []
-
-        def require_transaction_network(self, network_id: NetworkId) -> None:
-            self.checked_networks.append(network_id)
-
-    manifest = BoundManifest()
-    monkeypatch.setattr(
-        tx_module,
-        "_is_native_crypto_instance",
-        lambda value, name: value is manifest and name == "PrivacyExact12CapabilityManifestV1",
-    )
     monkeypatch.setattr(
         tx_module,
         "TransactionBuilder",
         lambda *_args, **kwargs: builders.append(RecordingBuilder(**kwargs)) or builders[-1],
     )
-    draft = TransactionDraft(config()).bind_privacy_exact12_capability_manifest_v1(
-        manifest  # type: ignore[arg-type]
-    )
-    assert manifest.checked_networks == [NETWORK_ID]
+    draft = TransactionDraft(config())
 
     first = draft.to_builder()
     second = draft.to_builder()
 
     assert first is builders[0]
     assert second is builders[1]
-    assert builders[0].operations == [("manifest", manifest), ("time", 42)]
-    assert builders[1].operations == [("manifest", manifest), ("time", 42)]
+    assert builders[0].operations == [("time", 42)]
+    assert builders[1].operations == [("time", 42)]
 
 
 def test_build_signed_transaction_entries_select_batch_and_reject_dual_inputs(

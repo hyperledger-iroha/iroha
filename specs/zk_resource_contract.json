@@ -2269,6 +2269,7 @@
       },
       "committed_as": "PrivacyConsensusPolicyV1.current_limits.max_proof_bytes_per_action in State; this constant is the hard ceiling and governance may only tighten below it",
       "inclusive": true,
+      "fixed": true,
       "framing": "Counts the raw proof bytes only; the action envelope and its Norito framing are bounded separately by proof.privacy_max_action_bytes.",
       "enforcement": [
         {
@@ -3848,7 +3849,7 @@
     {
       "id": "attachment.occurrence_max_bytes",
       "group": "attachment",
-      "what": "Largest byte length of one signed inline attachment occurrence of a transaction. It equals the zk-X509 proof ceiling, so a ceiling-sized native proof travels as one occurrence of raw proof bytes; a wrapped proof carrier counts with its wrapper.",
+      "what": "Largest byte length of one signed inline attachment occurrence of a transaction. It equals the privacy proof ceiling, so a ceiling-sized native proof travels as one occurrence of raw proof bytes; a wrapped proof carrier counts with its wrapper.",
       "unit": "bytes",
       "value": 9437184,
       "source": "constant",
@@ -4402,92 +4403,9 @@
       ]
     },
     {
-      "id": "x509.max_proof_bytes",
-      "group": "x509",
-      "what": "zk-X509 proof ceiling: the largest canonical X5S1 proof.",
-      "unit": "bytes",
-      "value": 9437184,
-      "source": "constant",
-      "class": "consensus",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_MAX_PROOF_BYTES_V1",
-        "kind": "const",
-        "expr": "9 * 1024 * 1024"
-      },
-      "inclusive": true,
-      "fixed": true,
-      "framing": "Counts the complete X5S1 container, its MAIN and compact-CA sub-proofs and their framing.",
-      "enforcement": [
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "|| ZK_X509_MAX_PROOF_BYTES_V1 > 9 * 1024 * 1024"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "contains": "if encoded_length > ZK_X509_MAX_PROOF_BYTES_V1 as usize {"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "contains": "if encoded.len() > ZK_X509_MAX_PROOF_BYTES_V1 as usize {"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "name": "exact_maximum_envelope_includes_the_single_authoritative_outer_frame"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "name": "encoder_rejects_wrong_inner_identity_and_global_resource_overflow"
-        },
-        {
-          "path": "crates/iroha_data_model/tests/resource_contract_v1.rs",
-          "name": "privacy_proof_ceiling_accepts_the_limit_and_rejects_one_over"
-        }
-      ],
-      "test_note": "The first two tests exercise the encoder and decoder comparisons of the engine constant; the third exercises the equal privacy action proof ceiling (relation x509_ceiling_is_the_privacy_action_proof_ceiling)."
-    },
-    {
-      "id": "x509.max_encoded_x5s1_bytes",
-      "group": "x509",
-      "what": "Exact largest encoding of the current X5S1 proof geometry.",
-      "unit": "bytes",
-      "value": 9436144,
-      "source": "constant",
-      "class": "consensus",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1",
-        "kind": "const",
-        "expr": "9_436_144"
-      },
-      "inclusive": true,
-      "enforcement": [
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "&& kat_proof_bytes <= ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/credential_stark.rs",
-          "name": "exact_maximum_envelope_includes_the_single_authoritative_outer_frame"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "name": "complete_stark_geometry_fits_cap_while_joint_security_construction_is_missing"
-        }
-      ]
-    },
-    {
       "id": "x509.max_crl_age_seconds",
       "group": "x509",
-      "what": "Largest lag from a signed CRL's thisUpdate to the end of the presentation window, and to the timestamp of the block that registers or executes it. A validity bound every validator checks; it has the same value as the prover time target and is a different thing.",
+      "what": "Largest lag from a signed CRL's thisUpdate to the end of the presentation window, and to the timestamp of the block that registers or executes it. A validity bound every validator checks.",
       "unit": "seconds",
       "value": 300,
       "source": "constant",
@@ -4507,16 +4425,6 @@
           "contains": "if PrivacyZkX509PresentationBoundsV1::from_crl(record.update_interval()) .is_ok_and(|bounds| bounds.contains_unix_seconds(block_unix_seconds)) { return Ok(()); }"
         },
         {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs",
-          "contains": ".is_none_or(|age| age > ZK_X509_MAX_CRL_AGE_SECONDS_V1)"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_numeric.rs",
-          "contains": "assert!(ZK_X509_MAX_CRL_AGE_SECONDS_V1 <= u16::MAX as u64); let bytes = ZK_X509_MAX_CRL_AGE_SECONDS_V1.to_le_bytes(); u16::from_le_bytes([bytes[0], bytes[1]])"
-        },
-        {
           "stage": "sdk",
           "path": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
           "contains": ".saturating_add(ZK_X509_MAX_CRL_AGE_SECONDS_V1);"
@@ -4528,18 +4436,6 @@
           "name": "crl_bounds_exclude_next_update_cap_age_and_reject_reversed_intervals"
         },
         {
-          "path": "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
-          "name": "deferred_sites_equal_the_canonical_definition_on_a_boundary_grid"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/presentation_interval_tests.rs",
-          "name": "crl_next_update_is_excluded_and_freshness_predicates_are_preserved"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_numeric_tests.rs",
-          "name": "relation_slot_schedule_is_the_canonical_presentation_interval_predicate"
-        },
-        {
           "path": "crates/iroha_data_model/tests/resource_contract_v1.rs",
           "name": "x509_validity_windows_are_fixed_and_inclusive"
         }
@@ -4548,7 +4444,7 @@
     {
       "id": "x509.max_presentation_window_seconds",
       "group": "x509",
-      "what": "Widest public presentation window one zk-X509 proof covers; consensus then checks that the inclusion timestamp lies inside it. Equal to the CRL-age bound by definition.",
+      "what": "Widest public presentation window a zk-X509 statement may name. Equal to the CRL-age bound by definition.",
       "unit": "seconds",
       "value": 300,
       "source": "constant",
@@ -4569,21 +4465,12 @@
           "stage": "sdk",
           "path": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
           "contains": "if end <= start || end - start > ZK_X509_MAX_PRESENTATION_WINDOW_SECONDS_V1 {"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs",
-          "contains": ".is_none_or(|width| width > ZK_X509_MAX_PRESENTATION_WINDOW_SECONDS_V1)"
         }
       ],
       "tests": [
         {
           "path": "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
           "name": "window_shape_and_block_timestamp_admission_use_inclusive_seconds"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/presentation_interval_tests.rs",
-          "name": "native_relation_rejects_empty_reversed_and_over_wide_windows"
         },
         {
           "path": "crates/iroha_data_model/tests/resource_contract_v1.rs",
@@ -4611,185 +4498,12 @@
           "stage": "sdk",
           "path": "crates/iroha_data_model/src/privacy/zk_x509_interval.rs",
           "contains": "|| certificates.len() > usize::from(ZK_X509_MAX_CHAIN_DEPTH_V1)"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/der_air.rs",
-          "contains": "if !(2..=3).contains(&chain_depth)"
         }
       ],
       "tests": [
         {
           "path": "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs",
           "name": "certificate_path_bounds_reject_malformed_paths_and_cap_at_the_calendar"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/release_fixture.rs",
-          "name": "maximum_release_fixture_hits_every_closed_structural_ceiling"
-        }
-      ]
-    },
-    {
-      "id": "x509.max_crl_entries",
-      "group": "x509",
-      "what": "Maximum revoked-certificate count in the private DER CRL. The grammar multiplicity for entry nodes must equal the entry census. Zero requires omission of the optional list. Each active serial is parsed and compared in DER order.",
-      "unit": "count",
-      "value": 64,
-      "source": "constant",
-      "class": "consensus",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_MAX_CRL_ENTRIES_V1",
-        "kind": "const",
-        "expr": "64"
-      },
-      "inclusive": true,
-      "enforcement": [
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "contains": "if revoked_serials.len() > ZK_X509_MAX_CRL_ENTRIES_V1 {"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "contains": "let entries_rule = fixed[FIX_GRAMMAR_RULE_TABLE].mul( rule_key .mul(current[BASE_B]) .sub(current[BASE_A]) .add(current[BASE_ENTRY_COUNT]), );"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "contains": "grammar_ordinal_table .mul(current[BASE_ORDINAL_EQUAL_CONTINUE]) .mul(next[BASE_START].sub(current[BASE_CONTENT_END])) .add(entries_rule)"
-        },
-        {
-          "stage": "follower",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/certificate.rs",
-          "contains": "if serials.len() >= ZK_X509_MAX_CRL_ENTRIES_V1 {"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation.rs",
-          "name": "complete_crl_entry_count_and_revocation_times_are_bounded"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "name": "empty_crl_requires_absent_entries_even_with_arbitrary_rule_helper"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "name": "ordinal_product_binds_both_endpoints_and_rejects_coordinated_sibling_swap"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/rfc5280_stark.rs",
-          "name": "ordinal_group_end_checks_count_at_key_change_prefix_end_and_physical_boundary"
-        },
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/relation/release_fixture.rs",
-          "name": "maximum_release_fixture_hits_every_closed_structural_ceiling"
-        }
-      ]
-    },
-    {
-      "id": "x509.prover_target_seconds",
-      "group": "x509",
-      "what": "Wall-clock target for the complete maximum q136 MAIN and CA prover including producer self-verification on the named reference machine. Record the whole child separately, including independent replay, negative controls and observation checks. Previous profile measurements cannot qualify a new candidate.",
-      "unit": "seconds",
-      "value": 300,
-      "source": "constant",
-      "class": "engineering_target",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_PROVER_TARGET_SECONDS_V1",
-        "kind": "const",
-        "expr": "300"
-      },
-      "fixed": true,
-      "validity": false,
-      "observations": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/engine_prover_diagnostic.rs",
-          "contains": "assert!( prove_elapsed <= std::time::Duration::from_secs(ZK_X509_PROVER_TARGET_SECONDS_V1), \"complete proof exceeds unchanged proving target; verified public proof and receipt retained at {}\",",
-          "what": "The diagnostic prover compares its measured wall time with the target; the result is evidence and no validator reads it."
-        }
-      ]
-    },
-    {
-      "id": "x509.prover_peak_rss_bytes",
-      "group": "x509",
-      "what": "Memory ceiling of the server zk-X509 prover. The prover refuses an allocation plan above it before proving; the measured peak resident set of a maximum proof is also compared with this value as an engineering observation.",
-      "unit": "bytes",
-      "value": 12884901888,
-      "source": "constant",
-      "class": "local_defer",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1",
-        "kind": "const",
-        "expr": "12 * 1024 * 1024 * 1024"
-      },
-      "fixed": true,
-      "validity": false,
-      "on_exhaustion": "prover_failure",
-      "note": "The limit is applied by the proving process to its own buffer plan. Exceeding it fails that local proving attempt before any transaction exists; no validator rejects or votes.",
-      "enforcement": [
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs",
-          "contains": "usize::try_from(super::super::super::profile::ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1) .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?; plan.remaining_source_and_runtime_envelope = ceiling .checked_sub(plan.maximum_live_buffers) .ok_or(ZkX509StarkErrorV1::ProofTooLarge)?;"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs",
-          "contains": "usize::try_from(super::super::super::profile::ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1) .map_err(|_| ZkX509StarkErrorV1::ProfileMismatch)?; let available = ceiling .checked_sub(admitted) .ok_or(ZkX509StarkErrorV1::ProofTooLarge)?;"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "|| streaming_lde_batch_bytes > ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1"
-        }
-      ],
-      "tests": [
-        {
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_transform.rs",
-          "name": "device_allowance_preserves_cpu_admission_and_all_reserves"
-        }
-      ],
-      "observations": [
-        {
-          "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-          "contains": "peak_rss_ceiling_bytes: ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1,",
-          "what": "Engineering target: the peak resident set observed while proving a maximum proof on the named reference server is compared with the same 12 GiB. That comparison is evidence and never validity."
-        }
-      ]
-    },
-    {
-      "id": "x509.prover_address_space_bytes",
-      "group": "x509",
-      "what": "Literal address-space ceiling for the zk-X509 prover process. Linux evidence requires kernel observation of both hard and soft RLIMIT_AS at this value. An RSS measurement alone cannot establish address-space containment.",
-      "unit": "bytes",
-      "value": 34359738368,
-      "source": "constant",
-      "class": "local_defer",
-      "owner": {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "symbol": "ZK_X509_PROVER_ADDRESS_SPACE_CEILING_BYTES_V1",
-        "kind": "const",
-        "expr": "32 * 1024 * 1024 * 1024"
-      },
-      "fixed": true,
-      "validity": false,
-      "on_exhaustion": "prover_failure",
-      "note": "The limit is applied to the proving process. Exhausting it fails that local proving attempt before any transaction exists; no validator rejects or votes.",
-      "enforcement": [
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-          "contains": "|| ZK_X509_PROVER_ADDRESS_SPACE_CEILING_BYTES_V1 < ZK_X509_PROVER_PEAK_MEMORY_BYTES_V1"
-        },
-        {
-          "stage": "sdk",
-          "path": "crates/iroha_core/src/privacy_release_evidence/zk_x509.rs",
-          "contains": "address_space_ceiling_bytes: ZK_X509_PROVER_ADDRESS_SPACE_CEILING_BYTES_V1,"
         }
       ]
     },
@@ -14396,7 +14110,7 @@
     },
     {
       "id": "proof_ceiling_leaves_one_mib_of_context",
-      "expr": "transaction.max_tx_bytes - x509.max_proof_bytes == 1048576",
+      "expr": "transaction.max_tx_bytes - proof.privacy_max_proof_bytes_per_action == 1048576",
       "why": "The transaction cap exceeds the proof ceiling by exactly 1 MiB. That space covers the statement and encrypted outputs, the envelope allowance, the authority and signatures, the fee intent with its Nexus and PipelineGas limits, lifetime, nonce, required sequence and height metadata, and signed transaction framing. The privacy_action_context_fits_transaction rule gives the complete reservation including signed X.509 attachment framing. Larger multisig member sets and additional metadata consume the remaining transaction budget.",
       "expect": {
         "today": "holds",
@@ -14564,22 +14278,6 @@
           "contains": "let max_attachment_bytes = privacy.max_proof_bytes_per_action.max( privacy .max_action_bytes .min(TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1), ); if u64::from(max_attachment_bytes) > max_decompressed_bytes.get() { return Err(ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {"
         }
       ]
-    },
-    {
-      "id": "x509_ceiling_is_the_privacy_action_proof_ceiling",
-      "expr": "x509.max_proof_bytes == proof.privacy_max_proof_bytes_per_action",
-      "why": "The engine constant and the committed privacy hard ceiling are written separately and must stay equal.",
-      "expect": {
-        "today": "holds"
-      }
-    },
-    {
-      "id": "x509_geometry_within_ceiling",
-      "expr": "x509.max_encoded_x5s1_bytes <= x509.max_proof_bytes",
-      "why": "The exact encoding of the current proof geometry fits the fixed ceiling.",
-      "expect": {
-        "today": "holds"
-      }
     },
     {
       "id": "action_envelope_holds_a_ceiling_proof",
@@ -14841,8 +14539,8 @@
         "x2_target": "holds"
       },
       "open": {
-        "owner": "X.4",
-        "summary": "Propagate, commit and restart a native maximum zk-X509 proof on four validators (P.19 owns the PQ-MASP maximum). The complete signed direct and broadcast frames of the 10,485,760-byte maximum transaction are measured within the shipped cap."
+        "owner": "P.19",
+        "summary": "Propagate, commit and restart a native maximum PQ-MASP proof on four validators. The complete signed direct and broadcast frames of the 10,485,760-byte maximum transaction are measured within the shipped cap."
       },
       "tests": [
         {
@@ -14920,7 +14618,7 @@
     },
     {
       "id": "ceiling_proof_exceeds_guest_memory",
-      "expr": "x509.max_proof_bytes > guest_memory.heap_max_bytes + guest_memory.input_bytes + guest_memory.output_bytes + guest_memory.stack_max_bytes",
+      "expr": "proof.privacy_max_proof_bytes_per_action > guest_memory.heap_max_bytes + guest_memory.input_bytes + guest_memory.output_bytes + guest_memory.stack_max_bytes",
       "why": "No guest region, nor all of them together, holds a ceiling-sized proof. Large proofs reach a contract only through host-held attachment handles.",
       "expect": {
         "today": "holds"
@@ -14934,7 +14632,7 @@
     },
     {
       "id": "ceiling_proof_exceeds_argument_record",
-      "expr": "x509.max_proof_bytes > transaction.max_contract_argument_record_bytes",
+      "expr": "proof.privacy_max_proof_bytes_per_action > transaction.max_contract_argument_record_bytes",
       "why": "A ceiling-sized proof cannot travel as a contract argument record.",
       "expect": {
         "today": "holds"
@@ -14948,7 +14646,7 @@
     },
     {
       "id": "host_zk_verify_reads_a_ceiling_proof",
-      "expr": "x509.max_proof_bytes <= proof.host_zk_verify_max_payload_bytes",
+      "expr": "proof.privacy_max_proof_bytes_per_action <= proof.host_zk_verify_max_payload_bytes",
       "why": "A contract can verify a ceiling-sized proof through the host.",
       "expect": {
         "today": "violated",
@@ -14994,17 +14692,9 @@
       }
     },
     {
-      "id": "x509_address_space_above_rss_target",
-      "expr": "x509.prover_address_space_bytes >= x509.prover_peak_rss_bytes",
-      "why": "The enforced address-space limit leaves room above the resident-set target.",
-      "expect": {
-        "today": "holds"
-      }
-    },
-    {
       "id": "attachment_list_frame_holds_a_ceiling_proof",
-      "expr": "x509.max_proof_bytes <= attachment.occurrence_max_bytes",
-      "why": "A maximum zk-X509 proof must be carriable as an inline signed-transaction attachment (delivery plan, 'One-call API and IVM composition'). One occurrence holds exactly the proof ceiling as raw proof bytes, the attachment frame adds a 64 KiB allowance for the descriptor and all framing, and the complete signed transaction with such a proof is measured within the 10 MiB transaction cap. The former 8 MiB proof attachment list is no longer a transaction field.",
+      "expr": "proof.privacy_max_proof_bytes_per_action <= attachment.occurrence_max_bytes",
+      "why": "A ceiling-sized privacy proof must be carriable as an inline signed-transaction attachment (delivery plan, 'One-call API and IVM composition'). One occurrence holds exactly the proof ceiling as raw proof bytes, the attachment frame adds a 64 KiB allowance for the descriptor and all framing, and the complete signed transaction with such a proof is measured within the 10 MiB transaction cap. The former 8 MiB proof attachment list is no longer a transaction field.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -15054,7 +14744,7 @@
     },
     {
       "id": "attachment_occurrence_ceiling_is_the_proof_ceiling",
-      "expr": "attachment.occurrence_max_bytes == x509.max_proof_bytes",
+      "expr": "attachment.occurrence_max_bytes == proof.privacy_max_proof_bytes_per_action",
       "why": "A ceiling-sized native proof travels as exactly one occurrence of raw proof bytes; the occurrence bound is neither below the separately fixed proof ceiling nor a second, larger ceiling.",
       "expect": {
         "today": "holds",
@@ -15136,7 +14826,7 @@
     {
       "id": "x509_presentation_window_within_crl_age",
       "expr": "x509.max_presentation_window_seconds <= x509.max_crl_age_seconds",
-      "why": "The proof establishes CRL validity for the complete window, so a window wider than the CRL-age bound would admit a stale CRL at its end. The two are validity bounds; x509.prover_target_seconds is an engineering target with the same value and is in no relation with them.",
+      "why": "A window names the block seconds in which its CRL may be used, so a window wider than the CRL-age bound would admit a stale CRL at its end.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -16943,10 +16633,6 @@
         "why": "The Torii module holds the limits of every HTTP service. Only its request-body and query fetch-size limits are scanned: they bound what a client can submit or a contract can read. Connection, rate, cache and service-registry capacities are local serving policy off the transaction path."
       },
       {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "kind": "const"
-      },
-      {
         "path": "crates/iroha_data_model/src/privacy/credentials.rs",
         "kind": "const"
       },
@@ -17796,38 +17482,6 @@
           "PROOF_MAX_BODY_BYTES": "Bytes(8 * 1024 * 1024)",
           "ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1": "8 * 1024 * 1024",
           "ISO_BRIDGE_MAX_BODY_BYTES": "Bytes(1024 * 1024)"
-        }
-      },
-      {
-        "path": "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs",
-        "reason": "zk-X509 relation geometry and private-witness shape (trace size, constraint degree, FRI parameters, DER field maxima, sub-proof frame sizes). They are prover-side construction parameters whose transported result is bounded by x509.max_proof_bytes and x509.max_encoded_x5s1_bytes; X.3 owns them and the q=136 reduction.",
-        "symbols": [
-          "ZK_X509_MAX_CHAIN_DEPTH_V1",
-          "ZK_X509_MAX_CRL_BYTES_V1",
-          "ZK_X509_MAX_SERIAL_BYTES_V1",
-          "ZK_X509_MAX_ATTRIBUTE_VALUE_BYTES_V1",
-          "ZK_X509_MAX_NATIVE_TRACE_LOG2_V1",
-          "ZK_X509_MAX_NATIVE_TRACE_ROWS_V1",
-          "ZK_X509_MAX_CONSTRAINT_DEGREE_V1",
-          "ZK_X509_FRI_EXCLUSIVE_DEGREE_CAP_V1",
-          "ZK_X509_MAIN_PRE_DEEP_MAXIMUM_BYTES_V1",
-          "ZK_X509_CA_PRE_DEEP_MAXIMUM_BYTES_V1",
-          "ZK_X509_SHARED_STARK_WIDE_MAIN_MAXIMUM_PROOF_BYTES_V1",
-          "ZK_X509_SHARED_STARK_PADDED_CA_MAXIMUM_PROOF_BYTES_V1"
-        ],
-        "exprs": {
-          "ZK_X509_MAX_CHAIN_DEPTH_V1": "3",
-          "ZK_X509_MAX_CRL_BYTES_V1": "4_096",
-          "ZK_X509_MAX_SERIAL_BYTES_V1": "20",
-          "ZK_X509_MAX_ATTRIBUTE_VALUE_BYTES_V1": "256",
-          "ZK_X509_MAX_NATIVE_TRACE_LOG2_V1": "19",
-          "ZK_X509_MAX_NATIVE_TRACE_ROWS_V1": "1 << ZK_X509_MAX_NATIVE_TRACE_LOG2_V1",
-          "ZK_X509_MAX_CONSTRAINT_DEGREE_V1": "7",
-          "ZK_X509_FRI_EXCLUSIVE_DEGREE_CAP_V1": "589_824",
-          "ZK_X509_MAIN_PRE_DEEP_MAXIMUM_BYTES_V1": "7_558_432",
-          "ZK_X509_CA_PRE_DEEP_MAXIMUM_BYTES_V1": "1_446_016",
-          "ZK_X509_SHARED_STARK_WIDE_MAIN_MAXIMUM_PROOF_BYTES_V1": "7_931_808",
-          "ZK_X509_SHARED_STARK_PADDED_CA_MAXIMUM_PROOF_BYTES_V1": "1_498_816"
         }
       },
       {
@@ -24006,7 +23660,7 @@
         ]
       },
       {
-        "reason": "Privacy release evidence (a non-shipping evidence path): proof-artifact counts and byte ceilings derived from the listed proof.privacy_max_proof_bytes_per_action, the account count of the evidence matrix, an aggregation width and the Vega circuit-variable ceiling. They bound release evidence, not a transaction.",
+        "reason": "Privacy release evidence (a non-shipping evidence path): proof-artifact counts and byte ceilings derived from the listed proof.privacy_max_proof_bytes_per_action, the account count of the evidence matrix and an aggregation width. They bound release evidence, not a transaction.",
         "files": [
           {
             "path": "crates/iroha_core/src/privacy_release_evidence/network_actions/retained.rs",
@@ -24015,15 +23669,6 @@
             ],
             "exprs": {
               "MAX_AGGREGATION": "8"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/privacy_release_evidence/vega.rs",
-            "symbols": [
-              "VEGA_RELEASE_MC_MAX_CIRCUIT_VARIABLES_V1"
-            ],
-            "exprs": {
-              "VEGA_RELEASE_MC_MAX_CIRCUIT_VARIABLES_V1": "1_048_576"
             }
           },
           {
@@ -27839,21 +27484,8 @@
         }
       },
       {
-        "reason": "Statement-shape bounds and value ranges of privacy products, defined in the privacy and Poseidon crates: the ring size range and the admission batch size of ZK-AMS, which the node compares when it checks release evidence, and the presentation-year and age-threshold ranges of a Vega mDL statement, which the data model compares. Like the product bounds the data model defines itself (excluded above), they are inside the action bytes proof.privacy_max_action_bytes bounds; P.4 and the product tasks own their relations.",
+        "reason": "Value ranges of a privacy product, defined in the Poseidon crate: the presentation-year and age-threshold ranges of a Vega mDL statement, which the data model compares. Like the product bounds the data model defines itself (excluded above), they are inside the action bytes proof.privacy_max_action_bytes bounds; P.4 and the product tasks own their relations.",
         "files": [
-          {
-            "path": "crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs",
-            "symbols": [
-              "ZK_AMS_MIN_RING_SIZE_V1",
-              "ZK_AMS_MAX_RING_SIZE_V1",
-              "ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1"
-            ],
-            "exprs": {
-              "ZK_AMS_MIN_RING_SIZE_V1": "16",
-              "ZK_AMS_MAX_RING_SIZE_V1": "64",
-              "ZK_AMS_MAX_ADMISSION_BATCH_SIZE_V1": "8"
-            }
-          },
           {
             "path": "crates/iroha_zkp_poseidon/src/vega_constants.rs",
             "symbols": [
@@ -33658,13 +33290,6 @@
                 "second_arc <= 39": 1,
                 "offset + 2 > data.len()": 1,
                 "offset + 2 + length_len > data.len()": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/privacy_release_evidence/network_actions.rs",
-              "sites": {
-                "month <= 2": 1,
-                "month_prime < 10": 1
               }
             },
             {

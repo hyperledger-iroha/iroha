@@ -25,16 +25,14 @@ The check fails when
   or protocol-logic component, or a test-gated function or inline test module
   is not assigned to exactly one test-only reference;
 * elsewhere, a production function with an arithmetic kernel name is not listed;
-* a protocol-logic component of the fail-closed ZK-AMS surface declares an
-  executing operation, or that surface holds a ring-arithmetic implementation;
 * a file is listed twice, its recorded detection patterns differ from a fresh
   scan, or the scan finds a file the inventory does not list;
 * a file naming the RAM-LFE HKDF backend is recorded as unrelated HKDF, an HKDF
   file has no classification, a function that instantiates HKDF in a backend or
   plaintext-PRF file is unaccounted for, or the plaintext PRF shares a symbol
   with the backend;
-* a required current-state claim, reference kind, preserved oracle, consumer
-  anchor or plaintext PRF entry is missing;
+* a required current-state claim, reference kind, consumer anchor or plaintext
+  PRF entry is missing;
 * a generated consumer or current-state claim loses its evidence;
 * the planned destination crate exists while the inventory still records it as
   planned.
@@ -1672,7 +1670,7 @@ def development_feature_errors(tree: Tree, crate: str, feature: str) -> list[str
 # ---------------------------------------------------------------------------
 
 FILE_ROLES = (
-    "fhe_implementation", "fhe_test_reference", "ram_lfe_implementation", "mkhe_implementation",
+    "fhe_implementation", "fhe_test_reference", "ram_lfe_implementation",
     "ring_arithmetic_implementation", "distinct_arithmetic", "consumer", "sdk", "generator",
     "generated_artifact", "fixture", "inventory", "documentation", "tooling", "build_manifest",
     "unrelated_hkdf", "incidental",
@@ -1681,7 +1679,7 @@ IMPLEMENTATION_ROLES = ("canonical", "duplicate", "consolidation_candidate", "te
 # `shared_arithmetic` labels the references of the shared owner crate itself (its unit tests
 # and canonical-vector oracle); it belongs to no protocol. `rns_bgv` is the exact modular
 # RNS-BGV scheme of crates/iroha_fhe/src/bgv, the shared starting candidate of task C.3.
-PROTOCOL_SCHEMES = ("bfv", "bgv_mkhe", "ram_lfe", "jindo", "bootle_lantern", "shared_arithmetic", "rns_bgv")
+PROTOCOL_SCHEMES = ("bfv", "ram_lfe", "jindo", "bootle_lantern", "shared_arithmetic", "rns_bgv")
 REFERENCE_KINDS = ("oracle", "key_generation_reference", "protocol_reference", "fixture", "candidate", "unit_tests")
 REQUIRED_REFERENCE_KINDS = ("oracle", "key_generation_reference", "protocol_reference")
 # What a protocol-logic component runs. A component that only validates,
@@ -1839,8 +1837,6 @@ class MapChecker:
         self.claimed: dict[tuple[str, str], str] = {}
         self.covered: dict[str, set[str]] = {}
         self.entry_functions: dict[str, dict[str, list[tuple[str, str]]]] = {"protocol_logic": {}, "test_only_references": {}}
-        self.executes: dict[str, list[str]] = {}
-        self.production_primitives: list[tuple[str, str]] = []
 
     # -- helpers ------------------------------------------------------------
 
@@ -2038,8 +2034,6 @@ class MapChecker:
         self.claim(path, symbol, label)
         if (role == "test_only_reference") is not test_only:
             self.error(f"{label}: {path}::{symbol} role {role} disagrees with test_only {test_only}")
-        if not test_only:
-            self.production_primitives.append((path, label))
         layer = self.crate_layer(path)
         if layer is None:
             self.error(f"{label}: {path} is not inside a crate listed in crates")
@@ -2163,8 +2157,6 @@ class MapChecker:
                     executes = entry.get("executes")
                     if not isinstance(executes, list) or any(operation not in EXECUTING_OPERATIONS for operation in executes):
                         self.error(f"{label} needs executes, a list drawn from {list(EXECUTING_OPERATIONS)}")
-                        executes = []
-                    self.executes[entry["id"]] = executes
                 else:
                     kinds.add(entry.get("kind"))
                     if entry.get("kind") not in REFERENCE_KINDS:
@@ -2189,53 +2181,6 @@ class MapChecker:
                 for kind in REQUIRED_REFERENCE_KINDS:
                     if kind not in kinds:
                         self.error(f"test_only_references needs at least one entry of kind {kind}")
-
-    def check_zk_ams_distinct(self) -> None:
-        """Verify the preserved test oracles and the fail-closed ZK-AMS production surface."""
-        distinct = self.section("zk_ams_distinct", dict)
-        named = distinct.get("preserve_as_test_oracles")
-        kinds = {
-            entry.get("id"): entry.get("kind") for entry in _list(self.document.get("test_only_references"))
-            if isinstance(entry, dict)
-        }
-        if not _is_string_list(named) or not named:
-            self.error("zk_ams_distinct.preserve_as_test_oracles must name at least one test-only reference")
-            named = []
-        for identifier in named:
-            if identifier not in kinds:
-                self.error(f"zk_ams_distinct preserves unknown test-only reference {identifier}")
-            elif kinds[identifier] != "oracle":
-                self.error(f"zk_ams_distinct preserves {identifier}, which is not recorded as an oracle")
-        surface = distinct.get("production_surface")
-        if not isinstance(surface, dict) or not isinstance(surface.get("prefix"), str) or not surface["prefix"] \
-                or not isinstance(surface.get("claim"), str) or not surface["claim"].strip() \
-                or not (_is_string_list(surface.get("allowed_primitives")) or surface.get("allowed_primitives") == []):
-            self.error("zk_ams_distinct.production_surface needs a prefix, a claim and allowed_primitives")
-            return
-        prefix = surface["prefix"]
-        scopes = [
-            scope.get("prefix") for scope in _list(self.document.get("arithmetic_scopes"))
-            if isinstance(scope, dict) and scope.get("assignment") == "every_function"
-        ]
-        if not any(isinstance(scope, str) and prefix.startswith(scope) for scope in scopes):
-            self.error(f"zk_ams_distinct.production_surface {prefix} is not inside an every_function scope")
-        allowed = {f"primitive {identifier}" for identifier in surface["allowed_primitives"]}
-        for path, label in sorted(set(self.production_primitives)):
-            if path.startswith(prefix) and label not in allowed:
-                self.error(f"{label}: {path} holds a production implementation inside the fail-closed surface {prefix}")
-        for (path, symbol), label in sorted(self.claimed.items()):
-            if path.startswith(prefix) and not label.startswith("primitive "):
-                self.error(f"{label} claims {path}::{symbol} inside the fail-closed surface {prefix}; only allowed primitives and protocol logic may own its functions")
-        for entry in _list(self.document.get("function_assignment")):
-            path = entry.get("path") if isinstance(entry, dict) else None
-            if not isinstance(path, str) or not path.startswith(prefix):
-                continue
-            for identifier, names in _dict(entry.get("production")).items():
-                if names and self.executes.get(identifier):
-                    self.error(
-                        f"{path} assigns production functions to {identifier}, which executes "
-                        f"{self.executes[identifier]} inside the fail-closed surface {prefix}"
-                    )
 
     def check_current_state(self) -> None:
         """Verify the anchors of each current-state claim and that the required claims exist."""
@@ -2552,7 +2497,6 @@ class MapChecker:
         self.check_distinct()
         self.check_protocol()
         owners = self.check_function_assignment()
-        self.check_zk_ams_distinct()
         self.check_current_state()
         self.check_hkdf()
         self.check_generated()

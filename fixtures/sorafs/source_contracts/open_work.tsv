@@ -19,7 +19,6 @@ crates/iroha_torii/src/sorafs/moderation_runtime.rs	// TODO(account-id cutover):
 crates/iroha_torii/src/sorafs/token/signer_completed_finality.rs	// TODO: give finalize_check itself durable sign/submit/recovery custody;
 crates/iroha_torii/src/sorafs/token/signer_completed_phase.rs	// TODO: accept/SignerFinality::validate still project some original reader refusals.
 crates/iroha_torii/src/sorafs/token/signer_completed_phase.rs	//! TODO: receipt/custody nested codec provenance, pre-return observer transport custody and
-crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/release_evidence.rs	// TODO: Install authenticated proof-size, SoraFS, work, and RSS reports
 crates/irohad/src/main.rs	// TODO(F.4): `confidential.enabled` and `confidential.assume_valid` are node-local
 crates/irohad/src/runtime_provider_broker/canonical_attempt.rs	// TODO: the existing conservative operation permit does not fund all
 crates/irohad/src/runtime_provider_broker/protocol_codec_and_bindings.rs	// TODO: replace that conservative decode envelope with actual funded raw

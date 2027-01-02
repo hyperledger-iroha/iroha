@@ -215,7 +215,7 @@ def checked_trace_geometry(base):
 def main():
     base = Path(__file__).resolve().parents[2] / "crates/iroha_core_privacy/src/privacy_engines"
     checked_trace_geometry(base)
-    construction = (base / "zk_x509/composition_masking.rs").read_text()
+    construction = (base / "composition_masking.rs").read_text()
     assert "chunks[index][self.stride + offset].add(mask.0)" in construction
     assert "chunks[index + 1][offset].sub(mask.0)" in construction
     assert "Ok((18_432, 18_294, 138))" in (base / "quotient_mask_audit.rs").read_text()

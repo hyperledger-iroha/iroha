@@ -13,7 +13,6 @@ with their protocols:
 | Consumer | Location | What it keeps |
 | --- | --- | --- |
 | BFV and RAM-LFE | `crates/iroha_crypto/src/fhe_bfv.rs` | wire types, parameter policy, guard order, diagnostics, key switching flows |
-| ZK-AMS multi-key BGV | `crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe*` | profile, wire, collective protocols, test-only references |
 | Jindo | `crates/iroha_core_privacy/src/privacy_engines/jindo` | pinned primes and roots, RNS polynomial type |
 | Bootle-Lantern | `crates/iroha_core_privacy/src/privacy_engines/bootle_lantern` | pinned Montgomery constants and CRT profile, ring types |
 
@@ -531,7 +530,7 @@ oracles. This does not qualify C.3 profiles or complete C.4. TODO(C.4):
 distributed key generation, authenticated durable custody, reviewed masked
 ciphertext-bound contributions, malicious-party proofs, authorization and
 replay/retry handling for verifiable distributed threshold opening. The
-separate BFV and MKHE protocols retain their own semantics.
+separate BFV protocol retains its own semantics.
 
 ## Rounding rules
 

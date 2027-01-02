@@ -338,10 +338,7 @@ impl VerifiedPrivacyLedgerEffectsV1 {
             Self::AnonymousPgcPayment(_) => PrivacyRoleEffectClassV1::AnonymousPgcPayment,
             Self::OrchardActions(_) => PrivacyRoleEffectClassV1::OrchardActions,
             Self::ProofManagedPool(_) => PrivacyRoleEffectClassV1::ProofManagedPool,
-            Self::ZkAmsBatchAdmission(_) => PrivacyRoleEffectClassV1::ZkAmsBatchAdmission,
-            Self::ZkAmsProvisionAccount(_) => PrivacyRoleEffectClassV1::ZkAmsProvisionAccount,
             Self::ZkAceAuthorization(_) => PrivacyRoleEffectClassV1::ZkAceAuthorization,
-            Self::ZkX509Certificate(_) => PrivacyRoleEffectClassV1::ZkX509Certificate,
         }
     }
 
@@ -380,12 +377,7 @@ impl VerifiedPrivacyLedgerEffectsV1 {
                     PrivacyActionRoleV1::IronwoodActions
                 )
             ),
-            Self::None
-            | Self::AnonymousPgcPayment(_)
-            | Self::ZkAmsBatchAdmission(_)
-            | Self::ZkAmsProvisionAccount(_)
-            | Self::ZkAceAuthorization(_)
-            | Self::ZkX509Certificate(_) => true,
+            Self::None | Self::AnonymousPgcPayment(_) | Self::ZkAceAuthorization(_) => true,
         }
     }
 }

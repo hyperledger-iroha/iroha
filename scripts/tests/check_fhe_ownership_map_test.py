@@ -125,13 +125,6 @@ def valid_map() -> dict:
             "crate": "shared", "planned": True,
             "modules": {"shared::ntt": "Transforms.", "shared::modular": "Scalars."},
         },
-        "zk_ams_distinct": {
-            "preserve_as_test_oracles": ["low.tests"],
-            "production_surface": {
-                "prefix": "crates/low/src/", "claim": "The low layer executes no protocol.",
-                "allowed_primitives": ["ntt.forward", "modular.mul"],
-            },
-        },
         "current_state": [
             {"id": "bfv_backends_refused", "claim": "The plaintext backend variant exists and the client carries its tag.",
              "evidence": [{"path": BACKEND, "symbol": "RamLfeBackend::HkdfSha3_512PrfV1"}, {"path": CLIENT, "literal": TAG}],
@@ -297,7 +290,7 @@ class ScanTest(unittest.TestCase):
             "val inverseNtt = 1": ["ntt"],
             "struct BfvRnsModulusChain;": ["bfv", "rns"],
             "enum Scheme { Bgv }": ["bgv"],
-            "ZK_AMS_MKHE_BYTES": ["mkhe"],
+            "MKHE_CONTEXT_BYTES": ["mkhe"],
             "let negacyclic_product = 1;": ["negacyclic"],
             "fn basis_extend_polynomial() {}": ["basis_conversion"],
             "class RamLfeWireTags": ["ram_lfe"],
@@ -1187,7 +1180,6 @@ class MapTest(TreeCase):
     def test_removing_a_primitive_leaves_all_its_functions_without_an_owner(self) -> None:
         document = valid_map()
         document["primitives"].pop(1)
-        document["zk_ams_distinct"]["production_surface"]["allowed_primitives"] = ["ntt.forward"]
         self.assert_error(document, f"{RING}::mul_mod is a production function with no owner in the inventory")
 
     def test_ungating_a_test_only_function_fails(self) -> None:
@@ -1231,9 +1223,7 @@ class MapTest(TreeCase):
     def test_file_holding_a_production_primitive_is_an_owner_file_outside_the_scopes(self) -> None:
         document = valid_map()
         document["arithmetic_scopes"][0]["assignment"] = "kernel_names"
-        document["zk_ams_distinct"]["production_surface"]["prefix"] = "crates/absent/"
-        errors = self.errors(document)
-        self.assertEqual(errors, ["zk_ams_distinct.production_surface crates/absent/ is not inside an every_function scope"])
+        self.assertEqual(self.errors(document), [])
         tree = CHECKER.Tree(self.root)
         self.assertEqual(CHECKER.owner_files(tree, document, ["fixtures"]), [RING])
         document["function_assignment"] = []
@@ -1284,39 +1274,6 @@ class MapTest(TreeCase):
         document = valid_map()
         document["protocol_logic"][0]["executes"] = ["teleportation"]
         self.assert_error(document, "protocol_logic bfv.evaluation needs executes")
-
-    def test_fail_closed_surface_executes_nothing_and_holds_only_allowed_primitives(self) -> None:
-        document = valid_map()
-        document["protocol_logic"][1]["executes"] = ["key_generation"]
-        self.assert_error(document, f"{RING} assigns production functions to low.chain, which executes ['key_generation'] inside the fail-closed surface crates/low/src/")
-        document = valid_map()
-        document["zk_ams_distinct"]["production_surface"]["allowed_primitives"] = ["modular.mul"]
-        self.assert_error(document, f"primitive ntt.forward: {RING} holds a production implementation inside the fail-closed surface crates/low/src/")
-        document = valid_map()
-        document["function_assignment"][0]["production"] = {}
-        document["protocol_logic"].pop(1)
-        document["distinct_arithmetic"] = [{
-            "id": "low.hidden", "owner": {"crate": "low"}, "reason": "Relabelled.",
-            "symbols": [{"path": RING, "symbol": "RnsChain::product"}],
-        }]
-        self.assert_error(document, f"distinct arithmetic low.hidden claims {RING}::RnsChain::product inside the fail-closed surface crates/low/src/")
-        document = valid_map()
-        del document["zk_ams_distinct"]["production_surface"]["claim"]
-        self.assert_error(document, "zk_ams_distinct.production_surface needs a prefix, a claim and allowed_primitives")
-        document = valid_map()
-        del document["zk_ams_distinct"]
-        self.assert_error(document, "zk_ams_distinct must be a JSON object")
-
-    def test_preserved_oracles_must_be_recorded_oracles(self) -> None:
-        document = valid_map()
-        document["zk_ams_distinct"]["preserve_as_test_oracles"] = []
-        self.assert_error(document, "zk_ams_distinct.preserve_as_test_oracles must name at least one test-only reference")
-        document = valid_map()
-        document["zk_ams_distinct"]["preserve_as_test_oracles"] = ["absent.oracle"]
-        self.assert_error(document, "preserves unknown test-only reference absent.oracle")
-        document = valid_map()
-        document["zk_ams_distinct"]["preserve_as_test_oracles"] = ["low.keygen"]
-        self.assert_error(document, "zk_ams_distinct preserves low.keygen, which is not recorded as an oracle")
 
     def test_each_required_reference_kind_must_be_present(self) -> None:
         for kind in CHECKER.REQUIRED_REFERENCE_KINDS:
@@ -1583,11 +1540,6 @@ class MapTest(TreeCase):
             "id": "proof.field", "owner": {"crate": "low"}, "reason": "Proof-field arithmetic.",
             "symbols": [{"path": RING, "symbol": "goldilocks_mul_v1"}],
         }]
-        self.assertEqual(self.errors(document), [
-            f"distinct arithmetic proof.field claims {RING}::goldilocks_mul_v1 inside the fail-closed surface crates/low/src/; "
-            "only allowed primitives and protocol logic may own its functions",
-        ])
-        document["zk_ams_distinct"]["production_surface"]["prefix"] = "crates/low/src/ring_tests.rs"
         self.assertEqual(self.errors(document), [])
 
     def test_command_line_reports_failures_and_prints_the_scan(self) -> None:
@@ -1826,41 +1778,12 @@ class RepositoryTest(unittest.TestCase):
             for symbol in entry["symbols"]:
                 self.assertFalse(symbol.get("test_only"), (entry["id"], symbol))
 
-    def test_reference_kinds_and_preserved_oracles_are_present(self) -> None:
+    def test_reference_kinds_are_present(self) -> None:
         references = {entry["id"]: entry for entry in self.document["test_only_references"]}
         kinds = {entry["kind"] for entry in references.values()}
         for kind in ("oracle", "key_generation_reference", "protocol_reference", "fixture", "candidate", "unit_tests"):
             self.assertIn(kind, kinds)
-        preserved = self.document["zk_ams_distinct"]["preserve_as_test_oracles"]
-        self.assertEqual(preserved, ["mkhe.ring_arithmetic_oracle", "mkhe.streaming_decryption_ntt"])
-        for identifier in preserved:
-            self.assertEqual(references[identifier]["kind"], "oracle")
-        key_generation = {identifier for identifier, entry in references.items() if entry["kind"] == "key_generation_reference"}
-        for identifier in ("mkhe.key_generation_reference", "mkhe.collective_public_key_generation",
-                           "mkhe.collective_evaluated_key_generation", "mkhe.party_authentication_reference",
-                           "bfv.fixture_gated_key_generation"):
-            self.assertIn(identifier, key_generation)
-
-    def test_zk_ams_key_generation_is_recorded_as_test_gated(self) -> None:
-        prefix = self.document["zk_ams_distinct"]["production_surface"]["prefix"]
-        executes = {entry["id"]: entry["executes"] for entry in self.document["protocol_logic"]}
-        gated: dict[str, str] = {}
-        for entry in self.document["function_assignment"]:
-            if not entry["path"].startswith(prefix):
-                continue
-            for identifier, names in entry["production"].items():
-                self.assertEqual(executes[identifier], [], (entry["path"], identifier))
-                self.assertTrue(names)
-            for identifier, names in entry["test_gated"].items():
-                for name in names:
-                    gated[f"{entry['path']}::{name}"] = identifier
-        for suffix, identifier in (
-            ("mkhe/collective.rs::generate_zk_ams_mkhe_collective_party_state_with_prepared_public_a_v1", "mkhe.collective_public_key_generation"),
-            ("mkhe/collective.rs::aggregate_zk_ams_mkhe_collective_public_key_v1", "mkhe.collective_public_key_generation"),
-            ("mkhe/active.rs::ZkAmsMkheActivePartySecretV1::generate", "mkhe.party_authentication_reference"),
-            ("mkhe.rs::independent_keygen", "mkhe.key_generation_reference"),
-        ):
-            self.assertEqual(gated[f"{prefix}/{suffix}"], identifier)
+        self.assertEqual(references["bfv.fixture_gated_key_generation"]["kind"], "key_generation_reference")
 
     def test_callers_name_only_functions_that_call(self) -> None:
         chain = next(primitive for primitive in self.document["primitives"] if primitive["id"] == "rns.modulus_chain")
@@ -1879,7 +1802,7 @@ class RepositoryTest(unittest.TestCase):
         shared = next(record for record in self.document["crates"] if record["name"] == "iroha_fhe")
         self.assertEqual(shared["depends_on"], [])
         self.assertNotIn("planned", shared)
-        for name in ("iroha_crypto", "iroha_zkp_halo2", "iroha_core_privacy"):
+        for name in ("iroha_crypto", "iroha_core_privacy"):
             record = next(record for record in self.document["crates"] if record["name"] == name)
             self.assertIn("iroha_fhe", record["depends_on"], name)
         for primitive in self.document["primitives"]:
@@ -1895,8 +1818,6 @@ class RepositoryTest(unittest.TestCase):
         features = CHECKER.declared_development_features(self.document)
         for path in (
             "crates/iroha_crypto/src/fhe_bfv.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs",
             "crates/iroha_core_privacy/src/privacy_engines/jindo/ring.rs",
             "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs",
             "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs",
@@ -1913,8 +1834,6 @@ class RepositoryTest(unittest.TestCase):
         for removed in ("fn ntt_in_place_mod(", "fn mul_mod_u64(", "fn is_prime_u64(", "fn garner_reconstruct_u128(",
                         "fn bit_reverse_permute", "fn mul_mod_prime(", "fn center_lift("):
             self.assertNotIn(removed, source, removed)
-        surface = self.document["zk_ams_distinct"]["production_surface"]
-        self.assertEqual(surface["allowed_primitives"], [])
         references = {entry["id"]: entry for entry in self.document["test_only_references"]}
         self.assertEqual(references["shared.canonical_vector_oracle"]["kind"], "oracle")
         self.assertEqual(references["shared.canonical_vector_oracle"]["path"], "crates/iroha_fhe/tests/canonical_vectors.rs")
@@ -1955,10 +1874,6 @@ class RepositoryTest(unittest.TestCase):
                 "bfv_full_bootstrap_goldilocks_reduce_u128_v1": "Goldilocks proof-field reduction, recorded as distinct arithmetic",
                 "bfv_full_bootstrap_goldilocks_reduce_le_bytes_v1": "Goldilocks proof-field reduction, recorded as distinct arithmetic",
             },
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs": {
-                "PlaintextModulus::residue": "reduces the tiny test plaintext modulus; the T256 arm calls the shared kernel",
-            },
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs": {},
         }
         for path, exceptions in allowed.items():
             found = inline_kernel_shapes(self.tree.rust(path), features)
@@ -1971,8 +1886,6 @@ class RepositoryTest(unittest.TestCase):
         security = "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs"
         consumers = (
             "crates/iroha_crypto/src/fhe_bfv.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/packing.rs",
             jindo, security, ring,
             "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/toolbox.rs",
         )
@@ -2002,7 +1915,6 @@ class RepositoryTest(unittest.TestCase):
             ("modular.rs", "reduce_i128_to_u64_mod"): (jindo, "JindoRnsPolynomialV1::from_balanced_coefficients"),
             ("modular.rs", "mul_mod_u64"): (security, "check_prime_difference_classes_v1"),
             ("rns.rs", "decompose"): ("crates/iroha_crypto/src/fhe_bfv.rs", "BfvRnsModulusChain::decompose_polynomial"),
-            ("rns.rs", "modulus_product_bit_len"): ("crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs", "modulus_product_bit_len"),
         }
         features = CHECKER.declared_development_features(self.document)
         listed = CHECKER.listed_files(self.document)

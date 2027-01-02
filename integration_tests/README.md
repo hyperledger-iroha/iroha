@@ -758,22 +758,6 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   executor path. The fixture builders are non-shipping and require the explicit
   feature. Run the enforced release gate with
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_retained_network::canonical_retained_exact12_actions_survive_four_peer_adversarial_replay_and_restart -- --exact --nocapture --test-threads=1`.
-- The positive ZK-AMS/Vega acceptance suite in
-  `tests/privacy_exact12_zk_ams_vega_network.rs` exercises canonical native
-  proving under default protocol limits, issuer and registry governance,
-  corrupted statement/proof and parameter binding rejection, exact replay,
-  four-validator finality, and restarted-validator recovery. It remains an
-  enforced release-evidence gate: an unavailable native relation is a failure.
-  Run the combined scenario with
-  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_zk_ams_vega_network::canonical_zk_ams_and_vega_actions_survive_four_validator_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
-- The positive ZK-X509 production-action scenario in
-  `tests/privacy_exact12_zk_x509_network.rs` retains trust-anchor,
-  certificate-policy and signed-CRL governance, native semantic negatives,
-  exact replay, and cold-restart coverage. Its compiled profile currently
-  refuses because the joint security reduction is incomplete, so the scenario
-  fails before it can establish network acceptance. Resource receipts alone
-  cannot satisfy that missing cryptographic construction. Run it with
-  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test network_functional --features 'stark-network-tests privacy-release-evidence' privacy_exact12_zk_x509_network::canonical_zk_x509_action_survives_four_peer_activation_replay_and_restart -- --exact --nocapture --test-threads=1`.
 - The canonical exact-12 catalog and ordinary resource-policy network scenario
   lives in `tests/privacy_exact12_activation_network.rs` in `network_functional`.
   It checks native availability without protocol registration, unauthorized and

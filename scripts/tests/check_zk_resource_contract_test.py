@@ -18,7 +18,6 @@ ROOT = CHECKER["ROOT"]
 CONTRACT = json.loads(CHECKER["CONTRACT"].read_text(encoding="utf-8"))
 TASKS = CHECKER["load_tasks"](CHECKER["GRAPH"])
 MIB = 1024 * 1024
-GIB = 1024 * MIB
 
 
 def problems(contract: dict, tasks: dict | None = None) -> list:
@@ -58,47 +57,36 @@ def test_contract_covers_every_group_stage_and_class() -> None:
         site["stage"] for item in CONTRACT["bounds"] for site in item.get("enforcement", [])
     }
     assert stages == set(CHECKER["STAGES"])
-    assert {item["class"] for item in CONTRACT["bounds"]} == set(CHECKER["CLASSES"])
+    classed = [*CONTRACT["bounds"], *CONTRACT["ram_lfe"]["budgets"]]
+    assert {item["class"] for item in classed} == set(CHECKER["CLASSES"])
     assert {item["source"] for item in CONTRACT["bounds"]} == set(CHECKER["SOURCES"])
     # Every bound names one owner symbol in one file.
     for item in CONTRACT["bounds"]:
         assert (ROOT / item["owner"]["path"]).is_file(), item["id"]
 
 
-def test_fixed_x509_bounds_are_preserved_and_classed() -> None:
+def test_fixed_bounds_are_preserved_and_classed() -> None:
     expected = {
-        "x509.max_proof_bytes": (9_437_184, "consensus"),
-        "transaction.max_tx_bytes": (10_485_760, "consensus"),
-        "x509.max_crl_age_seconds": (300, "consensus"),
-        "x509.max_presentation_window_seconds": (300, "consensus"),
-        "x509.prover_target_seconds": (300, "engineering_target"),
-        "x509.prover_peak_rss_bytes": (12 * GIB, "local_defer"),
-        "x509.prover_address_space_bytes": (32 * GIB, "local_defer"),
+        "proof.privacy_max_proof_bytes_per_action": 9_437_184,
+        "transaction.max_tx_bytes": 10_485_760,
+        "x509.max_crl_age_seconds": 300,
+        "x509.max_presentation_window_seconds": 300,
     }
-    assert CHECKER["FIXED_BOUNDS"] == {key: value for key, (value, _) in expected.items()}
-    for identifier, (value, klass) in expected.items():
+    assert CHECKER["FIXED_BOUNDS"] == expected
+    for identifier, value in expected.items():
         item = bound(CONTRACT, identifier)
-        assert (item["value"], item["class"], item["fixed"]) == (value, klass, True)
-    for identifier in CHECKER["FIXED_NON_VALIDITY"]:
-        assert bound(CONTRACT, identifier)["validity"] is False
-    # The validity bounds and the targets partition the fixed bounds.
-    assert set(CHECKER["FIXED_VALIDITY"]) | set(CHECKER["FIXED_NON_VALIDITY"]) == set(expected)
-    assert not set(CHECKER["FIXED_VALIDITY"]) & set(CHECKER["FIXED_NON_VALIDITY"])
+        assert (item["value"], item["class"], item["fixed"]) == (value, "consensus", True)
 
 
-def test_the_crl_age_is_a_validity_bound_and_the_prover_time_is_a_target() -> None:
-    """Two fixed bounds have the value 300: one decides validity, the other never does."""
+def test_the_crl_age_and_presentation_window_are_validity_bounds() -> None:
     age = bound(CONTRACT, "x509.max_crl_age_seconds")
     window = bound(CONTRACT, "x509.max_presentation_window_seconds")
-    target = bound(CONTRACT, "x509.prover_target_seconds")
-    assert age["value"] == window["value"] == target["value"] == 300
+    assert age["value"] == window["value"] == 300
     assert age["owner"]["symbol"] == "ZK_X509_MAX_CRL_AGE_SECONDS_V1"
-    assert target["owner"]["symbol"] == "ZK_X509_PROVER_TARGET_SECONDS_V1"
     assert window["refs"] == {"ZK_X509_MAX_CRL_AGE_SECONDS_V1": "x509.max_crl_age_seconds"}
     for item in (age, window):
         assert item["class"] == "consensus" and item["enforcement"] and item["tests"]
-        assert {site["stage"] for site in item["enforcement"]} >= {"sdk", "follower"}
-    assert target["class"] == "engineering_target" and "enforcement" not in target
+    assert {site["stage"] for site in age["enforcement"]} >= {"sdk", "follower"}
     assert relation(CONTRACT, "x509_presentation_window_within_crl_age")["expect"]["today"] == "holds"
 
     for identifier in ("x509.max_crl_age_seconds", "x509.max_presentation_window_seconds"):
@@ -110,9 +98,8 @@ def test_the_crl_age_is_a_validity_bound_and_the_prover_time_is_a_target() -> No
 
         def demoted(contract: dict, identifier: str = identifier) -> None:
             item = bound(contract, identifier)
-            item["class"] = "engineering_target"
+            item["class"] = "local_schedule"
             item["validity"] = False
-            del item["enforcement"]
 
         assert_fails(edited(demoted), f"{identifier}: a fixed validity bound is classed consensus")
 
@@ -153,52 +140,8 @@ def test_measured_lengths_state_their_framing(identifier: str) -> None:
     assert_fails(edited(silent), f"{identifier}: states in `framing`")
 
 
-def test_time_and_memory_targets_can_never_be_consensus_validity() -> None:
-    def promote(contract: dict) -> None:
-        item = bound(contract, "x509.prover_target_seconds")
-        item["class"] = "consensus"
-        item["enforcement"] = [
-            {"stage": "follower", "path": item["owner"]["path"], "contains": "300"}
-        ]
-
-    assert_fails(edited(promote), "is never consensus validity")
-
-    def promote_memory(contract: dict) -> None:
-        bound(contract, "x509.prover_peak_rss_bytes")["class"] = "consensus"
-
-    assert_fails(edited(promote_memory), "is never consensus validity")
-
-    def enforce(contract: dict) -> None:
-        bound(contract, "x509.prover_target_seconds")["enforcement"] = [
-            {"stage": "follower", "path": "specs/zk_resource_contract.json", "contains": "x"}
-        ]
-
-    assert_fails(edited(enforce), "an engineering target has no enforcement site")
-
-    def validity(contract: dict) -> None:
-        bound(contract, "x509.prover_target_seconds")["validity"] = True
-
-    assert_fails(edited(validity), "an engineering target records `validity: false`")
-
-
-def test_prover_limits_name_where_the_prover_applies_them() -> None:
-    rss = bound(CONTRACT, "x509.prover_peak_rss_bytes")
-    assert rss["on_exhaustion"] == "prover_failure" and rss["enforcement"] and rss["tests"]
-    assert rss["observations"], "the RSS observation stays recorded as the engineering target"
-
-    def unsited(contract: dict) -> None:
-        del bound(contract, "x509.prover_peak_rss_bytes")["enforcement"]
-
-    assert_fails(edited(unsited), "a prover-side limit names where the prover applies it")
-
-    def drifted(contract: dict) -> None:
-        bound(contract, "x509.prover_peak_rss_bytes")["observations"][0]["contains"] = "gone"
-
-    assert_fails(edited(drifted), "no longer contains `gone`")
-
-
 def test_committed_time_budgets_are_local_scheduling_limits() -> None:
-    """REQ-117: consensus limits, local scheduling limits and targets are three things."""
+    """REQ-117: consensus limits and local scheduling limits are separate things."""
     for identifier, on_exceed in (
         ("work_budget.exec_budget_ms", "retry"),
         ("work_budget.apply_budget_ms", "replan"),
@@ -501,7 +444,7 @@ def test_local_resources_defer_or_are_guarded_by_a_relation() -> None:
         if item["class"] != "local_defer":
             continue
         assert item["validity"] is False, item["id"]
-        assert item["on_exhaustion"] in ("defer", "local_refusal", "prover_failure")
+        assert item["on_exhaustion"] in ("defer", "local_refusal")
         if item["on_exhaustion"] == "defer":
             assert item["tests"], item["id"]
         if item["on_exhaustion"] == "local_refusal":
@@ -572,7 +515,7 @@ def test_ram_lfe_budgets_are_derived_and_open_ones_carry_no_number() -> None:
 
 def test_open_items_are_reconciled_when_their_task_is_implemented() -> None:
     # X.2's four-validator resource-agreement item is closed by its same-source run;
-    # the native maximum proof is X.4's open item; unrelated local limits remain F.4's.
+    # the maximum transaction over gossip is P.19's open item; unrelated local limits remain F.4's.
     assert problems(CONTRACT, {**TASKS, "X.2": "implemented"}) == []
 
     def reopened(contract: dict) -> None:
@@ -586,7 +529,7 @@ def test_open_items_are_reconciled_when_their_task_is_implemented() -> None:
         "task X.2 is recorded implemented",
         {**TASKS, "X.2": "implemented"},
     )
-    assert_fails(CONTRACT, "task X.4 is recorded implemented", {**TASKS, "X.4": "implemented"})
+    assert_fails(CONTRACT, "task P.19 is recorded implemented", {**TASKS, "P.19": "implemented"})
     assert_fails(CONTRACT, "task F.4 is recorded implemented", {**TASKS, "F.4": "implemented"})
     # I.1 implemented its declared design: nothing of it is open any more.
     assert problems(CONTRACT, {**TASKS, "I.1": "implemented"}) == []
@@ -1108,18 +1051,6 @@ def test_a_site_that_only_repeats_the_definition_is_rejected() -> None:
 
     assert_fails(edited(bare), rejected)
 
-    def alias(contract: dict) -> None:
-        # The verifier's case: the zk-X509 proof ceiling backed by an alias definition.
-        bound(contract, "x509.max_proof_bytes")["enforcement"] = [
-            {
-                "stage": "follower",
-                "path": "crates/iroha_core_privacy/src/privacy_engines/mod.rs",
-                "contains": "self::zk_x509::profile::ZK_X509_MAX_PROOF_BYTES_V1 as usize;",
-            }
-        ]
-
-    assert problems(edited(alias)) == []  # an expression fragment is still text the file holds
-
     def alias_item(contract: dict) -> None:
         bound(contract, "rs16.max_availability_frame_bytes")["enforcement"] = [
             {
@@ -1146,10 +1077,6 @@ def test_a_site_that_only_repeats_the_definition_is_rejected() -> None:
     for item in CONTRACT["bounds"]:
         for site in item.get("enforcement", []):
             assert not definition_only(site, item["owner"]), (item["id"], site["contains"])
-    # The zk-X509 proof ceiling names the encoder and the decoder comparison.
-    sites = {site["contains"] for site in bound(CONTRACT, "x509.max_proof_bytes")["enforcement"]}
-    assert "if encoded_length > ZK_X509_MAX_PROOF_BYTES_V1 as usize {" in sites
-    assert "if encoded.len() > ZK_X509_MAX_PROOF_BYTES_V1 as usize {" in sites
 
 
 def test_a_site_records_how_often_its_text_occurs(tmp_path: Path) -> None:
@@ -1377,9 +1304,6 @@ def test_every_consensus_bound_names_a_test_or_the_owner_of_the_gap() -> None:
         for entry in bound(CONTRACT, "queued_effects.config_overlay_max_instructions")["tests"]
     }
     assert "plain_instruction_group_checks_exact_count_before_first_effect" in overlay
-    # The zk-X509 proof ceiling names tests of the engine constant.
-    engine = {entry["path"] for entry in bound(CONTRACT, "x509.max_proof_bytes")["tests"]}
-    assert any("privacy_engines/zk_x509/" in path for path in engine)
 
     def untested(contract: dict) -> None:
         del bound(contract, "transaction.max_signatures")["tests"]
@@ -2875,7 +2799,7 @@ def test_derived_bounds_are_recomputed_and_join_the_relations() -> None:
 
 def test_signed_attachment_bounds_hold_a_ceiling_proof() -> None:
     """I.1: a ceiling-sized proof is one signed attachment occurrence within the transaction cap."""
-    ceiling = bound(CONTRACT, "x509.max_proof_bytes")["value"]
+    ceiling = bound(CONTRACT, "proof.privacy_max_proof_bytes_per_action")["value"]
     occurrence = bound(CONTRACT, "attachment.occurrence_max_bytes")
     frame = bound(CONTRACT, "attachment.signed_frame_max_bytes")
     assert (occurrence["value"], occurrence["class"]) == (ceiling, "consensus")

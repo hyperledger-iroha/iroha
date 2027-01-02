@@ -385,12 +385,6 @@ public sealed class PrivacyExact12CapabilityTupleAdmissionV1
             manifest.CanonicalBytes);
     }
 
-    internal byte[] CopyAuthenticatedArchive(PrivacyProtocolIdV1 protocol, NetworkId expectedNetworkId)
-    {
-        RequireAuthentic(protocol, expectedNetworkId);
-        return (byte[])manifestArchive.Clone();
-    }
-
     internal void RequireAuthentic(PrivacyProtocolIdV1 protocol, NetworkId expectedNetworkId)
     {
         if (!ReferenceEquals(seal, AdmissionSeal) || ProtocolId != protocol

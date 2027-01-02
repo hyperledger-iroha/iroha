@@ -1,12 +1,11 @@
 //! Deterministic exact arithmetic shared by Iroha's homomorphic-encryption protocols.
 //!
 //! This crate is the single owner of the reusable ring arithmetic below the
-//! protocol layers: BFV and RAM-LFE in `iroha_crypto`, the ZK-AMS multi-key
-//! BGV profile in `iroha_zkp_halo2`, and the Jindo and Bootle-Lantern rings in
-//! `iroha_core_privacy`. For those consumers it holds arithmetic only: their
-//! schemes, parameter sets, key and ciphertext formats, wire codecs, noise
-//! accounting and proofs stay with their protocols, which bind their
-//! parameters to these kernels and map the typed errors to their own
+//! protocol layers: BFV and RAM-LFE in `iroha_crypto`, and the Jindo and
+//! Bootle-Lantern rings in `iroha_core_privacy`. For those consumers it holds
+//! arithmetic only: their schemes, parameter sets, key and ciphertext formats,
+//! wire codecs, noise accounting and proofs stay with their protocols, which
+//! bind their parameters to these kernels and map the typed errors to their own
 //! diagnostics.
 //!
 //! It also owns [`bgv`], the exact modular RNS-BGV scheme used by the RAM-LFE

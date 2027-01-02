@@ -162,13 +162,6 @@ mod confidential_prover_ffi;
 mod kaigi_proof;
 mod native_payment_ffi;
 mod parliament_wallet;
-mod zk_x509_holder_ffi;
-mod zk_x509_transaction_ffi;
-pub use zk_x509_holder_ffi::connect_norito_zk_x509_prepare_ownership_signing_v1;
-pub use zk_x509_transaction_ffi::{
-    connect_norito_zk_x509_transaction_close_v1, connect_norito_zk_x509_transaction_prepare_v1,
-    connect_norito_zk_x509_transaction_projection_v1, connect_norito_zk_x509_transaction_sign_v1,
-};
 #[cfg(not(any(unix, windows)))]
 compile_error!("Native KAGEMUSHA wallet storage requires the Unix or Windows custody backend.");
 /// Native KAGEMUSHA custody callbacks and exclusive shared-wallet ownership.

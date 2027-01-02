@@ -37,9 +37,6 @@ fn role_sample_rejection_message(role: PrivacyActionRoleV1, error: &Error) -> &s
         }
         Role::ZkAceAuthorization => "ZK-ACE authoritative policy is not registered",
         Role::AnonymousPgcPayment => "trusted Anonymous PGC pool state failed validation",
-        Role::ZkAmsBatchAdmission | Role::ZkAmsProvisionAccount => {
-            "trusted ZK-AMS registry state failed validation"
-        }
         Role::ZkX509CertificatePresentation => X509_ATTACHMENT_REQUIRED,
         Role::BootleLanternPresentation => {
             "Bootle/Lantern authoritative issuer policy is not registered"
@@ -48,15 +45,15 @@ fn role_sample_rejection_message(role: PrivacyActionRoleV1, error: &Error) -> &s
         Role::FcmpTransfer | Role::IvmPrivateNoteTransition | Role::PqMaspTransition => {
             "trusted proof-managed pool state failed validation"
         }
-        Role::VeRangeRange | Role::VegaCredentialPresentation | Role::JindoBatchedEvaluation => {
-            "privacy proof admission rejected"
-        }
+        Role::VeRangeRange
+        | Role::ZkAmsBatchAdmission
+        | Role::ZkAmsProvisionAccount
+        | Role::VegaCredentialPresentation
+        | Role::JindoBatchedEvaluation => "privacy proof admission rejected",
     };
     let message: &str = match (role, error) {
         (
             Role::AnonymousPgcPayment
-            | Role::ZkAmsBatchAdmission
-            | Role::ZkAmsProvisionAccount
             | Role::OrchardActions
             | Role::FcmpTransfer
             | Role::IvmPrivateNoteTransition
@@ -66,6 +63,8 @@ fn role_sample_rejection_message(role: PrivacyActionRoleV1, error: &Error) -> &s
         (
             Role::ZkAceAuthorization
             | Role::VeRangeRange
+            | Role::ZkAmsBatchAdmission
+            | Role::ZkAmsProvisionAccount
             | Role::VegaCredentialPresentation
             | Role::ZkX509CertificatePresentation
             | Role::JindoBatchedEvaluation
@@ -88,7 +87,9 @@ fn structural_role_sample_rejection_message<'a>(
         PrivacyActionRoleV1::VeRangeRange | PrivacyActionRoleV1::JindoBatchedEvaluation => {
             ProfileError::ParameterIdMismatch
         }
-        PrivacyActionRoleV1::VegaCredentialPresentation => {
+        PrivacyActionRoleV1::ZkAmsBatchAdmission
+        | PrivacyActionRoleV1::ZkAmsProvisionAccount
+        | PrivacyActionRoleV1::VegaCredentialPresentation => {
             ProfileError::Profile(CompiledPrivacyProfileErrorV1::EngineUnavailable {
                 protocol_id: sample.role.protocol_id(),
             })
@@ -234,7 +235,11 @@ fn handler_refuses_role_protocol_and_statement_substitution_for_every_pair_of_ro
                         "{case}: substitution must not resolve to an action role"
                     );
                     let error = execute_action_role_sample(
-                        SubmitPrivacyProofV1::new((envelope.clone()).try_into().expect("frozen Exact12 test input")),
+                        SubmitPrivacyProofV1::new(
+                            (envelope.clone())
+                                .try_into()
+                                .expect("frozen Exact12 test input"),
+                        ),
                         profile,
                         &mut transaction,
                     )
@@ -269,7 +274,11 @@ fn every_role_enters_its_own_branch_of_the_single_handler() {
         let mut block = state.block(test_header());
         let mut transaction = block.transaction();
         let error = execute_action_role_sample(
-            SubmitPrivacyProofV1::new((sample.envelope.clone()).try_into().expect("frozen Exact12 test input")),
+            SubmitPrivacyProofV1::new(
+                (sample.envelope.clone())
+                    .try_into()
+                    .expect("frozen Exact12 test input"),
+            ),
             sample.profile,
             &mut transaction,
         )
@@ -289,7 +298,11 @@ fn typed_handler_and_registry_dispatch_are_one_entry_for_every_role() {
     let state = governance_execution_state();
     let original_accounts = state.view().world.accounts.iter().count();
     for sample in &samples {
-        let instruction = SubmitPrivacyProofV1::new((sample.envelope.clone()).try_into().expect("frozen Exact12 test input"));
+        let instruction = SubmitPrivacyProofV1::new(
+            (sample.envelope.clone())
+                .try_into()
+                .expect("frozen Exact12 test input"),
+        );
         let mut block = state.block(governance_execution_header(&state));
         let mut transaction = block.transaction();
         assert!(

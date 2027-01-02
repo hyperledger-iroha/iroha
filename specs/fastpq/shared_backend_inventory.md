@@ -14,8 +14,8 @@ is today. It does not claim that any owner is qualified, secure or migrated.
   caller of a role's entry points.
 - **Roles without an engine**: plan roles that have no FASTPQ-style consumer
   today, with the paths that were checked. RAM-LFE is the only one.
-- **Distinct families**: Halo2/IPA, Bulletproofs, the Jindo lattice PCS and
-  Spartan/Nova. They keep their own mathematics and are not migration targets.
+- **Distinct families**: Halo2/IPA, Bulletproofs and the Jindo lattice PCS.
+  They keep their own mathematics and are not migration targets.
 - **Retained utilities**: public IO, limits, CLI trace builders, observers,
   accelerators and arithmetic helpers of the superseded `fastpq_prover` driver
   files that still have users and must move before a driver file is deleted.
@@ -30,16 +30,14 @@ is today. It does not claim that any owner is qualified, secure or migrated.
 
 | Engine | Class | Owner | Used by |
 | --- | --- | --- | --- |
-| `fastpq-q77` | canonical | `crates/fastpq_prover/` | ordinary effects, AXT; X509 uses its transform accelerators |
+| `fastpq-q77` | canonical | `crates/fastpq_prover/` | ordinary effects, AXT |
 | `fastpq-isi-parameters` | canonical support | `crates/fastpq_isi/` | parameters and hashes for the canonical engine and several duplicates |
 | `fastpq-legacy-replay` | duplicate | `fastpq_prover` `src/proof.rs`, gated items of `src/backend.rs` and `src/trace.rs`, four `backend/` modules | tests, fuzz targets and `dev-tools` binaries only |
 | `privacy-execution-fork` | duplicate | `iroha_core_privacy` `execution_proofs/stark/` | RaceV1, classed RaceV1, all IVM step chips |
-| `privacy-substrate` | duplicate | `iroha_core_privacy` `privacy_engines/{transparent,aggregate,proof_managed_note}_stark*`, `privacy_outer_hash.rs` | IVM private notes, PQ-MASP, atomic settlement, standalone [APX1 private swaps](../private_swap.md), ZK-ACE transforms, X509 |
+| `privacy-substrate` | duplicate | `iroha_core_privacy` `privacy_engines/{transparent,aggregate,proof_managed_note}_stark*`, `privacy_outer_hash.rs`, `composition_masking.rs`, `private_table.rs` | IVM private notes, PQ-MASP, atomic settlement, standalone [APX1 private swaps](../private_swap.md), ZK-ACE transforms |
 | `zk-ace-stark` | duplicate | `privacy_engines/zk_ace_stark.rs` | ZK-ACE |
-| `zk-x509-driver` | duplicate | `privacy_engines/zk_x509/stark.rs`, `stark/`, `composition_masking.rs`, `fixed_algebraic.rs` | X509 MAIN/CA |
 | `core-zk-native-stark` | duplicate | `iroha_core_zk` `src/stark.rs` | generic semantic verification, SoraCloud VK/BFV checks |
 | `soracloud-bfv-native-stark` | duplicate | `iroha_crypto` `src/fhe_bfv.rs` (the STARK material only) | SoraCloud VK/BFV checks |
-| `zk-ams-rns-qpcs` | conditional | `iroha_zkp_halo2` `vega/zk_ams/mkhe/rns_native_qpcs_*`, transcript and proof hash | ZK-AMS qPCS |
 
 `soracloud-bfv-native-stark` is the SoraCloud BFV proof material: its own
 Goldilocks prime and arithmetic, the BFV arithmetic AIR constraint-system and
@@ -47,9 +45,6 @@ composition material, the native STARK/FRI profile constants and the key payload
 types. It has no FRI of its own; `core-zk-native-stark` verifies against it. The
 BFV scheme in the same file is FHE and is mapped by
 [`fhe_ownership_inventory.json`](../fhe_ownership_inventory.json).
-
-`zk-ams-rns-qpcs` runs FRI over the RNS-native field, not Goldilocks. It
-migrates only if C.5 selects the FASTPQ backend as its PCS.
 
 The experimental [RAM-LFE affine claim](../ram_lfe_execution_proof.md#private-affine-projections)
 uses `iroha_zkp_vole` to check key registration, client encryption, execution, decryption and
@@ -99,9 +94,9 @@ The test re-derives every importer set from the source with the rules in the
   nor a note.
 
 Update the JSON in the same change that adds, moves or removes an importer; the
-failure message names each entry to add or remove. A `tree` (the X509 relation,
-the IVM step chips, the Core FASTPQ lane and the ZK-AMS proof) is one migration
-unit, and its `files` list still names every importing file below it.
+failure message names each entry to add or remove. A `tree` (the IVM step chips
+and the Core FASTPQ lane) is one migration unit, and its `files` list still names
+every importing file below it.
 
 ## Limits of the scan
 
@@ -113,12 +108,7 @@ Matching is textual: line comments are removed, a needle must stand at
 identifier boundaries and a fragment (at least 12 identifier characters) must
 lie inside an identifier, whatever verb or suffix surrounds it. A use hidden
 behind a macro, a re-export under another name or a block comment is not seen.
-Outside its own tree the zk-X509 driver is matched by import forms only (a path
-use, a module declaration, a use-list member, a rename, or a file path with a
-leading directory), so a string that merely names `zk_x509`, such as a
-provenance label, is not an importer; a `#[path]` or `include!` whose string
-starts with `zk_x509/` would not be seen. The
-modulus check evaluates integer constant expressions built from literals, the
+The modulus check evaluates integer constant expressions built from literals, the
 unsigned `MAX` constants, casts, `from`, shifts and arithmetic; a value computed
 by a function is found only when the constant's name claims the modulus. Only
 Rust sources are scanned. A hand search on 2026-10-05 found the modulus outside

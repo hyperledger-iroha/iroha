@@ -38902,9 +38902,7 @@
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for BootstrapPrivacyZkAmsRegistryV1",
     "crates/iroha_data_model/src/privacy/credentials.rs::impl PrivacyZkAmsRegistryBootstrapV1",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1",
-    "crates/iroha_core_privacy/src/privacy_profiles.rs::fn compiled_zk_ams_profile_v1(",
-    "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/manifest.rs::pub fn zk_ams_mkhe_readiness_v1(",
-    "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/receipt_capability_audit.rs::pub(super) fn zk_ams_mkhe_receipt_capability_audit_v1(",
+    "crates/iroha_core_privacy/src/privacy_profiles.rs::pub fn compiled_privacy_profile_v1(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation(",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
     "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
@@ -41866,8 +41864,7 @@
     "crates/iroha_core/src/smartcontracts/isi/privacy/x509_submission.rs::pub fn execute_x509_submission(",
     "crates/iroha_core/src/executor/attachment_custody/x509.rs::pub(crate) fn require_original_execution(",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
-    "crates/iroha_core_privacy/src/privacy_profiles.rs::fn compiled_zk_x509_profile_v1(",
-    "crates/iroha_core_privacy/src/privacy_engines/zk_x509/profile.rs::pub(crate) fn require_consensus_security_v1("
+    "crates/iroha_core_privacy/src/privacy_profiles.rs::pub fn compiled_privacy_profile_v1("
    ],
    "obligations": [
     {

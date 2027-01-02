@@ -24,7 +24,7 @@ use norito::json::Value;
 const INVENTORY: &str = "specs/fastpq/shared_backend_inventory.json";
 
 /// Plan roles that revision 8 requires the inventory to enumerate.
-const REQUIRED_CONSUMERS: [&str; 13] = [
+const REQUIRED_CONSUMERS: [&str; 11] = [
     "ordinary-effects",
     "axt",
     "race-v1",
@@ -32,16 +32,14 @@ const REQUIRED_CONSUMERS: [&str; 13] = [
     "ivm-step-chips",
     "generic-semantic-verification",
     "soracloud-vk-bfv",
-    "x509-main-ca",
     "ivm-private-notes",
     "pq-masp",
     "atomic-private-settlement",
     "zk-ace",
-    "zk-ams-qpcs",
 ];
 
 /// Proof families that must stay listed as distinct and never as migration targets.
-const DISTINCT_FAMILIES: [&str; 4] = ["halo2-ipa", "bulletproofs", "lattice-pcs", "spartan-nova"];
+const DISTINCT_FAMILIES: [&str; 3] = ["halo2-ipa", "bulletproofs", "lattice-pcs"];
 
 /// The Goldilocks prime `2^64 - 2^32 + 1`.
 const GOLDILOCKS: u128 = (1 << 64) - (1 << 32) + 1;
@@ -1346,8 +1344,6 @@ fn inventory_is_complete_for_the_plan_and_keeps_distinct_families_apart() {
         "fastpq-q77"
     );
     assert_eq!(classes.get("fastpq-q77"), Some(&"canonical"));
-    // ZK-AMS qPCS is conditional on the PCS selection, never unconditional.
-    assert_eq!(classes.get("zk-ams-rns-qpcs"), Some(&"conditional"));
 
     let consumers = list(document, "consumers");
     let ids: Vec<&str> = consumers

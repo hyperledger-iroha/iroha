@@ -8,7 +8,7 @@
 
 use super::{
     PRIVACY_OUTER_DIGEST_BYTES_V1, PrivacyOuterDigestV1, PrivacyOuterDomainPrefixV1,
-    PrivacyOuterLastFieldStreamErrorV1, PrivacyOuterLastFieldStreamV1, Sha3_384,
+    PrivacyOuterLastFieldStreamErrorV1, Sha3_384,
 };
 use sha3::digest::common::hazmat::{SerializableState, SerializedState};
 use zeroize::{Zeroize, Zeroizing};
@@ -379,33 +379,9 @@ fn absorb_bytes_v1(state: &mut [u64; 25], mut position: usize, mut bytes: &[u8])
     }
 }
 
-/// Fixed per-pair construction and finalization workspace charged by row-state owners.
-///
-/// Construction from a domain prefix holds one pair prefix and its serialized scratch
-/// next to the pair, and finalization works in place; the charge below covers that
-/// peak with margin.
-pub(crate) const fn paired_stream_workspace_bytes_v1() -> usize {
-    2 * size_of::<PrivacyOuterLastFieldStreamV1>()
-        + size_of::<PrivacyOuterLastFieldPairV1>()
-        + 2 * size_of::<SerializedSpongeV1>()
-        + 256
-}
-const _: () = assert!(
-    size_of::<PrivacyOuterPairPrefixV1>()
-        + size_of::<SerializedSpongeV1>()
-        + size_of::<PrivacyOuterLastFieldPairV1>()
-        <= paired_stream_workspace_bytes_v1()
-);
-#[cfg(test)]
-impl PrivacyOuterLastFieldPairV1 {
-    pub(crate) fn corrupt_remaining_v1(&mut self, lane: usize, bytes: usize) {
-        self.remaining[lane] = self.remaining[lane].checked_sub(bytes).unwrap();
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::{PrivacyOuterDomainV1, PrivacyOuterProofFamilyV1, PrivacyOuterProofScopeV1};
+    use super::super::PrivacyOuterDomainV1;
     use super::*;
     use sha3::Digest as _;
     use zeroize::Zeroizing;
@@ -418,15 +394,19 @@ mod tests {
             }
         });
     }
-    fn prefix_v1(instance: bool) -> PrivacyOuterDomainPrefixV1 {
+    /// Two profile labels whose frames start the first row at different rate offsets.
+    fn profile_v1(long: bool) -> &'static [u8] {
+        if long {
+            b"pair-test-profile-with-a-longer-label-than-the-first-one"
+        } else {
+            b"pair-test-profile"
+        }
+    }
+    fn prefix_v1(long_profile: bool) -> PrivacyOuterDomainPrefixV1 {
         PrivacyOuterDomainPrefixV1::new(PrivacyOuterDomainV1 {
             catalog: &[17; 32],
             protocol: b"pair-test-protocol",
-            profile: b"pair-test-profile",
-            proof_scope: instance.then_some(PrivacyOuterProofScopeV1 {
-                nonce: [29; 32],
-                family: PrivacyOuterProofFamilyV1::Main,
-            }),
+            profile: profile_v1(long_profile),
             role: b"pair-test-role",
             phase: b"vector-row-leaf",
             level: 0,
@@ -436,18 +416,12 @@ mod tests {
         .unwrap()
     }
     /// The complete frame of `prefix_v1`, encoded independently of every production writer.
-    fn frame_bytes_v1(instance: bool, index: u64, counter: u64, fields: &[&[u8]]) -> Vec<u8> {
-        let mut profile = b"pair-test-profile".to_vec();
-        if instance {
-            profile.extend_from_slice(b"\0X5I1");
-            profile.push(PrivacyOuterProofFamilyV1::Main as u8);
-            profile.extend_from_slice(&[29; 32]);
-        }
+    fn frame_bytes_v1(long_profile: bool, index: u64, counter: u64, fields: &[&[u8]]) -> Vec<u8> {
         let mut frame = b"iroha:privacy:stark:sha3-384:frame:v1\0".to_vec();
         frame.extend_from_slice(&[17; 32]);
         for label in [
             b"pair-test-protocol".as_slice(),
-            &profile,
+            profile_v1(long_profile),
             b"pair-test-role",
             b"vector-row-leaf",
         ] {
@@ -477,7 +451,6 @@ mod tests {
                 catalog: &[17; 32],
                 protocol: b"test",
                 profile: b"profile",
-                proof_scope: None,
                 role: &role,
                 phase: b"merkle-node",
                 level: 3,
@@ -653,7 +626,6 @@ mod tests {
                 catalog: &[23; 32],
                 protocol: b"test",
                 profile: b"profile",
-                proof_scope: None,
                 role: &role,
                 phase: b"merkle-node",
                 level: 5,
@@ -714,7 +686,6 @@ mod tests {
                 catalog: &[11; 32],
                 protocol: b"nonce-test",
                 profile: b"profile",
-                proof_scope: None,
                 role: &role,
                 phase: b"proof-of-work-nonce",
                 level: 0,
@@ -745,8 +716,8 @@ mod tests {
 
     #[test]
     fn paired_sponge_matches_sha3_384_frames_around_block_boundaries() {
-        for instance in [false, true] {
-            let prefix = prefix_v1(instance);
+        for long_profile in [false, true] {
+            let prefix = prefix_v1(long_profile);
             let pair_prefix = prefix.pair_prefix_v1().unwrap();
             // The public prefix field moves the final field's first byte through every
             // rate offset; the final lengths straddle word and block boundaries.
@@ -764,7 +735,7 @@ mod tests {
                     let expected = [0, 1].map(|lane| {
                         PrivacyOuterDigestV1::from_bytes(
                             Sha3_384::digest(frame_bytes_v1(
-                                instance,
+                                long_profile,
                                 indices[lane],
                                 65_535,
                                 &[&field, &payloads[lane]],
@@ -801,8 +772,8 @@ mod tests {
 
     #[test]
     fn paired_stream_complete_original_framing_rate_split_and_terminal_parity() {
-        for instance in [false, true] {
-            let prefix = prefix_v1(instance);
+        for long_profile in [false, true] {
+            let prefix = prefix_v1(long_profile);
             for extra in 0..RATE_BYTES {
                 let field = Zeroizing::new(vec![37_u8; extra]);
                 for bytes in [0, 1, 7, 8, 63, 64, 103, 104, 105, 207, 208, 209, 1024] {
@@ -851,9 +822,6 @@ mod tests {
                                 }
                             ))
                         );
-                        for value in &mut output {
-                            value.zeroize_v1();
-                        }
                     }
                 }
             }

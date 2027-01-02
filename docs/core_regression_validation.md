@@ -106,8 +106,8 @@ scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
 The eighteen reported failures exposed incomplete first-release protocol and
 fixture updates. The SHA3-384 outer-hash migration changed compiled manifests,
 transcript challenges, native proof vectors and private-note/PQ-MASP profile
-bindings without regenerating every pin. ZK-ACE and X.509 now pin the exact
-current manifests, independently checked with Python's SHA implementations.
+bindings without regenerating every pin. ZK-ACE pins the exact
+current manifest, independently checked with Python's SHA implementations.
 The private-note adversarial test now locates DEEP and terminal fields after
 opaque 48-byte roots and checks every extension coefficient in all five DEEP
 regions against the modulus and `u64::MAX`. Canonical field rejection remains
@@ -129,10 +129,8 @@ cargo test --locked -p iroha_core -p iroha_p2p --lib \
 The rebuilt Core harness passed 790 tests in 581.72 seconds with zero failures
 and four existing diagnostic ignores (`RAYON_NUM_THREADS=2`, eight test threads).
 The selection covered the complete shared aggregate/transparent/private-note
-STARK modules, ZK-ACE engine, X.509 DER/engine/readiness modules, privacy profiles
-and lifecycle coordinator, plus the four reported X.509 proof/profile cases,
-three reported adapter/worker cases and MAIN
-assembly scrubbing. An exact-name audit confirms all eighteen reported failures
+STARK modules, ZK-ACE engine, privacy profiles and lifecycle coordinator, plus
+three reported adapter/worker cases. An exact-name audit confirms all eighteen reported failures
 passed. The final P2P admission-class and handle-update selection passes all
 60 tests, including capacity-one actor reuse with canonical BLS identities and
 the existing retransmittable actor payload:
@@ -149,7 +147,7 @@ The builds retain warnings in unchanged code; full Core/workspace tests were
 not rerun.
 
 The current protocol is the sole accepted V1 path. These corrections do not
-qualify ZK-ACE or X.509 activation, full-size proofs, hardware parity or a full
+qualify ZK-ACE activation, full-size proofs, hardware parity or a full
 workspace release.
 
 ## Follow-up from the 27-failure admission run
@@ -310,14 +308,7 @@ formatting and diff checks pass. Full Core/workspace execution was not rerun.
   transcript, and STARK geometry. Test verifier dispatch checks supplied key
   bytes through the same circuit-specific cache validation as production.
 
-ZK-X509 retains the shared 136-query, eightfold-LDE geometry. Joined MAIN
-commitments, current-row queries with complete current/next Fp4 DEEP checks,
-and paired FRI leaves now yield a combined codec bound of 9,204,362 bytes
-under the unchanged 9,437,184-byte ceiling. Native proof and mutation tests for
-this layout are pending; codec geometry does not establish actual maximum-shape
-proof generation or resource qualification. Activation remains unavailable
-pending independent soundness/hiding and final-candidate evidence. BFV arithmetic
-diagnostics likewise do not confer production qualification. See the
+BFV arithmetic diagnostics do not confer production qualification. See the
 [privacy closure record](../specs/privacy_first_release_closure.md).
 
 The provider-ingest failures were already corrected in the starting revision:
@@ -335,10 +326,9 @@ cargo test --locked -p iroha_core --lib \
 ```
 
 The preceding candidate also compiled with `privacy-release-evidence` added to
-that feature list. Its five focused checks covered the exact 54-artifact bound
-matrix, the then-oversized X509 projection, the unchanged 9-MiB boundary,
-unavailable profile/resource facts, and distinct protocol descriptors. Those
-results do not validate the new joined X509 layout; its fresh checks are pending.
+that feature list. Its focused checks covered the exact 54-artifact bound
+matrix, the unchanged 9-MiB boundary, unavailable profile/resource facts, and
+distinct protocol descriptors.
 
 The resulting executable is copied before focused runs so subsequent Cargo
 builds cannot replace a running artifact. Heavy proof selections use bounded

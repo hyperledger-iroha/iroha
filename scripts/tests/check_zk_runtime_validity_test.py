@@ -827,9 +827,6 @@ def test_entries_read_in_repair_round_two_state_what_the_code_does() -> None:
     assert by_id["voting.qualification"]["status"] == "open"
     assert "release-audit reviewer" in by_id["voting.qualification"]["note"]
     assert by_id["ivm_proof.qualification"]["status"] == "open"
-    assert by_id["zk_x509.digest_identity"]["status"] == "not_a_gate"
-    assert by_id["zk_x509.unavailable"]["status"] == "unsupported"
-    assert "build_sha256_word_circuit_v1" != by_id["zk_x509.digest_identity"]["symbol"]
     # The process-wide verification gas schedule is gone.
     gas = by_id["gas.process_wide_schedule"]
     assert gas["status"] == "done"
@@ -1024,16 +1021,11 @@ def test_every_gate_or_unfinished_entry_was_read_site_by_site() -> None:
     # Revocation of a committed record is not an activation gate.
     assert "zk_ace.activation" not in by_id
     assert by_id["zk_ace.revocation_state"]["status"] == "not_a_gate"
-    assert by_id["vega.revocation_state"]["status"] == "not_a_gate"
-    assert "vega.activation" not in by_id
     assert "privacy.activation" not in by_id
     assert by_id["privacy.profile_validation"]["status"] == "not_a_gate"
     assert by_id["gate.privacy.activation_registry"]["status"] == "done"
     assert by_id["gate.privacy.exact12_qualification"]["status"] == "done"
-    # The unconditional lifecycle flag was retired. The unfinished sites still have owners.
-    assert "zk_ams.activation" not in by_id
-    assert "zk_ams.constant_true" not in by_id
-    assert by_id["zk_ams.unfinished_constant"]["status"] == "unsupported"
+    # The unfinished sites still have owners.
     assert by_id["zk_ace.unfinished_constant"]["owner"] == "P.15"
     # Trace-recorder deferrals of the IVM are a local resource; trap names are not a gate.
     ivm_local = {(row[0], row[2]) for row in by_id["ivm.local_resource"]["sites"]}

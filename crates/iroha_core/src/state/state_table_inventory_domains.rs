@@ -1977,8 +1977,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.privacy.release.ordered-public-statements.v1",
             r"iroha.privacy.release.pq-masp.bound-statement.v1",
             r"iroha.privacy.release.verange.public-statement.v1",
-            r"iroha.privacy.release.zk-ams.authoritative-prestate-lineage.v1",
-            r"iroha.privacy.release.zk-x509-public-statement-and-resource-shape.v1",
             r"iroha.privacy.revoke_bootle_lantern_issuer_policy.v1",
             r"iroha.privacy.revoke_vega_issuer.v1",
             r"iroha.privacy.revoke_zk_ace_policy.v1",

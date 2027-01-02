@@ -12,35 +12,32 @@ use iroha_data_model::{
     privacy::{
         ANONYMOUS_PGC_ANONYMITY_SET_SIZES_V1, BOOTLE_LANTERN_MAX_ISSUER_POLICIES_V1,
         BootleLanternIssuerPolicyV1, FCMP_MAX_INPUTS_V1, FCMP_MAX_OUTPUTS_V1,
-        IVM_PRIVATE_NOTE_MAX_INPUTS_V1, IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1,
-        IrohaZkX509StarkP256StatementV1, ORCHARD_MAX_ACTIONS_V1, PQ_MASP_MAX_INPUTS_V1,
-        PQ_MASP_MAX_OUTPUTS_V1, PRIVACY_ORCHARD_POOL_INITIAL_EPOCH_V1,
+        IVM_PRIVATE_NOTE_MAX_INPUTS_V1, IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1, ORCHARD_MAX_ACTIONS_V1,
+        PQ_MASP_MAX_INPUTS_V1, PQ_MASP_MAX_OUTPUTS_V1, PRIVACY_ORCHARD_POOL_INITIAL_EPOCH_V1,
         PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1, PRIVACY_ZK_ACE_MAX_POLICIES_V1,
-        PrivacyCommitmentV1, PrivacyConsensusLimitsV1, PrivacyConsensusPolicyV1,
-        PrivacyFcmpKeyImageV1, PrivacyFcmpOutputIdV1, PrivacyFcmpOutputTupleV1,
-        PrivacyFcmpTreeRootV1, PrivacyIssuerIdV1, PrivacyNamespaceScopeV1, PrivacyNullifierV1,
-        PrivacyOrchardPoolBootstrapDigestV1, PrivacyOrchardPoolBootstrapV1,
-        PrivacyP256CiphertextV1, PrivacyP256PointV1, PrivacyPgcAccountBootstrapDigestV1,
-        PrivacyPgcAccountV1, PrivacyPgcBootstrapProofDigestV1, PrivacyPolicyIdV1,
-        PrivacyProofManagedPoolBootstrapDigestV1, PrivacyProofManagedPoolBootstrapV1,
-        PrivacyProtocolPolicyV1, PrivacyRootManagementV1, PrivacyRootPublicationDigestV1,
-        PrivacyRootRoleV1, PrivacyRootV1, PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1,
-        PrivacyRuntimeRootPublicationV1, PrivacyRuntimeStatementV1, PrivacyStatementDigestV1,
-        PrivacyTrustAnchorNamespaceV1, PrivacyTrustAnchorPolicyNamespaceV1,
-        PrivacyVegaIssuerRecordLifecycleV1, PrivacyVegaIssuerRecordV1,
-        PrivacyZkAcePolicyRecordDigestV1, PrivacyZkAcePolicyRecordV1,
+        PrivacyCommitmentV1, PrivacyConsensusPolicyV1, PrivacyFcmpKeyImageV1,
+        PrivacyFcmpOutputIdV1, PrivacyFcmpOutputTupleV1, PrivacyFcmpTreeRootV1, PrivacyIssuerIdV1,
+        PrivacyNamespaceScopeV1, PrivacyNullifierV1, PrivacyOrchardPoolBootstrapDigestV1,
+        PrivacyOrchardPoolBootstrapV1, PrivacyP256CiphertextV1, PrivacyP256PointV1,
+        PrivacyPgcAccountBootstrapDigestV1, PrivacyPgcAccountV1, PrivacyPgcBootstrapProofDigestV1,
+        PrivacyPolicyIdV1, PrivacyProofManagedPoolBootstrapDigestV1,
+        PrivacyProofManagedPoolBootstrapV1, PrivacyProtocolPolicyV1, PrivacyRootManagementV1,
+        PrivacyRootPublicationDigestV1, PrivacyRootRoleV1, PrivacyRootV1,
+        PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1, PrivacyRuntimeRootPublicationV1,
+        PrivacyStatementDigestV1, PrivacyTrustAnchorNamespaceV1,
+        PrivacyTrustAnchorPolicyNamespaceV1, PrivacyVegaIssuerRecordLifecycleV1,
+        PrivacyVegaIssuerRecordV1, PrivacyZkAcePolicyRecordDigestV1, PrivacyZkAcePolicyRecordV1,
         PrivacyZkAceReplayNullifierV1, PrivacyZkAmsIssuerPolicyRecordDigestV1,
         PrivacyZkAmsKeyImageV1, PrivacyZkAmsPhcHashV1, PrivacyZkAmsRegistryBootstrapDigestV1,
         PrivacyZkAmsSeedPublicKeyV1, PrivacyZkX509CertificatePolicyRecordDigestV1,
         PrivacyZkX509CertificatePolicyRecordV1, PrivacyZkX509CrlRecordDigestV1,
-        PrivacyZkX509CrlRecordV1, PrivacyZkX509PresentationBoundsV1,
-        PrivacyZkX509RecordLifecycleV1, PrivacyZkX509TrustAnchorRecordDigestV1,
-        PrivacyZkX509TrustAnchorRecordV1, VEGA_MAX_ISSUER_RECORD_REVISIONS_PER_LINEAGE_V1,
-        VEGA_MAX_ISSUER_RECORDS_V1, ZK_AMS_REGISTRY_BOOTSTRAP_INITIAL_EPOCH_V1,
-        ZK_X509_MAX_CERTIFICATE_POLICY_RECORDS_V1, ZK_X509_MAX_CRL_LINEAGES_V1,
-        ZK_X509_MAX_RECORD_REVISIONS_PER_LINEAGE_V1, ZK_X509_MAX_TRUST_ANCHOR_RECORDS_V1,
-        validate_vega_issuer_revocation_v1, validate_vega_issuer_rotation_v1,
-        validate_zk_x509_certificate_policy_revocation_v1,
+        PrivacyZkX509CrlRecordV1, PrivacyZkX509RecordLifecycleV1,
+        PrivacyZkX509TrustAnchorRecordDigestV1, PrivacyZkX509TrustAnchorRecordV1,
+        VEGA_MAX_ISSUER_RECORD_REVISIONS_PER_LINEAGE_V1, VEGA_MAX_ISSUER_RECORDS_V1,
+        ZK_AMS_REGISTRY_BOOTSTRAP_INITIAL_EPOCH_V1, ZK_X509_MAX_CERTIFICATE_POLICY_RECORDS_V1,
+        ZK_X509_MAX_CRL_LINEAGES_V1, ZK_X509_MAX_RECORD_REVISIONS_PER_LINEAGE_V1,
+        ZK_X509_MAX_TRUST_ANCHOR_RECORDS_V1, validate_vega_issuer_revocation_v1,
+        validate_vega_issuer_rotation_v1, validate_zk_x509_certificate_policy_revocation_v1,
         validate_zk_x509_certificate_policy_rotation_v1,
         validate_zk_x509_trust_anchor_revocation_v1, validate_zk_x509_trust_anchor_rotation_v1,
     },
@@ -2022,87 +2019,6 @@ impl PrivacyZkX509AuthoritativeStateV1 {
         self.ca_membership_root
     }
 }
-/// Exact retained-allocation refusal for one already joined X.509 State value.
-#[derive(Debug, Error)]
-pub enum PrivacyZkX509StateRetentionErrorV1 {
-    /// Original finite pool or backing allocator refused the retained policy fields.
-    #[error("X.509 retained State backing: {0}")]
-    Buffer(#[from] iroha_allocation::ChargedBufferError),
-    /// An original retained allocation belongs to a different pool.
-    #[error("X.509 retained State custody: {0}")]
-    Custody(#[from] iroha_allocation::RetainedPayloadError),
-}
-
-impl PrivacyZkX509AuthoritativeStateV1 {
-    /// Move this joined State into immutable custody funded by the caller's pool.
-    ///
-    /// The two certificate-policy lists are its only heap fields. Their replacement
-    /// backing and exact charge ledger are admitted before allocation; every scalar
-    /// field moves unchanged. Existing loader/index scratch is a separate obligation.
-    /// The returned owner has no clone, extraction, or mutation API. A caller that
-    /// clones a borrowed record owns that independent allocation obligation.
-    ///
-    /// # Errors
-    /// Preserves original allocation/custody refusal. Failure drops the consumed
-    /// input and any new backing before its original charges are refunded.
-    #[allow(unsafe_code)]
-    pub fn try_into_retained_v1(
-        self,
-        budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<iroha_allocation::RetainedPayload<Self>, PrivacyZkX509StateRetentionErrorV1> {
-        use iroha_allocation::{AllocationCharge, ChargedBuffer, RetainedPayload};
-        // Declare the ledger first: the payload and all partial buffers must drop
-        // before it on every error/unwind path, including before final custody.
-        let mut ledger = ChargedBuffer::<AllocationCharge>::new(2, budget)?;
-        let mut payload = self;
-        let mut extended = ChargedBuffer::new(
-            payload
-                .certificate_policy
-                .required_extended_key_usages
-                .len(),
-            budget,
-        )?;
-        let mut disclosed = ChargedBuffer::new(
-            payload
-                .certificate_policy
-                .required_disclosed_attribute_indices
-                .len(),
-            budget,
-        )?;
-        for value in &payload.certificate_policy.required_extended_key_usages {
-            extended.push_reserved(*value);
-        }
-        for value in &payload
-            .certificate_policy
-            .required_disclosed_attribute_indices
-        {
-            disclosed.push_reserved(*value);
-        }
-        // SAFETY: these exact fixed-capacity Vec allocations immediately move into
-        // the immutable canonical fields; the ledger is already fully allocated.
-        // No fallible work or arbitrary caller code intervenes. Both element types
-        // are Copy, have no nested allocations and cannot unwind during destruction.
-        let (extended, charge) = unsafe { extended.into_allocation_parts() };
-        ledger.push_reserved(charge);
-        payload.certificate_policy.required_extended_key_usages = extended;
-        let (disclosed, charge) = unsafe { disclosed.into_allocation_parts() };
-        ledger.push_reserved(charge);
-        payload
-            .certificate_policy
-            .required_disclosed_attribute_indices = disclosed;
-        // SAFETY: every heap field above owns exactly its charged backing; all
-        // other fields are fixed-size. RetainedPayload permits borrowing only and
-        // destroys payload before ledger, including conservative unwind handling.
-        match unsafe { RetainedPayload::try_new(payload, ledger, budget) } {
-            Ok(owner) => Ok(owner),
-            Err((payload, ledger, error)) => {
-                drop(payload);
-                drop(ledger);
-                Err(error.into())
-            }
-        }
-    }
-}
 
 fn validate_current_zk_x509_ca_root_binding_v1(
     head: &PrivacyRootHeadRecordV1,
@@ -2205,94 +2121,6 @@ pub fn load_privacy_zk_x509_authoritative_state_v1(
         ca_membership_root_epoch: ca_head.epoch(),
         ca_membership_root: ca_head.root(),
     })
-}
-/// Compare one public X.509 statement to a fully joined authoritative snapshot.
-#[doc(hidden)]
-pub fn validate_privacy_zk_x509_statement_state_v1(
-    statement: &IrohaZkX509StarkP256StatementV1,
-    state: &PrivacyZkX509AuthoritativeStateV1,
-    trusted_block_timestamp_ms: u64,
-    consensus_limits: &PrivacyConsensusLimitsV1,
-) -> Result<(), String> {
-    PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement.clone())
-        .validate(consensus_limits)
-        .map_err(|error| format!("invalid X.509 public statement: {error}"))?;
-    if PrivacyRuntimeNamespaceV1::from_statement(
-        &PrivacyRuntimeStatementV1::IrohaZkX509StarkP256V1(statement.clone()),
-    ) != state.namespace()
-    {
-        return Err("X.509 statement namespace differs from authoritative state".to_owned());
-    }
-    let trust_anchor = state.trust_anchor();
-    if statement.trust_anchor_record_digest != trust_anchor.record_digest
-        || statement.trust_anchor_record_epoch != trust_anchor.record_epoch
-    {
-        return Err(
-            "X.509 statement selects a stale or substituted trust-anchor revision".to_owned(),
-        );
-    }
-    let certificate_policy = state.certificate_policy();
-    if statement.certificate_policy_record_digest != certificate_policy.record_digest
-        || statement.certificate_policy_record_epoch != certificate_policy.record_epoch
-    {
-        return Err(
-            "X.509 statement selects a stale or substituted certificate-policy revision".to_owned(),
-        );
-    }
-    let crl_record = state.crl_record();
-    if statement.crl_record_digest != crl_record.record_digest
-        || statement.crl_record_epoch != crl_record.record_epoch
-    {
-        return Err(
-            "X.509 statement selects a stale or substituted signed-CRL revision".to_owned(),
-        );
-    }
-    // One canonical interval definition serves this admission check, the
-    // native relation and every statement builder: the executing block second
-    // lies inside the inclusive window, and the window starts at or after the
-    // governed CRL `thisUpdate`, ends strictly before its `nextUpdate` and at
-    // most 300 seconds after `thisUpdate`. The private certificate validity
-    // periods bound the same window inside the proof.
-    let presentation_window = statement.presentation_window();
-    if !presentation_window.admits_block_timestamp_ms(trusted_block_timestamp_ms) {
-        return Err(
-            "X.509 executing block timestamp is outside the presentation window".to_owned(),
-        );
-    }
-    if PrivacyZkX509PresentationBoundsV1::from_crl(crl_record.update_interval())
-        .and_then(|bounds| bounds.admit(presentation_window))
-        .is_err()
-    {
-        return Err(
-            "X.509 presentation window is not fully covered by the current signed-CRL freshness window"
-                .to_owned(),
-        );
-    }
-    if statement.ca_membership_root != state.ca_membership_root()
-        || statement.ca_membership_root_epoch != state.ca_membership_root_epoch()
-    {
-        return Err("X.509 statement selects a stale or substituted CA root".to_owned());
-    }
-    if statement.key_usage != certificate_policy.required_key_usage
-        || statement.extended_key_usages != certificate_policy.required_extended_key_usages
-    {
-        return Err("X.509 statement predicates differ from the authoritative policy".to_owned());
-    }
-    if !statement
-        .disclosed_attributes
-        .iter()
-        .map(|attribute| attribute.index)
-        .eq(certificate_policy
-            .required_disclosed_attribute_indices
-            .iter()
-            .copied())
-    {
-        return Err(
-            "X.509 disclosed attributes do not exactly equal the authoritative required set"
-                .to_owned(),
-        );
-    }
-    Ok(())
 }
 fn validate_privacy_zk_ace_replay_binding_v1(
     registered_policy_ids: &BTreeSet<PrivacyPolicyIdV1>,
@@ -10022,86 +9850,6 @@ impl PrivacyStateItemRecordV1 {
             | Self::ZkAmsVerifiedProof { .. } => None,
         }
     }
-    #[cfg(any(test, feature = "test-utils"))]
-    /// Borrow the immutable X.509 trust-anchor revision carried by this record.
-    #[must_use]
-    pub const fn zk_x509_trust_anchor(&self) -> Option<&PrivacyZkX509TrustAnchorRecordV1> {
-        match self {
-            Self::ZkX509TrustAnchorGovernance { record, .. } => Some(record),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::PublicReserveCustody { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
-        }
-    }
-    #[cfg(any(test, feature = "test-utils"))]
-    /// Borrow the immutable X.509 certificate-policy revision carried by this record.
-    #[must_use]
-    pub const fn zk_x509_certificate_policy(
-        &self,
-    ) -> Option<&PrivacyZkX509CertificatePolicyRecordV1> {
-        match self {
-            Self::ZkX509CertificatePolicyGovernance { record, .. } => Some(record),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::PublicReserveCustody { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
-        }
-    }
-    #[cfg(any(test, feature = "test-utils"))]
-    /// Borrow the current X.509 signed-CRL record carried by this state item.
-    #[must_use]
-    pub const fn zk_x509_crl(&self) -> Option<&PrivacyZkX509CrlRecordV1> {
-        match self {
-            Self::ZkX509CrlGovernance { record, .. } => Some(record),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::PublicReserveCustody { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
-        }
-    }
 }
 /// Deterministic root-history admission failure.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -10467,32 +10215,27 @@ mod schema_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::privacy::{
         BOOTLE_LANTERN_ATTRIBUTE_COUNT_V1, BOOTLE_LANTERN_RING_DEGREE_V1,
         BootleLanternAllowedAttributeValuesV1, BootleLanternIssuerPolicyLifecycleV1,
-        BootleLanternIssuerPublicMatrixV1, BootleLanternPolynomialV1, PrivacyAttributeDigestV1,
-        PrivacyBootleLanternIssuerPolicyDigestV1, PrivacyCertificateKeyDigestV1,
-        PrivacyChallengeV1, PrivacyCommitmentV1, PrivacyConsensusLimitsV1,
-        PrivacyEngineManifestDigestV1, PrivacyIssuerIdV1, PrivacyIssuerRegistryPolicyNamespaceV1,
-        PrivacyNamespaceScopeV1, PrivacyParameterDigestV1, PrivacyParameterIdV1,
-        PrivacyParameterNamespaceV1, PrivacyPolicyDigestV1, PrivacyPolicyIdV1, PrivacyPoolIdV1,
-        PrivacyPoolNamespaceV1, PrivacyRootV1, PrivacyStatementContextV1,
-        PrivacyStatementSchemaDigestV1, PrivacyTransactionIntentDigestV1,
-        PrivacyTrustAnchorNamespaceV1, PrivacyTrustAnchorPolicyNamespaceV1,
+        BootleLanternIssuerPublicMatrixV1, BootleLanternPolynomialV1,
+        PrivacyBootleLanternIssuerPolicyDigestV1, PrivacyCommitmentV1, PrivacyConsensusLimitsV1,
+        PrivacyIssuerIdV1, PrivacyIssuerRegistryPolicyNamespaceV1, PrivacyNamespaceScopeV1,
+        PrivacyParameterDigestV1, PrivacyParameterIdV1, PrivacyParameterNamespaceV1,
+        PrivacyPolicyDigestV1, PrivacyPolicyIdV1, PrivacyPoolIdV1, PrivacyPoolNamespaceV1,
+        PrivacyRootV1, PrivacyTrustAnchorNamespaceV1, PrivacyTrustAnchorPolicyNamespaceV1,
         PrivacyVegaIssuerRecordDigestV1, PrivacyVegaMdlDigestAlgorithmV1,
-        PrivacyVegaMdlNamespaceV1, PrivacyVegaMdlSignatureAlgorithmV1, PrivacyVerifierDigestV1,
-        PrivacyX509CrlDerDigestV1, PrivacyX509CrlIssuerSpkiDigestV1, PrivacyX509ExtendedKeyUsageV1,
-        PrivacyX509KeyUsageV1, PrivacyX509TrustStoreDigestV1, PrivacyZkAceIdentityCommitmentV1,
+        PrivacyVegaMdlNamespaceV1, PrivacyVegaMdlSignatureAlgorithmV1, PrivacyX509CrlDerDigestV1,
+        PrivacyX509CrlIssuerSpkiDigestV1, PrivacyX509ExtendedKeyUsageV1, PrivacyX509KeyUsageV1,
+        PrivacyX509TrustStoreDigestV1, PrivacyZkAceIdentityCommitmentV1,
         PrivacyZkAcePolicyLifecycleV1, PrivacyZkAcePolicyRecordDigestV1,
         PrivacyZkAcePolicyRecordV1, PrivacyZkAceReplayNullifierV1, PrivacyZkAmsKeyImageV1,
         PrivacyZkAmsRegistryIdV1, PrivacyZkX509CertificatePolicyRecordDigestV1,
         PrivacyZkX509CrlRecordDigestV1, PrivacyZkX509CrlRecordV1,
-        PrivacyZkX509DisclosedAttributeV1, PrivacyZkX509TrustAnchorRecordDigestV1,
+        PrivacyZkX509TrustAnchorRecordDigestV1,
     };
-    use iroha_data_model::{
-        NetworkId, account::AccountId, asset::AssetDefinitionId, block::BlockHeader,
-    };
+    use iroha_data_model::{account::AccountId, asset::AssetDefinitionId};
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::name::Name;
     use mv::storage::Storage;
@@ -15116,176 +14859,6 @@ mod tests {
         assert_eq!(snapshot.namespace(), namespace);
         assert_eq!(snapshot.trust_anchor(), anchor_origin);
         assert_eq!(snapshot.certificate_policy(), &policy_origin);
-        let statement = IrohaZkX509StarkP256StatementV1 {
-            context: PrivacyStatementContextV1 {
-                network_id: network_id(0x91),
-                action_index: 0,
-                transaction_intent_digest: PrivacyTransactionIntentDigestV1::new(nonzero(91)),
-                parameter_id: PrivacyParameterIdV1::new(nonzero(92)),
-                parameter_digest: PrivacyParameterDigestV1::new(nonzero(93)),
-                verifier_digest: PrivacyVerifierDigestV1::new(nonzero(94)),
-                statement_schema_digest: PrivacyStatementSchemaDigestV1::new(nonzero(95)),
-                engine_manifest_digest: PrivacyEngineManifestDigestV1::new(nonzero(96)),
-            },
-            trust_anchor_id,
-            certificate_policy_id: policy_id,
-            trust_anchor_record_digest: anchor_origin.record_digest,
-            trust_anchor_record_epoch: anchor_origin.record_epoch,
-            certificate_policy_record_digest: policy_origin.record_digest,
-            certificate_policy_record_epoch: policy_origin.record_epoch,
-            crl_record_digest: crl_origin.record_digest,
-            crl_record_epoch: crl_origin.record_epoch,
-            subject_public_key_digest: PrivacyCertificateKeyDigestV1::new(nonzero(97)),
-            ca_membership_root: snapshot.ca_membership_root(),
-            ca_membership_root_epoch: snapshot.ca_membership_root_epoch(),
-            key_usage: policy_origin.required_key_usage,
-            extended_key_usages: policy_origin.required_extended_key_usages.clone(),
-            disclosed_attributes: policy_origin
-                .required_disclosed_attribute_indices
-                .iter()
-                .map(|index| PrivacyZkX509DisclosedAttributeV1 {
-                    index: *index,
-                    attribute_digest: PrivacyAttributeDigestV1::new(indexed_nonzero(
-                        0xD1,
-                        u64::from(*index) + 1,
-                    )),
-                })
-                .collect(),
-            presentation_not_before_unix_seconds: 1_750_000_000,
-            presentation_not_after_unix_seconds: 1_750_000_200,
-            wallet_account: account(33),
-            wallet_challenge: PrivacyChallengeV1::new(nonzero(98)),
-            certificate_nullifier: PrivacyNullifierV1::new(nonzero(99)),
-        };
-        let limits = PrivacyConsensusLimitsV1::taira_default();
-        validate_privacy_zk_x509_statement_state_v1(
-            &statement,
-            &snapshot,
-            1_750_000_100_000,
-            &limits,
-        )
-        .expect("exact authoritative statement");
-        for trusted_block_timestamp_ms in [1_750_000_000_000, 1_750_000_200_999] {
-            validate_privacy_zk_x509_statement_state_v1(
-                &statement,
-                &snapshot,
-                trusted_block_timestamp_ms,
-                &limits,
-            )
-            .expect("both inclusive presentation-window boundaries are admitted");
-        }
-        for trusted_block_timestamp_ms in [1_749_999_999_999, 1_750_000_201_000] {
-            assert!(
-                validate_privacy_zk_x509_statement_state_v1(
-                    &statement,
-                    &snapshot,
-                    trusted_block_timestamp_ms,
-                    &limits,
-                )
-                .expect_err("a block outside the presentation window must reject")
-                .contains("block timestamp")
-            );
-        }
-        let assert_statement_rejected =
-            |label: &str, mutate: fn(&mut IrohaZkX509StarkP256StatementV1)| {
-                let mut candidate = statement.clone();
-                mutate(&mut candidate);
-                assert!(
-                    validate_privacy_zk_x509_statement_state_v1(
-                        &candidate,
-                        &snapshot,
-                        1_750_000_100_000,
-                        &limits,
-                    )
-                    .is_err(),
-                    "{label} must fail closed"
-                );
-            };
-        assert_statement_rejected("substituted trust-anchor id", |candidate| {
-            candidate.trust_anchor_id = PrivacyIssuerIdV1::new(nonzero(100));
-        });
-        assert_statement_rejected("stale trust-anchor digest", |candidate| {
-            candidate.trust_anchor_record_digest =
-                PrivacyZkX509TrustAnchorRecordDigestV1::new(nonzero(101));
-        });
-        assert_statement_rejected("stale certificate-policy epoch", |candidate| {
-            candidate.certificate_policy_record_epoch += 1;
-        });
-        assert_statement_rejected("substituted CA root", |candidate| {
-            candidate.ca_membership_root = PrivacyRootV1::new(nonzero(102));
-        });
-        assert_statement_rejected("weakened key usage", |candidate| {
-            candidate.key_usage.digital_signature = false.into();
-        });
-        assert_statement_rejected("substituted EKU policy", |candidate| {
-            candidate.extended_key_usages = vec![PrivacyX509ExtendedKeyUsageV1::DocumentSigning];
-        });
-        assert_statement_rejected("omitted required disclosure", |candidate| {
-            candidate.disclosed_attributes.pop();
-        });
-        assert_statement_rejected("extra disclosure", |candidate| {
-            candidate.disclosed_attributes.insert(
-                1,
-                PrivacyZkX509DisclosedAttributeV1 {
-                    index: 1,
-                    attribute_digest: PrivacyAttributeDigestV1::new(nonzero(103)),
-                },
-            );
-        });
-        assert_statement_rejected("presentation starts before CRL thisUpdate", |candidate| {
-            candidate.presentation_not_before_unix_seconds = 1_749_999_900;
-            candidate.presentation_not_after_unix_seconds = 1_750_000_200;
-        });
-        assert_statement_rejected("presentation exceeds maximum CRL age", |candidate| {
-            candidate.presentation_not_before_unix_seconds = 1_749_999_902;
-            candidate.presentation_not_after_unix_seconds = 1_750_000_202;
-        });
-        let mut exact_crl_age_boundary = statement.clone();
-        exact_crl_age_boundary.presentation_not_before_unix_seconds = 1_749_999_902;
-        exact_crl_age_boundary.presentation_not_after_unix_seconds = 1_750_000_201;
-        validate_privacy_zk_x509_statement_state_v1(
-            &exact_crl_age_boundary,
-            &snapshot,
-            1_750_000_100_000,
-            &limits,
-        )
-        .expect("the exact 300-second CRL freshness boundary is admitted");
-        // The RFC 5280 calendar ceiling at state admission. A governed CRL
-        // record that stays fresh past 9999-12-31T23:59:59Z admits a window
-        // ending at that second and none ending after it.
-        let calendar_end = iroha_data_model::privacy::ZK_X509_MAX_UNIX_SECONDS_V1;
-        let mut calendar_snapshot = snapshot.clone();
-        calendar_snapshot.crl_record.this_update_unix_seconds = calendar_end - 100;
-        calendar_snapshot.crl_record.next_update_unix_seconds = calendar_end + 50;
-        let mut at_calendar_end = statement.clone();
-        at_calendar_end.presentation_not_before_unix_seconds = calendar_end - 100;
-        at_calendar_end.presentation_not_after_unix_seconds = calendar_end;
-        for trusted_block_timestamp_ms in [(calendar_end - 100) * 1_000, calendar_end * 1_000 + 999]
-        {
-            validate_privacy_zk_x509_statement_state_v1(
-                &at_calendar_end,
-                &calendar_snapshot,
-                trusted_block_timestamp_ms,
-                &limits,
-            )
-            .expect("a window ending at the last calendar second is admitted");
-        }
-        let mut past_calendar_end = at_calendar_end.clone();
-        past_calendar_end.presentation_not_after_unix_seconds = calendar_end + 1;
-        // The block second is inside the window, and the window ends before
-        // `nextUpdate` and within the age cap: only the calendar rejects it.
-        for trusted_block_timestamp_ms in [calendar_end * 1_000, (calendar_end + 1) * 1_000] {
-            assert!(
-                validate_privacy_zk_x509_statement_state_v1(
-                    &past_calendar_end,
-                    &calendar_snapshot,
-                    trusted_block_timestamp_ms,
-                    &limits,
-                )
-                .expect_err("a window ending after the last calendar second must reject")
-                .contains("signed-CRL freshness window")
-            );
-        }
         let protocol_policies = Storage::new();
         let pgc_accounts = Storage::new();
         let pgc_pool_invariants = Storage::new();

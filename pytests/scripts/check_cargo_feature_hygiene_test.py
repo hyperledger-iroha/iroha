@@ -456,6 +456,18 @@ def test_rejects_unclassified_explicit_feature_omitted_from_default() -> None:
     )
 
 
+@pytest.mark.parametrize("dependency", ["fastpq_isi", "iroha_fhe", "zeroize", "iroha_crypto"])
+def test_halo2_full_rejects_removed_engine_dependencies(dependency: str) -> None:
+    package = "iroha_zkp_halo2"
+    document = copy.deepcopy(_guarded_document(package))
+    assert _guarded_errors(package, document) == []
+    document["features"]["full"].append(f"dep:{dependency}")
+    assert any(
+        "feature `full` must be" in error and f"dep:{dependency}" in error
+        for error in _guarded_errors(package, document)
+    )
+
+
 def test_rejects_removed_algebraic_ipa_feature() -> None:
     for package in ("iroha_zkp_halo2", "ivm", "iroha_core", "iroha_torii"):
         document = copy.deepcopy(_guarded_document(package))
